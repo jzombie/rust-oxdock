@@ -1930,3 +1930,54 @@ prior "permanent / accept-as-is / won't-fix" closes are revoked.
   zero failures), `cargo clippy --workspace --all-targets`
   clean (zero warnings), `rustfmt --edition 2024 --check`
   clean on all 3 touched files.
+
+- C4d (2026-11-28): process ctor flip (fourth C4 bulk). All
+  4 `sys/oxdock-process/src/diagnostics.rs` ctors
+  (`run_wait_failed`, `job_assign_failed`,
+  `synthetic_failed`, `spawn_interactive_window_failed`)
+  `reason: &anyhow::Error` to `&Diagnostic` via leaf
+  `flatten_chain`; all 4 inlining wrappers stay sourceless
+  with `flatten_chain` text (byte-identical to the old
+  `{reason:#}` flattening). New verbatim
+  `synthetic_failed_fallback` owner
+  (`proc.run.synthetic_failed`); `synthetic_failed`
+  delegates via `flatten_chain`. `from_anyhow` upgraded
+  from top-level `downcast` to the chain-walk reclaim with
+  transport-echo skip (same shape as C4a/C4b/C4c), so
+  `.context(...)` frames above a keyed payload survive the
+  Miri-arm mapping. `shell_manager.rs`: `run_wait_failed`
+  site to native `&err` unwrap (the wait chain is already
+  keyed; drops the `anyhow::Error::from`
+  double-transport). `shell.rs`:
+  `spawn_interactive_window_failed` site to lift-then-wrap
+  via `from_anyhow(e.into())`. `child.rs` (cfg(windows),
+  not compilable on this host): `assign_job` converted
+  `anyhow::Result` to `DiagnosticResult`, io errors lift
+  via `from_anyhow(e.into())` and wrap in the previously
+  dead `job_assign_failed` ctor with the Win32 API name as
+  a native `with_contexts` frame (replaces banned
+  `Error::new(...).context(...)`); caller drops its
+  `from_anyhow` bridge to native `Err(err)` per the
+  zero-bridge order. Message byte-identical
+  ("<ApiName> failed: <io>"); key becomes the precise
+  `proc.run.job_assign_failed` (was generic
+  `synthetic_failed`). Needs a Windows check pass.
+  `synthetic.rs` (cfg(miri)): `resolve_write` flipped
+  `anyhow::Result` to `DiagnosticResult` (fixes a latent
+  miri-only type error: the `Guarded` arm already returned
+  `DiagnosticResult` since B4f); the `Unguarded` arm holds
+  the keyed `run_unguarded_writes_unsupported_miri`
+  directly with no transport, and both `parse_command`
+  callers ride the blanket `From` transport through their
+  existing `?`. Verified with `RUSTFLAGS="--cfg miri"
+  cargo check -p oxdock-process` (zero errors); the
+  remaining miri `anyhow::Result` internals and their
+  boundary lifts stay for a dedicated Miri bulk. Zero banned constructs
+  in process prod (no `Error::new`, no `bail!`, no
+  `.context`/`.with_context`, no `&anyhow::Error` params;
+  remaining hits inside `mod tests`). Gates: `cargo test
+  -p oxdock-process` green (121 passed), full `cargo test
+  --workspace` green (93 targets, all `test result: ok`,
+  zero failures), `cargo clippy --workspace --all-targets`
+  clean (zero warnings), `rustfmt --edition 2024 --check`
+  clean on all 5 touched files.

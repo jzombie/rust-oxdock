@@ -195,8 +195,10 @@ pub fn spawn_interactive_shell(
 
         // Fire-and-forget so the parent console regains control immediately; the child window is
         // fully interactive. If the launch fails, surface the error right away.
-        cmd.spawn()
-            .map_err(|e| proc_diag::spawn_interactive_window_failed(&anyhow::Error::new(e)))?;
+        cmd.spawn().map_err(|e| {
+            let inner = proc_diag::from_anyhow(e.into());
+            proc_diag::spawn_interactive_window_failed(&inner)
+        })?;
         Ok(())
     }
 

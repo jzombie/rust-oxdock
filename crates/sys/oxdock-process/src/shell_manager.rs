@@ -140,7 +140,7 @@ fn run_prepared(
                 spawn_child_with_streams(command, stdin_stream, stdout_stream, stderr_stream)?;
             let status = handle
                 .wait()
-                .map_err(|err| proc_diag::run_wait_failed(&*command, &anyhow::Error::from(err)))?;
+                .map_err(|err| proc_diag::run_wait_failed(&*command, &err))?;
             if !status.success() {
                 return Err(proc_diag::run_command_failed(&*command, &status));
             }

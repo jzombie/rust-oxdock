@@ -477,12 +477,14 @@ fn parse_command(
 }
 
 #[cfg(miri)]
-fn resolve_write(resolver: &PathResolver, ctx: &CommandContext, path: &str) -> Result<GuardedPath> {
+fn resolve_write(
+    resolver: &PathResolver,
+    ctx: &CommandContext,
+    path: &str,
+) -> DiagnosticResult<GuardedPath> {
     match ctx.cwd() {
         PolicyPath::Guarded(p) => resolver.resolve_write(p, path),
-        PolicyPath::Unguarded(_) => Err(anyhow::Error::new(
-            proc_diag::run_unguarded_writes_unsupported_miri(),
-        )),
+        PolicyPath::Unguarded(_) => Err(proc_diag::run_unguarded_writes_unsupported_miri()),
     }
 }
 

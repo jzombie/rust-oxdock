@@ -58,7 +58,7 @@ impl ChildHandle {
                 // before surfacing the failed spawn.
                 let mut child = child;
                 let _ = child.kill();
-                return Err(proc_diag::from_anyhow(err));
+                return Err(err);
             }
         };
         Ok(Self {
@@ -206,20 +206,25 @@ fn kill_tree(pid: u32) {
 /// matching Unix, where a post-reap kill is a no-op.
 #[cfg(windows)]
 #[allow(clippy::disallowed_types)]
-fn assign_job(child: &Child) -> anyhow::Result<OwnedHandle> {
+fn assign_job(child: &Child) -> DiagnosticResult<OwnedHandle> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
 
     let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
     if raw.is_null() {
-        return Err(
-            anyhow::Error::new(std::io::Error::last_os_error()).context("CreateJobObjectW failed")
-        );
+        let io_err = std::io::Error::last_os_error();
+        let inner = proc_diag::from_anyhow(io_err.into());
+        return Err(proc_diag::job_assign_failed(
+            &inner.with_contexts(vec!["CreateJobObjectW failed".to_string()]),
+        ));
     }
     let job = unsafe { OwnedHandle::from_raw_handle(raw) };
     if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
-        return Err(anyhow::Error::new(std::io::Error::last_os_error())
-            .context("AssignProcessToJobObject failed"));
+        let io_err = std::io::Error::last_os_error();
+        let inner = proc_diag::from_anyhow(io_err.into());
+        return Err(proc_diag::job_assign_failed(&inner.with_contexts(vec![
+            "AssignProcessToJobObject failed".to_string(),
+        ])));
     }
     Ok(job)
 }
