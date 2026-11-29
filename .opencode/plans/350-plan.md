@@ -377,7 +377,8 @@ Batches stay file-sized with the standard per-bulk gates.
 - [x] `oxdock-core` exec func labels + key prefixes (F4,
       2026-11-29: `import.rs` normalized to `KEYWORD_*`; rest
       already centralized, see log)
-- [ ] `oxdock-parser` remaining literals (past `KEYWORD_*`)
+- [x] `oxdock-parser` remaining literals (past `KEYWORD_*`;
+      F5, 2026-11-29: `WORKSPACE_*` root labels, see log)
 - [ ] `oxdock-process` / `oxdock-pty` / `oxdock-build` /
       `oxdock-utils` / `oxdock-fs` / `oxdock-mcp` /
       `oxdock-pipe` / `cli` / `embed` labels + prefixes
@@ -2244,3 +2245,36 @@ Batches stay file-sized with the standard per-bulk gates.
   `cargo clippy --workspace --all-targets` clean (zero
   warnings), `rustfmt --edition 2024 --check` clean on the
   touched file (`exec/import.rs`).
+
+- F5 (2026-11-29): parser centralization (fifth Section F
+  bulk). The parser was already centralized for command
+  spellings (`KEYWORD_*` in `constants.rs`, consumed by the
+  `declare_commands!` table) and type names (`*_TYPE_NAME`
+  in `tag.rs`); the one cross-command shared set still
+  inline was the workspace root labels. New single-owner
+  consts in `constants.rs` (glob-re-exported like
+  `KEYWORD_*`): `WORKSPACE_SNAPSHOT` / `WORKSPACE_LOCAL` /
+  `WORKSPACE_CACHE` / `WORKSPACE_SYSTEM`. `commands.rs`
+  consumes them at all 5 prod sites:
+  `REMOTE_RESERVED_WORDS`, the `WORKSPACE` `OneOf`
+  metadata, the `WORKSPACE` lowering match (guard + 4
+  arms), and the `COPY` / `SYMLINK` `--from-workspace`
+  matches. Match semantics unchanged (const patterns).
+  Explicitly assessed out per the Section F exemptions:
+  `syntax:` / description / example-fence spellings
+  (message templates + doc examples), test pins (post-7168
+  pins plus the `command.rs` unit tests and the `lib.rs`
+  `test_lower_mock` test helper), the `WorkspaceTarget`
+  `Display` arms in `ast.rs` (per-arm single-use rendering,
+  owned by the impl like ctor-owned templates), and flag
+  short-names (`local`, `from_workspace`, ...) — each pair
+  lives inside one `declare_commands!` block (spec + lower
+  ~20 lines apart), so the block itself is the single
+  owner; unlike the root labels they never span commands.
+  Zero behavior change. Gates:
+  `cargo test -p oxdock-parser` green (267 + 303 passed),
+  full `cargo test --workspace` green (exit 0, 93 targets,
+  all `test result: ok`, zero failures),
+  `cargo clippy --workspace --all-targets` clean (exit 0,
+  zero warnings), `rustfmt --edition 2024 --check` clean
+  on both touched files (`constants.rs`, `commands.rs`).

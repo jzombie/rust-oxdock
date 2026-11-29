@@ -33,7 +33,8 @@ use crate::constants::{
     KEYWORD_LS, KEYWORD_MKDIR, KEYWORD_PROMPT, KEYWORD_READ, KEYWORD_READ_LINE, KEYWORD_REMOTE,
     KEYWORD_REMOVE, KEYWORD_RETURN, KEYWORD_RUN, KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP,
     KEYWORD_SWITCH, KEYWORD_SYMLINK, KEYWORD_TIMEOUT, KEYWORD_TYPE, KEYWORD_UNARCHIVE,
-    KEYWORD_WHILE, KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WORKSPACE, KEYWORD_WRITE, sigil_var,
+    KEYWORD_WHILE, KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WORKSPACE, KEYWORD_WRITE,
+    WORKSPACE_CACHE, WORKSPACE_LOCAL, WORKSPACE_SNAPSHOT, WORKSPACE_SYSTEM, sigil_var,
 };
 use crate::diagnostics as dsl_diag;
 use crate::error::{ParseError, ParseErrorKind, ParseResult, SpanContext};
@@ -49,8 +50,13 @@ use indoc::indoc;
 /// Reserved words that can never name a `REMOTE` target: the workspace
 /// roots plus the block keyword itself. Shared with CLI inventory
 /// validation so charset rules cannot drift between parser and host.
-pub const REMOTE_RESERVED_WORDS: &[&str] =
-    &["SNAPSHOT", "LOCAL", "CACHE", "SYSTEM", KEYWORD_REMOTE];
+pub const REMOTE_RESERVED_WORDS: &[&str] = &[
+    WORKSPACE_SNAPSHOT,
+    WORKSPACE_LOCAL,
+    WORKSPACE_CACHE,
+    WORKSPACE_SYSTEM,
+    KEYWORD_REMOTE,
+];
 
 /// Validate a `REMOTE` target name: start alnum, then alnum, `_`, or
 /// `-`, max 64 chars. Safe in CLI flags, log lines, tarball names, and
@@ -1482,7 +1488,7 @@ declare_commands! {
             - `SYSTEM`: full filesystem access. Scripts using it are not
               hermetic.
         "#},
-        args: &[ ArgSpec { name: "target", arg_type: ArgType::OneOf(&["SNAPSHOT", "LOCAL", "CACHE", "SYSTEM"]), description: "Target root", io: IoDirection::Write, index: 0, required: true, fallback_stream: None } ],
+        args: &[ ArgSpec { name: "target", arg_type: ArgType::OneOf(&[WORKSPACE_SNAPSHOT, WORKSPACE_LOCAL, WORKSPACE_CACHE, WORKSPACE_SYSTEM]), description: "Target root", io: IoDirection::Write, index: 0, required: true, fallback_stream: None } ],
         flags: &[ FlagSpec { name: "local", long: "--local", value_type: FlagValueType::Flag, required: false, description: "Use the project-local cache directory instead of the OS user cache (CACHE only)" } ],
         default_output: None,
         examples: &[ Example { name: "switch roots", fence_meta: None, code: indoc! {r#"
@@ -1513,17 +1519,17 @@ declare_commands! {
                 )
             })?;
             match target.as_str() {
-                "SNAPSHOT" | "LOCAL" | "SYSTEM" if local => Err(ParseError::from_diagnostic(
+                WORKSPACE_SNAPSHOT | WORKSPACE_LOCAL | WORKSPACE_SYSTEM if local => Err(ParseError::from_diagnostic(
                     ParseErrorKind::Validation {
                         command: KEYWORD_WORKSPACE.to_string(),
                     },
                     dsl_diag::workspace_local_needs_cache(),
                     &SpanContext::line_only(0),
                 )),
-                "SNAPSHOT" => Ok(StepKind::Workspace(WorkspaceTarget::Snapshot)),
-                "LOCAL" => Ok(StepKind::Workspace(WorkspaceTarget::Local)),
-                "CACHE" => Ok(StepKind::Workspace(WorkspaceTarget::Cache { local })),
-                "SYSTEM" => Ok(StepKind::Workspace(WorkspaceTarget::System)),
+                WORKSPACE_SNAPSHOT => Ok(StepKind::Workspace(WorkspaceTarget::Snapshot)),
+                WORKSPACE_LOCAL => Ok(StepKind::Workspace(WorkspaceTarget::Local)),
+                WORKSPACE_CACHE => Ok(StepKind::Workspace(WorkspaceTarget::Cache { local })),
+                WORKSPACE_SYSTEM => Ok(StepKind::Workspace(WorkspaceTarget::System)),
                 other => Err(ParseError::from_diagnostic(
                     ParseErrorKind::Validation {
                         command: KEYWORD_WORKSPACE.to_string(),
@@ -1816,10 +1822,10 @@ declare_commands! {
                 .iter()
                 .find(|(k, _)| k == "from_workspace")
                 .map(|(_, v)| match v.as_str() {
-                    "SNAPSHOT" => Ok(WorkspaceTarget::Snapshot),
-                    "LOCAL" => Ok(WorkspaceTarget::Local),
-                    "CACHE" => Ok(WorkspaceTarget::Cache { local: false }),
-                    "SYSTEM" => Ok(WorkspaceTarget::System),
+                    WORKSPACE_SNAPSHOT => Ok(WorkspaceTarget::Snapshot),
+                    WORKSPACE_LOCAL => Ok(WorkspaceTarget::Local),
+                    WORKSPACE_CACHE => Ok(WorkspaceTarget::Cache { local: false }),
+                    WORKSPACE_SYSTEM => Ok(WorkspaceTarget::System),
                     other => Err(ParseError::from_diagnostic(
                         ParseErrorKind::Validation {
                             command: KEYWORD_COPY.to_string(),
@@ -1947,10 +1953,10 @@ declare_commands! {
                 .iter()
                 .find(|(k, _)| k == "from_workspace")
                 .map(|(_, v)| match v.as_str() {
-                    "SNAPSHOT" => Ok(WorkspaceTarget::Snapshot),
-                    "LOCAL" => Ok(WorkspaceTarget::Local),
-                    "CACHE" => Ok(WorkspaceTarget::Cache { local: false }),
-                    "SYSTEM" => Ok(WorkspaceTarget::System),
+                    WORKSPACE_SNAPSHOT => Ok(WorkspaceTarget::Snapshot),
+                    WORKSPACE_LOCAL => Ok(WorkspaceTarget::Local),
+                    WORKSPACE_CACHE => Ok(WorkspaceTarget::Cache { local: false }),
+                    WORKSPACE_SYSTEM => Ok(WorkspaceTarget::System),
                     other => Err(ParseError::from_diagnostic(
                         ParseErrorKind::Validation {
                             command: KEYWORD_SYMLINK.to_string(),

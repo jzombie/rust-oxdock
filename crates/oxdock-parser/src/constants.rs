@@ -116,6 +116,20 @@ pub const KEYWORD_IMPORT: &str = "IMPORT";
 /// against top-level items and imports at lowering.
 pub const KEYWORD_EXPORT: &str = "EXPORT";
 
+/// Workspace root labels: the four `WORKSPACE` / `--from-workspace`
+/// target spellings. Single owner for the `WORKSPACE` lowering
+/// match, the `COPY` / `SYMLINK` workspace-source matches, the
+/// `OneOf` metadata, and `REMOTE_RESERVED_WORDS`, so a rename is
+/// one edit. (`REMOTE` itself stays a `KEYWORD_*`: it is a block
+/// keyword, not a root label.)
+pub const WORKSPACE_SNAPSHOT: &str = "SNAPSHOT";
+/// Workspace root label: the local workspace directory.
+pub const WORKSPACE_LOCAL: &str = "LOCAL";
+/// Workspace root label: the persistent per-project cache directory.
+pub const WORKSPACE_CACHE: &str = "CACHE";
+/// Workspace root label: full filesystem access (not hermetic).
+pub const WORKSPACE_SYSTEM: &str = "SYSTEM";
+
 /// Interpolation placeholder prefix (`__OXDOCK_INJECT_<n>__`): guard
 /// keys carrying this shape read as env keys.
 pub const INJECT_PREFIX: &str = "__OXDOCK_INJECT_";
