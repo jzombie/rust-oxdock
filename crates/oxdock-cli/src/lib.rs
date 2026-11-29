@@ -395,9 +395,9 @@ pub enum ScriptSource {
 /// URLs never resolve to workspace files: fail with the input intact
 /// instead of letting normalization mangle the scheme. Present fact
 /// about this argument, not a claim about imports.
-fn reject_url_script(text: &str) -> Result<()> {
+fn reject_url_script(text: &str) -> DiagnosticResult<()> {
     if text.contains("://") {
-        return Err(anyhow::Error::from(errors::script_not_local(text)));
+        return Err(errors::script_not_local(text));
     }
     Ok(())
 }
@@ -450,7 +450,7 @@ impl Options {
         // remainder stays verbatim. Bare empties stay intact here: only
         // pre-script positionals skip them.
         let drain_tail =
-            |parser: &mut lexopt::Parser, strip_leading: bool| -> Result<Vec<String>> {
+            |parser: &mut lexopt::Parser, strip_leading: bool| -> DiagnosticResult<Vec<String>> {
                 let mut raw = parser.raw_args().map_err(|e| errors::arg_lex_error(&e))?;
                 let Some(first_os) = raw.next() else {
                     return Ok(Vec::new());
@@ -645,10 +645,8 @@ impl Options {
 
 /// Option/positional text out of a lexopt value. Inputs arrive as
 /// `String`, so non-UTF8 is unreachable in practice; fail loudly anyway.
-fn value_string(value: std::ffi::OsString) -> Result<String> {
-    value
-        .into_string()
-        .map_err(|_| anyhow::Error::from(errors::arg_not_utf8()))
+fn value_string(value: std::ffi::OsString) -> DiagnosticResult<String> {
+    value.into_string().map_err(|_| errors::arg_not_utf8())
 }
 
 /// Human-readable CLI version, printed for `--version`/`-V`/`-v`.
@@ -843,24 +841,22 @@ fn report_ephemeral_publishes(flags: &EndpointFlags, registry: &Arc<EndpointRegi
 /// Without `net`, remote targets cannot exist: `--remote` is rejected
 /// at flag parse time; this covers programmatic `Options` carrying pairs.
 #[cfg(not(feature = "net"))]
-fn oxdock_net_plugin_stub_parse_remote(raw: &str) -> Result<(String, String)> {
+fn oxdock_net_plugin_stub_parse_remote(raw: &str) -> DiagnosticResult<(String, String)> {
     // Mirror the NET plugin's shape check without the dependency so the
     // flag stays diagnosed (not silently swallowed) in lean builds.
     match raw.split_once('=') {
         Some((target, command)) if !target.trim().is_empty() && !command.trim().is_empty() => {
             Ok((target.trim().to_string(), command.to_string()))
         }
-        _ => Err(anyhow::Error::from(errors::remote_requires_shape(raw))),
+        _ => Err(errors::remote_requires_shape(raw)),
     }
 }
 
 /// Without `net`, remote targets cannot exist.
 #[cfg(not(feature = "net"))]
-fn check_no_net_remotes(remotes: &[(String, String)]) -> Result<()> {
+fn check_no_net_remotes(remotes: &[(String, String)]) -> DiagnosticResult<()> {
     if !remotes.is_empty() {
-        return Err(anyhow::Error::from(errors::feature_required(
-            "--remote", "net",
-        )));
+        return Err(errors::feature_required("--remote", "net"));
     }
     Ok(())
 }
@@ -869,12 +865,9 @@ fn check_no_net_remotes(remotes: &[(String, String)]) -> Result<()> {
 /// rejected (parse time already bails; this covers programmatic `Options`),
 /// while `--offline` or no flags proceed socketless.
 #[cfg(not(feature = "net"))]
-fn check_no_net_endpoints(flags: &EndpointFlags) -> Result<()> {
+fn check_no_net_endpoints(flags: &EndpointFlags) -> DiagnosticResult<()> {
     if !flags.listens.is_empty() || !flags.publishes.is_empty() {
-        return Err(anyhow::Error::from(errors::feature_required(
-            "--listen/-p",
-            "net",
-        )));
+        return Err(errors::feature_required("--listen/-p", "net"));
     }
     Ok(())
 }

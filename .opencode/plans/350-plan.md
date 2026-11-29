@@ -2774,3 +2774,33 @@ Batches stay file-sized with the standard per-bulk gates.
   --all-targets` zero warnings, `rustfmt --edition 2024
   --check` clean on both touched files (`endpoints.rs`,
   `lib.rs`).
+
+- CLI carrier flip part 2: parse-leaf validators
+  (2026-11-29, leaves before `Options::parse` so the
+  `bail!(usage/version)` help/version sites and the
+  `run()` string-match rework stay untouched for their
+  own D-item bulk). `value_string`, `reject_url_script`,
+  `oxdock_net_plugin_stub_parse_remote`,
+  `check_no_net_remotes`, `check_no_net_endpoints`
+  (`lib.rs`) plus the `drain_tail` closure inside
+  `Options::parse` flipped to `DiagnosticResult`; all 5
+  `anyhow::Error::from` envelopes at these sites
+  deleted (direct tail returns / native `?`).
+  `Options::parse` itself stays `anyhow::Result`
+  interim carrier: its `parser.next()?` lexopt plumbing
+  still rides blanket `From`, and the two `bail!`
+  help/version sites need keyed owners first. Anyhow
+  parents hold via blanket `From` with zero caller
+  changes (`?` sites untouched, lean tests keep
+  `downcast_ref` since the carrier is still anyhow).
+  Follow-up: `Options::parse` flip + help/version keyed
+  owners + `run()` match rework, then run layer
+  (`run`, `execute*`, `maybe_reexec`, `run_shell`,
+  `run_script`) + `serve_mcp` lift decision, then
+  public callers. Gates: `cargo test -p oxdock-cli`
+  green (50 + 12), `cargo test -p oxdock-cli
+  --no-default-features` green (44 + 12),
+  `cargo clippy -p oxdock-cli --all-targets` zero
+  warnings, `rustfmt --edition 2024 --check` clean on
+  `lib.rs`, `cargo check -p oxdock-cli
+  --no-default-features --all-targets` clean.
