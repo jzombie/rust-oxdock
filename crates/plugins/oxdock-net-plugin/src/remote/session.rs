@@ -103,7 +103,8 @@ impl RemoteRunner for StdioSession {
         full_args.push("--remote-serve");
         let (client, transport) =
             spawn_transport(program, &full_args, &request.envs).map_err(|err| {
-                anyhow::Error::new(net_diag::remote_transport_spawn_failed_outer(&err))
+                let inner = net_diag::from_anyhow(err);
+                anyhow::Error::new(net_diag::remote_transport_spawn_failed_outer(&inner))
             })?;
         let session = MuxioSession::new(client, &request, transport)?;
         session.run(request, fs, &self.config)
@@ -244,23 +245,20 @@ impl MuxioSession {
                 .call_rpc_streaming(request, DynamicChannelType::Unbounded),
         )
         .map_err(|err| {
-            anyhow::Error::new(net_diag::remote_streaming_call_failed(
-                &anyhow::Error::from(err),
-            ))
+            let inner = net_diag::from_anyhow(err.into());
+            anyhow::Error::new(net_diag::remote_streaming_call_failed(&inner))
         })?;
         write_all(&mut encoder, payload)?;
         encoder.end_stream().map_err(|err| {
-            anyhow::Error::new(net_diag::remote_end_stream_failed(&anyhow::Error::from(
-                err,
-            )))
+            let inner = net_diag::from_anyhow(err.into());
+            anyhow::Error::new(net_diag::remote_end_stream_failed(&inner))
         })?;
         let mut items = Vec::new();
         let mut receiver = receiver;
         while let Some(item) = futures_executor::block_on(receiver.next()) {
             items.push(item.map_err(|err| {
-                anyhow::Error::new(net_diag::remote_response_item_failed(&anyhow::Error::from(
-                    err,
-                )))
+                let inner = net_diag::from_anyhow(err.into());
+                anyhow::Error::new(net_diag::remote_response_item_failed(&inner))
             })?);
         }
         Ok(items)
@@ -280,9 +278,8 @@ impl MuxioSession {
                 .call_rpc_streaming(request, DynamicChannelType::Unbounded),
         )
         .map_err(|err| {
-            anyhow::Error::new(net_diag::remote_streaming_call_failed(
-                &anyhow::Error::from(err),
-            ))
+            let inner = net_diag::from_anyhow(err.into());
+            anyhow::Error::new(net_diag::remote_streaming_call_failed(&inner))
         })?;
         Ok((Arc::new(Mutex::new(encoder)), receiver))
     }
@@ -429,7 +426,7 @@ impl MuxioSession {
             let len = fs.metadata(host_path).map(|m| m.len()).map_err(|err| {
                 anyhow::Error::new(net_diag::remote_fetch_source_unreadable(
                     &host_path.display(),
-                    &anyhow::Error::from(err),
+                    &err,
                 ))
             })?;
             entries.push((
@@ -569,9 +566,8 @@ impl MuxioSession {
                     .unwrap_or_else(|poison| poison.into_inner())
                     .end_stream()
                     .map_err(|err| {
-                        anyhow::Error::new(net_diag::remote_stdin_end_failed(&anyhow::Error::from(
-                            err,
-                        )))
+                        let inner = net_diag::from_anyhow(err.into());
+                        anyhow::Error::new(net_diag::remote_stdin_end_failed(&inner))
                     })?;
             }
         }
@@ -590,9 +586,8 @@ impl MuxioSession {
             match next {
                 Some(Ok(item)) => self.on_response_item(&item)?,
                 Some(Err(err)) => {
-                    return Err(anyhow::Error::new(net_diag::remote_response_failed(
-                        &anyhow::Error::new(err),
-                    )));
+                    let inner = net_diag::from_anyhow(err.into());
+                    return Err(anyhow::Error::new(net_diag::remote_response_failed(&inner)));
                 }
                 None => {
                     return self.finish_exec(request, fs, result_scratch);
@@ -727,9 +722,7 @@ struct TransferScratch {
 impl TransferScratch {
     fn new() -> Result<Self> {
         let tempdir = GuardedPath::tempdir().map_err(|err| {
-            anyhow::Error::new(net_diag::remote_transfer_scratch_tempdir_failed(
-                &anyhow::Error::from(err),
-            ))
+            anyhow::Error::new(net_diag::remote_transfer_scratch_tempdir_failed(&err))
         })?;
         let root = tempdir.as_guarded_path().clone();
         let resolver = PathResolver::new(root.root(), root.root())?;
@@ -774,14 +767,12 @@ fn next_spill_id() -> u64 {
 /// takes everything and `flush` pushes the remainder as a final frame.
 fn write_all(encoder: &mut Encoder, bytes: &[u8]) -> Result<()> {
     encoder.write_bytes(bytes).map_err(|err| {
-        anyhow::Error::new(net_diag::remote_stream_write_failed(&anyhow::Error::from(
-            err,
-        )))
+        let inner = net_diag::from_anyhow(err.into());
+        anyhow::Error::new(net_diag::remote_stream_write_failed(&inner))
     })?;
     encoder.flush().map_err(|err| {
-        anyhow::Error::new(net_diag::remote_stream_flush_failed(&anyhow::Error::from(
-            err,
-        )))
+        let inner = net_diag::from_anyhow(err.into());
+        anyhow::Error::new(net_diag::remote_stream_flush_failed(&inner))
     })?;
     Ok(())
 }

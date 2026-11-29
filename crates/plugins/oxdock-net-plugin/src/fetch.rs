@@ -144,10 +144,8 @@ pub fn fetch_text_with_options(
         let response = match request.call() {
             Ok(response) => response,
             Err(err) => {
-                return Err(net_diag::fetch_request_failed(
-                    &current_url,
-                    &anyhow::Error::from(err),
-                ));
+                let inner = net_diag::from_anyhow(err.into());
+                return Err(net_diag::fetch_request_failed(&current_url, &inner));
             }
         };
         let status = response.status().as_u16();
@@ -160,7 +158,8 @@ pub fn fetch_text_with_options(
                 .get("location")
                 .ok_or_else(|| net_diag::fetch_redirect_missing_location(&current_url))?;
             let location = location.to_str().map_err(|err| {
-                net_diag::fetch_redirect_location_not_ascii(&current_url, &anyhow::Error::new(err))
+                let inner = net_diag::from_anyhow(err.into());
+                net_diag::fetch_redirect_location_not_ascii(&current_url, &inner)
             })?;
             current_url = location.to_string();
             redirects += 1;
@@ -177,7 +176,8 @@ pub fn fetch_text_with_options(
             .lossy_utf8(false)
             .read_to_string()
             .map_err(|err| {
-                net_diag::fetch_request_failed(&current_url, &anyhow::Error::from(err))
+                let inner = net_diag::from_anyhow(err.into());
+                net_diag::fetch_request_failed(&current_url, &inner)
             })?;
         return Ok(body);
     }

@@ -2075,4 +2075,48 @@ Batches stay file-sized with the standard per-bulk gates.
   (93 targets, all `test result: ok`, zero failures),
   `cargo clippy --workspace --all-targets` clean (zero
   warnings), `rustfmt --edition 2024 --check` clean on
+  all 3 touched files (C4f ssh).
+
+- C4g (2026-11-29): net ctor flip (seventh C4 bulk). All
+  12 `oxdock-net-plugin/src/diagnostics.rs` ctors
+  (`fetch_request_failed`,
+  `fetch_redirect_location_not_ascii`,
+  `remote_transport_spawn_failed_outer`,
+  `remote_streaming_call_failed`, `remote_end_stream_failed`,
+  `remote_response_item_failed`, `remote_stdin_end_failed`,
+  `remote_response_failed`,
+  `remote_fetch_source_unreadable`,
+  `remote_transfer_scratch_tempdir_failed`,
+  `remote_stream_write_failed`, `remote_stream_flush_failed`)
+  `reason: &anyhow::Error` to `&Diagnostic` via leaf
+  `flatten_chain`; all 12 prefixed inlining wrappers stay
+  sourceless with `flatten_chain` text (byte-identical to
+  the old `{reason:#}` flattening). New
+  `operation_failed`/`operation_failed_fallback` owners
+  (`net.operation.failed`, mirroring build/mcp/pty) plus
+  `from_anyhow` chain-walk reclaim lift with
+  transport-echo skip (same shape as C4a-C4f).
+  `fetch.rs`: 3 foreign (ureq/header-decode) sites to
+  lift-then-wrap. `remote/session.rs`: 9 foreign
+  (muxio/spawn-transport) sites to lift-then-wrap
+  (including the double-prefix
+  `remote_transport_spawn_failed_outer`, whose inner is
+  the reclaimed keyed `remote_transport_spawn_failed`);
+  2 already-keyed `oxdock-fs` sites (`fs.metadata`,
+  `GuardedPath::tempdir`) to native `&e` unwraps (drops
+  the `anyhow::Error::from` double-transport). No
+  signature changes: the B3 TransferStage redesign stays
+  untouched, so `remote/session.rs` retains its 11
+  `anyhow::Error::new(...)` transport wrappers around the
+  flipped ctors (lifting already-keyed payloads is
+  chain-transparent, so no key or text is lost); they
+  convert when B3 flips the session surface to
+  `DiagnosticResult`. Zero `&anyhow::Error` params across
+  net prod (no new `bail!`, no new `.context`/`.with_context`;
+  `Error::new` remains only as the B3-pending session
+  transport plus `mod tests` fixtures). Gates: `cargo test -p oxdock-net-plugin` green
+  (38 + 38 passed), full `cargo test --workspace` green
+  (93 targets, all `test result: ok`, zero failures),
+  `cargo clippy --workspace --all-targets` clean (zero
+  warnings), `rustfmt --edition 2024 --check` clean on
   all 3 touched files.
