@@ -2880,3 +2880,52 @@ Batches stay file-sized with the standard per-bulk gates.
   lint fixed by returning the native call directly),
   `rustfmt --edition 2024 --check` clean on `lib.rs`,
   `cargo check --workspace --all-targets` clean.
+
+- CLI carrier flip part 5: public run layer + `serve_mcp` +
+  `init_handler` + binary (2026-11-29, closes the public
+  CLI surface). `run`, `execute`, `execute_with_result`
+  to `DiagnosticResult` (9 `anyhow::Error::from`
+  envelopes deleted: run fallthrough, remote/mcp gates,
+  shell-unsupported, plus the `Ok(...?)` bridge in
+  `execute` dropped for a direct tail return; `serve::serve()` rides the new
+  `errors::from_anyhow` reclaim lift); `process_exit_code`
+  takes `&Diagnostic` via `exit_code_of_diag`
+  (last `&anyhow::Error` walker in CLI gone).
+  `serve_mcp` (`mcp.rs`) to `DiagnosticResult` (2
+  envelopes deleted, `Ok(...?)` tail simplified to a
+  direct return; 11 envelopes combined with `lib.rs`). `init_handler` goes native instead of a
+  boundary lift: `from_built` to `DiagnosticResult`,
+  infallible `from_parts` to direct `Self` return
+  (`new` keeps its anyhow signature, body simplified) —
+  zero new owners in oxdock-mcp since `build_inner`,
+  `reject_reserved_metas`, `build_tool_table` were
+  already native. New CLI lift owner `errors::from_anyhow`
+  (mirrors `mcp_diag::from_anyhow`: reclaim-or-fallback,
+  outer frames via `with_contexts`, transport echoes
+  skipped) + `operation_failed_fallback`
+  (`cli.operation_failed`), both registered in the
+  key-uniqueness table; `#[cfg_attr(not(net),
+  allow(dead_code))]` since the only call site
+  (`serve()`) is net-gated. Binary renders via
+  `flatten_chain` (chain-preserving; `{err:#}` on
+  `Diagnostic` would print one layer only) with
+  `Diagnostic`/`DiagnosticResult`/`flatten_chain`
+  re-exported through `oxdock-cli` and the `oxdock`
+  facade (no manifest changes). Tests: exit-code test
+  rebuilt on `with_source`-chained `ExitRequest` +
+  `with_contexts` frames (inherent-method `.context`s
+  on anyhow values were already import-free, so the
+  `use anyhow::Context` removal stood); 2 lean
+  `downcast_ref` sites read `.key()` directly; mcp
+  `session.rs` untouched (only `.is_err()`/`.expect()`/
+  message pins, all behavior-identical). Gates: full
+  `cargo test --workspace` green (zero failures; the two
+  `--invalid-oxdock-flag-xyz` lines remain expected
+  fixture stderr), `cargo test -p oxdock-cli
+  --no-default-features` green (44 + 12),
+  `cargo clippy --workspace --all-targets` zero warnings,
+  `rustfmt --edition 2024 --check` clean on all 7 touched
+  files, `cargo check -p oxdock-cli --no-default-features
+  --all-targets` + `cargo check -p oxdock --no-default-features`
+  clean (one pre-existing manifest-only `muxio` warning,
+  no `Cargo.toml` touched).

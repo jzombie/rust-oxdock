@@ -1,5 +1,4 @@
-use anyhow::Result;
-use oxdock_diagnostics::DiagnosticResult;
+pub use oxdock_diagnostics::{Diagnostic, DiagnosticResult, flatten_chain};
 use oxdock_fs::{
     GuardedPath, LazyGuardedTempDir, PathResolver, WorkspaceFs, discover_workspace_root,
     env as oxdock_env, init_temp_gc,
@@ -298,7 +297,7 @@ fn print_dry_run(
     Ok(())
 }
 
-pub fn run() -> Result<()> {
+pub fn run() -> DiagnosticResult<()> {
     init_temp_gc();
     let workspace_root = discover_workspace_root().map_err(|e| errors::guard_workspace_root(&e))?;
 
@@ -317,7 +316,7 @@ pub fn run() -> Result<()> {
             print!("{err}");
             return Ok(());
         }
-        Err(err) => return Err(anyhow::Error::from(err)),
+        Err(err) => return Err(err),
     };
     // Guest serve mode short-circuits everything: no script, no snapshot,
     // no shell. Binary stdio contract enforced inside.
@@ -328,16 +327,13 @@ pub fn run() -> Result<()> {
             || !matches!(opts.script, ScriptSource::Stdin)
             || !opts.script_args.is_empty()
         {
-            return Err(anyhow::Error::from(errors::remote_serve_runs_alone()));
+            return Err(errors::remote_serve_runs_alone());
         }
-        return serve::serve();
+        return serve::serve().map_err(errors::from_anyhow);
     }
     #[cfg(not(feature = "net"))]
     if opts.remote_serve {
-        return Err(anyhow::Error::from(errors::feature_required(
-            "--remote-serve",
-            "net",
-        )));
+        return Err(errors::feature_required("--remote-serve", "net"));
     }
     // MCP tool hosting owns stdio like the guest serve loop: no script
     // execution past init, no shell, no remote serve alongside it.
@@ -345,32 +341,26 @@ pub fn run() -> Result<()> {
         #[cfg(feature = "mcp")]
         {
             if opts.shell || opts.remote_serve || !opts.remotes.is_empty() {
-                return Err(anyhow::Error::from(errors::mcp_runs_alone(&[
+                return Err(errors::mcp_runs_alone(&[
                     "--shell",
                     "--remote-serve",
                     "--remote",
-                ])));
+                ]));
             }
             if !opts.endpoints.listens.is_empty() || !opts.endpoints.publishes.is_empty() {
-                return Err(anyhow::Error::from(errors::mcp_runs_alone(&[
-                    "--listen/-p",
-                ])));
+                return Err(errors::mcp_runs_alone(&["--listen/-p"]));
             }
             if opts.dry_run {
-                return Err(anyhow::Error::from(errors::mcp_runs_alone(&["--dry-run"])));
+                return Err(errors::mcp_runs_alone(&["--dry-run"]));
             }
             if !opts.script_args.is_empty() {
-                return Err(anyhow::Error::from(errors::mcp_runs_alone(&[
-                    "script args",
-                ])));
+                return Err(errors::mcp_runs_alone(&["script args"]));
             }
             return mcp::serve_mcp(opts, workspace_root);
         }
         #[cfg(not(feature = "mcp"))]
         {
-            return Err(anyhow::Error::from(errors::feature_required(
-                "--mcp", "mcp",
-            )));
+            return Err(errors::feature_required("--mcp", "mcp"));
         }
     }
     execute(opts, workspace_root)
@@ -379,8 +369,8 @@ pub fn run() -> Result<()> {
 /// Process exit status for a failed CLI run: relays an `EXIT` code (host
 /// or guest-relayed) clamped to the portable 0..=255 range, 1 for every
 /// other failure.
-pub fn process_exit_code(err: &anyhow::Error) -> i32 {
-    exit_code_of(err)
+pub fn process_exit_code(err: &Diagnostic) -> i32 {
+    exit_code_of_diag(err)
         .map(|code| code.clamp(0, 255) as i32)
         .unwrap_or(1)
 }
@@ -642,14 +632,9 @@ pub fn version() -> String {
     format!("oxdock {}", env!("CARGO_PKG_VERSION"))
 }
 
-pub fn execute(opts: Options, workspace_root: GuardedPath) -> Result<()> {
+pub fn execute(opts: Options, workspace_root: GuardedPath) -> DiagnosticResult<()> {
     init_temp_gc();
-    Ok(execute_with_shell_runner(
-        opts,
-        workspace_root,
-        run_shell,
-        true,
-    )?)
+    execute_with_shell_runner(opts, workspace_root, run_shell, true)
 }
 
 /// Output of a script execution (issue #131).
@@ -685,9 +670,12 @@ impl ExecutionResult {
     }
 }
 
-pub fn execute_with_result(opts: Options, workspace_root: GuardedPath) -> Result<ExecutionResult> {
+pub fn execute_with_result(
+    opts: Options,
+    workspace_root: GuardedPath,
+) -> DiagnosticResult<ExecutionResult> {
     if opts.shell {
-        return Err(anyhow::Error::from(errors::shell_unsupported_in_result()));
+        return Err(errors::shell_unsupported_in_result());
     }
 
     // Read + parse BEFORE any tempdir exists so LOCAL-only scripts never
@@ -1152,6 +1140,7 @@ fn run_shell(cwd: &GuardedPath, workspace_root: &GuardedPath) -> DiagnosticResul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Result;
     use indoc::indoc;
     use oxdock_fs::PathResolver;
     use std::cell::{Cell, RefCell};
@@ -2138,10 +2127,7 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.to_string().contains("SSH"), "{err}");
-        let diag = err
-            .downcast_ref::<oxdock_diagnostics::Diagnostic>()
-            .expect("CLI errors stay typed");
-        assert_eq!(diag.key(), "cli.module_unlinked", "{diag}");
+        assert_eq!(err.key(), "cli.module_unlinked", "{err}");
         Ok(())
     }
 
@@ -2209,10 +2195,7 @@ mod tests {
         };
         assert!(err.to_string().contains("NET"), "{err}");
         // Known-but-unlinked: the failure names the module and the key.
-        let diag = err
-            .downcast_ref::<oxdock_diagnostics::Diagnostic>()
-            .expect("CLI errors stay typed");
-        assert_eq!(diag.key(), "cli.module_unlinked", "{diag}");
+        assert_eq!(err.key(), "cli.module_unlinked", "{err}");
         Ok(())
     }
 
@@ -2256,25 +2239,49 @@ mod tests {
 
     #[test]
     fn process_exit_code_relays_exit_requests() {
-        let exit = anyhow::Error::new(ExitRequest::new(3));
+        use std::sync::Arc as StdArc;
+        let exit = oxdock_diagnostics::Diagnostic::new(
+            "t.exit",
+            "exit 3".to_string(),
+            oxdock_diagnostics::Diagnostic::make_fields(&[]),
+        )
+        .with_source(StdArc::new(ExitRequest::new(3)));
         assert_eq!(process_exit_code(&exit), 3);
-        let relayed =
-            anyhow::Error::new(ExitRequest::new(3)).context("REMOTE 'prod' exited with code 3");
+        let relayed = oxdock_diagnostics::Diagnostic::new(
+            "t.exit",
+            "exit 3".to_string(),
+            oxdock_diagnostics::Diagnostic::make_fields(&[]),
+        )
+        .with_source(StdArc::new(ExitRequest::new(3)))
+        .with_contexts(vec!["REMOTE 'prod' exited with code 3".to_string()]);
         assert_eq!(process_exit_code(&relayed), 3);
-        let keyed = anyhow::Error::new(oxdock_core::exec::diagnostics::eval_exit_requested(3));
+        let keyed = oxdock_core::exec::diagnostics::eval_exit_requested(3);
         assert_eq!(process_exit_code(&keyed), 3);
-        let keyed_wrapped =
-            anyhow::Error::new(oxdock_core::exec::diagnostics::eval_exit_requested(3))
-                .context("step 1");
+        let keyed_wrapped = oxdock_core::exec::diagnostics::eval_exit_requested(3)
+            .with_contexts(vec!["step 1".to_string()]);
         assert_eq!(process_exit_code(&keyed_wrapped), 3);
-        assert_eq!(process_exit_code(&anyhow::anyhow!("boom")), 1);
+        assert_eq!(process_exit_code(&errors::shell_needs_tty()), 1);
         assert_eq!(
-            process_exit_code(&anyhow::Error::new(ExitRequest::new(300))),
+            process_exit_code(
+                &oxdock_diagnostics::Diagnostic::new(
+                    "t.exit",
+                    "exit 300".to_string(),
+                    oxdock_diagnostics::Diagnostic::make_fields(&[]),
+                )
+                .with_source(StdArc::new(ExitRequest::new(300)))
+            ),
             255,
             "codes clamp to the portable range"
         );
         assert_eq!(
-            process_exit_code(&anyhow::Error::new(ExitRequest::new(-1))),
+            process_exit_code(
+                &oxdock_diagnostics::Diagnostic::new(
+                    "t.exit",
+                    "exit -1".to_string(),
+                    oxdock_diagnostics::Diagnostic::make_fields(&[]),
+                )
+                .with_source(StdArc::new(ExitRequest::new(-1)))
+            ),
             0,
             "negative codes clamp to zero"
         );

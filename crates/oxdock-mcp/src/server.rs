@@ -115,17 +115,23 @@ impl OxDockHandler {
     ) -> Result<Self> {
         reject_reserved_metas(&metas)?;
         let tools = build_tool_table(metas, docs)?;
-        Self::from_parts(session, tools, Vec::new(), None, StatusState::initial(""))
+        Ok(Self::from_parts(
+            session,
+            tools,
+            Vec::new(),
+            None,
+            StatusState::initial(""),
+        ))
     }
 
-    pub(crate) fn from_built(built: BuiltInner, script_text: &str) -> Result<Self> {
-        Self::from_parts(
+    pub(crate) fn from_built(built: BuiltInner, script_text: &str) -> DiagnosticResult<Self> {
+        Ok(Self::from_parts(
             built.session,
             built.tools,
             vec![built.hold],
             None,
             StatusState::initial(script_text),
-        )
+        ))
     }
 
     fn from_parts(
@@ -134,10 +140,10 @@ impl OxDockHandler {
         holds: Vec<Arc<LazyGuardedTempDir>>,
         watch: Option<WatchConfig>,
         status: StatusState,
-    ) -> Result<Self> {
+    ) -> Self {
         let mut tools = tools;
         tools.push(status_tool());
-        Ok(Self {
+        Self {
             inner: Arc::new(Mutex::new(HandlerInner {
                 session,
                 tools,
@@ -146,7 +152,7 @@ impl OxDockHandler {
             })),
             watch,
             script_path: None,
-        })
+        }
     }
 
     /// Attach file watching. The next `serve_stdio` spawns the poll task.

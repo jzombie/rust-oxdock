@@ -18,7 +18,6 @@ pub use tools::{
     wrap_structured,
 };
 
-use anyhow::Result;
 use oxdock_diagnostics::DiagnosticResult;
 
 use crate::diagnostics as mcp_diag;
@@ -46,7 +45,7 @@ pub const WATCH_POLL_MS: u64 = 500;
 /// `EXPORT`, and build the rmcp handler. Fails fast on opaque types.
 /// Assembly rides the same `build_inner` sequence as
 /// hot reload, so startup and reload cannot drift apart.
-pub fn init_handler(config: McpServerConfig) -> Result<OxDockHandler> {
+pub fn init_handler(config: McpServerConfig) -> DiagnosticResult<OxDockHandler> {
     let built = OxDockHandler::build_inner(
         &config.script,
         config.modules.clone(),

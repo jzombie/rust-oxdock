@@ -102,6 +102,53 @@ pub fn version_requested() -> Diagnostic {
     )
 }
 
+/// Reclaim an already-keyed diagnostic from an `anyhow` failure,
+/// wrapping anything else as a generic CLI-operation failure.
+/// Single owner for the CLI-surface mapping so the interim-anyhow
+/// `serve()` boundary preserves keys instead of restating the
+/// downcast. Outer `.context(...)` frames above the keyed payload
+/// replay natively via `with_contexts`, so no chain text is lost at
+/// the flip boundary; transport echoes
+/// (`anyhow::Error::from(diag)`) restating the reclaimed message
+/// verbatim are skipped instead of printed twice.
+///
+/// Only exercised with `net` (the interim-anyhow `serve()` guest
+/// loop is net-gated); lean builds keep the owner compiled but
+/// uncalled.
+#[cfg_attr(not(feature = "net"), allow(dead_code))]
+pub fn from_anyhow(err: anyhow::Error) -> Diagnostic {
+    if let Some(found) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<Diagnostic>())
+        .cloned()
+    {
+        let mut outer_frames: Vec<String> = Vec::new();
+        for cause in err.chain() {
+            if cause.downcast_ref::<Diagnostic>().is_some() {
+                break;
+            }
+            if cause.to_string() != found.message() {
+                outer_frames.push(cause.to_string());
+            }
+        }
+        return found.with_contexts(outer_frames);
+    }
+    operation_failed_fallback(&format!("{err:#}"))
+}
+
+/// Unkeyed CLI-operation fallback. Takes the pre-rendered anyhow
+/// chain text verbatim; rendering lives here. Single owner for the
+/// `from_anyhow` fallback so the anyhow-to-Diagnostic direction
+/// keeps one keyed home.
+#[cfg_attr(not(feature = "net"), allow(dead_code))]
+pub fn operation_failed_fallback(reason_text: &str) -> Diagnostic {
+    Diagnostic::new(
+        "cli.operation_failed",
+        reason_text.to_string(),
+        Diagnostic::make_fields(&[("reason", reason_text)]),
+    )
+}
+
 /// A flag needing a Cargo feature this build lacks. Takes the flag and
 /// the feature that would provide it; both ride as structured fields.
 pub fn feature_required(flag: &str, feature: &str) -> Diagnostic {
@@ -1064,6 +1111,10 @@ mod tests {
             (
                 "cli.version_requested",
                 anyhow::Error::from(version_requested()),
+            ),
+            (
+                "cli.operation_failed",
+                anyhow::Error::from(operation_failed_fallback("boom")),
             ),
         ];
         let mut seen = std::collections::HashSet::new();
