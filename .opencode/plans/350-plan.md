@@ -221,12 +221,14 @@ lossless lift -> remove dep -> gates; `&anyhow::Error` ctor params
 do NOT count as closure)
 
 - [x] `oxdock-diagnostics` (anyhow dev-only already)
-- [ ] `oxdock-pty` (REOPENED: 4 `&anyhow::Error`
-      ctor params over portable-pty third-party failures are
-      non-compliant construction sites; replace with typed-source
-      ctors or a `from_anyhow`-style lossless lift, same shape
-      as A5/B6; dep drops only when zero `anyhow::` paths remain
-      in src)
+- [x] `oxdock-pty` (CLOSED 2026-11-29: verified lift-only;
+      zero `&anyhow::Error` ctor params in src; production is
+      4 `from_anyhow` lifts in `run.rs` (the requested
+      lossless-lift shape) plus the `from_anyhow` owner;
+      remaining `anyhow::` paths are the lift signature
+      itself plus test-only `anyhow!`/`Error::new` fallback
+      pins; dep retained for the portable-pty foreign
+      boundary, same basis as the prior retention note)
 - [ ] `oxdock-process` (REOPENED: B2 flipped the trait but
       `from_anyhow` owners stay while `&anyhow::Error` ctor
       params/bridges, the external `expand.rs`
@@ -235,19 +237,28 @@ do NOT count as closure)
       lossless lift; dep drops only at zero `anyhow::` paths)
 - [x] `oxdock-pipe` (zero `anyhow` paths in src, no dep;
       trivially clean)
-- [ ] `oxdock-build` (REOPENED: `build.*` ctors in
-      `diagnostics.rs:26-241` take `reason: &anyhow::Error`
-      (18 sites); replace with typed-source ctors or
-      `from_anyhow`-style lossless lifts once `embed`
-      converts per D; dep drops only at zero `anyhow::`
-      paths)
-- [ ] `oxdock-utils` (REOPENED: `pack_failed` /
-      `unpack_failed` take `&anyhow::Error`, `tar.rs` uses
-      `anyhow::Error::new(e)` ctor-arg adapters plus the
-      `apply` `anyhow::Result` callback boundary; replace
-      ctors with typed sources or `from_anyhow`-style lifts,
-      lift the callback losslessly; dep drops only at zero
-      `anyhow::` construction sites)
+- [ ] `oxdock-build` (REOPENED 2026-11-29: zero `&anyhow::Error`
+      params, but 2 concrete-type `from_anyhow` lifts remain
+      in `assets.rs` with no `anyhow`-returning foreign
+      boundary behind them: `assets.rs:237` erases concrete
+      `syn::Error` from `oxdock_embed::emit_embed_module`
+      (`syn::Result`) through `anyhow`, and `assets.rs:659`
+      erases concrete `std::io::Error` from
+      `DirEntry::file_type` (`io::Result`) through `anyhow`.
+      Remaining scope: add typed-source ctors taking
+      `&syn::Error` / `&std::io::Error`, switch both call
+      sites, delete `from_anyhow`, drop the `anyhow`
+      production dep; `embed` conversion already covers
+      `gather_assets`, this is the `emit` + `file_type`
+      remainder)
+- [x] `oxdock-utils` (CLOSED 2026-11-29: verified lift-only;
+      `pack_failed`/`unpack_failed` take `&Diagnostic`;
+      zero `anyhow::Error::new`/`bail!` in `tar.rs`
+      production; production is `pack_from_anyhow`/
+      `from_anyhow` lifts plus the `apply`
+      `anyhow::Result` callback boundary (sanctioned B6);
+      remaining `anyhow::` paths are the lift signatures
+      plus test-only `anyhow!` fallback pins)
 - [ ] Interim carriers, NOT permanent (anyhow survives ONLY as
       the transport type with a keyed owner on at least one
       side; every crate below must reach zero `anyhow::`
@@ -296,12 +307,13 @@ prior "permanent / accept-as-is / won't-fix" closes are revoked.
       `DiagnosticResult` with keyed `embed.gather.*` ctors, zero
       `anyhow` paths, dep dropped; build caller verbatim, see
       log)
-- [ ] `PumpDownstreamClosed` sentinel + pump thread fns
-      (REOPENED: sentinel becomes a keyed `Diagnostic`
-      (`std_pump_*` family); thread fns return
-      `DiagnosticResult` or lift losslessly at the spawn
-      boundary; no `anyhow::Error::new` sentinel, no downcast
-      guards)
+- [x] `PumpDownstreamClosed` sentinel + pump thread fns
+      (CLOSED 2026-11-29: keyed `std_pump_downstream_closed`
+      ctor + `KEY_STD_PUMP_DOWNSTREAM_CLOSED` const; 9
+      `TextPumpState` fns to `DiagnosticResult`; sentinel
+      struct + `Display`/`Error` impls deleted; zero
+      `anyhow::Error::new` sentinel, guards are key
+      comparisons; see log)
 - [x] `eval_int_arg_resolve` + `std_pipe_{read,create}_failed`
       (CLOSED 2026-11-29 as D2: ctors already typed-source
       `&Diagnostic`, call sites verbatim, zero adapters, see
@@ -2982,3 +2994,35 @@ Batches stay file-sized with the standard per-bulk gates.
   warnings, `rustfmt --edition 2024 --check` clean on
   both files, full `cargo test --workspace` green (zero
   failures).
+
+- C/D verify-and-close bulk (2026-11-29, no production
+  code change): closed 3 stale bullets after grep
+  verification. D pump-thread item boxed `[x]` (work
+  landed in the prior bulk; zero `PumpDownstreamClosed`
+  paths remain in `oxdock-core/src`). C `oxdock-pty`
+  boxed `[x]` (zero `&anyhow` params; production is 4
+  `from_anyhow` lifts in `run.rs` plus the owner; dep
+  retained for the portable-pty foreign boundary). C
+  `oxdock-build` kept OPEN (reopened 2026-11-29): the 2
+  `from_anyhow` lifts in `assets.rs` erase concrete types
+  (`assets.rs:237` `syn::Error` from
+  `oxdock_embed::emit_embed_module`, `assets.rs:659`
+  `std::io::Error` from `DirEntry::file_type`) with no
+  `anyhow`-returning foreign boundary behind them, so
+  the crate is not closable lift-only; remainder is 2
+  typed-source ctors + `from_anyhow` deletion + `anyhow`
+  dep drop, own bulk).
+  C `oxdock-utils` boxed `[x]` (`pack_failed`/
+  `unpack_failed` take `&Diagnostic`; zero
+  `Error::new`/`bail!` in `tar.rs` production;
+  `apply` callback stays `anyhow::Result` per
+  sanctioned B6). Remaining `anyhow::` paths in the two
+  closed crates are lift signatures plus test-only
+  `anyhow!`/`Error::new`/`Result` fallback pins.
+  Gates: `grep -rn &anyhow` zero hits in
+  `oxdock-pty/src`, `oxdock-utils/src`,
+  `oxdock-build/src`, `sys/oxdock-process/src`,
+  `sys/oxdock-fs/src`; `grep Error::new/bail!` zero
+  hits in `utils/tar.rs` production;
+  `cargo test -p oxdock-pty -p oxdock-utils -p oxdock-build`
+  green, `cargo test -p oxdock-core --lib` green (433).
