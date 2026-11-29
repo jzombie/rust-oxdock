@@ -367,7 +367,9 @@ Batches stay file-sized with the standard per-bulk gates.
       `FUNC_CONNECT`, `FUNC_SERVE`, `MODULE_SSH`; F1,
       2026-11-29; single-use labels, message templates, type
       names, and doc examples stay inline per exemptions)
-- [ ] `oxdock-markdown-plugin` func labels
+- [x] `oxdock-markdown-plugin` func labels (F2,
+      2026-11-29: `TOC_FORMAT_TREE`; everything else assessed
+      out per exemptions, see log)
 - [ ] `oxdock-net-plugin` func labels + key prefixes
 - [ ] `oxdock-core` exec func labels + key prefixes
 - [ ] `oxdock-parser` remaining literals (past `KEYWORD_*`)
@@ -2145,3 +2147,31 @@ Batches stay file-sized with the standard per-bulk gates.
   warnings), `rustfmt --edition 2024 --check` clean on all
   3 touched files (`funcs.rs`, `runtime.rs`,
   `validate.rs`).
+
+- F2 (2026-11-29): markdown centralization audit (second
+  Section F bulk). The plugin was already centralized
+  (`FIELD_*` in `diagnostics.rs`, `OPT_*` in `markdown.rs`
+  from earlier bulks); audit found one qualifying shared
+  literal: the tree-layout wire value, now
+  `TOC_FORMAT_TREE` in `markdown.rs` (default arm + match
+  arm, so a rename is one edit). Explicitly assessed out
+  per the Section F exemptions: single-use `MARKDOWN`
+  registration, `inline` (one prod match arm), ` | `
+  default (one prod site), `level`/`text`/`anchor` output
+  keys (one prod site each), the four
+  `TOC option '{OPT_*}'` caller labels (each unique; one
+  const each would be indirection, `format!` is banned at
+  call sites), message templates owned inside ctors,
+  `#[options]` macro-input defaults (cannot reference
+  consts; third spelling of the `tree` default, pinned by
+  the options static), doc examples, and test pins (tests
+  keep raw option keys as behavior pins). Observed but
+  untouched (bytes pinned, not this bulk's scope): the
+  `TOC option '{OPT_*}'` labels carry literal braces (no
+  interpolation). Zero behavior change. Gates:
+  `cargo test -p oxdock-markdown-plugin` green (26 + 1 + 1
+  passed), full `cargo test --workspace` green (93 targets,
+  all `test result: ok`, zero failures),
+  `cargo clippy --workspace --all-targets` clean (zero
+  warnings), `rustfmt --edition 2024 --check` clean on the
+  touched file (`markdown.rs`).
