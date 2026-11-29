@@ -15,7 +15,7 @@ use super::constants::{
 };
 use super::diagnostics as macro_diag;
 use crate::{Command, Step};
-use anyhow::Result;
+use oxdock_diagnostics::DiagnosticResult;
 use proc_macro2::{Delimiter, LineColumn, Spacing, TokenStream as TokenStream2, TokenTree};
 use syn::parse::{Parse, ParseStream};
 use syn::{Ident, LitStr, Token};
@@ -260,8 +260,7 @@ fn emit_template_placeholder(
         in_guard,
         &mut capture_has_inner,
         &mut inner_span_end,
-    )
-    .ok();
+    );
     let trailing_space = inner_span_end
         .map(|end| span.end().line == end.line && span.end().column > end.column + 2)
         .unwrap_or(false);
@@ -342,7 +341,7 @@ fn walk(
     in_guard: bool,
     capture_has_inner: &mut bool,
     last_span_end: &mut Option<LineColumn>,
-) -> Result<()> {
+) {
     let tokens: Vec<TokenTree> = ts.into_iter().collect();
     let mut idx = 0;
     while idx < tokens.len() {
@@ -423,7 +422,7 @@ fn walk(
                                     in_guard,
                                     capture_has_inner,
                                     &mut inner_span_end,
-                                )?;
+                                );
                                 push_fragment(line, &close.to_string(), false);
                             }
                             // 2. Template placeholder: {{ env:KEY }}
@@ -454,7 +453,7 @@ fn walk(
                                     in_guard,
                                     capture_has_inner,
                                     &mut inner_span_end,
-                                )?;
+                                );
                                 finalize_line(lines, line, capture_has_inner);
                                 push_fragment(line, &close.to_string(), false);
                                 finalize_line(lines, line, capture_has_inner);
@@ -475,7 +474,7 @@ fn walk(
                                     in_guard,
                                     capture_has_inner,
                                     &mut inner_span_end,
-                                )?;
+                                );
                                 finalize_line(lines, line, capture_has_inner);
                                 line.push(close);
                                 finalize_line(lines, line, capture_has_inner);
@@ -523,7 +522,7 @@ fn walk(
                                     in_guard,
                                     capture_has_inner,
                                     &mut inner_span_end,
-                                )?;
+                                );
                                 push_fragment(line, &close.to_string(), false);
                                 // Reset so the next bracket group (if any) is recognized as a guard.
                                 *last_was_command = false;
@@ -552,7 +551,7 @@ fn walk(
                                     true,
                                     capture_has_inner,
                                     &mut inner_span_end,
-                                )?;
+                                );
                                 finalize_line(lines, line, capture_has_inner);
                                 push_fragment(line, &close.to_string(), false);
                             }
@@ -595,7 +594,7 @@ fn walk(
                                 in_guard,
                                 capture_has_inner,
                                 &mut inner_span_end,
-                            )?;
+                            );
                             if in_guard && close == ')' {
                                 line.push(close);
                             } else {
@@ -614,7 +613,7 @@ fn walk(
                         in_guard,
                         capture_has_inner,
                         &mut inner_span_end,
-                    )?;
+                    );
                 }
                 *last_span_end = Some(span.end());
             }
@@ -878,7 +877,6 @@ fn walk(
         }
         idx += 1;
     }
-    Ok(())
 }
 
 /// Split an optional leading `modules: [A, B]` prefix off a braced macro
@@ -886,7 +884,7 @@ fn walk(
 /// compile time) for the `oxdock!` parse; the remainder walks as DSL.
 /// Returns no names when the stream opens with anything else, so plain
 /// scripts pass through untouched.
-pub fn split_modules_prefix(ts: &TokenStream2) -> Result<(Vec<String>, TokenStream2)> {
+pub fn split_modules_prefix(ts: &TokenStream2) -> DiagnosticResult<(Vec<String>, TokenStream2)> {
     use std::iter::FromIterator;
     let mut tokens: Vec<TokenTree> = ts.clone().into_iter().collect();
     let prefix = match tokens.as_slice() {
@@ -905,8 +903,8 @@ pub fn split_modules_prefix(ts: &TokenStream2) -> Result<(Vec<String>, TokenStre
                     TokenTree::Ident(name) => names.push(name.to_string()),
                     TokenTree::Punct(comma) if comma.as_char() == ',' => {}
                     other => {
-                        return Err(anyhow::Error::new(
-                            macro_diag::macro_input_modules_prefix_other(&other.to_string()),
+                        return Err(macro_diag::macro_input_modules_prefix_other(
+                            &other.to_string(),
                         ));
                     }
                 }
@@ -925,8 +923,9 @@ pub fn split_modules_prefix(ts: &TokenStream2) -> Result<(Vec<String>, TokenStre
     Ok((prefix, TokenStream2::from_iter(tokens)))
 }
 
-/// Convert a braced Rust token stream into textual DSL lines.
-pub fn script_from_braced_tokens(ts: &TokenStream2) -> Result<String> {
+/// Convert a braced Rust token stream into textual DSL lines. Infallible:
+/// the walker only rebuilds spacing, so every token stream renders.
+pub fn script_from_braced_tokens(ts: &TokenStream2) -> String {
     let mut lines = Vec::new();
     let mut current = String::new();
     let mut last_was_command = false;
@@ -941,20 +940,23 @@ pub fn script_from_braced_tokens(ts: &TokenStream2) -> Result<String> {
         false,
         &mut capture_has_inner,
         &mut last_span_end,
-    )?;
+    );
     finalize_line(&mut lines, &mut current, &mut capture_has_inner);
-    Ok(lines.join("\n"))
+    lines.join("\n")
 }
 
 /// Parse a braced token stream directly into DSL steps.
 /// Requires a lowering function : callers must provide it.
-/// Returns `anyhow::Error` rather than `ParseError` (unlike the
-/// string entry points) because macro-side failures carry the head
-/// token span enrichment, which has no `ParseError` channel.
+/// Returns [`DiagnosticResult`] (unlike the string entry points'
+/// `ParseResult`) because macro-side failures carry the head
+/// token span enrichment, which has no `ParseError` channel: the
+/// `ParseError` text rides verbatim under
+/// [`macro_diag::macro_input_parse_failed`], and the caller keeps
+/// its own span handle for `syn::Error` squiggles.
 pub fn parse_braced_tokens(
     ts: &TokenStream2,
     lower: impl Fn(&str, Vec<crate::Arg>) -> crate::ParseResult<crate::StepKind>,
-) -> Result<Vec<Step>> {
+) -> DiagnosticResult<Vec<Step>> {
     Ok(parse_braced_tokens_with_exports(ts, lower)?.steps)
 }
 
@@ -967,8 +969,8 @@ pub fn parse_braced_tokens(
 pub fn parse_braced_tokens_with_exports(
     ts: &TokenStream2,
     lower: impl Fn(&str, Vec<crate::Arg>) -> crate::ParseResult<crate::StepKind>,
-) -> Result<crate::ParsedScript> {
-    let script = script_from_braced_tokens(ts)?;
+) -> DiagnosticResult<crate::ParsedScript> {
+    let script = script_from_braced_tokens(ts);
     // The string rebuild loses per token positions. Forward the head
     // token coordinates so failures still carry a macro position; the
     // caller keeps its own span handle for `syn::Error` squiggles.
@@ -986,21 +988,21 @@ pub fn parse_braced_tokens_with_exports(
             Some(ctx) => e.with_span(ctx),
             None => e,
         };
-        anyhow::Error::from(e)
+        macro_diag::macro_input_parse_failed(&e.to_string())
     })
 }
 
 /// Parse a braced token stream with an explicit module table, so
 /// qualified calls resolve exactly like the string pathway with the
 /// same table. `parse_braced_tokens` stays table-free for callers
-/// without host modules. Same `anyhow::Error` carrier as the other
-/// braced entry points (macro-side span enrichment).
+/// without host modules. Same [`DiagnosticResult`] carrier as the
+/// other braced entry points (macro-side span enrichment).
 pub fn parse_braced_tokens_with_modules(
     ts: &TokenStream2,
     lower: impl Fn(&str, Vec<crate::Arg>) -> crate::ParseResult<crate::StepKind>,
     reserved_names: std::collections::HashSet<String>,
     modules: crate::ModuleTable,
-) -> Result<Vec<Step>> {
+) -> DiagnosticResult<Vec<Step>> {
     Ok(parse_braced_tokens_with_modules_and_exports(ts, lower, reserved_names, modules)?.steps)
 }
 
@@ -1014,8 +1016,8 @@ pub fn parse_braced_tokens_with_modules_and_exports(
     lower: impl Fn(&str, Vec<crate::Arg>) -> crate::ParseResult<crate::StepKind>,
     reserved_names: std::collections::HashSet<String>,
     modules: crate::ModuleTable,
-) -> Result<crate::ParsedScript> {
-    let script = script_from_braced_tokens(ts)?;
+) -> DiagnosticResult<crate::ParsedScript> {
+    let script = script_from_braced_tokens(ts);
     let head_ctx = ts.clone().into_iter().next().map(|t| {
         let start = t.span().start();
         crate::SpanContext::from_compiler_span(
@@ -1031,7 +1033,7 @@ pub fn parse_braced_tokens_with_modules_and_exports(
                 Some(ctx) => e.with_span(ctx),
                 None => e,
             };
-            anyhow::Error::from(e)
+            macro_diag::macro_input_parse_failed(&e.to_string())
         },
     )
 }
@@ -1057,7 +1059,7 @@ mod tests {
         // shape writing guarded steps after bare commands.
         let text = "LS\n[env:X] ECHO hi";
         let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
-        let script = script_from_braced_tokens(&ts).expect("rebuild");
+        let script = script_from_braced_tokens(&ts);
         let braced = parse_braced_tokens(&ts, mock_lower).expect("braced parse");
         let string = crate::parse_script(text, mock_lower).expect("string parse");
         assert_eq!(braced, string, "pathways must agree (rebuilt: {script:?})");
@@ -1084,7 +1086,7 @@ mod tests {
             "LET $x: STRING = TIMEOUT 10s ECHO hi",
         ] {
             let ts: proc_macro2::TokenStream = text.parse().expect("tokens");
-            let script = script_from_braced_tokens(&ts).expect("rebuild");
+            let script = script_from_braced_tokens(&ts);
             assert_eq!(script.lines().count(), 1, "{text:?} split: {script:?}");
             let braced = parse_braced_tokens(&ts, mock_lower).expect("braced parse");
             let string = crate::parse_script(text, mock_lower).expect("string parse");
@@ -1098,7 +1100,7 @@ mod tests {
         // walker fuses the quote junction back, so the string grammar
         // reads one block, exactly as the string path does.
         let ts: proc_macro2::TokenStream = "ECHO \"\"\"hi\"\"\"".parse().expect("tokens");
-        let script = script_from_braced_tokens(&ts).expect("rebuild");
+        let script = script_from_braced_tokens(&ts);
         assert_eq!(script, "ECHO \"\"\"hi\"\"\"", "got: {script}");
         let braced = parse_braced_tokens(&ts, mock_lower).expect("parse");
         let string = crate::parse_script("ECHO \"\"\"hi\"\"\"", mock_lower).expect("string parse");
@@ -1154,7 +1156,7 @@ mod tests {
         // quote forms, so the guard must stay quiet. Parsed from text,
         // so spans are real, exactly as rustc hands a proc macro.
         let ts: proc_macro2::TokenStream = "ECHO \"a\" \"b\"".parse().expect("tokens");
-        let script = script_from_braced_tokens(&ts).expect("rebuild");
+        let script = script_from_braced_tokens(&ts);
         assert_eq!(script, "ECHO \"a\" \"b\"", "got: {script}");
     }
 
@@ -1168,7 +1170,7 @@ mod tests {
         // token stream no longer carries the contiguity proof, so the
         // walker takes the spaced reading instead of guessing.
         let ts = quote! { ECHO "a" "b" };
-        let script = script_from_braced_tokens(&ts).expect("rebuild");
+        let script = script_from_braced_tokens(&ts);
         assert_eq!(script, "ECHO \"a\" \"b\"", "got: {script}");
         let braced = parse_braced_tokens(&ts, mock_lower).expect("parse");
         let string = crate::parse_script("ECHO \"a\" \"b\"", mock_lower).expect("string parse");
@@ -1309,7 +1311,7 @@ mod tests {
         let ts: proc_macro2::TokenStream = r#"LET $cargo: STRING = RUN ["cargo", "--version"]"#
             .parse()
             .expect("tokens");
-        let script = script_from_braced_tokens(&ts).expect("rebuild");
+        let script = script_from_braced_tokens(&ts);
         let steps =
             crate::parse_script(&script, crate::lower_command).expect("parse rebuilt script");
         assert_eq!(steps.len(), 1);
@@ -1334,7 +1336,7 @@ mod tests {
         // Parsed from real text so span-column gaps drive spacing decisions,
         // exactly like the historical proc-macro input pathway.
         let ts: proc_macro2::TokenStream = "SYMLINK ./client ./client".parse().expect("tokens");
-        let script = script_from_braced_tokens(&ts).expect("render braced script");
+        let script = script_from_braced_tokens(&ts);
         assert!(
             script.contains("SYMLINK ./client ./client"),
             "expected dot paths separated, got: {script}"
@@ -1344,7 +1346,7 @@ mod tests {
     #[test]
     fn braced_script_splits_semicolon_commands() {
         let ts = quote! { RUN echo; LS; RUN echo && ls };
-        let script = script_from_braced_tokens(&ts).expect("render braced script");
+        let script = script_from_braced_tokens(&ts);
         assert!(script.lines().count() >= 3, "got: {script}");
     }
 
@@ -1374,7 +1376,7 @@ mod tests {
         "#}
         .parse()
         .expect("tokens");
-        let script = script_from_braced_tokens(&ts).expect("render braced script");
+        let script = script_from_braced_tokens(&ts);
         assert!(
             script.contains("] {"),
             "guard close and block open must share a line, got:\n{script}"
@@ -1391,7 +1393,7 @@ mod tests {
         let ts: proc_macro2::TokenStream = "WRITE dist/hello.txt Built with {{ env:PROJECT }}"
             .parse()
             .expect("tokens");
-        let script = script_from_braced_tokens(&ts).expect("render braced script");
+        let script = script_from_braced_tokens(&ts);
         assert_eq!(
             script, "WRITE dist/hello.txt Built with {{ env:PROJECT }}",
             "template placeholder must round-trip"
@@ -1430,8 +1432,7 @@ mod tests {
             "WRITE f.txt Built with {{env:P}}",
         ] {
             let ts: proc_macro2::TokenStream = source.parse().expect("tokens");
-            let script = script_from_braced_tokens(&ts)
-                .unwrap_or_else(|e| panic!("render failed for {source}: {e}"));
+            let script = script_from_braced_tokens(&ts);
             assert_eq!(script, source, "spacing must round-trip verbatim");
 
             let steps = parse_braced_tokens(&ts, mock_lower).expect("parse");
@@ -1575,7 +1576,7 @@ mod tests {
         "#}
         .parse()
         .expect("tokens");
-        let script = script_from_braced_tokens(&ts).expect("render braced script");
+        let script = script_from_braced_tokens(&ts);
         let lines: Vec<&str> = script.lines().collect();
         assert_eq!(lines.len(), 2, "got: {script}");
         assert_eq!(lines[0], "WRITE a.txt hi", "got: {script}");
@@ -1591,7 +1592,7 @@ mod tests {
         let ts = quote! {
             LET $x: STRING = STD::INT("2")
         };
-        let script = script_from_braced_tokens(&ts).expect("render braced script");
+        let script = script_from_braced_tokens(&ts);
         assert_eq!(
             script.replace(' ', ""),
             "LET$x:STRING=STD::INT(\"2\")",
@@ -1607,7 +1608,7 @@ mod tests {
         };
         let (names, rest) = split_modules_prefix(&ts).expect("split prefix");
         assert_eq!(names, vec!["DOCS".to_string()]);
-        let script = script_from_braced_tokens(&rest).expect("render rest");
+        let script = script_from_braced_tokens(&rest);
         assert_eq!(script.replace(' ', ""), "IMPORT[STD,DOCS]", "got: {script}");
     }
 
@@ -1618,7 +1619,7 @@ mod tests {
         };
         let (names, rest) = split_modules_prefix(&ts).expect("split prefix");
         assert!(names.is_empty());
-        let script = script_from_braced_tokens(&rest).expect("render rest");
+        let script = script_from_braced_tokens(&rest);
         assert_eq!(script.trim(), "WRITE a.txt hi", "got: {script}");
     }
 

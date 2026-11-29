@@ -1368,6 +1368,20 @@ pub fn macro_input_modules_prefix_other(other: &str) -> Diagnostic {
     )
 }
 
+/// Braced token-stream parse failure at the proc-macro boundary.
+/// Takes the pre-rendered `ParseError` text (message plus its
+/// caret/location block) verbatim: the proc-macro signature forces
+/// the `syn::Error` string channel, so no key survives past this
+/// point and the full text is the lossless payload. Single owner
+/// for the `parse_braced_tokens_with_*` mapping.
+pub fn macro_input_parse_failed(rendered: &str) -> Diagnostic {
+    Diagnostic::new(
+        "dsl.macro_input.parse_failed",
+        rendered.to_string(),
+        Diagnostic::make_fields(&[(FIELD_REASON, rendered)]),
+    )
+}
+
 /// Value failing its shape check at a caller-chosen path. Takes the
 /// path prefix, the expected shape rendering, and the actual type
 /// name; the `{path}: expected {expected}, got {got}` template lives
@@ -1577,6 +1591,7 @@ mod tests {
             template_string_unterminated_escape().key(),
             template_map_key_invalid("x").key(),
             macro_input_modules_prefix_other("x").key(),
+            macro_input_parse_failed("boom").key(),
             type_mismatch_at("$x", "INT", "STRING").key(),
             record_missing_field("$x", "b", "a, b").key(),
             record_unknown_field("$x", "c", "a, b").key(),
@@ -1628,6 +1643,11 @@ mod tests {
         assert_eq!(
             macro_input_modules_prefix_other("foo").message(),
             "modules: prefix holds module names, found `foo`"
+        );
+        assert_eq!(macro_input_parse_failed("boom").message(), "boom");
+        assert_eq!(
+            macro_input_parse_failed("boom").key(),
+            "dsl.macro_input.parse_failed"
         );
         assert_eq!(
             type_mismatch_at("$x", "INT", "STRING").message(),

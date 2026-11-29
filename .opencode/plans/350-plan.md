@@ -305,12 +305,20 @@ prior "permanent / accept-as-is / won't-fix" closes are revoked.
       internal failure builds a keyed `Diagnostic` lifted via
       `From`/`from_anyhow` at the boundary; zero
       `anyhow::Error::new`/`bail!` construction inside)
-- [ ] `macro_input.rs` proc-macro boundary (REOPENED:
-      `anyhow::Result` over the syn/`TokenStream` surface in
-      `parser/src/macro_input.rs` converts to keyed ctors +
-      lossless lift for `syn::Error`; `anyhow` remains ONLY as
-      the transport type where the proc-macro signature forces
-      it)
+- [x] `macro_input.rs` proc-macro boundary (CLOSED 2026-11-29:
+      `walk` infallible (`-> ()`, 9 call sites), 
+      `script_from_braced_tokens` infallible (`-> String`),
+      `split_modules_prefix` + 4 `parse_braced_tokens*` to
+      `DiagnosticResult` via new `dsl.macro_input.parse_failed`
+      fallback (pre-rendered `ParseError` text verbatim, the
+      only lossless payload through the `syn::Error` string
+      channel); `anyhow` moved to `[dev-dependencies]`
+      (zero `anyhow::` paths in production `src`); callers:
+      `oxdock-macros` 2 sites drop dead `map_err`
+      (format strings unchanged, byte-identical),
+      `fuzz_parity` helper holds via `From`, `parity_harness`
+      `.and_then` to `.map`, 14 unit + 11 integration
+      `.expect` removals; see log)
 - [x] `oxdock-embed` gather fns (CLOSED 2026-11-29: flipped to
       `DiagnosticResult` with keyed `embed.gather.*` ctors, zero
       `anyhow` paths, dep dropped; build caller verbatim, see
@@ -3087,3 +3095,45 @@ Batches stay file-sized with the standard per-bulk gates.
   -p oxdock-markdown-plugin -p oxdock-core --all-targets`
   zero warnings, `rustfmt --edition 2024 --check` clean
   on all 8 touched files.
+
+- D `macro_input.rs` proc-macro boundary conversion
+  (2026-11-29, closes the D `macro_input.rs` item). `walk`
+  is provably infallible (one site already discarded via
+  `.ok()`, no `Err` arm exists), so `walk` returns `()`
+  (9 call sites drop `?`/`.ok()`) and
+  `script_from_braced_tokens` returns `String` directly.
+  `split_modules_prefix` (already-keyed
+  `macro_input_modules_prefix_other` returned directly,
+  no `anyhow::Error::new` envelope) plus all four
+  `parse_braced_tokens*` fns to `DiagnosticResult`; the
+  `ParseError` mapping wraps the full pre-rendered
+  `Display` text (message plus caret/location block)
+  verbatim under the new `dsl.macro_input.parse_failed`
+  fallback, since the proc-macro `syn::Error::new(span,
+  string)` channel cannot carry a key and the full text
+  is the only lossless payload. New ctor plus key/message
+  pins and uniqueness-table entry; `use anyhow::Result`
+  gone, `anyhow` moved to `[dev-dependencies]` for the
+  single unit-test transport pin (zero `anyhow::` paths
+  in production `src`; only doc comments mention it).
+  Callers: `oxdock-macros` 2 `script_from_braced_tokens`
+  sites drop dead `map_err` (format strings unchanged:
+  `Diagnostic` `{:#}` is the message, which already is
+  the full retired text, so bytes identical);
+  `split_modules_prefix` site's `format!("{e:#}")`
+  likewise unchanged; `fuzz_parity` helper holds the
+  flipped callee via `From` (test-allowed transport);
+  `parity_harness` `.and_then` to `.map`;
+  14 unit-test + 11 integration-test `.expect` removals
+  on the now-infallible rebuild.
+  Gates: `cargo test -p oxdock-parser` green both with
+  (307 + 317) and without (267 + 303) `proc-macro-api`,
+  `-p oxdock-macros` green (19 + 1),
+  `-p oxdock-logic-tests --test parity_harness` green
+  (12), `--test oxdock_macro_corpus` green (31),
+  `cargo clippy -p oxdock-parser -p oxdock-macros
+  -p oxdock-logic-tests --all-targets` zero warnings,
+  `rustfmt --edition 2024 --check` clean on all 7
+  touched files, full `cargo test --workspace` green
+  (zero failures; `--invalid-oxdock-flag-xyz` lines
+  remain expected fixture stderr).

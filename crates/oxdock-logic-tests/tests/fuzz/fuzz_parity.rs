@@ -1171,6 +1171,7 @@ fn parse_tokens_with_std_modules(
     let mut reserved = oxdock_core::builtin_function_names();
     reserved.extend(table.reserved_base_names());
     parse_braced_tokens_with_modules(ts, oxdock_core::lower_command, reserved, table)
+        .map_err(anyhow::Error::from)
 }
 
 /// String-path parse with the standard module table: expression calls
