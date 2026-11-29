@@ -2598,6 +2598,34 @@ pub fn eval_remote_rewind_failed(reason: &std::io::Error) -> Diagnostic {
     )
 }
 
+/// `REMOTE` push-file staging read failure. Takes the underlying I/O
+/// failure; the text is inlined, so no source rides along. Sibling of
+/// `eval_remote_rewind_failed` for the `apply_push_file` streaming
+/// loop (guest tarball bytes into the host file).
+pub fn eval_remote_push_file_read_failed(reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("{KEYWORD_REMOTE} push file read failed: {reason_text}");
+    Diagnostic::new(
+        "dsl.eval.remote_push_file_read_failed",
+        message,
+        Diagnostic::make_fields(&[("reason", &reason_text)]),
+    )
+}
+
+/// `REMOTE` push-file staging write failure. Takes the underlying I/O
+/// failure; the text is inlined, so no source rides along. Sibling of
+/// `eval_remote_rewind_failed` for the `apply_push_file` streaming
+/// loop (host file write and flush).
+pub fn eval_remote_push_file_write_failed(reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("{KEYWORD_REMOTE} push file write failed: {reason_text}");
+    Diagnostic::new(
+        "dsl.eval.remote_push_file_write_failed",
+        message,
+        Diagnostic::make_fields(&[("reason", &reason_text)]),
+    )
+}
+
 /// `REMOTE` header naming an unknown variable. Takes the target and
 /// the name; quoting lives here. The runtime twin of
 /// `check_remote_unknown_var` (which renders backticks and a step
@@ -6823,6 +6851,8 @@ mod tests {
             eval_placeholder_miss_text("placeholder miss").key(),
             eval_remote_copy_outside_guest().key(),
             eval_remote_rewind_failed(&std::io::Error::other("rewind")).key(),
+            eval_remote_push_file_read_failed(&std::io::Error::other("r")).key(),
+            eval_remote_push_file_write_failed(&std::io::Error::other("w")).key(),
             eval_remote_unknown_var("t", "v").key(),
             eval_remote_unrenderable_var("v", "HANDLE", "t").key(),
             eval_remote_unknown_env("t", "N").key(),
@@ -7515,6 +7545,14 @@ mod tests {
         assert_eq!(
             eval_remote_rewind_failed(&std::io::Error::other("boom")).message(),
             "transfer stage rewind failed: boom"
+        );
+        assert_eq!(
+            eval_remote_push_file_read_failed(&std::io::Error::other("boom")).message(),
+            "REMOTE push file read failed: boom"
+        );
+        assert_eq!(
+            eval_remote_push_file_write_failed(&std::io::Error::other("boom")).message(),
+            "REMOTE push file write failed: boom"
         );
         assert_eq!(
             eval_remote_unknown_var("t", "v").message(),

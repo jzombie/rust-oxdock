@@ -3910,7 +3910,8 @@ pub(crate) fn dispatch_remote<P: ProcessManager>(
     else {
         unreachable!()
     };
-    super::remote::run_remote_block(cx, target, vars, env, body)
+    super::remote::run_remote_block(cx, target, vars, env, body)?;
+    Ok(())
 }
 
 pub(crate) fn dispatch_env<P: ProcessManager>(
@@ -3939,7 +3940,8 @@ pub(crate) fn dispatch_copy<P: ProcessManager>(
         unreachable!()
     };
     if *from_host || *to_host {
-        return super::remote::copy_transfer(cx, *from_host, *to_host, from, to);
+        super::remote::copy_transfer(cx, *from_host, *to_host, from, to)?;
+        return Ok(());
     }
     let from_resolved = super::args::resolve_arg(from, cx)?;
     let to_resolved = super::args::resolve_arg(to, cx)?;

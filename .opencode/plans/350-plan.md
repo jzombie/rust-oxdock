@@ -169,7 +169,7 @@ All sites already use keyed ctors; flip signatures to
       compliance rule, so the `anyhow` dep drops when zero
       `anyhow::` construction sites remain: Section C tracks
       `oxdock-process` open until then.
-- [ ] B3 `RemoteRunner` trait + `TransferStage`
+- [x] B3 `RemoteRunner` trait + `TransferStage`
       (`net session.rs` 36 sites, `core/remote.rs`
       `run_remote_block`). Redesign REQUIRED under the
       compliance rule: close-as-permanent is revoked.
@@ -2444,3 +2444,47 @@ Batches stay file-sized with the standard per-bulk gates.
   --workspace --all-targets` (exit 0, zero warnings),
   `rustfmt --edition 2024 --check` clean on both touched
   files (`remote/session.rs`, net `diagnostics.rs`).
+
+- B3b (2026-11-29): core `remote.rs` Diagnostic-native +
+  `RemoteRunner` trait flip + mock/test implementors. B3 CLOSED.
+  All 12 core fns to `DiagnosticResult`; zero `anyhow::`
+  sites remain in `core/exec/remote.rs`. `render_dsl_literal`
+  failure maps via `.with_source` under
+  `eval_remote_unrenderable_var` (chain preserved, outer
+  stays head). Runner errors wrap via
+  `eval_remote_exit_status` / `eval_remote_transport_failed`
+  with the runner `Diagnostic` as source, keyed off
+  `exit_code_of_diag` (migrates the D `remote.rs:731`
+  `exit_code_of` site). Two new keyed ctors
+  (`eval_remote_push_file_read_failed`,
+  `eval_remote_push_file_write_failed`) follow the
+  `rewind_failed` inline style for the `apply_push_file`
+  stream loop; both pinned in key + wording tests.
+  `route_stdio` backend writes reuse
+  `eval_stream_write_failed` (its doc already covers
+  REMOTE replay). `steps.rs` drops the now-mistyped
+  `lift_dispatch_error` on both remote arms;
+  `handlers.rs` `dispatch_remote` / `dispatch_copy`
+  bridge via `Ok(...?)` (blanket `From`, H-pattern).
+  Net `session.rs`: B3a interim bridges removed (trait
+  implemented directly, `rewind` / `new_spill` bare `?`);
+  `apply_push_*` inside the `tar::unpack_from` `anyhow`
+  closure bridged via `.map_err(anyhow::Error::from)`
+  (sanctioned B6 boundary). Muxio `from_anyhow` lifts
+  untouched (foreign boundary). Test-only mocks convert
+  at a single boundary: `mock_failed`
+  (`test.remote.mock_failed` + `{err:#}` inline,
+  `ExitRequest` chained as source so guest EXIT codes
+  survive exactly like the production relay);
+  `DyingRunner` returns a keyed `Diagnostic` directly and
+  renders via `anyhow::Error::from` to match the
+  production CLI `{:#}` chain-join path (`Diagnostic`
+  Display is intentionally one layer). Also simplified
+  the guest-mode early return (`needless_question_mark`
+  left over by the flip). Gates: all 19 remote
+  integration tests pass (incl. EXIT-relay value pin and
+  death-mid-stream cause pin), full `cargo test
+  --workspace` (exit 0, 93 targets, all `test result:
+  ok`, zero failures), `cargo clippy --workspace
+  --all-targets` (exit 0, zero warnings), `rustfmt
+  --edition 2024 --check` clean on all 7 touched files.

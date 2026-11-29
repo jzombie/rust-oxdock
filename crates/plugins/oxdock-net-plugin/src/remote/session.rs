@@ -94,20 +94,6 @@ impl RemoteRunner for StdioSession {
         &self,
         request: RemoteRequest,
         fs: &dyn WorkspaceFs,
-    ) -> anyhow::Result<RemoteResponse> {
-        // Interim bridge (B3a): the trait still names the anyhow
-        // transport while the session runs Diagnostic-native inside.
-        // The blanket `From<Diagnostic>` carries the keyed payload
-        // across losslessly; B3b flips the trait and drops this.
-        Ok(self.run_remote_inner(request, fs)?)
-    }
-}
-
-impl StdioSession {
-    fn run_remote_inner(
-        &self,
-        request: RemoteRequest,
-        fs: &dyn WorkspaceFs,
     ) -> DiagnosticResult<RemoteResponse> {
         if self.config.argv.is_empty() {
             return Err(net_diag::remote_transport_command_empty());
@@ -463,11 +449,9 @@ impl MuxioSession {
             .flush()
             .map_err(|err| net_diag::remote_result_stage_write_failed(&err))?;
         drop(hashing);
-        // Interim bridge (B3a): `TransferStage::rewind` still names
-        // the anyhow transport until core flips in B3b.
-        stage.rewind().map_err(net_diag::from_anyhow)?;
+        stage.rewind()?;
         let (sha, len) = scratch.hash_and_len(&mut stage)?;
-        stage.rewind().map_err(net_diag::from_anyhow)?;
+        stage.rewind()?;
         Ok((
             stage,
             sha,
@@ -674,9 +658,7 @@ impl MuxioSession {
         if result_hash.as_deref() != Some(result.result_tar_sha256.as_str()) {
             return Err(net_diag::remote_push_tarball_sha_mismatch(&request.target));
         }
-        // Interim bridge (B3a): `TransferStage::rewind` still names
-        // the anyhow transport until core flips in B3b.
-        stage.rewind().map_err(net_diag::from_anyhow)?;
+        stage.rewind()?;
         Self::apply_push_tar(request, fs, &mut stage)?;
         // Bytes returned when no backend streams them; empty otherwise
         // (core appends these to whatever the backend already received).
@@ -705,7 +687,7 @@ impl MuxioSession {
                 let host_rel = map_push_path(&request.push_decls, &path).ok_or_else(|| {
                     anyhow::Error::new(net_diag::remote_undeclared_path(&request.target, &path))
                 })?;
-                oxdock_core::apply_push_dir(fs, &root, &host_rel)
+                oxdock_core::apply_push_dir(fs, &root, &host_rel).map_err(anyhow::Error::from)
             }
             tar::StreamedEntry::File { path, reader, .. } => {
                 let host_rel = map_push_path(&request.push_decls, &path).ok_or_else(|| {
@@ -715,12 +697,14 @@ impl MuxioSession {
                 // pumps O(chunk) itself, so no staging sits between the
                 // archive driver and disk.
                 oxdock_core::apply_push_file(fs, &root, &host_rel, reader)
+                    .map_err(anyhow::Error::from)
             }
             tar::StreamedEntry::Symlink { path, target } => {
                 let host_rel = map_push_path(&request.push_decls, &path).ok_or_else(|| {
                     anyhow::Error::new(net_diag::remote_undeclared_path(&request.target, &path))
                 })?;
                 oxdock_core::apply_push_symlink(fs, &root, &host_rel, &target)
+                    .map_err(anyhow::Error::from)
             }
         })?;
         Ok(())
@@ -761,14 +745,11 @@ impl TransferScratch {
         }
         #[cfg(not(miri))]
         {
-            // Interim bridge (B3a): `TransferStage::new_spill` still
-            // names the anyhow transport until core flips in B3b.
             oxdock_core::TransferStage::new_spill(
                 &self._resolver,
                 &self._temp,
                 &format!("{}-{}", next_spill_id(), name),
             )
-            .map_err(net_diag::from_anyhow)
         }
     }
 

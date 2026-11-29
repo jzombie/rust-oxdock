@@ -921,8 +921,7 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
             vars,
             env,
             body,
-        } => super::remote::run_remote_block(&mut cx, target, vars, env, body)
-            .map_err(super::args::lift_dispatch_error),
+        } => super::remote::run_remote_block(&mut cx, target, vars, env, body),
         StepKind::Env { key, value } => {
             let resolved = super::args::resolve_arg(value, &mut cx)?;
             handlers::env(&mut cx, key, &resolved).map_err(super::args::lift_dispatch_error)
@@ -956,7 +955,6 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
         } => {
             if *from_host || *to_host {
                 super::remote::copy_transfer(&mut cx, *from_host, *to_host, from, to)
-                    .map_err(super::args::lift_dispatch_error)
             } else {
                 let from_resolved = super::args::resolve_arg(from, &mut cx)?;
                 let to_resolved = super::args::resolve_arg(to, &mut cx)?;
