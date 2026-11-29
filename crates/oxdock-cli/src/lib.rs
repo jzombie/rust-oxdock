@@ -1,4 +1,5 @@
 use anyhow::{Result, bail};
+use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{
     GuardedPath, LazyGuardedTempDir, PathResolver, WorkspaceFs, discover_workspace_root,
     env as oxdock_env, init_temp_gc,
@@ -881,22 +882,20 @@ fn check_no_net_endpoints(flags: &EndpointFlags) -> Result<()> {
 /// Read the script source without creating any execution state. The
 /// read resolves against the script path's own root, so scripts
 /// outside the execution workspace load exactly like scripts inside it.
-fn read_script(source: &ScriptSource) -> Result<String> {
+fn read_script(source: &ScriptSource) -> DiagnosticResult<String> {
     match source {
         ScriptSource::Path(path) => {
             let resolver = PathResolver::new(path.root(), path.root())?;
             resolver
                 .read_to_string(path)
                 .map_err(|e| errors::read_script_at(&path.display().to_string(), &e))
-                .map_err(anyhow::Error::from)
         }
         ScriptSource::Stdin => {
             let mut buf = String::new();
             io::stdin()
                 .lock()
                 .read_to_string(&mut buf)
-                .map_err(|e| errors::read_script_stdin(&e))
-                .map_err(anyhow::Error::from)?;
+                .map_err(|e| errors::read_script_stdin(&e))?;
             Ok(buf)
         }
     }

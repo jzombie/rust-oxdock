@@ -2741,3 +2741,36 @@ Batches stay file-sized with the standard per-bulk gates.
   `unused dependency muxio-sync-rpc-server` warning, no
   `Cargo.toml` touched) and `cargo test -p oxdock-cli
   --no-default-features` green (44 + 12).
+
+- CLI carrier flip part 1: endpoints + `read_script`
+  (2026-11-29, answers the open challenge to migrate the
+  carriers, not just the ctors). `parse_listen_arg`,
+  `parse_publish_arg`, `build_registry` (`endpoints.rs`)
+  and `read_script` (`lib.rs`) flipped to
+  `DiagnosticResult`; all 13 `anyhow::Error::from`
+  envelopes from the last two bulks deleted at these
+  sites (direct tail returns / native `?`). No new
+  owners needed: net-plugin boundaries (`add_mapping`,
+  `bind_all`, `parse_endpoint_ref`, `parse_remote_arg`,
+  `RemoteInventory::build`/`validate_script`) already
+  return `DiagnosticResult`, fs resolver fns are native,
+  and the io/lexopt sites already had keyed owners — the
+  leaves-first staging pays off. Anyhow parents hold via
+  blanket `From` with zero caller changes (`lib.rs`
+  `build_registry`/`parse_*`/`read_script` sites,
+  `mcp.rs` `read_script` site). `endpoints.rs` tests
+  read `.key()` directly (3 stale `Diag` imports
+  dropped). `serve_mcp` stays `anyhow::Result` for the
+  lib bulk: `oxdock_mcp::init_handler` is still a foreign
+  anyhow boundary needing a lift decision. Follow-up
+  bulks: lib parse layer (`Options::parse`, `drain_tail`,
+  `value_string`, lean validators), lib run layer
+  (`run`, `execute*`, `maybe_reexec`, `run_shell`,
+  `run_script`) + help/version keyed owners (D item) +
+  `serve_mcp`, then public callers. Gates:
+  `cargo test -p oxdock-cli` green (50 + 12),
+  `cargo test -p oxdock-cli --no-default-features`
+  green (44 + 12), `cargo clippy -p oxdock-cli
+  --all-targets` zero warnings, `rustfmt --edition 2024
+  --check` clean on both touched files (`endpoints.rs`,
+  `lib.rs`).
