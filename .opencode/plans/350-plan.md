@@ -374,7 +374,9 @@ Batches stay file-sized with the standard per-bulk gates.
       2026-11-29: `MOD_*`/`FUNC_*` in `endpoints.rs`; short
       bases, single-use labels, messages, type names, doc
       examples, and test pins stay inline per exemptions)
-- [ ] `oxdock-core` exec func labels + key prefixes
+- [x] `oxdock-core` exec func labels + key prefixes (F4,
+      2026-11-29: `import.rs` normalized to `KEYWORD_*`; rest
+      already centralized, see log)
 - [ ] `oxdock-parser` remaining literals (past `KEYWORD_*`)
 - [ ] `oxdock-process` / `oxdock-pty` / `oxdock-build` /
       `oxdock-utils` / `oxdock-fs` / `oxdock-mcp` /
@@ -2218,3 +2220,27 @@ Batches stay file-sized with the standard per-bulk gates.
   --all-targets` clean (zero warnings),
   `rustfmt --edition 2024 --check` clean on both touched
   files (`endpoints.rs`, `funcs.rs`).
+
+- F4 (2026-11-29): core centralization audit (fourth
+  Section F bulk). Core was already centralized:
+  `function_names.rs` owns STD func labels (registry-lock
+  test pins every const against `builtin_registrations`),
+  the `KEYWORD_*` leaf owns flow keywords (B4 move), and
+  `FIELD_*` owns diagnostic keys. The audit found one
+  drift: `exec/import.rs` passed raw `"BREAK"`/
+  `"CONTINUE"` literals to `import_flow_crosses_boundary`
+  while every other call site (`handlers.rs`, `static_check.rs`,
+  `diagnostics.rs`) uses `KEYWORD_BREAK`/
+  `KEYWORD_CONTINUE`; normalized to the consts (zero new
+  consts, zero remaining raw flow-label literals in prod).
+  Explicitly assessed out per the Section F exemptions:
+  full diagnostic keys (each unique; prefix consts would
+  force a runtime concat at every construction site),
+  message templates owned inside ctors, macro inputs, doc
+  examples, and test pins. Zero behavior change. Gates:
+  `cargo test -p oxdock-core` green (433 + 629 + 12 + 2),
+  full `cargo test --workspace` green (93 targets, all
+  `test result: ok`, zero failures),
+  `cargo clippy --workspace --all-targets` clean (zero
+  warnings), `rustfmt --edition 2024 --check` clean on the
+  touched file (`exec/import.rs`).

@@ -19,8 +19,8 @@ use super::diagnostics as import_diag;
 use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{GuardedPath, WorkspaceFs};
 use oxdock_parser::{
-    ExportKind, Exports, KEYWORD_CONST, KEYWORD_FUNC, KEYWORD_TYPE, MODULE_SEPARATOR, ModuleTable,
-    Step, StepKind, Value, qualify,
+    ExportKind, Exports, KEYWORD_BREAK, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_FUNC,
+    KEYWORD_TYPE, MODULE_SEPARATOR, ModuleTable, Step, StepKind, Value, qualify,
 };
 use oxdock_process::ProcessManager;
 
@@ -970,14 +970,14 @@ fn ensure_module_init<P: ProcessManager>(
             Flow::Return { value, .. } => value,
             Flow::Break { idx } => {
                 return Err(import_diag::import_flow_crosses_boundary(
-                    "BREAK",
+                    KEYWORD_BREAK,
                     idx + 1,
                     path,
                 ));
             }
             Flow::Continue { idx } => {
                 return Err(import_diag::import_flow_crosses_boundary(
-                    "CONTINUE",
+                    KEYWORD_CONTINUE,
                     idx + 1,
                     path,
                 ));
