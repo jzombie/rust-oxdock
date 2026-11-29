@@ -31,7 +31,7 @@ pub use self::args::{
 #[cfg(any(test, feature = "test-harness"))]
 pub use self::conformance::assert_module_returns_conformance;
 pub use self::engine::{Engine, EngineOutput};
-pub use self::exit::{ExitRequest, exit_code_of};
+pub use self::exit::{ExitRequest, exit_code_of, exit_code_of_diag};
 pub(crate) use self::handlers::{
     dispatch_append, dispatch_append_line, dispatch_archive, dispatch_assert_contains,
     dispatch_assert_eq, dispatch_assert_ne, dispatch_async_block, dispatch_await_step,

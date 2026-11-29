@@ -6,6 +6,7 @@
 //! DSL diagnostics stay owned by the DSL crates.
 
 pub use oxdock_diagnostics::Diagnostic;
+use oxdock_diagnostics::flatten_chain;
 use oxdock_macros::oxdock_embed;
 
 // CLI usage bodies, one file per Cargo feature variant: statically
@@ -495,198 +496,183 @@ pub fn spawn_shell_from(dest: &str, reason: &anyhow::Error) -> anyhow::Error {
 
 /// `--remote-serve` combined with script/shell/remote inputs.
 #[cfg(feature = "net")]
-pub fn remote_serve_runs_alone() -> anyhow::Error {
-    let diag = Diagnostic::new(
+pub fn remote_serve_runs_alone() -> Diagnostic {
+    Diagnostic::new(
         "cli.remote_serve_runs_alone",
         "--remote-serve runs alone (no --script, --shell, --remote, or script args)".to_string(),
         Diagnostic::make_fields(&[("flag", "--remote-serve")]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// `--remote-serve` without piped stdio.
 #[cfg(feature = "net")]
-pub fn remote_serve_needs_stdio() -> anyhow::Error {
-    let diag = Diagnostic::new(
+pub fn remote_serve_needs_stdio() -> Diagnostic {
+    Diagnostic::new(
         "cli.remote_serve_needs_stdio",
         "--remote-serve requires piped stdio (no TTY)".to_string(),
         Diagnostic::make_fields(&[("flag", "--remote-serve")]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Fetch tar arrived with no staging section (guest protocol
 /// invariant, not user input).
 #[cfg(feature = "net")]
-pub fn fetch_tar_no_stage() -> anyhow::Error {
-    let diag = Diagnostic::new(
+pub fn fetch_tar_no_stage() -> Diagnostic {
+    Diagnostic::new(
         "cli.serve_fetch_tar_no_stage",
         "serve fetch tar arrived with no stage".to_string(),
         Diagnostic::make_fields(&[]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Fetch tar dir member escapes staging. Takes the member path and the
-/// underlying failure; `{reason:#}` formatting lives here so call
+/// underlying failure; `flatten_chain` rendering lives here so call
 /// sites stay `format!`-free.
 #[cfg(feature = "net")]
-pub fn fetch_dir_escapes(path: &str, reason: &anyhow::Error) -> anyhow::Error {
-    let reason_text = format!("{reason:#}");
+pub fn fetch_dir_escapes(path: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("fetch dir {path:?} escapes staging: {reason_text}");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.serve_fetch_dir_escapes",
         message,
         Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Fetch tar file member escapes staging.
 #[cfg(feature = "net")]
-pub fn fetch_file_escapes(path: &str, reason: &anyhow::Error) -> anyhow::Error {
-    let reason_text = format!("{reason:#}");
+pub fn fetch_file_escapes(path: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("fetch file {path:?} escapes staging: {reason_text}");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.serve_fetch_file_escapes",
         message,
         Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Fetch tar parent directory escapes staging.
 #[cfg(feature = "net")]
-pub fn fetch_parent_escapes(path: &str, reason: &anyhow::Error) -> anyhow::Error {
-    let reason_text = format!("{reason:#}");
+pub fn fetch_parent_escapes(path: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("fetch parent {path:?} escapes staging: {reason_text}");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.serve_fetch_parent_escapes",
         message,
         Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Fetch tar symlink member refused (content arrives resolved
 /// host-side; symlinks are never served).
 #[cfg(feature = "net")]
-pub fn fetch_symlink_refused(path: &str, target: &str) -> anyhow::Error {
+pub fn fetch_symlink_refused(path: &str, target: &str) -> Diagnostic {
     let message = format!("fetch symlink {path:?} -> {target:?} refused: fetch entries are files");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.serve_fetch_symlink_refused",
         message,
         Diagnostic::make_fields(&[("path", path), ("target", target)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Serve engine worker thread panicked (internal invariant).
 #[cfg(feature = "net")]
-pub fn serve_engine_panicked() -> anyhow::Error {
-    let diag = Diagnostic::new(
+pub fn serve_engine_panicked() -> Diagnostic {
+    Diagnostic::new(
         "cli.serve_engine_panicked",
         "serve engine thread panicked".to_string(),
         Diagnostic::make_fields(&[]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Transfer staging tempdir failed. Takes the wrapped failure;
-/// `{reason:#}` formatting lives here.
+/// `flatten_chain` rendering lives here.
 #[cfg(feature = "net")]
-pub fn serve_transfer_tempdir_failed(reason: &anyhow::Error) -> anyhow::Error {
-    let reason_text = format!("{reason:#}");
+pub fn serve_transfer_tempdir_failed(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("serve transfer tempdir failed: {reason_text}");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.serve_transfer_tempdir_failed",
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Fetch descriptor decode failed. Takes the concrete serialization
 /// failure; rendering lives here.
 #[cfg(feature = "net")]
-pub fn serve_fetch_descriptor_decode_failed(reason: &serde_json::Error) -> anyhow::Error {
+pub fn serve_fetch_descriptor_decode_failed(reason: &serde_json::Error) -> Diagnostic {
     let reason_text = reason.to_string();
     let message = format!("serve fetch descriptor decode failed: {reason_text}");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.serve_fetch_descriptor_decode_failed",
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Unpack staging tempdir failed. Takes the wrapped failure;
-/// `{reason:#}` formatting lives here.
+/// `flatten_chain` rendering lives here.
 #[cfg(feature = "net")]
-pub fn serve_staging_tempdir_failed(reason: &anyhow::Error) -> anyhow::Error {
-    let reason_text = format!("{reason:#}");
+pub fn serve_staging_tempdir_failed(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("serve staging tempdir failed: {reason_text}");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.serve_staging_tempdir_failed",
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Push staging tempdir failed. Takes the wrapped failure;
-/// `{reason:#}` formatting lives here.
+/// `flatten_chain` rendering lives here.
 #[cfg(feature = "net")]
-pub fn serve_push_tempdir_failed(reason: &anyhow::Error) -> anyhow::Error {
-    let reason_text = format!("{reason:#}");
+pub fn serve_push_tempdir_failed(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("serve push tempdir failed: {reason_text}");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.serve_push_tempdir_failed",
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Guest push source escapes staging. Takes the underlying failure;
-/// `{reason:#}` formatting lives here.
+/// `flatten_chain` rendering lives here.
 #[cfg(feature = "net")]
-pub fn push_source_escapes(guest_src: &str, reason: &anyhow::Error) -> anyhow::Error {
-    let reason_text = format!("{reason:#}");
+pub fn push_source_escapes(guest_src: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("guest push source {guest_src:?} escapes staging: {reason_text}");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.serve_push_source_escapes",
         message,
         Diagnostic::make_fields(&[("source", guest_src), ("reason", &reason_text)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Guest push source unreadable. Takes the underlying failure;
-/// `{reason:#}` formatting lives here.
+/// `flatten_chain` rendering lives here.
 #[cfg(feature = "net")]
-pub fn push_source_unreadable(path: &str, reason: &anyhow::Error) -> anyhow::Error {
-    let reason_text = format!("{reason:#}");
+pub fn push_source_unreadable(path: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("guest push source {path:?} unreadable: {reason_text}");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.serve_push_source_unreadable",
         message,
         Diagnostic::make_fields(&[("source", path), ("reason", &reason_text)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Guest push source missing from staging.
 #[cfg(feature = "net")]
-pub fn push_source_missing(guest_src: &str, reason: &anyhow::Error) -> anyhow::Error {
-    let reason_text = format!("{reason:#}");
+pub fn push_source_missing(guest_src: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("guest push source {guest_src:?} missing: {reason_text}");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.serve_push_source_missing",
         message,
         Diagnostic::make_fields(&[("source", guest_src), ("reason", &reason_text)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// `--mcp` without piped stdio.
@@ -732,6 +718,14 @@ mod tests {
     #[cfg(feature = "net")]
     fn serde_err() -> serde_json::Error {
         serde_json::from_slice::<serde_json::Value>(b"{bad}").unwrap_err()
+    }
+
+    /// Sample keyed reason for serve-ctor tests: the ctors take
+    /// `&Diagnostic` and inline its `flatten_chain` text, so a keyed
+    /// sample pins the same bytes the old `anyhow!("...")` literals did.
+    #[cfg(feature = "net")]
+    fn sample_reason(text: &str) -> Diagnostic {
+        Diagnostic::new("t.reason", text.to_string(), Diagnostic::make_fields(&[]))
     }
 
     #[test]
@@ -834,67 +828,79 @@ mod tests {
             #[cfg(windows)]
             ("cli.shell_temp_missing_parent", shell_temp_missing_parent()),
             #[cfg(feature = "net")]
-            ("cli.remote_serve_runs_alone", remote_serve_runs_alone()),
+            (
+                "cli.remote_serve_runs_alone",
+                anyhow::Error::from(remote_serve_runs_alone()),
+            ),
             #[cfg(feature = "net")]
-            ("cli.remote_serve_needs_stdio", remote_serve_needs_stdio()),
+            (
+                "cli.remote_serve_needs_stdio",
+                anyhow::Error::from(remote_serve_needs_stdio()),
+            ),
             #[cfg(feature = "net")]
-            ("cli.serve_fetch_tar_no_stage", fetch_tar_no_stage()),
+            (
+                "cli.serve_fetch_tar_no_stage",
+                anyhow::Error::from(fetch_tar_no_stage()),
+            ),
             #[cfg(feature = "net")]
             (
                 "cli.serve_fetch_dir_escapes",
-                fetch_dir_escapes("a", &anyhow::anyhow!("root")),
+                anyhow::Error::from(fetch_dir_escapes("a", &sample_reason("root"))),
             ),
             #[cfg(feature = "net")]
             (
                 "cli.serve_fetch_file_escapes",
-                fetch_file_escapes("a", &anyhow::anyhow!("root")),
+                anyhow::Error::from(fetch_file_escapes("a", &sample_reason("root"))),
             ),
             #[cfg(feature = "net")]
             (
                 "cli.serve_fetch_parent_escapes",
-                fetch_parent_escapes("a", &anyhow::anyhow!("root")),
+                anyhow::Error::from(fetch_parent_escapes("a", &sample_reason("root"))),
             ),
             #[cfg(feature = "net")]
             (
                 "cli.serve_fetch_symlink_refused",
-                fetch_symlink_refused("a", "b"),
+                anyhow::Error::from(fetch_symlink_refused("a", "b")),
             ),
             #[cfg(feature = "net")]
-            ("cli.serve_engine_panicked", serve_engine_panicked()),
+            (
+                "cli.serve_engine_panicked",
+                anyhow::Error::from(serve_engine_panicked()),
+            ),
             #[cfg(feature = "net")]
             (
                 "cli.serve_transfer_tempdir_failed",
-                serve_transfer_tempdir_failed(&anyhow::anyhow!("boom")),
+                anyhow::Error::from(serve_transfer_tempdir_failed(&sample_reason("boom"))),
             ),
             #[cfg(feature = "net")]
             (
                 "cli.serve_fetch_descriptor_decode_failed",
-                serve_fetch_descriptor_decode_failed(&serde_err()),
+                anyhow::Error::from(serve_fetch_descriptor_decode_failed(&serde_err())),
             ),
             #[cfg(feature = "net")]
             (
                 "cli.serve_staging_tempdir_failed",
-                serve_staging_tempdir_failed(&anyhow::anyhow!("boom")),
+                anyhow::Error::from(serve_staging_tempdir_failed(&sample_reason("boom"))),
             ),
             #[cfg(feature = "net")]
             (
                 "cli.serve_push_tempdir_failed",
-                serve_push_tempdir_failed(&anyhow::anyhow!("boom")),
+                anyhow::Error::from(serve_push_tempdir_failed(&sample_reason("boom"))),
             ),
             #[cfg(feature = "net")]
             (
                 "cli.serve_push_source_escapes",
-                push_source_escapes("a", &anyhow::anyhow!("root")),
+                anyhow::Error::from(push_source_escapes("a", &sample_reason("root"))),
             ),
             #[cfg(feature = "net")]
             (
                 "cli.serve_push_source_unreadable",
-                push_source_unreadable("a", &anyhow::anyhow!("root")),
+                anyhow::Error::from(push_source_unreadable("a", &sample_reason("root"))),
             ),
             #[cfg(feature = "net")]
             (
                 "cli.serve_push_source_missing",
-                push_source_missing("a", &anyhow::anyhow!("root")),
+                anyhow::Error::from(push_source_missing("a", &sample_reason("root"))),
             ),
             #[cfg(feature = "mcp")]
             ("cli.mcp_needs_stdio", mcp_needs_stdio()),
@@ -1091,42 +1097,30 @@ mod tests {
     #[cfg(feature = "net")]
     #[test]
     fn serve_staging_messages_name_the_member() {
-        let err = fetch_dir_escapes("a", &anyhow::anyhow!("root"));
+        let err = fetch_dir_escapes("a", &sample_reason("root"));
         assert!(err.to_string().contains("\"a\""), "{err}");
         assert!(err.to_string().contains("root"), "{err}");
         let err = fetch_symlink_refused("a", "b");
         assert_eq!(
-            err.downcast_ref::<Diagnostic>().expect("typed").message(),
+            err.message(),
             "fetch symlink \"a\" -> \"b\" refused: fetch entries are files"
         );
-        let err = push_source_unreadable("a", &anyhow::anyhow!("denied"));
+        let err = push_source_unreadable("a", &sample_reason("denied"));
         assert!(err.to_string().contains("denied"), "{err}");
         assert_eq!(
-            serve_transfer_tempdir_failed(&anyhow::anyhow!("boom"))
-                .downcast_ref::<Diagnostic>()
-                .expect("typed")
-                .message(),
+            serve_transfer_tempdir_failed(&sample_reason("boom")).message(),
             "serve transfer tempdir failed: boom"
         );
         assert_eq!(
-            serve_fetch_descriptor_decode_failed(&serde_err())
-                .downcast_ref::<Diagnostic>()
-                .expect("typed")
-                .message(),
+            serve_fetch_descriptor_decode_failed(&serde_err()).message(),
             "serve fetch descriptor decode failed: key must be a string at line 1 column 2"
         );
         assert_eq!(
-            serve_staging_tempdir_failed(&anyhow::anyhow!("boom"))
-                .downcast_ref::<Diagnostic>()
-                .expect("typed")
-                .message(),
+            serve_staging_tempdir_failed(&sample_reason("boom")).message(),
             "serve staging tempdir failed: boom"
         );
         assert_eq!(
-            serve_push_tempdir_failed(&anyhow::anyhow!("boom"))
-                .downcast_ref::<Diagnostic>()
-                .expect("typed")
-                .message(),
+            serve_push_tempdir_failed(&sample_reason("boom")).message(),
             "serve push tempdir failed: boom"
         );
     }

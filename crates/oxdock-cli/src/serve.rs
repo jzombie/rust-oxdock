@@ -18,6 +18,8 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 
+use oxdock_diagnostics::flatten_chain;
+
 use crate::errors;
 use muxio_core::rpc::rpc_internals::RpcStreamEvent;
 use muxio_rpc_service_endpoint::{RpcServiceEndpointInterface, StreamResponder};
@@ -103,8 +105,8 @@ struct FetchStage {
 
 impl FetchStage {
     fn new() -> Result<Self> {
-        let dir = GuardedPath::tempdir()
-            .map_err(|err| errors::serve_transfer_tempdir_failed(&anyhow::Error::from(err)))?;
+        let dir =
+            GuardedPath::tempdir().map_err(|err| errors::serve_transfer_tempdir_failed(&err))?;
         let root = dir.as_guarded_path().clone();
         let resolver = PathResolver::new(root.root(), root.root())?;
         // Memory-backed under Miri: the serve loop never runs there (no
@@ -134,7 +136,7 @@ type HelloMap = Arc<Mutex<HashMap<u32, Vec<u8>>>>;
 pub fn serve() -> Result<()> {
     use std::io::IsTerminal;
     if std::io::stdin().is_terminal() || std::io::stdout().is_terminal() {
-        return Err(errors::remote_serve_needs_stdio());
+        return Err(anyhow::Error::from(errors::remote_serve_needs_stdio()));
     }
     let setup = RpcSyncServer::stdio();
     let surface = Arc::new(module_surface());
@@ -266,7 +268,7 @@ fn feed_exec(exec: &mut GuestExec, bytes: &[u8]) -> Result<()> {
         let (chunk, rest) = cursor.split_at(take);
         let (Some(stage), Some(hash)) = (exec.fetch_stage.as_mut(), exec.fetch_hash.as_mut())
         else {
-            return Err(errors::fetch_tar_no_stage());
+            return Err(anyhow::Error::from(errors::fetch_tar_no_stage()));
         };
         use sha2::Digest;
         stage.spill.write_all(chunk)?;
@@ -382,8 +384,7 @@ fn prepare_staging(
     spill: &mut oxdock_core::TransferStage,
 ) -> Result<(GuardedPath, oxdock_fs::GuardedTempDir, PathResolver)> {
     spill.rewind()?;
-    let dir = GuardedPath::tempdir()
-        .map_err(|err| errors::serve_staging_tempdir_failed(&anyhow::Error::from(err)))?;
+    let dir = GuardedPath::tempdir().map_err(|err| errors::serve_staging_tempdir_failed(&err))?;
     let staging = dir.as_guarded_path().clone();
     let resolver = PathResolver::new(staging.root(), staging.root())?;
     tar::unpack_from(spill, &mut |entry| match entry {
@@ -393,18 +394,20 @@ fn prepare_staging(
             }
             let dest = staging
                 .join(&path)
-                .map_err(|err| errors::fetch_dir_escapes(&path, &anyhow::Error::from(err)))?;
+                .map_err(|err| errors::fetch_dir_escapes(&path, &err))?;
             resolver.create_dir_all(&dest)?;
             Ok(())
         }
         tar::StreamedEntry::File { path, reader, .. } => {
             let dest = staging
                 .join(&path)
-                .map_err(|err| errors::fetch_file_escapes(&path, &anyhow::Error::from(err)))?;
+                .map_err(|err| errors::fetch_file_escapes(&path, &err))?;
             if let Some(idx) = path.rfind('/') {
-                resolver.create_dir_all(&staging.join(&path[..idx]).map_err(|err| {
-                    errors::fetch_parent_escapes(&path[..idx], &anyhow::Error::from(err))
-                })?)?;
+                resolver.create_dir_all(
+                    &staging
+                        .join(&path[..idx])
+                        .map_err(|err| errors::fetch_parent_escapes(&path[..idx], &err))?,
+                )?;
             }
             let mut writer = resolver.open_write(&dest)?;
             let mut buf = [0u8; 65536];
@@ -421,7 +424,9 @@ fn prepare_staging(
         tar::StreamedEntry::Symlink { path, target } => {
             // Fetch symlinks resolve to content host-side already; a
             // symlink member here is unexpected. Refuse rather than guess.
-            Err(errors::fetch_symlink_refused(&path, &target))
+            Err(anyhow::Error::from(errors::fetch_symlink_refused(
+                &path, &target,
+            )))
         }
     })?;
     Ok((staging, dir, resolver))
@@ -458,15 +463,7 @@ fn run_guest_engine(
     let engine_done_emit = Arc::clone(&engine_done);
     let engine_thread = std::thread::Builder::new()
         .name("oxdock-serve-engine-inner".to_string())
-        // Interim anyhow bridge for the serve bulk: the engine is now
-        // Diagnostic-native; the outcome below still renders through the
-        // anyhow `{:#}` chain-join and reads `exit_code_of(&anyhow)`.
-        // The serve error-owner conversion removes this bridge.
-        .spawn(move || {
-            engine
-                .run_script(&staging_root_for_engine, &script_text)
-                .map_err(anyhow::Error::from)
-        })
+        .spawn(move || engine.run_script(&staging_root_for_engine, &script_text))
         .expect("serve engine inner spawn failed");
     // Emitter pump: position-tracked drains keep memory bounded no matter
     // how much the guest produces.
@@ -537,8 +534,8 @@ fn run_guest_engine(
             // Guest EXIT relays its code on the wire: the host re-raises
             // it as its own EXIT so the CLI exits with what the guest
             // asked for.
-            let code = crate::exit_code_of(&err);
-            (false, Some(format!("{err:#}")), code)
+            let code = crate::exit_code_of_diag(&err);
+            (false, Some(flatten_chain(&err)), code)
         }
     };
     let result = types::ExecResult {
@@ -597,7 +594,7 @@ fn pack_manifest(
     for guest_src in &ordered {
         let src = staging
             .join(guest_src)
-            .map_err(|err| errors::push_source_escapes(guest_src, &anyhow::Error::from(err)))?;
+            .map_err(|err| errors::push_source_escapes(guest_src, &err))?;
         match resolver.entry_kind(&src) {
             Ok(oxdock_fs::EntryKind::Dir) => {
                 dirs.push(guest_src.clone());
@@ -615,13 +612,10 @@ fn pack_manifest(
                                 stack.push((child, child_rel));
                             }
                             _ => {
-                                let len =
-                                    resolver.metadata(&child).map(|m| m.len()).map_err(|e| {
-                                        errors::push_source_unreadable(
-                                            &child_rel,
-                                            &anyhow::Error::new(e),
-                                        )
-                                    })?;
+                                let len = resolver
+                                    .metadata(&child)
+                                    .map(|m| m.len())
+                                    .map_err(|e| errors::push_source_unreadable(&child_rel, &e))?;
                                 files.push((
                                     child_rel,
                                     len,
@@ -633,9 +627,10 @@ fn pack_manifest(
                 }
             }
             Ok(_) => {
-                let len = resolver.metadata(&src).map(|m| m.len()).map_err(|e| {
-                    errors::push_source_unreadable(guest_src, &anyhow::Error::new(e))
-                })?;
+                let len = resolver
+                    .metadata(&src)
+                    .map(|m| m.len())
+                    .map_err(|e| errors::push_source_unreadable(guest_src, &e))?;
                 files.push((
                     guest_src.clone(),
                     len,
@@ -643,15 +638,13 @@ fn pack_manifest(
                 ));
             }
             Err(err) => {
-                return Err(errors::push_source_missing(
-                    guest_src,
-                    &anyhow::Error::new(err),
-                ));
+                return Err(anyhow::Error::from(errors::push_source_missing(
+                    guest_src, &err,
+                )));
             }
         }
     }
-    let push_dir = GuardedPath::tempdir()
-        .map_err(|err| errors::serve_push_tempdir_failed(&anyhow::Error::from(err)))?;
+    let push_dir = GuardedPath::tempdir().map_err(|err| errors::serve_push_tempdir_failed(&err))?;
     let push_root = push_dir.as_guarded_path().clone();
     let push_resolver = PathResolver::new(push_root.root(), push_root.root())?;
     // Memory-backed under Miri: same unreachable-spill rationale as

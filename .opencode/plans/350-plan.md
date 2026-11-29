@@ -2573,3 +2573,42 @@ Batches stay file-sized with the standard per-bulk gates.
   failures), `cargo clippy --workspace --all-targets`
   clean (exit 0, zero warnings), `rustfmt --edition 2024
   --check` clean on all 15 touched files.
+
+- Serve error-owner conversion (2026-11-29): the 15
+  net-gated CLI serve-path ctors in `errors.rs`
+  (`remote_serve_*`, `fetch_*`, `serve_*`,
+  `push_source_*`) flipped to `Diagnostic`; reason
+  params `&anyhow::Error` -> `&Diagnostic`, chain text
+  `format!("{reason:#}")` -> `flatten_chain` (byte-identical:
+  `{anyhow:#}` over a reclaimed `Diagnostic` equals its
+  `flatten_chain`, B3a net inline-text convention, no
+  `with_source`), `anyhow::Error::new(diag)` wrappers
+  dropped (direct tail return, no `let_and_return`).
+  `serve.rs` call sites drop all 10
+  `&anyhow::Error::from` / `&anyhow::Error::new`
+  adapters (`&err` / `&e` verbatim); the 4 bare-return
+  sites hold via explicit `anyhow::Error::from`
+  (sanctioned `From` transport, serve fns stay
+  `anyhow::Result` interim carriers with keyed owners;
+  the apply-callback `Err` rides the B6 boundary shape).
+  Engine thread interim bridge removed (direct
+  `DiagnosticResult` join); outcome renders via
+  `flatten_chain` + new `crate::exit_code_of_diag`
+  re-export (`core exec/mod.rs`, `cli lib.rs`), so guest
+  EXIT codes still relay and multi-frame chains still
+  join without the anyhow carrier. `fetch`/`pack`
+  spill-path `{err:#}` renders untouched (still anyhow
+  values). Tests: new `sample_reason` keyed helper
+  replaces the 14 `anyhow!("...")` reason literals;
+  key pins hold via `anyhow::Error::from` wrap at the
+  test boundary, message pins read `.message()`
+  directly. Explicitly NOT migrated (follow-up bulks):
+  serve fns to `DiagnosticResult` (needs keyed owners
+  for the `io::Result` spill/hash sites) and the
+  remaining CLI `errors.rs` owners. Gates: `cargo test
+  -p oxdock-cli` green (50 + 12), `cargo test -p
+  oxdock-core --lib` green (433), full `cargo test
+  --workspace` green (2721 passed, 0 failed),
+  `cargo clippy --workspace --all-targets` zero
+  warnings, `rustfmt --edition 2024 --check` clean on
+  all 4 touched files.
