@@ -575,6 +575,36 @@ pub fn fetch_symlink_refused(path: &str, target: &str) -> Diagnostic {
     )
 }
 
+/// Fetch spill write failure. Takes the underlying I/O failure; the
+/// text is inlined, so no source rides along. Sibling of
+/// `eval_remote_rewind_failed` for the serve feed loop (fetch tarball
+/// bytes into the spill stage).
+#[cfg(feature = "net")]
+pub fn serve_fetch_spill_write_failed(reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("serve fetch spill write failed: {reason_text}");
+    Diagnostic::new(
+        "cli.serve_fetch_spill_write_failed",
+        message,
+        Diagnostic::make_fields(&[("reason", &reason_text)]),
+    )
+}
+
+/// Fetch member streaming I/O failure. Takes the member path and the
+/// underlying I/O failure; the text is inlined, so no source rides
+/// along. Shared by the prepare-staging member read/write sites (one
+/// key, one mode), mirroring `eval_unarchive_member_failed`.
+#[cfg(feature = "net")]
+pub fn serve_fetch_member_failed(path: &str, reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("fetch member {path:?} failed: {reason_text}");
+    Diagnostic::new(
+        "cli.serve_fetch_member_failed",
+        message,
+        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+    )
+}
+
 /// Serve engine worker thread panicked (internal invariant).
 #[cfg(feature = "net")]
 pub fn serve_engine_panicked() -> Diagnostic {
@@ -632,6 +662,34 @@ pub fn serve_push_tempdir_failed(reason: &Diagnostic) -> Diagnostic {
     let message = format!("serve push tempdir failed: {reason_text}");
     Diagnostic::new(
         "cli.serve_push_tempdir_failed",
+        message,
+        Diagnostic::make_fields(&[("reason", &reason_text)]),
+    )
+}
+
+/// Push spill flush failure. Takes the underlying I/O failure; the
+/// text is inlined, so no source rides along. Covers the packed-tar
+/// flush into the push spill before the hash pass.
+#[cfg(feature = "net")]
+pub fn serve_push_spill_flush_failed(reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("serve push spill flush failed: {reason_text}");
+    Diagnostic::new(
+        "cli.serve_push_spill_flush_failed",
+        message,
+        Diagnostic::make_fields(&[("reason", &reason_text)]),
+    )
+}
+
+/// Push spill hash failure. Takes the underlying I/O failure; the
+/// text is inlined, so no source rides along. Covers the re-read
+/// hash pass over the push spill.
+#[cfg(feature = "net")]
+pub fn serve_push_spill_hash_failed(reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("serve push spill hash failed: {reason_text}");
+    Diagnostic::new(
+        "cli.serve_push_spill_hash_failed",
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
     )
@@ -726,6 +784,14 @@ mod tests {
     #[cfg(feature = "net")]
     fn sample_reason(text: &str) -> Diagnostic {
         Diagnostic::new("t.reason", text.to_string(), Diagnostic::make_fields(&[]))
+    }
+
+    /// Sample I/O failure for the spill/hash/member ctors: test-only
+    /// `std::io::Error` construction (never `anyhow!`), so the
+    /// `{reason:#}` inline text pins to `"boom"`.
+    #[cfg(feature = "net")]
+    fn io_err() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "boom")
     }
 
     #[test]
@@ -864,6 +930,16 @@ mod tests {
             ),
             #[cfg(feature = "net")]
             (
+                "cli.serve_fetch_spill_write_failed",
+                anyhow::Error::from(serve_fetch_spill_write_failed(&io_err())),
+            ),
+            #[cfg(feature = "net")]
+            (
+                "cli.serve_fetch_member_failed",
+                anyhow::Error::from(serve_fetch_member_failed("a", &io_err())),
+            ),
+            #[cfg(feature = "net")]
+            (
                 "cli.serve_engine_panicked",
                 anyhow::Error::from(serve_engine_panicked()),
             ),
@@ -886,6 +962,16 @@ mod tests {
             (
                 "cli.serve_push_tempdir_failed",
                 anyhow::Error::from(serve_push_tempdir_failed(&sample_reason("boom"))),
+            ),
+            #[cfg(feature = "net")]
+            (
+                "cli.serve_push_spill_flush_failed",
+                anyhow::Error::from(serve_push_spill_flush_failed(&io_err())),
+            ),
+            #[cfg(feature = "net")]
+            (
+                "cli.serve_push_spill_hash_failed",
+                anyhow::Error::from(serve_push_spill_hash_failed(&io_err())),
             ),
             #[cfg(feature = "net")]
             (
@@ -1122,6 +1208,22 @@ mod tests {
         assert_eq!(
             serve_push_tempdir_failed(&sample_reason("boom")).message(),
             "serve push tempdir failed: boom"
+        );
+        assert_eq!(
+            serve_fetch_spill_write_failed(&io_err()).message(),
+            "serve fetch spill write failed: boom"
+        );
+        assert_eq!(
+            serve_fetch_member_failed("a", &io_err()).message(),
+            "fetch member \"a\" failed: boom"
+        );
+        assert_eq!(
+            serve_push_spill_flush_failed(&io_err()).message(),
+            "serve push spill flush failed: boom"
+        );
+        assert_eq!(
+            serve_push_spill_hash_failed(&io_err()).message(),
+            "serve push spill hash failed: boom"
         );
     }
 

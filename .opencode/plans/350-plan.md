@@ -2612,3 +2612,42 @@ Batches stay file-sized with the standard per-bulk gates.
   `cargo clippy --workspace --all-targets` zero
   warnings, `rustfmt --edition 2024 --check` clean on
   all 4 touched files.
+
+- Serve fn flip (2026-11-29): `FetchStage::new`,
+  `feed_exec`, `prepare_staging`, `pack_manifest` to
+  `DiagnosticResult`; 4 new keyed io owners in
+  `errors.rs` (`serve_fetch_spill_write_failed`,
+  `serve_fetch_member_failed`,
+  `serve_push_spill_flush_failed`,
+  `serve_push_spill_hash_failed`, all `&std::io::Error`
+  typed-source with inlined `{reason:#}` text, net
+  convention, no `with_source`). Spill write
+  (`feed_exec`), member read/write/flush (prepare
+  callback, one key mirroring
+  `eval_unarchive_member_failed`), push flush + hash
+  re-read (`pack_manifest`) now keyed; every other `?`
+  was already `DiagnosticResult` (fs resolver fns,
+  `TransferStage::new_spill`/`rewind`, `tar::pack_to` /
+  `unpack_from`). Callback stays `anyhow::Result` (B6
+  boundary): member wraps ride `?` auto-`From`
+  (transparent, reclaimed by `from_anyhow`), the
+  symlink arm holds via explicit
+  `anyhow::Error::from` (sanctioned transport; bare
+  `Err(ctor)` does not auto-convert). Call-site
+  renders: `feed_exec`/`pack_manifest` via
+  `flatten_chain`, `prepare_staging` keeps the
+  `"fetch unpack: "` wire prefix over
+  `flatten_chain`. `serve()` stays `anyhow::Result`
+  (documented interim carrier: only foreign muxio
+  registration errors + the keyed stdio gate; a keyed
+  `RpcServiceEndpointError` owner is its own bulk).
+  `use anyhow::Result` dropped from `serve.rs` (only
+  three qualified `anyhow::` paths remain). Tests: new
+  `io_err()` sample helper (`BrokenPipe`/`"boom"`,
+  never `anyhow!`); 4 key pins + 4 exact message pins.
+  Gates: `cargo test -p oxdock-cli` green (50 + 12),
+  `cargo test -p oxdock-core --lib` green (433), full
+  `cargo test --workspace` green (93 targets ok, zero
+  failures), `cargo clippy --workspace --all-targets`
+  zero warnings, `rustfmt --edition 2024 --check`
+  clean on both touched files.
