@@ -2837,3 +2837,46 @@ Batches stay file-sized with the standard per-bulk gates.
   warnings, `rustfmt --edition 2024 --check` clean on
   `lib.rs` + `errors.rs`, `cargo check -p oxdock-cli
   --no-default-features --all-targets` clean.
+
+- CLI carrier flip part 4: private run layer + `run_script`
+  (2026-11-29). `run_cli_steps`, `parse_cli_script`,
+  `print_dry_run`, `execute_with_shell_runner` (+ its
+  `shell_runner` bound), `execute_for_test`,
+  `maybe_reexec_shell_to_temp` (windows-only),
+  `run_shell`, and pub `run_script` flipped to
+  `DiagnosticResult`; 7 `anyhow::Error::from` envelopes
+  deleted (direct tail returns / native `?`, incl. the
+  `parse_cli_script` reclaim-or-passthrough map and the
+  stdin double-`map_err`). No new owners: core
+  (`run_steps_*`, `parse_script_with_modules` via
+  `engine_parse_failed`, `validate_steps_*`,
+  `dry_run_closure`), fs (`PathResolver`,
+  `materialize`, `copy_file_from_unguarded`), net-plugin,
+  and `spawn_interactive_shell` are already native, and
+  the io/lexopt sites kept their keyed owners — the
+  leaves-first payoff again. `unlinked_module_error`
+  returns `Option<Diagnostic>` now (direct ctor); its
+  test reads `.key()`. `execute()` holds via one
+  `Ok(...?)` A1 bridge; `run`, `execute_with_result`,
+  `process_exit_code` stay anyhow interim carriers with
+  zero changes. Tests: shell-runner closure drops its
+  `.context` for native `?` (the exit-code `.context`s
+  are inherent-method calls on anyhow values and stay
+  as allowed test scaffolding; `use anyhow::Context`
+  removed as unused). `maybe_reexec` is `#[cfg(windows)]`
+  so its 3 changed lines ride inspection-only on macOS
+  (mechanical envelope deletions, same pattern as the
+  compiled sites). `run_script` callers are safe (only
+  `tests/integration/script.rs`, `.unwrap()`-only).
+  Follow-up: public `run`/`execute`/`execute_with_result`/
+  `process_exit_code` + `serve_mcp` lift decision
+  (`oxdock_mcp::init_handler` still foreign anyhow;
+  `build_inner` underneath is already `DiagnosticResult`),
+  then binary + integration callers. Gates:
+  `cargo test -p oxdock-cli` green (50 + 12),
+  `cargo test -p oxdock-cli --no-default-features`
+  green (44 + 12), `cargo clippy -p oxdock-cli
+  --all-targets` zero warnings (one `Ok(...?)`
+  lint fixed by returning the native call directly),
+  `rustfmt --edition 2024 --check` clean on `lib.rs`,
+  `cargo check --workspace --all-targets` clean.

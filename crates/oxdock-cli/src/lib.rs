@@ -133,26 +133,26 @@ fn run_cli_steps(
     #[cfg(feature = "net")] registry: Option<&Arc<EndpointRegistry>>,
     #[cfg(not(feature = "net"))] registry: Option<&Arc<()>>,
     entry_file: Option<GuardedPath>,
-) -> Result<oxdock_core::exec::LazyRunOutput> {
-    Ok(run_steps_with_lazy_snapshot_and_modules_and_entry(
+) -> DiagnosticResult<oxdock_core::exec::LazyRunOutput> {
+    run_steps_with_lazy_snapshot_and_modules_and_entry(
         workspace_root,
         steps,
         io,
         cli_host_modules_with(registry),
         cli_host_types(),
         entry_file,
-    )?)
+    )
 }
 
 /// Parse a CLI script against STD plus any bundled host modules. Without
 /// extra modules this is exactly `parse_script`, so base-build behavior
 /// never changes.
-fn parse_cli_script(script: &str) -> Result<Vec<Step>> {
+fn parse_cli_script(script: &str) -> DiagnosticResult<Vec<Step>> {
     parse_script_with_modules(script, cli_module_table()).map_err(|e| {
         if let Some(unlinked) = unlinked_module_error(script) {
             return unlinked;
         }
-        anyhow::Error::from(e)
+        e
     })
 }
 
@@ -177,7 +177,7 @@ fn unlinked_modules() -> Vec<(&'static str, &'static str)> {
 /// token level: the genuine error rides through), in full-feature
 /// builds (nothing is unlinked), or when no unlinked module is
 /// imported (genuine parse error rides through unchanged).
-fn unlinked_module_error(script: &str) -> Option<anyhow::Error> {
+fn unlinked_module_error(script: &str) -> Option<oxdock_diagnostics::Diagnostic> {
     let unlinked = unlinked_modules();
     if unlinked.is_empty() {
         return None;
@@ -185,9 +185,7 @@ fn unlinked_module_error(script: &str) -> Option<anyhow::Error> {
     let toks = oxdock_parser::lex_str(script).ok()?;
     for (module, feature) in unlinked {
         if imports_module(&toks, module) {
-            return Some(anyhow::Error::from(errors::module_unlinked(
-                module, feature,
-            )));
+            return Some(errors::module_unlinked(module, feature));
         }
     }
     None
@@ -268,7 +266,7 @@ fn print_dry_run(
     steps: &[Step],
     script: &ScriptSource,
     workspace_root: &GuardedPath,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let table = cli_module_table();
     let entry_file = entry_file_of(script);
     // Shared validation before any listing: same closure check as
@@ -646,7 +644,12 @@ pub fn version() -> String {
 
 pub fn execute(opts: Options, workspace_root: GuardedPath) -> Result<()> {
     init_temp_gc();
-    execute_with_shell_runner(opts, workspace_root, run_shell, true)
+    Ok(execute_with_shell_runner(
+        opts,
+        workspace_root,
+        run_shell,
+        true,
+    )?)
 }
 
 /// Output of a script execution (issue #131).
@@ -889,9 +892,9 @@ fn execute_with_shell_runner<F>(
     workspace_root: GuardedPath,
     shell_runner: F,
     require_tty: bool,
-) -> Result<()>
+) -> DiagnosticResult<()>
 where
-    F: FnOnce(&GuardedPath, &GuardedPath) -> Result<()>,
+    F: FnOnce(&GuardedPath, &GuardedPath) -> DiagnosticResult<()>,
 {
     #[cfg(windows)]
     maybe_reexec_shell_to_temp(&opts)?;
@@ -911,15 +914,14 @@ where
                 if opts.shell {
                     String::new()
                 } else {
-                    return Err(anyhow::Error::from(errors::script_stdin_missing()));
+                    return Err(errors::script_stdin_missing());
                 }
             } else {
                 let mut buf = String::new();
                 stdin
                     .lock()
                     .read_to_string(&mut buf)
-                    .map_err(|e| errors::read_script_stdin(&e))
-                    .map_err(anyhow::Error::from)?;
+                    .map_err(|e| errors::read_script_stdin(&e))?;
                 buf
             }
         }
@@ -997,7 +999,7 @@ where
     // If requested, drop into an interactive shell after running the script.
     if opts.shell {
         if require_tty && !has_controlling_tty() {
-            return Err(anyhow::Error::from(errors::shell_needs_tty()));
+            return Err(errors::shell_needs_tty());
         }
         // The shell needs a concrete directory: materialize here at shell
         // entry (not at startup) when the script left the snapshot pending,
@@ -1029,9 +1031,13 @@ where
 }
 
 #[cfg(test)]
-fn execute_for_test<F>(opts: Options, workspace_root: GuardedPath, shell_runner: F) -> Result<()>
+fn execute_for_test<F>(
+    opts: Options,
+    workspace_root: GuardedPath,
+    shell_runner: F,
+) -> DiagnosticResult<()>
 where
-    F: FnOnce(&GuardedPath, &GuardedPath) -> Result<()>,
+    F: FnOnce(&GuardedPath, &GuardedPath) -> DiagnosticResult<()>,
 {
     execute_with_shell_runner(opts, workspace_root, shell_runner, false)
 }
@@ -1057,7 +1063,7 @@ fn has_controlling_tty() -> bool {
 }
 
 #[cfg(windows)]
-fn maybe_reexec_shell_to_temp(opts: &Options) -> Result<()> {
+fn maybe_reexec_shell_to_temp(opts: &Options) -> DiagnosticResult<()> {
     // Only used for interactive shells. Copy the binary to a temp path and run it there so the
     // original target exe is free for rebuilding while the shell stays open.
     if !opts.shell {
@@ -1087,7 +1093,7 @@ fn maybe_reexec_shell_to_temp(opts: &Options) -> Result<()> {
     // outside the temp dir, so use `copy_file_from_external`.
     let temp_root_guard = temp_file
         .parent()
-        .ok_or_else(|| anyhow::Error::from(errors::shell_temp_missing_parent()))?;
+        .ok_or_else(errors::shell_temp_missing_parent)?;
     let resolver_temp = PathResolver::new(temp_root_guard.as_path(), temp_root_guard.as_path())?;
     let dest = temp_file;
     #[allow(clippy::disallowed_types)]
@@ -1099,20 +1105,15 @@ fn maybe_reexec_shell_to_temp(opts: &Options) -> Result<()> {
     let mut cmd = CommandBuilder::new(dest.as_path());
     cmd.args(std::env::args_os().skip(1));
     cmd.env(oxdock_env::oxdock::SHELL_REEXEC, "1");
-    cmd.spawn().map_err(|e| {
-        anyhow::Error::from(errors::spawn_shell_from(&dest.display().to_string(), &e))
-    })?;
+    cmd.spawn()
+        .map_err(|e| errors::spawn_shell_from(&dest.display().to_string(), &e))?;
 
     // Exit immediately so the original binary can be rebuilt while the shell child stays running.
     std::process::exit(0);
 }
 
-pub fn run_script(workspace_root: &GuardedPath, steps: &[Step]) -> Result<()> {
-    Ok(run_steps_with_context(
-        workspace_root,
-        workspace_root,
-        steps,
-    )?)
+pub fn run_script(workspace_root: &GuardedPath, steps: &[Step]) -> DiagnosticResult<()> {
+    run_steps_with_context(workspace_root, workspace_root, steps)
 }
 
 fn shell_banner(cwd: &GuardedPath, workspace_root: &GuardedPath) -> String {
@@ -1142,12 +1143,8 @@ fn shell_banner(cwd: &GuardedPath, workspace_root: &GuardedPath) -> String {
     "}
 }
 
-fn run_shell(cwd: &GuardedPath, workspace_root: &GuardedPath) -> Result<()> {
-    Ok(oxdock_process::spawn_interactive_shell(
-        cwd,
-        workspace_root,
-        &shell_banner(cwd, workspace_root),
-    )?)
+fn run_shell(cwd: &GuardedPath, workspace_root: &GuardedPath) -> DiagnosticResult<()> {
+    oxdock_process::spawn_interactive_shell(cwd, workspace_root, &shell_banner(cwd, workspace_root))
 }
 
 // `command_path` now lives in `oxdock-fs` to centralize Path usage.
@@ -1155,7 +1152,6 @@ fn run_shell(cwd: &GuardedPath, workspace_root: &GuardedPath) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::Context;
     use indoc::indoc;
     use oxdock_fs::PathResolver;
     use std::cell::{Cell, RefCell};
@@ -1195,8 +1191,7 @@ mod tests {
                 cwd.display()
             );
 
-            let temp_root = GuardedPath::new_root(cwd.root())
-                .context("construct guard for temp workspace root")?;
+            let temp_root = GuardedPath::new_root(cwd.root())?;
             let sub_dir = temp_root.join("sub")?;
             assert_eq!(
                 cwd.as_path(),
@@ -2253,12 +2248,7 @@ mod tests {
     fn unlinked_module_error_needs_a_real_import() {
         let err =
             super::unlinked_module_error("IMPORT [STD, NET]\n").expect("real import must map");
-        assert_eq!(
-            err.downcast_ref::<oxdock_diagnostics::Diagnostic>()
-                .expect("typed")
-                .key(),
-            "cli.module_unlinked"
-        );
+        assert_eq!(err.key(), "cli.module_unlinked");
         assert!(super::unlinked_module_error("// IMPORT [NET]\nECHO hi\n").is_none());
         assert!(super::unlinked_module_error("ECHO \"IMPORT [NET]\"\n").is_none());
         assert!(super::unlinked_module_error("ECHO hi\n").is_none());
