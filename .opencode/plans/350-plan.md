@@ -2690,3 +2690,54 @@ Batches stay file-sized with the standard per-bulk gates.
   --workspace --all-targets` zero warnings,
   `rustfmt --edition 2024 --check` clean on both touched
   files (`errors.rs`, `lib.rs`).
+
+- CLI flag/shape error-owner conversion (2026-11-29): the
+  remaining 25 `errors.rs` ctors flipped to `Diagnostic`
+  (`feature_required`, `offline_conflict`,
+  `endpoint_duplicate_*`, `listen_*` x4, `publish_*` x3,
+  `module_unlinked`, `unexpected_flag`,
+  `script_flag_needs_path`, `script_not_local`,
+  `arg_not_utf8`, `arg_lex_error` (`&lexopt::Error` stays,
+  `{reason:#}` is the foreign Display, not a chain),
+  `remote_requires_value`, `remote_requires_shape` (lean),
+  `script_stdin_missing`, `shell_needs_tty`,
+  `shell_unsupported_in_result`, `mcp_*` x3).
+  `publish_inner_invalid` takes `Diagnostic` by value and
+  inlines via `flatten_chain` (was `{reason:#}` over the
+  `Diagnostic`); `arg_lex_error` keeps its foreign-type
+  `{reason:#}` inline. All 25 bodies converted by the same
+  three mechanical edits (`-> Diagnostic`, drop `let diag`,
+  tail-position `Diagnostic::new`), so no message or key
+  changed. Call sites: `endpoints.rs` (11 bare `return
+  Err(...)` wrapped in `anyhow::Error::from`; `.map_err(...)?
+  ` sites auto-convert via `?`, untouched), `lib.rs` (21
+  bare returns/`Some`/`ok_or_else`/`map_err` value sites
+  wrapped: 13 default-feature plus 8 lean-only
+  `feature_required` / `remote_requires_shape` branches
+  caught in review), `mcp.rs` (2 gates
+  wrapped). Lib fns stay `anyhow::Result` interim carriers
+  (foreign `RemoteInventory`/`registry.bind_all` anyhow
+  sites remain). Tests: all 25 key-table entries wrapped
+  in `anyhow::Error::from`; the 6 downcast-based message
+  tests now read `.message()` directly (zero
+  `downcast_ref` outside the key-pin loop, zero `anyhow!`
+  in the module). The stray-`;` lesson: dropping
+  `let diag =` leaves a tail `;` (found `()`), fixed by
+  converting all 25 tails to tail position. Explicitly NOT
+  migrated (own bulks): the `bail!("{}", usage())` /
+  `bail!("{}", version())` help/version sites (D item:
+  needs keyed owners + `run()` match rework) and the
+  test-only `lib.rs` `.context` (allowed test
+  scaffolding). Gates: `cargo test -p oxdock-cli` green
+  (50 + 12), full `cargo test --workspace` green (93
+  targets ok, zero failures; the two
+  `--invalid-oxdock-flag-xyz` lines remain expected
+  fixture stderr), `cargo clippy --workspace --all-targets`
+  zero warnings, `rustfmt --edition 2024 --check` clean on
+  all 4 touched files (`errors.rs`, `lib.rs`,
+  `endpoints.rs`, `mcp.rs`), plus lean gates
+  `cargo check -p oxdock-cli --no-default-features
+  --all-targets` clean (one pre-existing manifest-only
+  `unused dependency muxio-sync-rpc-server` warning, no
+  `Cargo.toml` touched) and `cargo test -p oxdock-cli
+  --no-default-features` green (44 + 12).

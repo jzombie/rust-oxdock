@@ -46,12 +46,12 @@ pub struct EndpointFlags {
 pub fn parse_listen_arg(raw: &str) -> Result<SocketAddr> {
     let text = raw.trim();
     if text.is_empty() {
-        return Err(errors::listen_requires_address());
+        return Err(anyhow::Error::from(errors::listen_requires_address()));
     }
     if text.chars().all(|c| c.is_ascii_digit()) {
         let port: u16 = text.parse().map_err(|_| errors::listen_port_numeric(raw))?;
         if port == 0 {
-            return Err(errors::listen_port_zero());
+            return Err(anyhow::Error::from(errors::listen_port_zero()));
         }
         return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
     }
@@ -59,7 +59,7 @@ pub fn parse_listen_arg(raw: &str) -> Result<SocketAddr> {
         .parse()
         .map_err(|_| errors::listen_address_invalid(raw))?;
     if addr.port() == 0 {
-        return Err(errors::listen_port_zero());
+        return Err(anyhow::Error::from(errors::listen_port_zero()));
     }
     Ok(addr)
 }
@@ -79,11 +79,11 @@ pub fn parse_listen_arg(raw: &str) -> Result<SocketAddr> {
 pub fn parse_publish_arg(raw: &str) -> Result<(SocketAddr, String)> {
     let text = raw.trim();
     let Some((outer_text, inner_text)) = text.rsplit_once(':') else {
-        return Err(errors::publish_requires_shape(raw));
+        return Err(anyhow::Error::from(errors::publish_requires_shape(raw)));
     };
     let inner_text = inner_text.trim();
     if inner_text.is_empty() {
-        return Err(errors::publish_requires_shape(raw));
+        return Err(anyhow::Error::from(errors::publish_requires_shape(raw)));
     }
     #[cfg(feature = "net")]
     parse_endpoint_ref(inner_text, "-p").map_err(|e| errors::publish_inner_invalid(raw, e))?;
@@ -93,7 +93,7 @@ pub fn parse_publish_arg(raw: &str) -> Result<(SocketAddr, String)> {
     } else if let Ok(addr) = outer_text.parse::<SocketAddr>() {
         addr
     } else {
-        return Err(errors::publish_outer_invalid(raw));
+        return Err(anyhow::Error::from(errors::publish_outer_invalid(raw)));
     };
     Ok((addr, inner_text.to_string()))
 }
@@ -107,7 +107,7 @@ pub fn build_registry(flags: &EndpointFlags) -> Result<Arc<EndpointRegistry>> {
     use oxdock_net_plugin::VirtualEndpoint;
     use std::collections::HashSet;
     if flags.offline && (!flags.listens.is_empty() || !flags.publishes.is_empty()) {
-        return Err(errors::offline_conflict());
+        return Err(anyhow::Error::from(errors::offline_conflict()));
     }
     let registry = Arc::new(EndpointRegistry::new(flags.offline));
     let mut inners: HashSet<EndpointKey> = HashSet::new();
@@ -115,10 +115,14 @@ pub fn build_registry(flags: &EndpointFlags) -> Result<Arc<EndpointRegistry>> {
     for addr in &flags.listens {
         let key = EndpointKey::tcp(VirtualEndpoint::Port(addr.port()));
         if !inners.insert(key.clone()) {
-            return Err(errors::endpoint_duplicate_inner(&key.to_string()));
+            return Err(anyhow::Error::from(errors::endpoint_duplicate_inner(
+                &key.to_string(),
+            )));
         }
         if addr.port() != 0 && !outers.insert(*addr) {
-            return Err(errors::endpoint_duplicate_outer(&addr.to_string()));
+            return Err(anyhow::Error::from(errors::endpoint_duplicate_outer(
+                &addr.to_string(),
+            )));
         }
         registry.add_mapping(&key, BindingSpec::Exposed { addr: *addr })?;
     }
@@ -130,10 +134,14 @@ pub fn build_registry(flags: &EndpointFlags) -> Result<Arc<EndpointRegistry>> {
             endpoint,
         };
         if !inners.insert(key.clone()) {
-            return Err(errors::endpoint_duplicate_inner(&key.to_string()));
+            return Err(anyhow::Error::from(errors::endpoint_duplicate_inner(
+                &key.to_string(),
+            )));
         }
         if addr.port() != 0 && !outers.insert(*addr) {
-            return Err(errors::endpoint_duplicate_outer(&addr.to_string()));
+            return Err(anyhow::Error::from(errors::endpoint_duplicate_outer(
+                &addr.to_string(),
+            )));
         }
         registry.add_mapping(&key, BindingSpec::Exposed { addr: *addr })?;
     }

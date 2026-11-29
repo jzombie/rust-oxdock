@@ -184,7 +184,9 @@ fn unlinked_module_error(script: &str) -> Option<anyhow::Error> {
     let toks = oxdock_parser::lex_str(script).ok()?;
     for (module, feature) in unlinked {
         if imports_module(&toks, module) {
-            return Some(errors::module_unlinked(module, feature));
+            return Some(anyhow::Error::from(errors::module_unlinked(
+                module, feature,
+            )));
         }
     }
     None
@@ -332,7 +334,10 @@ pub fn run() -> Result<()> {
     }
     #[cfg(not(feature = "net"))]
     if opts.remote_serve {
-        return Err(errors::feature_required("--remote-serve", "net"));
+        return Err(anyhow::Error::from(errors::feature_required(
+            "--remote-serve",
+            "net",
+        )));
     }
     // MCP tool hosting owns stdio like the guest serve loop: no script
     // execution past init, no shell, no remote serve alongside it.
@@ -340,26 +345,32 @@ pub fn run() -> Result<()> {
         #[cfg(feature = "mcp")]
         {
             if opts.shell || opts.remote_serve || !opts.remotes.is_empty() {
-                return Err(errors::mcp_runs_alone(&[
+                return Err(anyhow::Error::from(errors::mcp_runs_alone(&[
                     "--shell",
                     "--remote-serve",
                     "--remote",
-                ]));
+                ])));
             }
             if !opts.endpoints.listens.is_empty() || !opts.endpoints.publishes.is_empty() {
-                return Err(errors::mcp_runs_alone(&["--listen/-p"]));
+                return Err(anyhow::Error::from(errors::mcp_runs_alone(&[
+                    "--listen/-p",
+                ])));
             }
             if opts.dry_run {
-                return Err(errors::mcp_runs_alone(&["--dry-run"]));
+                return Err(anyhow::Error::from(errors::mcp_runs_alone(&["--dry-run"])));
             }
             if !opts.script_args.is_empty() {
-                return Err(errors::mcp_runs_alone(&["script args"]));
+                return Err(anyhow::Error::from(errors::mcp_runs_alone(&[
+                    "script args",
+                ])));
             }
             return mcp::serve_mcp(opts, workspace_root);
         }
         #[cfg(not(feature = "mcp"))]
         {
-            return Err(errors::feature_required("--mcp", "mcp"));
+            return Err(anyhow::Error::from(errors::feature_required(
+                "--mcp", "mcp",
+            )));
         }
     }
     execute(opts, workspace_root)
@@ -385,7 +396,7 @@ pub enum ScriptSource {
 /// about this argument, not a claim about imports.
 fn reject_url_script(text: &str) -> Result<()> {
     if text.contains("://") {
-        return Err(errors::script_not_local(text));
+        return Err(anyhow::Error::from(errors::script_not_local(text)));
     }
     Ok(())
 }
@@ -466,7 +477,7 @@ impl Options {
                             .map_err(|_| errors::script_flag_needs_path())?,
                     )?;
                     if path.is_empty() {
-                        return Err(errors::script_flag_needs_path());
+                        return Err(anyhow::Error::from(errors::script_flag_needs_path()));
                     }
                     if path == "-" {
                         script = Some(ScriptSource::Stdin);
@@ -501,7 +512,10 @@ impl Options {
                         // and covered in lean builds; the feature error below
                         // still wins regardless of the value.
                         let _ = endpoints::parse_listen_arg(&raw);
-                        return Err(errors::feature_required("--listen/-p", "net"));
+                        return Err(anyhow::Error::from(errors::feature_required(
+                            "--listen/-p",
+                            "net",
+                        )));
                     }
                     #[cfg(feature = "net")]
                     endpoints.listens.push(endpoints::parse_listen_arg(&raw)?);
@@ -518,7 +532,10 @@ impl Options {
                         // validation live in lean builds; the feature error
                         // below still wins.
                         let _ = endpoints::parse_publish_arg(&raw);
-                        return Err(errors::feature_required("--listen/-p", "net"));
+                        return Err(anyhow::Error::from(errors::feature_required(
+                            "--listen/-p",
+                            "net",
+                        )));
                     }
                     #[cfg(feature = "net")]
                     endpoints
@@ -545,7 +562,9 @@ impl Options {
                         // Keep the pure validator live in lean builds; the
                         // feature error below still wins.
                         let _ = oxdock_net_plugin_stub_parse_remote(&raw);
-                        return Err(errors::feature_required("--remote", "net"));
+                        return Err(anyhow::Error::from(errors::feature_required(
+                            "--remote", "net",
+                        )));
                     }
                     #[cfg(feature = "net")]
                     remotes.push(oxdock_net_plugin::parse_remote_arg(&raw)?);
@@ -596,8 +615,15 @@ impl Options {
                     script_args = drain_tail(&mut parser, true)?;
                     break;
                 }
-                Long(other) => return Err(errors::unexpected_flag(other, true)),
-                Short(other) => return Err(errors::unexpected_flag(&other.to_string(), false)),
+                Long(other) => {
+                    return Err(anyhow::Error::from(errors::unexpected_flag(other, true)));
+                }
+                Short(other) => {
+                    return Err(anyhow::Error::from(errors::unexpected_flag(
+                        &other.to_string(),
+                        false,
+                    )));
+                }
             }
         }
 
@@ -619,7 +645,9 @@ impl Options {
 /// Option/positional text out of a lexopt value. Inputs arrive as
 /// `String`, so non-UTF8 is unreachable in practice; fail loudly anyway.
 fn value_string(value: std::ffi::OsString) -> Result<String> {
-    value.into_string().map_err(|_| errors::arg_not_utf8())
+    value
+        .into_string()
+        .map_err(|_| anyhow::Error::from(errors::arg_not_utf8()))
 }
 
 /// Human-readable CLI version, printed for `--version`/`-V`/`-v`.
@@ -667,7 +695,7 @@ impl ExecutionResult {
 
 pub fn execute_with_result(opts: Options, workspace_root: GuardedPath) -> Result<ExecutionResult> {
     if opts.shell {
-        return Err(errors::shell_unsupported_in_result());
+        return Err(anyhow::Error::from(errors::shell_unsupported_in_result()));
     }
 
     // Read + parse BEFORE any tempdir exists so LOCAL-only scripts never
@@ -821,7 +849,7 @@ fn oxdock_net_plugin_stub_parse_remote(raw: &str) -> Result<(String, String)> {
         Some((target, command)) if !target.trim().is_empty() && !command.trim().is_empty() => {
             Ok((target.trim().to_string(), command.to_string()))
         }
-        _ => Err(errors::remote_requires_shape(raw)),
+        _ => Err(anyhow::Error::from(errors::remote_requires_shape(raw))),
     }
 }
 
@@ -829,7 +857,9 @@ fn oxdock_net_plugin_stub_parse_remote(raw: &str) -> Result<(String, String)> {
 #[cfg(not(feature = "net"))]
 fn check_no_net_remotes(remotes: &[(String, String)]) -> Result<()> {
     if !remotes.is_empty() {
-        return Err(errors::feature_required("--remote", "net"));
+        return Err(anyhow::Error::from(errors::feature_required(
+            "--remote", "net",
+        )));
     }
     Ok(())
 }
@@ -840,7 +870,10 @@ fn check_no_net_remotes(remotes: &[(String, String)]) -> Result<()> {
 #[cfg(not(feature = "net"))]
 fn check_no_net_endpoints(flags: &EndpointFlags) -> Result<()> {
     if !flags.listens.is_empty() || !flags.publishes.is_empty() {
-        return Err(errors::feature_required("--listen/-p", "net"));
+        return Err(anyhow::Error::from(errors::feature_required(
+            "--listen/-p",
+            "net",
+        )));
     }
     Ok(())
 }
@@ -896,7 +929,7 @@ where
                 if opts.shell {
                     String::new()
                 } else {
-                    return Err(errors::script_stdin_missing());
+                    return Err(anyhow::Error::from(errors::script_stdin_missing()));
                 }
             } else {
                 let mut buf = String::new();
@@ -982,7 +1015,7 @@ where
     // If requested, drop into an interactive shell after running the script.
     if opts.shell {
         if require_tty && !has_controlling_tty() {
-            return Err(errors::shell_needs_tty());
+            return Err(anyhow::Error::from(errors::shell_needs_tty()));
         }
         // The shell needs a concrete directory: materialize here at shell
         // entry (not at startup) when the script left the snapshot pending,

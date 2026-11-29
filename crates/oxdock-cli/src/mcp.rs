@@ -18,10 +18,10 @@ use crate::{Options, ScriptSource, cli_host_modules_with, cli_host_types, errors
 /// serving the old tools with a stderr note.
 pub fn serve_mcp(opts: Options, workspace_root: oxdock_fs::GuardedPath) -> Result<()> {
     if std::io::stdin().is_terminal() || std::io::stdout().is_terminal() {
-        return Err(errors::mcp_needs_stdio());
+        return Err(anyhow::Error::from(errors::mcp_needs_stdio()));
     }
     let ScriptSource::Path(path) = &opts.script else {
-        return Err(errors::mcp_needs_script_file());
+        return Err(anyhow::Error::from(errors::mcp_needs_script_file()));
     };
     let script_path = path.clone();
     let script = read_script(&opts.script)?;
