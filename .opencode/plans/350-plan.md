@@ -370,7 +370,10 @@ Batches stay file-sized with the standard per-bulk gates.
 - [x] `oxdock-markdown-plugin` func labels (F2,
       2026-11-29: `TOC_FORMAT_TREE`; everything else assessed
       out per exemptions, see log)
-- [ ] `oxdock-net-plugin` func labels + key prefixes
+- [x] `oxdock-net-plugin` func labels + key prefixes (F3,
+      2026-11-29: `MOD_*`/`FUNC_*` in `endpoints.rs`; short
+      bases, single-use labels, messages, type names, doc
+      examples, and test pins stay inline per exemptions)
 - [ ] `oxdock-core` exec func labels + key prefixes
 - [ ] `oxdock-parser` remaining literals (past `KEYWORD_*`)
 - [ ] `oxdock-process` / `oxdock-pty` / `oxdock-build` /
@@ -2175,3 +2178,43 @@ Batches stay file-sized with the standard per-bulk gates.
   `cargo clippy --workspace --all-targets` clean (zero
   warnings), `rustfmt --edition 2024 --check` clean on the
   touched file (`markdown.rs`).
+
+- F3 (2026-11-29): net func-label centralization (third
+  Section F bulk). Ten single-owner `pub(crate)` consts in
+  `oxdock-net-plugin/src/endpoints.rs` (same shape as the
+  `FIELD_*`/`OPT_*` pattern): `MOD_NET`/`MOD_SSH` plus
+  `FUNC_NET_LISTEN`/`FUNC_NET_CONNECT`/`FUNC_NET_PORT`/
+  `FUNC_NET_ADDR`/`FUNC_NET_ACCEPT`/`FUNC_SSH_SERVE`/
+  `FUNC_SSH_CONNECT`/`FUNC_SSH_EXEC`. The
+  `classify_service_call` canonicalization table (the
+  compared-as-a-unit core: bare and `MOD::BASE` spellings
+  left, canonical right) now references consts in patterns
+  and returns; `check_service_bound` compares against
+  consts. `funcs.rs` imports them for all multi-use caller
+  tags (`NET` module slot/registration/pre-run ×6,
+  `NET_LISTEN` ×2, `NET_ACCEPT` ×2, `NET_CONNECT` ×5) and
+  reuses the table consts at its single-use `NET_PORT`/
+  `NET_ADDR` resolver sites (no new consts). The ssh-side
+  `FUNC_*` (F1) stays untouched: crate-local ownership,
+  net receives labels as `&str` params. Explicitly
+  assessed out per exemptions: short bases (`LISTEN`,
+  `SERVE`, ...) single-use in the table, single-use
+  `NET_FETCH` caller tag, `NET_LISTEN_INFO`/`NET_LISTENER`
+  type registrations, `NET_*` message templates owned
+  inside ctors, doc examples, and test pins (validate +
+  endpoints tests keep raw labels as behavior pins,
+  including the closed-world `classify_service_call`
+  enforcement test). `validate.rs`, `fetch.rs`,
+  `remote/session.rs` verified zero prod sites, untouched.
+  Zero behavior change (const values byte-identical; match
+  semantics unchanged). Gates:
+  `cargo test -p oxdock-net-plugin` green (38 + 38 passed),
+  full `cargo test --workspace` green (93 targets, all
+  `test result: ok`; one run hit the known pre-existing
+  environmental `oxdock-fs` pid-reuse flake
+  `lazy_resolver_bare_snapshot_selection_creates_nothing`,
+  green on retry per the H2a/B2 precedent, zero F3 files
+  touch `oxdock-fs`), `cargo clippy --workspace
+  --all-targets` clean (zero warnings),
+  `rustfmt --edition 2024 --check` clean on both touched
+  files (`endpoints.rs`, `funcs.rs`).
