@@ -538,6 +538,24 @@ pub fn import_parse_failed(path: &str, reason: &ParseError) -> Diagnostic {
     )
 }
 
+/// Engine entry-point parse failure. Takes the parser failure
+/// directly (same typed-source shape as `import_parse_failed`):
+/// a keyed diagnostic built by the parser
+/// (`ParseError::from_diagnostic`) is reclaimed verbatim so its
+/// key/span/fields survive; otherwise the full parser text rides
+/// inline under `dsl.engine.parse_failed`.
+pub fn engine_parse_failed(reason: &ParseError) -> Diagnostic {
+    if let Some(inner) = reason.diagnostic() {
+        return inner.clone();
+    }
+    let reason_text = format!("{reason}");
+    Diagnostic::new(
+        "dsl.engine.parse_failed",
+        reason_text.clone(),
+        Diagnostic::make_fields(&[("reason", &reason_text)]),
+    )
+}
+
 /// IMPORT file not exporting a name. Takes the export kind
 /// (`FUNC`/`TYPE`/`CONST`); the template owns the kind word (`FUNC`
 /// exports read bare, others spell their kind).
@@ -6477,6 +6495,19 @@ mod tests {
         )
     }
 
+    /// A `ParseError` sample with no embedded diagnostic: the
+    /// engine fallback path owns these under
+    /// `dsl.engine.parse_failed`.
+    fn parse_err_fallback_sample() -> ParseError {
+        use oxdock_parser::SpanContext;
+        ParseError::syntax(
+            "boom".to_string(),
+            Vec::new(),
+            None,
+            &SpanContext::line_only(0),
+        )
+    }
+
     /// An `ExitStatus` sample built through the shared test helper:
     /// numeric codes render through the shared exit helper, so tests
     /// pin the numeric code in fields, never the platform text.
@@ -6575,6 +6606,7 @@ mod tests {
             import_cannot_read("f", &reason_sample("x")).key(),
             import_bad_utf8("f", &utf8_err_sample()).key(),
             import_parse_failed("f", &parse_err_sample()).key(),
+            engine_parse_failed(&parse_err_fallback_sample()).key(),
             import_missing_export("f", "FUNC", "g").key(),
             import_unknown_member("f", "function", "g").key(),
             import_unknown_type("f", "T", None).key(),
@@ -8613,6 +8645,23 @@ mod tests {
             import_parse_failed("f", &parse_err_sample())
                 .message()
                 .contains("failed to parse")
+        );
+        assert_eq!(
+            engine_parse_failed(&parse_err_fallback_sample()).key(),
+            "dsl.engine.parse_failed"
+        );
+        assert!(
+            engine_parse_failed(&parse_err_fallback_sample())
+                .message()
+                .contains("boom")
+        );
+        assert_eq!(
+            engine_parse_failed(&parse_err_sample()).key(),
+            typing_max_depth(8, "X").key()
+        );
+        assert_eq!(
+            engine_parse_failed(&parse_err_sample()).message(),
+            typing_max_depth(8, "X").message()
         );
         assert_eq!(
             import_missing_export("f", "TYPE", "T").message(),

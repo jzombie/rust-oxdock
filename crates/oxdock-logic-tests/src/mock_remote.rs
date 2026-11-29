@@ -198,7 +198,7 @@ impl RemoteRunner for MockRemoteRunner {
         Engine::new()
             .with_io(io)
             .run_script(&root, &request.script_text)
-            .map_err(mock_failed)?;
+            .map_err(|diag| mock_failed(anyhow::Error::from(diag)))?;
 
         let guest_resolver = PathResolver::new(root.root(), root.root())?;
         let host_root = fs.root().clone();

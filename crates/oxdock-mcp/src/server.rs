@@ -845,10 +845,7 @@ impl OxDockHandler {
         }
         let parsed =
             oxdock_core::parse_script_with_modules_and_exports(script_text, engine.module_table())
-                .map_err(|err| {
-                    let inner = mcp_diag::from_anyhow(err);
-                    mcp_diag::session_script_parse_failed(&inner)
-                })?;
+                .map_err(|diag| mcp_diag::session_script_parse_failed(&diag))?;
         if parsed.exports.funcs.is_empty() {
             return Err(mcp_diag::export_no_entries());
         }

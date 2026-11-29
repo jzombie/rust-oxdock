@@ -53,7 +53,7 @@ fn run_with_tag_hosts(root: &GuardedPath, script: &str) -> Result<(), anyhow::Er
         record_schemas: vec![],
         states: vec![],
     });
-    engine.run_script(root, script).map(|_| ())
+    Ok(engine.run_script(root, script).map(|_| ())?)
 }
 
 /// Explicit `IMPORT [TYPE TAG FROM "TEST"]` documents the host
@@ -609,7 +609,7 @@ fn run_with_matrix_hosts(root: &GuardedPath, script: &str) -> Result<EngineOutpu
         record_schemas: vec![],
         states: vec![],
     });
-    engine.run_script(root, script)
+    Ok(engine.run_script(root, script)?)
 }
 
 /// Same descriptor name, different Rust payload: running with both must

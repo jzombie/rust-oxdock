@@ -21,7 +21,7 @@ fn guard_root(temp: &GuardedTempDir) -> GuardedPath {
 fn run_script(root: &GuardedPath, script: &str) -> anyhow::Result<EngineOutput> {
     let mut engine = Engine::new();
     engine.register_module(oxdock_ssh_plugin::module());
-    engine.run_script(root, script)
+    Ok(engine.run_script(root, script)?)
 }
 
 fn run_script_with(
@@ -31,7 +31,7 @@ fn run_script_with(
 ) -> anyhow::Result<EngineOutput> {
     let mut engine = Engine::new();
     engine.register_module(oxdock_ssh_plugin::module_with_endpoints(registry));
-    engine.run_script(root, script)
+    Ok(engine.run_script(root, script)?)
 }
 
 /// [`run_script_with`] with this run's worker telemetry staged: the
@@ -47,7 +47,7 @@ fn run_script_with_workers(
     io.set_worker_counter(workers);
     let mut engine = Engine::new().with_io(io);
     engine.register_module(oxdock_ssh_plugin::module_with_endpoints(registry));
-    engine.run_script(root, script)
+    Ok(engine.run_script(root, script)?)
 }
 
 #[test]

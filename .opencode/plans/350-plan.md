@@ -2528,3 +2528,48 @@ Batches stay file-sized with the standard per-bulk gates.
   clean (exit 0, zero warnings), `rustfmt --edition 2024
   --check` clean on both touched files (`exec/steps.rs`,
   `exec/handlers.rs`).
+
+- Engine `run_script` family (2026-11-29): `Engine`
+  `run_script` / `run_steps` / `run_script_on` /
+  `run_steps_on` / `run_script_file_on` /
+  `run_steps_without_snapshot` plus `parse_script` /
+  `parse_script_with_modules` /
+  `parse_script_with_modules_and_exports` flipped to
+  `DiagnosticResult` (the `D-thread` entry's
+  "`Engine::run_script` public API flip is its own bulk"
+  is now done; `serve.rs:532` stays open on the serve
+  error-owner conversion only). New
+  `engine_parse_failed(&ParseError)` lift in core
+  `exec/diagnostics.rs` (typed-source shape, same as
+  `import_parse_failed`): reclaims the parser's keyed
+  `Diagnostic` verbatim when `ParseError::diagnostic()`
+  is present, else owns the full parser text under
+  `dsl.engine.parse_failed`; key pinned in the
+  distinct-key test (fallback sample, since the
+  keyed sample reclaims `dsl.typing.max_depth`), both
+  directions pinned in wording tests (fallback key +
+  text, reclaim key + message). `run_steps` drops the
+  `Ok(...?)` bridge (direct native return). Callers:
+  `oxdock-mcp` `session_script_parse_failed` and
+  `oxdock-build` `script_parse_failed` take
+  `&Diagnostic` directly (`from_anyhow` bridges
+  removed); CLI `parse_cli_script` stays anyhow via
+  `anyhow::Error::from(e)`; serve engine thread holds
+  via interim `.map_err(anyhow::Error::from)` (commented
+  for the serve bulk to remove, B3a pattern). Test-only
+  bridges (`Ok(...?)` in `custom_types.rs`, net/ssh
+  `run_script` helpers, `parse_string_with_std_modules`,
+  parity-harness `.and_then` adapter, mock
+  `mock_failed(anyhow::Error::from(diag))` closures)
+  keep harness code anyhow-internal at the boundary.
+  Render note: `Diagnostic` Display stays one layer, so
+  the 7 runtime `const.rs` inner-cause pins across 6 tests
+  (`cannot mutate CONST` under the step frame) now
+  chain-join via `flatten_chain` (the documented
+  `{anyhow:#}`-equivalent); parse-time head pins
+  untouched. Gates: `cargo test -p oxdock-core` green
+  (433 + 629 + 12 + 2), full `cargo test --workspace`
+  green (exit 0, 93 targets, all `test result: ok`, zero
+  failures), `cargo clippy --workspace --all-targets`
+  clean (exit 0, zero warnings), `rustfmt --edition 2024
+  --check` clean on all 15 touched files.

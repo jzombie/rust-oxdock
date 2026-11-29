@@ -135,7 +135,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use anyhow::Result;
+use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{GuardedPath, PathResolver, WorkspaceFs};
 use oxdock_parser::{Step, Value};
 use oxdock_process::{DefaultProcessManager, ProcessManager, default_process_manager};
@@ -276,7 +276,7 @@ impl<P: ProcessManager> Engine<P> {
         fs: Box<dyn WorkspaceFs>,
         script: &str,
         process: P,
-    ) -> Result<EngineOutput> {
+    ) -> DiagnosticResult<EngineOutput> {
         let steps = crate::parse_script_with_modules(script, self.module_table())?;
         self.run_steps_on(fs, &steps, process)
     }
@@ -290,7 +290,7 @@ impl<P: ProcessManager> Engine<P> {
         fs: Box<dyn WorkspaceFs>,
         steps: &[Step],
         process: P,
-    ) -> Result<EngineOutput> {
+    ) -> DiagnosticResult<EngineOutput> {
         let (cwd, fs, bindings) = super::run_steps_with_manager_with_modules(
             fs,
             steps,
@@ -314,7 +314,7 @@ impl<P: ProcessManager> Engine<P> {
         path: &GuardedPath,
         script: &str,
         process: P,
-    ) -> Result<EngineOutput> {
+    ) -> DiagnosticResult<EngineOutput> {
         let steps = crate::parse_script_with_modules(script, self.module_table())?;
         let (cwd, fs, bindings) = super::run_steps_with_manager_with_modules_and_entry(
             fs,
@@ -344,7 +344,7 @@ impl Engine<DefaultProcessManager> {
     /// Parse and run `script` with `root` as the workspace, with the
     /// registered host surface available. Uses the default process manager
     /// and a resolver built from `root`.
-    pub fn run_script(&self, root: &GuardedPath, script: &str) -> Result<EngineOutput> {
+    pub fn run_script(&self, root: &GuardedPath, script: &str) -> DiagnosticResult<EngineOutput> {
         let steps = crate::parse_script_with_modules(script, self.module_table())?;
         self.run_steps_without_snapshot(root, &steps)
     }
@@ -358,7 +358,7 @@ impl Engine<DefaultProcessManager> {
         &self,
         root: &GuardedPath,
         steps: &[Step],
-    ) -> Result<EngineOutput> {
+    ) -> DiagnosticResult<EngineOutput> {
         let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;
         let fs: Box<dyn WorkspaceFs> = Box::new(resolver);
         self.run_steps_on(fs, steps, default_process_manager())
@@ -373,14 +373,14 @@ impl Engine<DefaultProcessManager> {
         &self,
         build_context: &GuardedPath,
         steps: &[Step],
-    ) -> Result<super::LazyRunOutput> {
-        Ok(super::run_steps_with_lazy_snapshot_and_modules(
+    ) -> DiagnosticResult<super::LazyRunOutput> {
+        super::run_steps_with_lazy_snapshot_and_modules(
             build_context,
             steps,
             self.io.clone(),
             self.modules.clone(),
             self.types.clone(),
-        )?)
+        )
     }
 }
 

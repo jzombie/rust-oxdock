@@ -315,10 +315,8 @@ fn run_spec(
 
     // Directives are computed even on the skip path callers may inspect them,
     // but only the non-skip path returns them for emission.
-    let steps = oxdock_core::parse_script(&text).map_err(|e| {
-        let inner = build_diag::from_anyhow(e);
-        build_diag::script_parse_failed(&inner)
-    })?;
+    let steps =
+        oxdock_core::parse_script(&text).map_err(|diag| build_diag::script_parse_failed(&diag))?;
     let (changed, env_changed) = plan_input_directives(&steps);
 
     let mut directives: Vec<String> = Vec::new();
@@ -392,10 +390,8 @@ fn build_and_materialize(name: &str, script: &str, subdir: &str) -> DiagnosticRe
     let debug = debug_enabled_from(std::env::var(oxdock_env::oxdock::EMBED_DEBUG).ok());
 
     // Parse first so LOCAL-only scripts never create a snapshot directory.
-    let steps = oxdock_core::parse_script(script).map_err(|e| {
-        let inner = build_diag::from_anyhow(e);
-        build_diag::script_parse_failed(&inner)
-    })?;
+    let steps =
+        oxdock_core::parse_script(script).map_err(|diag| build_diag::script_parse_failed(&diag))?;
     let resolver =
         PathResolver::from_manifest_env().map_err(|err| build_diag::manifest_dir_missing(&err))?;
     let workspace_root = oxdock_fs::discover_workspace_root()

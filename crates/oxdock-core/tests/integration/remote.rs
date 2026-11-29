@@ -209,7 +209,7 @@ impl RemoteRunner for LocalRunner {
         Engine::new()
             .with_io(io)
             .run_script(&root, &request.script_text)
-            .map_err(mock_failed)?;
+            .map_err(|diag| mock_failed(anyhow::Error::from(diag)))?;
 
         // Declared pushes only, applied straight to the host filesystem:
         // missing sources fail loudly. Directories fan out; symlinks

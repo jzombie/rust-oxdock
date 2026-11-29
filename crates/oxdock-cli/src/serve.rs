@@ -458,7 +458,15 @@ fn run_guest_engine(
     let engine_done_emit = Arc::clone(&engine_done);
     let engine_thread = std::thread::Builder::new()
         .name("oxdock-serve-engine-inner".to_string())
-        .spawn(move || engine.run_script(&staging_root_for_engine, &script_text))
+        // Interim anyhow bridge for the serve bulk: the engine is now
+        // Diagnostic-native; the outcome below still renders through the
+        // anyhow `{:#}` chain-join and reads `exit_code_of(&anyhow)`.
+        // The serve error-owner conversion removes this bridge.
+        .spawn(move || {
+            engine
+                .run_script(&staging_root_for_engine, &script_text)
+                .map_err(anyhow::Error::from)
+        })
         .expect("serve engine inner spawn failed");
     // Emitter pump: position-tracked drains keep memory bounded no matter
     // how much the guest produces.

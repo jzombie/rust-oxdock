@@ -7,6 +7,7 @@
 
 use indoc::indoc;
 use oxdock_core::Engine;
+use oxdock_diagnostics::flatten_chain;
 use oxdock_fs::{GuardedPath, GuardedTempDir, PathResolver};
 
 fn guard_root(temp: &GuardedTempDir) -> GuardedPath {
@@ -105,10 +106,10 @@ fn const_functional_rebuilds_fail_with_one_message() {
             "#},
         )
         .expect_err("MAP_SET on a CONST must fail");
-    assert!(
-        format!("{err:#}").contains("cannot mutate CONST"),
-        "{err:#}"
-    );
+    // Chain-join: the runtime step frame heads the `Diagnostic`
+    // (one-layer Display), so the inner cause only shows flattened.
+    let text = flatten_chain(&err);
+    assert!(text.contains("cannot mutate CONST"), "{text}");
     let err = Engine::new()
         .run_script(
             &root,
@@ -119,10 +120,10 @@ fn const_functional_rebuilds_fail_with_one_message() {
             "#},
         )
         .expect_err("MERGE_MAPS on a CONST must fail");
-    assert!(
-        format!("{err:#}").contains("cannot mutate CONST"),
-        "{err:#}"
-    );
+    // Chain-join: the runtime step frame heads the `Diagnostic`
+    // (one-layer Display), so the inner cause only shows flattened.
+    let text = flatten_chain(&err);
+    assert!(text.contains("cannot mutate CONST"), "{text}");
 }
 
 #[test]
@@ -152,10 +153,10 @@ fn const_freeze_is_deep_and_detached() {
             "#},
         )
         .expect_err("alias of a frozen buffer must fail");
-    assert!(
-        format!("{err:#}").contains("cannot mutate CONST"),
-        "{err:#}"
-    );
+    // Chain-join: the runtime step frame heads the `Diagnostic`
+    // (one-layer Display), so the inner cause only shows flattened.
+    let text = flatten_chain(&err);
+    assert!(text.contains("cannot mutate CONST"), "{text}");
 }
 
 #[test]
@@ -395,10 +396,10 @@ fn const_forwarded_reexport_reads() {
         let err = Engine::new()
             .run_script(&root, script)
             .expect_err("forwarded CONST contents must refuse mutation");
-        assert!(
-            format!("{err:#}").contains("cannot mutate CONST"),
-            "{err:#}"
-        );
+        // Chain-join: the runtime step frame heads the `Diagnostic`
+        // (one-layer Display), so the inner cause only shows flattened.
+        let text = flatten_chain(&err);
+        assert!(text.contains("cannot mutate CONST"), "{text}");
     }
 }
 
@@ -868,10 +869,10 @@ fn const_nested_freeze_refuses_inner_mutation() {
         let err = Engine::new()
             .run_script(&root, script)
             .expect_err("nested CONST contents must refuse mutation");
-        assert!(
-            format!("{err:#}").contains("cannot mutate CONST"),
-            "{err:#}"
-        );
+        // Chain-join: the runtime step frame heads the `Diagnostic`
+        // (one-layer Display), so the inner cause only shows flattened.
+        let text = flatten_chain(&err);
+        assert!(text.contains("cannot mutate CONST"), "{text}");
     }
 }
 
@@ -921,10 +922,10 @@ fn const_imported_value_stays_immutable() {
         let err = Engine::new()
             .run_script(&root, script)
             .expect_err("imported CONST contents must refuse mutation");
-        assert!(
-            format!("{err:#}").contains("cannot mutate CONST"),
-            "{err:#}"
-        );
+        // Chain-join: the runtime step frame heads the `Diagnostic`
+        // (one-layer Display), so the inner cause only shows flattened.
+        let text = flatten_chain(&err);
+        assert!(text.contains("cannot mutate CONST"), "{text}");
     }
 }
 
@@ -1857,10 +1858,10 @@ fn const_direct_qualified_functional_rebuild_fails() {
             "#},
         )
         .expect_err("direct MAP_SET on qualified CONST must fail");
-    assert!(
-        format!("{err:#}").contains("cannot mutate CONST"),
-        "{err:#}"
-    );
+    // Chain-join: the runtime step frame heads the `Diagnostic`
+    // (one-layer Display), so the inner cause only shows flattened.
+    let text = flatten_chain(&err);
+    assert!(text.contains("cannot mutate CONST"), "{text}");
 }
 
 #[test]

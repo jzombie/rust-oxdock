@@ -151,7 +151,7 @@ fn parse_cli_script(script: &str) -> Result<Vec<Step>> {
         if let Some(unlinked) = unlinked_module_error(script) {
             return unlinked;
         }
-        e
+        anyhow::Error::from(e)
     })
 }
 

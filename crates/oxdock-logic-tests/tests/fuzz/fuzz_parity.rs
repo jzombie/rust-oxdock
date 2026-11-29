@@ -1177,7 +1177,10 @@ fn parse_tokens_with_std_modules(
 /// (`STD::*` in `LET`) resolve the same way as the token path. Both
 /// pathways now parse under identical tables; that is the parity.
 fn parse_string_with_std_modules(s: &str) -> anyhow::Result<Vec<Step>> {
-    oxdock_core::parse_script_with_modules(s, oxdock_core::std_module_table())
+    Ok(oxdock_core::parse_script_with_modules(
+        s,
+        oxdock_core::std_module_table(),
+    )?)
 }
 
 /// Unified-backend oracle: the same string through
