@@ -20,8 +20,6 @@
 //! Declared transfers stream straight between disk and wire with O(chunk)
 //! memory through spill staging: no transfer size cap exists anywhere.
 
-use anyhow::{Context, Result};
-
 use crate::diagnostics as net_diag;
 use futures_util::StreamExt;
 use muxio_core::rpc::RpcRequest;
@@ -30,6 +28,7 @@ use muxio_rpc_service_caller::RpcServiceCallerInterface;
 use muxio_rpc_service_caller::dynamic_channel::{DynamicChannelType, DynamicReceiver};
 use muxio_sync_rpc_client::RpcSyncClient;
 use oxdock_core::{RemoteRequest, RemoteResponse, RemoteRunner};
+use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{GuardedPath, PathResolver, WorkspaceFs};
 use oxdock_remote_proto::{channel, methods, types};
 use oxdock_utils::{hex_encode, tar};
@@ -91,22 +90,35 @@ impl StdioSession {
 }
 
 impl RemoteRunner for StdioSession {
-    fn run_remote(&self, request: RemoteRequest, fs: &dyn WorkspaceFs) -> Result<RemoteResponse> {
+    fn run_remote(
+        &self,
+        request: RemoteRequest,
+        fs: &dyn WorkspaceFs,
+    ) -> anyhow::Result<RemoteResponse> {
+        // Interim bridge (B3a): the trait still names the anyhow
+        // transport while the session runs Diagnostic-native inside.
+        // The blanket `From<Diagnostic>` carries the keyed payload
+        // across losslessly; B3b flips the trait and drops this.
+        Ok(self.run_remote_inner(request, fs)?)
+    }
+}
+
+impl StdioSession {
+    fn run_remote_inner(
+        &self,
+        request: RemoteRequest,
+        fs: &dyn WorkspaceFs,
+    ) -> DiagnosticResult<RemoteResponse> {
         if self.config.argv.is_empty() {
-            return Err(anyhow::Error::new(
-                net_diag::remote_transport_command_empty(),
-            ));
+            return Err(net_diag::remote_transport_command_empty());
         }
         let mut argv: Vec<&str> = self.config.argv.iter().map(String::as_str).collect();
         let program = argv.remove(0);
         let mut full_args: Vec<&str> = argv;
         full_args.push("--remote-serve");
-        let (client, transport) =
-            spawn_transport(program, &full_args, &request.envs).map_err(|err| {
-                let inner = net_diag::from_anyhow(err);
-                anyhow::Error::new(net_diag::remote_transport_spawn_failed_outer(&inner))
-            })?;
-        let session = MuxioSession::new(client, &request, transport)?;
+        let (client, transport) = spawn_transport(program, &full_args, &request.envs)
+            .map_err(|err| net_diag::remote_transport_spawn_failed_outer(&err))?;
+        let session = MuxioSession::new(client, &request, transport);
         session.run(request, fs, &self.config)
     }
 }
@@ -129,7 +141,7 @@ fn spawn_transport(
     program: &str,
     args: &[&str],
     envs: &[(String, String)],
-) -> Result<(Arc<RpcSyncClient>, std::process::Child)> {
+) -> DiagnosticResult<(Arc<RpcSyncClient>, std::process::Child)> {
     let mut staged = oxdock_process::seed_transport();
     for (key, value) in envs {
         // De-duplicate casing variants before inserting, so the map
@@ -150,7 +162,7 @@ fn spawn_transport(
     child.envs(&staged);
     let mut child = child
         .spawn()
-        .map_err(|err| anyhow::Error::new(net_diag::remote_transport_spawn_failed(&err)))?;
+        .map_err(|err| net_diag::remote_transport_spawn_failed(&err))?;
     let stdin: std::process::ChildStdin = child
         .stdin
         .take()
@@ -204,8 +216,8 @@ impl MuxioSession {
         client: Arc<RpcSyncClient>,
         request: &RemoteRequest,
         transport: std::process::Child,
-    ) -> Result<Self> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             client,
             cancelled: Arc::clone(&request.cancelled),
             dead: Arc::new(AtomicBool::new(false)),
@@ -221,19 +233,19 @@ impl MuxioSession {
             result_json: None,
             result_head: Vec::new(),
             transport: Some(transport),
-        })
+        }
     }
 
-    fn check_cancelled(&self) -> Result<()> {
+    fn check_cancelled(&self) -> DiagnosticResult<()> {
         if self.cancelled.load(Ordering::SeqCst) {
-            return Err(anyhow::Error::new(net_diag::remote_block_cancelled()));
+            return Err(net_diag::remote_block_cancelled());
         }
         Ok(())
     }
 
     /// One streaming call: open, write the full payload, end, and collect
     /// every response item until the response stream ends.
-    fn roundtrip(&self, method_id: u64, payload: &[u8]) -> Result<Vec<Vec<u8>>> {
+    fn roundtrip(&self, method_id: u64, payload: &[u8]) -> DiagnosticResult<Vec<Vec<u8>>> {
         let request = RpcRequest {
             rpc_method_id: method_id,
             rpc_param_bytes: None,
@@ -246,19 +258,19 @@ impl MuxioSession {
         )
         .map_err(|err| {
             let inner = net_diag::from_anyhow(err.into());
-            anyhow::Error::new(net_diag::remote_streaming_call_failed(&inner))
+            net_diag::remote_streaming_call_failed(&inner)
         })?;
         write_all(&mut encoder, payload)?;
         encoder.end_stream().map_err(|err| {
             let inner = net_diag::from_anyhow(err.into());
-            anyhow::Error::new(net_diag::remote_end_stream_failed(&inner))
+            net_diag::remote_end_stream_failed(&inner)
         })?;
         let mut items = Vec::new();
         let mut receiver = receiver;
         while let Some(item) = futures_executor::block_on(receiver.next()) {
             items.push(item.map_err(|err| {
                 let inner = net_diag::from_anyhow(err.into());
-                anyhow::Error::new(net_diag::remote_response_item_failed(&inner))
+                net_diag::remote_response_item_failed(&inner)
             })?);
         }
         Ok(items)
@@ -266,7 +278,10 @@ impl MuxioSession {
 
     /// Open a streaming call for incremental writes (exec, stdin pump).
     /// The caller owns chunking, ending, and response collection.
-    fn open_stream(&self, method_id: u64) -> Result<(Arc<Mutex<Encoder>>, DynamicReceiver)> {
+    fn open_stream(
+        &self,
+        method_id: u64,
+    ) -> DiagnosticResult<(Arc<Mutex<Encoder>>, DynamicReceiver)> {
         let request = RpcRequest {
             rpc_method_id: method_id,
             rpc_param_bytes: None,
@@ -279,19 +294,23 @@ impl MuxioSession {
         )
         .map_err(|err| {
             let inner = net_diag::from_anyhow(err.into());
-            anyhow::Error::new(net_diag::remote_streaming_call_failed(&inner))
+            net_diag::remote_streaming_call_failed(&inner)
         })?;
         Ok((Arc::new(Mutex::new(encoder)), receiver))
     }
 
-    fn route_stdout(&mut self, bytes: &[u8]) -> Result<()> {
+    fn route_stdout(&mut self, bytes: &[u8]) -> DiagnosticResult<()> {
         use sha2::Digest;
         self.stdout_hash.update(bytes);
         if let Some(backend) = &self.stdout_backend {
             let writer = backend.writer_handle();
             if let Ok(mut guard) = writer.lock() {
-                guard.write_all(bytes)?;
-                guard.flush()?;
+                guard
+                    .write_all(bytes)
+                    .map_err(|err| net_diag::remote_stdout_route_failed(&err))?;
+                guard
+                    .flush()
+                    .map_err(|err| net_diag::remote_stdout_route_failed(&err))?;
             }
         } else {
             self.stdout_accum.extend_from_slice(bytes);
@@ -299,13 +318,17 @@ impl MuxioSession {
         Ok(())
     }
 
-    fn route_stderr(&mut self, bytes: &[u8]) -> Result<()> {
+    fn route_stderr(&mut self, bytes: &[u8]) -> DiagnosticResult<()> {
         // Stderr streams live when the step error handle is a shared
         // writer; otherwise it accumulates for the response return.
         if let Some(sink) = &self.stderr_sink {
             if let Ok(mut guard) = sink.lock() {
-                guard.write_all(bytes)?;
-                guard.flush()?;
+                guard
+                    .write_all(bytes)
+                    .map_err(|err| net_diag::remote_stderr_route_failed(&err))?;
+                guard
+                    .flush()
+                    .map_err(|err| net_diag::remote_stderr_route_failed(&err))?;
             }
         } else {
             self.stderr_accum.extend_from_slice(bytes);
@@ -313,7 +336,7 @@ impl MuxioSession {
         Ok(())
     }
 
-    fn on_response_item(&mut self, item: &[u8]) -> Result<()> {
+    fn on_response_item(&mut self, item: &[u8]) -> DiagnosticResult<()> {
         if item.is_empty() {
             return Ok(());
         }
@@ -321,9 +344,7 @@ impl MuxioSession {
             tag if tag == channel::TAG_STDOUT => self.route_stdout(&item[1..]),
             tag if tag == channel::TAG_STDERR => self.route_stderr(&item[1..]),
             tag if tag == channel::TAG_RESULT => self.route_result(&item[1..]),
-            tag => Err(anyhow::Error::new(net_diag::remote_unknown_response_tag(
-                tag,
-            ))),
+            tag => Err(net_diag::remote_unknown_response_tag(tag)),
         }
     }
 
@@ -331,7 +352,7 @@ impl MuxioSession {
     /// its frame completes; tar bytes stream straight into the staged
     /// spill with an incremental hash. The stage is created up front in
     /// `run_inner`, so absence here is a bug.
-    fn route_result(&mut self, bytes: &[u8]) -> Result<()> {
+    fn route_result(&mut self, bytes: &[u8]) -> DiagnosticResult<()> {
         if self.result_json.is_none() {
             self.result_head.extend_from_slice(bytes);
             if let Some((json, rest)) = channel::split_prefixed(&self.result_head) {
@@ -347,14 +368,14 @@ impl MuxioSession {
         self.write_result_tar(bytes)
     }
 
-    fn write_result_tar(&mut self, bytes: &[u8]) -> Result<()> {
+    fn write_result_tar(&mut self, bytes: &[u8]) -> DiagnosticResult<()> {
         use sha2::Digest;
         let Some(stage) = self.result_stage.as_mut() else {
-            return Err(anyhow::Error::new(
-                net_diag::remote_result_no_staged_tarball(),
-            ));
+            return Err(net_diag::remote_result_no_staged_tarball());
         };
-        stage.write_all(bytes)?;
+        stage
+            .write_all(bytes)
+            .map_err(|err| net_diag::remote_result_stage_write_failed(&err))?;
         if let Some(hash) = self.result_hash.as_mut() {
             hash.update(bytes);
         }
@@ -415,7 +436,7 @@ impl MuxioSession {
         request: &RemoteRequest,
         fs: &dyn WorkspaceFs,
         scratch: &TransferScratch,
-    ) -> Result<(
+    ) -> DiagnosticResult<(
         oxdock_core::TransferStage,
         String,
         u64,
@@ -423,12 +444,12 @@ impl MuxioSession {
     )> {
         let mut entries: Vec<(String, u64, Box<dyn Read + Send>)> = Vec::new();
         for (guest_rel, host_path) in &request.fetch_files {
-            let len = fs.metadata(host_path).map(|m| m.len()).map_err(|err| {
-                anyhow::Error::new(net_diag::remote_fetch_source_unreadable(
-                    &host_path.display(),
-                    &err,
-                ))
-            })?;
+            let len = fs
+                .metadata(host_path)
+                .map_err(|err| {
+                    net_diag::remote_fetch_source_unreadable(&host_path.display(), &err)
+                })?
+                .len();
             entries.push((
                 guest_rel.clone(),
                 len,
@@ -438,11 +459,15 @@ impl MuxioSession {
         let mut stage = scratch.stage("fetch.tar.gz")?;
         let mut hashing = tar::HashingWriter::new(&mut stage);
         let count = tar::pack_to(&mut hashing, &mut entries, &request.fetch_dirs)?;
-        hashing.flush()?;
+        hashing
+            .flush()
+            .map_err(|err| net_diag::remote_result_stage_write_failed(&err))?;
         drop(hashing);
-        stage.rewind()?;
+        // Interim bridge (B3a): `TransferStage::rewind` still names
+        // the anyhow transport until core flips in B3b.
+        stage.rewind().map_err(net_diag::from_anyhow)?;
         let (sha, len) = scratch.hash_and_len(&mut stage)?;
-        stage.rewind()?;
+        stage.rewind().map_err(net_diag::from_anyhow)?;
         Ok((
             stage,
             sha,
@@ -460,7 +485,7 @@ impl MuxioSession {
         request: RemoteRequest,
         fs: &dyn WorkspaceFs,
         config: &SessionConfig,
-    ) -> Result<RemoteResponse> {
+    ) -> DiagnosticResult<RemoteResponse> {
         let outcome = self.run_inner(&request, fs, config);
         // Scoped teardown on every path: cancel the stdin backend so
         // its blocking read ends, stop the stdin pump, join it, then
@@ -486,7 +511,7 @@ impl MuxioSession {
         request: &RemoteRequest,
         fs: &dyn WorkspaceFs,
         config: &SessionConfig,
-    ) -> Result<RemoteResponse> {
+    ) -> DiagnosticResult<RemoteResponse> {
         // Handshake first: hello out, verdict back, verified before any
         // script byte ships.
         let hello = types::HandshakeHello {
@@ -495,33 +520,33 @@ impl MuxioSession {
             modules: config.modules.clone(),
             module_hash: config.module_hash.clone(),
         };
-        let hello_bytes = serde_json::to_vec(&hello)
-            .map_err(|err| anyhow::Error::new(net_diag::remote_hello_encode_failed(&err)))?;
+        let hello_bytes =
+            serde_json::to_vec(&hello).map_err(|err| net_diag::remote_hello_encode_failed(&err))?;
         let mut verdict_bytes = Vec::new();
         for item in self.roundtrip(methods::HANDSHAKE, &hello_bytes)? {
             verdict_bytes.extend_from_slice(&item);
         }
         let verdict: types::HandshakeVerdict = serde_json::from_slice(&verdict_bytes)
-            .map_err(|err| anyhow::Error::new(net_diag::remote_verdict_decode_failed(&err)))?;
+            .map_err(|err| net_diag::remote_verdict_decode_failed(&err))?;
         if !verdict.accepted {
-            return Err(anyhow::Error::new(net_diag::remote_handshake_rejected(
+            return Err(net_diag::remote_handshake_rejected(
                 &request.target,
                 verdict.error.as_deref(),
-            )));
+            ));
         }
         if verdict.proto_digest != *oxdock_remote_proto::PROTO_DIGEST {
-            return Err(anyhow::Error::new(net_diag::remote_proto_digest_mismatch(
+            return Err(net_diag::remote_proto_digest_mismatch(
                 &request.target,
                 oxdock_remote_proto::PROTO_DIGEST.as_str(),
                 &verdict.proto_digest,
-            )));
+            ));
         }
         if verdict.module_hash != config.module_hash {
-            return Err(anyhow::Error::new(net_diag::remote_language_mismatch(
+            return Err(net_diag::remote_language_mismatch(
                 &request.target,
                 &config.module_hash,
                 &verdict.module_hash,
-            )));
+            ));
         }
 
         // Declared fetch in: stage to spill, then stream the staged
@@ -530,9 +555,8 @@ impl MuxioSession {
         let (mut fetch_stage, fetch_sha, _fetch_len, mut descriptor) =
             Self::stage_fetch(request, fs, &scratch)?;
         descriptor.sha256.clone_from(&fetch_sha);
-        let descriptor_json = serde_json::to_vec(&descriptor).map_err(|err| {
-            anyhow::Error::new(net_diag::remote_fetch_descriptor_encode_failed(&err))
-        })?;
+        let descriptor_json = serde_json::to_vec(&descriptor)
+            .map_err(|err| net_diag::remote_fetch_descriptor_encode_failed(&err))?;
 
         // Exec call: fetch section, script section, then live stdin.
         let (encoder, receiver) = self.open_stream(methods::EXEC)?;
@@ -545,7 +569,9 @@ impl MuxioSession {
             write_all(&mut guard, &frame)?;
             let mut chunk = [0u8; 65536];
             loop {
-                let n = fetch_stage.read(&mut chunk)?;
+                let n = fetch_stage
+                    .read(&mut chunk)
+                    .map_err(|err| net_diag::remote_fetch_stage_read_failed(&err))?;
                 if n == 0 {
                     break;
                 }
@@ -567,7 +593,7 @@ impl MuxioSession {
                     .end_stream()
                     .map_err(|err| {
                         let inner = net_diag::from_anyhow(err.into());
-                        anyhow::Error::new(net_diag::remote_stdin_end_failed(&inner))
+                        net_diag::remote_stdin_end_failed(&inner)
                     })?;
             }
         }
@@ -587,7 +613,7 @@ impl MuxioSession {
                 Some(Ok(item)) => self.on_response_item(&item)?,
                 Some(Err(err)) => {
                     let inner = net_diag::from_anyhow(err.into());
-                    return Err(anyhow::Error::new(net_diag::remote_response_failed(&inner)));
+                    return Err(net_diag::remote_response_failed(&inner));
                 }
                 None => {
                     return self.finish_exec(request, fs, result_scratch);
@@ -606,33 +632,29 @@ impl MuxioSession {
         request: &RemoteRequest,
         fs: &dyn WorkspaceFs,
         _result_scratch: TransferScratch,
-    ) -> Result<RemoteResponse> {
+    ) -> DiagnosticResult<RemoteResponse> {
         let Some(result_json) = self.result_json.take() else {
-            return Err(anyhow::Error::new(net_diag::remote_no_result_frame(
-                &request.target,
-            )));
+            return Err(net_diag::remote_no_result_frame(&request.target));
         };
         let result: types::ExecResult = serde_json::from_slice(&result_json)
-            .map_err(|err| anyhow::Error::new(net_diag::remote_result_decode_failed(&err)))?;
+            .map_err(|err| net_diag::remote_result_decode_failed(&err))?;
         if !result.ok {
             // Guest EXIT relays its code as a typed request so the host
             // re-raises it as its own EXIT (see `run_remote_block`); every
             // other guest failure keeps the plain message.
             if let Some(code) = result.exit_code {
-                return Err(oxdock_core::ExitRequest::new(code))
-                    .context(net_diag::remote_target_exit_status(&request.target, code));
+                return Err(net_diag::remote_target_exit_status(&request.target, code)
+                    .with_source(Arc::new(oxdock_core::ExitRequest::new(code))));
             }
-            return Err(anyhow::Error::new(net_diag::remote_target_failed(
+            return Err(net_diag::remote_target_failed(
                 &request.target,
                 result.error.as_deref(),
-            )));
+            ));
         }
         // End-to-end integrity over the bytes each side actually saw.
         let script_hash = oxdock_utils::sha256_hex(request.script_text.as_bytes());
         if result.script_sha256 != script_hash {
-            return Err(anyhow::Error::new(net_diag::remote_script_sha_mismatch(
-                &request.target,
-            )));
+            return Err(net_diag::remote_script_sha_mismatch(&request.target));
         }
         let stdout_hash = {
             use sha2::Digest;
@@ -640,25 +662,21 @@ impl MuxioSession {
             hex_encode(digest.finalize())
         };
         if result.stdout_sha256 != stdout_hash {
-            return Err(anyhow::Error::new(net_diag::remote_stdout_sha_mismatch(
-                &request.target,
-            )));
+            return Err(net_diag::remote_stdout_sha_mismatch(&request.target));
         }
         let Some(mut stage) = self.result_stage.take() else {
-            return Err(anyhow::Error::new(net_diag::remote_no_result_tarball(
-                &request.target,
-            )));
+            return Err(net_diag::remote_no_result_tarball(&request.target));
         };
         let result_hash = self.result_hash.take().map(|hasher| {
             use sha2::Digest;
             hex_encode(hasher.finalize())
         });
         if result_hash.as_deref() != Some(result.result_tar_sha256.as_str()) {
-            return Err(anyhow::Error::new(
-                net_diag::remote_push_tarball_sha_mismatch(&request.target),
-            ));
+            return Err(net_diag::remote_push_tarball_sha_mismatch(&request.target));
         }
-        stage.rewind()?;
+        // Interim bridge (B3a): `TransferStage::rewind` still names
+        // the anyhow transport until core flips in B3b.
+        stage.rewind().map_err(net_diag::from_anyhow)?;
         Self::apply_push_tar(request, fs, &mut stage)?;
         // Bytes returned when no backend streams them; empty otherwise
         // (core appends these to whatever the backend already received).
@@ -680,7 +698,7 @@ impl MuxioSession {
         request: &RemoteRequest,
         fs: &dyn WorkspaceFs,
         stage: &mut oxdock_core::TransferStage,
-    ) -> Result<()> {
+    ) -> DiagnosticResult<()> {
         let root = fs.root().clone();
         tar::unpack_from(stage, &mut |entry| match entry {
             tar::StreamedEntry::Dir { path, .. } => {
@@ -704,8 +722,8 @@ impl MuxioSession {
                 })?;
                 oxdock_core::apply_push_symlink(fs, &root, &host_rel, &target)
             }
-        })
-        .map_err(anyhow::Error::from)
+        })?;
+        Ok(())
     }
 }
 
@@ -720,10 +738,9 @@ struct TransferScratch {
 }
 
 impl TransferScratch {
-    fn new() -> Result<Self> {
-        let tempdir = GuardedPath::tempdir().map_err(|err| {
-            anyhow::Error::new(net_diag::remote_transfer_scratch_tempdir_failed(&err))
-        })?;
+    fn new() -> DiagnosticResult<Self> {
+        let tempdir = GuardedPath::tempdir()
+            .map_err(|err| net_diag::remote_transfer_scratch_tempdir_failed(&err))?;
         let root = tempdir.as_guarded_path().clone();
         let resolver = PathResolver::new(root.root(), root.root())?;
         Ok(Self {
@@ -733,7 +750,7 @@ impl TransferScratch {
         })
     }
 
-    fn stage(&self, name: &str) -> Result<oxdock_core::TransferStage> {
+    fn stage(&self, name: &str) -> DiagnosticResult<oxdock_core::TransferStage> {
         // Memory-backed under Miri: transports never run there (no process
         // spawning), so the spill path is unreachable; this exists only so
         // the session compiles under `--cfg miri`.
@@ -744,16 +761,23 @@ impl TransferScratch {
         }
         #[cfg(not(miri))]
         {
+            // Interim bridge (B3a): `TransferStage::new_spill` still
+            // names the anyhow transport until core flips in B3b.
             oxdock_core::TransferStage::new_spill(
                 &self._resolver,
                 &self._temp,
                 &format!("{}-{}", next_spill_id(), name),
             )
+            .map_err(net_diag::from_anyhow)
         }
     }
 
-    fn hash_and_len(&self, stage: &mut oxdock_core::TransferStage) -> Result<(String, u64)> {
-        Ok(oxdock_utils::hash_stream(&mut *stage)?)
+    fn hash_and_len(
+        &self,
+        stage: &mut oxdock_core::TransferStage,
+    ) -> DiagnosticResult<(String, u64)> {
+        oxdock_utils::hash_stream(&mut *stage)
+            .map_err(|err| net_diag::remote_stage_hash_failed(&err))
     }
 }
 
@@ -765,14 +789,14 @@ fn next_spill_id() -> u64 {
 /// Write a full payload through a muxio encoder. `write_bytes` buffers
 /// internally and reports emitted (not consumed) bytes, so one call
 /// takes everything and `flush` pushes the remainder as a final frame.
-fn write_all(encoder: &mut Encoder, bytes: &[u8]) -> Result<()> {
+fn write_all(encoder: &mut Encoder, bytes: &[u8]) -> DiagnosticResult<()> {
     encoder.write_bytes(bytes).map_err(|err| {
         let inner = net_diag::from_anyhow(err.into());
-        anyhow::Error::new(net_diag::remote_stream_write_failed(&inner))
+        net_diag::remote_stream_write_failed(&inner)
     })?;
     encoder.flush().map_err(|err| {
         let inner = net_diag::from_anyhow(err.into());
-        anyhow::Error::new(net_diag::remote_stream_flush_failed(&inner))
+        net_diag::remote_stream_flush_failed(&inner)
     })?;
     Ok(())
 }

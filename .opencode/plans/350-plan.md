@@ -2410,3 +2410,37 @@ Batches stay file-sized with the standard per-bulk gates.
   `rustfmt --edition 2024 --check` clean on all three
   touched files (`embed/lib.rs`, `embed/diagnostics.rs`,
   `build/assets.rs`).
+
+- B3a (2026-11-29): net `remote/session.rs` Diagnostic-native
+  (B3 stays OPEN for B3b: core `remote.rs` + trait + mocks).
+  All 17 session fns flipped to `DiagnosticResult`; every
+  `anyhow::Error::new` wrapper stripped, leaving keyed
+  payloads intact. Muxio/foreign errors still lift via the
+  existing `from_anyhow` (reclaim-or-fallback, unchanged);
+  bare `?` now rides natively on `GuardedPath`, fs,
+  serde_json, pipe-guard, and `tar` (all already keyed).
+  Five new keyed `net.remote.*` I/O ctors
+  (`stdout_route_failed`, `stderr_route_failed`,
+  `result_stage_write_failed`, `fetch_stage_read_failed`,
+  `stage_hash_failed`) follow the owning module's inline
+  convention (no `with_source`, matching
+  `remote_transport_spawn_failed`); all 5 pinned in the
+  distinct-key test. Guest-EXIT relay carries
+  `ExitRequest` as `.with_source` under the
+  `remote_target_exit_status` head, so `exit_code_of_diag`
+  finds the code and `{err:#}` renders the target line
+  plus the typed request exactly once (doc updated for
+  the inverted layering). Interim bridges, all commented
+  for B3b removal: one `Ok(run_remote_inner(...)?)` at
+  the trait impl (blanket `From<Diagnostic>`), two
+  `rewind` + one `new_spill` `from_anyhow` lift (core
+  still anyhow). The `tar::unpack_from` apply closure
+  stays `anyhow::Result` per the B6 boundary (closure
+  bodies untouched). Also fixed a pre-existing
+  `needless_question_mark` in `hash_and_len`. Gates:
+  `cargo test -p oxdock-net-plugin` (38 + 38 passed),
+  full `cargo test --workspace` (exit 0, 93 targets, all
+  `test result: ok`, zero failures), `cargo clippy
+  --workspace --all-targets` (exit 0, zero warnings),
+  `rustfmt --edition 2024 --check` clean on both touched
+  files (`remote/session.rs`, net `diagnostics.rs`).

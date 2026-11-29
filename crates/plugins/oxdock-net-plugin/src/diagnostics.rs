@@ -1266,6 +1266,73 @@ pub fn remote_stream_flush_failed(err: &Diagnostic) -> Diagnostic {
     )
 }
 
+/// Stdout route write failed. Takes the pipe write failure; rendering
+/// lives here. Sibling I/O owners inline the cause text (never
+/// `with_source`), so the join renders the depth once.
+pub fn remote_stdout_route_failed(err: &std::io::Error) -> Diagnostic {
+    let err_text = err.to_string();
+    let message = format!("{KEYWORD_REMOTE} stdout route failed: {err_text}");
+    Diagnostic::new(
+        "net.remote.stdout_route_failed",
+        message,
+        Diagnostic::make_fields(&[(FIELD_ERR, err_text.as_str())]),
+    )
+}
+
+/// Stderr route write failed. Takes the pipe write failure; rendering
+/// lives here. Sibling I/O owners inline the cause text (never
+/// `with_source`), so the join renders the depth once.
+pub fn remote_stderr_route_failed(err: &std::io::Error) -> Diagnostic {
+    let err_text = err.to_string();
+    let message = format!("{KEYWORD_REMOTE} stderr route failed: {err_text}");
+    Diagnostic::new(
+        "net.remote.stderr_route_failed",
+        message,
+        Diagnostic::make_fields(&[(FIELD_ERR, err_text.as_str())]),
+    )
+}
+
+/// Result stage write failed. Takes the spill write failure; rendering
+/// lives here. Covers the staged tarball appends and the hashing
+/// writer flush: one key for the result-staging write path. Sibling
+/// I/O owners inline the cause text (never `with_source`), so the
+/// join renders the depth once.
+pub fn remote_result_stage_write_failed(err: &std::io::Error) -> Diagnostic {
+    let err_text = err.to_string();
+    let message = format!("{KEYWORD_REMOTE} result stage write failed: {err_text}");
+    Diagnostic::new(
+        "net.remote.result_stage_write_failed",
+        message,
+        Diagnostic::make_fields(&[(FIELD_ERR, err_text.as_str())]),
+    )
+}
+
+/// Fetch stage read failed. Takes the spill read failure; rendering
+/// lives here. Sibling I/O owners inline the cause text (never
+/// `with_source`), so the join renders the depth once.
+pub fn remote_fetch_stage_read_failed(err: &std::io::Error) -> Diagnostic {
+    let err_text = err.to_string();
+    let message = format!("{KEYWORD_REMOTE} fetch stage read failed: {err_text}");
+    Diagnostic::new(
+        "net.remote.fetch_stage_read_failed",
+        message,
+        Diagnostic::make_fields(&[(FIELD_ERR, err_text.as_str())]),
+    )
+}
+
+/// Stage hash failed. Takes the streaming hash failure; rendering
+/// lives here. Sibling I/O owners inline the cause text (never
+/// `with_source`), so the join renders the depth once.
+pub fn remote_stage_hash_failed(err: &std::io::Error) -> Diagnostic {
+    let err_text = err.to_string();
+    let message = format!("{KEYWORD_REMOTE} stage hash failed: {err_text}");
+    Diagnostic::new(
+        "net.remote.stage_hash_failed",
+        message,
+        Diagnostic::make_fields(&[(FIELD_ERR, err_text.as_str())]),
+    )
+}
+
 /// Unkeyed net fallout. Takes the pre-rendered anyhow chain text
 /// verbatim; rendering lives here. Single owner for the
 /// `from_anyhow` fallback so the anyhow-to-Diagnostic direction
@@ -1340,8 +1407,10 @@ pub fn remote_target_failed(target: &str, reason: Option<&str>) -> Diagnostic {
 }
 
 /// Guest EXIT relay. Takes the target plus the code; rendering lives
-/// here. Attached as a typed context over the `ExitRequest` (never
-/// stringified), so the host exit-code walk keeps working.
+/// here. The `ExitRequest` rides as the chained source under this
+/// Diagnostic head (never stringified), so the host exit-code walk
+/// (`exit_code_of_diag`) keeps working and `{err:#}` renders the
+/// target line plus the typed request exactly once.
 pub fn remote_target_exit_status(target: &str, code: i64) -> Diagnostic {
     let message = format!("{KEYWORD_REMOTE} target '{target}' exited with code {code}");
     Diagnostic::new(
@@ -1654,6 +1723,11 @@ mod tests {
             remote_transfer_scratch_tempdir_failed(&chain).key(),
             remote_stream_write_failed(&chain).key(),
             remote_stream_flush_failed(&chain).key(),
+            remote_stdout_route_failed(&err).key(),
+            remote_stderr_route_failed(&err).key(),
+            remote_result_stage_write_failed(&err).key(),
+            remote_fetch_stage_read_failed(&err).key(),
+            remote_stage_hash_failed(&err).key(),
             operation_failed(&chain).key(),
             remote_hello_encode_failed(&serde_err()).key(),
             remote_verdict_decode_failed(&serde_err()).key(),
@@ -2109,6 +2183,26 @@ mod tests {
         assert_eq!(
             remote_stream_flush_failed(&chain).message(),
             "REMOTE stream flush failed: boom"
+        );
+        assert_eq!(
+            remote_stdout_route_failed(&err).message(),
+            "REMOTE stdout route failed: boom"
+        );
+        assert_eq!(
+            remote_stderr_route_failed(&err).message(),
+            "REMOTE stderr route failed: boom"
+        );
+        assert_eq!(
+            remote_result_stage_write_failed(&err).message(),
+            "REMOTE result stage write failed: boom"
+        );
+        assert_eq!(
+            remote_fetch_stage_read_failed(&err).message(),
+            "REMOTE fetch stage read failed: boom"
+        );
+        assert_eq!(
+            remote_stage_hash_failed(&err).message(),
+            "REMOTE stage hash failed: boom"
         );
         assert_eq!(
             remote_hello_encode_failed(&serde_err()).message(),
