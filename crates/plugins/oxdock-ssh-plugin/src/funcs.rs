@@ -55,6 +55,19 @@ const OPT_IDLE_TIMEOUT: &str = "idle_timeout";
 const OPT_TIMEOUT: &str = "timeout";
 const OPT_MAX_BYTES: &str = "max_bytes";
 
+/// Shared DSL func labels passed as caller tags. One spelling for
+/// the whole crate, so a func rename is one edit. Single-use labels
+/// (`SSH_ACCEPT`, `SSH_DEQUEUE`, `SSH_CLOSE`), message templates,
+/// type names, and doc examples stay inline per Section F.
+pub(crate) const FUNC_EXEC: &str = "SSH_EXEC";
+pub(crate) const FUNC_CONNECT: &str = "SSH_CONNECT";
+pub(crate) const FUNC_SERVE: &str = "SSH_SERVE";
+
+/// Host-module name for the endpoint-registry slot, the pre-run
+/// check, and the registration. One spelling, so a rename is one
+/// edit.
+pub(crate) const MODULE_SSH: &str = "SSH";
+
 /// Unique server ids per process.
 static SERVER_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -275,7 +288,7 @@ fn ssh_serve<P: ProcessManager>(
                     .as_str()
                     .expect("check_options verified DURATION|STRING");
                 oxdock_parser::command::parse_duration(text).map_err(|e| {
-                    ssh_diag::option_must_be_duration("SSH_SERVE", OPT_IDLE_TIMEOUT, text, e)
+                    ssh_diag::option_must_be_duration(FUNC_SERVE, OPT_IDLE_TIMEOUT, text, e)
                 })?
             };
             (!timeout.is_zero()).then_some(timeout)
@@ -283,17 +296,17 @@ fn ssh_serve<P: ProcessManager>(
         None => Some(crate::runtime::DEFAULT_INACTIVITY_TIMEOUT),
     };
     let registry = cx
-        .module_state::<EndpointRegistry>("SSH")
+        .module_state::<EndpointRegistry>(MODULE_SSH)
         .expect("SSH module registers its endpoint registry as module state");
     let endpoint = parse_serve_endpoint(&bind)?;
     let key = EndpointKey::tcp(endpoint);
     let (acquired, registry) = acquire_listener(
         &registry,
         &key,
-        "SSH_SERVE",
+        FUNC_SERVE,
         SocketRequirement::SocketRequired,
     )?;
-    let host_key = match load_or_create_host_key(cx, "SSH_SERVE", key_path)? {
+    let host_key = match load_or_create_host_key(cx, FUNC_SERVE, key_path)? {
         Some(key) => key,
         None => PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
             .map_err(ssh_diag::ephemeral_key_generate_failed)?,
@@ -331,7 +344,7 @@ fn ssh_serve<P: ProcessManager>(
             // Unreachable: `SocketRequired` already bailed; same text.
             drop(shutdown_rx);
             return Err(anyhow::Error::from(no_cli_mapping(
-                "SSH_SERVE",
+                FUNC_SERVE,
                 &key.endpoint,
             )));
         }
@@ -647,7 +660,7 @@ fn ssh_connect<P: ProcessManager>(
     }
     // Registry travels as module state.
     let registry = cx
-        .module_state::<EndpointRegistry>("SSH")
+        .module_state::<EndpointRegistry>(MODULE_SSH)
         .expect("SSH module registers its endpoint registry as module state");
     let in_pipe = Value::pipe_handle(in_pipe);
     let out_pipe = Value::pipe_handle(out_pipe);
@@ -658,19 +671,19 @@ fn ssh_connect<P: ProcessManager>(
         return Err(anyhow::Error::new(ssh_diag::connect_username_empty()));
     }
     // Symbolic only: physical shapes already failed in the parser.
-    let endpoint = parse_virtual_endpoint(&target, "SSH_CONNECT")?;
+    let endpoint = parse_virtual_endpoint(&target, FUNC_CONNECT)?;
     let key = EndpointKey::tcp(endpoint);
     let addr = match resolve_service_target(
         &registry,
         &key,
-        "SSH_CONNECT",
+        FUNC_CONNECT,
         SocketRequirement::SocketRequired,
     )? {
         ServiceTarget::Tcp(addr) => addr,
         // Unreachable: the shared resolver already bailed; same text.
         ServiceTarget::Memory => {
             return Err(anyhow::Error::from(no_cli_mapping(
-                "SSH_CONNECT",
+                FUNC_CONNECT,
                 &key.endpoint,
             )));
         }
@@ -1044,25 +1057,25 @@ fn ssh_exec<P: ProcessManager>(
         return Err(anyhow::Error::new(ssh_diag::exec_username_empty()));
     }
     let registry = cx
-        .module_state::<EndpointRegistry>("SSH")
+        .module_state::<EndpointRegistry>(MODULE_SSH)
         .expect("SSH module registers its endpoint registry as module state");
     if registry.is_offline() {
         return Err(anyhow::Error::new(ssh_diag::exec_offline()));
     }
     // Symbolic only: physical shapes already failed in the parser.
-    let endpoint = parse_virtual_endpoint(&target, "SSH_EXEC")?;
+    let endpoint = parse_virtual_endpoint(&target, FUNC_EXEC)?;
     let key = EndpointKey::tcp(endpoint);
     let addr = match resolve_service_target(
         &registry,
         &key,
-        "SSH_EXEC",
+        FUNC_EXEC,
         SocketRequirement::SocketRequired,
     )? {
         ServiceTarget::Tcp(addr) => addr,
         // Unreachable: the shared resolver already bailed; same text.
         ServiceTarget::Memory => {
             return Err(anyhow::Error::from(no_cli_mapping(
-                "SSH_EXEC",
+                FUNC_EXEC,
                 &key.endpoint,
             )));
         }
@@ -1078,7 +1091,7 @@ fn ssh_exec<P: ProcessManager>(
                     .as_str()
                     .expect("check_options verified DURATION|STRING");
                 oxdock_parser::command::parse_duration(text).map_err(|e| {
-                    ssh_diag::option_must_be_duration("SSH_EXEC", OPT_TIMEOUT, text, e)
+                    ssh_diag::option_must_be_duration(FUNC_EXEC, OPT_TIMEOUT, text, e)
                 })?
             };
             if timeout.is_zero() {
@@ -1261,9 +1274,9 @@ pub fn module_with<P: ProcessManager>() -> HostModule<P> {
 /// pre-run service check rides along: every service the steps name must
 /// be fully bound before execution starts.
 pub fn module_with_endpoints<P: ProcessManager>(registry: Arc<EndpointRegistry>) -> HostModule<P> {
-    let check = registry.pre_run_check("SSH");
+    let check = registry.pre_run_check(MODULE_SSH);
     HostModule {
-        name: "SSH".to_string(),
+        name: MODULE_SSH.to_string(),
         funcs: vec![
             SshServe::registration(),
             SshAccept::registration(),

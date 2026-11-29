@@ -363,9 +363,10 @@ the artifact under test), and single-use literals (a
 constant used once is indirection, not ownership).
 Batches stay file-sized with the standard per-bulk gates.
 
-- [ ] `oxdock-ssh-plugin` func labels (`SSH_EXEC`,
-      `SSH_CONNECT`, `SSH_SERVE`, `SSH_ACCEPT`,
-      `SSH_DEQUEUE`, `SSH_PUMP`, ...)
+- [x] `oxdock-ssh-plugin` func labels (`FUNC_EXEC`,
+      `FUNC_CONNECT`, `FUNC_SERVE`, `MODULE_SSH`; F1,
+      2026-11-29; single-use labels, message templates, type
+      names, and doc examples stay inline per exemptions)
 - [ ] `oxdock-markdown-plugin` func labels
 - [ ] `oxdock-net-plugin` func labels + key prefixes
 - [ ] `oxdock-core` exec func labels + key prefixes
@@ -2120,3 +2121,27 @@ Batches stay file-sized with the standard per-bulk gates.
   `cargo clippy --workspace --all-targets` clean (zero
   warnings), `rustfmt --edition 2024 --check` clean on
   all 3 touched files.
+
+- F1 (2026-11-29): ssh func-label centralization (first
+  Section F bulk). New single-owner `pub(crate)` consts in
+  `oxdock-ssh-plugin/src/funcs.rs` (same shape as the
+  `FIELD_*`/`OPT_*` pattern): `FUNC_EXEC` (`SSH_EXEC`, 8
+  prod sites), `FUNC_CONNECT` (`SSH_CONNECT`, 7 prod
+  sites), `FUNC_SERVE` (`SSH_SERVE`, 5 prod sites), plus
+  `MODULE_SSH` (`SSH`, 5 registry-lookup/registration
+  sites). `runtime.rs` (8 dial/auth/channel caller labels)
+  and `validate.rs` (`parse_serve_endpoint` caller label)
+  import from `funcs.rs`; no new dep, no cycle (same-crate
+  module imports). Explicitly left inline per the Section F
+  exemptions: single-use `SSH_ACCEPT`/`SSH_DEQUEUE`/
+  `SSH_CLOSE`, `SSH_*` message templates owned inside
+  ctors, `SSH_*_INFO`/`SSH_SERVER`/`SSH_SESSION` type
+  registrations, doc-example DSL scripts, and test pins.
+  Zero behavior change (const values byte-identical to the
+  retired literals). Gates: `cargo test -p oxdock-ssh-plugin`
+  green (13 + 68 passed), full `cargo test --workspace`
+  green (93 targets, all `test result: ok`, zero failures),
+  `cargo clippy --workspace --all-targets` clean (zero
+  warnings), `rustfmt --edition 2024 --check` clean on all
+  3 touched files (`funcs.rs`, `runtime.rs`,
+  `validate.rs`).
