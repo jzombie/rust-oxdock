@@ -1981,3 +1981,34 @@ prior "permanent / accept-as-is / won't-fix" closes are revoked.
   zero failures), `cargo clippy --workspace --all-targets`
   clean (zero warnings), `rustfmt --edition 2024 --check`
   clean on all 5 touched files.
+
+- C4e (2026-11-29): markdown ctor flip (fifth C4 bulk). The
+  single `oxdock-markdown-plugin/src/diagnostics.rs` ctor
+  (`toc_option_check_failed`) `reason: &anyhow::Error` to
+  `&Diagnostic` via leaf `flatten_chain`; the inlining
+  wrapper stays sourceless with `flatten_chain` text
+  (byte-identical to the old `{reason:#}` flattening). New
+  verbatim `toc_option_check_failed_fallback` owner
+  (`md.toc.option_check_failed`); `toc_option_check_failed`
+  delegates via `flatten_chain`. New `from_anyhow`
+  chain-walk reclaim lift with transport-echo skip (same
+  shape as C4a-C4d), so genuinely keyed payloads wrapped
+  in anyhow (e.g. future keyed `check_value_at`) survive
+  the flip boundary. `markdown.rs`: all 4 per-key
+  `check_value_at` sites (anyhow carrier, parser-side
+  `bail!` conversion tracked under Section D tag.rs) to
+  direct `.map_err(md_diag::from_anyhow)?`: the wrapper is
+  a verbatim passthrough (no outer prefix), so a
+  lift-then-wrap would overwrite any reclaimed key;
+  `from_anyhow` already falls back to
+  `md.toc.option_check_failed` verbatim for unkeyed
+  errors.
+  Zero banned constructs in markdown prod (no
+  `Error::new`, no `bail!`, no `.context`/`.with_context`,
+  no `&anyhow::Error` params; remaining hits inside `mod
+  tests`). Gates: `cargo test -p oxdock-markdown-plugin`
+  green (26 + 1 + 1 passed), full `cargo test --workspace`
+  green (93 targets, all `test result: ok`, zero
+  failures), `cargo clippy --workspace --all-targets`
+  clean (zero warnings), `rustfmt --edition 2024 --check`
+  clean on both touched files.

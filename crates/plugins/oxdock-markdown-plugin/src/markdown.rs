@@ -310,7 +310,7 @@ pub fn resolve_toc_options(
                 value,
                 "TOC option '{OPT_MIN_LEVEL}'",
             )
-            .map_err(|err| md_diag::toc_option_check_failed(&err))?;
+            .map_err(md_diag::from_anyhow)?;
             value.as_i64().expect("check_value_at verified INT")
         }
         None => 2,
@@ -322,7 +322,7 @@ pub fn resolve_toc_options(
                 value,
                 "TOC option '{OPT_MAX_LEVEL}'",
             )
-            .map_err(|err| md_diag::toc_option_check_failed(&err))?;
+            .map_err(md_diag::from_anyhow)?;
             Some(value.as_i64().expect("check_value_at verified INT"))
         }
         None => None,
@@ -334,7 +334,7 @@ pub fn resolve_toc_options(
                 value,
                 "TOC option '{OPT_FORMAT}'",
             )
-            .map_err(|err| md_diag::toc_option_check_failed(&err))?;
+            .map_err(md_diag::from_anyhow)?;
             value
                 .as_str()
                 .expect("check_value_at verified STRING")
@@ -349,7 +349,7 @@ pub fn resolve_toc_options(
                 value,
                 "TOC option '{OPT_DELIMITER}'",
             )
-            .map_err(|err| md_diag::toc_option_check_failed(&err))?;
+            .map_err(md_diag::from_anyhow)?;
             value
                 .as_str()
                 .expect("check_value_at verified STRING")
