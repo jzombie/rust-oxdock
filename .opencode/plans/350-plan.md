@@ -302,12 +302,10 @@ prior "permanent / accept-as-is / won't-fix" closes are revoked.
       `DiagnosticResult` or lift losslessly at the spawn
       boundary; no `anyhow::Error::new` sentinel, no downcast
       guards)
-- [ ] `eval_int_arg_resolve` + `std_pipe_{read,create}_failed`
-      (REOPENED: replace the `&anyhow::Error::new(err)`
-      ctor-arg adapters with typed-source ctors or
-      `from_anyhow`-style lifts; inners already reach sourced
-      `os_pipe_creation_failed` in `pipe/slot.rs`, so keep
-      that sourcing while deleting the anyhow adapter)
+- [x] `eval_int_arg_resolve` + `std_pipe_{read,create}_failed`
+      (CLOSED 2026-11-29 as D2: ctors already typed-source
+      `&Diagnostic`, call sites verbatim, zero adapters, see
+      log; inners keep sourced `os_pipe_creation_failed`)
 - [ ] CLI help/version `bail!` (REOPENED: user-facing CLI
       errors get keyed owners like every other CLI path;
       `lib.rs` `usage()`/`version()` paths convert)
@@ -2349,3 +2347,26 @@ Batches stay file-sized with the standard per-bulk gates.
   --all-targets` clean (exit 0, zero warnings),
   `rustfmt --edition 2024 --check` clean on the touched
   file (`exec/state.rs`).
+
+- D2 (2026-11-29): `eval_int_arg_resolve` +
+  `std_pipe_{read,create}_failed` verify-and-close (D item
+  ticked `[x]`; zero code changes — the conversion the
+  REOPENED text demanded already landed: all three ctors
+  take typed `&Diagnostic` sources, `eval_int_arg_resolve`
+  and both `std_pipe_*` ctors inline the inner verbatim
+  via `flatten_chain` with no wrapper, and the five
+  `args.rs` call sites (`resolve_arg` 488,
+  `pipe_reader`/`pipe_writer` 2310/2314/2750/2792) pass
+  the native `Diagnostic` straight through since those
+  producers all return `DiagnosticResult`). Verified zero
+  `anyhow::Error::new(&err)` / `Error::new(err)`
+  ctor-arg adapters remain anywhere in `core` prod, and
+  the inners keep the sourced typed owner
+  `os_pipe_creation_failed(&std::io::Error)` in
+  `pipe/slot.rs:257` (message + `FIELD_ERR`, chain
+  intact). D item closed. Gates: code tree identical to
+  the D1-gated tree (only the plan file changed since),
+  so D1's runs stand — `cargo test -p oxdock-core`
+  (433 + 629 + 12 + 2), full `cargo test --workspace`
+  (exit 0, 93 targets, zero failures), `cargo clippy
+  --workspace --all-targets` (exit 0, zero warnings).
