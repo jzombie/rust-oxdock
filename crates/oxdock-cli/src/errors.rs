@@ -84,6 +84,24 @@ pub fn usage() -> String {
         .to_string()
 }
 
+/// `--help`/`-h`: not a failure, but surfaces through the parse
+/// result so `run()` can print usage and exit 0 without the parser
+/// exiting the process itself (public library API). Message is the
+/// full usage text byte for byte.
+pub fn help_requested() -> Diagnostic {
+    Diagnostic::new("cli.help_requested", usage(), Diagnostic::make_fields(&[]))
+}
+
+/// `--version`/`-V`/`-v`: same contract as `--help`. Message is the
+/// version line byte for byte.
+pub fn version_requested() -> Diagnostic {
+    Diagnostic::new(
+        "cli.version_requested",
+        super::version(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
 /// A flag needing a Cargo feature this build lacks. Takes the flag and
 /// the feature that would provide it; both ride as structured fields.
 pub fn feature_required(flag: &str, feature: &str) -> Diagnostic {
@@ -1041,6 +1059,11 @@ mod tests {
             (
                 "cli.spawn_shell_from",
                 anyhow::Error::from(spawn_shell_from("d.exe", &sample_reason("boom"))),
+            ),
+            ("cli.help_requested", anyhow::Error::from(help_requested())),
+            (
+                "cli.version_requested",
+                anyhow::Error::from(version_requested()),
             ),
         ];
         let mut seen = std::collections::HashSet::new();

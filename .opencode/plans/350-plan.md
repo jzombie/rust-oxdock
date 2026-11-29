@@ -2804,3 +2804,36 @@ Batches stay file-sized with the standard per-bulk gates.
   warnings, `rustfmt --edition 2024 --check` clean on
   `lib.rs`, `cargo check -p oxdock-cli
   --no-default-features --all-targets` clean.
+
+- CLI carrier flip part 3: `Options::parse` + help/version
+  owners + `run()` key-match rework (2026-11-29, closes
+  the D item: `bail!(usage/version)` sites). Two new
+  keyed owners in `errors.rs`: `help_requested`
+  (`cli.help_requested`, message is the full usage text
+  byte for byte) and `version_requested`
+  (`cli.version_requested`, message is the version line
+  byte for byte via `super::version()` so the text stays
+  single-sourced). `Options::parse` flipped to
+  `DiagnosticResult`: 6 `anyhow::Error::from` envelopes
+  deleted (direct tail returns), both `bail!` sites
+  replaced with the new ctors, and `parser.next()?`
+  lexopt plumbing mapped explicitly via
+  `errors::arg_lex_error` (blanket `From` no longer
+  papers over it). `run()` matches on `err.key()` now
+  instead of `err.to_string() == usage()/version()`;
+  the fallthrough holds via `anyhow::Error::from(err)`
+  since `run()` stays `anyhow::Result` interim carrier.
+  Tests: lean `net_flags` site reads `.key()` directly
+  (`downcast_ref` deleted), help/version tests pin both
+  key and byte-identical message, and both keys are
+  registered in the `net_shape_errors_carry_stable_keys`
+  uniqueness table (review amend). Follow-up: run layer
+  (`run`, `execute*`, `maybe_reexec`, `run_shell`,
+  `run_script`) + `serve_mcp` lift decision, then
+  public callers. Gates: `cargo test -p oxdock-cli`
+  green (50 + 12), `cargo test -p oxdock-cli
+  --no-default-features` green (44 + 12),
+  `cargo clippy -p oxdock-cli --all-targets` zero
+  warnings, `rustfmt --edition 2024 --check` clean on
+  `lib.rs` + `errors.rs`, `cargo check -p oxdock-cli
+  --no-default-features --all-targets` clean.

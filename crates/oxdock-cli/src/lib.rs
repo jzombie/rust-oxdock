@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::Result;
 use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{
     GuardedPath, LazyGuardedTempDir, PathResolver, WorkspaceFs, discover_workspace_root,
@@ -305,20 +305,21 @@ pub fn run() -> Result<()> {
     let workspace_root = discover_workspace_root().map_err(|e| errors::guard_workspace_root(&e))?;
 
     let mut args = std::env::args().skip(1);
-    // `--help`/`-h` and `--version`/`-V` surface as text in the parse
-    // error (parse must not exit the process itself: it is public
-    // library API). Print it and succeed so the binary exits 0.
+    // `--help`/`-h` and `--version`/`-V` surface as keyed parse
+    // diagnostics (parse must not exit the process itself: it is
+    // public library API). Print the message and succeed so the
+    // binary exits 0.
     let opts = match Options::parse(&mut args, &workspace_root) {
         Ok(opts) => opts,
-        Err(err) if err.to_string() == version() => {
+        Err(err) if err.key() == "cli.version_requested" => {
             println!("{err}");
             return Ok(());
         }
-        Err(err) if err.to_string() == usage() => {
+        Err(err) if err.key() == "cli.help_requested" => {
             print!("{err}");
             return Ok(());
         }
-        Err(err) => return Err(err),
+        Err(err) => return Err(anyhow::Error::from(err)),
     };
     // Guest serve mode short-circuits everything: no script, no snapshot,
     // no shell. Binary stdio contract enforced inside.
@@ -428,7 +429,7 @@ impl Options {
     pub fn parse(
         args: &mut impl Iterator<Item = String>,
         workspace_root: &GuardedPath,
-    ) -> Result<Self> {
+    ) -> DiagnosticResult<Self> {
         use lexopt::Arg::{Long, Short, Value};
 
         let mut script: Option<ScriptSource> = None;
@@ -469,7 +470,7 @@ impl Options {
         // empties up front would shift every following value. Bare empty
         // positionals are skipped in the `Value` arm instead.
         let mut parser = lexopt::Parser::from_args(args.by_ref());
-        while let Some(arg) = parser.next()? {
+        while let Some(arg) = parser.next().map_err(|e| errors::arg_lex_error(&e))? {
             match arg {
                 Long("script") => {
                     let path = value_string(
@@ -478,7 +479,7 @@ impl Options {
                             .map_err(|_| errors::script_flag_needs_path())?,
                     )?;
                     if path.is_empty() {
-                        return Err(anyhow::Error::from(errors::script_flag_needs_path()));
+                        return Err(errors::script_flag_needs_path());
                     }
                     if path == "-" {
                         script = Some(ScriptSource::Stdin);
@@ -513,10 +514,7 @@ impl Options {
                         // and covered in lean builds; the feature error below
                         // still wins regardless of the value.
                         let _ = endpoints::parse_listen_arg(&raw);
-                        return Err(anyhow::Error::from(errors::feature_required(
-                            "--listen/-p",
-                            "net",
-                        )));
+                        return Err(errors::feature_required("--listen/-p", "net"));
                     }
                     #[cfg(feature = "net")]
                     endpoints.listens.push(endpoints::parse_listen_arg(&raw)?);
@@ -533,10 +531,7 @@ impl Options {
                         // validation live in lean builds; the feature error
                         // below still wins.
                         let _ = endpoints::parse_publish_arg(&raw);
-                        return Err(anyhow::Error::from(errors::feature_required(
-                            "--listen/-p",
-                            "net",
-                        )));
+                        return Err(errors::feature_required("--listen/-p", "net"));
                     }
                     #[cfg(feature = "net")]
                     endpoints
@@ -563,18 +558,16 @@ impl Options {
                         // Keep the pure validator live in lean builds; the
                         // feature error below still wins.
                         let _ = oxdock_net_plugin_stub_parse_remote(&raw);
-                        return Err(anyhow::Error::from(errors::feature_required(
-                            "--remote", "net",
-                        )));
+                        return Err(errors::feature_required("--remote", "net"));
                     }
                     #[cfg(feature = "net")]
                     remotes.push(oxdock_net_plugin::parse_remote_arg(&raw)?);
                 }
                 Long("help") | Short('h') => {
-                    bail!("{}", usage());
+                    return Err(errors::help_requested());
                 }
                 Long("version") | Short('V') | Short('v') => {
-                    bail!("{}", version());
+                    return Err(errors::version_requested());
                 }
                 Value(value) => {
                     let text = value_string(value)?;
@@ -617,13 +610,10 @@ impl Options {
                     break;
                 }
                 Long(other) => {
-                    return Err(anyhow::Error::from(errors::unexpected_flag(other, true)));
+                    return Err(errors::unexpected_flag(other, true));
                 }
                 Short(other) => {
-                    return Err(anyhow::Error::from(errors::unexpected_flag(
-                        &other.to_string(),
-                        false,
-                    )));
+                    return Err(errors::unexpected_flag(&other.to_string(), false));
                 }
             }
         }
@@ -1739,6 +1729,7 @@ mod tests {
             let mut args = vec![flag.to_string()].into_iter();
             let err = Options::parse(&mut args, workspace.as_guarded_path())
                 .expect_err("version flag must not parse as options");
+            assert_eq!(err.key(), "cli.version_requested");
             assert_eq!(err.to_string(), version());
         }
     }
@@ -1756,6 +1747,7 @@ mod tests {
             let mut args = vec![flag.to_string()].into_iter();
             let err = Options::parse(&mut args, workspace.as_guarded_path())
                 .expect_err("help flag must not parse as options");
+            assert_eq!(err.key(), "cli.help_requested");
             assert_eq!(err.to_string(), usage());
         }
     }
@@ -2179,10 +2171,7 @@ mod tests {
                 .expect_err("endpoint flag must fail without net");
             assert!(err.to_string().contains("`net` feature"), "{err:?}");
             // Typed path: stable key survives rewording.
-            let diag = err
-                .downcast_ref::<oxdock_diagnostics::Diagnostic>()
-                .expect("CLI errors stay typed");
-            assert_eq!(diag.key(), "cli.feature_required");
+            assert_eq!(err.key(), "cli.feature_required");
         }
         let mut args = vec!["--offline".to_string(), "-".to_string()].into_iter();
         let opts = Options::parse(&mut args, workspace.as_guarded_path()).expect("parse");
