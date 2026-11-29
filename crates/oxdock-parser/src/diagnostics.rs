@@ -41,6 +41,8 @@ const FIELD_SECOND: &str = "second";
 const FIELD_SPELLING: &str = "spelling";
 const FIELD_LINE: &str = "line";
 const FIELD_KEY: &str = "key";
+const FIELD_PATH: &str = "path";
+const FIELD_EXPECTED: &str = "expected";
 
 /// Decode a mid-parse fragment for user output: the transient
 /// `WS_SENTINEL` boundary becomes a space. Single owner for the decode
@@ -1366,6 +1368,57 @@ pub fn macro_input_modules_prefix_other(other: &str) -> Diagnostic {
     )
 }
 
+/// Value failing its shape check at a caller-chosen path. Takes the
+/// path prefix, the expected shape rendering, and the actual type
+/// name; the `{path}: expected {expected}, got {got}` template lives
+/// here so `check_value_at` call sites stay `format!`-free. Single
+/// owner for every scalar, list, map, union, and custom mismatch:
+/// the message matches the retired `bail!` bytes exactly.
+pub fn type_mismatch_at(path: &str, expected: &str, got: &str) -> Diagnostic {
+    let message = format!("{path}: expected {expected}, got {got}");
+    Diagnostic::new(
+        "dsl.type.mismatch",
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_PATH, path),
+            (FIELD_EXPECTED, expected),
+            (FIELD_GOT, got),
+        ]),
+    )
+}
+
+/// Record missing a required field. Takes the path prefix, the
+/// missing field name, and the pre-rendered expected-fields list;
+/// quoting lives here. Message matches the retired `bail!` bytes.
+pub fn record_missing_field(path: &str, field: &str, expected_fields: &str) -> Diagnostic {
+    let message = format!("{path}: missing field '{field}'; expected fields: {expected_fields}");
+    Diagnostic::new(
+        "dsl.type.record_missing_field",
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_PATH, path),
+            (FIELD_FIELD, field),
+            (FIELD_EXPECTED, expected_fields),
+        ]),
+    )
+}
+
+/// Record holding an undeclared field. Takes the path prefix, the
+/// unknown key, and the pre-rendered expected-fields list; quoting
+/// lives here. Message matches the retired `bail!` bytes.
+pub fn record_unknown_field(path: &str, field: &str, expected_fields: &str) -> Diagnostic {
+    let message = format!("{path}: unknown field '{field}'; expected fields: {expected_fields}");
+    Diagnostic::new(
+        "dsl.type.record_unknown_field",
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_PATH, path),
+            (FIELD_FIELD, field),
+            (FIELD_EXPECTED, expected_fields),
+        ]),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1524,6 +1577,9 @@ mod tests {
             template_string_unterminated_escape().key(),
             template_map_key_invalid("x").key(),
             macro_input_modules_prefix_other("x").key(),
+            type_mismatch_at("$x", "INT", "STRING").key(),
+            record_missing_field("$x", "b", "a, b").key(),
+            record_unknown_field("$x", "c", "a, b").key(),
         ];
         let mut seen = std::collections::HashSet::new();
         for k in keys {
@@ -1572,6 +1628,22 @@ mod tests {
         assert_eq!(
             macro_input_modules_prefix_other("foo").message(),
             "modules: prefix holds module names, found `foo`"
+        );
+        assert_eq!(
+            type_mismatch_at("$x", "INT", "STRING").message(),
+            "$x: expected INT, got STRING"
+        );
+        assert_eq!(
+            type_mismatch_at("$x", "INT", "STRING").key(),
+            "dsl.type.mismatch"
+        );
+        assert_eq!(
+            record_missing_field("$x", "b", "a, b").message(),
+            "$x: missing field 'b'; expected fields: a, b"
+        );
+        assert_eq!(
+            record_unknown_field("$x", "c", "a, b").message(),
+            "$x: unknown field 'c'; expected fields: a, b"
         );
     }
 

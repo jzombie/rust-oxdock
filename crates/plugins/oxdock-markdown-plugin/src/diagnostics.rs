@@ -149,52 +149,19 @@ pub fn toc_inline_requires_single_level(min_level: i64, max_level: i64) -> Diagn
 /// `format!`-free. The text rides verbatim (never stringified into
 /// a new template), so the retired bare propagation matches
 /// byte-identically. Shared by all four per-key reads: one key, one
-/// mode. Already-keyed payloads are reclaimed by [`from_anyhow`],
-/// so this only names genuinely unkeyed fallout.
+/// mode.
 pub fn toc_option_check_failed(reason: &Diagnostic) -> Diagnostic {
     toc_option_check_failed_fallback(&flatten_chain(reason))
 }
 
-/// Unkeyed TOC option-check fallback. Takes the pre-rendered anyhow
-/// chain text verbatim; rendering lives here. Single owner for the
-/// `from_anyhow` fallback so the anyhow-to-Diagnostic direction
-/// keeps one keyed home.
+/// Unkeyed TOC option-check fallback. Takes the pre-rendered chain
+/// text verbatim; rendering lives here.
 pub fn toc_option_check_failed_fallback(reason_text: &str) -> Diagnostic {
     Diagnostic::new(
         "md.toc.option_check_failed",
         reason_text.to_string(),
         Diagnostic::make_fields(&[(FIELD_REASON, reason_text)]),
     )
-}
-
-/// Reclaim an already-keyed diagnostic from an `anyhow` failure,
-/// wrapping anything else as a TOC option-check failure. Single
-/// owner for the `check_value_at` mapping so all four per-key reads
-/// preserve keys instead of restating the downcast. Outer frames
-/// above the keyed payload replay natively via `with_contexts`
-/// (mirroring `lift_dispatch_error`), so no chain text is lost at
-/// the flip boundary.
-pub fn from_anyhow(err: anyhow::Error) -> Diagnostic {
-    if let Some(found) = err
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<Diagnostic>())
-        .cloned()
-    {
-        let mut outer_frames: Vec<String> = Vec::new();
-        for cause in err.chain() {
-            if cause.downcast_ref::<Diagnostic>().is_some() {
-                break;
-            }
-            // Transport echoes (`anyhow::Error::from(diag)`)
-            // restate the reclaimed message verbatim; keeping
-            // them would print every cause twice.
-            if cause.to_string() != found.message() {
-                outer_frames.push(cause.to_string());
-            }
-        }
-        return found.with_contexts(outer_frames);
-    }
-    toc_option_check_failed_fallback(&format!("{err:#}"))
 }
 
 /// Section needle matching no heading. Takes the needle; `Debug`
@@ -311,17 +278,6 @@ mod tests {
             "boom"
         );
         assert_eq!(toc_option_check_failed_fallback("boom").message(), "boom");
-        assert_eq!(from_anyhow(anyhow::anyhow!("boom")).message(), "boom");
-        assert_eq!(
-            from_anyhow(anyhow::anyhow!("boom")).key(),
-            "md.toc.option_check_failed"
-        );
-        let framed_keyed = toc_min_exceeds_max(4, 2);
-        let framed_key = framed_keyed.key();
-        let wrapped = anyhow::Error::new(framed_keyed).context("outer frame");
-        let reclaimed_framed = from_anyhow(wrapped);
-        assert_eq!(reclaimed_framed.key(), framed_key);
-        assert_eq!(reclaimed_framed.contexts(), &["outer frame".to_string()]);
         assert_eq!(
             section_no_heading("[9.9.9]").message(),
             "no heading starts with \"[9.9.9]\""

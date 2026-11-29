@@ -280,12 +280,20 @@ prior "permanent / accept-as-is / won't-fix" closes are revoked.
       call site to `exit_code_of_diag(&Diagnostic)`; the anyhow
       carrier read survives ONLY until the last transport is
       keyed, then the `&anyhow::Error` walker is deleted)
-- [ ] `check_value_at` / `tag.rs` generated extractors
-      (REOPENED: normalize the 4 markdown
-      `toc_option_check_failed` sites to keyed passthroughs; no
-      won't-fix. The FOLLOW-UP at
-      `diagnostics-unification.md:2957` is tracked here until
-      that file exists in this repo, then closed there too)
+- [x] `check_value_at` / `tag.rs` generated extractors
+      (CLOSED 2026-11-29: `check_value`/`check_value_at` to
+      `DiagnosticResult` with 3 new `dsl.type.*` ctors
+      (`type_mismatch_at`, `record_missing_field`,
+      `record_unknown_field`, messages byte-identical to the
+      retired `bail!` bytes); 4 markdown
+      `toc_option_check_failed` sites are keyed passthroughs
+      (`from_anyhow` deleted with its reclaim tests);
+      core `typing`/`args`/`native`/`state` sites drop
+      `lift_dispatch_error`; func-macro generated `?` arms
+      unchanged (blanket `From`, owned by the func-macro
+      bullet); the `diagnostics-unification.md:2957`
+      FOLLOW-UP file does not exist in this repo, so no
+      second close can land; see log)
 - [ ] `#[oxdock_func]` fns everywhere + func-macro
       `::anyhow::bail!` codegen (REOPENED: macro must emit
       keyed `Diagnostic` construction + `DiagnosticResult`
@@ -3046,3 +3054,36 @@ Batches stay file-sized with the standard per-bulk gates.
   Gates: `cargo test -p oxdock-build` green (27 + 4),
   clippy zero warnings, `rustfmt --edition 2024 --check`
   clean on `diagnostics.rs` + `assets.rs`.
+
+- D `check_value_at` conversion (2026-11-29, closes the D
+  `check_value_at` item). `check_value`/`check_value_at`
+  (`parser/tag.rs`) to `DiagnosticResult` (11 `bail!`
+  envelopes deleted); 3 new `dsl.type.*` ctors in
+  `parser/diagnostics.rs` (`type_mismatch_at` with
+  `path`/`expected`/`got` fields, `record_missing_field`
+  and `record_unknown_field` with `path`/`field`/
+  `expected` fields; messages byte-identical to the
+  retired `bail!` bytes) plus key/message pins and
+  uniqueness-table entries. Call sites switched:
+  core `typing.rs` (`check_option_value`), `args.rs`
+  (`eval_host_return_failed`, `coerce_check_failed`),
+  `native.rs` (`std_parse_args_arg_shape`),
+  `state.rs` x2 (`eval_list_element_failed`) all drop
+  `lift_dispatch_error` (each takes `&err` directly);
+  markdown `markdown.rs` x4 to
+  `toc_option_check_failed(&err)` passthroughs;
+  markdown `from_anyhow` deleted with its reclaim tests;
+  func-macro generated `?` arms untouched (Diagnostic
+  rides `anyhow::Result` via blanket `From`, owned by
+  the func-macro bullet). `tag.rs` holds zero
+  `anyhow::` paths in production.
+  Gates: `cargo test -p oxdock-parser` green (267 + 303),
+  `-p oxdock-markdown-plugin` green (26 + 1 + 1),
+  `-p oxdock-core` green (433 + 629 + 12 + 2),
+  `-p oxdock-func-macro` green (9), full
+  `cargo test --workspace` green (zero failures;
+  `--invalid-oxdock-flag-xyz` lines remain expected
+  fixture stderr), `cargo clippy -p oxdock-parser
+  -p oxdock-markdown-plugin -p oxdock-core --all-targets`
+  zero warnings, `rustfmt --edition 2024 --check` clean
+  on all 8 touched files.

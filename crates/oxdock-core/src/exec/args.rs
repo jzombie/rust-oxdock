@@ -62,7 +62,7 @@ pub(crate) fn check_host_return_value(
     };
     let filled = fill_record_defaults(slot, value);
     oxdock_parser::check_value_at(slot, &filled, ctx)
-        .map_err(|err| args_diag::eval_host_return_failed(&lift_dispatch_error(err)))
+        .map_err(|err| args_diag::eval_host_return_failed(&err))
 }
 
 /// Narrow a `STRING|PATH` word to display text: strings verbatim,
@@ -177,7 +177,7 @@ pub(crate) fn coerce_value(value: Value, expected: &TypeTag) -> DiagnosticResult
     // through `check_value_at`; declarations match them now).
     if let Err(err) = oxdock_parser::check_value(expected, &value) {
         if matches!(expected, TypeTag::ListOf(_) | TypeTag::Record(_)) {
-            return Err(args_diag::coerce_check_failed(&lift_dispatch_error(err)));
+            return Err(args_diag::coerce_check_failed(&err));
         }
     } else {
         return Ok(value);

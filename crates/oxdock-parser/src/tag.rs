@@ -6,13 +6,12 @@
 //! maps carry their field table. Strings survive only at display and
 //! parse boundaries through [`TypeTag::name`] and [`TypeTag::builtin`].
 
-use anyhow::{Result, bail};
+use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 
-use crate::diagnostics as dsl_diag;
-use oxdock_diagnostics::Diagnostic;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::diagnostics as dsl_diag;
 use crate::{TypeDescriptor, Value, constants::VAR_SIGIL};
 
 /// Maximum generic nesting for one spelling: syntactic `<` levels
@@ -872,7 +871,7 @@ pub fn intern_rendered(canonical: String, tag: TypeTag) -> TypeTag {
 /// schema is a lock, not a hint. Fields with defaults count as
 /// satisfied when absent (every binding site fills them before
 /// verifying), so the lock holds without restating it per call site.
-pub fn check_value(tag: &TypeTag, value: &Value) -> Result<()> {
+pub fn check_value(tag: &TypeTag, value: &Value) -> DiagnosticResult<()> {
     check_value_at(tag, value, VAR_SIGIL)
 }
 
@@ -881,7 +880,7 @@ pub fn check_value(tag: &TypeTag, value: &Value) -> Result<()> {
 /// errors name the function, the parameter, and the nested position
 /// (`F() argument `$maps`[1]: expected MAP, got INT`) with no second
 /// copy of the shape logic anywhere.
-pub fn check_value_at(tag: &TypeTag, value: &Value, path: &str) -> Result<()> {
+pub fn check_value_at(tag: &TypeTag, value: &Value, path: &str) -> DiagnosticResult<()> {
     match tag {
         TypeTag::Any => Ok(()),
         TypeTag::String if value.as_str().is_some() => Ok(()),
@@ -891,27 +890,30 @@ pub fn check_value_at(tag: &TypeTag, value: &Value, path: &str) -> Result<()> {
         TypeTag::Pipe if value.as_pipe_handle().is_some() => Ok(()),
         TypeTag::Handle if value.as_handle().is_some() => Ok(()),
         TypeTag::HandleOf(_) if value.as_handle().is_some() => Ok(()),
-        TypeTag::Void => bail!(
-            "{path}: expected {VOID_TYPE_NAME}, got {}",
-            value.type_name()
-        ),
+        TypeTag::Void => Err(dsl_diag::type_mismatch_at(
+            path,
+            VOID_TYPE_NAME,
+            value.type_name(),
+        )),
         TypeTag::Duration if value.as_duration().is_some() => Ok(()),
         TypeTag::Path if value.as_path().is_some() => Ok(()),
         TypeTag::Semaphore if value.as_semaphore().is_some() => Ok(()),
         TypeTag::Permit if value.as_permit().is_some() => Ok(()),
         TypeTag::List => match value.as_list() {
             Some(_) => Ok(()),
-            None => bail!(
-                "{path}: expected {LIST_TYPE_NAME}, got {}",
-                value.type_name()
-            ),
+            None => Err(dsl_diag::type_mismatch_at(
+                path,
+                LIST_TYPE_NAME,
+                value.type_name(),
+            )),
         },
         TypeTag::Map => match value.as_map() {
             Some(_) => Ok(()),
-            None => bail!(
-                "{path}: expected {MAP_TYPE_NAME}, got {}",
-                value.type_name()
-            ),
+            None => Err(dsl_diag::type_mismatch_at(
+                path,
+                MAP_TYPE_NAME,
+                value.type_name(),
+            )),
         },
         TypeTag::ListOf(element) => match value.as_list() {
             Some(items) => {
@@ -920,10 +922,11 @@ pub fn check_value_at(tag: &TypeTag, value: &Value, path: &str) -> Result<()> {
                 }
                 Ok(())
             }
-            None => bail!(
-                "{path}: expected {LIST_TYPE_NAME}, got {}",
-                value.type_name()
-            ),
+            None => Err(dsl_diag::type_mismatch_at(
+                path,
+                LIST_TYPE_NAME,
+                value.type_name(),
+            )),
         },
         TypeTag::MapOf(values) => match value.as_map() {
             Some(map) => {
@@ -932,11 +935,11 @@ pub fn check_value_at(tag: &TypeTag, value: &Value, path: &str) -> Result<()> {
                 }
                 Ok(())
             }
-            None => bail!(
-                "{path}: expected {}, got {}",
-                render_structural(tag),
-                value.type_name()
-            ),
+            None => Err(dsl_diag::type_mismatch_at(
+                path,
+                &render_structural(tag),
+                value.type_name(),
+            )),
         },
         TypeTag::Record(fields) => match value.as_map() {
             Some(map) => {
@@ -950,37 +953,41 @@ pub fn check_value_at(tag: &TypeTag, value: &Value, path: &str) -> Result<()> {
                         // verifying, so absence here only fails for
                         // required fields with no default.
                         None if field.optional || field.default.is_some() => {}
-                        None => bail!(
-                            "{path}: missing field '{}'; expected fields: {}",
-                            field.name,
-                            field_list(fields),
-                        ),
+                        None => {
+                            return Err(dsl_diag::record_missing_field(
+                                path,
+                                &field.name,
+                                &field_list(fields),
+                            ));
+                        }
                     }
                 }
                 for key in map.keys() {
                     if !fields.iter().any(|field| field.name == *key) {
-                        bail!(
-                            "{path}: unknown field '{key}'; expected fields: {}",
-                            field_list(fields),
-                        );
+                        return Err(dsl_diag::record_unknown_field(
+                            path,
+                            key,
+                            &field_list(fields),
+                        ));
                     }
                 }
                 Ok(())
             }
-            None => bail!(
-                "{path}: expected {MAP_TYPE_NAME}, got {}",
-                value.type_name()
-            ),
+            None => Err(dsl_diag::type_mismatch_at(
+                path,
+                MAP_TYPE_NAME,
+                value.type_name(),
+            )),
         },
         TypeTag::Custom(descriptor) => {
             if value.type_name() == descriptor.name {
                 Ok(())
             } else {
-                bail!(
-                    "{path}: expected {}, got {}",
+                Err(dsl_diag::type_mismatch_at(
+                    path,
                     descriptor.name,
                     value.type_name(),
-                )
+                ))
             }
         }
         // Admission set: any member passing admits the value, so
@@ -993,16 +1000,16 @@ pub fn check_value_at(tag: &TypeTag, value: &Value, path: &str) -> Result<()> {
             {
                 Ok(())
             } else {
-                bail!(
-                    "{path}: expected {}, got {}",
-                    render_structural(tag),
-                    value.type_name()
-                )
+                Err(dsl_diag::type_mismatch_at(
+                    path,
+                    &render_structural(tag),
+                    value.type_name(),
+                ))
             }
         }
         // Scalar mismatches: every scalar is listed so a new word
         // kind fails to compile here until its mismatch text is
-        // explicit. No future variant can silently inherit this bail.
+        // explicit. No future variant can silently inherit this arm.
         TypeTag::String
         | TypeTag::Int
         | TypeTag::Float
@@ -1013,7 +1020,11 @@ pub fn check_value_at(tag: &TypeTag, value: &Value, path: &str) -> Result<()> {
         | TypeTag::Duration
         | TypeTag::Path
         | TypeTag::Semaphore
-        | TypeTag::Permit => bail!("{path}: expected {}, got {}", tag.name(), value.type_name()),
+        | TypeTag::Permit => Err(dsl_diag::type_mismatch_at(
+            path,
+            tag.name(),
+            value.type_name(),
+        )),
     }
 }
 

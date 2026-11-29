@@ -3264,9 +3264,8 @@ type CliSpecs = BTreeMap<String, CliSpec>;
 /// Checked `LIST<STRING>` extraction for the CLI trio. Single owner
 /// so all three functions admit exactly the same argv shape.
 fn string_list_arg(val: &Value, what: &str) -> DiagnosticResult<Vec<String>> {
-    crate::check_value_at(&TypeTag::ListOf(Arc::new(TypeTag::String)), val, what).map_err(
-        |err| std_diag::std_parse_args_arg_shape(&super::args::lift_dispatch_error(err)),
-    )?;
+    crate::check_value_at(&TypeTag::ListOf(Arc::new(TypeTag::String)), val, what)
+        .map_err(|err| std_diag::std_parse_args_arg_shape(&err))?;
     Ok(val
         .as_list()
         .expect("check_value_at enforces LIST")
