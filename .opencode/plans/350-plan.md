@@ -379,9 +379,10 @@ Batches stay file-sized with the standard per-bulk gates.
       already centralized, see log)
 - [x] `oxdock-parser` remaining literals (past `KEYWORD_*`;
       F5, 2026-11-29: `WORKSPACE_*` root labels, see log)
-- [ ] `oxdock-process` / `oxdock-pty` / `oxdock-build` /
+- [x] `oxdock-process` / `oxdock-pty` / `oxdock-build` /
       `oxdock-utils` / `oxdock-fs` / `oxdock-mcp` /
-      `oxdock-pipe` / `cli` / `embed` labels + prefixes
+      `oxdock-pipe` / `cli` / `embed` labels + prefixes (F6,
+      2026-11-29: full audit, zero code changes, see log)
 
 ## Log
 
@@ -2278,3 +2279,35 @@ Batches stay file-sized with the standard per-bulk gates.
   `cargo clippy --workspace --all-targets` clean (exit 0,
   zero warnings), `rustfmt --edition 2024 --check` clean
   on both touched files (`constants.rs`, `commands.rs`).
+
+- F6 (2026-11-29): remaining-crates audit (sixth and last
+  Section F bulk; zero code changes). Swept prod sections
+  (pre-`#[cfg(test)]`, plus the `#[cfg(all(test,
+  not(miri)))]` gate in `oxdock-fs` git config that a naive
+  `cfg(test)` scan miscounts) of all nine remaining crates
+  for shared/compared/renamed uppercase literals:
+  `oxdock-pty` prod has zero uppercase literals (the
+  `FUNC`/`SSH_PTY_RUN` hits are all `diagnostics.rs` test
+  pins; prod label ownership lives in the ssh plugin via
+  F1); `oxdock-build` prod has only single-use env reads
+  plus the already-centralized `FINGERPRINT_SALT_ENV` /
+  `FORCE_REBUILD_ENV` salts (the `COPY`/`WRITE`/`ECHO`
+  literals are `track.rs`/`assets.rs` test pins);
+  `oxdock-mcp` prod already consumes `STATUS_TOOL_NAME`
+  at all 6 `server.rs` sites (raw `MCP_STATUS` only in
+  tests); `oxdock-process` prod has only single-use env /
+  flag / rev literals (`NAME`/`PORT` hits are all
+  `expand.rs` test pins); `oxdock-fs` `PATH` is already
+  `pub const` (`env.rs:122`), git identity env names
+  (`GIT_AUTHOR_NAME`, ...) appear once each in prod
+  fallback lists, `HEAD` is a single-use git rev literal;
+  `oxdock-utils`, `oxdock-pipe` (`crates/sys/oxdock-pipe`),
+  `cli` (`oxdock/`), and `oxdock-embed` prod have zero
+  qualifying literals. Explicitly assessed out per the
+  exemptions: all test pins, single-use literals, and
+  ctor-owned message templates. Zero behavior change (no
+  code touched). Gates: tree identical to F5-gated HEAD
+  (`a5c47aaf`), so F5's runs stand — `cargo test
+  --workspace` green (exit 0, 93 targets, zero failures),
+  `cargo clippy --workspace --all-targets` clean (exit 0,
+  zero warnings); `rustfmt` vacuous (no touched files).
