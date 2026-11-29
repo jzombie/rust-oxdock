@@ -1,4 +1,6 @@
-use anyhow::{Context, Result};
+pub mod diagnostics;
+
+use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{GuardedPath, PathResolver};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
@@ -84,7 +86,7 @@ pub struct AssetRecord {
 pub fn gather_assets(
     resolver: &PathResolver,
     asset_root: &GuardedPath,
-) -> Result<Vec<AssetRecord>> {
+) -> DiagnosticResult<Vec<AssetRecord>> {
     let mut assets = Vec::new();
     collect_assets_recursive(resolver, asset_root, asset_root, &mut assets)?;
     assets.sort_by_key(|asset| asset.rel_path.clone());
@@ -96,21 +98,19 @@ fn collect_assets_recursive(
     root: &GuardedPath,
     dir: &GuardedPath,
     assets: &mut Vec<AssetRecord>,
-) -> Result<()> {
-    let mut entries = resolver
-        .read_dir_entries(dir)
-        .with_context(|| format!("failed to read assets in {}", dir.as_path().display()))?;
+) -> DiagnosticResult<()> {
+    let mut entries = resolver.read_dir_entries(dir).map_err(|err| {
+        diagnostics::read_assets_failed(&dir.as_path().display().to_string(), &err)
+    })?;
     entries.sort_by_key(|entry| entry.path());
 
     for entry in entries {
         let entry_path = entry.path();
-        let entry_guard = GuardedPath::new(root.root(), entry_path.as_path())
-            .with_context(|| format!("failed to guard entry {}", entry_path.as_path().display()))?;
-        let file_type = entry.file_type().with_context(|| {
-            format!(
-                "failed to read file type for {}",
-                entry_guard.as_path().display()
-            )
+        let entry_guard = GuardedPath::new(root.root(), entry_path.as_path()).map_err(|err| {
+            diagnostics::guard_entry_failed(&entry_path.as_path().display().to_string(), &err)
+        })?;
+        let file_type = entry.file_type().map_err(|err| {
+            diagnostics::file_type_failed(&entry_guard.as_path().display().to_string(), &err)
         })?;
 
         if file_type.is_dir() {
@@ -125,32 +125,29 @@ fn collect_assets_recursive(
         let rel_path = entry_guard
             .as_path()
             .strip_prefix(root.as_path())
-            .with_context(|| {
-                format!(
-                    "embedded file {} not under {}",
-                    entry_guard.as_path().display(),
-                    root.as_path().display()
+            .map_err(|err| {
+                diagnostics::entry_not_under_root(
+                    &entry_guard.as_path().display().to_string(),
+                    &root.as_path().display().to_string(),
+                    err,
                 )
             })?;
-        let rel_str = rel_path.to_str().with_context(|| {
-            format!(
-                "embedded file path is not valid UTF-8: {}",
-                entry_guard.as_path().display()
-            )
+        let rel_str = rel_path.to_str().ok_or_else(|| {
+            diagnostics::entry_path_not_utf8(&entry_guard.as_path().display().to_string())
         })?;
         let rel_forward = oxdock_fs::to_forward_slashes(rel_str);
         let include_path = oxdock_fs::normalized_path(&entry_guard);
 
         let bytes = resolver
             .read_file(&entry_guard)
-            .with_context(|| format!("failed to read {} for hashing", rel_forward))?;
+            .map_err(|err| diagnostics::read_file_failed(&rel_forward, &err))?;
         let mut hasher = Sha256::new();
         hasher.update(&bytes);
         let sha256: [u8; 32] = hasher.finalize().into();
 
         let metadata = resolver
             .metadata(&entry_guard)
-            .with_context(|| format!("failed to read metadata for {}", rel_forward))?;
+            .map_err(|err| diagnostics::read_metadata_failed(&rel_forward, &err))?;
         let last_modified = metadata
             .modified()
             .ok()

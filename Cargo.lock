@@ -1684,7 +1684,7 @@ dependencies = [
 name = "oxdock-embed"
 version = "0.45.0-alpha"
 dependencies = [
- "anyhow",
+ "oxdock-diagnostics",
  "oxdock-fs",
  "oxdock-utils",
  "proc-macro2",

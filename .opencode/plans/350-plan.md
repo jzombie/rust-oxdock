@@ -292,10 +292,10 @@ prior "permanent / accept-as-is / won't-fix" closes are revoked.
       lossless lift for `syn::Error`; `anyhow` remains ONLY as
       the transport type where the proc-macro signature forces
       it)
-- [ ] `oxdock-embed` gather fns (REOPENED: `use
-      anyhow::{Context, Result}` + `.with_context` chains
-      convert to `DiagnosticResult` with keyed ctors; callers
-      keep bridging via build ctors only until then)
+- [x] `oxdock-embed` gather fns (CLOSED 2026-11-29: flipped to
+      `DiagnosticResult` with keyed `embed.gather.*` ctors, zero
+      `anyhow` paths, dep dropped; build caller verbatim, see
+      log)
 - [ ] `PumpDownstreamClosed` sentinel + pump thread fns
       (REOPENED: sentinel becomes a keyed `Diagnostic`
       (`std_pump_*` family); thread fns return
@@ -2370,3 +2370,43 @@ Batches stay file-sized with the standard per-bulk gates.
   (433 + 629 + 12 + 2), full `cargo test --workspace`
   (exit 0, 93 targets, zero failures), `cargo clippy
   --workspace --all-targets` (exit 0, zero warnings).
+
+- D3 (2026-11-29): `oxdock-embed` gather fns conversion (D
+  item ticked `[x]`). New `crates/oxdock-embed/src/
+  diagnostics.rs` owns seven keyed `embed.gather.*` ctors:
+  `read_assets_failed`, `guard_entry_failed`,
+  `read_file_failed`, `read_metadata_failed` take typed
+  `&Diagnostic` and inline via `flatten_chain`, sourceless
+  (same shape as `build.assets.collect_failed`); `file_
+  type_failed(&std::io::Error)` and `entry_not_under_root
+  (StripPrefixError)` keep bare messages with the typed
+  error as `.with_source` (never inlined: `flatten_chain`
+  and `Display` already join the source once, so inlining
+  would print the cause twice — caught in review, fixed
+  before gating); `entry_path_not_utf8` is parameterless
+  beyond the path. `gather_assets` /
+  `collect_assets_recursive` (`lib.rs`) flipped to
+  `DiagnosticResult`; all six `.with_context(|| format!
+  (...))` sites replaced with keyed ctors, call sites pass
+  structured data only. The `anyhow` dep is dropped from
+  `oxdock-embed/Cargo.toml` (`oxdock-diagnostics` added):
+  zero `anyhow::` paths remain in embed src. Callers:
+  `oxdock-build/src/assets.rs:233` passes the native
+  `Diagnostic` straight into `collect_assets_failed`
+  (verbatim, `from_anyhow` lift deleted on this path);
+  `oxdock-macros` `syn::Error::new(span, e.to_string())`
+  sites need no change (`Display` carries the inlined
+  chain). Tests pin all 7 keys plus `flatten_chain`
+  single-print output and the io source link (one
+  `#[allow(clippy::disallowed_methods,
+  disallowed_types)]` on the `StripPrefixError` sample
+  helper only, per repo precedent; `Error::other` per
+  `io_other_error`). D item closed. Gates on the final
+  tree: `cargo test -p oxdock-embed` (10 passed),
+  `cargo test -p oxdock-build` (27 + 4 passed),
+  `cargo test --workspace` (exit 0, 93 targets, all
+  `test result: ok`, zero failures), `cargo clippy
+  --workspace --all-targets` (exit 0, zero warnings),
+  `rustfmt --edition 2024 --check` clean on all three
+  touched files (`embed/lib.rs`, `embed/diagnostics.rs`,
+  `build/assets.rs`).

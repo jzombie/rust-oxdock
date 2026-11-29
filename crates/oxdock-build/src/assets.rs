@@ -230,10 +230,8 @@ pub fn try_embed_assets(spec: &EmbedSpec) -> DiagnosticResult<Vec<String>> {
     let resolver = PathResolver::from_manifest_env()?;
     let module_path = module_guarded_path(&out_dir, &module_file_name(&spec.name))?;
     let asset_root = out_dir.join(&spec.subdir_name())?;
-    let assets = gather_assets(&resolver, &asset_root).map_err(|e| {
-        let inner = build_diag::from_anyhow(e);
-        build_diag::collect_assets_failed(&inner)
-    })?;
+    let assets = gather_assets(&resolver, &asset_root)
+        .map_err(|err| build_diag::collect_assets_failed(&err))?;
     let name_ident = syn::Ident::new(&spec.name, proc_macro2::Span::call_site());
     let module =
         emit_embed_module(&name_ident, &assets).map_err(|e| build_diag::from_anyhow(e.into()))?;
