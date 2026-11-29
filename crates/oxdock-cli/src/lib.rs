@@ -329,7 +329,7 @@ pub fn run() -> DiagnosticResult<()> {
         {
             return Err(errors::remote_serve_runs_alone());
         }
-        return serve::serve().map_err(errors::from_anyhow);
+        return serve::serve();
     }
     #[cfg(not(feature = "net"))]
     if opts.remote_serve {

@@ -2929,3 +2929,30 @@ Batches stay file-sized with the standard per-bulk gates.
   --all-targets` + `cargo check -p oxdock --no-default-features`
   clean (one pre-existing manifest-only `muxio` warning,
   no `Cargo.toml` touched).
+
+- CLI `serve()` flip to `DiagnosticResult` (2026-11-29,
+  closes the last CLI interim-anyhow carrier). New keyed
+  owner `serve_handler_register_failed`
+  (`cli.serve_handler_register_failed`, method + inlined
+  `{reason:#}` cause text, no `with_source`, net-module
+  convention) for the foreign
+  `muxio_rpc_service_endpoint::error::RpcServiceEndpointError`
+  from the three `register_stream_handler` sites
+  (handshake/exec/close method names inline, single-use
+  per Section F). `serve()` to `Result<()>` (3 `?`
+  bridges mapped, stdio-gate envelope deleted); `run()`
+  calls it directly (`.map_err(from_anyhow)` deleted);
+  `errors::from_anyhow` + `operation_failed_fallback`
+  (`cli.operation_failed`) deleted with their
+  uniqueness-table entry since the `serve()` site was
+  the only caller. Only sanctioned anyhow remnants:
+  `serve.rs` tar `apply`-callback envelope (B6 boundary,
+  callback stays `anyhow::Result`) plus test-only
+  `anyhow::Error::from` pins and the `#[cfg(test)]`
+  `anyhow::anyhow!` port assertion. Gates: `cargo test
+  -p oxdock-cli` green (50 + 12), lean green (44 + 12),
+  `cargo clippy --workspace --all-targets` zero warnings,
+  `rustfmt --edition 2024 --check` clean on all 3 touched
+  files, full `cargo test --workspace` green (zero
+  failures), lean `cargo check` clean (pre-existing
+  manifest-only `muxio` warning).

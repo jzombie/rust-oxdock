@@ -131,15 +131,13 @@ type HelloMap = Arc<Mutex<HashMap<u32, Vec<u8>>>>;
 /// Serve one transport lifetime: register handlers, then block until the
 /// host closes stdin. Exactly one exec per transport; the exec runs on a
 /// worker thread while the server read loop stays alive for live stdin.
-/// Stays `anyhow::Result`: the only failures are the foreign muxio
-/// registration errors plus the keyed stdio gate above, so anyhow rides
-/// here purely as the foreign-boundary transport (a keyed
-/// `serve_handler_register_failed`-style owner for
-/// `RpcServiceEndpointError` is its own follow-up bulk).
-pub fn serve() -> anyhow::Result<()> {
+/// Handler registration failures surface behind the keyed
+/// `serve_handler_register_failed` owner (foreign
+/// `RpcServiceEndpointError` inlined as cause text).
+pub fn serve() -> Result<()> {
     use std::io::IsTerminal;
     if std::io::stdin().is_terminal() || std::io::stdout().is_terminal() {
-        return Err(anyhow::Error::from(errors::remote_serve_needs_stdio()));
+        return Err(errors::remote_serve_needs_stdio());
     }
     let setup = RpcSyncServer::stdio();
     let surface = Arc::new(module_surface());
@@ -158,7 +156,8 @@ pub fn serve() -> anyhow::Result<()> {
             move |event, responder, _ctx| {
                 answer_handshake_event(&hellos, &surface, &module_digest, event, &responder);
             },
-        ))?;
+        ))
+        .map_err(|err| errors::serve_handler_register_failed("handshake", &err))?;
     }
 
     // Exec: the full section state machine below. One exec per
@@ -170,7 +169,8 @@ pub fn serve() -> anyhow::Result<()> {
             move |event, responder, _ctx| {
                 exec_event(&exec_map, &responder, event);
             },
-        ))?;
+        ))
+        .map_err(|err| errors::serve_handler_register_failed("exec", &err))?;
     }
 
     // Close: acknowledge and let the host drop the transport.
@@ -182,7 +182,8 @@ pub fn serve() -> anyhow::Result<()> {
                     responder.respond(Vec::new(), true);
                 }
             },
-        ))?;
+        ))
+        .map_err(|err| errors::serve_handler_register_failed("close", &err))?;
     }
 
     // All handlers are registered before the first byte routes: the
