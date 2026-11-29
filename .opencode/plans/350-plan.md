@@ -2488,3 +2488,43 @@ Batches stay file-sized with the standard per-bulk gates.
   ok`, zero failures), `cargo clippy --workspace
   --all-targets` (exit 0, zero warnings), `rustfmt
   --edition 2024 --check` clean on all 7 touched files.
+
+- D-thread (2026-11-29): core ASYNC/task worker threads to
+  `DiagnosticResult` (D `exit_code_of` item stays OPEN with
+  two sites named below). `ThreadJoinHandle` join type
+  flipped to `JoinHandle<DiagnosticResult<()>>`; `reap()`
+  `Ok(Err)` arm is now direct (`exit_code_of_diag(&diag)`
+  + store, no chain walk, no `exit_code_of`, no
+  `lift_dispatch_error` fallback — a bare exit without a
+  diagnostic is impossible by type, so the unkeyed-fallback
+  branch is deleted). Both worker bodies (`handlers.rs`
+  ASYNC spawn + task spawn, 6 `anyhow::Error::new`
+  wrappers) return keyed `Diagnostic`s directly;
+  `execute_steps(...)?` rides natively. `thread_context`
+  stays (read by `reemit_error`; now only populated by
+  directly-constructed handles). `steps.rs` `use
+  anyhow::Result` removed: the file is fully
+  `DiagnosticResult` (dispatch sites still pass anyhow
+  errors INTO `lift_dispatch_error`, interim-carrier
+  shape, untouched). Tests rewritten Diagnostic-native
+  (panic, wrapped-context via `with_contexts`, bare-exit
+  via keyed `eval_exit_requested` + contexts); the
+  unkeyed-fallback test deleted with its branch
+  (unreachable: `Err` is always keyed); new direct pin
+  keeps the `(None, Some)` re-emit relay covered.
+  Render-identical: worker frames were always native
+  inside the payload (`outer` split only replayed
+  migration-era parent `.context` layers, empty in prod).
+  Explicitly NOT migrated (blocked, not stays):
+  `serve.rs:532` (cli `errors.rs` serve_* owners are still
+  `anyhow::Error`, `Engine::run_script` public API flip is
+  its own bulk) and `args.rs:372` (inside
+  `lift_dispatch_error`, 60+ anyhow callers remain); the
+  `&anyhow::Error` walker deletes only with the last
+  transport. Gates: `cargo test -p oxdock-core` green
+  (433 + 629 + 12 + 2), full `cargo test --workspace`
+  green (exit 0, 93 targets, all `test result: ok`, zero
+  failures), `cargo clippy --workspace --all-targets`
+  clean (exit 0, zero warnings), `rustfmt --edition 2024
+  --check` clean on both touched files (`exec/steps.rs`,
+  `exec/handlers.rs`).

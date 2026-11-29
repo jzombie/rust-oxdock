@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use anyhow::Result;
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult, Span};
 use oxdock_fs::GuardedPath;
 use oxdock_parser::{
@@ -37,7 +36,7 @@ use oxdock_pipe::PipeInner;
 /// A background handle wrapping a `std::thread::JoinHandle` for ASYNC blocks
 /// that execute commands in a background thread.
 pub(super) struct ThreadJoinHandle {
-    join: Option<std::thread::JoinHandle<Result<()>>>,
+    join: Option<std::thread::JoinHandle<DiagnosticResult<()>>>,
     cancel_token: Arc<AtomicBool>,
     cancel_hub: Arc<oxdock_process::CancelHub>,
     active_process: Arc<Mutex<Option<Box<dyn BackgroundHandle>>>>,
@@ -73,7 +72,7 @@ pub(super) struct ThreadJoinHandle {
 
 impl ThreadJoinHandle {
     pub(super) fn new(
-        join: std::thread::JoinHandle<Result<()>>,
+        join: std::thread::JoinHandle<DiagnosticResult<()>>,
         cancel_token: Arc<AtomicBool>,
         cancel_hub: Arc<oxdock_process::CancelHub>,
         active_process: Arc<Mutex<Option<Box<dyn BackgroundHandle>>>>,
@@ -143,46 +142,18 @@ impl ThreadJoinHandle {
         let handle = self.join.take().unwrap();
         match handle.join() {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                self.thread_exit_code = super::exit::exit_code_of(&e);
-                // Reclaim the keyed payload by walking the chain:
-                // parents attach `.context(...)` during migration, so
-                // the `Diagnostic` is rarely outermost. Layers above
-                // it are plain-text contexts (step positions, call
-                // frames); keep each frame so the full call path still
-                // renders. The diagnostic itself already carries its
-                // innermost position natively (`step_error` sync).
-                // `ExitRequest` nodes are never captured as text: the
-                // code already rides in `thread_exit_code`. Cloning
-                // keeps key, span, hint, and fields. Genuinely unkeyed
-                // failures flatten to the `reason` field (no source
-                // attached, matching every other foreign boundary).
-                // A bare exit stores its frames with no diagnostic.
-                let mut outer: Vec<String> = Vec::new();
-                let mut found: Option<Diagnostic> = None;
-                for cause in e.chain() {
-                    if let Some(diag) = cause.downcast_ref::<Diagnostic>() {
-                        found = Some(diag.clone());
-                        break;
-                    }
-                    if cause.downcast_ref::<super::exit::ExitRequest>().is_none() {
-                        outer.push(cause.to_string());
-                    }
-                }
-                match found {
-                    Some(diag) => {
-                        self.thread_context = outer;
-                        self.thread_error = Some(diag);
-                    }
-                    None if self.thread_exit_code.is_some() => {
-                        self.thread_context = outer;
-                    }
-                    None => {
-                        self.thread_error = Some(step_diag::eval_dispatch_failed(
-                            &super::args::lift_dispatch_error(e),
-                        ));
-                    }
-                }
+            Ok(Err(diag)) => {
+                // Native `DiagnosticResult` thread boundary: the worker
+                // returns the keyed payload directly (frames already
+                // native via `step_error`), so no chain walk, no
+                // `exit_code_of`, no `lift_dispatch_error` fallback.
+                // The code rides inside the chain (worker dispatch
+                // lifts every `ExitRequest` onto a keyed carrier);
+                // a bare exit without a diagnostic is impossible by
+                // type, and the re-emit branch below stays only for
+                // directly-constructed handles.
+                self.thread_exit_code = super::exit::exit_code_of_diag(&diag);
+                self.thread_error = Some(diag);
             }
             Err(panic) => {
                 let msg = if let Some(s) = panic.downcast_ref::<&str>() {
@@ -1771,7 +1742,9 @@ mod thread_handle_tests {
     use super::super::exit::{exit_code_of, exit_code_of_diag};
     use super::*;
 
-    fn bare_handle(join: Option<std::thread::JoinHandle<Result<()>>>) -> ThreadJoinHandle {
+    fn bare_handle(
+        join: Option<std::thread::JoinHandle<DiagnosticResult<()>>>,
+    ) -> ThreadJoinHandle {
         ThreadJoinHandle {
             join,
             cancel_token: Arc::new(AtomicBool::new(false)),
@@ -1786,15 +1759,11 @@ mod thread_handle_tests {
 
     #[test]
     fn panic_payload_reports_thread_panicked_key() {
-        let join = std::thread::spawn(|| -> Result<()> {
+        let join = std::thread::spawn(|| -> DiagnosticResult<()> {
             panic!("boom-payload");
         });
         let mut handle = bare_handle(Some(join));
-        let err = anyhow::Error::new(handle.wait().expect_err("panic must surface"));
-        let diag = err
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<Diagnostic>())
-            .expect("keyed panic diagnostic survives");
+        let diag = handle.wait().expect_err("panic must surface");
         assert_eq!(diag.key(), "dsl.eval.async_thread_panicked");
         assert!(diag.message().contains("boom-payload"));
     }
@@ -1802,22 +1771,18 @@ mod thread_handle_tests {
     #[test]
     fn wrapped_diagnostic_keeps_key_and_outer_context() {
         let leaf = step_diag::eval_async_cancelled();
-        let join = std::thread::spawn(|| -> Result<()> {
-            Err(anyhow::Error::new(leaf).context("step 2").context("step 1"))
+        let join = std::thread::spawn(|| -> DiagnosticResult<()> {
+            Err(leaf.with_contexts(vec!["step 1".to_string(), "step 2".to_string()]))
         });
         let mut handle = bare_handle(Some(join));
-        let err = anyhow::Error::new(handle.wait().expect_err("wrapped failure must surface"));
-        let diag = err
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<Diagnostic>())
-            .expect("key survives context wrappers");
+        let diag = handle.wait().expect_err("wrapped failure must surface");
         assert_eq!(diag.key(), "dsl.eval.async_cancelled");
         assert_eq!(
             diag.contexts(),
             &["step 1".to_string(), "step 2".to_string()],
-            "each outer frame replays natively in order: {err:#}"
+            "each outer frame replays natively in order: {diag:#}"
         );
-        assert_eq!(err.to_string(), "step 1: step 2: ASYNC task cancelled");
+        assert_eq!(diag.to_string(), "step 1: step 2: ASYNC task cancelled");
     }
 
     #[test]
@@ -1862,34 +1827,31 @@ mod thread_handle_tests {
     }
 
     #[test]
-    fn unkeyed_thread_error_reports_dispatch_failed_without_duplicating_chain() {
-        let join = std::thread::spawn(|| -> Result<()> {
-            Err(anyhow::Error::new(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "denied",
-            ))
-            .context("step 3"))
-        });
-        let mut handle = bare_handle(Some(join));
-        let diag = handle.wait().expect_err("unkeyed failure must surface");
-        let err = anyhow::Error::new(diag.clone());
-        assert_eq!(diag.key(), "dsl.eval.dispatch_failed");
-        assert_eq!(format!("{err:#}"), "step 3: denied");
-    }
-
-    #[test]
     fn bare_exit_request_relays_as_keyed_diagnostic() {
-        let join = std::thread::spawn(|| -> Result<()> {
-            Err(anyhow::Error::new(super::super::exit::ExitRequest::new(7)).context("step 2"))
+        // Workers return `DiagnosticResult`, so a guest/host EXIT
+        // arrives already keyed (dispatch lifts every `ExitRequest`
+        // onto the carrier); the join reads the code natively.
+        let join = std::thread::spawn(|| -> DiagnosticResult<()> {
+            Err(step_diag::eval_exit_requested(7).with_contexts(vec!["step 2".to_string()]))
         });
         let mut handle = bare_handle(Some(join));
         let diag = handle.wait().expect_err("exit request must surface");
-        let err = anyhow::Error::new(diag.clone());
-        assert_eq!(exit_code_of(&err), Some(7));
         assert_eq!(exit_code_of_diag(&diag), Some(7));
         assert_eq!(diag.key(), "dsl.eval.exit_requested");
         assert_eq!(diag.fields().get("code"), Some(&"7".to_string()));
-        assert_eq!(format!("{err:#}"), "step 2: EXIT requested with code 7");
+        assert_eq!(format!("{diag:#}"), "step 2: EXIT requested with code 7");
+    }
+
+    #[test]
+    fn bare_exit_code_without_diagnostic_reemits_exit_requested() {
+        // Directly-constructed handles (never worker threads, which
+        // always return a keyed carrier) keep the bare-exit relay.
+        let mut handle = bare_handle(None);
+        handle.thread_exit_code = Some(7);
+        let diag = handle.reemit_error();
+        assert_eq!(exit_code_of_diag(&diag), Some(7));
+        assert_eq!(diag.key(), "dsl.eval.exit_requested");
+        assert_eq!(diag.fields().get("code"), Some(&"7".to_string()));
     }
 }
 

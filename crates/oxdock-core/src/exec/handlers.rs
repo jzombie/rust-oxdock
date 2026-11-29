@@ -3837,17 +3837,14 @@ pub(crate) fn dispatch_async_block<P: ProcessManager>(
         )?;
         match flow {
             Flow::Done => Ok(()),
-            Flow::Break { idx } => Err(anyhow::Error::new(diag::eval_async_flow_crosses_async(
-                idx + 1,
-                KEYWORD_BREAK,
-            ))),
-            Flow::Continue { idx } => Err(anyhow::Error::new(diag::eval_async_flow_crosses_async(
+            Flow::Break { idx } => Err(diag::eval_async_flow_crosses_async(idx + 1, KEYWORD_BREAK)),
+            Flow::Continue { idx } => Err(diag::eval_async_flow_crosses_async(
                 idx + 1,
                 KEYWORD_CONTINUE,
-            ))),
-            Flow::Return { idx, .. } => Err(anyhow::Error::new(
-                diag::eval_async_flow_crosses_async(idx + 1, KEYWORD_RETURN),
             )),
+            Flow::Return { idx, .. } => {
+                Err(diag::eval_async_flow_crosses_async(idx + 1, KEYWORD_RETURN))
+            }
         }
     });
 
@@ -4954,7 +4951,7 @@ pub(crate) fn dispatch_assign_async<P: ProcessManager>(
         let mut child_process = forked_process;
         let entry = entry_rx
             .recv()
-            .map_err(|_| anyhow::Error::new(diag::eval_async_entry_unavailable()))?;
+            .map_err(|_| diag::eval_async_entry_unavailable())?;
         let flow = super::steps::execute_steps(
             &mut child_state,
             &mut child_process,
@@ -4969,14 +4966,11 @@ pub(crate) fn dispatch_assign_async<P: ProcessManager>(
         )?;
         match flow {
             Flow::Done => Ok(()),
-            Flow::Break { idx } => Err(anyhow::Error::new(diag::eval_async_flow_crosses_async(
-                idx + 1,
-                KEYWORD_BREAK,
-            ))),
-            Flow::Continue { idx } => Err(anyhow::Error::new(diag::eval_async_flow_crosses_async(
+            Flow::Break { idx } => Err(diag::eval_async_flow_crosses_async(idx + 1, KEYWORD_BREAK)),
+            Flow::Continue { idx } => Err(diag::eval_async_flow_crosses_async(
                 idx + 1,
                 KEYWORD_CONTINUE,
-            ))),
+            )),
             Flow::Return { value, .. } => {
                 // Only an explicit `RETURN` publishes a task value;
                 // there is no stdout sniffing. `LET $out: STRING = AWAIT $t`
