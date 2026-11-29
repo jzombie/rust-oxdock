@@ -1,4 +1,3 @@
-use anyhow::Result;
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 use oxdock_fs::EntryKind;
 use oxdock_fs::env as oxdock_env;
@@ -2321,21 +2320,6 @@ pub(crate) fn mirror_stream<P: ProcessManager>(
     Ok(output)
 }
 
-/// Pump stop signal: the downstream read end closed early (Unix
-/// short-circuit, e.g. a consumer that took one line and left). Not a
-/// failure: the pump exits cleanly without tripping cancellation, so a
-/// disconnected consumer never aborts the run.
-#[derive(Debug)]
-struct PumpDownstreamClosed;
-
-impl std::fmt::Display for PumpDownstreamClosed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("text pump downstream closed its read end")
-    }
-}
-
-impl std::error::Error for PumpDownstreamClosed {}
-
 /// Pump body: move bytes from `reader` to `writer` through one
 /// transform until input EOF, cancellation, or failure. The writer
 /// drops on every exit path, so the output pipe closes and downstream
@@ -2377,14 +2361,14 @@ fn run_text_pump(
         };
         if n == 0 {
             if let Err(e) = state.flush(&writer)
-                && e.downcast_ref::<PumpDownstreamClosed>().is_none()
+                && e.key() != args_diag::KEY_STD_PUMP_DOWNSTREAM_CLOSED
             {
                 fail_closed(cancelled);
             }
             break;
         }
         if let Err(e) = state.push(&chunk[..n], &writer) {
-            if e.downcast_ref::<PumpDownstreamClosed>().is_none() {
+            if e.key() != args_diag::KEY_STD_PUMP_DOWNSTREAM_CLOSED {
                 fail_closed(cancelled);
             }
             break;
@@ -2456,7 +2440,7 @@ impl TextPumpState {
         }
     }
 
-    fn push(&mut self, data: &[u8], writer: &SharedOutput) -> Result<()> {
+    fn push(&mut self, data: &[u8], writer: &SharedOutput) -> DiagnosticResult<()> {
         match self {
             Self::Case { upper, carry } => Self::push_case(*upper, carry, data, writer),
             Self::Trim {
@@ -2474,11 +2458,11 @@ impl TextPumpState {
         }
     }
 
-    fn flush(&mut self, writer: &SharedOutput) -> Result<()> {
+    fn flush(&mut self, writer: &SharedOutput) -> DiagnosticResult<()> {
         match self {
             Self::Case { upper, carry } => {
-                let text = std::str::from_utf8(carry)
-                    .map_err(|_| anyhow::Error::new(args_diag::std_pump_not_utf8()))?;
+                let text =
+                    std::str::from_utf8(carry).map_err(|_| args_diag::std_pump_not_utf8())?;
                 let mapped = if *upper {
                     text.to_uppercase()
                 } else {
@@ -2498,8 +2482,8 @@ impl TextPumpState {
                 // without draining, then emit the decoded tail minus
                 // its own trailing run.
                 let _ = held;
-                let text = std::str::from_utf8(carry)
-                    .map_err(|_| anyhow::Error::new(args_diag::std_pump_not_utf8()))?;
+                let text =
+                    std::str::from_utf8(carry).map_err(|_| args_diag::std_pump_not_utf8())?;
                 let head = text.trim_end_matches(char::is_whitespace);
                 Self::write(writer, head.as_bytes())
             }
@@ -2528,21 +2512,22 @@ impl TextPumpState {
 
     /// Write one output segment, skipping empties so the pipe never
     /// observes a zero-length write. A broken downstream read end
-    /// carries the typed stop signal instead of a failure, so the pump
-    /// exits cleanly without tripping cancellation.
-    fn write(writer: &SharedOutput, bytes: &[u8]) -> Result<()> {
+    /// carries the keyed `std_pump_downstream_closed` stop signal
+    /// instead of a failure, so the pump exits cleanly without
+    /// tripping cancellation.
+    fn write(writer: &SharedOutput, bytes: &[u8]) -> DiagnosticResult<()> {
         if bytes.is_empty() {
             return Ok(());
         }
         writer
             .lock()
-            .map_err(|_| anyhow::Error::new(args_diag::std_pump_writer_lock_poisoned()))?
+            .map_err(|_| args_diag::std_pump_writer_lock_poisoned())?
             .write_all(bytes)
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::BrokenPipe {
-                    anyhow::Error::new(PumpDownstreamClosed)
+                    args_diag::std_pump_downstream_closed()
                 } else {
-                    anyhow::Error::new(args_diag::std_pump_write_failed(&e))
+                    args_diag::std_pump_write_failed(&e)
                 }
             })?;
         Ok(())
@@ -2550,10 +2535,10 @@ impl TextPumpState {
 
     /// Drain a spill hold-back into the output (spill failures past the
     /// backlog cap end the stream through the caller).
-    fn drain_into(held: &SpillBuffer, writer: &SharedOutput) -> Result<()> {
+    fn drain_into(held: &SpillBuffer, writer: &SharedOutput) -> DiagnosticResult<()> {
         let bytes = held
             .drain_bytes()
-            .map_err(|e| anyhow::Error::new(args_diag::std_pump_spill_drain_failed(&e)))?;
+            .map_err(|e| args_diag::std_pump_spill_drain_failed(&e))?;
         Self::write(writer, &bytes)
     }
 
@@ -2570,12 +2555,11 @@ impl TextPumpState {
         carry: &mut Vec<u8>,
         data: &[u8],
         writer: &SharedOutput,
-    ) -> Result<()> {
+    ) -> DiagnosticResult<()> {
         let mut staged = std::mem::take(carry);
         staged.extend_from_slice(data);
         let (head, tail) = Self::head_tail(&staged);
-        let text = std::str::from_utf8(head)
-            .map_err(|_| anyhow::Error::new(args_diag::std_pump_not_utf8()))?;
+        let text = std::str::from_utf8(head).map_err(|_| args_diag::std_pump_not_utf8())?;
         let mapped = if upper {
             text.to_uppercase()
         } else {
@@ -2592,12 +2576,11 @@ impl TextPumpState {
         held: &SpillBuffer,
         data: &[u8],
         writer: &SharedOutput,
-    ) -> Result<()> {
+    ) -> DiagnosticResult<()> {
         let mut staged = std::mem::take(carry);
         staged.extend_from_slice(data);
         let (head, tail) = Self::head_tail(&staged);
-        let mut text = std::str::from_utf8(head)
-            .map_err(|_| anyhow::Error::new(args_diag::std_pump_not_utf8()))?;
+        let mut text = std::str::from_utf8(head).map_err(|_| args_diag::std_pump_not_utf8())?;
         if !*leading {
             text = text.trim_start_matches(char::is_whitespace);
             if text.is_empty() {
@@ -2613,7 +2596,7 @@ impl TextPumpState {
             Self::write(writer, content.as_bytes())?;
         }
         held.push_bytes(ws.as_bytes())
-            .map_err(|e| anyhow::Error::new(args_diag::std_pump_spill_failed(&e)))?;
+            .map_err(|e| args_diag::std_pump_spill_failed(&e))?;
         *carry = tail.to_vec();
         Ok(())
     }
@@ -2624,7 +2607,7 @@ impl TextPumpState {
         decided: &mut bool,
         data: &[u8],
         writer: &SharedOutput,
-    ) -> Result<()> {
+    ) -> DiagnosticResult<()> {
         if *decided {
             return Self::write(writer, data);
         }
@@ -2645,7 +2628,7 @@ impl TextPumpState {
         window: &mut Vec<u8>,
         data: &[u8],
         writer: &SharedOutput,
-    ) -> Result<()> {
+    ) -> DiagnosticResult<()> {
         if suffix.is_empty() {
             return Self::write(writer, data);
         }
@@ -2664,7 +2647,7 @@ impl TextPumpState {
         buf: &mut Vec<u8>,
         data: &[u8],
         writer: &SharedOutput,
-    ) -> Result<()> {
+    ) -> DiagnosticResult<()> {
         buf.extend_from_slice(data);
         let retain = (from.len() - 1).min(buf.len());
         let emit_until = buf.len() - retain;

@@ -56,6 +56,11 @@ const FIELD_YIELD: &str = "yield";
 /// literals, so a key rename is one edit.
 pub(super) const KEY_EVAL_EXIT_REQUESTED: &str = "dsl.eval.exit_requested";
 
+/// Stable key for the text-pump downstream-closed stop signal.
+/// Single spelling: the ctor and the pump-loop guards reference
+/// this, never literals, so a key rename is one edit.
+pub(super) const KEY_STD_PUMP_DOWNSTREAM_CLOSED: &str = "dsl.std.pump_downstream_closed";
+
 /// Full-chain text for inlining wrappers. Single owner for the
 /// `{anyhow:#}`-equivalent flattening, single-owned in
 /// `oxdock-diagnostics` (see `flatten_chain` there). Re-exported here
@@ -4343,7 +4348,7 @@ pub fn std_pump_writer_lock_poisoned() -> Diagnostic {
 
 /// Text-pump write failure. Takes the underlying I/O failure; the
 /// text is inlined, so no source rides along. The `BrokenPipe` arm
-/// keeps its typed `PumpDownstreamClosed` stop signal instead.
+/// keeps its keyed `std_pump_downstream_closed` stop signal instead.
 pub fn std_pump_write_failed(reason: &std::io::Error) -> Diagnostic {
     let reason_text = format!("{reason}");
     let message = format!("text pump write failed: {reason_text}");
@@ -4351,6 +4356,20 @@ pub fn std_pump_write_failed(reason: &std::io::Error) -> Diagnostic {
         "dsl.std.pump_write_failed",
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
+    )
+}
+
+/// Text-pump downstream read end closed early (Unix short-circuit,
+/// e.g. a consumer that took one line and left). Not a failure: the
+/// pump exits cleanly without tripping cancellation, so a
+/// disconnected consumer never aborts the run. Parameterless: the
+/// disconnect carries no detail, so the wording stands alone with
+/// no source.
+pub fn std_pump_downstream_closed() -> Diagnostic {
+    Diagnostic::new(
+        KEY_STD_PUMP_DOWNSTREAM_CLOSED,
+        "text pump downstream closed its read end".to_string(),
+        Diagnostic::make_fields(&[]),
     )
 }
 
@@ -7026,6 +7045,7 @@ mod tests {
             std_pump_write_failed(&std::io::Error::other("x")).key(),
             std_pump_spill_drain_failed(&std::io::Error::other("x")).key(),
             std_pump_spill_failed(&std::io::Error::other("x")).key(),
+            std_pump_downstream_closed().key(),
             std_pipe_handle_spent().key(),
             std_pipe_needs_pipe("TEXT_REPLACE", "STRING").key(),
             std_pipe_close_needs_script().key(),
@@ -8135,6 +8155,10 @@ mod tests {
         assert_eq!(
             std_pump_spill_failed(&std::io::Error::other("denied")).message(),
             "text pump spill failed: denied"
+        );
+        assert_eq!(
+            std_pump_downstream_closed().message(),
+            "text pump downstream closed its read end"
         );
         assert_eq!(
             std_pipe_handle_spent().message(),

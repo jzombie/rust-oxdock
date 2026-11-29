@@ -2956,3 +2956,29 @@ Batches stay file-sized with the standard per-bulk gates.
   files, full `cargo test --workspace` green (zero
   failures), lean `cargo check` clean (pre-existing
   manifest-only `muxio` warning).
+
+- D `PumpDownstreamClosed` sentinel conversion (2026-11-29,
+  closes the D pump-thread item). New keyed ctor
+  `std_pump_downstream_closed`
+  (`dsl.std.pump_downstream_closed`, parameterless like
+  `std_pump_not_utf8`, message byte-identical to the old
+  sentinel Display) + `KEY_STD_PUMP_DOWNSTREAM_CLOSED`
+  single-spelling const (B1g pattern) with the ctor and
+  both pump-loop guards referencing it, never literals.
+  Nine `TextPumpState` fns (`push`, `flush`, `write`,
+  `drain_into`, `push_case/trim/prefix/suffix/replace`)
+  to `DiagnosticResult` (9 `anyhow::Error::new`
+  envelopes deleted, guards become key comparisons);
+  `BrokenPipe` arm returns the keyed stop signal
+  directly. Sentinel struct + `Display`/`Error` impls
+  deleted; `use anyhow::Result` import dropped (whole
+  file was already `DiagnosticResult`). Docs: `write` and
+  `std_pump_write_failed` comments now name the keyed signal. Tests: new key in
+  the uniqueness table + message pin; thread-spawn and
+  `.expect()` pump tests untouched (type-agnostic).
+  Gates: `cargo test -p oxdock-core` green (433 + 629 +
+  12 + 2; the two `--invalid-oxdock-flag-xyz` lines
+  remain expected fixture stderr), workspace clippy zero
+  warnings, `rustfmt --edition 2024 --check` clean on
+  both files, full `cargo test --workspace` green (zero
+  failures).
