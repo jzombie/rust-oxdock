@@ -234,7 +234,7 @@ pub fn try_embed_assets(spec: &EmbedSpec) -> DiagnosticResult<Vec<String>> {
         .map_err(|err| build_diag::collect_assets_failed(&err))?;
     let name_ident = syn::Ident::new(&spec.name, proc_macro2::Span::call_site());
     let module =
-        emit_embed_module(&name_ident, &assets).map_err(|e| build_diag::from_anyhow(e.into()))?;
+        emit_embed_module(&name_ident, &assets).map_err(|e| build_diag::emit_module_failed(&e))?;
     resolver.write_file(&module_path, module.to_string().as_bytes())?;
     Ok(directives)
 }
@@ -656,7 +656,7 @@ pub fn sync_tree(
         let dst_child = dst.join(&name)?;
         match entry
             .file_type()
-            .map_err(|e| build_diag::from_anyhow(e.into()))?
+            .map_err(|e| build_diag::dir_entry_type_failed(&e))?
         {
             ft if ft.is_dir() => {
                 resolver.create_dir_all(&dst_child)?;
@@ -772,7 +772,7 @@ mod fingerprint_tests {
     /// without any snapshot. Stale entries are cleared, the `.oxdock_hash`
     /// cache marker is preserved.
     #[test]
-    fn clear_materialize_dir_empties_target_but_keeps_hash() -> anyhow::Result<()> {
+    fn clear_materialize_dir_empties_target_but_keeps_hash() -> DiagnosticResult<()> {
         let (_t, resolver) = ctx();
         let ctx_root = resolver.root().clone();
         let target = ctx_root.join("out-target").unwrap();
@@ -793,7 +793,7 @@ mod fingerprint_tests {
     }
 
     #[test]
-    fn fingerprint_is_deterministic_and_sensitive() -> anyhow::Result<()> {
+    fn fingerprint_is_deterministic_and_sensitive() -> DiagnosticResult<()> {
         // Hermetic: pin the process-level salt away from other parallel tests.
         let _salt = oxdock_sys_test_utils::TestEnvGuard::remove(FINGERPRINT_SALT_ENV);
         let (_t, resolver) = ctx();
@@ -842,7 +842,7 @@ mod fingerprint_tests {
     }
 
     #[test]
-    fn salt_changes_digest_only_when_defined() -> anyhow::Result<()> {
+    fn salt_changes_digest_only_when_defined() -> DiagnosticResult<()> {
         let (_t, resolver) = ctx();
         let steps = parse_script(SCRIPT, test_lower).unwrap();
         let envs: HashMap<String, String> = HashMap::new();
@@ -868,7 +868,7 @@ mod fingerprint_tests {
     }
 
     #[test]
-    fn salt_map_entry_overrides_process_env() -> anyhow::Result<()> {
+    fn salt_map_entry_overrides_process_env() -> DiagnosticResult<()> {
         use oxdock_sys_test_utils::TestEnvGuard;
 
         let (_t, resolver) = ctx();
@@ -910,7 +910,7 @@ mod fingerprint_tests {
     }
 
     #[test]
-    fn guard_referenced_keys_affect_fingerprint() -> anyhow::Result<()> {
+    fn guard_referenced_keys_affect_fingerprint() -> DiagnosticResult<()> {
         // Hermetic: pin the process-level salt away from other parallel tests.
         let _salt = oxdock_sys_test_utils::TestEnvGuard::remove(FINGERPRINT_SALT_ENV);
         let (_t, resolver) = ctx();
@@ -936,7 +936,7 @@ mod staging_tests {
         miri,
         ignore = "GuardedPath::tempdir and stage_materialize use real filesystem ops"
     )]
-    fn staged_materialize_overwrites_removes_stale_and_strips_markers() -> anyhow::Result<()> {
+    fn staged_materialize_overwrites_removes_stale_and_strips_markers() -> DiagnosticResult<()> {
         let temp = GuardedPath::tempdir()?;
         let root = temp.as_guarded_path().clone();
         let resolver = PathResolver::new_guarded(root.clone(), root.clone())?;

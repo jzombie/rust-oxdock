@@ -250,57 +250,52 @@ pub fn stage_copy_failed(reason: &Diagnostic) -> Diagnostic {
     )
 }
 
+/// Embed module emission failed. Takes the concrete `syn::Error`
+/// from `oxdock_embed::emit_embed_module` (foreign `syn::Result`,
+/// no `Diagnostic` channel); the message is the syn text verbatim
+/// (same bytes the retired `from_anyhow` fallback produced), so
+/// call sites stay `format!`-free. Distinct key from
+/// `build.operation.failed`: the emit path is its own owner.
+pub fn emit_module_failed(reason: &syn::Error) -> Diagnostic {
+    let reason_text = reason.to_string();
+    Diagnostic::new(
+        "build.assets.emit_failed",
+        reason_text.clone(),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+/// Directory entry type query failed. Takes the concrete
+/// `std::io::Error` from `DirEntry::file_type`; the message is the
+/// io text verbatim (same bytes the retired `from_anyhow`
+/// fallback produced). Distinct key: the entry path is not
+/// available at the `file_type` call, so the reason stands alone.
+pub fn dir_entry_type_failed(reason: &std::io::Error) -> Diagnostic {
+    let reason_text = reason.to_string();
+    Diagnostic::new(
+        "build.assets.dir_entry_type_failed",
+        reason_text.clone(),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
 /// Generic build-operation failure. Takes the underlying failure;
 /// the flattened chain lives here so call sites stay
-/// `format!`-free. Already-keyed payloads are reclaimed by
-/// [`from_anyhow`], so this only names genuinely unkeyed fallout.
-/// Message is the reason verbatim (like `proc.run.synthetic_failed`)
-/// so reclaimed chains render byte-identical.
+/// `format!`-free. Message is the reason verbatim
+/// (like `proc.run.synthetic_failed`).
 pub fn operation_failed(reason: &Diagnostic) -> Diagnostic {
     operation_failed_fallback(&flatten_chain(reason))
 }
 
-/// Unkeyed build-operation fallback. Takes the pre-rendered anyhow
-/// chain text verbatim (like `eval_dispatch_fallback`); rendering
-/// lives here. Single owner for the `from_anyhow` fallback so the
-/// anyhow-to-Diagnostic direction keeps one keyed home.
+/// Unkeyed build-operation fallback. Takes the pre-rendered chain
+/// text verbatim (like `eval_dispatch_fallback`); rendering
+/// lives here.
 pub fn operation_failed_fallback(reason_text: &str) -> Diagnostic {
     Diagnostic::new(
         "build.operation.failed",
         reason_text.to_string(),
         Diagnostic::make_fields(&[(FIELD_REASON, reason_text)]),
     )
-}
-
-/// Reclaim an already-keyed diagnostic from an `anyhow` failure,
-/// wrapping anything else as a generic build-operation failure. Single
-/// owner for the build-surface mapping so filesystem plumbing (whose
-/// `anyhow` carriers already hold keyed `fs.*` diagnostics) preserves
-/// keys instead of restating the downcast. Outer `.context(...)`
-/// frames above the keyed payload replay natively via
-/// `with_contexts` (mirroring `lift_dispatch_error`), so no chain
-/// text is lost at the flip boundary.
-pub fn from_anyhow(err: anyhow::Error) -> Diagnostic {
-    if let Some(found) = err
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<Diagnostic>())
-        .cloned()
-    {
-        let mut outer_frames: Vec<String> = Vec::new();
-        for cause in err.chain() {
-            if cause.downcast_ref::<Diagnostic>().is_some() {
-                break;
-            }
-            // Transport echoes (`anyhow::Error::from(diag)`)
-            // restate the reclaimed message verbatim; keeping
-            // them would print every cause twice.
-            if cause.to_string() != found.message() {
-                outer_frames.push(cause.to_string());
-            }
-        }
-        return found.with_contexts(outer_frames);
-    }
-    operation_failed_fallback(&format!("{err:#}"))
 }
 
 #[cfg(test)]
@@ -318,6 +313,10 @@ mod tests {
 
     fn var_err() -> std::env::VarError {
         std::env::var("OXDOCK_BUILD_TEST_DEFINITELY_UNSET_VAR").unwrap_err()
+    }
+
+    fn syn_error_sample() -> syn::Error {
+        syn::Error::new(proc_macro2::Span::call_site(), "boom")
     }
 
     #[test]
@@ -341,6 +340,8 @@ mod tests {
             dsl_script_read_failed("a.oxdock", &err).key(),
             workspace_root_discover_failed(&err).key(),
             stage_copy_failed(&err).key(),
+            emit_module_failed(&syn_error_sample()).key(),
+            dir_entry_type_failed(&std::io::Error::other("x")).key(),
             operation_failed(&err).key(),
         ];
         let mut seen = std::collections::HashSet::new();
@@ -419,17 +420,19 @@ mod tests {
         );
         assert_eq!(operation_failed(&err).message(), "boom");
         assert_eq!(operation_failed_fallback("boom").message(), "boom");
-        assert_eq!(from_anyhow(anyhow::anyhow!("boom")).message(), "boom");
-        let keyed = script_parse_failed(&reason_sample("boom"));
-        let keyed_key = keyed.key();
-        let reclaimed = from_anyhow(anyhow::Error::new(keyed));
-        assert_eq!(reclaimed.key(), keyed_key);
-        let framed = script_parse_failed(&reason_sample("boom"));
-        let framed_key = framed.key();
-        let wrapped = anyhow::Error::new(framed).context("outer frame");
-        let reclaimed_framed = from_anyhow(wrapped);
-        assert_eq!(reclaimed_framed.key(), framed_key);
-        assert_eq!(reclaimed_framed.contexts(), &["outer frame".to_string()]);
+        assert_eq!(emit_module_failed(&syn_error_sample()).message(), "boom");
+        assert_eq!(
+            emit_module_failed(&syn_error_sample()).key(),
+            "build.assets.emit_failed"
+        );
+        assert_eq!(
+            dir_entry_type_failed(&std::io::Error::other("denied")).message(),
+            "denied"
+        );
+        assert_eq!(
+            dir_entry_type_failed(&std::io::Error::other("x")).key(),
+            "build.assets.dir_entry_type_failed"
+        );
     }
 
     #[test]

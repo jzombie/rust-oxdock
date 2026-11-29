@@ -237,20 +237,20 @@ do NOT count as closure)
       lossless lift; dep drops only at zero `anyhow::` paths)
 - [x] `oxdock-pipe` (zero `anyhow` paths in src, no dep;
       trivially clean)
-- [ ] `oxdock-build` (REOPENED 2026-11-29: zero `&anyhow::Error`
-      params, but 2 concrete-type `from_anyhow` lifts remain
-      in `assets.rs` with no `anyhow`-returning foreign
-      boundary behind them: `assets.rs:237` erases concrete
-      `syn::Error` from `oxdock_embed::emit_embed_module`
-      (`syn::Result`) through `anyhow`, and `assets.rs:659`
-      erases concrete `std::io::Error` from
-      `DirEntry::file_type` (`io::Result`) through `anyhow`.
-      Remaining scope: add typed-source ctors taking
-      `&syn::Error` / `&std::io::Error`, switch both call
-      sites, delete `from_anyhow`, drop the `anyhow`
-      production dep; `embed` conversion already covers
-      `gather_assets`, this is the `emit` + `file_type`
-      remainder)
+- [x] `oxdock-build` (CLOSED 2026-11-29: 2 concrete-type
+      `from_anyhow` lifts replaced with typed-source ctors;
+      zero `anyhow::` paths in src; production dep dropped,
+      `anyhow` retained dev-only for the integration-test
+      `Result` convenience, same basis as `oxdock-diagnostics`.
+      `emit_module_failed(&syn::Error)` (`build.assets.emit_failed`,
+      syn text verbatim) owns `assets.rs:237` (`syn::Result`
+      from `oxdock_embed::emit_embed_module`);
+      `dir_entry_type_failed(&std::io::Error)`
+      (`build.assets.dir_entry_type_failed`, io text verbatim)
+      owns `assets.rs:659` (`io::Result` from
+      `DirEntry::file_type`); `from_anyhow` deleted with its
+      reclaim tests; 6 `assets.rs` unit-test fns to
+      `DiagnosticResult`; see log)
 - [x] `oxdock-utils` (CLOSED 2026-11-29: verified lift-only;
       `pack_failed`/`unpack_failed` take `&Diagnostic`;
       zero `anyhow::Error::new`/`bail!` in `tar.rs`
@@ -3026,3 +3026,23 @@ Batches stay file-sized with the standard per-bulk gates.
   hits in `utils/tar.rs` production;
   `cargo test -p oxdock-pty -p oxdock-utils -p oxdock-build`
   green, `cargo test -p oxdock-core --lib` green (433).
+
+- C `oxdock-build` conversion (2026-11-29, closes the
+  reopened build remainder). 2 typed-source ctors:
+  `emit_module_failed(&syn::Error)`
+  (`build.assets.emit_failed`, syn text verbatim, same
+  bytes the retired fallback produced) and
+  `dir_entry_type_failed(&std::io::Error)`
+  (`build.assets.dir_entry_type_failed`, io text
+  verbatim). Call sites switched (`assets.rs:237` drops
+  `.into()`, `:659` direct); `from_anyhow` deleted with
+  its reclaim tests, replaced by key/message pins for
+  both new ctors (plus uniqueness-table entries);
+  6 `assets.rs` unit-test fns `anyhow::Result` to
+  `DiagnosticResult` (all `?` arms already `Diagnostic`);
+  `anyhow` moved to `[dev-dependencies]` for the
+  integration-test `Result` convenience (production
+  dep-free, `src` holds zero `anyhow::` paths).
+  Gates: `cargo test -p oxdock-build` green (27 + 4),
+  clippy zero warnings, `rustfmt --edition 2024 --check`
+  clean on `diagnostics.rs` + `assets.rs`.
