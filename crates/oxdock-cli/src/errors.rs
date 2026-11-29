@@ -324,68 +324,64 @@ pub fn script_stdin_missing() -> anyhow::Error {
 
 /// Workspace root discovery failed. Takes the underlying failure;
 /// the outer text matches the retired bare context byte for byte.
-pub fn guard_workspace_root(reason: &anyhow::Error) -> anyhow::Error {
-    let reason_text = format!("{reason:#}");
+pub fn guard_workspace_root(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("guard workspace root: {reason_text}");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.guard_workspace_root",
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Script path rejected by the workspace guard. Takes the path and
 /// the underlying failure; shared by both parse sites (one key).
-pub fn guard_script_path(path: &str, reason: &anyhow::Error) -> anyhow::Error {
-    let reason_text = format!("{reason:#}");
+pub fn guard_script_path(path: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("guard script path {path}: {reason_text}");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.guard_script_path",
         message,
         Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Script file unreadable. Takes the display path and the underlying
 /// failure; the outer text matches the retired bare context byte
 /// for byte.
-pub fn read_script_at(path: &str, reason: &anyhow::Error) -> anyhow::Error {
-    let reason_text = format!("{reason:#}");
+pub fn read_script_at(path: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("failed to read script at {path}: {reason_text}");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.read_script_at",
         message,
         Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
-/// Piped script unreadable from stdin. Takes the underlying failure;
-/// shared by both read sites (one key).
-pub fn read_script_stdin(reason: &anyhow::Error) -> anyhow::Error {
+/// Piped script unreadable from stdin. Takes the underlying I/O
+/// failure; the text is inlined, so no source rides along. Shared
+/// by both read sites (one key).
+pub fn read_script_stdin(reason: &std::io::Error) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("failed to read script from stdin: {reason_text}");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.read_script_stdin",
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Shell snapshot directory failed to materialize. Takes the
 /// underlying failure; shared by both snapshot arms (one key).
-pub fn create_shell_temp_dir(reason: &anyhow::Error) -> anyhow::Error {
-    let reason_text = format!("{reason:#}");
+pub fn create_shell_temp_dir(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("failed to create shell temp dir: {reason_text}");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.create_shell_temp_dir",
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// `--shell` without a controlling terminal.
@@ -412,86 +408,79 @@ pub fn shell_unsupported_in_result() -> anyhow::Error {
 /// Windows shell re-exec staging hit a temp path without a parent
 /// (internal invariant, not user input).
 #[cfg(windows)]
-pub fn shell_temp_missing_parent() -> anyhow::Error {
-    let diag = Diagnostic::new(
+pub fn shell_temp_missing_parent() -> Diagnostic {
+    Diagnostic::new(
         "cli.shell_temp_missing_parent",
         "temp path unexpectedly missing parent".to_string(),
         Diagnostic::make_fields(&[]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Windows shell re-exec could not locate the running executable.
-/// Takes the underlying failure.
+/// Takes the underlying I/O failure; the text is inlined, so no
+/// source rides along.
 #[cfg(windows)]
-pub fn determine_current_exe(reason: &anyhow::Error) -> anyhow::Error {
+pub fn determine_current_exe(reason: &std::io::Error) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("determine current executable: {reason_text}");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.determine_current_exe",
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Windows shell re-exec could not guard the system temp dir.
 /// Takes the underlying failure.
 #[cfg(windows)]
-pub fn guard_system_temp_dir(reason: &anyhow::Error) -> anyhow::Error {
-    let reason_text = format!("{reason:#}");
+pub fn guard_system_temp_dir(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("guard system temp dir: {reason_text}");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.guard_system_temp_dir",
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Windows shell re-exec could not build the temp shell path.
 /// Takes the underlying failure.
 #[cfg(windows)]
-pub fn construct_temp_shell_path(reason: &anyhow::Error) -> anyhow::Error {
-    let reason_text = format!("{reason:#}");
+pub fn construct_temp_shell_path(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("construct temp shell path: {reason_text}");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.construct_temp_shell_path",
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Windows shell re-exec could not copy the runner binary. Takes
 /// the destination display path and the underlying failure.
 #[cfg(windows)]
-pub fn copy_shell_runner(dest: &str, reason: &anyhow::Error) -> anyhow::Error {
-    let reason_text = format!("{reason:#}");
+pub fn copy_shell_runner(dest: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("failed to copy shell runner to {dest}: {reason_text}");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.copy_shell_runner",
         message,
         Diagnostic::make_fields(&[("dest", dest), ("reason", &reason_text)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// Windows shell re-exec could not spawn the staged runner. Takes
 /// the destination display path and the spawn failure, which rides
-/// `anyhow` (not by value): the `spawn_failed` diagnostic carries
-/// its own chained source, and only the `{:#}` chain walk renders
-/// those bytes.
+/// `Diagnostic` natively (spawn is `DiagnosticResult`).
 #[cfg(windows)]
-pub fn spawn_shell_from(dest: &str, reason: &anyhow::Error) -> anyhow::Error {
-    let reason_text = format!("{reason:#}");
+pub fn spawn_shell_from(dest: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("failed to spawn shell from {dest}: {reason_text}");
-    let diag = Diagnostic::new(
+    Diagnostic::new(
         "cli.spawn_shell_from",
         message,
         Diagnostic::make_fields(&[("dest", dest), ("reason", &reason_text)]),
-    );
-    anyhow::Error::new(diag)
+    )
 }
 
 /// `--remote-serve` combined with script/shell/remote inputs.
@@ -781,15 +770,13 @@ mod tests {
     /// Sample keyed reason for serve-ctor tests: the ctors take
     /// `&Diagnostic` and inline its `flatten_chain` text, so a keyed
     /// sample pins the same bytes the old `anyhow!("...")` literals did.
-    #[cfg(feature = "net")]
     fn sample_reason(text: &str) -> Diagnostic {
         Diagnostic::new("t.reason", text.to_string(), Diagnostic::make_fields(&[]))
     }
 
-    /// Sample I/O failure for the spill/hash/member ctors: test-only
-    /// `std::io::Error` construction (never `anyhow!`), so the
-    /// `{reason:#}` inline text pins to `"boom"`.
-    #[cfg(feature = "net")]
+    /// Sample I/O failure for the spill/hash/member/stdin ctors:
+    /// test-only `std::io::Error` construction (never `anyhow!`), so
+    /// the `{reason:#}` inline text pins to `"boom"`.
     fn io_err() -> std::io::Error {
         std::io::Error::new(std::io::ErrorKind::BrokenPipe, "boom")
     }
@@ -892,7 +879,10 @@ mod tests {
                 shell_unsupported_in_result(),
             ),
             #[cfg(windows)]
-            ("cli.shell_temp_missing_parent", shell_temp_missing_parent()),
+            (
+                "cli.shell_temp_missing_parent",
+                anyhow::Error::from(shell_temp_missing_parent()),
+            ),
             #[cfg(feature = "net")]
             (
                 "cli.remote_serve_runs_alone",
@@ -996,48 +986,48 @@ mod tests {
             ("cli.mcp_runs_alone", mcp_runs_alone(&["--shell"])),
             (
                 "cli.guard_workspace_root",
-                guard_workspace_root(&anyhow::anyhow!("boom")),
+                anyhow::Error::from(guard_workspace_root(&sample_reason("boom"))),
             ),
             (
                 "cli.guard_script_path",
-                guard_script_path("s.ox", &anyhow::anyhow!("boom")),
+                anyhow::Error::from(guard_script_path("s.ox", &sample_reason("boom"))),
             ),
             (
                 "cli.read_script_at",
-                read_script_at("s.ox", &anyhow::anyhow!("boom")),
+                anyhow::Error::from(read_script_at("s.ox", &sample_reason("boom"))),
             ),
             (
                 "cli.read_script_stdin",
-                read_script_stdin(&anyhow::anyhow!("boom")),
+                anyhow::Error::from(read_script_stdin(&io_err())),
             ),
             (
                 "cli.create_shell_temp_dir",
-                create_shell_temp_dir(&anyhow::anyhow!("boom")),
+                anyhow::Error::from(create_shell_temp_dir(&sample_reason("boom"))),
             ),
             #[cfg(windows)]
             (
                 "cli.determine_current_exe",
-                determine_current_exe(&anyhow::anyhow!("boom")),
+                anyhow::Error::from(determine_current_exe(&io_err())),
             ),
             #[cfg(windows)]
             (
                 "cli.guard_system_temp_dir",
-                guard_system_temp_dir(&anyhow::anyhow!("boom")),
+                anyhow::Error::from(guard_system_temp_dir(&sample_reason("boom"))),
             ),
             #[cfg(windows)]
             (
                 "cli.construct_temp_shell_path",
-                construct_temp_shell_path(&anyhow::anyhow!("boom")),
+                anyhow::Error::from(construct_temp_shell_path(&sample_reason("boom"))),
             ),
             #[cfg(windows)]
             (
                 "cli.copy_shell_runner",
-                copy_shell_runner("d.exe", &anyhow::anyhow!("boom")),
+                anyhow::Error::from(copy_shell_runner("d.exe", &sample_reason("boom"))),
             ),
             #[cfg(windows)]
             (
                 "cli.spawn_shell_from",
-                spawn_shell_from("d.exe", &anyhow::anyhow!("boom")),
+                anyhow::Error::from(spawn_shell_from("d.exe", &sample_reason("boom"))),
             ),
         ];
         let mut seen = std::collections::HashSet::new();
@@ -1102,30 +1092,24 @@ mod tests {
 
     #[test]
     fn startup_context_messages_carry_outer_text() {
-        let msg = |err: anyhow::Error| {
-            err.downcast_ref::<Diagnostic>()
-                .expect("typed")
-                .message()
-                .to_string()
-        };
         assert_eq!(
-            msg(guard_workspace_root(&anyhow::anyhow!("boom"))),
+            guard_workspace_root(&sample_reason("boom")).message(),
             "guard workspace root: boom"
         );
         assert_eq!(
-            msg(guard_script_path("s.ox", &anyhow::anyhow!("boom"))),
+            guard_script_path("s.ox", &sample_reason("boom")).message(),
             "guard script path s.ox: boom"
         );
         assert_eq!(
-            msg(read_script_at("s.ox", &anyhow::anyhow!("denied"))),
+            read_script_at("s.ox", &sample_reason("denied")).message(),
             "failed to read script at s.ox: denied"
         );
         assert_eq!(
-            msg(read_script_stdin(&anyhow::anyhow!("boom"))),
+            read_script_stdin(&io_err()).message(),
             "failed to read script from stdin: boom"
         );
         assert_eq!(
-            msg(create_shell_temp_dir(&anyhow::anyhow!("boom"))),
+            create_shell_temp_dir(&sample_reason("boom")).message(),
             "failed to create shell temp dir: boom"
         );
     }
@@ -1133,30 +1117,24 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_reexec_messages_carry_outer_text() {
-        let msg = |err: anyhow::Error| {
-            err.downcast_ref::<Diagnostic>()
-                .expect("typed")
-                .message()
-                .to_string()
-        };
         assert_eq!(
-            msg(determine_current_exe(&anyhow::anyhow!("boom"))),
+            determine_current_exe(&io_err()).message(),
             "determine current executable: boom"
         );
         assert_eq!(
-            msg(guard_system_temp_dir(&anyhow::anyhow!("boom"))),
+            guard_system_temp_dir(&sample_reason("boom")).message(),
             "guard system temp dir: boom"
         );
         assert_eq!(
-            msg(construct_temp_shell_path(&anyhow::anyhow!("boom"))),
+            construct_temp_shell_path(&sample_reason("boom")).message(),
             "construct temp shell path: boom"
         );
         assert_eq!(
-            msg(copy_shell_runner("d.exe", &anyhow::anyhow!("boom"))),
+            copy_shell_runner("d.exe", &sample_reason("boom")).message(),
             "failed to copy shell runner to d.exe: boom"
         );
         assert_eq!(
-            msg(spawn_shell_from("d.exe", &anyhow::anyhow!("boom"))),
+            spawn_shell_from("d.exe", &sample_reason("boom")).message(),
             "failed to spawn shell from d.exe: boom"
         );
     }

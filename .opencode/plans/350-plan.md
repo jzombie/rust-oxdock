@@ -2651,3 +2651,42 @@ Batches stay file-sized with the standard per-bulk gates.
   failures), `cargo clippy --workspace --all-targets`
   zero warnings, `rustfmt --edition 2024 --check`
   clean on both touched files.
+
+- CLI startup error-owner conversion (2026-11-29): the 5
+  startup-path ctors in `errors.rs` (`guard_workspace_root`,
+  `guard_script_path`, `read_script_at`, `read_script_stdin`,
+  `create_shell_temp_dir`) plus the 6 windows re-exec ctors
+  (`shell_temp_missing_parent`, `determine_current_exe`,
+  `guard_system_temp_dir`, `construct_temp_shell_path`,
+  `copy_shell_runner`, `spawn_shell_from`) flipped to
+  `Diagnostic`; reason params `&anyhow::Error` ->
+  `&Diagnostic` with `flatten_chain` (byte-identical), except
+  the two raw-io sites (`read_script_stdin`,
+  `determine_current_exe`) which take `&std::io::Error`
+  typed-source with inlined `{reason:#}` text (serve-spill
+  convention, no `with_source`). `spawn_shell_from` doc
+  updated (spawn is `DiagnosticResult`, no anyhow chain).
+  `lib.rs` call sites drop all 10
+  `&anyhow::Error::from` / `&anyhow::Error::new`
+  adapters (`&e` / `&err` verbatim); anyhow-fn
+  `return Err(...)` sites hold via explicit
+  `anyhow::Error::from` (sanctioned `From` transport,
+  lib fns stay `anyhow::Result` interim carriers), and
+  the `ok_or_else` missing-parent site wraps the same way.
+  Tests: `sample_reason` / `io_err` helpers ungated
+  (shared by serve + startup pins); key pins hold via
+  `anyhow::Error::from` wrap at the test boundary, message
+  pins read `.message()` directly (no `anyhow!`, no
+  downcast in the message tests). Explicitly NOT migrated
+  (follow-up bulks): pure CLI flag/shape ctors
+  (`feature_required`, `offline_conflict`, endpoints,
+  `publish_*`, `module_unlinked`, `unexpected_flag`,
+  script-flag, `arg_*`, `remote_*`, `script_stdin_missing`,
+  shell/mcp gates) and the `bail!("{}", usage())` /
+  `bail!("{}", version())` help/version sites. Gates:
+  `cargo test -p oxdock-cli` green (50 + 12), full
+  `cargo test --workspace` green (exit 0, all
+  `test result: ok`, zero failures), `cargo clippy
+  --workspace --all-targets` zero warnings,
+  `rustfmt --edition 2024 --check` clean on both touched
+  files (`errors.rs`, `lib.rs`).

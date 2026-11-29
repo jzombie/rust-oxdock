@@ -299,8 +299,7 @@ fn print_dry_run(
 
 pub fn run() -> Result<()> {
     init_temp_gc();
-    let workspace_root = discover_workspace_root()
-        .map_err(|e| errors::guard_workspace_root(&anyhow::Error::from(e)))?;
+    let workspace_root = discover_workspace_root().map_err(|e| errors::guard_workspace_root(&e))?;
 
     let mut args = std::env::args().skip(1);
     // `--help`/`-h` and `--version`/`-V` surface as text in the parse
@@ -474,9 +473,9 @@ impl Options {
                     } else {
                         reject_url_script(&path)?;
                         script = Some(ScriptSource::Path(
-                            workspace_root.join_script(&path).map_err(|e| {
-                                errors::guard_script_path(&path, &anyhow::Error::from(e))
-                            })?,
+                            workspace_root
+                                .join_script(&path)
+                                .map_err(|e| errors::guard_script_path(&path, &e))?,
                         ));
                     }
                     // After the script, stop option parsing entirely:
@@ -590,9 +589,9 @@ impl Options {
                     }
                     reject_url_script(&text)?;
                     script = Some(ScriptSource::Path(
-                        workspace_root.join_script(&text).map_err(|e| {
-                            errors::guard_script_path(&text, &anyhow::Error::from(e))
-                        })?,
+                        workspace_root
+                            .join_script(&text)
+                            .map_err(|e| errors::guard_script_path(&text, &e))?,
                     ));
                     script_args = drain_tail(&mut parser, true)?;
                     break;
@@ -853,16 +852,18 @@ fn read_script(source: &ScriptSource) -> Result<String> {
     match source {
         ScriptSource::Path(path) => {
             let resolver = PathResolver::new(path.root(), path.root())?;
-            resolver.read_to_string(path).map_err(|e| {
-                errors::read_script_at(&path.display().to_string(), &anyhow::Error::new(e))
-            })
+            resolver
+                .read_to_string(path)
+                .map_err(|e| errors::read_script_at(&path.display().to_string(), &e))
+                .map_err(anyhow::Error::from)
         }
         ScriptSource::Stdin => {
             let mut buf = String::new();
             io::stdin()
                 .lock()
                 .read_to_string(&mut buf)
-                .map_err(|e| errors::read_script_stdin(&anyhow::Error::from(e)))?;
+                .map_err(|e| errors::read_script_stdin(&e))
+                .map_err(anyhow::Error::from)?;
             Ok(buf)
         }
     }
@@ -902,7 +903,8 @@ where
                 stdin
                     .lock()
                     .read_to_string(&mut buf)
-                    .map_err(|e| errors::read_script_stdin(&anyhow::Error::from(e)))?;
+                    .map_err(|e| errors::read_script_stdin(&e))
+                    .map_err(anyhow::Error::from)?;
                 buf
             }
         }
@@ -991,14 +993,14 @@ where
                 if fs.is_snapshot_pending() {
                     snapshot
                         .materialize()
-                        .map_err(|e| errors::create_shell_temp_dir(&anyhow::Error::from(e)))?;
+                        .map_err(|e| errors::create_shell_temp_dir(&e))?;
                 }
                 final_cwd = fs.concretize_cwd(&final_cwd);
             }
             None => {
                 snapshot
                     .materialize()
-                    .map_err(|e| errors::create_shell_temp_dir(&anyhow::Error::from(e)))?;
+                    .map_err(|e| errors::create_shell_temp_dir(&e))?;
                 final_cwd = snapshot
                     .get()
                     .cloned()
@@ -1054,8 +1056,7 @@ fn maybe_reexec_shell_to_temp(opts: &Options) -> Result<()> {
         return Ok(());
     }
 
-    let self_path = std::env::current_exe()
-        .map_err(|e| errors::determine_current_exe(&anyhow::Error::from(e)))?;
+    let self_path = std::env::current_exe().map_err(|e| errors::determine_current_exe(&e))?;
     let base_temp = GuardedPath::new_root(std::env::temp_dir().as_path())
         .map_err(|e| errors::guard_system_temp_dir(&e))?;
     let ts = std::time::SystemTime::now()
@@ -1071,7 +1072,7 @@ fn maybe_reexec_shell_to_temp(opts: &Options) -> Result<()> {
     // outside the temp dir, so use `copy_file_from_external`.
     let temp_root_guard = temp_file
         .parent()
-        .ok_or_else(errors::shell_temp_missing_parent)?;
+        .ok_or_else(|| anyhow::Error::from(errors::shell_temp_missing_parent()))?;
     let resolver_temp = PathResolver::new(temp_root_guard.as_path(), temp_root_guard.as_path())?;
     let dest = temp_file;
     #[allow(clippy::disallowed_types)]
@@ -1084,7 +1085,7 @@ fn maybe_reexec_shell_to_temp(opts: &Options) -> Result<()> {
     cmd.args(std::env::args_os().skip(1));
     cmd.env(oxdock_env::oxdock::SHELL_REEXEC, "1");
     cmd.spawn().map_err(|e| {
-        errors::spawn_shell_from(&dest.display().to_string(), &anyhow::Error::from(e))
+        anyhow::Error::from(errors::spawn_shell_from(&dest.display().to_string(), &e))
     })?;
 
     // Exit immediately so the original binary can be rebuilt while the shell child stays running.
