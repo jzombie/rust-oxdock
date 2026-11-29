@@ -8,7 +8,7 @@
 //! is fixed); I/O failures take the concrete `std::io::Error`; worker
 //! and function labels ride as structured fields with rendering here.
 
-use oxdock_diagnostics::Diagnostic;
+use oxdock_diagnostics::{Diagnostic, flatten_chain};
 use oxdock_parser::{HANDLE_TYPE_NAME, KEYWORD_ASYNC, KEYWORD_LET};
 
 /// Structured field keys. Single spelling for the whole module:
@@ -82,8 +82,8 @@ pub fn host_key_insecure_permissions(func: &str, path: &str, mode: u32) -> Diagn
 /// stays bare while the cause rides a chained source, so
 /// `{err:#}` keeps the legacy `": "` join. Call sites stay
 /// `format!`-free.
-pub fn host_key_resolver_failed(func: &str, reason: &anyhow::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
+pub fn host_key_resolver_failed(func: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     Diagnostic::new(
         "ssh.key.resolver_failed",
         format!("{func} cannot open the workspace resolver"),
@@ -124,8 +124,8 @@ pub fn host_key_encode_failed(
 /// `key_path` parent guard cannot anchor the workspace root. Takes
 /// the invoking func and the underlying failure; bare outer message
 /// plus chained source.
-pub fn key_guard_failed(func: &str, reason: &anyhow::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
+pub fn key_guard_failed(func: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     Diagnostic::new(
         "ssh.key.guard_failed",
         format!("{func} cannot guard the workspace root"),
@@ -137,8 +137,8 @@ pub fn key_guard_failed(func: &str, reason: &anyhow::Error) -> Diagnostic {
 /// Host key file metadata cannot be read. Takes the display path
 /// and the underlying failure; bare outer message plus chained
 /// source.
-pub fn host_key_stat_failed(path: &str, reason: &anyhow::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
+pub fn host_key_stat_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     Diagnostic::new(
         "ssh.key.stat_failed",
         format!("cannot stat host key {path}"),
@@ -150,8 +150,8 @@ pub fn host_key_stat_failed(path: &str, reason: &anyhow::Error) -> Diagnostic {
 /// Host key file bytes cannot be read. Takes the invoking func, the
 /// display path, and the underlying failure; bare outer message
 /// plus chained source.
-pub fn host_key_read_failed(func: &str, path: &str, reason: &anyhow::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
+pub fn host_key_read_failed(func: &str, path: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     Diagnostic::new(
         "ssh.key.read_failed",
         format!("{func} cannot read host key {path}"),
@@ -185,24 +185,64 @@ pub fn host_key_parse_failed(
     .with_source(std::sync::Arc::new(reason))
 }
 
-/// Host key file write failed past the first-start race. Takes the
-/// underlying failure verbatim: the file layer already names the
-/// path, so the message passes through unchanged.
-pub fn host_key_write_failed(reason: &anyhow::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
+/// Host key file write failed past the first-start race. Takes
+/// the underlying failure verbatim: the file layer already names
+/// the path, so the message passes through unchanged.
+/// Already-keyed payloads are reclaimed by [`from_anyhow`], so
+/// this only names genuinely unkeyed fallout.
+pub fn host_key_write_failed(reason: &Diagnostic) -> Diagnostic {
+    host_key_write_failed_fallback(&flatten_chain(reason))
+}
+
+/// Unkeyed host-key write fallback. Takes the pre-rendered anyhow
+/// chain text verbatim; rendering lives here. Single owner for the
+/// `from_anyhow` fallback so the anyhow-to-Diagnostic direction
+/// keeps one keyed home.
+pub fn host_key_write_failed_fallback(reason_text: &str) -> Diagnostic {
     Diagnostic::new(
         "ssh.key.write_failed",
-        reason_text.clone(),
-        Diagnostic::make_fields(&[(FIELD_ERR, &reason_text)]),
+        reason_text.to_string(),
+        Diagnostic::make_fields(&[(FIELD_ERR, reason_text)]),
     )
+}
+
+/// Reclaim an already-keyed diagnostic from an `anyhow` failure,
+/// wrapping anything else as a host-key write failure. Single
+/// owner for the unkeyed-fallout mapping so genuinely foreign
+/// failures keep one keyed home instead of restating the
+/// downcast. Outer `.context(...)` frames above the keyed payload
+/// replay natively via `with_contexts` (mirroring
+/// `lift_dispatch_error`), so no chain text is lost at the flip
+/// boundary.
+pub fn from_anyhow(err: anyhow::Error) -> Diagnostic {
+    if let Some(found) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<Diagnostic>())
+        .cloned()
+    {
+        let mut outer_frames: Vec<String> = Vec::new();
+        for cause in err.chain() {
+            if cause.downcast_ref::<Diagnostic>().is_some() {
+                break;
+            }
+            // Transport echoes (`anyhow::Error::from(diag)`)
+            // restate the reclaimed message verbatim; keeping
+            // them would print every cause twice.
+            if cause.to_string() != found.message() {
+                outer_frames.push(cause.to_string());
+            }
+        }
+        return found.with_contexts(outer_frames);
+    }
+    host_key_write_failed_fallback(&format!("{err:#}"))
 }
 
 /// Guarded join of a `key_path` escapes the workspace. Takes the
 /// invoking func, the raw path, and the guard failure; the outer
 /// message names the escape while the resolved-path detail rides a
 /// chained source, so it keeps its own key.
-pub fn key_path_join_failed(func: &str, raw: &str, reason: &anyhow::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
+pub fn key_path_join_failed(func: &str, raw: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     Diagnostic::new(
         "ssh.key.join_failed",
         format!("{func} key_path escapes the workspace: {raw}"),
@@ -429,8 +469,8 @@ pub fn authentication_rejected(func: &str) -> Diagnostic {
 /// failure; the russh connect boundary surfaces `anyhow::Error`,
 /// so the outer stays bare while the cause rides an I/O-chained
 /// source. Call sites stay `format!`-free.
-pub fn dial_failed(func: &str, reason: &anyhow::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
+pub fn dial_failed(func: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     Diagnostic::new(
         "ssh.dial_failed",
         format!("{func} dial failed"),
@@ -1133,20 +1173,28 @@ mod tests {
         std::io::Error::other(msg.to_string())
     }
 
+    fn reason_sample(msg: &str) -> Diagnostic {
+        Diagnostic::new(
+            "test.reason.sample",
+            msg.to_string(),
+            Diagnostic::make_fields(&[]),
+        )
+    }
+
     #[test]
     fn each_failure_has_a_distinct_key() {
         let err = io_err("boom");
         let keys = [
             key_path_escapes("SSH_SERVE", "k").key(),
-            host_key_resolver_failed("SSH_SERVE", &anyhow::anyhow!("boom")).key(),
+            host_key_resolver_failed("SSH_SERVE", &reason_sample("boom")).key(),
             host_key_generate_failed(io_err("boom")).key(),
             host_key_encode_failed(io_err("boom")).key(),
-            key_guard_failed("SSH_SERVE", &anyhow::anyhow!("boom")).key(),
-            key_path_join_failed("SSH_SERVE", "k", &anyhow::anyhow!("boom")).key(),
-            host_key_stat_failed("p", &anyhow::anyhow!("boom")).key(),
-            host_key_read_failed("SSH_SERVE", "p", &anyhow::anyhow!("boom")).key(),
+            key_guard_failed("SSH_SERVE", &reason_sample("boom")).key(),
+            key_path_join_failed("SSH_SERVE", "k", &reason_sample("boom")).key(),
+            host_key_stat_failed("p", &reason_sample("boom")).key(),
+            host_key_read_failed("SSH_SERVE", "p", &reason_sample("boom")).key(),
             host_key_parse_failed("SSH_SERVE", "p", io_err("boom")).key(),
-            host_key_write_failed(&anyhow::anyhow!("boom")).key(),
+            host_key_write_failed(&reason_sample("boom")).key(),
             host_key_must_be_ed25519("SSH_SERVE", "p", &"Ed25519").key(),
             host_key_insecure_permissions("SSH_SERVE", "p", 0o644).key(),
             pump_output_lock_poisoned().key(),
@@ -1166,7 +1214,7 @@ mod tests {
             pump_target_write_failed(io_err("boom")).key(),
             pump_target_flush_failed(io_err("boom")).key(),
             authentication_rejected("SSH_EXEC").key(),
-            dial_failed("SSH_EXEC", &anyhow::anyhow!("boom")).key(),
+            dial_failed("SSH_EXEC", &reason_sample("boom")).key(),
             auth_exchange_failed("SSH_EXEC", io_err("boom")).key(),
             channel_open_failed("SSH_EXEC", io_err("boom")).key(),
             exec_request_failed(io_err("boom")).key(),
@@ -1245,8 +1293,8 @@ mod tests {
             authentication_rejected("SSH_CONNECT").key()
         );
         assert_eq!(
-            dial_failed("SSH_EXEC", &anyhow::anyhow!("boom")).key(),
-            dial_failed("SSH_CONNECT", &anyhow::anyhow!("boom")).key()
+            dial_failed("SSH_EXEC", &reason_sample("boom")).key(),
+            dial_failed("SSH_CONNECT", &reason_sample("boom")).key()
         );
         assert_eq!(
             auth_exchange_failed("SSH_EXEC", io_err("boom")).key(),
@@ -1296,7 +1344,7 @@ mod tests {
             "SSH_SERVE key_path escapes the workspace: k"
         );
         assert_eq!(
-            host_key_resolver_failed("SSH_SERVE", &anyhow::anyhow!("boom")).message(),
+            host_key_resolver_failed("SSH_SERVE", &reason_sample("boom")).message(),
             "SSH_SERVE cannot open the workspace resolver"
         );
         assert_eq!(
@@ -1304,7 +1352,7 @@ mod tests {
                 "{:#}",
                 anyhow::Error::new(host_key_resolver_failed(
                     "SSH_SERVE",
-                    &anyhow::anyhow!("boom")
+                    &reason_sample("boom")
                 ))
             ),
             "SSH_SERVE cannot open the workspace resolver: boom"
@@ -1332,18 +1380,18 @@ mod tests {
             "encode Ed25519 host key: boom"
         );
         assert_eq!(
-            key_guard_failed("SSH_SERVE", &anyhow::anyhow!("boom")).message(),
+            key_guard_failed("SSH_SERVE", &reason_sample("boom")).message(),
             "SSH_SERVE cannot guard the workspace root"
         );
         assert_eq!(
             format!(
                 "{:#}",
-                anyhow::Error::new(key_guard_failed("SSH_SERVE", &anyhow::anyhow!("boom")))
+                anyhow::Error::new(key_guard_failed("SSH_SERVE", &reason_sample("boom")))
             ),
             "SSH_SERVE cannot guard the workspace root: boom"
         );
         assert_eq!(
-            key_path_join_failed("SSH_SERVE", "k", &anyhow::anyhow!("boom")).message(),
+            key_path_join_failed("SSH_SERVE", "k", &reason_sample("boom")).message(),
             "SSH_SERVE key_path escapes the workspace: k"
         );
         assert_eq!(
@@ -1352,24 +1400,24 @@ mod tests {
                 anyhow::Error::new(key_path_join_failed(
                     "SSH_SERVE",
                     "k",
-                    &anyhow::anyhow!("boom")
+                    &reason_sample("boom")
                 ))
             ),
             "SSH_SERVE key_path escapes the workspace: k: boom"
         );
         assert_eq!(
-            host_key_stat_failed("p", &anyhow::anyhow!("boom")).message(),
+            host_key_stat_failed("p", &reason_sample("boom")).message(),
             "cannot stat host key p"
         );
         assert_eq!(
             format!(
                 "{:#}",
-                anyhow::Error::new(host_key_stat_failed("p", &anyhow::anyhow!("boom")))
+                anyhow::Error::new(host_key_stat_failed("p", &reason_sample("boom")))
             ),
             "cannot stat host key p: boom"
         );
         assert_eq!(
-            host_key_read_failed("SSH_SERVE", "p", &anyhow::anyhow!("boom")).message(),
+            host_key_read_failed("SSH_SERVE", "p", &reason_sample("boom")).message(),
             "SSH_SERVE cannot read host key p"
         );
         assert_eq!(
@@ -1378,7 +1426,7 @@ mod tests {
                 anyhow::Error::new(host_key_read_failed(
                     "SSH_SERVE",
                     "p",
-                    &anyhow::anyhow!("boom")
+                    &reason_sample("boom")
                 ))
             ),
             "SSH_SERVE cannot read host key p: boom"
@@ -1395,9 +1443,21 @@ mod tests {
             "SSH_SERVE cannot parse host key p: boom"
         );
         assert_eq!(
-            host_key_write_failed(&anyhow::anyhow!("boom")).message(),
+            host_key_write_failed(&reason_sample("boom")).message(),
             "boom"
         );
+        assert_eq!(host_key_write_failed_fallback("boom").message(), "boom");
+        assert_eq!(from_anyhow(anyhow::anyhow!("boom")).message(), "boom");
+        assert_eq!(
+            from_anyhow(anyhow::anyhow!("boom")).key(),
+            "ssh.key.write_failed"
+        );
+        let framed_keyed = pump_output_lock_poisoned();
+        let framed_key = framed_keyed.key();
+        let wrapped = anyhow::Error::new(framed_keyed).context("outer frame");
+        let reclaimed_framed = from_anyhow(wrapped);
+        assert_eq!(reclaimed_framed.key(), framed_key);
+        assert_eq!(reclaimed_framed.contexts(), &["outer frame".to_string()]);
         assert_eq!(
             host_key_must_be_ed25519("SSH_SERVE", "p", &"Ed25519").message(),
             "SSH_SERVE host key p must be Ed25519, found \"Ed25519\""
@@ -1538,13 +1598,13 @@ mod tests {
             "SSH_EXEC authentication rejected"
         );
         assert_eq!(
-            dial_failed("SSH_EXEC", &anyhow::anyhow!("boom")).message(),
+            dial_failed("SSH_EXEC", &reason_sample("boom")).message(),
             "SSH_EXEC dial failed"
         );
         assert_eq!(
             format!(
                 "{:#}",
-                anyhow::Error::new(dial_failed("SSH_EXEC", &anyhow::anyhow!("boom")))
+                anyhow::Error::new(dial_failed("SSH_EXEC", &reason_sample("boom")))
             ),
             "SSH_EXEC dial failed: boom"
         );

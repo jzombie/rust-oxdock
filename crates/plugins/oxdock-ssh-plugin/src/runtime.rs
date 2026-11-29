@@ -76,7 +76,10 @@ pub async fn run_remote_exec(
         });
         let mut session = russh::client::connect(config, *target, AcceptAnyHostKey)
             .await
-            .map_err(|e| ssh_diag::dial_failed("SSH_EXEC", &e))?;
+            .map_err(|e| {
+                let inner = ssh_diag::from_anyhow(e);
+                ssh_diag::dial_failed("SSH_EXEC", &inner)
+            })?;
         let authenticated = session
             .authenticate_password(username, password)
             .await
@@ -303,7 +306,10 @@ pub async fn connect_session(
     });
     let mut session = russh::client::connect(config, *target, AcceptAnyHostKey)
         .await
-        .map_err(|e| ssh_diag::dial_failed("SSH_CONNECT", &e))?;
+        .map_err(|e| {
+            let inner = ssh_diag::from_anyhow(e);
+            ssh_diag::dial_failed("SSH_CONNECT", &inner)
+        })?;
     let authenticated = session
         .authenticate_password(username, password)
         .await

@@ -2011,4 +2011,40 @@ prior "permanent / accept-as-is / won't-fix" closes are revoked.
   green (93 targets, all `test result: ok`, zero
   failures), `cargo clippy --workspace --all-targets`
   clean (zero warnings), `rustfmt --edition 2024 --check`
-  clean on both touched files.
+  clean on both touched files (C4e markdown).
+
+- C4f (2026-11-29): ssh ctor flip (sixth C4 bulk). All 7
+  `oxdock-ssh-plugin/src/diagnostics.rs` ctors
+  (`host_key_resolver_failed`, `key_guard_failed`,
+  `host_key_stat_failed`, `host_key_read_failed`,
+  `host_key_write_failed`, `key_path_join_failed`,
+  `dial_failed`) `reason: &anyhow::Error` to `&Diagnostic`
+  via leaf `flatten_chain`; all 7 stay sourceless-or-io-
+  sourced with `flatten_chain` text (byte-identical to the
+  old `{reason:#}` flattening). New verbatim
+  `host_key_write_failed_fallback` owner
+  (`ssh.key.write_failed`); `host_key_write_failed`
+  delegates via `flatten_chain`. New `from_anyhow`
+  chain-walk reclaim lift with transport-echo skip (same
+  shape as C4a-C4e). `keys.rs`: all 7 already-keyed
+  `oxdock-fs` `DiagnosticResult` sites to native `&e`
+  unwraps (drops the `anyhow::Error::from`/`new`
+  double-transport); the first-start-race write arm to
+  direct `return Err(err)` (verbatim passthrough per the
+  C4e lesson: wrapping would overwrite the reclaimed
+  key). `runtime.rs`: 2 `russh::client::connect`
+  foreign-boundary sites to lift-then-wrap
+  (`dial_failed` keeps its bare outer + func prefix, so
+  the outer key is correct). Out of scope: `funcs.rs`
+  `anyhow::Error::new(keyed)` (oxdock-func boundary
+  transport, D-scope) and the `is_io_kind(&anyhow::Error)`
+  predicate (transport read of a keyed owner, not a ctor).
+  Zero banned constructs in ssh prod (no `Error::new`, no
+  `bail!`, no `.context`/`.with_context`, no
+  `&anyhow::Error` params; remaining hits inside `mod
+  tests`). Gates: `cargo test -p oxdock-ssh-plugin` green
+  (13 + 68 passed), full `cargo test --workspace` green
+  (93 targets, all `test result: ok`, zero failures),
+  `cargo clippy --workspace --all-targets` clean (zero
+  warnings), `rustfmt --edition 2024 --check` clean on
+  all 3 touched files.

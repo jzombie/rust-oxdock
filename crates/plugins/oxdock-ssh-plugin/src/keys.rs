@@ -27,8 +27,8 @@ pub fn load_or_create_host_key<P: ProcessManager>(
     };
     let root = cx.cwd().root();
     let guarded = anchor_key_path(root, raw, func)?;
-    let resolver = PathResolver::new(root, root)
-        .map_err(|e| ssh_diag::host_key_resolver_failed(func, &anyhow::Error::from(e)))?;
+    let resolver =
+        PathResolver::new(root, root).map_err(|e| ssh_diag::host_key_resolver_failed(func, &e))?;
     if !resolver.exists(&guarded) {
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
             .map_err(ssh_diag::host_key_generate_failed)?;
@@ -56,7 +56,7 @@ pub fn load_or_create_host_key<P: ProcessManager>(
                 // partial so the next boot regenerates instead of
                 // tripping the parse gate on our own rubbish.
                 let _ = resolver.remove_file(&guarded);
-                return Err(ssh_diag::host_key_write_failed(&anyhow::Error::new(err)));
+                return Err(err);
             }
         }
     }
@@ -84,14 +84,14 @@ fn anchor_key_path(root: &std::path::Path, raw: &str, func: &str) -> DiagnosticR
             return Err(ssh_diag::key_path_escapes(func, raw));
         };
         return GuardedPath::new_root(root)
-            .map_err(|e| ssh_diag::key_guard_failed(func, &anyhow::Error::from(e)))?
+            .map_err(|e| ssh_diag::key_guard_failed(func, &e))?
             .join(rel_str)
-            .map_err(|e| ssh_diag::key_path_join_failed(func, raw, &anyhow::Error::from(e)));
+            .map_err(|e| ssh_diag::key_path_join_failed(func, raw, &e));
     }
     GuardedPath::new_root(root)
-        .map_err(|e| ssh_diag::key_guard_failed(func, &anyhow::Error::from(e)))?
+        .map_err(|e| ssh_diag::key_guard_failed(func, &e))?
         .join(&normalized)
-        .map_err(|e| ssh_diag::key_path_join_failed(func, raw, &anyhow::Error::from(e)))
+        .map_err(|e| ssh_diag::key_path_join_failed(func, raw, &e))
 }
 
 /// Bounded re-read for every host-key load: the winner's PEM bytes land
@@ -106,9 +106,9 @@ fn read_existing_key_retry(
     guarded: &GuardedPath,
     func: &str,
 ) -> DiagnosticResult<Option<PrivateKey>> {
-    let meta = resolver.metadata(guarded).map_err(|e| {
-        ssh_diag::host_key_stat_failed(&guarded.display().to_string(), &anyhow::Error::new(e))
-    })?;
+    let meta = resolver
+        .metadata(guarded)
+        .map_err(|e| ssh_diag::host_key_stat_failed(&guarded.display().to_string(), &e))?;
     assert_safe_mode(guarded, &meta, func)?;
     let mut attempts = 0;
     loop {
@@ -139,9 +139,9 @@ fn read_and_parse_key(
     guarded: &GuardedPath,
     func: &str,
 ) -> DiagnosticResult<PrivateKey> {
-    let bytes = resolver.read_file(guarded).map_err(|e| {
-        ssh_diag::host_key_read_failed(func, &guarded.display().to_string(), &anyhow::Error::new(e))
-    })?;
+    let bytes = resolver
+        .read_file(guarded)
+        .map_err(|e| ssh_diag::host_key_read_failed(func, &guarded.display().to_string(), &e))?;
     PrivateKey::from_openssh(&bytes)
         .map_err(|e| ssh_diag::host_key_parse_failed(func, &guarded.display().to_string(), e))
 }
