@@ -2311,3 +2311,41 @@ Batches stay file-sized with the standard per-bulk gates.
   --workspace` green (exit 0, 93 targets, zero failures),
   `cargo clippy --workspace --all-targets` clean (exit 0,
   zero warnings); `rustfmt` vacuous (no touched files).
+
+- D1 (2026-11-29): `exit_code_of` first migration
+  (`core/exec/state.rs` task completion; D `exit_code_of`
+  item stays OPEN). The `Err(err)` arm of the background
+  `try_wait` observer wrapped the keyed payload in
+  `anyhow::Error::new` only to read it back: `try_wait`
+  already returns `DiagnosticResult` (B1k
+  `BackgroundHandle`), so the wrap was a pure transport
+  echo. Replaced with `exit_code_of_diag(&err)` (mirrors
+  `exit_code_of` over the same source walk: `ExitRequest`
+  or keyed `dsl.eval.exit_requested` first-found) and
+  `state_diag::flatten_chain(&err)` (documented
+  `{anyhow:#}`-equivalent; the wrap carried no extra
+  frames, so the stored text is byte-identical). Import
+  narrowed to `exit_code_of_diag` (no other
+  `exit_code_of` use in the file; `anyhow` still used by
+  `const_mutation_error`, untouched). Remaining
+  `exit_code_of(&anyhow)` sites explicitly NOT migrated
+  (blocked, not stays): `remote.rs:731` (err from
+  `RemoteRunner::run_remote`, needs B3 typed-error
+  redesign), `steps.rs:147` (thread-join anyhow, needs
+  the D thread-`DiagnosticResult` redesign),
+  `args.rs:372` (inside `lift_dispatch_error(err:
+  anyhow::Error)` — the signature itself is the
+  transport), `serve.rs:532` (engine-thread-join anyhow,
+  same thread-boundary family). The `&anyhow::Error`
+  walker is deleted only when the last transport is
+  keyed. Zero behavior change. Gates:
+  `cargo test -p oxdock-core` green (433 + 629 + 12 + 2),
+  full `cargo test --workspace` green (exit 0, 93 targets,
+  all `test result: ok`, zero failures; one run hit the
+  known timing-flaky `background_killed_when_unrelated_
+  step_fails` kill-timeliness bound, green on retry,
+  unrelated path — the test never touches completion
+  error rendering), `cargo clippy --workspace
+  --all-targets` clean (exit 0, zero warnings),
+  `rustfmt --edition 2024 --check` clean on the touched
+  file (`exec/state.rs`).

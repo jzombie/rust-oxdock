@@ -11,7 +11,7 @@ use oxdock_parser::{
 };
 use oxdock_process::{BackgroundHandle, CancelHub, CommandContext, ProcessManager};
 
-use super::exit::exit_code_of;
+use super::exit::exit_code_of_diag;
 use super::io::{ExactCapture, ExecIo, SlidingWindow, TeeStream};
 use super::native::FunctionRegistry;
 use oxdock_pipe::KeeperGuard;
@@ -692,12 +692,18 @@ impl TaskEntry {
                     error: String::new(),
                 },
                 Err(err) => {
-                    let err = anyhow::Error::new(err);
+                    // Diagnostic-native completion: `try_wait` already
+                    // returns the keyed payload, so no anyhow echo is
+                    // needed. `exit_code_of_diag` mirrors `exit_code_of`
+                    // over the same source walk, and `flatten_chain`
+                    // renders exactly what `{err:#}` printed for the
+                    // single-wrap chain, keeping the stored text
+                    // byte-identical.
                     let completion = TaskCompletion {
                         ok: false,
-                        exit_code: exit_code_of(&err).unwrap_or(1),
+                        exit_code: exit_code_of_diag(&err).unwrap_or(1),
                         result: None,
-                        error: format!("{err:#}"),
+                        error: state_diag::flatten_chain(&err),
                     };
                     guard.completion = Some(TaskCompletion {
                         ok: completion.ok,
