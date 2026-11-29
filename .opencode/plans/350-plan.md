@@ -345,6 +345,34 @@ prior "permanent / accept-as-is / won't-fix" closes are revoked.
 6. Section D converted, not recorded: every item above becomes
    `[x]` by conversion; future audit reads zero `anyhow::`
    construction sites in src, zero open items.
+7. Section F literal centralization per-crate bulks (after
+   C-bulks land, so renames don't collide with ctor flips).
+
+## F. Literal centralization (func labels / key prefixes)
+
+Scope: every shared, compared, or renamed string behind a
+named constant, per module (same shape as the established
+`FIELD_*` / `OPT_*` pattern). `FIELD_*` and `OPT_*` are
+done; this section covers what is still inline: DSL func
+labels (`"SSH_EXEC"`, `"RUN"`, ...), diagnostic key
+prefixes, and any other literal compared or renamed as a
+unit. Explicitly out of scope (never constants):
+`format!` message templates (owned rendering inside
+ctors), DSL fixture scripts and doc-tests (inline text is
+the artifact under test), and single-use literals (a
+constant used once is indirection, not ownership).
+Batches stay file-sized with the standard per-bulk gates.
+
+- [ ] `oxdock-ssh-plugin` func labels (`SSH_EXEC`,
+      `SSH_CONNECT`, `SSH_SERVE`, `SSH_ACCEPT`,
+      `SSH_DEQUEUE`, `SSH_PUMP`, ...)
+- [ ] `oxdock-markdown-plugin` func labels
+- [ ] `oxdock-net-plugin` func labels + key prefixes
+- [ ] `oxdock-core` exec func labels + key prefixes
+- [ ] `oxdock-parser` remaining literals (past `KEYWORD_*`)
+- [ ] `oxdock-process` / `oxdock-pty` / `oxdock-build` /
+      `oxdock-utils` / `oxdock-fs` / `oxdock-mcp` /
+      `oxdock-pipe` / `cli` / `embed` labels + prefixes
 
 ## Log
 
