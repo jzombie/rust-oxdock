@@ -3535,3 +3535,30 @@ Batches stay file-sized with the standard per-bulk gates.
   wrapper (the current `lib.rs:644` shape), compiling
   via `From` in G0-G1 and natively in G2 with no second
   touch. Zero code changes; plan only.
+
+- PR-354 CI repair (2026-11-30, 5 jobs red ->
+  green-path). `oxdock-cli` windows-only
+  `command_path_strips_verbatim_prefix` test used bare
+  `Result<()>` with only `use super::*` (sibling
+  `tests` module's `use anyhow::Result` does not
+  propagate), resolving to `std::result::Result` on
+  Windows only; flipped to `DiagnosticResult<()>` which
+  is in scope via the crate-root `pub use` and matches
+  `GuardedPath::tempdir`. `oxdock-fs` Miri-gated
+  `lift_io_err`/`lift_io_ctx` plus their `Diagnostic`
+  imports (and `install.rs` `fs_diag` import) with
+  `#[cfg(not(miri))]`; second pass split the
+  `Diagnostic`/`DiagnosticResult` imports after the
+  first gate exposed 4 unused-import errors under
+  `RUSTFLAGS="--cfg miri"`. `Cargo.lock`
+  `curve25519-dalek 5.0.0 -> 5.1.0` via
+  `cargo update -p` (advisory RUSTSEC-2026-0620 fix
+  version; manifest untouched, lock-only bump is the
+  sanctioned remediation). Gates: stable
+  `cargo clippy --workspace --all-targets --all-features`
+  clean, `RUSTFLAGS="--cfg miri" cargo clippy`
+  zero errors, `cargo test -p oxdock-fs` (72) and
+  `-p oxdock-cli --lib` green, `cargo deny check`
+  all-ok, `cargo fmt --check` clean. Windows link
+  (`aws-lc-sys` msvc cc) cannot run on macOS host;
+  proof defers to CI.

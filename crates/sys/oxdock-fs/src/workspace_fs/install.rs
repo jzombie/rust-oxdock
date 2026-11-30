@@ -2,6 +2,7 @@ use oxdock_diagnostics::DiagnosticResult;
 
 use super::{AccessMode, PathResolver};
 use crate::GuardedPath;
+#[cfg(not(miri))]
 use crate::diagnostics as fs_diag;
 
 // Guarded atomic-install helper: places an already-verified binary with

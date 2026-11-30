@@ -2293,7 +2293,7 @@ mod windows_shell_tests {
     use super::*;
 
     #[test]
-    fn command_path_strips_verbatim_prefix() -> Result<()> {
+    fn command_path_strips_verbatim_prefix() -> DiagnosticResult<()> {
         let temp = GuardedPath::tempdir()?;
         let converted = oxdock_fs::command_path(temp.as_guarded_path());
         let as_str = converted.as_ref().display().to_string();

@@ -1,4 +1,6 @@
-use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
+#[cfg(not(miri))]
+use oxdock_diagnostics::Diagnostic;
+use oxdock_diagnostics::DiagnosticResult;
 #[cfg(not(miri))]
 use std::fs;
 
@@ -15,12 +17,14 @@ use crate::UnguardedPath;
 /// Mirrors the `access.rs`/`copy.rs` helpers; confined here so the
 /// eventual typed-ctor migration touches one place, not every call
 /// site.
+#[cfg(not(miri))]
 fn lift_io_err(err: std::io::Error) -> Diagnostic {
     fs_diag::from_anyhow(anyhow::Error::from(err))
 }
 
 /// Context-carrying form of [`lift_io_err`]: the historic
 /// `.with_context(|| ...)` string lands as one native frame.
+#[cfg(not(miri))]
 fn lift_io_ctx(err: std::io::Error, ctx: String) -> Diagnostic {
     lift_io_err(err).with_contexts(vec![ctx])
 }

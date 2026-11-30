@@ -3,7 +3,9 @@ use super::PathResolver;
 use super::guard_path;
 use crate::PathLike;
 use crate::diagnostics as fs_diag;
-use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
+#[cfg(not(miri))]
+use oxdock_diagnostics::Diagnostic;
+use oxdock_diagnostics::DiagnosticResult;
 use std::borrow::Cow;
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 use std::fs::File;
@@ -27,6 +29,7 @@ static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 /// Lift a bare `std::io::Error` into the single `from_anyhow` owner
 /// (transport via `anyhow::Error::from`, key reclaimed inside).
+#[cfg(not(miri))]
 fn lift_io_err(err: std::io::Error) -> Diagnostic {
     fs_diag::from_anyhow(anyhow::Error::from(err))
 }

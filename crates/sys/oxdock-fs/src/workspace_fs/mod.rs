@@ -2,7 +2,9 @@
 // Methods are split across submodules by concern (access checks, IO, copy, git, resolve helpers).
 
 use crate::diagnostics as fs_diag;
-use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
+#[cfg(not(miri))]
+use oxdock_diagnostics::Diagnostic;
+use oxdock_diagnostics::DiagnosticResult;
 
 use backend::Backend;
 use std::sync::{Arc, OnceLock};
@@ -14,6 +16,7 @@ pub type FileType = std::fs::FileType;
 
 /// Lift a bare `std::io::Error` into the single `from_anyhow` owner
 /// (transport via `anyhow::Error::from`, key reclaimed inside).
+#[cfg(not(miri))]
 fn lift_io_err(err: std::io::Error) -> Diagnostic {
     fs_diag::from_anyhow(anyhow::Error::from(err))
 }
