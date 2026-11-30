@@ -448,6 +448,23 @@ pub fn job_assign_failed(reason: &Diagnostic) -> Diagnostic {
     )
 }
 
+/// Windows job-object assignment failed at the OS call. Takes the
+/// operation name (`CreateJobObjectW`,
+/// `AssignProcessToJobObject`) and the underlying I/O failure; the
+/// io text rides verbatim in both message and reason field, exactly
+/// as the retired `from_anyhow(io_err.into())` plus
+/// `with_contexts` chain flattened, so the flip is byte-identical.
+/// Sourceless like the retired shape: the chain text is the message.
+pub fn job_assign_io_failed(op: &str, err: &std::io::Error) -> Diagnostic {
+    let err_text = err.to_string();
+    let message = format!("{op} failed: {err_text}");
+    Diagnostic::new(
+        "proc.run.job_assign_failed",
+        message.clone(),
+        Diagnostic::make_fields(&[(FIELD_REASON, message.as_str())]),
+    )
+}
+
 /// Synthetic Miri-backend failure. Takes the underlying failure;
 /// the flattened chain lives here so the call site stays
 /// `format!`-free. Already-keyed payloads are reclaimed by
@@ -870,6 +887,18 @@ mod tests {
             "failed to wait for child process: nope"
         );
         assert_eq!(job_assign_failed(&reason_sample("boom")).message(), "boom");
+        assert_eq!(
+            job_assign_io_failed("CreateJobObjectW", &io_err).message(),
+            "CreateJobObjectW failed: nope"
+        );
+        assert_eq!(
+            job_assign_io_failed("CreateJobObjectW", &io_err).key(),
+            "proc.run.job_assign_failed"
+        );
+        assert_eq!(
+            spawn_interactive_window_failed(&reason_sample("boom")).message(),
+            "failed to start interactive shell window: boom"
+        );
         assert_eq!(synthetic_failed(&reason_sample("boom")).message(), "boom");
         assert_eq!(synthetic_failed_fallback("boom").message(), "boom");
         assert_eq!(from_anyhow(anyhow::anyhow!("boom")).message(), "boom");
@@ -906,6 +935,32 @@ mod tests {
         let wrapped = from_anyhow(anyhow::anyhow!("boom"));
         assert_eq!(wrapped.key(), "proc.run.synthetic_failed");
         assert_eq!(wrapped.message(), "boom");
+    }
+
+    #[test]
+    fn io_leaf_ctors_match_retired_anyhow_round_trip() {
+        // The Windows call sites built their inner diagnostic via
+        // `from_anyhow(io_err.into())` plus `with_contexts`, then
+        // flattened through the passthrough owner. The typed leaves
+        // must reproduce that chain byte for byte: key, message,
+        // fields, and rendered text.
+        for op in ["CreateJobObjectW", "AssignProcessToJobObject"] {
+            let io_text =
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied").to_string();
+            let retired = job_assign_failed(
+                &from_anyhow(
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied").into(),
+                )
+                .with_contexts(vec![format!("{op} failed")]),
+            );
+            let direct = job_assign_io_failed(
+                op,
+                &std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+            );
+            assert_eq!(direct, retired);
+            assert_eq!(direct.to_string(), retired.to_string());
+            assert_eq!(direct.to_string(), format!("{op} failed: {io_text}"));
+        }
     }
 
     #[test]

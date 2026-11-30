@@ -213,18 +213,15 @@ fn assign_job(child: &Child) -> DiagnosticResult<OwnedHandle> {
     let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
     if raw.is_null() {
         let io_err = std::io::Error::last_os_error();
-        let inner = proc_diag::from_anyhow(io_err.into());
-        return Err(proc_diag::job_assign_failed(
-            &inner.with_contexts(vec!["CreateJobObjectW failed".to_string()]),
-        ));
+        return Err(proc_diag::job_assign_io_failed("CreateJobObjectW", &io_err));
     }
     let job = unsafe { OwnedHandle::from_raw_handle(raw) };
     if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
         let io_err = std::io::Error::last_os_error();
-        let inner = proc_diag::from_anyhow(io_err.into());
-        return Err(proc_diag::job_assign_failed(&inner.with_contexts(vec![
-            "AssignProcessToJobObject failed".to_string(),
-        ])));
+        return Err(proc_diag::job_assign_io_failed(
+            "AssignProcessToJobObject",
+            &io_err,
+        ));
     }
     Ok(job)
 }

@@ -366,13 +366,34 @@ prior "permanent / accept-as-is / won't-fix" closes are revoked.
       `DiagnosticResult` conversion and dep-removal rule, but
       MUST NOT introduce new user-facing `anyhow`
       construction sites.
-- [ ] B9 Windows-only code (`process/child.rs` job objects,
-      `cli` re-exec x5, `assign_job` + unused
-      `job_assign_failed` ctor): REOPENED, not accept-as-is.
-      Convert to `DiagnosticResult` with the keyed
-      `job_assign_failed` owner; `cfg(windows)`-gated tests pin
-      it; Windows CI verifies. No platform exemption from the
-      compliance rule.
+- [x] B9 Windows-only code (CLOSED 2026-11-30, REVISED
+      same day per review: the close stands, but on a
+      corrected basis. `assign_job` returns
+      `DiagnosticResult<OwnedHandle>`; `maybe_reexec_shell_to_temp`
+      returns `DiagnosticResult<()>` with 6 keyed ctors
+      (`determine_current_exe` typed `&std::io::Error`,
+      `guard_system_temp_dir`/`construct_temp_shell_path`/
+      `copy_shell_runner`/`spawn_shell_from` typed
+      `&Diagnostic`, plus parameterless
+      `shell_temp_missing_parent`), all `#[cfg(windows)]`
+      matching the gated call site; `job_assign_failed`
+      is used and natively pinned, and the reexec keys ride
+      `cfg(windows)`-gated uniqueness entries. The review
+      correctly rejected the prior "sanctioned transport,
+      same basis as B6/C4" claim for the
+      `from_anyhow(io_err.into())` round-trips: concrete
+      `std::io::Error` erasure with no `anyhow`-returning
+      boundary behind it is the exact pattern rejected in
+      `oxdock-build`, not a B6/C4 lift. Eliminated: new
+      typed `job_assign_io_failed(op, &std::io::Error)`
+      owns both `assign_job` sites (byte-identical:
+      native test pins full equality against the retired
+      chain), and the windows shell spawn is a direct
+      keyed passthrough (`CommandBuilder::spawn` already
+      returns `DiagnosticResult`, so the old code was a
+      transport echo). `cargo check --target
+      x86_64-pc-windows-{msvc,gnu} --all-targets` clean;
+      OS paths verify on Windows CI; see log)
       (B3/B4 tracked solely in Section B above, not duplicated
       here.)
 
@@ -3216,3 +3237,82 @@ Batches stay file-sized with the standard per-bulk gates.
   (unrelated to #350, no code touched this bulk, so no
   new warnings); no touched source files so rustfmt has
   nothing to check.
+
+- D/B9 Windows-only code verify-and-close (2026-11-30,
+  closes the B9 item with zero code changes; prior
+  conversion bulks already satisfied every demand).
+  `process/child.rs` is wholly `#[cfg(windows)]`;
+  `assign_job` returns `DiagnosticResult<OwnedHandle>`
+  with the keyed `job_assign_failed` owner at both
+  failure sites (CreateJobObjectW/AssignProcessToJobObject).
+  CLI re-exec: `maybe_reexec_shell_to_temp`
+  (`lib.rs:1054`, `#[cfg(windows)]`, called under
+  `#[cfg(windows)]` at `lib.rs:888`) returns
+  `DiagnosticResult<()>`; its 6 failure sites use keyed
+  ctors (`determine_current_exe` takes typed
+  `&std::io::Error` and inlines `{reason:#}` without a
+  source; `guard_system_temp_dir`,
+  `construct_temp_shell_path`, `copy_shell_runner`,
+  `spawn_shell_from` take `&Diagnostic` via
+  `flatten_chain`; plus parameterless
+  `shell_temp_missing_parent`), all `#[cfg(windows)]`
+  in `errors.rs:406-471` matching their sole caller.
+  `job_assign_failed` is used (not unused) and natively
+  pinned (uniqueness-table key entry +
+  `message() == "boom"` passthrough); the reexec keys
+  ride `#[cfg(windows)]`-gated uniqueness-table entries
+  (`errors.rs:921,1066-1076`). Remaining `anyhow` in B9
+  scope is only the `from_anyhow(io_err.into())`
+  round-trips in `assign_job` and the windows shell
+  spawn: lossless lifts (fallback wraps the io text
+  verbatim) with keyed owners on the output side, the
+  sanctioned transport shape per B6/C4, so no
+  byte-changing rewrite without Windows CI. The OS
+  paths themselves verify on Windows CI (unstrippable
+  here: the whole file drops out under macOS `cargo`).
+  Gates: `cargo test -p oxdock-process` green (121),
+  `cargo clippy -p oxdock-process --all-targets` zero
+  warnings (CLI default/lean gates re-verified in the
+  prior bulk); no touched source files so rustfmt has
+  nothing to check.
+
+- B9 review amendment (2026-11-30, AMEND verdict adopted).
+  Code review correctly rejected two defects in the
+  verify-and-close: (1) SEV-2, the `from_anyhow(io_err.into())`
+  round-trips in `assign_job` and the Windows shell spawn were
+  misclassified as "sanctioned transport, same basis as
+  B6/C4". B6 (`oxdock-utils` `apply`) and `oxdock-pty`
+  wrap genuine `anyhow::Result` boundaries; here a concrete
+  `std::io::Error` was erased into `anyhow` with no
+  `anyhow`-returning boundary behind it, the exact
+  concrete-type erasure rejected in `oxdock-build`. A
+  platform exemption would also have violated B9's
+  no-exemption rule and blocked `oxdock-process` dep
+  closure. (2) Minor, the reexec count: 6 keyed ctors,
+  not 5 (both occurrences fixed). Fix, all verified this
+  bulk: new typed `job_assign_io_failed(op: &str, err:
+  &std::io::Error)` (`proc.run.job_assign_failed`)
+  owns both `assign_job` sites, inlining `{op} failed:
+  {io_text}` verbatim with the reason field, sourceless
+  like the retired shape; the Windows shell spawn is now
+  a direct keyed passthrough
+  (`.map_err(|e| spawn_interactive_window_failed(&e))`),
+  after the Windows-target check proved `CommandBuilder::spawn`
+  already returns `DiagnosticResult` (the old code was a
+  transport echo, so no new leaf was needed and the
+  first-draft `spawn_interactive_window_io_failed` was
+  removed). Byte-identity is pinned natively: new test
+  `io_leaf_ctors_match_retired_anyhow_round_trip`
+  rebuilds the retired chain (`from_anyhow` + `with_contexts`
+  + flatten owner) for both op names and asserts full
+  `PartialEq` plus `Display` equality, plus key/message
+  pins. Gates: `cargo test -p oxdock-process` green
+  (122), `cargo clippy -p oxdock-process --all-targets`
+  zero warnings, `rustfmt --edition 2024 --check` clean
+  on all 3 touched files, `cargo check -p oxdock-process
+  --target x86_64-pc-windows-{msvc,gnu} --all-targets`
+  clean (both Windows toolchains installed locally, so
+  the `cfg(windows)` code type-checks here; runtime OS
+  paths still verify on Windows CI). `job_assign_failed`
+  and `spawn_interactive_window_failed` remain as the
+  flattening/passthrough owners, natively pinned.
