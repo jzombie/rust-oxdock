@@ -304,7 +304,10 @@ prior "permanent / accept-as-is / won't-fix" closes are revoked.
       `::anyhow::bail!` codegen (REOPENED: macro must emit
       keyed `Diagnostic` construction + `DiagnosticResult`
       signatures; the 11 codegen sites in `oxdock-func-macro`
-      convert, no `bail!` remains)
+      convert, no `bail!` remains. Design: Section G;
+      bodies migrate BEFORE the macro flips, so no leaf
+      rework: existing keyed ctors and `DiagnosticResult`
+      flips are consumed, not replaced)
 - [x] `russh Handler::Error = anyhow::Error`
       (CLOSED 2026-11-30: assoc types stay ONLY because the
       foreign trait names them (`auth.rs:93` server `Handler`,
@@ -430,11 +433,110 @@ prior "permanent / accept-as-is / won't-fix" closes are revoked.
 5. Section C per-crate closure: zero `anyhow::` construction
    sites per crate, then drop the dep. `&anyhow::Error` ctor
    params do not count.
+   (Amended 2026-11-30: the func-macro design in Section G
+   should have preceded the leaf bulks. It did not
+   invalidate them — G0-G3 consume the keyed ctors and
+   `DiagnosticResult` flips as prerequisites — but the
+   macro-first order would have skipped the interim
+   bridges (`lift_dispatch_error` + adapters) that G3 now
+   deletes. No leaf rework required.)
 6. Section D converted, not recorded: every item above becomes
    `[x]` by conversion; future audit reads zero `anyhow::`
    construction sites in src, zero open items.
 7. Section F literal centralization per-crate bulks (after
    C-bulks land, so renames don't collide with ctor flips).
+
+## G. func-macro migration design (linchpin; added 2026-11-30)
+
+End state: generated `#[oxdock_func]` closures return
+`::oxdock_core::DiagnosticResult<Value>` and construct only
+keyed `Diagnostic`s; `PureFn`/`NativeFn` are
+`DiagnosticResult`-typed; ~120 decorated bodies return
+`DiagnosticResult`; dispatch callers (`args.rs:565,1959`,
+`handlers.rs` loop/call bodies) drop `lift_dispatch_error`;
+`exit_code_of(&anyhow::Error)` + `lift_dispatch_error`
+deleted; `PlaceholderCall` flips; `oxdock-process` dep
+drops. No leaf rework: existing keyed ctors and
+`DiagnosticResult` flips are consumed, not replaced
+(see phases).
+
+Blast radius (measured): 11 codegen `::anyhow::bail!`
+sites (`lib.rs:671,688,726,744,751,846,860,874,890`
+extractor mismatches + `1788,1799` arity checks; all share
+the `{FUNC}()` prefix shape); 3 generated closure
+signatures (`invoke` stateful/pure/template-twin, all
+`-> ::anyhow::Result<Value>`); `const_mutation_error`
+(`state.rs:64`, `anyhow::Error` return, used by the
+generated frozen-guard); ~120 decorated bodies
+(`native.rs` 80, ssh `funcs.rs` 13, net `funcs.rs` 9,
+markdown `funcs.rs` 4, core misc + tests); 2 `Fn` type
+aliases (`native.rs:874,877`); dispatch bridges on top.
+
+Key insight (migration direction): `Diagnostic` -> `anyhow`
+is a lossless blanket `From` (transparent box,
+reclaimable), while `anyhow` -> `Diagnostic` needs a
+reclaim lift. So bodies flip FIRST with zero bridges
+(native `?` into still-`anyhow` closures via `From`),
+and the macro flips LAST. This order is what makes the
+leaf bulks prerequisite work rather than rework.
+
+Phases (each with standard per-bulk gates):
+
+- G0 codegen construction sites, zero body changes.
+  New keyed family for the 11 extractor/arity sites,
+  byte-identical messages (one family, `{FUNC}()`
+  prefix shape; exact keys per implementing bulk, e.g.
+  `dsl.func.arg_*`; pins on every message). Macro emits
+  `return Err(::anyhow::Error::from(ctor(...)))`
+  (transparent transport, russh-bulk pattern, no new
+  frame) instead of `::anyhow::bail!`. `tail` becomes
+  `Ok(#ident(...)?)` (behavioral no-op for both body
+  types; enables Phase 1). `const_mutation_error`
+  returns `Diagnostic` directly (`eval_const_mutation`
+  verbatim). Frozen-guard emission shape is pinned:
+  the macro emits
+  `return Err(::oxdock_core::const_mutation_error(...))`
+  with NO `::anyhow::Error::from` wrapper (current
+  `lib.rs:644` shape, unchanged by G0); it compiles in
+  G0-G1 via `From<Diagnostic> for anyhow::Error` and in
+  G2 natively, so the frozen-guard needs no second touch.
+  Macro's own proc-macro internals (`anyhow::Result`,
+  `syn::Error` paths) stay: build-time tooling, not
+  DSL errors.
+- G1 bodies file-by-file to `DiagnosticResult`
+  (native.rs in file-sized bulks like B4a-B4l; plugins
+  per crate; core misc; tests with their files).
+  Interiors convert like the H-bulks; `?` on native
+  callees rides without bridges; `?` on
+  still-`anyhow` callees holds via existing keyed
+  owners/lifts. Closure signatures untouched.
+- G2 signature flip. Prerequisite: `pub use
+  oxdock_diagnostics::DiagnosticResult;` at the
+  `oxdock-core` crate root (`lib.rs`, alongside the
+  other cross-crate `pub use`s) — verified 2026-11-30
+  that `::oxdock_core::DiagnosticResult` resolves
+  nowhere today (root only re-exports `exec::*`,
+  `oxdock_parser`, `ProcessManager`), so without this
+  the generated `-> ::oxdock_core::DiagnosticResult<Value>`
+  fails to compile in every plugin and macro-consumer
+  crate. Then: macro emits the `DiagnosticResult`
+  closure return + plain `#ident(...)` tails;
+  `PureFn`/`NativeFn` flip; dispatch callers drop
+  `lift_dispatch_error` to native `?`;
+  `placeholder_resolver` rides native
+  (`PlaceholderCall` flips with it); `exit_code_of`
+  call sites migrate to `exit_code_of_diag`.
+- G3 deletion. `lift_dispatch_error`,
+  `exit_code_of(&anyhow::Error)`, orphaned
+  `from_anyhow` owners, and the `anyhow` deps whose
+  `anyhow::` paths hit zero (process; core keeps
+  transport only while foreign boundaries remain).
+
+Pins: every G0 message byte-identical (conformance
+suites hold them); G1/G2 behavior-preserving (full
+`cargo test --workspace` per bulk); G3 zero
+`anyhow::Error::new`/`bail!`/`.context` in production
+`src` outside sanctioned foreign/callback boundaries.
 
 ## F. Literal centralization (func labels / key prefixes)
 
@@ -3408,3 +3510,28 @@ Batches stay file-sized with the standard per-bulk gates.
   error fences), `cargo clippy -p oxdock-logic-tests -p
   oxdock-fixture -p oxdock-doc-tests --all-targets` zero
   warnings. No files touched except the plan.
+
+- G-design (2026-11-30, design only, zero code changes).
+  Added Section G after measuring the linchpin: 11 codegen
+  `bail!` sites with a shared `{FUNC}()` prefix shape, 3
+  generated closure signatures, `const_mutation_error`'s
+  `anyhow::Error` return, ~120 decorated bodies, 2 `Fn`
+  aliases. Retrospective recorded in E.5: the macro-first
+  order would have avoided the interim bridges, but every
+  completed leaf bulk stands as G-phase prerequisite, so
+  the cost is bounded to G3 deletions, not rework.
+  G0 is the next implementation bulk when approved.
+
+- G-design review amendment (2026-11-30, AMEND verdict
+  adopted). Code review correctly flagged two compile
+  blockers in Section G, both verified against the code
+  before amending: (1) `::oxdock_core::DiagnosticResult`
+  resolves nowhere today (root `lib.rs` re-exports only
+  `exec::*`, `oxdock_parser`, `ProcessManager`), so G2
+  now names the prerequisite root `pub use` explicitly;
+  (2) G0/G2 left the frozen-guard emission shape
+  ambiguous, so G0 now pins it: `return Err(
+  ::oxdock_core::const_mutation_error(...))` with no
+  wrapper (the current `lib.rs:644` shape), compiling
+  via `From` in G0-G1 and natively in G2 with no second
+  touch. Zero code changes; plan only.
