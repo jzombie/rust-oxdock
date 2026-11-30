@@ -3001,26 +3001,7 @@ impl<P: ProcessManager> OxDockFn<P> for ParseArgs {
                     options: None,
                     optional: false,
                 }]),
-                returns: Some(TypeTag::Record(Arc::from([
-                    Field {
-                        name: "flags".to_string(),
-                        ty: TypeTag::Map,
-                        docs: "Flags coerced to `TYPE FLAGS`.",
-                        optional: false,
-                        default: None,
-
-                        alias: None,
-                    },
-                    Field {
-                        name: "positionals".to_string(),
-                        ty: TypeTag::ListOf(Arc::new(TypeTag::String)),
-                        docs: "Trailing values and entries after the first double dash. Omitted when empty.",
-                        optional: true,
-                        default: None,
-
-                        alias: None,
-                    },
-                ]))),
+                returns: Some(TypeTag::Map),
                 rpn: true,
                 summary: "Parse an argv tail against TYPE FLAGS.",
                 docs: "Consumes a `LIST<STRING>` with the `lexopt` tokenizer and coerces flags through `TYPE FLAGS`. See the function reference for the coercion and omission rules.",

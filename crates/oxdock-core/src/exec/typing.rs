@@ -508,6 +508,149 @@ pub fn collect_type_aliases<P: ProcessManager>(
     Ok(aliases)
 }
 
+/// Render one exported type of a defining file in that file's own
+/// namespace: bare locals plus the file's own qualified imports
+/// resolve before the spelling leaves the file, so importers never
+/// evaluate private names (`INNER`) or the exporter's aliases
+/// (`BASE::BAR`) in their own scope. Results are self-contained
+/// spellings (builtins, globals, structural shapes); cycles fail
+/// naming the chain instead of recursing. Resolution errors fall
+/// back to the raw target so unresolvable-but-unused exports never
+/// break callers that never name them.
+pub(crate) fn canonical_export_spelling<P: ProcessManager>(
+    state: &mut ExecState<P>,
+    defining_file: &str,
+    name: &str,
+    stack: &mut Vec<(String, String)>,
+) -> DiagnosticResult<String> {
+    if stack.iter().any(|(f, n)| f == defining_file && n == name) {
+        let mut chain: Vec<String> = stack.iter().map(|(f, n)| format!("{f}::{n}")).collect();
+        chain.push(format!("{defining_file}::{name}"));
+        return Err(typing_diag::alias_cycle(&chain));
+    }
+    let steps = state
+        .modules
+        .get(defining_file)
+        .map(|record| record.steps.clone())
+        .unwrap_or_default();
+    let bare = collect_type_aliases(&steps, state)?;
+    let Some(target) = bare.get(name).cloned() else {
+        return Err(typing_diag::alias_cycle(&[format!(
+            "{defining_file}::{name}"
+        )]));
+    };
+    stack.push((defining_file.to_string(), name.to_string()));
+    let outcome: DiagnosticResult<String> = (|| {
+        // Defining unit's own view: its bare aliases plus its own
+        // qualified imports, canonicalized recursively so multi-hop
+        // chains (`TYPES::FOO` naming `BASE::BAR`) expand fully.
+        let unit = super::import::unit_key(Some(defining_file)).to_string();
+        let targets = super::import::unit_alias_targets(state, &unit);
+        let mut view: HashMap<String, String> = HashMap::new();
+        for (local, local_target) in &bare {
+            view.insert(local.clone(), local_target.clone());
+        }
+        for (alias, files) in &targets {
+            for (file_opt, _) in files {
+                match file_opt {
+                    Some(file) => {
+                        let exported: Vec<String> = state
+                            .modules
+                            .get(file)
+                            .map(|record| record.exports.types.clone())
+                            .unwrap_or_default();
+                        for exported_name in &exported {
+                            let rendered =
+                                canonical_export_spelling(state, file, exported_name, stack)?;
+                            view.insert(oxdock_parser::qualify(alias, exported_name), rendered);
+                        }
+                    }
+                    None => {
+                        // Aliased host module (`IMPORT [HOST AS HM]`):
+                        // host types and schemas are global, so the
+                        // qualified spelling resolves to the bare name.
+                        let globals: Vec<String> = state
+                            .types
+                            .keys()
+                            .cloned()
+                            .chain(state.record_schemas.keys().cloned())
+                            .collect();
+                        for global in globals {
+                            view.insert(oxdock_parser::qualify(alias, &global), global);
+                        }
+                    }
+                }
+            }
+        }
+        let saved = state.type_aliases.clone();
+        for (alias_name, alias_target) in &view {
+            state.register_alias(alias_name.clone(), alias_target.clone());
+        }
+        let resolved = state.resolve_tag(&target);
+        state.restore_aliases(saved);
+        let tag = resolved?;
+        Ok(render_structural(&tag))
+    })();
+    stack.pop();
+    match outcome {
+        Ok(rendered) => Ok(rendered),
+        Err(_) => Ok(target),
+    }
+}
+
+/// Canonical qualified aliases for one importing unit: every export
+/// of every imported file, rendered in its defining file's namespace
+/// (never the importer's), plus host-module aliases bound to global
+/// host types. Single owner for the per-call alias injection behind
+/// `execute_call_entry`, so runtime and validation share one view.
+pub(crate) fn canonical_qualified_aliases_for_unit<P: ProcessManager>(
+    state: &mut ExecState<P>,
+    unit: &str,
+) -> DiagnosticResult<Vec<(String, String)>> {
+    let targets = super::import::unit_alias_targets(state, unit);
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (alias, files) in &targets {
+        for (file_opt, _) in files {
+            match file_opt {
+                Some(file) => {
+                    let exported: Vec<String> = state
+                        .modules
+                        .get(file)
+                        .map(|record| record.exports.types.clone())
+                        .unwrap_or_default();
+                    for exported_name in &exported {
+                        let key = oxdock_parser::qualify(alias, exported_name);
+                        if !seen.insert(key.clone()) {
+                            continue;
+                        }
+                        let mut stack = Vec::new();
+                        let rendered =
+                            canonical_export_spelling(state, file, exported_name, &mut stack)?;
+                        out.push((key, rendered));
+                    }
+                }
+                None => {
+                    let globals: Vec<String> = state
+                        .types
+                        .keys()
+                        .cloned()
+                        .chain(state.record_schemas.keys().cloned())
+                        .collect();
+                    for global in globals {
+                        let key = oxdock_parser::qualify(alias, &global);
+                        if !seen.insert(key.clone()) {
+                            continue;
+                        }
+                        out.push((key, global));
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 impl<P: ProcessManager> ExecState<P> {
     /// Check one tag against the directories: customs must name a
     /// registered descriptor, shaped tags recurse into fields and

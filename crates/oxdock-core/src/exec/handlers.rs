@@ -2956,40 +2956,82 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
             // never leak bare names yet self-contained files keep
             // working. Harvested types stay global by explicit request.
             // Qualified imports resolve against the defining file's own
-            // imports (#340): `TYPES::FOO` in leaf must see leaf's
-            // `IMPORT [... AS TYPES]`, never the entry's aliases.
-            let mut owner_aliases: Vec<(String, String)> = module_key
-                .as_deref()
-                .and_then(|key| cx.state.modules.get(key))
-                .map(|record| super::typing::collect_type_aliases(&record.steps, cx.state))
-                .transpose()?
-                .unwrap_or_default()
-                .into_iter()
+            // namespace (#340): `TYPES::FOO` with `FOO = MAP<x: INNER>`
+            // canonicalizes `INNER` in `types.oxfile` before entering
+            // the importer's table, so neither private names nor the
+            // exporter's aliases leak or hijack the caller's scope.
+            // Entry functions (`module_key == None`) resolve against
+            // the entry unit exactly like modules do.
+            let owner_unit = super::import::unit_key(module_key.as_deref()).to_string();
+            let caller_unit = super::import::active_unit_key(cx.state);
+            let owner_steps: Vec<Step> = if let Some(owner) = module_key.as_deref() {
+                cx.state
+                    .modules
+                    .get(owner)
+                    .map(|record| record.steps.clone())
+                    .unwrap_or_default()
+            } else {
+                cx.state
+                    .modules
+                    .get(super::import::ENTRY_UNIT)
+                    .map(|record| record.steps.clone())
+                    .unwrap_or_default()
+            };
+            let mut owner_aliases: Vec<(String, String)> =
+                super::typing::collect_type_aliases(&owner_steps, cx.state)?
+                    .into_iter()
+                    .collect();
+            let qualified =
+                super::typing::canonical_qualified_aliases_for_unit(cx.state, &owner_unit)?;
+            owner_aliases.extend(qualified);
+            // Isolate the callee namespace: drop caller-unit bare
+            // aliases the callee does not define and caller qualified
+            // aliases the callee does not import, keeping harvested
+            // globals (never defined in the caller unit) intact.
+            let caller_steps: Vec<Step> = if caller_unit == super::import::ENTRY_UNIT {
+                cx.state
+                    .modules
+                    .get(super::import::ENTRY_UNIT)
+                    .map(|record| record.steps.clone())
+                    .unwrap_or_default()
+            } else {
+                cx.state
+                    .modules
+                    .get(&caller_unit)
+                    .map(|record| record.steps.clone())
+                    .unwrap_or_default()
+            };
+            let caller_bare: std::collections::HashSet<String> =
+                super::typing::collect_type_aliases(&caller_steps, cx.state)
+                    .map(|aliases| aliases.into_keys().collect())
+                    .unwrap_or_default();
+            let owner_bare: std::collections::HashSet<String> = owner_aliases
+                .iter()
+                .filter(|(name, _)| !name.contains("::"))
+                .map(|(name, _)| name.clone())
                 .collect();
-            if let Some(owner) = module_key.as_deref() {
-                let owner_unit = super::import::unit_key(Some(owner)).to_string();
-                let targets = super::import::unit_alias_targets(cx.state, &owner_unit);
-                for (alias, files) in &targets {
-                    for (file_opt, _) in files {
-                        let Some(file) = file_opt else { continue };
-                        let Some(record) = cx.state.modules.get(file) else {
-                            continue;
-                        };
-                        let Ok(file_aliases) =
-                            super::typing::collect_type_aliases(&record.steps, cx.state)
-                        else {
-                            continue;
-                        };
-                        for (name, target) in file_aliases {
-                            if !record.exports.types.iter().any(|e| e == &name) {
-                                continue;
-                            }
-                            owner_aliases.push((oxdock_parser::qualify(alias, &name), target));
-                        }
-                    }
-                }
-            }
+            let owner_qualified: std::collections::HashSet<String> = owner_aliases
+                .iter()
+                .filter(|(name, _)| name.contains("::"))
+                .map(|(name, _)| name.clone())
+                .collect();
             let saved_type_aliases = cx.state.type_aliases.clone();
+            let stale: Vec<String> = cx
+                .state
+                .type_aliases
+                .keys()
+                .filter(|key| {
+                    if key.contains("::") {
+                        !owner_qualified.contains(*key)
+                    } else {
+                        caller_bare.contains(*key) && !owner_bare.contains(*key)
+                    }
+                })
+                .cloned()
+                .collect();
+            for key in stale {
+                cx.state.remove_alias(&key);
+            }
             for (name, target) in &owner_aliases {
                 cx.state.register_alias(name.clone(), target.clone());
             }

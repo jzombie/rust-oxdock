@@ -5140,7 +5140,7 @@ fn union_declaration_rejects_string_for_numeric_slot() {
     let fs: Box<dyn WorkspaceFs> = Box::new(MockFs::new());
     let err = run_expect_err(fs, &steps, MockProcessManager::default());
     assert!(
-        format!("{err:#}").contains("INT|FLOAT"),
+        format!("{err:#}").contains("expected `INT|FLOAT`"),
         "names the set: {err:#}"
     );
 }
@@ -11834,6 +11834,39 @@ fn plain_let_extra_key_fails_statically() {
 }
 
 #[test]
+fn plain_let_scalar_rejects_bare_containers() {
+    // Bare `LIST`/`MAP` never satisfy scalar slots.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        FUNC MAIN(): VOID {
+            LET $x: INT = []
+        }
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(format!("{err:#}").contains("TypeMismatch"), "{err:#}");
+}
+
+#[test]
+fn plain_let_union_requires_all_members() {
+    // General unions require every member to coerce; `INT|STRING`
+    // into `INT` must fail even though one member fits.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        FUNC M(): INT|STRING {
+            RETURN 1
+        }
+        FUNC MAIN(): VOID {
+            LET $x: INT = M()
+        }
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("expected `INT`, got `INT|STRING`"),
+        "{err:#}"
+    );
+}
+
+#[test]
 fn runtime_let_qualified_type_resolves_against_defining_file() {
     // #340: `TYPES::FOO` in leaf resolves against leaf's own imports,
     // not the entry's. Entry never imports TYPES directly.
@@ -11876,11 +11909,7 @@ fn runtime_let_qualified_type_resolves_against_defining_file() {
     let steps = parse_entry(indoc! {r#"
         IMPORT [STD, "mid.oxfile" AS MID]
         WORKSPACE SYSTEM
-        EXPORT [FUNC MAIN]
-        FUNC MAIN(): VOID {
-            LET $s: STRING = MID::GO()
-        }
-        MAIN()
+        LET $out: STRING = MID::GO()
     "#});
     let (_, _, bindings) = run_steps_with_manager(
         Box::new(fs),
@@ -11891,9 +11920,9 @@ fn runtime_let_qualified_type_resolves_against_defining_file() {
     .expect("defining-file imports resolve at runtime");
     // Empty optional-only record serializes to `{}`.
     assert_eq!(
-        bindings.get("s").and_then(|v| v.as_str()),
-        None,
-        "MAIN returns VOID; success itself is the assertion"
+        bindings.get("out").and_then(|v| v.as_str()).map(str::trim),
+        Some("{}"),
+        "leaf TYPES::FOO resolves in leaf scope"
     );
 }
 
@@ -11927,23 +11956,348 @@ fn exported_cross_module_custom_type_validates() {
         indoc! {r#"
             IMPORT [STD, "lib.oxfile" AS LIB]
             EXPORT [FUNC GO]
-            FUNC GO(): VOID {
-                LET $s: STRING = LIB::CONFIG_MODEL_OVERRIDE()
-                ECHO $s
+            FUNC GO(): STRING {
+                RETURN LIB::CONFIG_MODEL_OVERRIDE()
             }
         "#},
     );
     let steps = parse_entry(indoc! {r#"
         IMPORT ["lib.oxfile" AS LIB, "mid.oxfile" AS P]
-        FUNC PROBE(): VOID {
-            ECHO "hi"
-        }
+        LET $out: STRING = P::GO()
     "#});
-    run_steps_with_manager(
+    let (_, _, bindings) = run_steps_with_manager(
         Box::new(fs),
         &steps,
         MockProcessManager::default(),
         ExecIo::new(),
     )
     .expect("cross-module custom type validates");
+    assert_eq!(
+        bindings.get("out").and_then(|v| v.as_str()),
+        Some("x"),
+        "transitive CONFIG resolves in lib scope"
+    );
+}
+
+#[test]
+fn qualified_export_expands_defining_file_private_alias() {
+    // Transitive private refs resolve where defined: `types.oxfile`
+    // names private `INNER = STRING` in exported `FOO`, while the
+    // importer defines a conflicting `INNER = INT`. `TYPES::FOO`
+    // must mean `MAP<x?: STRING>`, never the importer's `INT`.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "types.oxfile",
+        indoc! {r#"
+            IMPORT [STD]
+            WORKSPACE SYSTEM
+            EXPORT [TYPE FOO]
+            TYPE INNER = STRING
+            TYPE FOO = MAP<x?: INNER>
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "leaf.oxfile",
+        indoc! {r#"
+            IMPORT [STD, "types.oxfile" AS TYPES]
+            WORKSPACE SYSTEM
+            EXPORT [FUNC GO]
+            TYPE INNER = INT
+            FUNC GO(): STRING {
+                LET $c: TYPES::FOO = {x: "ok"}
+                RETURN $c.x
+            }
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD, "leaf.oxfile" AS LEAF]
+        WORKSPACE SYSTEM
+        LET $out: STRING = LEAF::GO()
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("private alias expands in defining scope");
+    assert_eq!(
+        bindings.get("out").and_then(|v| v.as_str()),
+        Some("ok"),
+        "TYPES::FOO carries defining-file STRING, not caller INT"
+    );
+}
+
+#[test]
+fn qualified_export_rejects_caller_scope_shape() {
+    // Same fixture as above, but the value fits only the importer's
+    // conflicting `INNER = INT`: `{x: 1}` must fail against the
+    // defining-file `STRING` shape.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "types.oxfile",
+        indoc! {r#"
+            IMPORT [STD]
+            WORKSPACE SYSTEM
+            EXPORT [TYPE FOO]
+            TYPE INNER = STRING
+            TYPE FOO = MAP<x?: INNER>
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "leaf.oxfile",
+        indoc! {r#"
+            IMPORT [STD, "types.oxfile" AS TYPES]
+            WORKSPACE SYSTEM
+            EXPORT [FUNC GO]
+            TYPE INNER = INT
+            FUNC GO(): STRING {
+                LET $c: TYPES::FOO = {x: 1}
+                RETURN "unreachable"
+            }
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD, "leaf.oxfile" AS LEAF]
+        WORKSPACE SYSTEM
+        LET $out: STRING = LEAF::GO()
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("expected `STRING`"),
+        "caller INT must fail defining-file STRING: {err:#}"
+    );
+}
+
+#[test]
+fn qualified_export_expands_transitive_import_alias() {
+    // Two-unit chain with colliding aliases: `types.oxfile` imports
+    // `base.oxfile AS BASE` (for a func) and exports `FOO` naming
+    // private `INNER`; `leaf.oxfile` imports a *different* file as
+    // `BASE`. `TYPES::FOO` must expand against the exporter's own
+    // unit targets, never the importer's colliding `BASE`.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "base.oxfile",
+        indoc! {r#"
+            IMPORT [STD]
+            WORKSPACE SYSTEM
+            EXPORT [FUNC PING]
+            FUNC PING(): STRING {
+                RETURN "base"
+            }
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "types.oxfile",
+        indoc! {r#"
+            IMPORT [STD, "base.oxfile" AS BASE]
+            WORKSPACE SYSTEM
+            EXPORT [TYPE FOO]
+            TYPE INNER = STRING
+            TYPE FOO = MAP<id?: INNER>
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "other.oxfile",
+        indoc! {r#"
+            IMPORT [STD]
+            WORKSPACE SYSTEM
+            EXPORT [FUNC PING]
+            FUNC PING(): STRING {
+                RETURN "other"
+            }
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "leaf.oxfile",
+        indoc! {r#"
+            IMPORT [STD, "types.oxfile" AS TYPES, "other.oxfile" AS BASE]
+            WORKSPACE SYSTEM
+            EXPORT [FUNC GO]
+            FUNC GO(): STRING {
+                LET $c: TYPES::FOO = {id: "ok"}
+                LET $who: STRING = BASE::PING()
+                RETURN $c.id
+            }
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD, "leaf.oxfile" AS LEAF]
+        WORKSPACE SYSTEM
+        LET $out: STRING = LEAF::GO()
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("transitive import alias expands in defining scope");
+    assert_eq!(
+        bindings.get("out").and_then(|v| v.as_str()),
+        Some("ok"),
+        "TYPES::FOO carries defining-file STRING despite colliding BASE"
+    );
+}
+
+#[test]
+fn caller_qualified_type_does_not_leak_into_callee() {
+    // Entry imports `types.oxfile AS TYPES`; leaf never imports it.
+    // `TYPES::FOO` must not resolve inside the callee at runtime.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "types.oxfile",
+        indoc! {r#"
+            IMPORT [STD]
+            WORKSPACE SYSTEM
+            EXPORT [TYPE FOO]
+            TYPE FOO = MAP<a?: STRING>
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "leaf.oxfile",
+        indoc! {r#"
+            IMPORT [STD]
+            WORKSPACE SYSTEM
+            EXPORT [FUNC GO]
+            FUNC GO(): STRING {
+                LET $c: TYPES::FOO = {}
+                RETURN "unreachable"
+            }
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD, "types.oxfile" AS TYPES, "leaf.oxfile" AS LEAF]
+        WORKSPACE SYSTEM
+        LET $out: STRING = LEAF::GO()
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("TYPES::FOO"),
+        "unimported qualified type must fail naming it: {err:#}"
+    );
+}
+
+#[test]
+fn caller_bare_type_does_not_leak_into_callee() {
+    // Entry defines bare `LEAK`; leaf never defines it. The callee
+    // must not see caller file-private names at runtime.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "leaf.oxfile",
+        indoc! {r#"
+            IMPORT [STD]
+            WORKSPACE SYSTEM
+            EXPORT [FUNC GO]
+            FUNC GO(): STRING {
+                LET $c: LEAK = 1
+                RETURN "unreachable"
+            }
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD, "leaf.oxfile" AS LEAF]
+        WORKSPACE SYSTEM
+        TYPE LEAK = INT
+        LET $out: STRING = LEAF::GO()
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("LEAK"),
+        "unimported bare type must fail naming it: {err:#}"
+    );
+}
+
+#[test]
+fn entry_type_resolves_in_entry_function() {
+    // The `module_key == None` path keeps entry bare aliases: an
+    // entry-defined `FUNC` using an entry-defined `TYPE` runs clean.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        WORKSPACE SYSTEM
+        TYPE SMALL = MAP<a?: BOOL>
+        FUNC MAIN(): STRING {
+            LET $r: SMALL = {}
+            RETURN STD::TO_JSON($r)
+        }
+        LET $out: STRING = MAIN()
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("entry TYPE stays visible in entry FUNC");
+    assert_eq!(
+        bindings.get("out").and_then(|v| v.as_str()).map(str::trim),
+        Some("{}"),
+        "entry SMALL resolves in entry MAIN"
+    );
+}
+
+#[test]
+fn empty_map_literal_binds_homogeneous_map() {
+    // `{}` into `MAP<ANY>` (`MapOf`) succeeds vacuously, and
+    // populated literals check elementwise against the value type.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        WORKSPACE SYSTEM
+        LET $m: MAP<ANY> = {}
+        LET $n: MAP<ANY> = {a: 1}
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("empty literal binds homogeneous map");
+    assert!(
+        bindings
+            .get("m")
+            .and_then(|v| v.as_map())
+            .is_some_and(|m| m.is_empty()),
+        "empty map binds clean"
+    );
+    assert!(
+        bindings
+            .get("n")
+            .and_then(|v| v.as_map())
+            .is_some_and(|m| m.len() == 1),
+        "populated map binds clean"
+    );
+}
+
+#[test]
+fn disjoint_optional_records_reject_unknown_field() {
+    // Disjoint optional-only shapes are not assignable: the extra key
+    // provably fails the runtime unknown-field check when present.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        TYPE A = MAP<foo?: INT>
+        TYPE B = MAP<bar?: STRING>
+        FUNC F($a: A): VOID {
+            LET $b: B = $a
+        }
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("unknown field `foo`"),
+        "{err:#}"
+    );
 }
