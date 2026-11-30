@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use anyhow::Result;
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 use oxdock_fs::to_forward_slashes;
 use oxdock_fs::{GuardedPath, WorkspaceSelection};
@@ -871,10 +870,11 @@ pub struct FuncMeta {
 
 /// Pure scalar function: no filesystem, no scope, no process access.
 /// Usable from both AST evaluation and compiled RPN math.
-pub type PureFn = Arc<dyn Fn(Vec<Value>) -> Result<Value> + Send + Sync>;
+pub type PureFn = Arc<dyn Fn(Vec<Value>) -> DiagnosticResult<Value> + Send + Sync>;
 
 /// Stateful/IO function with full step context (fs, cwd, envs, vars, pipes).
-pub type NativeFn<P> = Arc<dyn Fn(&mut StepCtx<P>, Vec<Value>) -> Result<Value> + Send + Sync>;
+pub type NativeFn<P> =
+    Arc<dyn Fn(&mut StepCtx<P>, Vec<Value>) -> DiagnosticResult<Value> + Send + Sync>;
 
 /// Export hook for a DSL function, implemented by `#[oxdock_func]` on a
 /// registration marker. The engine calls `registration()` and never names
@@ -2971,9 +2971,7 @@ impl<P: ProcessManager> OxDockFn<P> for ParseArgs {
     fn registration() -> HostRegistration<P> {
         let func: NativeFn<P> = Arc::new(|cx: &mut StepCtx<P>, values: Vec<Value>| {
             if values.len() != 1 {
-                return Err(anyhow::Error::new(std_diag::std_parse_args_arity(
-                    values.len(),
-                )));
+                return Err(std_diag::std_parse_args_arity(values.len()));
             }
             let mut iter = values.into_iter();
             let args_val = iter.next().expect("arity checked above");
@@ -3403,9 +3401,7 @@ impl<P: ProcessManager> OxDockFn<P> for ParseFlags {
     fn registration() -> HostRegistration<P> {
         let func: NativeFn<P> = Arc::new(|cx: &mut StepCtx<P>, values: Vec<Value>| {
             if values.len() != 1 {
-                return Err(anyhow::Error::new(std_diag::std_parse_flags_arity(
-                    values.len(),
-                )));
+                return Err(std_diag::std_parse_flags_arity(values.len()));
             }
             let mut iter = values.into_iter();
             let args_val = iter.next().expect("arity checked above");
@@ -3413,12 +3409,12 @@ impl<P: ProcessManager> OxDockFn<P> for ParseFlags {
             let specs = resolve_flags_specs(cx)?;
             let (raw, positionals) = tokenize_raw_args(args)?;
             if !positionals.is_empty() {
-                return Err(anyhow::Error::new(std_diag::std_parse_flags_positional(
+                return Err(std_diag::std_parse_flags_positional(
                     &positionals
                         .iter()
                         .map(|pos| pos.to_string())
                         .collect::<Vec<_>>(),
-                )));
+                ));
             }
             Ok(Value::map(coerce_flags(&specs, &raw)?))
         });
@@ -3468,9 +3464,7 @@ impl<P: ProcessManager> OxDockFn<P> for ParsePositionals {
     fn registration() -> HostRegistration<P> {
         let func: NativeFn<P> = Arc::new(|_: &mut StepCtx<P>, values: Vec<Value>| {
             if values.len() != 1 {
-                return Err(anyhow::Error::new(std_diag::std_parse_positionals_arity(
-                    values.len(),
-                )));
+                return Err(std_diag::std_parse_positionals_arity(values.len()));
             }
             let mut iter = values.into_iter();
             let args_val = iter.next().expect("arity checked above");
@@ -5865,9 +5859,13 @@ mod tests {
         // known names route to the entry, unknown names fail with
         // the sorted known-functions listing.
         let echo: PureFn = Arc::new(|args| {
-            args.into_iter()
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("ECHO needs 1 arg"))
+            args.into_iter().next().ok_or_else(|| {
+                Diagnostic::new(
+                    "test.echo.arity",
+                    "ECHO needs 1 arg".to_string(),
+                    Diagnostic::make_fields(&[]),
+                )
+            })
         });
         let mut entries = HashMap::new();
         entries.insert("ECHO".to_string(), echo);

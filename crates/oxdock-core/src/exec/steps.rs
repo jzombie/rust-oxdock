@@ -145,8 +145,8 @@ impl ThreadJoinHandle {
             Ok(Err(diag)) => {
                 // Native `DiagnosticResult` thread boundary: the worker
                 // returns the keyed payload directly (frames already
-                // native via `step_error`), so no chain walk, no
-                // `exit_code_of`, no `lift_dispatch_error` fallback.
+                // native via `step_error`), so no chain walk and no
+                // `exit_code_of` fallback.
                 // The code rides inside the chain (worker dispatch
                 // lifts every `ExitRequest` onto a keyed carrier);
                 // a bare exit without a diagnostic is impossible by
@@ -875,18 +875,14 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
         }
         StepKind::Echo(arg) => {
             let msg = super::args::resolve_arg(arg, &mut cx)?;
-            handlers::echo(&mut cx, &msg).map_err(super::args::lift_dispatch_error)
+            handlers::echo(&mut cx, &msg)
         }
-        StepKind::AsyncBlock { .. } => {
-            handlers::dispatch_async_block(cmd, &mut cx).map_err(super::args::lift_dispatch_error)
-        }
+        StepKind::AsyncBlock { .. } => handlers::dispatch_async_block(cmd, &mut cx),
         StepKind::Workdir(arg) => {
             let path = super::args::resolve_arg(arg, &mut cx)?;
             handlers::workdir(&mut cx, &path)
         }
-        StepKind::Workspace(target) => {
-            handlers::workspace(&mut cx, target).map_err(super::args::lift_dispatch_error)
-        }
+        StepKind::Workspace(target) => handlers::workspace(&mut cx, target),
         StepKind::RemoteBlock {
             target,
             vars,
@@ -895,10 +891,10 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
         } => super::remote::run_remote_block(&mut cx, target, vars, env, body),
         StepKind::Env { key, value } => {
             let resolved = super::args::resolve_arg(value, &mut cx)?;
-            handlers::env(&mut cx, key, &resolved).map_err(super::args::lift_dispatch_error)
+            handlers::env(&mut cx, key, &resolved)
         }
         StepKind::InheritEnv { keys } => {
-            handlers::inherit_env(&mut cx, keys).map_err(super::args::lift_dispatch_error)?;
+            handlers::inherit_env(&mut cx, keys)?;
             sync_iteration_assert_needles(
                 cx.state,
                 &[Step {
@@ -1093,8 +1089,7 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
             decl_type,
             is_const,
             rhs: oxdock_parser::BindRhs::Expr(expr),
-        } => handlers::assign(&mut cx, var, decl_type.clone(), expr, *is_const)
-            .map_err(super::args::lift_dispatch_error),
+        } => handlers::assign(&mut cx, var, decl_type.clone(), expr, *is_const),
         StepKind::Bind {
             var,
             decl_type,
@@ -1107,9 +1102,7 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
             is_const,
             rhs: oxdock_parser::BindRhs::Await { task_var, .. },
         } => handlers::dispatch_await_capture(var, decl_type.clone(), task_var, &mut cx, *is_const),
-        StepKind::Set { var, expr } => {
-            handlers::set_var_value(&mut cx, var, expr).map_err(super::args::lift_dispatch_error)
-        }
+        StepKind::Set { var, expr } => handlers::set_var_value(&mut cx, var, expr),
         StepKind::Await { var, .. } => handlers::dispatch_await(var, &mut cx),
         StepKind::Cancel { var, .. } => handlers::dispatch_cancel(var, &mut cx),
         StepKind::Sleep { duration } => {
@@ -1654,18 +1647,14 @@ fn dispatch_flow_step<P: ProcessManager>(
             body,
             ..
         } => {
-            handlers::define_func(cx, name, params, return_type, *is_async, body)
-                .map_err(super::args::lift_dispatch_error)?;
+            handlers::define_func(cx, name, params, return_type, *is_async, body)?;
             Ok(Flow::Done)
         }
         StepKind::Call { name, args } => {
-            let _ = handlers::call_func_value(cx, name, args)
-                .map_err(super::args::lift_dispatch_error)?;
+            let _ = handlers::call_func_value(cx, name, args)?;
             Ok(Flow::Done)
         }
-        StepKind::Return { expr, .. } => {
-            handlers::handle_return(cx, idx, expr).map_err(super::args::lift_dispatch_error)
-        }
+        StepKind::Return { expr, .. } => handlers::handle_return(cx, idx, expr),
         StepKind::ImportFile { path, alias } => {
             let _ = super::import::import_file(cx, path, alias)?;
             Ok(Flow::Done)
@@ -1703,28 +1692,23 @@ fn dispatch_flow_step<P: ProcessManager>(
             then_body,
             else_ifs,
             else_body,
-        } => handlers::if_then(cx, cond, then_body, else_ifs, else_body)
-            .map_err(super::args::lift_dispatch_error),
+        } => handlers::if_then(cx, cond, then_body, else_ifs, else_body),
         StepKind::Switch {
             discriminant,
             cases,
             default_body,
-        } => handlers::switch_run(cx, discriminant, cases, default_body)
-            .map_err(super::args::lift_dispatch_error),
+        } => handlers::switch_run(cx, discriminant, cases, default_body),
         StepKind::Timeout { duration, body } => {
             let duration = super::args::resolve_arg_as_duration(duration, cx)?;
-            handlers::timeout(cx, &duration, body).map_err(super::args::lift_dispatch_error)
+            handlers::timeout(cx, &duration, body)
         }
         StepKind::Fail {
             code,
             message,
             body,
-        } => handlers::fail(cx, code, message, body).map_err(super::args::lift_dispatch_error),
-        StepKind::Isolated { body } => {
-            handlers::isolated(cx, body).map_err(super::args::lift_dispatch_error)
-        }
-        StepKind::WithIo { bindings, cmd } => handlers::with_io(cx, generation, idx, bindings, cmd)
-            .map_err(super::args::lift_dispatch_error),
+        } => handlers::fail(cx, code, message, body),
+        StepKind::Isolated { body } => handlers::isolated(cx, body),
+        StepKind::WithIo { bindings, cmd } => handlers::with_io(cx, generation, idx, bindings, cmd),
         StepKind::Bind {
             var,
             decl_type,

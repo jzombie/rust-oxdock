@@ -1872,15 +1872,15 @@ pub fn eval_expected_int(got: &str) -> Diagnostic {
 /// Dispatch into a not-yet-migrated `anyhow` layer (placeholder
 /// calls, block bodies, statement/RPN call entries) that returned an
 /// error carrying no keyed diagnostic. Takes the failure verbatim:
-/// keyed diagnostics keep their keys through `lift_dispatch_error`
-/// downcast and never reach here, so this is the rare unkeyed tail.
+/// keyed diagnostics keep their keys through native `?` propagation
+/// and never reach here, so this is the rare unkeyed tail.
 pub fn eval_dispatch_failed(reason: &Diagnostic) -> Diagnostic {
     eval_dispatch_fallback(&flatten_chain(reason))
 }
 
 /// Unkeyed dispatch fallback. Takes the pre-rendered anyhow chain
 /// text verbatim (like `operation_failed`); rendering lives here.
-/// Single owner for the `lift_dispatch_error` fallback so the
+/// Single owner for the dispatch fallback so the
 /// anyhow-to-Diagnostic direction keeps one keyed home.
 pub fn eval_dispatch_fallback(reason_text: &str) -> Diagnostic {
     Diagnostic::new(

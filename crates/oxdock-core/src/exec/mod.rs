@@ -167,8 +167,9 @@ pub fn run_steps_with_context_result_with_io(
 fn error_with_snapshot(diag: Diagnostic, snapshot_section: String) -> Diagnostic {
     // The failure is already a keyed diagnostic by the time it reaches
     // the runner boundary (step failures carry their key from
-    // `step_error`, foreign errors lift through `lift_dispatch_error`
-    // with the `dispatch_failed` fallback, bare exits ride the keyed
+    // `step_error`, foreign errors arrive keyed with the
+    // `dispatch_failed` fallback wrapping unkeyed tails at their own
+    // site, bare exits ride the keyed
     // `exit_requested` carrier): the snapshot section attaches as
     // provenance with the exit code and call-path frames riding
     // natively. The `snapshot_context` constructor stays reserved for

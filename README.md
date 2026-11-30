@@ -8233,7 +8233,7 @@ instead of heap boxing; both forms, with stateful functions, live under
 [Extending OxDock from Rust](#extending-oxdock-from-rust) below.
 
 ```rust
-use oxdock::{Engine, HostModule, OxDockFn, OxDockType, Value, oxdock_func, oxdock_type};
+use oxdock::{Diagnostic, DiagnosticResult, Engine, HostModule, OxDockFn, OxDockType, Value, oxdock_func, oxdock_type};
 use oxdock::oxdock_core::TypeTag;
 use std::fmt;
 
@@ -8253,7 +8253,7 @@ impl fmt::Display for Stats {
 
 /// Summarize a string: `STATS("hello brave world")` carries its counts.
 #[oxdock_func(pure, name = "STATS")]
-fn summarize(text: String) -> anyhow::Result<Value> {
+fn summarize(text: String) -> DiagnosticResult<Value> {
     let words = text.split_whitespace().count();
     let chars = text.chars().count();
     Ok(Value::mint_heap(
@@ -8264,9 +8264,13 @@ fn summarize(text: String) -> anyhow::Result<Value> {
 
 /// Read the word count back out: `WORD_COUNT($s)` is an `INT`.
 #[oxdock_func(pure, returns = TypeTag::Int)]
-fn word_count(summary: Value) -> anyhow::Result<Value> {
+fn word_count(summary: Value) -> DiagnosticResult<Value> {
     let Some(stats) = summary.read_heap::<Stats>(Stats::descriptor()) else {
-        anyhow::bail!("WORD_COUNT() expects a STATS value");
+        return Err(Diagnostic::new(
+            "test.docs.word_count",
+            "WORD_COUNT() expects a STATS value".to_string(),
+            Diagnostic::make_fields(&[]),
+        ));
     };
     Ok(Value::int(stats.words as i64))
 }
@@ -8316,7 +8320,7 @@ written: the shape first, the definitions it names right below it.
 ### Complete example: define a type, define functions, run a script
 
 ```rust
-use oxdock::{Engine, HostModule, OxDockFn, OxDockType, oxdock_func, oxdock_type};
+use oxdock::{Diagnostic, DiagnosticResult, Engine, HostModule, OxDockFn, OxDockType, oxdock_func, oxdock_type};
 use oxdock::oxdock_core::TypeTag;
 use std::fmt;
 
@@ -8389,15 +8393,19 @@ impl fmt::Display for Tag {
 
 /// Mint one opaque label.
 #[oxdock_func(pure)]
-fn make_tag() -> anyhow::Result<oxdock::Value> {
+fn make_tag() -> DiagnosticResult<oxdock::Value> {
     Ok(oxdock::Value::mint_heap(Tag::descriptor(), Tag("demo".into())))
 }
 
 /// Read the payload back out through a descriptor-checked typed read.
 #[oxdock_func(pure, returns = TypeTag::String)]
-fn read_tag(val: oxdock::Value) -> anyhow::Result<oxdock::Value> {
+fn read_tag(val: oxdock::Value) -> DiagnosticResult<oxdock::Value> {
     let Some(tag) = val.read_heap::<Tag>(Tag::descriptor()) else {
-        anyhow::bail!("READ_TAG() expects a TAG value");
+        return Err(Diagnostic::new(
+            "test.docs.read_tag",
+            "READ_TAG() expects a TAG value".to_string(),
+            Diagnostic::make_fields(&[]),
+        ));
     };
     Ok(oxdock::Value::string(tag.0.clone()))
 }
@@ -8426,7 +8434,7 @@ exposes variables, environment, pipes, and IO. Override the DSL name and
 the declared return type explicitly when the defaults do not fit:
 
 ```rust
-use oxdock::{HostModule, OxDockFn, StepCtx, oxdock_func};
+use oxdock::{DiagnosticResult, HostModule, OxDockFn, StepCtx, oxdock_func};
 use oxdock::oxdock_core::TypeTag;
 use oxdock::oxdock_core::ProcessManager;
 
@@ -8435,7 +8443,7 @@ use oxdock::oxdock_core::ProcessManager;
 fn env_or<P: ProcessManager>(
     cx: &mut StepCtx<P>,
     key: String,
-) -> anyhow::Result<oxdock::Value> {
+) -> DiagnosticResult<oxdock::Value> {
     Ok(oxdock::Value::string(cx.get_env(&key).unwrap_or_default()))
 }
 
@@ -8522,7 +8530,7 @@ reads one cell through its accessor; from a script the same call spells
 unavailable by the boundary above.
 
 ```rust
-use oxdock::{HostModule, OxDockFn, OxDockType, Value, oxdock_func, oxdock_type};
+use oxdock::{Diagnostic, DiagnosticResult, HostModule, OxDockFn, OxDockType, Value, oxdock_func, oxdock_type};
 use oxdock::oxdock_core::TypeTag;
 use std::fmt;
 
@@ -8539,7 +8547,7 @@ impl fmt::Display for Matrix {
 
 /// Mint a fixed 1x2 grid.
 #[oxdock_func(pure)]
-fn make_matrix() -> anyhow::Result<Value> {
+fn make_matrix() -> DiagnosticResult<Value> {
     Ok(Value::mint_heap(
         Matrix::descriptor(),
         Matrix(vec![vec![1, 2]]),
@@ -8548,16 +8556,26 @@ fn make_matrix() -> anyhow::Result<Value> {
 
 /// Read one cell by row and column.
 #[oxdock_func(pure, returns = TypeTag::Int)]
-fn matrix_get(board: Value, row: i64, col: i64) -> anyhow::Result<Value> {
+fn matrix_get(board: Value, row: i64, col: i64) -> DiagnosticResult<Value> {
     let Some(grid) = board.read_heap::<Matrix>(Matrix::descriptor()) else {
-        anyhow::bail!("MATRIX_GET() expects a MATRIX value");
+        return Err(Diagnostic::new(
+            "test.docs.matrix_get",
+            "MATRIX_GET() expects a MATRIX value".to_string(),
+            Diagnostic::make_fields(&[]),
+        ));
     };
     let cell = usize::try_from(row)
         .ok()
         .and_then(|r| grid.0.get(r))
         .and_then(|r| usize::try_from(col).ok().and_then(|c| r.get(c)))
         .copied()
-        .ok_or_else(|| anyhow::anyhow!("index out of bounds"))?;
+        .ok_or_else(|| {
+            Diagnostic::new(
+                "test.docs.matrix_out_of_bounds",
+                "index out of bounds".to_string(),
+                Diagnostic::make_fields(&[]),
+            )
+        })?;
     Ok(Value::int(cell))
 }
 

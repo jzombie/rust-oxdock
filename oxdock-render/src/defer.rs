@@ -219,7 +219,7 @@ pub(crate) fn expand_text(table: &PureTable, full_text: &str) -> DiagnosticResul
             call_args.extend(deferred.args.iter().cloned());
             callee(call_args)
         }
-        .map_err(|err| render_diag::defer_call_failed(&deferred.target, err))?;
+        .map_err(|err| render_diag::defer_call_failed(&deferred.target, &err))?;
         let text = rendered.as_str().ok_or_else(|| {
             render_diag::defer_call_not_string(&deferred.target, rendered.type_name())
         })?;

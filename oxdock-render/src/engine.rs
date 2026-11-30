@@ -162,7 +162,6 @@ pub fn module<P: ProcessManager>() -> HostModule<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::bail;
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -341,7 +340,11 @@ mod tests {
             "MAP_TO_MD_TABLE".to_string(),
             Arc::new(|args: Vec<Value>| {
                 if args.len() != 1 {
-                    bail!("MAP_TO_MD_TABLE expects 1 argument, got {}", args.len());
+                    return Err(oxdock_diagnostics::Diagnostic::new(
+                        "test.render.arity",
+                        format!("MAP_TO_MD_TABLE expects 1 argument, got {}", args.len()),
+                        oxdock_diagnostics::Diagnostic::make_fields(&[]),
+                    ));
                 }
                 let table = oxdock_markdown_plugin::markdown::map_to_table(&args[0])?;
                 Ok(Value::string(table))

@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::Result;
 use oxdock_diagnostics::DiagnosticResult;
 
 use crate::contract::CommandContext;
@@ -33,7 +32,9 @@ impl Default for TemplateDelimiters {
 /// functions may back this: no handles, no pipes, no I/O. The resolver
 /// carries no formatting logic; formatting lives with the function.
 pub type PlaceholderCall = Arc<
-    dyn Fn(&str, &str, Vec<oxdock_parser::Value>) -> Result<oxdock_parser::Value> + Send + Sync,
+    dyn Fn(&str, &str, Vec<oxdock_parser::Value>) -> DiagnosticResult<oxdock_parser::Value>
+        + Send
+        + Sync,
 >;
 
 /// Streaming template expansion state machine.
@@ -438,7 +439,7 @@ fn lookup(
             for src in args_src {
                 args.push(resolve_call_arg(&src, vars)?);
             }
-            let result = resolver(module, name, args).map_err(expand_diag::from_anyhow)?;
+            let result = resolver(module, name, args)?;
             return format_value_for_string(&result);
         }
 
@@ -831,7 +832,7 @@ pub fn expand_command_env(input: &str, ctx: &CommandContext) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::{anyhow, bail};
+    use oxdock_diagnostics::Diagnostic;
     use std::collections::HashMap;
 
     #[test]
@@ -986,12 +987,20 @@ mod tests {
     fn shout_resolver() -> PlaceholderCall {
         Arc::new(|module, func, args| {
             if module == "T" && func == "SHOUT" && args.len() == 1 {
-                let s = args[0]
-                    .as_str()
-                    .ok_or_else(|| anyhow!("SHOUT expects a string"))?;
+                let s = args[0].as_str().ok_or_else(|| {
+                    Diagnostic::new(
+                        "test.expand.shout_type",
+                        "SHOUT expects a string".to_string(),
+                        Diagnostic::make_fields(&[]),
+                    )
+                })?;
                 return Ok(oxdock_parser::Value::string(s.to_uppercase()));
             }
-            bail!("unknown placeholder function '{module}::{func}'")
+            Err(Diagnostic::new(
+                "test.expand.unknown_function",
+                format!("unknown placeholder function '{module}::{func}'"),
+                Diagnostic::make_fields(&[]),
+            ))
         })
     }
 
@@ -1566,7 +1575,11 @@ mod tests {
                     .join(",");
                 return Ok(oxdock_parser::Value::string(shape));
             }
-            bail!("unknown placeholder function '{module}::{func}'")
+            Err(Diagnostic::new(
+                "test.expand.unknown_function",
+                format!("unknown placeholder function '{module}::{func}'"),
+                Diagnostic::make_fields(&[]),
+            ))
         })
     }
 
@@ -1675,7 +1688,11 @@ mod tests {
                         .to_string(),
                 ));
             }
-            bail!("expected list or map")
+            Err(Diagnostic::new(
+                "test.expand.expected_collection",
+                "expected list or map".to_string(),
+                Diagnostic::make_fields(&[]),
+            ))
         });
         let list = StreamingExpand::new(&[], &HashMap::new())
             .with_call_resolver(resolver.clone())

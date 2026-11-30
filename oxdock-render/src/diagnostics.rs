@@ -486,39 +486,14 @@ pub fn defer_unknown_target(target: &str, known: &[String]) -> Diagnostic {
 }
 
 /// Deferred call whose target invocation failed. Takes the target
-/// plus the concrete call failure: an already-keyed payload is
-/// reclaimed verbatim with the deferred frame attached as the outer
-/// context (mirroring the retired `.with_context` layer), anything
-/// else renders inline under the same frame so the message matches
-/// byte-identically either way.
-pub fn defer_call_failed(target: &str, err: anyhow::Error) -> Diagnostic {
-    const KEY: &str = "render.defer.call_failed";
+/// plus the concrete call failure, reclaimed verbatim with the
+/// deferred frame attached as the outer context. Inputs are always
+/// keyed (`PureFn` returns `DiagnosticResult`), so there is no
+/// unkeyed fallback: the payload keeps its key and the frame rides
+/// `contexts()`, never the message.
+pub fn defer_call_failed(target: &str, err: &Diagnostic) -> Diagnostic {
     let frame = format!("deferred call '{target}' failed");
-    if let Some(found) = err
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<Diagnostic>())
-        .cloned()
-    {
-        let mut outer = vec![frame];
-        for cause in err.chain() {
-            if cause.downcast_ref::<Diagnostic>().is_some() {
-                break;
-            }
-            // Transport echoes restate the reclaimed message
-            // verbatim; keeping them would print every cause twice.
-            if cause.to_string() != found.message() {
-                outer.push(cause.to_string());
-            }
-        }
-        return found.with_contexts(outer);
-    }
-    let chain = format!("{err:#}");
-    let message = format!("{frame}: {chain}");
-    Diagnostic::new(
-        KEY,
-        message,
-        Diagnostic::make_fields(&[(FIELD_TARGET, target), (FIELD_REASON, chain.as_str())]),
-    )
+    err.clone().with_contexts(vec![frame])
 }
 
 /// Deferred call returning a non-string. Takes the target plus the
@@ -567,10 +542,6 @@ mod tests {
         )
     }
 
-    fn anyhow_err(msg: &str) -> anyhow::Error {
-        anyhow::Error::msg(msg.to_string())
-    }
-
     #[test]
     fn each_failure_has_a_distinct_key() {
         let keys = [
@@ -617,7 +588,9 @@ mod tests {
             defer_sentinel_missing_args().key(),
             defer_target_not_qualified("a::b::c").key(),
             defer_unknown_target("NOPE::MISSING", &["MARKDOWN::TOC".to_string()]).key(),
-            defer_call_failed("MARKDOWN::TOC", anyhow_err("boom")).key(),
+            // `defer_call_failed` reclaims its input's key by
+            // construction (frame rides `contexts()`), so it mints
+            // no key of its own; the reclaim test below pins it.
             defer_call_not_string("MARKDOWN::TOC", "INT").key(),
         ];
         let mut seen = std::collections::HashSet::new();
@@ -812,9 +785,12 @@ mod tests {
             defer_unknown_target("NOPE::MISSING", &["MARKDOWN::TOC".to_string()]).message(),
             "unknown deferred target 'NOPE::MISSING'; known functions: MARKDOWN::TOC"
         );
+        // `defer_call_failed` keeps the payload verbatim and rides
+        // the deferred frame on `contexts()`; the reclaim test
+        // pins the frame, the key, and the message together.
         assert_eq!(
-            defer_call_failed("MARKDOWN::TOC", anyhow_err("boom")).message(),
-            "deferred call 'MARKDOWN::TOC' failed: boom"
+            defer_call_failed("MARKDOWN::TOC", &embedded_not_utf8()).message(),
+            embedded_not_utf8().message()
         );
         assert_eq!(
             defer_call_not_string("MARKDOWN::TOC", "INT").message(),
@@ -824,8 +800,7 @@ mod tests {
 
     #[test]
     fn deferred_call_failure_reclaims_keyed_causes() {
-        let reclaimed =
-            defer_call_failed("MARKDOWN::TOC", anyhow::Error::from(embedded_not_utf8()));
+        let reclaimed = defer_call_failed("MARKDOWN::TOC", &embedded_not_utf8());
         assert_eq!(reclaimed.key(), embedded_not_utf8().key());
         assert_eq!(reclaimed.message(), embedded_not_utf8().message());
         assert_eq!(
