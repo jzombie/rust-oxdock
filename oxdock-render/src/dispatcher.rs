@@ -7,6 +7,7 @@
 
 use anyhow::{Context, Result};
 use oxdock_core::{Engine, ExecIo, HostModule, OxDockFn, TypeTag, Value};
+use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{GuardedPath, PathResolver, WorkspaceFs};
 use oxdock_func_macro::oxdock_func;
 
@@ -78,7 +79,7 @@ macro_rules! pipeline_emit_register {
 /// and real pipelines register their own modules in both engines
 /// the same way.
 #[oxdock_func(pure, returns = TypeTag::String)]
-fn ping(value: String) -> Result<Value> {
+fn ping(value: String) -> DiagnosticResult<Value> {
     Ok(Value::string(format!("PONG:{value}")))
 }
 

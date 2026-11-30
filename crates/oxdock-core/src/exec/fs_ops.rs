@@ -1,9 +1,15 @@
-use anyhow::Result;
+use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{EntryKind, GuardedPath, WorkspaceFs, to_forward_slashes};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 
-pub(super) fn copy_entry(fs: &dyn WorkspaceFs, src: &GuardedPath, dst: &GuardedPath) -> Result<()> {
+use super::diagnostics as fs_diag;
+
+pub(super) fn copy_entry(
+    fs: &dyn WorkspaceFs,
+    src: &GuardedPath,
+    dst: &GuardedPath,
+) -> DiagnosticResult<()> {
     match fs.entry_kind(src)? {
         EntryKind::Dir => {
             fs.copy_dir_recursive(src, dst)?;
@@ -18,7 +24,7 @@ pub(super) fn copy_entry(fs: &dyn WorkspaceFs, src: &GuardedPath, dst: &GuardedP
     Ok(())
 }
 
-pub(super) fn canonical_cwd(fs: &dyn WorkspaceFs, cwd: &GuardedPath) -> Result<String> {
+pub(super) fn canonical_cwd(fs: &dyn WorkspaceFs, cwd: &GuardedPath) -> DiagnosticResult<String> {
     Ok(fs.canonicalize(cwd)?.display().to_string())
 }
 
@@ -105,7 +111,7 @@ pub(super) fn hash_path(
     path: &GuardedPath,
     rel: &str,
     hasher: &mut Sha256,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     match fs.entry_kind(path)? {
         EntryKind::Dir => {
             hasher.update(b"D\0");
@@ -135,7 +141,9 @@ pub(super) fn hash_path(
             }
             let mut buf = [0u8; super::io::CHUNK_SIZE];
             loop {
-                let n = reader.read(&mut buf)?;
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|err| fs_diag::eval_read_file_failed(&err))?;
                 if n == 0 {
                     break;
                 }

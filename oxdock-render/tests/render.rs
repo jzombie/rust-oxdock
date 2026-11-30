@@ -5,6 +5,7 @@
 //! Fixture IO needs a host tempdir, so the suite stays out of Miri.
 
 use oxdock_core::{HostModule, OxDockFn, TypeTag, Value};
+use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{GuardedPath, GuardedTempDir, PathResolver};
 use oxdock_func_macro::oxdock_func;
 use oxdock_process::DefaultProcessManager;
@@ -646,7 +647,7 @@ fn base_not_a_directory_fails_closed() {
 }
 
 #[oxdock_func(pure, returns = TypeTag::String)]
-fn ping(value: String) -> anyhow::Result<Value> {
+fn ping(value: String) -> DiagnosticResult<Value> {
     Ok(Value::string(format!("PONG:{value}")))
 }
 

@@ -771,7 +771,7 @@ pub(super) fn copy<P: ProcessManager>(
     let to_abs = place_file_in_dir(cx.state.fs.as_ref(), &from_abs, to, &to_abs)
         .map_err(|e| diag::eval_copy_failed(from, to, &e))?;
     copy_entry(cx.state.fs.as_ref(), &from_abs, &to_abs)
-        .map_err(|e| diag::eval_copy_failed(from, to, &super::args::lift_dispatch_error(e)))?;
+        .map_err(|e| diag::eval_copy_failed(from, to, &e))?;
     Ok(())
 }
 

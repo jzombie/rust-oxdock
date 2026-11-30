@@ -3,7 +3,7 @@
 //! defaults can never drift from the seeded ones. A test pins that
 //! every seeded name renders; this renderer only formats.
 
-use anyhow::Result;
+use oxdock_diagnostics::DiagnosticResult;
 use oxdock_markdown_plugin::markdown::escape_table_cell;
 
 /// Percent-encode one code-search query term: word characters pass
@@ -47,7 +47,7 @@ fn code_link(name: &str) -> String {
 /// `define_env_contract!` invocation in
 /// `crates/sys/oxdock-process/src/env_policy.rs` (seed and reads) or
 /// `crates/sys/oxdock-fs/src/env.rs` (plumbing).
-pub fn render_env_contracts() -> Result<String> {
+pub fn render_env_contracts() -> DiagnosticResult<String> {
     use oxdock_process::env_policy;
     let mut out = String::from(env_policy::CONTRACT_INTRO_MD);
     out.push('\n');

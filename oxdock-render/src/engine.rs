@@ -8,10 +8,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use anyhow::{Context, Result, bail};
 use oxdock_core::{HostModule, OxDockFn, StepCtx, TypeTag, Value};
+use oxdock_diagnostics::DiagnosticResult;
 use oxdock_func_macro::oxdock_func;
 use oxdock_process::ProcessManager;
+
+use crate::diagnostics as render_diag;
 
 /// Placeholder key for a fragment path: file name up to the first dot,
 /// so `intro.md.tmpl` and `intro.md` both resolve as `intro`. Keys stay
@@ -19,7 +21,7 @@ use oxdock_process::ProcessManager;
 /// fails with a rename hint instead of producing a placeholder nobody
 /// can type with confidence.
 #[oxdock_func(pure, returns = TypeTag::String)]
-fn file_stem(#[union(String, Path)] path: Value) -> Result<Value> {
+fn file_stem(#[union(String, Path)] path: Value) -> DiagnosticResult<Value> {
     let text = match path.as_str() {
         Some(s) => s.to_string(),
         None => path
@@ -35,9 +37,7 @@ fn file_stem(#[union(String, Path)] path: Value) -> Result<Value> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     {
-        bail!(
-            "fragment '{text}' has no placeholder-safe stem; rename it to [A-Za-z0-9_-] segments"
-        );
+        return Err(render_diag::fragment_unsafe_stem(&text));
     }
     Ok(Value::string(stem.to_string()))
 }
@@ -60,7 +60,7 @@ fn expand_template<P: ProcessManager>(
     raw: String,
     vars: BTreeMap<String, Value>,
     env: BTreeMap<String, String>,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     // Narrowed maps (the extractor verified `MAP<ANY>` and
     // `MAP<STRING>` above): re-wrap for the shared fragment path,
     // which keeps its own checks for direct callers.
@@ -87,27 +87,18 @@ pub(crate) fn render_fragment(
     vars: &Value,
     env: &Value,
     calls: Option<std::sync::Arc<oxdock_core::PureTable>>,
-) -> Result<Value> {
-    let vars_map = vars.as_map().ok_or_else(|| {
-        anyhow::anyhow!(
-            "EXPAND_TEMPLATE expects a MAP as its vars argument, got {}",
-            vars.type_name()
-        )
-    })?;
-    let env_map = env.as_map().ok_or_else(|| {
-        anyhow::anyhow!(
-            "EXPAND_TEMPLATE expects a MAP as its env argument, got {}",
-            env.type_name()
-        )
-    })?;
+) -> DiagnosticResult<Value> {
+    let vars_map = vars
+        .as_map()
+        .ok_or_else(|| render_diag::expand_vars_not_map(vars.type_name()))?;
+    let env_map = env
+        .as_map()
+        .ok_or_else(|| render_diag::expand_env_not_map(env.type_name()))?;
     let mut inherit = HashMap::new();
     for (key, value) in env_map.iter() {
-        let text = value.as_str().ok_or_else(|| {
-            anyhow::anyhow!(
-                "EXPAND_TEMPLATE env key '{key}' must be a STRING, got {}",
-                value.type_name()
-            )
-        })?;
+        let text = value
+            .as_str()
+            .ok_or_else(|| render_diag::expand_env_key_not_string(key, value.type_name()))?;
         inherit.insert(key.clone(), text.to_string());
     }
     let mut scope = HashMap::new();
@@ -122,11 +113,9 @@ pub(crate) fn render_fragment(
         expander = expander.with_call_resolver(oxdock_core::placeholder_resolver(table));
     }
     let mut out = Vec::with_capacity(raw.len());
-    expander
-        .process_bytes(raw.as_bytes(), &mut out)
-        .context("expand fragment")?;
-    expander.flush(&mut out).context("expand fragment")?;
-    let mut text = String::from_utf8(out).context("expand fragment produced non-UTF-8")?;
+    expander.process_bytes(raw.as_bytes(), &mut out)?;
+    expander.flush(&mut out)?;
+    let mut text = String::from_utf8(out).map_err(|_| render_diag::expand_not_utf8())?;
     if text.ends_with('\n') {
         text.pop();
     }
@@ -141,7 +130,7 @@ pub(crate) fn render_fragment(
 /// empty directory, which banners render as no footer. Fails closed
 /// when the template escapes the workspace root.
 #[oxdock_func(pure, returns = TypeTag::String)]
-fn template_dir(wsroot: String, abspath: String) -> Result<Value> {
+fn template_dir(wsroot: String, abspath: String) -> DiagnosticResult<Value> {
     // Native separators first: Windows hands this function backslash
     // paths, and every operation below assumes forward slashes.
     let root = oxdock_fs::to_forward_slashes(&wsroot);
@@ -149,7 +138,7 @@ fn template_dir(wsroot: String, abspath: String) -> Result<Value> {
     let abs = oxdock_fs::to_forward_slashes(&abspath);
     let rest = abs
         .strip_prefix(&format!("{root}/"))
-        .with_context(|| format!("template escapes workspace root: {abspath:?}"))?;
+        .ok_or_else(|| render_diag::template_escapes_root(&abspath))?;
     let parent = rest.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
     Ok(Value::string(parent.to_string()))
 }
@@ -173,6 +162,7 @@ pub fn module<P: ProcessManager>() -> HostModule<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::bail;
     use std::collections::BTreeMap;
     use std::sync::Arc;
 

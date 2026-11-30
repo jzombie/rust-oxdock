@@ -6,8 +6,8 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::Result;
 use oxdock_core::{HostModule, OxDockFn, TypeTag, Value};
+use oxdock_diagnostics::DiagnosticResult;
 use oxdock_func_macro::oxdock_func;
 use oxdock_process::ProcessManager;
 
@@ -27,7 +27,7 @@ fn map_to_md_table(
     /// Record data: a MAP renders one row, a LIST of MAPs renders one row per entry with union columns.
     #[union(Map<Any>, List<Map<Any>>)]
     map: Value,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let table = crate::markdown::map_to_table(&map)?;
     Ok(Value::string(table))
 }
@@ -64,7 +64,7 @@ fn toc(
         "delimiter?: STRING =  | "
     )]
     options: BTreeMap<String, Value>,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let resolved = crate::markdown::resolve_toc_options(&options)?;
     let rendered = crate::markdown::generate_toc(&md, &resolved)?;
     Ok(Value::string(rendered))
@@ -88,7 +88,7 @@ fn toc(
 fn parse(
     /// Markdown document to scan for headings.
     md: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let headings = crate::markdown::extract_headings(&md, 1, 6);
     let items = headings
         .into_iter()
@@ -128,7 +128,7 @@ fn section(
     md: String,
     /// Heading text prefix selecting the section (e.g. `[0.24.0-alpha]`).
     needle: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let body = crate::markdown::extract_section(&md, &needle)?;
     Ok(Value::string(body))
 }

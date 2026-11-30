@@ -1,18 +1,24 @@
-use anyhow::{Context, Result};
+use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{GuardedPath, PathResolver};
 
 use super::io::read_text;
+use crate::diagnostics as render_diag;
 
 /// Workspace member list from the root manifest.
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-pub fn workspace_members(root: &GuardedPath, resolver: &PathResolver) -> Result<Vec<String>> {
+pub fn workspace_members(
+    root: &GuardedPath,
+    resolver: &PathResolver,
+) -> DiagnosticResult<Vec<String>> {
     let text = read_text(resolver, root, "Cargo.toml")?;
-    let doc: toml_edit::DocumentMut = text.parse().context("parse Cargo.toml")?;
+    let doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|err| render_diag::manifest_parse_failed(&err))?;
     let members = doc
         .get("workspace")
         .and_then(|w| w.get("members"))
         .and_then(|m| m.as_array())
-        .context("workspace.members not found or not an array")?;
+        .ok_or_else(render_diag::cargo_members_missing)?;
     Ok(members
         .iter()
         .filter_map(|v| v.as_str().map(String::from))
@@ -39,48 +45,49 @@ pub struct WorkspacePackage {
 /// parts. Strict: given plus family names and an email are all required,
 /// so a malformed entry fails naming the fix instead of rendering a
 /// half empty citation file.
-fn split_citation_author(raw: &str) -> Result<(String, String, String)> {
-    let (name, email) = raw.rsplit_once('<').ok_or_else(|| {
-        anyhow::anyhow!("workspace.package.authors entry {raw:?} needs an `<email>` suffix")
-    })?;
-    let email = email.strip_suffix('>').ok_or_else(|| {
-        anyhow::anyhow!(
-            "workspace.package.authors entry {raw:?} needs a closing `>` after the email"
-        )
-    })?;
+fn split_citation_author(raw: &str) -> DiagnosticResult<(String, String, String)> {
+    let (name, email) = raw
+        .rsplit_once('<')
+        .ok_or_else(|| render_diag::cargo_author_no_email_suffix(raw))?;
+    let email = email
+        .strip_suffix('>')
+        .ok_or_else(|| render_diag::cargo_author_no_email_close(raw))?;
     let email = email.trim().to_string();
     if email.is_empty() {
-        anyhow::bail!("workspace.package.authors entry {raw:?} has an empty email");
+        return Err(render_diag::cargo_author_empty_email(raw));
     }
     let mut words: Vec<&str> = name.split_whitespace().collect();
     let Some(family) = words.pop() else {
-        anyhow::bail!("workspace.package.authors entry {raw:?} has no display name");
+        return Err(render_diag::cargo_author_entry_no_display_name(raw));
     };
     if words.is_empty() {
-        anyhow::bail!(
-            "workspace.package.authors entry {raw:?} needs given plus family names (`Given Family <email>`)",
-        );
+        return Err(render_diag::cargo_author_needs_given_family(raw));
     }
     Ok((words.join(" "), family.to_string(), email))
 }
 
 /// Read workspace citation metadata from `Cargo.toml`.
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-pub fn workspace_package(root: &GuardedPath, resolver: &PathResolver) -> Result<WorkspacePackage> {
+pub fn workspace_package(
+    root: &GuardedPath,
+    resolver: &PathResolver,
+) -> DiagnosticResult<WorkspacePackage> {
     let text = read_text(resolver, root, "Cargo.toml")?;
-    let doc: toml_edit::DocumentMut = text.parse().context("parse Cargo.toml")?;
+    let doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|err| render_diag::manifest_parse_failed(&err))?;
     let package = doc
         .get("workspace")
         .and_then(|workspace| workspace.get("package"))
-        .context("workspace.package not found in Cargo.toml")?;
+        .ok_or_else(render_diag::cargo_package_missing)?;
     let authors = package
         .get("authors")
         .and_then(|value| value.as_array())
-        .context("workspace.package.authors not found in Cargo.toml")?;
+        .ok_or_else(render_diag::cargo_authors_missing)?;
     let raw_author = authors
         .iter()
         .find_map(|value| value.as_str())
-        .context("workspace.package.authors is empty in Cargo.toml")?;
+        .ok_or_else(render_diag::cargo_authors_empty)?;
     let author = raw_author
         .split('<')
         .next()
@@ -88,17 +95,17 @@ pub fn workspace_package(root: &GuardedPath, resolver: &PathResolver) -> Result<
         .trim()
         .to_string();
     if author.is_empty() {
-        anyhow::bail!("workspace.package.authors has no display name in Cargo.toml");
+        return Err(render_diag::cargo_author_display_missing());
     }
     let license = package
         .get("license")
         .and_then(|value| value.as_str())
-        .context("workspace.package.license not found in Cargo.toml")?
+        .ok_or_else(render_diag::cargo_license_missing)?
         .to_string();
     let repository = package
         .get("repository")
         .and_then(|value| value.as_str())
-        .context("workspace.package.repository not found in Cargo.toml")?
+        .ok_or_else(render_diag::cargo_repository_missing)?
         .to_string();
     let (author_given, author_family, author_email) = split_citation_author(raw_author)?;
     Ok(WorkspacePackage {
@@ -120,14 +127,16 @@ pub fn cargo_package(
     root: &GuardedPath,
     resolver: &PathResolver,
     member: &str,
-) -> Result<Option<(String, String)>> {
+) -> DiagnosticResult<Option<(String, String)>> {
     let rel = format!("{member}/Cargo.toml");
     let path = root.join(&rel)?;
     if resolver.entry_kind(&path).is_err() {
         return Ok(None);
     }
     let text = read_text(resolver, root, &rel)?;
-    let doc: toml_edit::DocumentMut = text.parse().context("parse Cargo.toml")?;
+    let doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|err| render_diag::manifest_parse_failed(&err))?;
     let Some(name) = doc
         .get("package")
         .and_then(|p| p.get("name"))

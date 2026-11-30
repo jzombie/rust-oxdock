@@ -22,7 +22,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use oxdock_diagnostics::DiagnosticResult;
 
 use crate::diagnostics as net_diag;
 
@@ -110,7 +110,7 @@ fn net_listen<P: ProcessManager>(
     /// Reserved for future socket settings; must be an empty MAP today.
     #[options()]
     options: BTreeMap<String, Value>,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let _ = cx;
     let registry = cx
         .module_state::<EndpointRegistry>(MOD_NET)
@@ -120,9 +120,7 @@ fn net_listen<P: ProcessManager>(
     // every passed key before the body runs.
     let _ = options;
     if bind.contains('/') {
-        return Err(anyhow::Error::new(net_diag::listen_protocol_qualified(
-            &bind,
-        )));
+        return Err(net_diag::listen_protocol_qualified(&bind));
     }
     let endpoint = parse_virtual_endpoint(&bind, FUNC_NET_LISTEN)?;
     let key = EndpointKey::tcp(endpoint);
@@ -139,7 +137,7 @@ fn net_listen<P: ProcessManager>(
             // on its own clone so close never races an in-flight accept.
             let owned = listener
                 .try_clone()
-                .map_err(|err| anyhow::Error::new(net_diag::listen_clone_failed(&err)))?;
+                .map_err(|err| net_diag::listen_clone_failed(&err))?;
             Arc::new(ListenerState::new_tcp(
                 id,
                 Arc::clone(&registry),
@@ -234,9 +232,9 @@ fn net_accept<P: ProcessManager>(
     /// Optional `no_half_close` setting.
     #[options("no_half_close?: BOOL")]
     options: BTreeMap<String, Value>,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     if !cx.is_async_task() {
-        return Err(anyhow::Error::new(net_diag::accept_requires_async()));
+        return Err(net_diag::accept_requires_async());
     }
     let state = Arc::clone(listener.state());
     let map = &options;
@@ -256,10 +254,10 @@ fn net_accept<P: ProcessManager>(
         // with no client in flight, then report the close.
         loop {
             if cx.is_cancelled() {
-                return Err(anyhow::Error::new(net_diag::accept_interrupted()));
+                return Err(net_diag::accept_interrupted());
             }
             if state.is_shutdown() {
-                return Err(anyhow::Error::new(net_diag::accept_listener_closed()));
+                return Err(net_diag::accept_listener_closed());
             }
             std::thread::sleep(accept_tick());
         }
@@ -269,10 +267,10 @@ fn net_accept<P: ProcessManager>(
         // like the TCP accept loop so cancel and close win promptly.
         let pair = loop {
             if cx.is_cancelled() {
-                return Err(anyhow::Error::new(net_diag::accept_interrupted()));
+                return Err(net_diag::accept_interrupted());
             }
             if state.is_shutdown() {
-                return Err(anyhow::Error::new(net_diag::accept_listener_closed()));
+                return Err(net_diag::accept_listener_closed());
             }
             if let Some(pair) = state.registry().dequeue_memory_session(state.endpoint()) {
                 break pair;
@@ -295,17 +293,17 @@ fn net_accept<P: ProcessManager>(
         return Ok(Value::map(out));
     }
     let Some(listener) = state.try_clone_listener() else {
-        return Err(anyhow::Error::new(net_diag::accept_listener_closed()));
+        return Err(net_diag::accept_listener_closed());
     };
     listener
         .set_nonblocking(true)
-        .map_err(|err| anyhow::Error::new(net_diag::accept_configure_listener_failed(&err)))?;
+        .map_err(|err| net_diag::accept_configure_listener_failed(&err))?;
     let stream = loop {
         if cx.is_cancelled() {
-            return Err(anyhow::Error::new(net_diag::accept_interrupted()));
+            return Err(net_diag::accept_interrupted());
         }
         if state.is_shutdown() {
-            return Err(anyhow::Error::new(net_diag::accept_listener_closed()));
+            return Err(net_diag::accept_listener_closed());
         }
         match listener.accept() {
             Ok((stream, _)) => break stream,
@@ -313,13 +311,13 @@ fn net_accept<P: ProcessManager>(
                 std::thread::sleep(accept_tick());
             }
             Err(err) => {
-                return Err(anyhow::Error::new(net_diag::accept_failed(&err)));
+                return Err(net_diag::accept_failed(&err));
             }
         }
     };
     stream
         .set_nonblocking(false)
-        .map_err(|err| anyhow::Error::new(net_diag::accept_configure_stream_failed(&err)))?;
+        .map_err(|err| net_diag::accept_configure_stream_failed(&err))?;
     pump_stream(
         cx,
         FUNC_NET_ACCEPT,
@@ -346,7 +344,10 @@ fn net_accept<P: ProcessManager>(
     ASSERT_EQ $ok true
     "###
 )]
-fn net_close<P: ProcessManager>(cx: &mut StepCtx<P>, listener: NetListenerTag) -> Result<Value> {
+fn net_close<P: ProcessManager>(
+    cx: &mut StepCtx<P>,
+    listener: NetListenerTag,
+) -> DiagnosticResult<Value> {
     let _ = cx;
     let state = Arc::clone(listener.state());
     state.request_shutdown();
@@ -406,9 +407,9 @@ fn net_connect<P: ProcessManager>(
     /// Optional `timeout` and `no_half_close` settings.
     #[options("timeout?: DURATION|STRING = 10s", "no_half_close?: BOOL")]
     options: BTreeMap<String, Value>,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     if !cx.is_async_task() {
-        return Err(anyhow::Error::new(net_diag::connect_requires_async()));
+        return Err(net_diag::connect_requires_async());
     }
     // Module-shared endpoint registry: stashed at registration, so
     // this entry stays declarative with no captured closure.
@@ -431,12 +432,7 @@ fn net_connect<P: ProcessManager>(
                 .as_str()
                 .expect("check_options verified DURATION|STRING");
             timeout = oxdock_parser::command::parse_duration(text).map_err(|reason| {
-                anyhow::Error::new(net_diag::timeout_option_invalid(
-                    FUNC_NET_CONNECT,
-                    OPT_TIMEOUT,
-                    text,
-                    reason,
-                ))
+                net_diag::timeout_option_invalid(FUNC_NET_CONNECT, OPT_TIMEOUT, text, reason)
             })?;
         }
     }
@@ -446,7 +442,7 @@ fn net_connect<P: ProcessManager>(
     // Sandbox gate first: offline runs open no OS sockets, so even a
     // literal dial must fail before parsing, DNS, or connect.
     if registry.is_offline() {
-        return Err(anyhow::Error::new(net_diag::connect_offline()));
+        return Err(net_diag::connect_offline());
     }
     // Strictly symbolic: every target is a service name resolved through
     // runner mappings (or memory rendezvous). Physical `host:port` shapes
@@ -485,9 +481,9 @@ fn dial_tcp<P: ProcessManager>(
     out_pipe: &Value,
     timeout: Duration,
     half_close: bool,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|err| anyhow::Error::new(net_diag::connect_dial_failed(target, &err)))?;
+        .map_err(|err| net_diag::connect_dial_failed(target, &err))?;
     pump_stream(cx, FUNC_NET_CONNECT, in_pipe, out_pipe, stream, half_close)?;
     let mut out = BTreeMap::new();
     out.insert(FIELD_CLOSED.to_string(), Value::bool(true));
@@ -501,7 +497,7 @@ fn connect_virtual<P: ProcessManager>(
     params: &ConnectParams<'_, P>,
     key: &EndpointKey,
     target: &str,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     match resolve_service_target(
         params.registry,
         key,
@@ -538,7 +534,7 @@ fn connect_memory<P: ProcessManager>(
     in_pipe: &Value,
     out_pipe: &Value,
     half_close: bool,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let pair = MemoryPipePair::fresh();
     registry.enqueue_memory_session(key, pair.clone())?;
     // CONNECT side: script-in flows to client_to_server, server_to_client
@@ -670,7 +666,7 @@ fn net_port<P: ProcessManager>(
     cx: &mut StepCtx<P>,
     /// Service name, optionally protocol-qualified; socketless targets bail.
     target: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let registry = cx
         .module_state::<EndpointRegistry>(MOD_NET)
         .expect("NET module registers its endpoint registry as module state");
@@ -700,7 +696,7 @@ fn net_addr<P: ProcessManager>(
     cx: &mut StepCtx<P>,
     /// Service name, optionally protocol-qualified; socketless targets bail.
     target: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let registry = cx
         .module_state::<EndpointRegistry>(MOD_NET)
         .expect("NET module registers its endpoint registry as module state");
@@ -762,7 +758,7 @@ fn net_fetch<P: ProcessManager>(
     )]
     #[optional]
     options: BTreeMap<String, Value>,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let _ = cx;
     let options_map = &options;
     let mut headers = Vec::new();
@@ -789,12 +785,7 @@ fn net_fetch<P: ProcessManager>(
                 .as_str()
                 .expect("check_options verified DURATION|STRING");
             timeout = oxdock_parser::command::parse_duration(text).map_err(|reason| {
-                anyhow::Error::new(net_diag::timeout_option_invalid(
-                    "NET_FETCH",
-                    OPT_TIMEOUT,
-                    text,
-                    reason,
-                ))
+                net_diag::timeout_option_invalid("NET_FETCH", OPT_TIMEOUT, text, reason)
             })?;
         }
     }
@@ -802,10 +793,7 @@ fn net_fetch<P: ProcessManager>(
     if let Some(value) = options_map.get(OPT_MAX_BODY_BYTES) {
         let n = value.as_i64().expect("check_options verified INT");
         if n < 0 {
-            return Err(anyhow::Error::new(net_diag::fetch_option_negative(
-                OPT_MAX_BODY_BYTES,
-                n,
-            )));
+            return Err(net_diag::fetch_option_negative(OPT_MAX_BODY_BYTES, n));
         }
         max_body_bytes = n as u64;
     }
@@ -813,19 +801,12 @@ fn net_fetch<P: ProcessManager>(
     if let Some(value) = options_map.get(OPT_MAX_REDIRECTS) {
         let n = value.as_i64().expect("check_options verified INT");
         if n < 0 {
-            return Err(anyhow::Error::new(net_diag::fetch_option_negative(
-                OPT_MAX_REDIRECTS,
-                n,
-            )));
+            return Err(net_diag::fetch_option_negative(OPT_MAX_REDIRECTS, n));
         }
         max_redirects = n as u64;
     }
-    let max_redirects = u32::try_from(max_redirects).map_err(|_| {
-        anyhow::Error::new(net_diag::fetch_option_exceeds_u32(
-            OPT_MAX_REDIRECTS,
-            max_redirects,
-        ))
-    })?;
+    let max_redirects = u32::try_from(max_redirects)
+        .map_err(|_| net_diag::fetch_option_exceeds_u32(OPT_MAX_REDIRECTS, max_redirects))?;
     let body = fetch_text_with_options(
         &url,
         &FetchOptions {

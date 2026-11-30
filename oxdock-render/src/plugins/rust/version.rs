@@ -1,10 +1,11 @@
 //! Render version resolution: explicit environment wins, otherwise the
 //! workspace manifest.
 
-use anyhow::{Context, Result};
+use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{GuardedPath, PathResolver};
 
 use super::io::read_text;
+use crate::diagnostics as render_diag;
 
 /// Resolve a version string: explicit env wins, otherwise fall
 /// back to the workspace manifest. The source is always logged so the
@@ -15,7 +16,7 @@ pub fn crate_version_with_env(
     root: &GuardedPath,
     resolver: &PathResolver,
     env_version: Option<String>,
-) -> Result<String> {
+) -> DiagnosticResult<String> {
     if let Some(value) = env_version
         && !value.is_empty()
     {
@@ -23,13 +24,15 @@ pub fn crate_version_with_env(
         return Ok(value);
     }
     let text = read_text(resolver, root, "Cargo.toml")?;
-    let doc: toml_edit::DocumentMut = text.parse().context("parse Cargo.toml")?;
+    let doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|err| render_diag::manifest_parse_failed(&err))?;
     let version = doc
         .get("workspace")
         .and_then(|w| w.get("package"))
         .and_then(|p| p.get("version"))
         .and_then(|v| v.as_str())
-        .context("workspace.package.version not found in Cargo.toml")?;
+        .ok_or_else(render_diag::version_missing)?;
     eprintln!("CRATE_VERSION unset; using workspace version {version}");
     Ok(version.to_string())
 }

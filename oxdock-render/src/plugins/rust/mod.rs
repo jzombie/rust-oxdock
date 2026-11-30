@@ -13,13 +13,17 @@ mod version;
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result};
 use oxdock_core::{Field, HostModule, OxDockFn, StepCtx, TypeTag, Value};
+use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{GuardedPath, PathResolver};
 use oxdock_func_macro::oxdock_func;
 use oxdock_process::ProcessManager;
 
-fn docs_resolver(cx: &StepCtx<impl ProcessManager>) -> Result<(GuardedPath, PathResolver)> {
+use crate::diagnostics as render_diag;
+
+fn docs_resolver(
+    cx: &StepCtx<impl ProcessManager>,
+) -> DiagnosticResult<(GuardedPath, PathResolver)> {
     // Pipelines read run-level manifests, so resolve against the run
     // root itself: entry scope and hook scope agree, while bare
     // relative paths still follow the calling module's directory.
@@ -30,7 +34,7 @@ fn docs_resolver(cx: &StepCtx<impl ProcessManager>) -> Result<(GuardedPath, Path
 
 /// List workspace member paths from the root Cargo.toml.
 #[oxdock_func(returns = TypeTag::List)]
-fn workspace_members<P: ProcessManager>(cx: &mut StepCtx<P>) -> Result<Value> {
+fn workspace_members<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
     let (root, resolver) = docs_resolver(cx)?;
     let members = cargo::workspace_members(&root, &resolver)?;
     Ok(Value::list(
@@ -41,7 +45,7 @@ fn workspace_members<P: ProcessManager>(cx: &mut StepCtx<P>) -> Result<Value> {
 /// Resolve the render version: script-visible `CRATE_VERSION` wins,
 /// otherwise fall back to the workspace manifest.
 #[oxdock_func(returns = TypeTag::String)]
-fn workspace_version<P: ProcessManager>(cx: &mut StepCtx<P>) -> Result<Value> {
+fn workspace_version<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
     let (root, resolver) = docs_resolver(cx)?;
     let version = version::crate_version_with_env(&root, &resolver, cx.get_env("CRATE_VERSION"))?;
     Ok(Value::string(version))
@@ -101,7 +105,7 @@ fn workspace_version<P: ProcessManager>(cx: &mut StepCtx<P>) -> Result<Value> {
 
         alias: None,},
 ])))]
-fn workspace_package<P: ProcessManager>(cx: &mut StepCtx<P>) -> Result<Value> {
+fn workspace_package<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
     let (root, resolver) = docs_resolver(cx)?;
     let package = cargo::workspace_package(&root, &resolver)?;
     let mut entries = BTreeMap::new();
@@ -147,7 +151,7 @@ fn workspace_package<P: ProcessManager>(cx: &mut StepCtx<P>) -> Result<Value> {
 fn cargo_package<P: ProcessManager>(
     cx: &mut StepCtx<P>,
     #[union(String, Path)] member: Value,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let text = match member.as_str() {
         Some(s) => s.to_string(),
         None => member
@@ -176,7 +180,7 @@ fn package_values_json(
     pkg: BTreeMap<String, Value>,
     /// Committed values file; open: extra keys pass through untouched.
     existing: BTreeMap<String, Value>,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     // The `#[record]` extractor verified the closed shape above, so
     // the reads below narrow infallibly after.
     let name = pkg
@@ -201,9 +205,13 @@ fn package_values_json(
         if idx > 0 {
             out.push_str(", ");
         }
-        out.push_str(&serde_json::to_string(key).context("encode values")?);
+        out.push_str(
+            &serde_json::to_string(key).map_err(|err| render_diag::values_encode_failed(&err))?,
+        );
         out.push_str(": ");
-        out.push_str(&serde_json::to_string(value).context("encode values")?);
+        out.push_str(
+            &serde_json::to_string(value).map_err(|err| render_diag::values_encode_failed(&err))?,
+        );
     }
     out.push_str("}\n");
     Ok(Value::string(out))

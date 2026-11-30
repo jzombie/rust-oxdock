@@ -13,10 +13,12 @@
 //! Registered only by `crate::run`; reusable by any pipeline that
 //! generates commented files, registered by no other surface.
 
-use anyhow::{Context, Result};
 use oxdock_core::{HostModule, OxDockFn, TypeTag, Value};
+use oxdock_diagnostics::DiagnosticResult;
 use oxdock_func_macro::oxdock_func;
 use oxdock_process::ProcessManager;
+
+use crate::diagnostics as render_diag;
 
 /// Fill width after `marker + " "`: every ruled line totals 71
 /// columns under `#`. Widths count Unicode scalars, never UTF-8
@@ -27,38 +29,34 @@ fn has_line_break(s: &str) -> bool {
     s.contains(['\n', '\r'])
 }
 
-fn check_marker(marker: &str) -> Result<()> {
-    anyhow::ensure!(
-        !marker.is_empty() && !marker.chars().any(char::is_whitespace),
-        "marker must be one non-blank token, got {marker:?}"
-    );
+fn check_marker(marker: &str) -> DiagnosticResult<()> {
+    if marker.is_empty() || marker.chars().any(char::is_whitespace) {
+        return Err(render_diag::comment_marker_invalid(marker));
+    }
     Ok(())
 }
 
-fn rule_line(marker: &str, fill: char) -> Result<String> {
+fn rule_line(marker: &str, fill: char) -> DiagnosticResult<String> {
     check_marker(marker)?;
     Ok(format!("{marker} {}", fill.to_string().repeat(FILL)))
 }
 
-fn section_text(title: &str, body: &str, marker: &str, indent: &str) -> Result<String> {
+fn section_text(title: &str, body: &str, marker: &str, indent: &str) -> DiagnosticResult<String> {
     check_marker(marker)?;
-    anyhow::ensure!(
-        !title.is_empty() && !has_line_break(title),
-        "section title must be one non-empty line, got {title:?}"
-    );
-    anyhow::ensure!(
-        indent.chars().all(|c| c == ' ' || c == '\t'),
-        "section indent must be whitespace only, got {indent:?}"
-    );
+    if title.is_empty() || has_line_break(title) {
+        return Err(render_diag::comment_section_title_invalid(title));
+    }
+    if !indent.chars().all(|c| c == ' ' || c == '\t') {
+        return Err(render_diag::comment_section_indent_invalid(indent));
+    }
     let head = format!("{marker} ---- {title} ");
     let total = marker.chars().count() + 1 + FILL;
     let rest = total
         .checked_sub(head.chars().count())
-        .with_context(|| format!("section title too long: {title:?}"))?;
-    anyhow::ensure!(
-        rest >= 2,
-        "section title leaves no trailing rule: {title:?}"
-    );
+        .ok_or_else(|| render_diag::comment_section_title_too_long(title))?;
+    if rest < 2 {
+        return Err(render_diag::comment_section_no_trailing_rule(title));
+    }
     let mut out = vec![format!("{head}{}", "-".repeat(rest))];
     // The divider rides the template's own line indentation; every
     // body line below carries the caller-passed indent explicitly, so
@@ -66,10 +64,9 @@ fn section_text(title: &str, body: &str, marker: &str, indent: &str) -> Result<S
     // means divider only; whitespace-only lines render bare.
     if !body.trim().is_empty() {
         for line in body.split('\n') {
-            anyhow::ensure!(
-                !line.contains('\r'),
-                "section body lines must not carry carriage returns, got {line:?}"
-            );
+            if line.contains('\r') {
+                return Err(render_diag::comment_section_body_carriage_return(line));
+            }
             if line.trim().is_empty() {
                 out.push(format!("{indent}{marker}"));
             } else {
@@ -80,28 +77,29 @@ fn section_text(title: &str, body: &str, marker: &str, indent: &str) -> Result<S
     Ok(out.join("\n"))
 }
 
-fn banner_text(title: &str, body: &str, marker: &str, template_dir: &str) -> Result<String> {
+fn banner_text(
+    title: &str,
+    body: &str,
+    marker: &str,
+    template_dir: &str,
+) -> DiagnosticResult<String> {
     check_marker(marker)?;
-    anyhow::ensure!(
-        !title.is_empty() && !has_line_break(title),
-        "banner title must be one non-empty line, got {title:?}"
-    );
-    anyhow::ensure!(
-        !has_line_break(template_dir),
-        "banner template dir must be one line, got {template_dir:?}"
-    );
+    if title.is_empty() || has_line_break(title) {
+        return Err(render_diag::comment_banner_title_invalid(title));
+    }
+    if has_line_break(template_dir) {
+        return Err(render_diag::comment_banner_dir_invalid(template_dir));
+    }
     let title_line = format!("{marker} {title}");
-    anyhow::ensure!(
-        title_line.chars().count() <= marker.chars().count() + 1 + FILL,
-        "banner title too long: {title:?}"
-    );
+    if title_line.chars().count() > marker.chars().count() + 1 + FILL {
+        return Err(render_diag::comment_banner_title_too_long(title));
+    }
     let mut out = vec![rule_line(marker, '=')?, title_line, marker.to_string()];
     if !body.is_empty() {
         for line in body.split('\n') {
-            anyhow::ensure!(
-                !line.contains('\r'),
-                "banner body lines must not carry carriage returns, got {line:?}"
-            );
+            if line.contains('\r') {
+                return Err(render_diag::comment_banner_body_carriage_return(line));
+            }
             if line.is_empty() {
                 out.push(marker.to_string());
             } else {
@@ -122,10 +120,8 @@ fn banner_text(title: &str, body: &str, marker: &str, template_dir: &str) -> Res
 
 /// One bare rule line: `{{ COMMENT::RULE("#") }}`.
 #[oxdock_func(pure, returns = TypeTag::String)]
-fn rule(marker: String) -> Result<Value> {
-    Ok(Value::string(
-        rule_line(&marker, '=').context("COMMENT::RULE")?,
-    ))
+fn rule(marker: String) -> DiagnosticResult<Value> {
+    Ok(Value::string(rule_line(&marker, '=')?))
 }
 
 /// One section divider with an optional body: `{{ COMMENT::SECTION("Release installs", """Body line.""", "#", "    ") }}`.
@@ -134,10 +130,10 @@ fn rule(marker: String) -> Result<Value> {
 /// explicitly (whitespace only), so the block stays aligned at any
 /// nesting depth. An empty body means divider only.
 #[oxdock_func(pure, returns = TypeTag::String)]
-fn section(title: String, body: String, marker: String, indent: String) -> Result<Value> {
-    Ok(Value::string(
-        section_text(&title, &body, &marker, &indent).context("COMMENT::SECTION")?,
-    ))
+fn section(title: String, body: String, marker: String, indent: String) -> DiagnosticResult<Value> {
+    Ok(Value::string(section_text(
+        &title, &body, &marker, &indent,
+    )?))
 }
 
 /// Full file banner for column zero: title, blank, body lines, an
@@ -147,10 +143,18 @@ fn section(title: String, body: String, marker: String, indent: String) -> Resul
 /// lines. Pass the footer directory as a bare `$template_dir`
 /// scope read (never a nested `{{ }}`): empty means no footer.
 #[oxdock_func(pure, returns = TypeTag::String)]
-fn banner(title: String, body: String, marker: String, template_dir: String) -> Result<Value> {
-    Ok(Value::string(
-        banner_text(&title, &body, &marker, &template_dir).context("COMMENT::BANNER")?,
-    ))
+fn banner(
+    title: String,
+    body: String,
+    marker: String,
+    template_dir: String,
+) -> DiagnosticResult<Value> {
+    Ok(Value::string(banner_text(
+        &title,
+        &body,
+        &marker,
+        &template_dir,
+    )?))
 }
 
 /// The internal `COMMENT` plugin for the render engine. Registered
