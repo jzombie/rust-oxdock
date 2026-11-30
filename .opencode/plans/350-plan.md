@@ -344,9 +344,19 @@ prior "permanent / accept-as-is / won't-fix" closes are revoked.
       (CLOSED 2026-11-29 as D2: ctors already typed-source
       `&Diagnostic`, call sites verbatim, zero adapters, see
       log; inners keep sourced `os_pipe_creation_failed`)
-- [ ] CLI help/version `bail!` (REOPENED: user-facing CLI
-      errors get keyed owners like every other CLI path;
-      `lib.rs` `usage()`/`version()` paths convert)
+- [x] CLI help/version `bail!` (CLOSED 2026-11-30 as
+      verify-and-close, zero code changes:
+      `Options::parse` `--help`/`-h` returns
+      `errors::help_requested()` (`cli.help_requested`,
+      full usage text byte for byte) and
+      `--version`/`-V`/`-v` returns
+      `errors::version_requested()` (`cli.version_requested`,
+      version line byte for byte); `run()` matches on
+      `err.key()`, never string comparison, printing the
+      message and exiting 0; production scan finds zero
+      `anyhow::anyhow!`/`bail!`/`Error::new`/`.context()`
+      across all CLI `src` files; tests pin both keys;
+      see log)
 - [ ] Out of scope, transport-only: test-only crates
       (test-harness / logic-tests / fixture / doc-tests) may
       hold flipped callees via `From`, but MUST NOT construct
@@ -3178,3 +3188,31 @@ Batches stay file-sized with the standard per-bulk gates.
   (13 + 68), `cargo clippy -p oxdock-ssh-plugin
   --all-targets` zero warnings, `rustfmt --edition 2024
   --check` clean on both touched files.
+
+- D CLI help/version verify-and-close (2026-11-30, closes
+  the D CLI help/version item with zero code changes).
+  Production was already keyed by the earlier CLI carrier
+  bulks: `Options::parse` maps `--help`/`-h` to
+  `Err(errors::help_requested())` (`lib.rs:555`) and
+  `--version`/`-V`/`-v` to `Err(errors::version_requested())`
+  (`lib.rs:558`); the ctors (`errors.rs:91,97`) build
+  keyed `Diagnostic`s (`cli.help_requested` carrying the
+  full usage text byte for byte, `cli.version_requested`
+  carrying `super::version()` byte for byte); `run()`
+  (`lib.rs:311,315`) matches on `err.key()`, prints the
+  message, and returns `Ok(())` (exit 0), never string
+  comparison and never exiting inside the parser (public
+  library API contract). Fresh production scan finds zero
+  `anyhow::anyhow!`/`bail!`/`Error::new`/`.context()` sites
+  across all five CLI `src` files; the lone `Error::new`
+  hit is `std::io::Error::new` inside `#[cfg(test)]`
+  (`errors.rs:792`, sanctioned test-only typed-source
+  fixture). Unit tests pin both keys (`lib.rs:1716,1734`).
+  Gates: `cargo test -p oxdock-cli` green (50 + 12) and
+  `--no-default-features` lean green (44 + 12);
+  `cargo clippy -p oxdock-cli --all-targets` zero warnings
+  default; lean reports one pre-existing
+  `unused dependency muxio-sync-rpc-server` warning
+  (unrelated to #350, no code touched this bulk, so no
+  new warnings); no touched source files so rustfmt has
+  nothing to check.
