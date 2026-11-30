@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [0.46.0-alpha] - TBD
+
+### Added
+
+- `oxdock-diagnostics::flatten_chain` promoted to the diagnostics leaf crate as the sanctioned primitive for rendering full error cause chains (the `{anyhow:#}`-equivalent that walks `Error::source` regardless of snapshot). `Diagnostic` gains snapshot provenance and native frame storage, and `ExitRequest` carries exit-code source chaining so exit codes survive `ASYNC` thread boundaries and the snapshot error builder.
+- Functional-macro migration design for emitting keyed `Diagnostic` construction and `DiagnosticResult` signatures from `#[oxdock_func]` codegen, with a body-first migration order so existing keyed constructors are consumed rather than replaced (design only; implementation pending).
+
+### Changed
+
+- Continue the #350 follow-up to #168: migrate core, parser, CLI, build, MCP, net/ssh/markdown plugins, pty, utils, fs, process, and embed error paths to keyed `Diagnostic` constructors and `DiagnosticResult` returns; `anyhow` survives only as a transparent transport type at foreign boundaries. `ForwardError` is redesigned to return `DiagnosticResult` directly. `#[oxdock_func]` bodies and the func-macro codegen still return `anyhow::Result` pending the macro migration, and `oxdock-process` remains in progress.
+- Exec handlers, ASYNC thread handles, remote execution, MCP session init/reload, the serve pipeline, and CLI startup/flag/shape/run/serve paths all flipped to `DiagnosticResult`.
+- Literal labels, keywords, module names, and workspace-root labels centralized as single-owner constants across crates; magic strings in `oxdock-core` (e.g. `IoStream::name`) purged.
+- Error rendering preserves full cause chains via native source chaining and `flatten_chain` instead of relying on `{:#}` formatting, which no longer flattens on `Diagnostic`.
+
+### Fixed
+
+- Windows absolute-path rejection test in `oxdock-core` now flattens the cause chain with `flatten_chain` instead of `format!("{err:#}")`, so the inner guard reason stays visible.
+- `oxdock-fs` Miri cfg gates on `lift_io_err`/`lift_io_ctx` and their imports.
+
+### Dependencies
+
+- Bump `curve25519-dalek` 5.0.0 -> 5.1.0 (RUSTSEC-2026-0620).
+
 ## [0.45.0-alpha] - 2026-11-26
 
 ### Added
