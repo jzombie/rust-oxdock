@@ -190,7 +190,7 @@ pub fn pack_from_anyhow(err: anyhow::Error) -> Diagnostic {
 /// `anyhow` payloads already hold keyed caller diagnostics) preserve
 /// keys instead of restating the downcast. Outer `.context(...)`
 /// frames above the keyed payload replay natively via
-/// `with_contexts` (mirroring `lift_dispatch_error`), so no chain
+/// `with_contexts` (native `?` propagation), so no chain
 /// text is lost at the flip boundary.
 pub fn from_anyhow(err: anyhow::Error) -> Diagnostic {
     if let Some(found) = err

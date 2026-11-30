@@ -685,13 +685,13 @@ impl MuxioSession {
         tar::unpack_from(stage, &mut |entry| match entry {
             tar::StreamedEntry::Dir { path, .. } => {
                 let host_rel = map_push_path(&request.push_decls, &path).ok_or_else(|| {
-                    anyhow::Error::new(net_diag::remote_undeclared_path(&request.target, &path))
+                    anyhow::Error::from(net_diag::remote_undeclared_path(&request.target, &path))
                 })?;
                 oxdock_core::apply_push_dir(fs, &root, &host_rel).map_err(anyhow::Error::from)
             }
             tar::StreamedEntry::File { path, reader, .. } => {
                 let host_rel = map_push_path(&request.push_decls, &path).ok_or_else(|| {
-                    anyhow::Error::new(net_diag::remote_undeclared_path(&request.target, &path))
+                    anyhow::Error::from(net_diag::remote_undeclared_path(&request.target, &path))
                 })?;
                 // Entry bytes stream straight into place: apply_push_file
                 // pumps O(chunk) itself, so no staging sits between the
@@ -701,7 +701,7 @@ impl MuxioSession {
             }
             tar::StreamedEntry::Symlink { path, target } => {
                 let host_rel = map_push_path(&request.push_decls, &path).ok_or_else(|| {
-                    anyhow::Error::new(net_diag::remote_undeclared_path(&request.target, &path))
+                    anyhow::Error::from(net_diag::remote_undeclared_path(&request.target, &path))
                 })?;
                 oxdock_core::apply_push_symlink(fs, &root, &host_rel, &target)
                     .map_err(anyhow::Error::from)

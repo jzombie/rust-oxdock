@@ -694,8 +694,8 @@ impl TaskEntry {
                 Err(err) => {
                     // Diagnostic-native completion: `try_wait` already
                     // returns the keyed payload, so no anyhow echo is
-                    // needed. `exit_code_of_diag` mirrors `exit_code_of`
-                    // over the same source walk, and `flatten_chain`
+                    // needed. `exit_code_of_diag` walks the `Diagnostic`
+                    // source chain for the code, and `flatten_chain`
                     // renders exactly what `{err:#}` printed for the
                     // single-wrap chain, keeping the stored text
                     // byte-identical.

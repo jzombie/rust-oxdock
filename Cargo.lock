@@ -1763,7 +1763,6 @@ dependencies = [
 name = "oxdock-macros"
 version = "0.46.0-alpha"
 dependencies = [
- "anyhow",
  "oxdock-build",
  "oxdock-core",
  "oxdock-embed",
@@ -1780,7 +1779,6 @@ dependencies = [
 name = "oxdock-markdown-plugin"
 version = "0.46.0-alpha"
 dependencies = [
- "anyhow",
  "indoc",
  "oxdock-core",
  "oxdock-diagnostics",
@@ -1897,7 +1895,6 @@ dependencies = [
 name = "oxdock-remote-proto"
 version = "0.46.0-alpha"
 dependencies = [
- "anyhow",
  "muxio-rpc-service",
  "oxdock-utils",
  "serde",

@@ -7,7 +7,7 @@
 //! pre-existing files load only with safe Unix permissions. Losers of a
 //! first-start race re-read briefly in case they caught a partial write.
 
-use oxdock_diagnostics::DiagnosticResult;
+use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 
 use crate::diagnostics as ssh_diag;
 use oxdock_core::StepCtx;
@@ -37,12 +37,7 @@ pub fn load_or_create_host_key<P: ProcessManager>(
             .map_err(ssh_diag::host_key_encode_failed)?;
         match resolver.write_private_file(&guarded, pem.as_bytes()) {
             Ok(()) => return Ok(Some(key)),
-            Err(err)
-                if is_io_kind(
-                    &anyhow::Error::from(err.clone()),
-                    std::io::ErrorKind::AlreadyExists,
-                ) =>
-            {
+            Err(err) if is_io_kind(&err, std::io::ErrorKind::AlreadyExists) => {
                 // Lost the first-start race: the winner creates the file
                 // empty (`create_new`) and fills it after, so a first
                 // read here can catch a partial PEM. Retry briefly; a
@@ -172,12 +167,20 @@ fn assert_safe_mode(
     Ok(())
 }
 
-/// True when any error in the chain is a std IO error of `kind` (survives
-/// anyhow context wrapping).
-fn is_io_kind(err: &anyhow::Error, kind: std::io::ErrorKind) -> bool {
-    err.chain().any(|cause| {
-        cause
+/// True when any error in the chain is a std IO error of `kind`.
+/// Walks `std::error::Error::source` links from the keyed payload,
+/// so context frames above a typed source stay visible natively.
+fn is_io_kind(err: &Diagnostic, kind: std::io::ErrorKind) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> =
+        Some(err as &(dyn std::error::Error + 'static));
+    while let Some(node) = current {
+        if node
             .downcast_ref::<std::io::Error>()
             .is_some_and(|io| io.kind() == kind)
-    })
+        {
+            return true;
+        }
+        current = node.source();
+    }
+    false
 }

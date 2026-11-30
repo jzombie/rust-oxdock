@@ -20,13 +20,15 @@ mock-process = []
 windows-sys = { workspace = true, features = ["Win32_Security", "Win32_System_JobObjects"] }
 
 [dependencies]
-anyhow.workspace = true
 indoc.workspace = true
 oxdock-diagnostics.workspace = true
 oxdock-fs.workspace = true
 oxdock-parser.workspace = true
 oxdock-pipe.workspace = true
 oxdock-sys-test-utils.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
 
 [lints]
 workspace = true

@@ -281,8 +281,7 @@ pub fn dir_entry_type_failed(reason: &std::io::Error) -> Diagnostic {
 
 /// Generic build-operation failure. Takes the underlying failure;
 /// the flattened chain lives here so call sites stay
-/// `format!`-free. Message is the reason verbatim
-/// (like `proc.run.synthetic_failed`).
+/// `format!`-free. Message is the reason verbatim.
 pub fn operation_failed(reason: &Diagnostic) -> Diagnostic {
     operation_failed_fallback(&flatten_chain(reason))
 }

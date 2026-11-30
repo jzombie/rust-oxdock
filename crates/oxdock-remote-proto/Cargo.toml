@@ -11,7 +11,6 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 muxio-rpc-service.workspace = true
 oxdock-utils.workspace = true
 serde.workspace = true

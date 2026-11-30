@@ -716,10 +716,9 @@ pub fn install_no_parent(dst: &GuardedPath) -> Diagnostic {
     )
 }
 
-/// Generic install failure. Takes the pre-rendered reason verbatim
-/// (like `proc.run.synthetic_failed`); kept for install-specific
-/// unkeyed fallout now that [`from_anyhow`] falls back to the
-/// generic [`operation_failed`].
+/// Generic install failure. Takes the pre-rendered reason verbatim;
+/// kept for install-specific unkeyed fallout now that [`from_anyhow`]
+/// falls back to the generic [`operation_failed`].
 pub fn install_failed(reason: &str) -> Diagnostic {
     Diagnostic::new(
         "fs.install.failed",
@@ -758,7 +757,7 @@ pub fn operation_failed(reason: &str) -> Diagnostic {
 /// for the fs-surface mapping so callers converting file-by-file
 /// preserve keys instead of restating the downcast. Outer
 /// `.context(...)` frames above the keyed payload replay natively
-/// via `with_contexts` (mirroring `lift_dispatch_error`), so no
+/// via `with_contexts` (native `?` propagation), so no
 /// chain text is lost at the flip boundary.
 pub fn from_anyhow(err: anyhow::Error) -> Diagnostic {
     if let Some(found) = err

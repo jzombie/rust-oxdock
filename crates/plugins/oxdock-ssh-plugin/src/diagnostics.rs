@@ -211,8 +211,8 @@ pub fn host_key_write_failed_fallback(reason_text: &str) -> Diagnostic {
 /// owner for the unkeyed-fallout mapping so genuinely foreign
 /// failures keep one keyed home instead of restating the
 /// downcast. Outer `.context(...)` frames above the keyed payload
-/// replay natively via `with_contexts` (mirroring
-/// `lift_dispatch_error`), so no chain text is lost at the flip
+/// replay natively via `with_contexts` (native `?`
+/// propagation), so no chain text is lost at the flip
 /// boundary.
 pub fn from_anyhow(err: anyhow::Error) -> Diagnostic {
     if let Some(found) = err

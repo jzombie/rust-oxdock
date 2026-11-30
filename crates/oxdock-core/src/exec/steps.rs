@@ -146,7 +146,7 @@ impl ThreadJoinHandle {
                 // Native `DiagnosticResult` thread boundary: the worker
                 // returns the keyed payload directly (frames already
                 // native via `step_error`), so no chain walk and no
-                // `exit_code_of` fallback.
+                // anyhow fallback: `exit_code_of_diag` reads the code.
                 // The code rides inside the chain (worker dispatch
                 // lifts every `ExitRequest` onto a keyed carrier);
                 // a bare exit without a diagnostic is impossible by
@@ -1723,7 +1723,7 @@ fn dispatch_flow_step<P: ProcessManager>(
 
 #[cfg(test)]
 mod thread_handle_tests {
-    use super::super::exit::{exit_code_of, exit_code_of_diag};
+    use super::super::exit::exit_code_of_diag;
     use super::*;
 
     fn bare_handle(
@@ -1775,8 +1775,6 @@ mod thread_handle_tests {
         handle.thread_error = Some(step_diag::eval_async_cancelled());
         handle.thread_exit_code = Some(7);
         let diag = handle.reemit_error();
-        let err = anyhow::Error::new(diag.clone());
-        assert_eq!(exit_code_of(&err), Some(7));
         assert_eq!(exit_code_of_diag(&diag), Some(7));
         assert_eq!(diag.key(), "dsl.eval.async_cancelled");
     }
@@ -1796,7 +1794,6 @@ mod thread_handle_tests {
         handle.thread_exit_code = Some(7);
         let diag = handle.reemit_error();
         let err = anyhow::Error::new(diag.clone());
-        assert_eq!(exit_code_of(&err), Some(7));
         assert_eq!(exit_code_of_diag(&diag), Some(7));
         assert_eq!(diag.key(), "dsl.eval.async_cancelled");
         let io = err
