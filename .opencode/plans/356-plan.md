@@ -6,12 +6,13 @@ Plan of record: `.opencode/plans/350-plan.md` (Sections C, D, G). Migration dire
 
 ## Remaining Work
 
-### 1. Section G — `#[oxdock_func]` macro migration (design approved; implementation pending)
-- **G0 — Codegen construction sites & prerequisites (zero body changes):**
+### 1. Section G — `#[oxdock_func]` macro migration (G0 complete; G1–G3 pending)
+- **G0 — Codegen construction sites & prerequisites (complete):**
   - Flip `crates/oxdock-core/src/exec/state.rs::const_mutation_error` from `anyhow::Error` to `Diagnostic` (via `eval_const_mutation` verbatim).
-  - Pin frozen-guard emission in `oxdock-func-macro` to unwrapped `return Err(::oxdock_core::const_mutation_error(...))` (rides `From` in G0–G1, native in G2).
+  - Pin frozen-guard emission in `oxdock-func-macro` to `return Err(::oxdock_core::const_mutation_error(...).into())`: `Into` resolves to `anyhow::Error` in G0–G1 via `From<Diagnostic>` and to `Diagnostic` in G2 via reflexive `From<T> for T`, so the site compiles without a second touch.
   - Replace all 11 `::anyhow::bail!` codegen sites in `crates/oxdock-func-macro/src/lib.rs` (9 extractor mismatches + 2 arity checks) with a new keyed `dsl.func.arg_*` family wrapped in `::anyhow::Error::from(...)` (byte-identical messages).
-  - Change generated call tails to `Ok(#ident(...)?)` so bodies can return either `anyhow::Result` or `DiagnosticResult` during G1.
+  - Change generated call tails to `Ok(#ident(...)?)` with `#[allow(clippy::needless_question_mark)]` so bodies can return either `anyhow::Result` or `DiagnosticResult` during G1.
+  - G0 log: `cargo check -p oxdock-core -p oxdock-func-macro` clean; `cargo check --workspace --all-targets` clean; `cargo test -p oxdock-core --lib` 433 passed; `cargo test -p oxdock-func-macro` 9 passed; `cargo clippy -p oxdock-core -p oxdock-func-macro --all-targets --all-features` zero warnings; `rustfmt --edition 2024` clean on touched files; `oxdock-func-macro` emits zero `::anyhow::bail!`.
 - **G1 — Body migration (~120 `#[oxdock_func]` functions, file-by-file):**
   - Flip decorated function signatures and bodies (`native.rs` ~80, `oxdock-ssh-plugin` 13, `oxdock-net-plugin` 9, `oxdock-markdown-plugin` 4, core misc + tests) to `DiagnosticResult<Value>`, consuming existing keyed constructors and lifts. Generated closure signatures remain `-> ::anyhow::Result<Value>`.
 - **G2 — Signature & dispatch flip:**

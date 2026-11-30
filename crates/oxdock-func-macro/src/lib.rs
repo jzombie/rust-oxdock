@@ -645,7 +645,8 @@ impl ParamKind {
                         "${} in {}()",
                         stringify!(#param),
                         #dsl_name,
-                    )));
+                    ))
+                    .into());
                 }
             }
         });
@@ -664,16 +665,17 @@ impl ParamKind {
                             .iter()
                             .map(|value| LitStr::new(value, proc_macro2::Span::call_site()))
                             .collect();
-                        let joined = values.join(", ");
                         quote! {
                             match s {
                                 #(#lits => {},)*
-                                _ => ::anyhow::bail!(
-                                    "{}() argument `${}` must be one of: {}, got {s:?}",
-                                    #dsl_name,
-                                    stringify!(#param),
-                                    #joined,
-                                ),
+                                _ => return Err(::anyhow::Error::from(
+                                    ::oxdock_core::exec::diagnostics::func_arg_must_be_one_of(
+                                        #dsl_name,
+                                        stringify!(#param),
+                                        &[#(#lits),*],
+                                        s,
+                                    ),
+                                )),
                             }
                         }
                     }
@@ -685,11 +687,12 @@ impl ParamKind {
                             #membership
                             s.to_string()
                         }
-                        None => ::anyhow::bail!(
-                            "{}() argument `${}` must be a STRING",
-                            #dsl_name,
-                            stringify!(#param),
-                        ),
+                        None => return Err(::anyhow::Error::from(
+                            ::oxdock_core::exec::diagnostics::func_arg_must_be_string(
+                                #dsl_name,
+                                stringify!(#param),
+                            ),
+                        )),
                     }
                 }
             }
@@ -723,11 +726,13 @@ impl ParamKind {
                         if __oxdock_f.is_finite() {
                             __oxdock_f
                         } else {
-                            ::anyhow::bail!(
-                                "{}() argument `${}` must be finite, found FLOAT ({__oxdock_f:?})",
-                                #dsl_name,
-                                stringify!(#param),
-                            )
+                            return Err(::anyhow::Error::from(
+                                ::oxdock_core::exec::diagnostics::func_arg_must_be_finite(
+                                    #dsl_name,
+                                    stringify!(#param),
+                                    __oxdock_f,
+                                ),
+                            ))
                         }
                     }
                 }
@@ -741,18 +746,22 @@ impl ParamKind {
                         match s.trim() {
                             "true" => true,
                             "false" => false,
-                            _ => ::anyhow::bail!(
-                                "{}() argument `${}` must be a Bool, found {s:?}",
-                                #dsl_name,
-                                stringify!(#param),
-                            ),
+                            _ => return Err(::anyhow::Error::from(
+                                ::oxdock_core::exec::diagnostics::func_arg_must_be_bool(
+                                    #dsl_name,
+                                    stringify!(#param),
+                                    s,
+                                ),
+                            )),
                         }
                     } else {
-                        ::anyhow::bail!(
-                            "{}() argument `${}` must be a Bool or String, found {__oxdock_v:?}",
-                            #dsl_name,
-                            stringify!(#param),
-                        )
+                        return Err(::anyhow::Error::from(
+                            ::oxdock_core::exec::diagnostics::func_arg_must_be_bool_or_string(
+                                #dsl_name,
+                                stringify!(#param),
+                                &__oxdock_v,
+                            ),
+                        ))
                     }
                 }
             },
@@ -843,12 +852,13 @@ impl ParamKind {
                     let __oxdock_v = __oxdock_values.next().expect("arity checked above");
                     match __oxdock_v.as_pipe_handle() {
                         Some(__oxdock_h) => __oxdock_h,
-                        None => ::anyhow::bail!(
-                            "{}() argument `${}` must be a PIPE, got {}",
-                            #dsl_name,
-                            stringify!(#param),
-                            __oxdock_v.type_name(),
-                        ),
+                        None => return Err(::anyhow::Error::from(
+                            ::oxdock_core::exec::diagnostics::func_arg_must_be_pipe(
+                                #dsl_name,
+                                stringify!(#param),
+                                __oxdock_v.type_name(),
+                            ),
+                        )),
                     }
                 }
             },
@@ -857,12 +867,13 @@ impl ParamKind {
                     let __oxdock_v = __oxdock_values.next().expect("arity checked above");
                     match __oxdock_v.as_semaphore() {
                         Some(__oxdock_h) => __oxdock_h,
-                        None => ::anyhow::bail!(
-                            "{}() argument `${}` must be a SEMAPHORE, got {}",
-                            #dsl_name,
-                            stringify!(#param),
-                            __oxdock_v.type_name(),
-                        ),
+                        None => return Err(::anyhow::Error::from(
+                            ::oxdock_core::exec::diagnostics::func_arg_must_be_semaphore(
+                                #dsl_name,
+                                stringify!(#param),
+                                __oxdock_v.type_name(),
+                            ),
+                        )),
                     }
                 }
             },
@@ -871,12 +882,13 @@ impl ParamKind {
                     let __oxdock_v = __oxdock_values.next().expect("arity checked above");
                     match __oxdock_v.as_handle() {
                         Some(__oxdock_h) => ::oxdock_parser::value::HandleValue(__oxdock_h),
-                        None => ::anyhow::bail!(
-                            "{}() argument `${}` must be a HANDLE, got {}",
-                            #dsl_name,
-                            stringify!(#param),
-                            __oxdock_v.type_name(),
-                        ),
+                        None => return Err(::anyhow::Error::from(
+                            ::oxdock_core::exec::diagnostics::func_arg_must_be_handle(
+                                #dsl_name,
+                                stringify!(#param),
+                                __oxdock_v.type_name(),
+                            ),
+                        )),
                     }
                 }
             },
@@ -887,13 +899,14 @@ impl ParamKind {
                         .read_heap::<#ty>(<#ty as ::oxdock_core::OxDockType>::descriptor())
                     {
                         Some(__oxdock_h) => __oxdock_h.clone(),
-                        None => ::anyhow::bail!(
-                            "{}() argument `${}` expects a {} value, got {}",
-                            #dsl_name,
-                            stringify!(#param),
-                            <#ty as ::oxdock_core::OxDockType>::descriptor().name,
-                            __oxdock_v.type_name(),
-                        ),
+                        None => return Err(::anyhow::Error::from(
+                            ::oxdock_core::exec::diagnostics::func_arg_expects_custom(
+                                #dsl_name,
+                                stringify!(#param),
+                                <#ty as ::oxdock_core::OxDockType>::descriptor().name,
+                                __oxdock_v.type_name(),
+                            ),
+                        )),
                     }
                 }
             },
@@ -1785,24 +1798,26 @@ fn expand_func(options: FuncOptions, func: ItemFn) -> syn::Result<TokenStream2> 
     let arity_check = if required == arity {
         quote! {
             if __oxdock_values.len() != #arity {
-                ::anyhow::bail!(
-                    "{}() expects {} argument(s), got {}",
-                    #dsl_name,
-                    #arity,
-                    __oxdock_values.len(),
-                );
+                return Err(::anyhow::Error::from(
+                    ::oxdock_core::exec::diagnostics::func_arg_arity_exact(
+                        #dsl_name,
+                        #arity,
+                        __oxdock_values.len(),
+                    ),
+                ));
             }
         }
     } else {
         quote! {
             if __oxdock_values.len() < #required || __oxdock_values.len() > #arity {
-                ::anyhow::bail!(
-                    "{}() expects {} to {} argument(s), got {}",
-                    #dsl_name,
-                    #required,
-                    #arity,
-                    __oxdock_values.len(),
-                );
+                return Err(::anyhow::Error::from(
+                    ::oxdock_core::exec::diagnostics::func_arg_arity_range(
+                        #dsl_name,
+                        #required,
+                        #arity,
+                        __oxdock_values.len(),
+                    ),
+                ));
             }
             // Only trailing options MAPs can be missing (expansion
             // enforced above), so every gap fills `{}` exactly.
@@ -1826,7 +1841,8 @@ fn expand_func(options: FuncOptions, func: ItemFn) -> syn::Result<TokenStream2> 
                 #arity_check
                 #values_iter
                 #(#unpacks)*
-                #ident(#cx, #(#param_names),*)
+                #[allow(clippy::needless_question_mark)]
+                Ok(#ident(#cx, #(#param_names),*)?)
             }
         },
         _ => quote! {
@@ -1835,7 +1851,8 @@ fn expand_func(options: FuncOptions, func: ItemFn) -> syn::Result<TokenStream2> 
                 #arity_check
                 #values_iter
                 #(#unpacks)*
-                #ident(#(#param_names),*)
+                #[allow(clippy::needless_question_mark)]
+                Ok(#ident(#(#param_names),*)?)
             }
         },
     };
@@ -1904,7 +1921,8 @@ fn expand_func(options: FuncOptions, func: ItemFn) -> syn::Result<TokenStream2> 
                             #arity_check
                             #values_iter
                             #(#unpacks)*
-                            #twin(#(#param_names),*)
+                            #[allow(clippy::needless_question_mark)]
+                            Ok(#twin(#(#param_names),*)?)
                         }
                     };
                     quote! {
