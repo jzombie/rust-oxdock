@@ -3562,3 +3562,21 @@ Batches stay file-sized with the standard per-bulk gates.
   all-ok, `cargo fmt --check` clean. Windows link
   (`aws-lc-sys` msvc cc) cannot run on macOS host;
   proof defers to CI.
+
+- PR-354 CI repair #2 (2026-11-30). Windows-only
+  `exec::tests::mock_fs_rejects_absolute_windows_paths`
+  failed: `format!("{err:#}")` no longer flattened the
+  cause chain after the `Diagnostic` migration
+  (`{:#}` == `{}` on `Diagnostic`, and `Display` omits
+  the source without a snapshot), so the inner
+  "escapes allowed root" text from
+  `guard_access_escapes` was invisible. Switched the
+  assertion to `oxdock_diagnostics::flatten_chain(&err)`,
+  the sanctioned chain-flattening primitive, so the
+  cause chain (outer `eval_workdir_failed` + inner
+  guard reason) is rendered and the pin holds.
+  Gates: `cargo test -p oxdock-core --lib` green (433),
+  `cargo check --target x86_64-pc-windows-gnu -p
+  oxdock-core --all-targets` clean (compiles the
+  `#[cfg(windows)]` test body), `cargo fmt --check`
+  clean.

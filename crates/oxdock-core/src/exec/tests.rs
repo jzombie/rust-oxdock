@@ -1734,7 +1734,7 @@ fn mock_fs_rejects_absolute_windows_paths() {
         false,
     )
     .unwrap_err();
-    let msg = format!("{err:#}");
+    let msg = oxdock_diagnostics::flatten_chain(&err);
     assert!(
         msg.contains("escapes allowed root"),
         "unexpected error for absolute Windows path: {msg}"
