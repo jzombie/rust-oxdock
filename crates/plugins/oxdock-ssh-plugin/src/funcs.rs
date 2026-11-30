@@ -99,19 +99,19 @@ fn dequeue_session<P: ProcessManager>(
         });
         let result = loop {
             if hub.is_cancelled() || cx.is_cancelled() {
-                break Err(anyhow::Error::new(ssh_diag::dequeue_task_cancelled(func)));
+                break Err(anyhow::Error::from(ssh_diag::dequeue_task_cancelled(func)));
             }
             match queue.try_pop() {
                 Dequeue::Session(session) => break Ok(session),
                 Dequeue::Shutdown => {
-                    break Err(anyhow::Error::new(ssh_diag::dequeue_server_closed(func)));
+                    break Err(anyhow::Error::from(ssh_diag::dequeue_server_closed(func)));
                 }
                 Dequeue::Empty | Dequeue::Cancelled => {}
             }
             match queue.wait_blocking(&hub) {
                 Dequeue::Session(session) => break Ok(session),
                 Dequeue::Shutdown => {
-                    break Err(anyhow::Error::new(ssh_diag::dequeue_server_closed(func)));
+                    break Err(anyhow::Error::from(ssh_diag::dequeue_server_closed(func)));
                 }
                 Dequeue::Cancelled | Dequeue::Empty => {}
             }
@@ -173,7 +173,7 @@ fn ssh_dequeue<P: ProcessManager>(
     server: SshServerTag,
 ) -> Result<Value> {
     if !cx.is_async_task() {
-        return Err(anyhow::Error::new(ssh_diag::dequeue_requires_async()));
+        return Err(anyhow::Error::from(ssh_diag::dequeue_requires_async()));
     }
     let state = Arc::clone(server.state());
     let session = dequeue_session(cx, state.queue(), "SSH_DEQUEUE")?;
@@ -237,14 +237,14 @@ fn ssh_serve<P: ProcessManager>(
         Some(value) => {
             let text = value.as_str().expect("check_options verified STRING");
             if text.trim().is_empty() {
-                return Err(anyhow::Error::new(ssh_diag::serve_option_empty(
+                return Err(anyhow::Error::from(ssh_diag::serve_option_empty(
                     FIELD_USERNAME,
                 )));
             }
             text.to_string()
         }
         None => {
-            return Err(anyhow::Error::new(ssh_diag::serve_option_required(
+            return Err(anyhow::Error::from(ssh_diag::serve_option_required(
                 FIELD_USERNAME,
             )));
         }
@@ -253,14 +253,14 @@ fn ssh_serve<P: ProcessManager>(
         Some(value) => {
             let text = value.as_str().expect("check_options verified STRING");
             if text.trim().is_empty() {
-                return Err(anyhow::Error::new(ssh_diag::serve_option_empty(
+                return Err(anyhow::Error::from(ssh_diag::serve_option_empty(
                     FIELD_PASSWORD,
                 )));
             }
             text.to_string()
         }
         None => {
-            return Err(anyhow::Error::new(ssh_diag::serve_option_required(
+            return Err(anyhow::Error::from(ssh_diag::serve_option_required(
                 FIELD_PASSWORD,
             )));
         }
@@ -438,7 +438,7 @@ fn ssh_accept<P: ProcessManager>(
     out_pipe: PipeHandle,
 ) -> Result<Value> {
     if !cx.is_async_task() {
-        return Err(anyhow::Error::new(ssh_diag::accept_requires_async()));
+        return Err(anyhow::Error::from(ssh_diag::accept_requires_async()));
     }
     let in_pipe = Value::pipe_handle(in_pipe);
     let out_pipe = Value::pipe_handle(out_pipe);
@@ -508,7 +508,7 @@ fn ssh_pump_channel<P: ProcessManager>(
     out_pipe: PipeHandle,
 ) -> Result<Value> {
     if !cx.is_async_task() {
-        return Err(anyhow::Error::new(ssh_diag::pump_channel_requires_async()));
+        return Err(anyhow::Error::from(ssh_diag::pump_channel_requires_async()));
     }
     let in_pipe = Value::pipe_handle(in_pipe);
     let out_pipe = Value::pipe_handle(out_pipe);
@@ -565,12 +565,12 @@ fn ssh_send_exit_status<P: ProcessManager>(
 ) -> Result<Value> {
     let _ = cx;
     if code < 0 {
-        return Err(anyhow::Error::new(ssh_diag::send_exit_status_negative(
+        return Err(anyhow::Error::from(ssh_diag::send_exit_status_negative(
             code,
         )));
     }
     let code = u32::try_from(code)
-        .map_err(|_| anyhow::Error::new(ssh_diag::send_exit_status_out_of_range(code)))?;
+        .map_err(|_| anyhow::Error::from(ssh_diag::send_exit_status_out_of_range(code)))?;
     session.send_exit_status(code)?;
     Ok(Value::bool(true))
 }
@@ -656,7 +656,7 @@ fn ssh_connect<P: ProcessManager>(
     out_pipe: PipeHandle,
 ) -> Result<Value> {
     if !cx.is_async_task() {
-        return Err(anyhow::Error::new(ssh_diag::connect_requires_async()));
+        return Err(anyhow::Error::from(ssh_diag::connect_requires_async()));
     }
     // Registry travels as module state.
     let registry = cx
@@ -665,10 +665,10 @@ fn ssh_connect<P: ProcessManager>(
     let in_pipe = Value::pipe_handle(in_pipe);
     let out_pipe = Value::pipe_handle(out_pipe);
     if registry.is_offline() {
-        return Err(anyhow::Error::new(ssh_diag::connect_offline()));
+        return Err(anyhow::Error::from(ssh_diag::connect_offline()));
     }
     if username.is_empty() {
-        return Err(anyhow::Error::new(ssh_diag::connect_username_empty()));
+        return Err(anyhow::Error::from(ssh_diag::connect_username_empty()));
     }
     // Symbolic only: physical shapes already failed in the parser.
     let endpoint = parse_virtual_endpoint(&target, FUNC_CONNECT)?;
@@ -849,7 +849,7 @@ fn ssh_pty_run<P: ProcessManager>(
     out_pipe: PipeHandle,
 ) -> Result<Value> {
     if !cx.is_async_task() {
-        return Err(anyhow::Error::new(ssh_diag::pty_run_requires_async()));
+        return Err(anyhow::Error::from(ssh_diag::pty_run_requires_async()));
     }
     let in_pipe = Value::pipe_handle(in_pipe);
     let out_pipe = Value::pipe_handle(out_pipe);
@@ -948,7 +948,7 @@ fn ssh_run<P: ProcessManager>(
     err_pipe: PipeHandle,
 ) -> Result<Value> {
     if !cx.is_async_task() {
-        return Err(anyhow::Error::new(ssh_diag::run_requires_async()));
+        return Err(anyhow::Error::from(ssh_diag::run_requires_async()));
     }
     let in_pipe = Value::pipe_handle(in_pipe);
     let out_pipe = Value::pipe_handle(out_pipe);
@@ -1051,16 +1051,16 @@ fn ssh_exec<P: ProcessManager>(
     options: BTreeMap<String, Value>,
 ) -> Result<Value> {
     if argv.is_empty() {
-        return Err(anyhow::Error::new(ssh_diag::exec_needs_program()));
+        return Err(anyhow::Error::from(ssh_diag::exec_needs_program()));
     }
     if username.is_empty() {
-        return Err(anyhow::Error::new(ssh_diag::exec_username_empty()));
+        return Err(anyhow::Error::from(ssh_diag::exec_username_empty()));
     }
     let registry = cx
         .module_state::<EndpointRegistry>(MODULE_SSH)
         .expect("SSH module registers its endpoint registry as module state");
     if registry.is_offline() {
-        return Err(anyhow::Error::new(ssh_diag::exec_offline()));
+        return Err(anyhow::Error::from(ssh_diag::exec_offline()));
     }
     // Symbolic only: physical shapes already failed in the parser.
     let endpoint = parse_virtual_endpoint(&target, FUNC_EXEC)?;
@@ -1095,7 +1095,7 @@ fn ssh_exec<P: ProcessManager>(
                 })?
             };
             if timeout.is_zero() {
-                return Err(anyhow::Error::new(ssh_diag::exec_option_must_be_positive(
+                return Err(anyhow::Error::from(ssh_diag::exec_option_must_be_positive(
                     OPT_TIMEOUT,
                 )));
             }
@@ -1107,7 +1107,7 @@ fn ssh_exec<P: ProcessManager>(
         Some(value) => {
             let bytes = value.as_i64().expect("check_options verified INT");
             if bytes <= 0 {
-                return Err(anyhow::Error::new(ssh_diag::exec_option_must_be_positive(
+                return Err(anyhow::Error::from(ssh_diag::exec_option_must_be_positive(
                     OPT_MAX_BYTES,
                 )));
             }

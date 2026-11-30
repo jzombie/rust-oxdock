@@ -299,12 +299,22 @@ prior "permanent / accept-as-is / won't-fix" closes are revoked.
       keyed `Diagnostic` construction + `DiagnosticResult`
       signatures; the 11 codegen sites in `oxdock-func-macro`
       convert, no `bail!` remains)
-- [ ] `russh Handler::Error = anyhow::Error`
-      (`ssh auth.rs:93`/`runtime.rs:253`; REOPENED: assoc type
-      stays ONLY because the foreign trait names it, but every
-      internal failure builds a keyed `Diagnostic` lifted via
-      `From`/`from_anyhow` at the boundary; zero
-      `anyhow::Error::new`/`bail!` construction inside)
+- [x] `russh Handler::Error = anyhow::Error`
+      (CLOSED 2026-11-30: assoc types stay ONLY because the
+      foreign trait names them (`auth.rs:93` server `Handler`,
+      `runtime.rs:257` client `Handler`); all 27 production
+      `anyhow::Error::new(keyed_ctor(...))` sites (5 in
+      `auth.rs`, 22 in `funcs.rs`) converted to the
+      sanctioned transparent transport
+      `anyhow::Error::from(...)` (byte-identical: same
+      outermost payload, no new frame); zero
+      `anyhow::Error::new`/`bail!` in plugin production
+      (verified by scan); `runtime.rs` dial/auth/channel
+      paths already lift via `from_anyhow` reclaim +
+      keyed ctors; `keys.rs` `is_io_kind(&anyhow::Error)`
+      chain-walker stays (not a ctor, transport read);
+      `anyhow::Result` fn signatures stay under the
+      func-macro bullet; see log)
 - [x] `macro_input.rs` proc-macro boundary (CLOSED 2026-11-29:
       `walk` infallible (`-> ()`, 9 call sites), 
       `script_from_braced_tokens` infallible (`-> String`),
@@ -3137,3 +3147,34 @@ Batches stay file-sized with the standard per-bulk gates.
   touched files, full `cargo test --workspace` green
   (zero failures; `--invalid-oxdock-flag-xyz` lines
   remain expected fixture stderr).
+
+- D `russh Handler` interior conversion (2026-11-30, closes
+  the D `russh Handler::Error` item). The two `type Error =
+  anyhow::Error` assoc types stay ONLY because the foreign
+  `russh` traits name them (`Handler for EphemeralHandler`
+  at `auth.rs:93`, client `Handler for AcceptAnyHostKey` at
+  `runtime.rs:257`); no keyed assoc type can cross that
+  boundary. All 27 production
+  `anyhow::Error::new(keyed_ctor(...))` sites (5 in
+  `auth.rs` channel/data/announce paths, 22 in `funcs.rs`
+  dequeue/serve/accept/pump/exit-status/connect/pty/run/exec
+  paths) converted mechanically to `anyhow::Error::from(...)`,
+  the sanctioned transparent transport: same outermost
+  payload, no new frame, byte-identical rendering, and
+  `From` (not `new`) is the compliant lift form per the
+  zero-`new` rule. Production scan after the edit finds
+  zero `bail!`/`Error::new`/`anyhow::anyhow`/`context()`
+  sites across all plugin `src` files (remaining
+  `with_contexts` hit is the native `Diagnostic` method,
+  plus doc comments). Untouched by design: `runtime.rs`
+  dial/auth/channel paths (already `from_anyhow` reclaim +
+  keyed ctors), `keys.rs` `is_io_kind(&anyhow::Error)`
+  (chain-walker, not a ctor; transport read of the
+  already-keyed write error), `use anyhow::Result` /
+  `anyhow::Result` fn signatures (foreign-trait forced in
+  handlers, func-macro owned in `#[oxdock_func]` fns).
+  Gates: `cargo check -p oxdock-ssh-plugin --all-targets`
+  clean, `cargo test -p oxdock-ssh-plugin` green
+  (13 + 68), `cargo clippy -p oxdock-ssh-plugin
+  --all-targets` zero warnings, `rustfmt --edition 2024
+  --check` clean on both touched files.

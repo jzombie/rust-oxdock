@@ -144,13 +144,13 @@ impl Handler for EphemeralHandler {
         _session: &mut Session,
     ) -> Result<()> {
         let Some(state) = self.channels.get(&channel) else {
-            return Err(anyhow::Error::new(ssh_diag::channel_data_unknown()));
+            return Err(anyhow::Error::from(ssh_diag::channel_data_unknown()));
         };
         state
             .up_tx
             .send(UpMsg::Data(Bytes::copy_from_slice(data)))
             .await
-            .map_err(|_| anyhow::Error::new(ssh_diag::channel_pump_gone()))?;
+            .map_err(|_| anyhow::Error::from(ssh_diag::channel_pump_gone()))?;
         Ok(())
     }
 
@@ -172,7 +172,7 @@ impl Handler for EphemeralHandler {
                 .handle()
                 .close(channel)
                 .await
-                .map_err(|_| anyhow::Error::new(ssh_diag::channel_wire_gone_eof_close()))?;
+                .map_err(|_| anyhow::Error::from(ssh_diag::channel_wire_gone_eof_close()))?;
             self.channels.remove(&channel);
         }
         Ok(())
@@ -256,7 +256,7 @@ impl EphemeralHandler {
         session: &mut Session,
     ) -> Result<()> {
         let Some(state) = self.channels.get_mut(&channel) else {
-            return Err(anyhow::Error::new(ssh_diag::channel_request_unknown()));
+            return Err(anyhow::Error::from(ssh_diag::channel_request_unknown()));
         };
         if state.announced {
             let _ = session.channel_success(channel);
@@ -268,7 +268,7 @@ impl EphemeralHandler {
             state.down_rx.take(),
             state.down_tx.take(),
         ) else {
-            return Err(anyhow::Error::new(ssh_diag::channel_already_announced()));
+            return Err(anyhow::Error::from(ssh_diag::channel_already_announced()));
         };
         let handle = session.handle();
         tokio::spawn(drive_wire(down_rx, handle, channel));
