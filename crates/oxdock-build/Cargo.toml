@@ -11,7 +11,6 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 oxdock-core = { workspace = true }
 oxdock-diagnostics.workspace = true
 oxdock-embed.workspace = true
@@ -24,6 +23,7 @@ sha2.workspace = true
 syn.workspace = true
 
 [dev-dependencies]
+anyhow.workspace = true
 oxdock-sys-test-utils.workspace = true
 
 [lints]

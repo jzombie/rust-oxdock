@@ -15,7 +15,7 @@
 
 use std::net::SocketAddr;
 
-use anyhow::Result;
+use oxdock_diagnostics::DiagnosticResult;
 
 use crate::errors;
 #[cfg(feature = "net")]
@@ -43,7 +43,7 @@ pub struct EndpointFlags {
 /// otherwise a full socket address (the only place a wildcard or a
 /// non-loopback interface may appear). Port `0` is rejected: an exposed
 /// ephemeral port has no stable inner key, so it belongs to `-p 0:<inner>`.
-pub fn parse_listen_arg(raw: &str) -> Result<SocketAddr> {
+pub fn parse_listen_arg(raw: &str) -> DiagnosticResult<SocketAddr> {
     let text = raw.trim();
     if text.is_empty() {
         return Err(errors::listen_requires_address());
@@ -76,7 +76,7 @@ pub fn parse_listen_arg(raw: &str) -> Result<SocketAddr> {
 /// Supported shapes: `2222:2251`, `127.0.0.1:1234:2251`,
 /// `127.0.0.1:1234:ssh-server`, `[::1]:8080:web`, `0:2251` (ephemeral
 /// outer port, resolved at bind time).
-pub fn parse_publish_arg(raw: &str) -> Result<(SocketAddr, String)> {
+pub fn parse_publish_arg(raw: &str) -> DiagnosticResult<(SocketAddr, String)> {
     let text = raw.trim();
     let Some((outer_text, inner_text)) = text.rsplit_once(':') else {
         return Err(errors::publish_requires_shape(raw));
@@ -102,7 +102,7 @@ pub fn parse_publish_arg(raw: &str) -> Result<(SocketAddr, String)> {
 /// socket now: callers run this before parsing so bind conflicts fail
 /// fast, never parse-then-fail-on-bind.
 #[cfg(feature = "net")]
-pub fn build_registry(flags: &EndpointFlags) -> Result<Arc<EndpointRegistry>> {
+pub fn build_registry(flags: &EndpointFlags) -> DiagnosticResult<Arc<EndpointRegistry>> {
     use crate::errors;
     use oxdock_net_plugin::VirtualEndpoint;
     use std::collections::HashSet;
@@ -147,7 +147,6 @@ mod tests {
 
     #[test]
     fn listen_forms() {
-        use crate::errors::Diagnostic as Diag;
         assert_eq!(
             parse_listen_arg("2251").unwrap(),
             SocketAddr::from(([127, 0, 0, 1], 2251))
@@ -164,16 +163,12 @@ mod tests {
             ("2251:0", "cli.listen_address_invalid"),
         ] {
             let err = parse_listen_arg(bad).expect_err("bad listen must fail");
-            let diag = err
-                .downcast_ref::<Diag>()
-                .expect("listen errors stay typed");
-            assert_eq!(diag.key(), key, "{bad}: {diag}");
+            assert_eq!(err.key(), key, "{bad}: {err}");
         }
     }
 
     #[test]
     fn publish_forms() {
-        use crate::errors::Diagnostic as Diag;
         assert_eq!(
             parse_publish_arg("2222:2251").unwrap(),
             (SocketAddr::from(([127, 0, 0, 1], 2222)), "2251".to_string())
@@ -192,20 +187,14 @@ mod tests {
             ("2222:127.0.0.1:2251", "cli.publish_outer_invalid"),
         ] {
             let err = parse_publish_arg(bad).expect_err("bad publish must fail");
-            let diag = err
-                .downcast_ref::<Diag>()
-                .expect("publish errors stay typed");
-            assert_eq!(diag.key(), key, "{bad}: {diag}");
+            assert_eq!(err.key(), key, "{bad}: {err}");
         }
         // Inner-endpoint validation is eager only with `net`; without it the
         // raw text is stored and rejected later with the feature message.
         #[cfg(feature = "net")]
         {
             let err = parse_publish_arg("2222:0").expect_err("bad inner must fail");
-            let diag = err
-                .downcast_ref::<crate::errors::Diagnostic>()
-                .expect("inner errors stay typed");
-            assert_eq!(diag.key(), "cli.publish_inner_invalid");
+            assert_eq!(err.key(), "cli.publish_inner_invalid");
         }
     }
 
@@ -233,17 +222,13 @@ mod tests {
     #[cfg(feature = "net")]
     #[test]
     fn registry_rejects_conflicts() {
-        use crate::errors::Diagnostic as Diag;
         let flags = EndpointFlags {
             offline: true,
             listens: vec![SocketAddr::from(([0, 0, 0, 0], 2251))],
             ..EndpointFlags::default()
         };
         let err = build_registry(&flags).expect_err("offline plus listen must fail");
-        assert_eq!(
-            err.downcast_ref::<Diag>().expect("typed").key(),
-            "cli.offline_conflict"
-        );
+        assert_eq!(err.key(), "cli.offline_conflict");
         let flags = EndpointFlags {
             publishes: vec![
                 (SocketAddr::from(([0, 0, 0, 0], 2222)), "2251".to_string()),
@@ -252,10 +237,7 @@ mod tests {
             ..EndpointFlags::default()
         };
         let err = build_registry(&flags).expect_err("duplicate inner must fail");
-        assert_eq!(
-            err.downcast_ref::<Diag>().expect("typed").key(),
-            "cli.endpoint_duplicate_inner"
-        );
+        assert_eq!(err.key(), "cli.endpoint_duplicate_inner");
         let flags = EndpointFlags {
             publishes: vec![
                 (SocketAddr::from(([0, 0, 0, 0], 2222)), "2251".to_string()),
@@ -264,10 +246,7 @@ mod tests {
             ..EndpointFlags::default()
         };
         let err = build_registry(&flags).expect_err("duplicate outer must fail");
-        assert_eq!(
-            err.downcast_ref::<Diag>().expect("typed").key(),
-            "cli.endpoint_duplicate_outer"
-        );
+        assert_eq!(err.key(), "cli.endpoint_duplicate_outer");
     }
 
     #[cfg(feature = "net")]
@@ -278,11 +257,6 @@ mod tests {
             ..EndpointFlags::default()
         };
         let err = build_registry(&flags).expect_err("bad inner must fail");
-        assert_eq!(
-            err.downcast_ref::<crate::errors::Diagnostic>()
-                .expect("typed")
-                .key(),
-            "cli.publish_inner_invalid"
-        );
+        assert_eq!(err.key(), "cli.publish_inner_invalid");
     }
 }

@@ -23,7 +23,7 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use anyhow::{Context, Result};
+use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{EntryKind, GuardedPath};
 use oxdock_parser::{
     KEYWORD_ENV, KEYWORD_LET, Step, render_dsl_literal, render_quoted, render_structural,
@@ -31,6 +31,7 @@ use oxdock_parser::{
 use oxdock_pipe::PipeInner;
 use oxdock_process::ProcessManager;
 
+use super::diagnostics as diag;
 use super::io::write_stdout;
 use super::steps::StepCtx;
 
@@ -61,11 +62,9 @@ pub(super) fn copy_transfer<P: ProcessManager>(
     to_host: bool,
     from: &oxdock_parser::Arg,
     to: &oxdock_parser::Arg,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     if !cx.state.io.is_remote_guest() {
-        return Err(anyhow::Error::new(
-            super::diagnostics::eval_remote_copy_outside_guest(),
-        ));
+        return Err(super::diagnostics::eval_remote_copy_outside_guest());
     }
     if to_host {
         // Resolve now, against live scope: the manifest records what ran,
@@ -123,13 +122,13 @@ impl TransferStage {
         resolver: &oxdock_fs::PathResolver,
         dir: &GuardedPath,
         name: &str,
-    ) -> Result<Self> {
+    ) -> DiagnosticResult<Self> {
         let path = dir.join(name)?;
         Ok(Self::File(resolver.create_spill_file(&path)?))
     }
 
     /// Rewind to the start for the read-back pass.
-    pub fn rewind(&mut self) -> Result<()> {
+    pub fn rewind(&mut self) -> DiagnosticResult<()> {
         let result: std::io::Result<()> = match self {
             Self::Mem(cursor) => {
                 cursor.set_position(0);
@@ -141,8 +140,7 @@ impl TransferStage {
                 file.seek(std::io::SeekFrom::Start(0)).map(|_| ())
             }
         };
-        result
-            .map_err(|err| anyhow::Error::new(super::diagnostics::eval_remote_rewind_failed(&err)))
+        result.map_err(|err| super::diagnostics::eval_remote_rewind_failed(&err))
     }
 }
 
@@ -358,7 +356,7 @@ pub trait RemoteRunner: Send + Sync {
         &self,
         request: RemoteRequest,
         fs: &dyn oxdock_fs::WorkspaceFs,
-    ) -> Result<RemoteResponse>;
+    ) -> DiagnosticResult<RemoteResponse>;
 }
 
 /// Resolve the header list against live host scope and render injection
@@ -369,16 +367,15 @@ fn resolve_header<P: ProcessManager>(
     target: &str,
     vars: &[String],
     env_names: &[String],
-) -> Result<Vec<String>> {
+) -> DiagnosticResult<Vec<String>> {
     let mut lines = Vec::new();
     for name in vars {
         let Some((decl_type, value)) = cx.state.get_var_typed(name) else {
-            return Err(anyhow::Error::new(
-                super::diagnostics::eval_remote_unknown_var(target, name),
-            ));
+            return Err(super::diagnostics::eval_remote_unknown_var(target, name));
         };
-        let literal = render_dsl_literal(&value).with_context(|| {
+        let literal = render_dsl_literal(&value).map_err(|inner| {
             super::diagnostics::eval_remote_unrenderable_var(name, value.type_name(), target)
+                .with_source(Arc::new(inner))
         })?;
         // The declared type renders structurally, never as the coarse
         // word: the guest re-parses these lines under the same rules,
@@ -390,9 +387,7 @@ fn resolve_header<P: ProcessManager>(
     }
     for name in env_names {
         let Some(value) = cx.get_env(name) else {
-            return Err(anyhow::Error::new(
-                super::diagnostics::eval_remote_unknown_env(target, name),
-            ));
+            return Err(super::diagnostics::eval_remote_unknown_env(target, name));
         };
         lines.push(format!("{KEYWORD_ENV} {name}={}", render_quoted(&value)));
     }
@@ -430,7 +425,7 @@ struct ResolvedFetch {
 fn resolve_fetch_entries<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     decls: &[ResolvedFetch],
-) -> Result<FetchedEntries> {
+) -> DiagnosticResult<FetchedEntries> {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     for decl in decls {
@@ -444,7 +439,7 @@ fn resolve_one_fetch<P: ProcessManager>(
     decl: &ResolvedFetch,
     files: &mut Vec<(String, GuardedPath)>,
     dirs: &mut Vec<String>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let source = match &decl.from_workspace {
         Some(target) => cx.state.fs.resolve_copy_source_from_target(
             super::handlers::copy_source_root(target.clone()),
@@ -460,8 +455,9 @@ fn resolve_one_fetch<P: ProcessManager>(
         // actually executes. Unconditional declarations fail fast here.
         Err(_) if !decl.unconditional => return Ok(()),
         Err(_) => {
-            return Err(anyhow::Error::new(
-                super::diagnostics::eval_remote_fetch_missing(&decl.host_rel, None),
+            return Err(super::diagnostics::eval_remote_fetch_missing(
+                &decl.host_rel,
+                None,
             ));
         }
     };
@@ -488,11 +484,9 @@ fn resolve_one_fetch<P: ProcessManager>(
                         }
                     }
                     if files.len() + dirs.len() > MAX_TRANSFER_ENTRIES {
-                        return Err(anyhow::Error::new(
-                            super::diagnostics::eval_remote_fetch_entry_cap(
-                                &decl.host_rel,
-                                MAX_TRANSFER_ENTRIES,
-                            ),
+                        return Err(super::diagnostics::eval_remote_fetch_entry_cap(
+                            &decl.host_rel,
+                            MAX_TRANSFER_ENTRIES,
                         ));
                     }
                 }
@@ -507,9 +501,7 @@ fn resolve_one_fetch<P: ProcessManager>(
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .ok_or_else(|| {
-                        anyhow::Error::new(super::diagnostics::eval_remote_fetch_no_file_name(
-                            &decl.host_rel,
-                        ))
+                        super::diagnostics::eval_remote_fetch_no_file_name(&decl.host_rel)
                     })?;
                 format!("{dest_base}{base}")
             } else {
@@ -518,8 +510,9 @@ fn resolve_one_fetch<P: ProcessManager>(
             files.push((dest, source));
         }
         Err(err) => {
-            return Err(anyhow::Error::new(
-                super::diagnostics::eval_remote_fetch_missing(&decl.host_rel, Some(&err)),
+            return Err(super::diagnostics::eval_remote_fetch_missing(
+                &decl.host_rel,
+                Some(&err),
             ));
         }
     }
@@ -535,7 +528,7 @@ pub fn apply_push_file(
     root: &GuardedPath,
     rel: &str,
     reader: &mut dyn Read,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let path = root.join(rel)?;
     if let Some(parent) = parent_rel(rel) {
         let dir = root.join(&parent)?;
@@ -544,13 +537,19 @@ pub fn apply_push_file(
     let mut writer = fs.open_write(&path)?;
     let mut buf = [0u8; 65536];
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = reader
+            .read(&mut buf)
+            .map_err(|err| super::diagnostics::eval_remote_push_file_read_failed(&err))?;
         if n == 0 {
             break;
         }
-        writer.write_all(&buf[..n])?;
+        writer
+            .write_all(&buf[..n])
+            .map_err(|err| super::diagnostics::eval_remote_push_file_write_failed(&err))?;
     }
-    writer.flush()?;
+    writer
+        .flush()
+        .map_err(|err| super::diagnostics::eval_remote_push_file_write_failed(&err))?;
     Ok(())
 }
 
@@ -559,7 +558,7 @@ pub fn apply_push_dir(
     fs: &dyn oxdock_fs::WorkspaceFs,
     root: &GuardedPath,
     rel: &str,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     if rel.is_empty() {
         return Ok(());
     }
@@ -587,28 +586,40 @@ fn route_stdio<P: ProcessManager>(
     stdout_backend: Option<Arc<PipeInner>>,
     stdout_bytes: &[u8],
     stderr_bytes: &[u8],
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     if let Some(backend) = stdout_backend {
         if !stdout_bytes.is_empty() {
             let writer = backend.writer_handle();
             if let Ok(mut guard) = writer.lock() {
-                guard.write_all(stdout_bytes)?;
-                guard.flush()?;
+                guard
+                    .write_all(stdout_bytes)
+                    .map_err(|e| diag::eval_stream_write_failed(&e))?;
+                guard
+                    .flush()
+                    .map_err(|e| diag::eval_stream_write_failed(&e))?;
             }
         }
     } else if !stdout_bytes.is_empty() {
         let owned = stdout_bytes.to_vec();
         write_stdout(cx.out.clone(), |writer| {
-            writer.write_all(&owned)?;
-            writer.flush()?;
+            writer
+                .write_all(&owned)
+                .map_err(|e| diag::eval_stream_write_failed(&e))?;
+            writer
+                .flush()
+                .map_err(|e| diag::eval_stream_write_failed(&e))?;
             Ok(())
         })?;
     }
     if !stderr_bytes.is_empty() {
         let owned = stderr_bytes.to_vec();
         write_stdout(cx.err.clone(), |writer| {
-            writer.write_all(&owned)?;
-            writer.flush()?;
+            writer
+                .write_all(&owned)
+                .map_err(|e| diag::eval_stream_write_failed(&e))?;
+            writer
+                .flush()
+                .map_err(|e| diag::eval_stream_write_failed(&e))?;
             Ok(())
         })?;
     }
@@ -633,7 +644,7 @@ pub(super) fn run_remote_block<P: ProcessManager>(
     vars: &[String],
     env_names: &[String],
     body: &[Step],
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     if cx.state.io.is_remote_guest() {
         return super::steps::execute_scoped_remote_body(
             cx.state,
@@ -647,10 +658,11 @@ pub(super) fn run_remote_block<P: ProcessManager>(
             cx.stdin_pipe.clone(),
         );
     }
-    let runner =
-        cx.state.io.remote_runner(target).ok_or_else(|| {
-            anyhow::Error::new(super::diagnostics::eval_remote_no_session(target))
-        })?;
+    let runner = cx
+        .state
+        .io
+        .remote_runner(target)
+        .ok_or_else(|| super::diagnostics::eval_remote_no_session(target))?;
     let mut script_text = resolve_header(cx, target, vars, env_names)?.join("\n");
     if !script_text.is_empty() {
         script_text.push('\n');
@@ -719,12 +731,14 @@ pub(super) fn run_remote_block<P: ProcessManager>(
         // the same code instead of a transport error, so the CLI exits
         // with what the guest asked for. Anything else keeps the
         // transport-failed wrapper.
-        Err(err) => match super::exit::exit_code_of(&err) {
+        Err(err) => match super::exit::exit_code_of_diag(&err) {
             Some(code) => {
-                return Err(err.context(super::diagnostics::eval_remote_exit_status(target, code)));
+                return Err(super::diagnostics::eval_remote_exit_status(target, code)
+                    .with_source(Arc::new(err)));
             }
             None => {
-                return Err(err.context(super::diagnostics::eval_remote_transport_failed(target)));
+                return Err(super::diagnostics::eval_remote_transport_failed(target)
+                    .with_source(Arc::new(err)));
             }
         },
     };
@@ -749,41 +763,27 @@ pub fn apply_push_symlink(
     root: &GuardedPath,
     rel: &str,
     target: &str,
-) -> Result<()> {
-    let dst = root.join(rel).map_err(|err| {
-        anyhow::Error::new(super::diagnostics::eval_remote_push_destination_escapes(
-            rel, &err,
-        ))
-    })?;
+) -> DiagnosticResult<()> {
+    let dst = root
+        .join(rel)
+        .map_err(|err| super::diagnostics::eval_remote_push_destination_escapes(rel, &err))?;
     // Join-then-guard is the whole verdict: `GuardedPath::join`
     // normalizes `..` lexically and rejects escapes, so chains like
     // `a/b/c/d/../../../../etc/passwd` fail here instead of passing a
     // hand-rolled depth counter.
     let src = if target.starts_with('/') {
-        root.join(target).map_err(|err| {
-            anyhow::Error::new(super::diagnostics::eval_remote_push_target_outside(
-                rel, &err,
-            ))
-        })?
+        root.join(target)
+            .map_err(|err| super::diagnostics::eval_remote_push_target_outside(rel, &err))?
     } else if let Some(parent) = rel.rfind('/') {
         root.join(&format!("{}/{target}", &rel[..parent]))
-            .map_err(|err| {
-                anyhow::Error::new(super::diagnostics::eval_remote_push_target_outside(
-                    rel, &err,
-                ))
-            })?
+            .map_err(|err| super::diagnostics::eval_remote_push_target_outside(rel, &err))?
     } else {
-        root.join(target).map_err(|err| {
-            anyhow::Error::new(super::diagnostics::eval_remote_push_target_outside(
-                rel, &err,
-            ))
-        })?
+        root.join(target)
+            .map_err(|err| super::diagnostics::eval_remote_push_target_outside(rel, &err))?
     };
     match fs.entry_kind_no_follow(&dst) {
         Ok(EntryKind::Dir) => {
-            return Err(anyhow::Error::new(
-                super::diagnostics::eval_remote_push_symlink_over_dir(rel),
-            ));
+            return Err(super::diagnostics::eval_remote_push_symlink_over_dir(rel));
         }
         Ok(_) => {
             fs.remove_file(&dst)?;

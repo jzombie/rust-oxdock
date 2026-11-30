@@ -29,7 +29,7 @@ fn guard_root(temp: &GuardedTempDir) -> GuardedPath {
 fn run_script(root: &GuardedPath, script: &str) -> anyhow::Result<EngineOutput> {
     let mut engine = Engine::new();
     engine.register_module(oxdock_net_plugin::module());
-    engine.run_script(root, script)
+    Ok(engine.run_script(root, script)?)
 }
 
 fn run_script_with(
@@ -39,7 +39,7 @@ fn run_script_with(
 ) -> anyhow::Result<EngineOutput> {
     let mut engine = Engine::new();
     engine.register_module(module_with_endpoints(registry));
-    engine.run_script(root, script)
+    Ok(engine.run_script(root, script)?)
 }
 
 fn read_trimmed(path: &GuardedPath) -> String {

@@ -33,7 +33,8 @@ use oxdock_process::ProcessManager;
 
 use crate::bridge::{pump_memory, pump_stream};
 use crate::endpoints::{
-    AcquiredListener, EndpointRegistry, MemoryPipePair, ServiceTarget, SocketRequirement,
+    AcquiredListener, EndpointRegistry, FUNC_NET_ACCEPT, FUNC_NET_ADDR, FUNC_NET_CONNECT,
+    FUNC_NET_LISTEN, FUNC_NET_PORT, MOD_NET, MemoryPipePair, ServiceTarget, SocketRequirement,
     acquire_listener, resolve_service_target,
 };
 use crate::fetch::{FetchOptions, fetch_text_with_options};
@@ -112,7 +113,7 @@ fn net_listen<P: ProcessManager>(
 ) -> Result<Value> {
     let _ = cx;
     let registry = cx
-        .module_state::<EndpointRegistry>("NET")
+        .module_state::<EndpointRegistry>(MOD_NET)
         .expect("NET module registers its endpoint registry as module state");
     // Unknown keys already failed in the wrapper: `#[options()]`
     // declares a reserved-but-keyless MAP, so `check_options` rejects
@@ -123,12 +124,12 @@ fn net_listen<P: ProcessManager>(
             &bind,
         )));
     }
-    let endpoint = parse_virtual_endpoint(&bind, "NET_LISTEN")?;
+    let endpoint = parse_virtual_endpoint(&bind, FUNC_NET_LISTEN)?;
     let key = EndpointKey::tcp(endpoint);
     let (acquired, registry) = acquire_listener(
         &registry,
         &key,
-        "NET_LISTEN",
+        FUNC_NET_LISTEN,
         SocketRequirement::SocketlessOk,
     )?;
     let id = next_listener_id();
@@ -282,7 +283,7 @@ fn net_accept<P: ProcessManager>(
         // flows to script-out.
         pump_memory(
             cx,
-            "NET_ACCEPT",
+            FUNC_NET_ACCEPT,
             &in_pipe,
             &out_pipe,
             &pair.client_to_server,
@@ -321,7 +322,7 @@ fn net_accept<P: ProcessManager>(
         .map_err(|err| anyhow::Error::new(net_diag::accept_configure_stream_failed(&err)))?;
     pump_stream(
         cx,
-        "NET_ACCEPT",
+        FUNC_NET_ACCEPT,
         &in_pipe,
         &out_pipe,
         stream,
@@ -412,7 +413,7 @@ fn net_connect<P: ProcessManager>(
     // Module-shared endpoint registry: stashed at registration, so
     // this entry stays declarative with no captured closure.
     let registry = cx
-        .module_state::<EndpointRegistry>("NET")
+        .module_state::<EndpointRegistry>(MOD_NET)
         .expect("NET module registers its endpoint registry as module state");
     // Pump plumbing takes `&Value` pipes: re-wrap the extracted
     // handles so the bridge keeps its Value-based shape.
@@ -431,7 +432,7 @@ fn net_connect<P: ProcessManager>(
                 .expect("check_options verified DURATION|STRING");
             timeout = oxdock_parser::command::parse_duration(text).map_err(|reason| {
                 anyhow::Error::new(net_diag::timeout_option_invalid(
-                    "NET_CONNECT",
+                    FUNC_NET_CONNECT,
                     OPT_TIMEOUT,
                     text,
                     reason,
@@ -450,7 +451,7 @@ fn net_connect<P: ProcessManager>(
     // Strictly symbolic: every target is a service name resolved through
     // runner mappings (or memory rendezvous). Physical `host:port` shapes
     // already failed in `parse_virtual_endpoint` below.
-    let endpoint = parse_virtual_endpoint(&target, "NET_CONNECT")?;
+    let endpoint = parse_virtual_endpoint(&target, FUNC_NET_CONNECT)?;
     let key = EndpointKey::tcp(endpoint);
     let params = ConnectParams {
         cx,
@@ -487,7 +488,7 @@ fn dial_tcp<P: ProcessManager>(
 ) -> Result<Value> {
     let stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|err| anyhow::Error::new(net_diag::connect_dial_failed(target, &err)))?;
-    pump_stream(cx, "NET_CONNECT", in_pipe, out_pipe, stream, half_close)?;
+    pump_stream(cx, FUNC_NET_CONNECT, in_pipe, out_pipe, stream, half_close)?;
     let mut out = BTreeMap::new();
     out.insert(FIELD_CLOSED.to_string(), Value::bool(true));
     Ok(Value::map(out))
@@ -504,7 +505,7 @@ fn connect_virtual<P: ProcessManager>(
     match resolve_service_target(
         params.registry,
         key,
-        "NET_CONNECT",
+        FUNC_NET_CONNECT,
         SocketRequirement::SocketlessOk,
     )? {
         ServiceTarget::Tcp(addr) => dial_tcp(
@@ -544,7 +545,7 @@ fn connect_memory<P: ProcessManager>(
     // flows to script-out.
     pump_memory(
         cx,
-        "NET_CONNECT",
+        FUNC_NET_CONNECT,
         in_pipe,
         out_pipe,
         &pair.server_to_client,
@@ -570,9 +571,9 @@ pub fn module_with<P: ProcessManager>() -> HostModule<P> {
 /// `NET_LISTENER` handle. A pre-run service check rides along: every
 /// service the steps name must be fully bound before execution starts.
 pub fn module_with_endpoints<P: ProcessManager>(registry: Arc<EndpointRegistry>) -> HostModule<P> {
-    let check = registry.pre_run_check("NET");
+    let check = registry.pre_run_check(MOD_NET);
     HostModule {
-        name: "NET".to_string(),
+        name: MOD_NET.to_string(),
         funcs: vec![
             NetListen::registration(),
             NetAccept::registration(),
@@ -671,9 +672,9 @@ fn net_port<P: ProcessManager>(
     target: String,
 ) -> Result<Value> {
     let registry = cx
-        .module_state::<EndpointRegistry>("NET")
+        .module_state::<EndpointRegistry>(MOD_NET)
         .expect("NET module registers its endpoint registry as module state");
-    let addr = registry.resolve_ref(&target, "NET_PORT", "port")?;
+    let addr = registry.resolve_ref(&target, FUNC_NET_PORT, "port")?;
     Ok(Value::int(i64::from(addr.port())))
 }
 
@@ -701,9 +702,9 @@ fn net_addr<P: ProcessManager>(
     target: String,
 ) -> Result<Value> {
     let registry = cx
-        .module_state::<EndpointRegistry>("NET")
+        .module_state::<EndpointRegistry>(MOD_NET)
         .expect("NET module registers its endpoint registry as module state");
-    let addr = registry.resolve_ref(&target, "NET_ADDR", "address")?;
+    let addr = registry.resolve_ref(&target, FUNC_NET_ADDR, "address")?;
     Ok(Value::string(addr.to_string()))
 }
 

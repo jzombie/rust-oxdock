@@ -17,6 +17,7 @@ use russh::keys::PrivateKey;
 use tokio::sync::mpsc;
 
 use crate::auth::ServerFactory;
+use crate::funcs::{FUNC_CONNECT, FUNC_EXEC};
 use crate::state::{CHANNEL_CAPACITY, DownMsg, SessionQueue, ShutdownSignal, UpMsg};
 use russh::server::Server as _;
 
@@ -76,18 +77,21 @@ pub async fn run_remote_exec(
         });
         let mut session = russh::client::connect(config, *target, AcceptAnyHostKey)
             .await
-            .map_err(|e| ssh_diag::dial_failed("SSH_EXEC", &e))?;
+            .map_err(|e| {
+                let inner = ssh_diag::from_anyhow(e);
+                ssh_diag::dial_failed(FUNC_EXEC, &inner)
+            })?;
         let authenticated = session
             .authenticate_password(username, password)
             .await
-            .map_err(|e| ssh_diag::auth_exchange_failed("SSH_EXEC", e))?;
+            .map_err(|e| ssh_diag::auth_exchange_failed(FUNC_EXEC, e))?;
         if !matches!(authenticated, russh::client::AuthResult::Success) {
-            return Err(ssh_diag::authentication_rejected("SSH_EXEC"));
+            return Err(ssh_diag::authentication_rejected(FUNC_EXEC));
         }
         let mut channel = session
             .channel_open_session()
             .await
-            .map_err(|e| ssh_diag::channel_open_failed("SSH_EXEC", e))?;
+            .map_err(|e| ssh_diag::channel_open_failed(FUNC_EXEC, e))?;
         channel
             .exec(true, command)
             .await
@@ -303,18 +307,21 @@ pub async fn connect_session(
     });
     let mut session = russh::client::connect(config, *target, AcceptAnyHostKey)
         .await
-        .map_err(|e| ssh_diag::dial_failed("SSH_CONNECT", &e))?;
+        .map_err(|e| {
+            let inner = ssh_diag::from_anyhow(e);
+            ssh_diag::dial_failed(FUNC_CONNECT, &inner)
+        })?;
     let authenticated = session
         .authenticate_password(username, password)
         .await
-        .map_err(|e| ssh_diag::auth_exchange_failed("SSH_CONNECT", e))?;
+        .map_err(|e| ssh_diag::auth_exchange_failed(FUNC_CONNECT, e))?;
     if !matches!(authenticated, russh::client::AuthResult::Success) {
-        return Err(ssh_diag::authentication_rejected("SSH_CONNECT"));
+        return Err(ssh_diag::authentication_rejected(FUNC_CONNECT));
     }
     let channel = session
         .channel_open_session()
         .await
-        .map_err(|e| ssh_diag::channel_open_failed("SSH_CONNECT", e))?;
+        .map_err(|e| ssh_diag::channel_open_failed(FUNC_CONNECT, e))?;
     channel
         .request_shell(true)
         .await

@@ -162,8 +162,7 @@ fn script_source_text(
     match source {
         ScriptSource::Literal(lit) => Ok((lit.value(), lit.span())),
         ScriptSource::Braced(ts) => {
-            let text = oxdock_parser::script_from_braced_tokens(ts)
-                .map_err(|e| syn::Error::new(fallback_span, format!("parse error: {e}")))?;
+            let text = oxdock_parser::script_from_braced_tokens(ts);
             Ok((text, fallback_span))
         }
     }
@@ -625,9 +624,7 @@ fn expand_oxdock(input: proc_macro2::TokenStream) -> syn::Result<proc_macro2::To
     // so script_from_braced_tokens never sees the `#` sigil.
     let sanitized = sanitize_hash_tokens(script_ts, &interp)?;
 
-    let dsl_text = oxdock_parser::script_from_braced_tokens(&sanitized).map_err(|e| {
-        syn::Error::new(proc_macro2::Span::call_site(), format!("parse error: {e}"))
-    })?;
+    let dsl_text = oxdock_parser::script_from_braced_tokens(&sanitized);
 
     let dsl_text = dsl_text.trim();
     if dsl_text.is_empty() {

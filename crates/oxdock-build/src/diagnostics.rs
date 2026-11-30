@@ -4,10 +4,11 @@
 //! the generic [`oxdock_diagnostics::Diagnostic`] transport but owns its
 //! wording: changing build text happens here, never at the call sites.
 //! Call sites pass structured data only, never `format!` strings.
-//! Chain passthroughs render `{reason:#}` inline (never `with_source`,
+//! Chain passthroughs render the flattened chain inline (never `with_source`,
 //! since `Display` does not render `source` and `anyhow` would print a
 //! chained source twice).
 
+use oxdock_core::exec::diagnostics::flatten_chain;
 use oxdock_diagnostics::Diagnostic;
 use oxdock_fs::env as oxdock_env;
 
@@ -21,10 +22,11 @@ const FIELD_TARGET: &str = "target";
 const FIELD_WORKDIR: &str = "workdir";
 
 /// Asset collection from the materialized tree failed. Takes the
-/// underlying failure; `{reason:#}` formatting lives here so call
-/// sites stay `format!`-free.
-pub fn collect_assets_failed(reason: &anyhow::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
+/// underlying failure; the flattened chain lives here so call sites
+/// stay `format!`-free. Sourceless inlining wrapper (same shape as
+/// the `exec` inlining family): the chain text is the message.
+pub fn collect_assets_failed(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("failed to collect assets: {reason_text}");
     Diagnostic::new(
         "build.assets.collect_failed",
@@ -36,8 +38,8 @@ pub fn collect_assets_failed(reason: &anyhow::Error) -> Diagnostic {
 /// `$OUT_DIR` does not name a guarded root. Takes the raw value plus
 /// the underlying failure; the `OUT_DIR` spelling derives from the
 /// declared env contract, never a literal.
-pub fn invalid_out_dir(out: &str, reason: &anyhow::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
+pub fn invalid_out_dir(out: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!(
         "invalid {} {out}: {reason_text}",
         oxdock_env::cargo::build::OUT_DIR,
@@ -50,9 +52,9 @@ pub fn invalid_out_dir(out: &str, reason: &anyhow::Error) -> Diagnostic {
 }
 
 /// Generated module path rejected by the guard. Takes the underlying
-/// failure; `{reason:#}` formatting lives here.
-pub fn module_path_rejected(reason: &anyhow::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
+/// failure; the flattened chain lives here.
+pub fn module_path_rejected(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("generated module path rejected: {reason_text}");
     Diagnostic::new(
         "build.module.path_rejected",
@@ -63,8 +65,8 @@ pub fn module_path_rejected(reason: &anyhow::Error) -> Diagnostic {
 
 /// DSL file path escapes the manifest dir. Takes the relative path
 /// plus the underlying failure; quoting lives here.
-pub fn dsl_path_escapes_manifest(rel: &str, reason: &anyhow::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
+pub fn dsl_path_escapes_manifest(rel: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("DSL path {rel} escapes manifest dir: {reason_text}");
     Diagnostic::new(
         "build.script.escapes_manifest",
@@ -74,10 +76,10 @@ pub fn dsl_path_escapes_manifest(rel: &str, reason: &anyhow::Error) -> Diagnosti
 }
 
 /// DSL text failed to parse. Takes the underlying failure;
-/// `{reason:#}` formatting lives here so call sites stay
+/// the flattened chain lives here so call sites stay
 /// `format!`-free. Shared by both parse sites (one key, one mode).
-pub fn script_parse_failed(reason: &anyhow::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
+pub fn script_parse_failed(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("parse error: {reason_text}");
     Diagnostic::new(
         "build.script.parse_failed",
@@ -87,9 +89,9 @@ pub fn script_parse_failed(reason: &anyhow::Error) -> Diagnostic {
 }
 
 /// DSL execution failed. Takes the underlying failure; the full
-/// chain (`{reason:#}`) lives here.
-pub fn script_execution_failed(reason: &anyhow::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
+/// flattened chain lives here.
+pub fn script_execution_failed(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("execution error: {reason_text}");
     Diagnostic::new(
         "build.script.execution_failed",
@@ -100,8 +102,8 @@ pub fn script_execution_failed(reason: &anyhow::Error) -> Diagnostic {
 
 /// Final workdir missing after the build. Takes the display path plus
 /// the underlying failure; rendering lives here.
-pub fn final_workdir_missing(workdir: &str, reason: &anyhow::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
+pub fn final_workdir_missing(workdir: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("final workdir missing after build: {workdir} ({reason_text})");
     Diagnostic::new(
         "build.workdir.missing",
@@ -138,8 +140,8 @@ pub fn out_dir_target_not_dir(target: &str) -> Diagnostic {
 
 /// Materialize target could not be created. Takes the display path
 /// plus the underlying failure; rendering lives here.
-pub fn out_dir_create_failed(target: &str, reason: &anyhow::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
+pub fn out_dir_create_failed(target: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("failed to create {target}: {reason_text}");
     Diagnostic::new(
         "build.out_dir.create_failed",
@@ -149,8 +151,8 @@ pub fn out_dir_create_failed(target: &str, reason: &anyhow::Error) -> Diagnostic
 }
 
 /// `$OUT_DIR` is unset (not running as a build script). Takes the
-/// concrete env failure (chainless, so `{reason:#}` equals the
-/// `Display`); the `OUT_DIR` spelling derives from the declared env
+/// concrete env failure (chainless, so the `Display` equals the
+/// flattened text); the `OUT_DIR` spelling derives from the declared env
 /// contract, never a literal.
 pub fn out_dir_missing(reason: &std::env::VarError) -> Diagnostic {
     let reason_text = reason.to_string();
@@ -169,8 +171,8 @@ pub fn out_dir_missing(reason: &std::env::VarError) -> Diagnostic {
 /// Takes the wrapped resolver failure; the chain renders inline.
 /// Distinct key from the sibling manifest-dir ctors below: the retired
 /// context wordings differ, and bytes stay identical.
-pub fn manifest_dir_missing_for_dsl_resolution(reason: &anyhow::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
+pub fn manifest_dir_missing_for_dsl_resolution(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!(
         "{} missing for DSL resolution: {reason_text}",
         oxdock_env::cargo::MANIFEST_DIR,
@@ -201,8 +203,8 @@ pub fn manifest_dir_missing_for_directives(reason: &std::env::VarError) -> Diagn
 /// Manifest dir unavailable when materializing. Takes the wrapped
 /// resolver failure; the chain renders inline. Distinct key: the
 /// retired wording is the bare missing text.
-pub fn manifest_dir_missing(reason: &anyhow::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
+pub fn manifest_dir_missing(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("{} missing: {reason_text}", oxdock_env::cargo::MANIFEST_DIR,);
     Diagnostic::new(
         "build.manifest_dir.missing",
@@ -214,8 +216,8 @@ pub fn manifest_dir_missing(reason: &anyhow::Error) -> Diagnostic {
 /// DSL source file unreadable. Takes the relative path plus the
 /// wrapped filesystem failure; quoting lives here, the chain renders
 /// inline.
-pub fn dsl_script_read_failed(rel: &str, reason: &anyhow::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
+pub fn dsl_script_read_failed(rel: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("failed to read DSL script {rel}: {reason_text}");
     Diagnostic::new(
         "build.script.read_failed",
@@ -226,8 +228,8 @@ pub fn dsl_script_read_failed(rel: &str, reason: &anyhow::Error) -> Diagnostic {
 
 /// Workspace root discovery failed. Takes the wrapped failure; the
 /// chain renders inline.
-pub fn workspace_root_discover_failed(reason: &anyhow::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
+pub fn workspace_root_discover_failed(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("failed to discover workspace root: {reason_text}");
     Diagnostic::new(
         "build.workspace_root.discover_failed",
@@ -237,14 +239,71 @@ pub fn workspace_root_discover_failed(reason: &anyhow::Error) -> Diagnostic {
 }
 
 /// Built tree could not be copied into staging. Takes the underlying
-/// failure; `{reason:#}` formatting lives here.
-pub fn stage_copy_failed(reason: &anyhow::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
+/// failure; the flattened chain lives here.
+pub fn stage_copy_failed(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
     let message = format!("failed to copy build output into staging: {reason_text}");
     Diagnostic::new(
         "build.stage.copy_failed",
         message,
         Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+/// Embed module emission failed. Takes the concrete `syn::Error`
+/// from `oxdock_embed::emit_embed_module` (foreign `syn::Result`,
+/// no `Diagnostic` channel); the message is the syn text verbatim
+/// (same bytes the retired `from_anyhow` fallback produced), so
+/// call sites stay `format!`-free. Distinct key from
+/// `build.operation.failed`: the emit path is its own owner.
+pub fn emit_module_failed(reason: &syn::Error) -> Diagnostic {
+    let reason_text = reason.to_string();
+    Diagnostic::new(
+        "build.assets.emit_failed",
+        reason_text.clone(),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+/// Directory entry type query failed. Takes the concrete
+/// `std::io::Error` from `DirEntry::file_type`; the message is the
+/// io text verbatim (same bytes the retired `from_anyhow`
+/// fallback produced). Distinct key: the entry path is not
+/// available at the `file_type` call, so the reason stands alone.
+pub fn dir_entry_type_failed(reason: &std::io::Error) -> Diagnostic {
+    let reason_text = reason.to_string();
+    Diagnostic::new(
+        "build.assets.dir_entry_type_failed",
+        reason_text.clone(),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+/// Generic build-operation failure. Takes the underlying failure;
+/// the flattened chain lives here so call sites stay
+/// `format!`-free. Message is the reason verbatim
+/// (like `proc.run.synthetic_failed`).
+pub fn operation_failed(reason: &Diagnostic) -> Diagnostic {
+    operation_failed_fallback(&flatten_chain(reason))
+}
+
+/// Unkeyed build-operation fallback. Takes the pre-rendered chain
+/// text verbatim (like `eval_dispatch_fallback`); rendering
+/// lives here.
+pub fn operation_failed_fallback(reason_text: &str) -> Diagnostic {
+    Diagnostic::new(
+        "build.operation.failed",
+        reason_text.to_string(),
+        Diagnostic::make_fields(&[(FIELD_REASON, reason_text)]),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn reason_sample(msg: &str) -> Diagnostic {
+    Diagnostic::new(
+        "test.reason.sample",
+        msg.to_string(),
+        Diagnostic::make_fields(&[]),
     )
 }
 
@@ -256,9 +315,13 @@ mod tests {
         std::env::var("OXDOCK_BUILD_TEST_DEFINITELY_UNSET_VAR").unwrap_err()
     }
 
+    fn syn_error_sample() -> syn::Error {
+        syn::Error::new(proc_macro2::Span::call_site(), "boom")
+    }
+
     #[test]
     fn each_failure_has_a_distinct_key() {
-        let err = anyhow::anyhow!("boom");
+        let err = reason_sample("boom");
         let keys = [
             collect_assets_failed(&err).key(),
             invalid_out_dir("out", &err).key(),
@@ -277,6 +340,9 @@ mod tests {
             dsl_script_read_failed("a.oxdock", &err).key(),
             workspace_root_discover_failed(&err).key(),
             stage_copy_failed(&err).key(),
+            emit_module_failed(&syn_error_sample()).key(),
+            dir_entry_type_failed(&std::io::Error::other("x")).key(),
+            operation_failed(&err).key(),
         ];
         let mut seen = std::collections::HashSet::new();
         for k in keys {
@@ -286,7 +352,7 @@ mod tests {
 
     #[test]
     fn messages_match_canonical_wording() {
-        let err = anyhow::anyhow!("boom");
+        let err = reason_sample("boom");
         assert_eq!(
             collect_assets_failed(&err).message(),
             "failed to collect assets: boom"
@@ -352,11 +418,26 @@ mod tests {
             stage_copy_failed(&err).message(),
             "failed to copy build output into staging: boom"
         );
+        assert_eq!(operation_failed(&err).message(), "boom");
+        assert_eq!(operation_failed_fallback("boom").message(), "boom");
+        assert_eq!(emit_module_failed(&syn_error_sample()).message(), "boom");
+        assert_eq!(
+            emit_module_failed(&syn_error_sample()).key(),
+            "build.assets.emit_failed"
+        );
+        assert_eq!(
+            dir_entry_type_failed(&std::io::Error::other("denied")).message(),
+            "denied"
+        );
+        assert_eq!(
+            dir_entry_type_failed(&std::io::Error::other("x")).key(),
+            "build.assets.dir_entry_type_failed"
+        );
     }
 
     #[test]
     fn out_dir_spelling_follows_env_contract() {
-        let err = anyhow::anyhow!("boom");
+        let err = reason_sample("boom");
         assert!(
             invalid_out_dir("out", &err)
                 .message()

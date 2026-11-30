@@ -5,13 +5,13 @@
 //! wording: changing net text happens here, never at the call sites.
 //! Call sites pass structured data only, never `format!` strings.
 //! Fixed-shape failures are parameterless; I/O failures take the
-//! concrete `std::io::Error`; chained failures take `&anyhow::Error`
-//! and render `{reason:#}` inline (never `with_source`, avoiding
+//! concrete `std::io::Error`; chained failures take `&Diagnostic`
+//! and render the flattened chain inline (never `with_source`, avoiding
 //! double-print in `Display`); shell tokenizing takes the concrete
 //! `shell_words::ParseError`. Same-failure-mode shares one key with
 //! the invoker or option as a structured field.
 
-use oxdock_diagnostics::Diagnostic;
+use oxdock_diagnostics::{Diagnostic, flatten_chain};
 use oxdock_parser::{HANDLE_TYPE_NAME, KEYWORD_ASYNC, KEYWORD_LET, KEYWORD_REMOTE};
 
 use crate::validate::{EndpointKey, VirtualEndpoint};
@@ -332,11 +332,12 @@ pub fn fetch_http_status(current_url: &str, status: u16) -> Diagnostic {
 /// Transport or body-read failure. Takes the current URL plus the
 /// wrapped ureq failure; the chain renders inline. Shared by the
 /// initial call and the body read, which retire the same context
-/// text: one key, one mode. The `&anyhow::Error` carries ureq's own
-/// source chain into `{err:#}` so the bytes match the retired
-/// `.with_context` layer exactly.
-pub fn fetch_request_failed(current_url: &str, err: &anyhow::Error) -> Diagnostic {
-    let err_text = format!("{err:#}");
+/// text: one key, one mode. The `&Diagnostic` carries the
+/// flattened foreign chain (ureq's own sources lifted via
+/// [`from_anyhow`]) into the message so the bytes match the
+/// retired `.with_context` layer exactly.
+pub fn fetch_request_failed(current_url: &str, err: &Diagnostic) -> Diagnostic {
+    let err_text = flatten_chain(err);
     let message = format!("NET_FETCH({current_url:?}) failed: {err_text}");
     Diagnostic::new(
         "net.fetch.request_failed",
@@ -347,8 +348,8 @@ pub fn fetch_request_failed(current_url: &str, err: &anyhow::Error) -> Diagnosti
 
 /// Non-ASCII redirect `Location`. Takes the current URL plus the
 /// wrapped header-decode failure; the chain renders inline.
-pub fn fetch_redirect_location_not_ascii(current_url: &str, err: &anyhow::Error) -> Diagnostic {
-    let err_text = format!("{err:#}");
+pub fn fetch_redirect_location_not_ascii(current_url: &str, err: &Diagnostic) -> Diagnostic {
+    let err_text = flatten_chain(err);
     let message =
         format!("NET_FETCH({current_url:?}) redirect Location is not visible ASCII: {err_text}");
     Diagnostic::new(
@@ -1010,8 +1011,8 @@ pub fn remote_transport_spawn_failed(err: &std::io::Error) -> Diagnostic {
 /// Transport spawn helper failed after prefixing its own layer. Takes
 /// the wrapped helper failure; the chain renders inline, preserving
 /// the historical double prefix byte-identically.
-pub fn remote_transport_spawn_failed_outer(err: &anyhow::Error) -> Diagnostic {
-    let err_text = format!("{err:#}");
+pub fn remote_transport_spawn_failed_outer(err: &Diagnostic) -> Diagnostic {
+    let err_text = flatten_chain(err);
     let message = format!("{KEYWORD_REMOTE} transport spawn failed: {err_text}");
     Diagnostic::new(
         "net.remote.transport_spawn_failed_outer",
@@ -1044,8 +1045,8 @@ pub fn remote_block_cancelled() -> Diagnostic {
 /// Streaming call open failed. Takes the wrapped muxio failure; the
 /// chain renders inline. Shared by the roundtrip and open-stream
 /// paths, which retire the same context text: one key, one mode.
-pub fn remote_streaming_call_failed(err: &anyhow::Error) -> Diagnostic {
-    let err_text = format!("{err:#}");
+pub fn remote_streaming_call_failed(err: &Diagnostic) -> Diagnostic {
+    let err_text = flatten_chain(err);
     let message = format!("{KEYWORD_REMOTE} streaming call failed: {err_text}");
     Diagnostic::new(
         "net.remote.streaming_call_failed",
@@ -1056,8 +1057,8 @@ pub fn remote_streaming_call_failed(err: &anyhow::Error) -> Diagnostic {
 
 /// Stream end failed. Takes the wrapped muxio failure; the chain
 /// renders inline.
-pub fn remote_end_stream_failed(err: &anyhow::Error) -> Diagnostic {
-    let err_text = format!("{err:#}");
+pub fn remote_end_stream_failed(err: &Diagnostic) -> Diagnostic {
+    let err_text = flatten_chain(err);
     let message = format!("{KEYWORD_REMOTE} end_stream failed: {err_text}");
     Diagnostic::new(
         "net.remote.end_stream_failed",
@@ -1068,8 +1069,8 @@ pub fn remote_end_stream_failed(err: &anyhow::Error) -> Diagnostic {
 
 /// Response item failed. Takes the wrapped muxio failure; the chain
 /// renders inline.
-pub fn remote_response_item_failed(err: &anyhow::Error) -> Diagnostic {
-    let err_text = format!("{err:#}");
+pub fn remote_response_item_failed(err: &Diagnostic) -> Diagnostic {
+    let err_text = flatten_chain(err);
     let message = format!("{KEYWORD_REMOTE} response item failed: {err_text}");
     Diagnostic::new(
         "net.remote.response_item_failed",
@@ -1080,8 +1081,8 @@ pub fn remote_response_item_failed(err: &anyhow::Error) -> Diagnostic {
 
 /// Stdin end failed. Takes the wrapped muxio failure; the chain
 /// renders inline.
-pub fn remote_stdin_end_failed(err: &anyhow::Error) -> Diagnostic {
-    let err_text = format!("{err:#}");
+pub fn remote_stdin_end_failed(err: &Diagnostic) -> Diagnostic {
+    let err_text = flatten_chain(err);
     let message = format!("{KEYWORD_REMOTE} stdin end failed: {err_text}");
     Diagnostic::new(
         "net.remote.stdin_end_failed",
@@ -1207,8 +1208,8 @@ pub fn remote_result_decode_failed(err: &serde_json::Error) -> Diagnostic {
 
 /// Response stream failure. Takes the wrapped failure; the chain
 /// renders inline.
-pub fn remote_response_failed(err: &anyhow::Error) -> Diagnostic {
-    let err_text = format!("{err:#}");
+pub fn remote_response_failed(err: &Diagnostic) -> Diagnostic {
+    let err_text = flatten_chain(err);
     let message = format!("{KEYWORD_REMOTE} response failed: {err_text}");
     Diagnostic::new(
         "net.remote.response_failed",
@@ -1219,8 +1220,8 @@ pub fn remote_response_failed(err: &anyhow::Error) -> Diagnostic {
 
 /// Fetch source unreadable. Takes the display path plus the wrapped
 /// filesystem failure; the chain renders inline.
-pub fn remote_fetch_source_unreadable(path: &str, err: &anyhow::Error) -> Diagnostic {
-    let err_text = format!("{err:#}");
+pub fn remote_fetch_source_unreadable(path: &str, err: &Diagnostic) -> Diagnostic {
+    let err_text = flatten_chain(err);
     let message = format!("{KEYWORD_REMOTE} fetch source unreadable: {path}: {err_text}");
     Diagnostic::new(
         "net.remote.fetch_source_unreadable",
@@ -1231,8 +1232,8 @@ pub fn remote_fetch_source_unreadable(path: &str, err: &anyhow::Error) -> Diagno
 
 /// Transfer scratch tempdir failed. Takes the wrapped filesystem
 /// failure; the chain renders inline.
-pub fn remote_transfer_scratch_tempdir_failed(err: &anyhow::Error) -> Diagnostic {
-    let err_text = format!("{err:#}");
+pub fn remote_transfer_scratch_tempdir_failed(err: &Diagnostic) -> Diagnostic {
+    let err_text = flatten_chain(err);
     let message = format!("{KEYWORD_REMOTE} transfer scratch tempdir failed: {err_text}");
     Diagnostic::new(
         "net.remote.transfer_scratch_tempdir_failed",
@@ -1243,8 +1244,8 @@ pub fn remote_transfer_scratch_tempdir_failed(err: &anyhow::Error) -> Diagnostic
 
 /// Stream write failed. Takes the wrapped muxio failure; the chain
 /// renders inline.
-pub fn remote_stream_write_failed(err: &anyhow::Error) -> Diagnostic {
-    let err_text = format!("{err:#}");
+pub fn remote_stream_write_failed(err: &Diagnostic) -> Diagnostic {
+    let err_text = flatten_chain(err);
     let message = format!("{KEYWORD_REMOTE} stream write failed: {err_text}");
     Diagnostic::new(
         "net.remote.stream_write_failed",
@@ -1255,14 +1256,132 @@ pub fn remote_stream_write_failed(err: &anyhow::Error) -> Diagnostic {
 
 /// Stream flush failed. Takes the wrapped muxio failure; the chain
 /// renders inline.
-pub fn remote_stream_flush_failed(err: &anyhow::Error) -> Diagnostic {
-    let err_text = format!("{err:#}");
+pub fn remote_stream_flush_failed(err: &Diagnostic) -> Diagnostic {
+    let err_text = flatten_chain(err);
     let message = format!("{KEYWORD_REMOTE} stream flush failed: {err_text}");
     Diagnostic::new(
         "net.remote.stream_flush_failed",
         message,
         Diagnostic::make_fields(&[(FIELD_ERR, err_text.as_str())]),
     )
+}
+
+/// Stdout route write failed. Takes the pipe write failure; rendering
+/// lives here. Sibling I/O owners inline the cause text (never
+/// `with_source`), so the join renders the depth once.
+pub fn remote_stdout_route_failed(err: &std::io::Error) -> Diagnostic {
+    let err_text = err.to_string();
+    let message = format!("{KEYWORD_REMOTE} stdout route failed: {err_text}");
+    Diagnostic::new(
+        "net.remote.stdout_route_failed",
+        message,
+        Diagnostic::make_fields(&[(FIELD_ERR, err_text.as_str())]),
+    )
+}
+
+/// Stderr route write failed. Takes the pipe write failure; rendering
+/// lives here. Sibling I/O owners inline the cause text (never
+/// `with_source`), so the join renders the depth once.
+pub fn remote_stderr_route_failed(err: &std::io::Error) -> Diagnostic {
+    let err_text = err.to_string();
+    let message = format!("{KEYWORD_REMOTE} stderr route failed: {err_text}");
+    Diagnostic::new(
+        "net.remote.stderr_route_failed",
+        message,
+        Diagnostic::make_fields(&[(FIELD_ERR, err_text.as_str())]),
+    )
+}
+
+/// Result stage write failed. Takes the spill write failure; rendering
+/// lives here. Covers the staged tarball appends and the hashing
+/// writer flush: one key for the result-staging write path. Sibling
+/// I/O owners inline the cause text (never `with_source`), so the
+/// join renders the depth once.
+pub fn remote_result_stage_write_failed(err: &std::io::Error) -> Diagnostic {
+    let err_text = err.to_string();
+    let message = format!("{KEYWORD_REMOTE} result stage write failed: {err_text}");
+    Diagnostic::new(
+        "net.remote.result_stage_write_failed",
+        message,
+        Diagnostic::make_fields(&[(FIELD_ERR, err_text.as_str())]),
+    )
+}
+
+/// Fetch stage read failed. Takes the spill read failure; rendering
+/// lives here. Sibling I/O owners inline the cause text (never
+/// `with_source`), so the join renders the depth once.
+pub fn remote_fetch_stage_read_failed(err: &std::io::Error) -> Diagnostic {
+    let err_text = err.to_string();
+    let message = format!("{KEYWORD_REMOTE} fetch stage read failed: {err_text}");
+    Diagnostic::new(
+        "net.remote.fetch_stage_read_failed",
+        message,
+        Diagnostic::make_fields(&[(FIELD_ERR, err_text.as_str())]),
+    )
+}
+
+/// Stage hash failed. Takes the streaming hash failure; rendering
+/// lives here. Sibling I/O owners inline the cause text (never
+/// `with_source`), so the join renders the depth once.
+pub fn remote_stage_hash_failed(err: &std::io::Error) -> Diagnostic {
+    let err_text = err.to_string();
+    let message = format!("{KEYWORD_REMOTE} stage hash failed: {err_text}");
+    Diagnostic::new(
+        "net.remote.stage_hash_failed",
+        message,
+        Diagnostic::make_fields(&[(FIELD_ERR, err_text.as_str())]),
+    )
+}
+
+/// Unkeyed net fallout. Takes the pre-rendered anyhow chain text
+/// verbatim; rendering lives here. Single owner for the
+/// `from_anyhow` fallback so the anyhow-to-Diagnostic direction
+/// keeps one keyed home.
+pub fn operation_failed_fallback(reason_text: &str) -> Diagnostic {
+    Diagnostic::new(
+        "net.operation.failed",
+        reason_text.to_string(),
+        Diagnostic::make_fields(&[(FIELD_ERR, reason_text)]),
+    )
+}
+
+/// Net failure with a keyed cause. Takes the underlying failure;
+/// the flattened chain lives here so the call site stays
+/// `format!`-free. Already-keyed payloads are reclaimed by
+/// [`from_anyhow`], so this only names genuinely unkeyed fallout.
+pub fn operation_failed(reason: &Diagnostic) -> Diagnostic {
+    operation_failed_fallback(&flatten_chain(reason))
+}
+
+/// Reclaim an already-keyed diagnostic from an `anyhow` failure,
+/// wrapping anything else as a net operation failure. Single owner
+/// for the foreign-boundary mapping (ureq, muxio, header decode)
+/// so every prefixed wrapper preserves keys instead of restating
+/// the downcast. Outer `.context(...)` frames above the keyed
+/// payload replay natively via `with_contexts` (mirroring
+/// `lift_dispatch_error`), so no chain text is lost at the flip
+/// boundary.
+pub fn from_anyhow(err: anyhow::Error) -> Diagnostic {
+    if let Some(found) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<Diagnostic>())
+        .cloned()
+    {
+        let mut outer_frames: Vec<String> = Vec::new();
+        for cause in err.chain() {
+            if cause.downcast_ref::<Diagnostic>().is_some() {
+                break;
+            }
+            // Transport echoes (`anyhow::Error::from(diag)`)
+            // restate the reclaimed message verbatim; keeping
+            // them would print every cause twice.
+            if cause.to_string() != found.message() {
+                outer_frames.push(cause.to_string());
+            }
+        }
+        return found.with_contexts(outer_frames);
+    }
+    operation_failed_fallback(&format!("{err:#}"))
 }
 
 /// Exec with no result frame. Takes the target; rendering lives here.
@@ -1288,8 +1407,10 @@ pub fn remote_target_failed(target: &str, reason: Option<&str>) -> Diagnostic {
 }
 
 /// Guest EXIT relay. Takes the target plus the code; rendering lives
-/// here. Attached as a typed context over the `ExitRequest` (never
-/// stringified), so the host exit-code walk keeps working.
+/// here. The `ExitRequest` rides as the chained source under this
+/// Diagnostic head (never stringified), so the host exit-code walk
+/// (`exit_code_of_diag`) keeps working and `{err:#}` renders the
+/// target line plus the typed request exactly once.
 pub fn remote_target_exit_status(target: &str, code: i64) -> Diagnostic {
     let message = format!("{KEYWORD_REMOTE} target '{target}' exited with code {code}");
     Diagnostic::new(
@@ -1473,6 +1594,14 @@ mod tests {
         anyhow::Error::msg(msg.to_string())
     }
 
+    fn reason_sample(msg: &str) -> Diagnostic {
+        Diagnostic::new(
+            "test.reason.sample",
+            msg.to_string(),
+            Diagnostic::make_fields(&[]),
+        )
+    }
+
     fn tokenize_err() -> shell_words::ParseError {
         shell_words::split("\"unterminated").unwrap_err()
     }
@@ -1496,7 +1625,7 @@ mod tests {
     #[test]
     fn each_failure_has_a_distinct_key() {
         let err = io_err("boom");
-        let chain = anyhow_err("boom");
+        let chain = reason_sample("boom");
         let shell_err = tokenize_err();
         let tcp_key = named_key("web");
         let keys = [
@@ -1594,6 +1723,12 @@ mod tests {
             remote_transfer_scratch_tempdir_failed(&chain).key(),
             remote_stream_write_failed(&chain).key(),
             remote_stream_flush_failed(&chain).key(),
+            remote_stdout_route_failed(&err).key(),
+            remote_stderr_route_failed(&err).key(),
+            remote_result_stage_write_failed(&err).key(),
+            remote_fetch_stage_read_failed(&err).key(),
+            remote_stage_hash_failed(&err).key(),
+            operation_failed(&chain).key(),
             remote_hello_encode_failed(&serde_err()).key(),
             remote_verdict_decode_failed(&serde_err()).key(),
             remote_fetch_descriptor_encode_failed(&serde_err()).key(),
@@ -1670,7 +1805,7 @@ mod tests {
     #[test]
     fn messages_match_canonical_wording() {
         let err = io_err("boom");
-        let chain = anyhow_err("boom");
+        let chain = reason_sample("boom");
         let shell_err = tokenize_err();
         assert_eq!(
             pump_worker_panicked("NET_ACCEPT", "input worker").message(),
@@ -1992,6 +2127,19 @@ mod tests {
             remote_stdin_end_failed(&chain).message(),
             "REMOTE stdin end failed: boom"
         );
+        assert_eq!(operation_failed(&reason_sample("boom")).message(), "boom");
+        assert_eq!(operation_failed_fallback("boom").message(), "boom");
+        assert_eq!(from_anyhow(anyhow_err("boom")).message(), "boom");
+        assert_eq!(
+            from_anyhow(anyhow_err("boom")).key(),
+            "net.operation.failed"
+        );
+        let framed_keyed = remote_unknown_response_tag(99);
+        let framed_key = framed_keyed.key();
+        let wrapped = anyhow::Error::new(framed_keyed).context("outer frame");
+        let reclaimed_framed = from_anyhow(wrapped);
+        assert_eq!(reclaimed_framed.key(), framed_key);
+        assert_eq!(reclaimed_framed.contexts(), &["outer frame".to_string()]);
         assert_eq!(
             remote_unknown_response_tag(99).message(),
             "REMOTE target sent unknown response tag 99"
@@ -2035,6 +2183,26 @@ mod tests {
         assert_eq!(
             remote_stream_flush_failed(&chain).message(),
             "REMOTE stream flush failed: boom"
+        );
+        assert_eq!(
+            remote_stdout_route_failed(&err).message(),
+            "REMOTE stdout route failed: boom"
+        );
+        assert_eq!(
+            remote_stderr_route_failed(&err).message(),
+            "REMOTE stderr route failed: boom"
+        );
+        assert_eq!(
+            remote_result_stage_write_failed(&err).message(),
+            "REMOTE result stage write failed: boom"
+        );
+        assert_eq!(
+            remote_fetch_stage_read_failed(&err).message(),
+            "REMOTE fetch stage read failed: boom"
+        );
+        assert_eq!(
+            remote_stage_hash_failed(&err).message(),
+            "REMOTE stage hash failed: boom"
         );
         assert_eq!(
             remote_hello_encode_failed(&serde_err()).message(),

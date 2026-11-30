@@ -60,12 +60,13 @@ define_pipeline! {
 }
 
 /// Parse a script using the production `lower_command` dispatcher.
-/// The typed `ParseError` converts into `anyhow::Error` at this boundary
+/// The typed `ParseError` lifts into a `Diagnostic` at this boundary
+/// via `engine_parse_failed` (keyed payloads reclaimed verbatim),
 /// with no intermediate `.context()` wrapping, so the message survives.
 /// Builtin function names seed the reserved set, so `FUNC` shadowing a
 /// native fails here; hosts unknown at parse time fall back to the runtime
 /// `define_func` guard.
-pub fn parse_script(input: &str) -> anyhow::Result<Vec<oxdock_parser::Step>> {
+pub fn parse_script(input: &str) -> oxdock_diagnostics::DiagnosticResult<Vec<oxdock_parser::Step>> {
     parse_script_with_modules(input, std_module_table())
 }
 
@@ -78,15 +79,11 @@ pub fn parse_script(input: &str) -> anyhow::Result<Vec<oxdock_parser::Step>> {
 pub fn parse_script_with_modules(
     input: &str,
     modules: oxdock_parser::ModuleTable,
-) -> anyhow::Result<Vec<oxdock_parser::Step>> {
+) -> oxdock_diagnostics::DiagnosticResult<Vec<oxdock_parser::Step>> {
     let mut reserved = builtin_function_names();
     reserved.extend(modules.reserved_base_names());
-    Ok(oxdock_parser::parse_script_with_modules(
-        input,
-        lower_command,
-        reserved,
-        modules,
-    )?)
+    oxdock_parser::parse_script_with_modules(input, lower_command, reserved, modules)
+        .map_err(|e| crate::exec::diagnostics::engine_parse_failed(&e))
 }
 
 /// Parse with modules plus single-file `EXPORT` metadata and `#` docs.
@@ -94,15 +91,11 @@ pub fn parse_script_with_modules(
 pub fn parse_script_with_modules_and_exports(
     input: &str,
     modules: oxdock_parser::ModuleTable,
-) -> anyhow::Result<oxdock_parser::ParsedScript> {
+) -> oxdock_diagnostics::DiagnosticResult<oxdock_parser::ParsedScript> {
     let mut reserved = builtin_function_names();
     reserved.extend(modules.reserved_base_names());
-    Ok(oxdock_parser::parse_script_with_modules_and_exports(
-        input,
-        lower_command,
-        reserved,
-        modules,
-    )?)
+    oxdock_parser::parse_script_with_modules_and_exports(input, lower_command, reserved, modules)
+        .map_err(|e| crate::exec::diagnostics::engine_parse_failed(&e))
 }
 
 #[cfg(test)]
@@ -702,9 +695,7 @@ mod tests {
         let err = run_steps_without_snapshot(&root, &steps).unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("ASYNC process exited with status")
-                || msg.contains("exit status: 7")
-                || msg.contains("exit code: 7"),
+            msg.contains("exited with status 7"),
             "should surface failing ASYNC exit code"
         );
     }

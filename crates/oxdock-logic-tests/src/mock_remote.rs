@@ -8,8 +8,30 @@
 
 use anyhow::{Result, anyhow};
 use oxdock_core::{Engine, ExecIo, RemoteRequest, RemoteResponse, RemoteRunner};
+use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 use oxdock_fs::{GuardedPath, PathResolver, WorkspaceFs};
 use std::sync::{Arc, Mutex};
+
+/// Test-only failure owner: the mock is harness code (out of scope for
+/// prod dep closure), so internal helpers stay `anyhow` and convert at
+/// the single trait boundary with the full chain inlined. One key
+/// covers every mock failure mode; the message carries `{err:#}` so
+/// transport-context assertions keep passing. Guest EXIT codes ride
+/// typed (`ExitRequest` as source) instead of flattening into text,
+/// so the host `exit_status` wrapper keys off them exactly like the
+/// production session relay.
+fn mock_failed(err: anyhow::Error) -> Diagnostic {
+    let code = oxdock_core::exit_code_of(&err);
+    let mut diag = Diagnostic::new(
+        "test.remote.mock_failed",
+        format!("{err:#}"),
+        Diagnostic::make_fields(&[]),
+    );
+    if let Some(code) = code {
+        diag = diag.with_source(Arc::new(oxdock_core::ExitRequest::new(code)));
+    }
+    diag
+}
 
 /// In-process stand-in for a REMOTE transport session: sealed guest
 /// execution on a temp workspace with the same engine and parser the host
@@ -151,14 +173,18 @@ impl MockRemoteRunner {
 }
 
 impl RemoteRunner for MockRemoteRunner {
-    fn run_remote(&self, request: RemoteRequest, fs: &dyn WorkspaceFs) -> Result<RemoteResponse> {
+    fn run_remote(
+        &self,
+        request: RemoteRequest,
+        fs: &dyn WorkspaceFs,
+    ) -> DiagnosticResult<RemoteResponse> {
         let stdin_bytes = match &request.stdin {
-            Some(backend) => Self::drain_backend(backend)?,
+            Some(backend) => Self::drain_backend(backend).map_err(mock_failed)?,
             None => Vec::new(),
         };
         let temp = GuardedPath::tempdir()?;
         let root = temp.as_guarded_path().clone();
-        Self::seed(fs, &root, &request.fetch_files, &request.fetch_dirs)?;
+        Self::seed(fs, &root, &request.fetch_files, &request.fetch_dirs).map_err(mock_failed)?;
 
         let stdout_sink: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let stderr_sink: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
@@ -171,16 +197,22 @@ impl RemoteRunner for MockRemoteRunner {
         io.set_remote_guest(true);
         Engine::new()
             .with_io(io)
-            .run_script(&root, &request.script_text)?;
+            .run_script(&root, &request.script_text)
+            .map_err(|diag| mock_failed(anyhow::Error::from(diag)))?;
 
         let guest_resolver = PathResolver::new(root.root(), root.root())?;
         let host_root = fs.root().clone();
         for (guest_src, host_dst) in &request.push_decls {
             let src = root.join(guest_src).map_err(|err| {
-                anyhow!("guest push source {guest_src:?} escapes staging: {err:#}")
+                mock_failed(anyhow!(
+                    "guest push source {guest_src:?} escapes staging: {err:#}"
+                ))
             })?;
-            match guest_resolver.entry_kind(&src) {
-                Ok(oxdock_fs::EntryKind::Dir) => {
+            let kind = guest_resolver.entry_kind(&src).map_err(|err| {
+                mock_failed(anyhow!("guest push source {guest_src:?} missing: {err:#}"))
+            })?;
+            match kind {
+                oxdock_fs::EntryKind::Dir => {
                     Self::copy_dir_back(
                         fs,
                         &host_root,
@@ -188,13 +220,12 @@ impl RemoteRunner for MockRemoteRunner {
                         &root,
                         guest_src,
                         host_dst,
-                    )?;
+                    )
+                    .map_err(mock_failed)?;
                 }
-                Ok(_) => {
-                    Self::copy_back(fs, &host_root, &guest_resolver, &root, guest_src, host_dst)?;
-                }
-                Err(err) => {
-                    anyhow::bail!("guest push source {guest_src:?} missing: {err:#}");
+                _ => {
+                    Self::copy_back(fs, &host_root, &guest_resolver, &root, guest_src, host_dst)
+                        .map_err(mock_failed)?;
                 }
             }
         }

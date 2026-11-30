@@ -24,6 +24,11 @@ const OPT_MAX_LEVEL: &str = "max_level";
 const OPT_FORMAT: &str = "format";
 const OPT_DELIMITER: &str = "delimiter";
 
+/// Wire value selecting the tree TOC layout. Shared by the default
+/// and the match arm, so a rename is one edit. (`inline` stays
+/// inline: single prod use.)
+const TOC_FORMAT_TREE: &str = "tree";
+
 /// Escape pipe characters so `|` inside a value does not break the
 /// enclosing Markdown table. Newlines become `<br>` so a multi line
 /// value stays within one table row.
@@ -340,7 +345,7 @@ pub fn resolve_toc_options(
                 .expect("check_value_at verified STRING")
                 .to_string()
         }
-        None => "tree".to_string(),
+        None => TOC_FORMAT_TREE.to_string(),
     };
     let delimiter = match map.get(OPT_DELIMITER) {
         Some(value) => {
@@ -358,7 +363,7 @@ pub fn resolve_toc_options(
         None => " | ".to_string(),
     };
     let format = match format_raw.as_str() {
-        "tree" => TocFormat::Tree,
+        TOC_FORMAT_TREE => TocFormat::Tree,
         "inline" => TocFormat::Inline,
         other => {
             return Err(md_diag::toc_invalid_format(other));

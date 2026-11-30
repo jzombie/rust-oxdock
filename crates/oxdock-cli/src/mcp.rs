@@ -7,7 +7,7 @@
 
 use std::io::IsTerminal;
 
-use anyhow::Result;
+use oxdock_diagnostics::DiagnosticResult;
 
 use crate::{Options, ScriptSource, cli_host_modules_with, cli_host_types, errors, read_script};
 
@@ -16,7 +16,7 @@ use crate::{Options, ScriptSource, cli_host_modules_with, cli_host_types, errors
 /// (linear steps run once), then serves until the client disconnects.
 /// Edits to the script file hot-swap the session; broken edits keep
 /// serving the old tools with a stderr note.
-pub fn serve_mcp(opts: Options, workspace_root: oxdock_fs::GuardedPath) -> Result<()> {
+pub fn serve_mcp(opts: Options, workspace_root: oxdock_fs::GuardedPath) -> DiagnosticResult<()> {
     if std::io::stdin().is_terminal() || std::io::stdout().is_terminal() {
         return Err(errors::mcp_needs_stdio());
     }
@@ -46,5 +46,5 @@ pub fn serve_mcp(opts: Options, workspace_root: oxdock_fs::GuardedPath) -> Resul
         types,
         watch: true,
     })?;
-    Ok(oxdock_mcp::serve_stdio_blocking(handler)?)
+    oxdock_mcp::serve_stdio_blocking(handler)
 }

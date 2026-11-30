@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+pub use oxdock_diagnostics::{Diagnostic, DiagnosticResult, flatten_chain};
 use oxdock_fs::{
     GuardedPath, LazyGuardedTempDir, PathResolver, WorkspaceFs, discover_workspace_root,
     env as oxdock_env, init_temp_gc,
@@ -14,8 +14,8 @@ use oxdock_core::ExecIo;
 pub use oxdock_core::{
     Engine, EngineOutput, ExecState, ExitRequest, FuncKind, FuncMeta, FuncParam, HostModule,
     HostRegistration, NativeFn, OxDockFn, OxDockType, PureFn, PushManifestSink, StepCtx,
-    TypeDescriptor, Value, dry_run_closure, exit_code_of, parse_script, parse_script_with_modules,
-    run_steps, run_steps_with_context, run_steps_with_context_result,
+    TypeDescriptor, Value, dry_run_closure, exit_code_of, exit_code_of_diag, parse_script,
+    parse_script_with_modules, run_steps, run_steps_with_context, run_steps_with_context_result,
     run_steps_with_lazy_snapshot_and_modules_and_entry, run_steps_with_manager_with_modules,
     run_steps_with_manager_with_modules_and_entry, run_steps_without_snapshot,
 };
@@ -132,7 +132,7 @@ fn run_cli_steps(
     #[cfg(feature = "net")] registry: Option<&Arc<EndpointRegistry>>,
     #[cfg(not(feature = "net"))] registry: Option<&Arc<()>>,
     entry_file: Option<GuardedPath>,
-) -> Result<oxdock_core::exec::LazyRunOutput> {
+) -> DiagnosticResult<oxdock_core::exec::LazyRunOutput> {
     run_steps_with_lazy_snapshot_and_modules_and_entry(
         workspace_root,
         steps,
@@ -146,7 +146,7 @@ fn run_cli_steps(
 /// Parse a CLI script against STD plus any bundled host modules. Without
 /// extra modules this is exactly `parse_script`, so base-build behavior
 /// never changes.
-fn parse_cli_script(script: &str) -> Result<Vec<Step>> {
+fn parse_cli_script(script: &str) -> DiagnosticResult<Vec<Step>> {
     parse_script_with_modules(script, cli_module_table()).map_err(|e| {
         if let Some(unlinked) = unlinked_module_error(script) {
             return unlinked;
@@ -176,7 +176,7 @@ fn unlinked_modules() -> Vec<(&'static str, &'static str)> {
 /// token level: the genuine error rides through), in full-feature
 /// builds (nothing is unlinked), or when no unlinked module is
 /// imported (genuine parse error rides through unchanged).
-fn unlinked_module_error(script: &str) -> Option<anyhow::Error> {
+fn unlinked_module_error(script: &str) -> Option<oxdock_diagnostics::Diagnostic> {
     let unlinked = unlinked_modules();
     if unlinked.is_empty() {
         return None;
@@ -265,7 +265,7 @@ fn print_dry_run(
     steps: &[Step],
     script: &ScriptSource,
     workspace_root: &GuardedPath,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let table = cli_module_table();
     let entry_file = entry_file_of(script);
     // Shared validation before any listing: same closure check as
@@ -297,21 +297,22 @@ fn print_dry_run(
     Ok(())
 }
 
-pub fn run() -> Result<()> {
+pub fn run() -> DiagnosticResult<()> {
     init_temp_gc();
     let workspace_root = discover_workspace_root().map_err(|e| errors::guard_workspace_root(&e))?;
 
     let mut args = std::env::args().skip(1);
-    // `--help`/`-h` and `--version`/`-V` surface as text in the parse
-    // error (parse must not exit the process itself: it is public
-    // library API). Print it and succeed so the binary exits 0.
+    // `--help`/`-h` and `--version`/`-V` surface as keyed parse
+    // diagnostics (parse must not exit the process itself: it is
+    // public library API). Print the message and succeed so the
+    // binary exits 0.
     let opts = match Options::parse(&mut args, &workspace_root) {
         Ok(opts) => opts,
-        Err(err) if err.to_string() == version() => {
+        Err(err) if err.key() == "cli.version_requested" => {
             println!("{err}");
             return Ok(());
         }
-        Err(err) if err.to_string() == usage() => {
+        Err(err) if err.key() == "cli.help_requested" => {
             print!("{err}");
             return Ok(());
         }
@@ -368,8 +369,8 @@ pub fn run() -> Result<()> {
 /// Process exit status for a failed CLI run: relays an `EXIT` code (host
 /// or guest-relayed) clamped to the portable 0..=255 range, 1 for every
 /// other failure.
-pub fn process_exit_code(err: &anyhow::Error) -> i32 {
-    exit_code_of(err)
+pub fn process_exit_code(err: &Diagnostic) -> i32 {
+    exit_code_of_diag(err)
         .map(|code| code.clamp(0, 255) as i32)
         .unwrap_or(1)
 }
@@ -383,7 +384,7 @@ pub enum ScriptSource {
 /// URLs never resolve to workspace files: fail with the input intact
 /// instead of letting normalization mangle the scheme. Present fact
 /// about this argument, not a claim about imports.
-fn reject_url_script(text: &str) -> Result<()> {
+fn reject_url_script(text: &str) -> DiagnosticResult<()> {
     if text.contains("://") {
         return Err(errors::script_not_local(text));
     }
@@ -416,7 +417,7 @@ impl Options {
     pub fn parse(
         args: &mut impl Iterator<Item = String>,
         workspace_root: &GuardedPath,
-    ) -> Result<Self> {
+    ) -> DiagnosticResult<Self> {
         use lexopt::Arg::{Long, Short, Value};
 
         let mut script: Option<ScriptSource> = None;
@@ -438,7 +439,7 @@ impl Options {
         // remainder stays verbatim. Bare empties stay intact here: only
         // pre-script positionals skip them.
         let drain_tail =
-            |parser: &mut lexopt::Parser, strip_leading: bool| -> Result<Vec<String>> {
+            |parser: &mut lexopt::Parser, strip_leading: bool| -> DiagnosticResult<Vec<String>> {
                 let mut raw = parser.raw_args().map_err(|e| errors::arg_lex_error(&e))?;
                 let Some(first_os) = raw.next() else {
                     return Ok(Vec::new());
@@ -457,7 +458,7 @@ impl Options {
         // empties up front would shift every following value. Bare empty
         // positionals are skipped in the `Value` arm instead.
         let mut parser = lexopt::Parser::from_args(args.by_ref());
-        while let Some(arg) = parser.next()? {
+        while let Some(arg) = parser.next().map_err(|e| errors::arg_lex_error(&e))? {
             match arg {
                 Long("script") => {
                     let path = value_string(
@@ -551,10 +552,10 @@ impl Options {
                     remotes.push(oxdock_net_plugin::parse_remote_arg(&raw)?);
                 }
                 Long("help") | Short('h') => {
-                    bail!("{}", usage());
+                    return Err(errors::help_requested());
                 }
                 Long("version") | Short('V') | Short('v') => {
-                    bail!("{}", version());
+                    return Err(errors::version_requested());
                 }
                 Value(value) => {
                     let text = value_string(value)?;
@@ -596,8 +597,12 @@ impl Options {
                     script_args = drain_tail(&mut parser, true)?;
                     break;
                 }
-                Long(other) => return Err(errors::unexpected_flag(other, true)),
-                Short(other) => return Err(errors::unexpected_flag(&other.to_string(), false)),
+                Long(other) => {
+                    return Err(errors::unexpected_flag(other, true));
+                }
+                Short(other) => {
+                    return Err(errors::unexpected_flag(&other.to_string(), false));
+                }
             }
         }
 
@@ -618,7 +623,7 @@ impl Options {
 
 /// Option/positional text out of a lexopt value. Inputs arrive as
 /// `String`, so non-UTF8 is unreachable in practice; fail loudly anyway.
-fn value_string(value: std::ffi::OsString) -> Result<String> {
+fn value_string(value: std::ffi::OsString) -> DiagnosticResult<String> {
     value.into_string().map_err(|_| errors::arg_not_utf8())
 }
 
@@ -627,7 +632,7 @@ pub fn version() -> String {
     format!("oxdock {}", env!("CARGO_PKG_VERSION"))
 }
 
-pub fn execute(opts: Options, workspace_root: GuardedPath) -> Result<()> {
+pub fn execute(opts: Options, workspace_root: GuardedPath) -> DiagnosticResult<()> {
     init_temp_gc();
     execute_with_shell_runner(opts, workspace_root, run_shell, true)
 }
@@ -665,7 +670,10 @@ impl ExecutionResult {
     }
 }
 
-pub fn execute_with_result(opts: Options, workspace_root: GuardedPath) -> Result<ExecutionResult> {
+pub fn execute_with_result(
+    opts: Options,
+    workspace_root: GuardedPath,
+) -> DiagnosticResult<ExecutionResult> {
     if opts.shell {
         return Err(errors::shell_unsupported_in_result());
     }
@@ -814,7 +822,7 @@ fn report_ephemeral_publishes(flags: &EndpointFlags, registry: &Arc<EndpointRegi
 /// Without `net`, remote targets cannot exist: `--remote` is rejected
 /// at flag parse time; this covers programmatic `Options` carrying pairs.
 #[cfg(not(feature = "net"))]
-fn oxdock_net_plugin_stub_parse_remote(raw: &str) -> Result<(String, String)> {
+fn oxdock_net_plugin_stub_parse_remote(raw: &str) -> DiagnosticResult<(String, String)> {
     // Mirror the NET plugin's shape check without the dependency so the
     // flag stays diagnosed (not silently swallowed) in lean builds.
     match raw.split_once('=') {
@@ -827,7 +835,7 @@ fn oxdock_net_plugin_stub_parse_remote(raw: &str) -> Result<(String, String)> {
 
 /// Without `net`, remote targets cannot exist.
 #[cfg(not(feature = "net"))]
-fn check_no_net_remotes(remotes: &[(String, String)]) -> Result<()> {
+fn check_no_net_remotes(remotes: &[(String, String)]) -> DiagnosticResult<()> {
     if !remotes.is_empty() {
         return Err(errors::feature_required("--remote", "net"));
     }
@@ -838,7 +846,7 @@ fn check_no_net_remotes(remotes: &[(String, String)]) -> Result<()> {
 /// rejected (parse time already bails; this covers programmatic `Options`),
 /// while `--offline` or no flags proceed socketless.
 #[cfg(not(feature = "net"))]
-fn check_no_net_endpoints(flags: &EndpointFlags) -> Result<()> {
+fn check_no_net_endpoints(flags: &EndpointFlags) -> DiagnosticResult<()> {
     if !flags.listens.is_empty() || !flags.publishes.is_empty() {
         return Err(errors::feature_required("--listen/-p", "net"));
     }
@@ -848,7 +856,7 @@ fn check_no_net_endpoints(flags: &EndpointFlags) -> Result<()> {
 /// Read the script source without creating any execution state. The
 /// read resolves against the script path's own root, so scripts
 /// outside the execution workspace load exactly like scripts inside it.
-fn read_script(source: &ScriptSource) -> Result<String> {
+fn read_script(source: &ScriptSource) -> DiagnosticResult<String> {
     match source {
         ScriptSource::Path(path) => {
             let resolver = PathResolver::new(path.root(), path.root())?;
@@ -861,7 +869,7 @@ fn read_script(source: &ScriptSource) -> Result<String> {
             io::stdin()
                 .lock()
                 .read_to_string(&mut buf)
-                .map_err(|e| errors::read_script_stdin(&anyhow::Error::from(e)))?;
+                .map_err(|e| errors::read_script_stdin(&e))?;
             Ok(buf)
         }
     }
@@ -872,9 +880,9 @@ fn execute_with_shell_runner<F>(
     workspace_root: GuardedPath,
     shell_runner: F,
     require_tty: bool,
-) -> Result<()>
+) -> DiagnosticResult<()>
 where
-    F: FnOnce(&GuardedPath, &GuardedPath) -> Result<()>,
+    F: FnOnce(&GuardedPath, &GuardedPath) -> DiagnosticResult<()>,
 {
     #[cfg(windows)]
     maybe_reexec_shell_to_temp(&opts)?;
@@ -901,7 +909,7 @@ where
                 stdin
                     .lock()
                     .read_to_string(&mut buf)
-                    .map_err(|e| errors::read_script_stdin(&anyhow::Error::from(e)))?;
+                    .map_err(|e| errors::read_script_stdin(&e))?;
                 buf
             }
         }
@@ -1011,9 +1019,13 @@ where
 }
 
 #[cfg(test)]
-fn execute_for_test<F>(opts: Options, workspace_root: GuardedPath, shell_runner: F) -> Result<()>
+fn execute_for_test<F>(
+    opts: Options,
+    workspace_root: GuardedPath,
+    shell_runner: F,
+) -> DiagnosticResult<()>
 where
-    F: FnOnce(&GuardedPath, &GuardedPath) -> Result<()>,
+    F: FnOnce(&GuardedPath, &GuardedPath) -> DiagnosticResult<()>,
 {
     execute_with_shell_runner(opts, workspace_root, shell_runner, false)
 }
@@ -1039,7 +1051,7 @@ fn has_controlling_tty() -> bool {
 }
 
 #[cfg(windows)]
-fn maybe_reexec_shell_to_temp(opts: &Options) -> Result<()> {
+fn maybe_reexec_shell_to_temp(opts: &Options) -> DiagnosticResult<()> {
     // Only used for interactive shells. Copy the binary to a temp path and run it there so the
     // original target exe is free for rebuilding while the shell stays open.
     if !opts.shell {
@@ -1053,8 +1065,7 @@ fn maybe_reexec_shell_to_temp(opts: &Options) -> Result<()> {
         return Ok(());
     }
 
-    let self_path = std::env::current_exe()
-        .map_err(|e| errors::determine_current_exe(&anyhow::Error::from(e)))?;
+    let self_path = std::env::current_exe().map_err(|e| errors::determine_current_exe(&e))?;
     let base_temp = GuardedPath::new_root(std::env::temp_dir().as_path())
         .map_err(|e| errors::guard_system_temp_dir(&e))?;
     let ts = std::time::SystemTime::now()
@@ -1082,15 +1093,14 @@ fn maybe_reexec_shell_to_temp(opts: &Options) -> Result<()> {
     let mut cmd = CommandBuilder::new(dest.as_path());
     cmd.args(std::env::args_os().skip(1));
     cmd.env(oxdock_env::oxdock::SHELL_REEXEC, "1");
-    cmd.spawn().map_err(|e| {
-        errors::spawn_shell_from(&dest.display().to_string(), &anyhow::Error::from(e))
-    })?;
+    cmd.spawn()
+        .map_err(|e| errors::spawn_shell_from(&dest.display().to_string(), &e))?;
 
     // Exit immediately so the original binary can be rebuilt while the shell child stays running.
     std::process::exit(0);
 }
 
-pub fn run_script(workspace_root: &GuardedPath, steps: &[Step]) -> Result<()> {
+pub fn run_script(workspace_root: &GuardedPath, steps: &[Step]) -> DiagnosticResult<()> {
     run_steps_with_context(workspace_root, workspace_root, steps)
 }
 
@@ -1121,12 +1131,8 @@ fn shell_banner(cwd: &GuardedPath, workspace_root: &GuardedPath) -> String {
     "}
 }
 
-fn run_shell(cwd: &GuardedPath, workspace_root: &GuardedPath) -> Result<()> {
-    Ok(oxdock_process::spawn_interactive_shell(
-        cwd,
-        workspace_root,
-        &shell_banner(cwd, workspace_root),
-    )?)
+fn run_shell(cwd: &GuardedPath, workspace_root: &GuardedPath) -> DiagnosticResult<()> {
+    oxdock_process::spawn_interactive_shell(cwd, workspace_root, &shell_banner(cwd, workspace_root))
 }
 
 // `command_path` now lives in `oxdock-fs` to centralize Path usage.
@@ -1134,7 +1140,7 @@ fn run_shell(cwd: &GuardedPath, workspace_root: &GuardedPath) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::Context;
+    use anyhow::Result;
     use indoc::indoc;
     use oxdock_fs::PathResolver;
     use std::cell::{Cell, RefCell};
@@ -1174,8 +1180,7 @@ mod tests {
                 cwd.display()
             );
 
-            let temp_root = GuardedPath::new_root(cwd.root())
-                .context("construct guard for temp workspace root")?;
+            let temp_root = GuardedPath::new_root(cwd.root())?;
             let sub_dir = temp_root.join("sub")?;
             assert_eq!(
                 cwd.as_path(),
@@ -1708,6 +1713,7 @@ mod tests {
             let mut args = vec![flag.to_string()].into_iter();
             let err = Options::parse(&mut args, workspace.as_guarded_path())
                 .expect_err("version flag must not parse as options");
+            assert_eq!(err.key(), "cli.version_requested");
             assert_eq!(err.to_string(), version());
         }
     }
@@ -1725,6 +1731,7 @@ mod tests {
             let mut args = vec![flag.to_string()].into_iter();
             let err = Options::parse(&mut args, workspace.as_guarded_path())
                 .expect_err("help flag must not parse as options");
+            assert_eq!(err.key(), "cli.help_requested");
             assert_eq!(err.to_string(), usage());
         }
     }
@@ -2120,10 +2127,7 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.to_string().contains("SSH"), "{err}");
-        let diag = err
-            .downcast_ref::<oxdock_diagnostics::Diagnostic>()
-            .expect("CLI errors stay typed");
-        assert_eq!(diag.key(), "cli.module_unlinked", "{diag}");
+        assert_eq!(err.key(), "cli.module_unlinked", "{err}");
         Ok(())
     }
 
@@ -2148,10 +2152,7 @@ mod tests {
                 .expect_err("endpoint flag must fail without net");
             assert!(err.to_string().contains("`net` feature"), "{err:?}");
             // Typed path: stable key survives rewording.
-            let diag = err
-                .downcast_ref::<oxdock_diagnostics::Diagnostic>()
-                .expect("CLI errors stay typed");
-            assert_eq!(diag.key(), "cli.feature_required");
+            assert_eq!(err.key(), "cli.feature_required");
         }
         let mut args = vec!["--offline".to_string(), "-".to_string()].into_iter();
         let opts = Options::parse(&mut args, workspace.as_guarded_path()).expect("parse");
@@ -2194,10 +2195,7 @@ mod tests {
         };
         assert!(err.to_string().contains("NET"), "{err}");
         // Known-but-unlinked: the failure names the module and the key.
-        let diag = err
-            .downcast_ref::<oxdock_diagnostics::Diagnostic>()
-            .expect("CLI errors stay typed");
-        assert_eq!(diag.key(), "cli.module_unlinked", "{diag}");
+        assert_eq!(err.key(), "cli.module_unlinked", "{err}");
         Ok(())
     }
 
@@ -2233,12 +2231,7 @@ mod tests {
     fn unlinked_module_error_needs_a_real_import() {
         let err =
             super::unlinked_module_error("IMPORT [STD, NET]\n").expect("real import must map");
-        assert_eq!(
-            err.downcast_ref::<oxdock_diagnostics::Diagnostic>()
-                .expect("typed")
-                .key(),
-            "cli.module_unlinked"
-        );
+        assert_eq!(err.key(), "cli.module_unlinked");
         assert!(super::unlinked_module_error("// IMPORT [NET]\nECHO hi\n").is_none());
         assert!(super::unlinked_module_error("ECHO \"IMPORT [NET]\"\n").is_none());
         assert!(super::unlinked_module_error("ECHO hi\n").is_none());
@@ -2246,19 +2239,49 @@ mod tests {
 
     #[test]
     fn process_exit_code_relays_exit_requests() {
-        let exit = anyhow::Error::new(ExitRequest(3));
+        use std::sync::Arc as StdArc;
+        let exit = oxdock_diagnostics::Diagnostic::new(
+            "t.exit",
+            "exit 3".to_string(),
+            oxdock_diagnostics::Diagnostic::make_fields(&[]),
+        )
+        .with_source(StdArc::new(ExitRequest::new(3)));
         assert_eq!(process_exit_code(&exit), 3);
-        let relayed =
-            anyhow::Error::new(ExitRequest(3)).context("REMOTE 'prod' exited with code 3");
+        let relayed = oxdock_diagnostics::Diagnostic::new(
+            "t.exit",
+            "exit 3".to_string(),
+            oxdock_diagnostics::Diagnostic::make_fields(&[]),
+        )
+        .with_source(StdArc::new(ExitRequest::new(3)))
+        .with_contexts(vec!["REMOTE 'prod' exited with code 3".to_string()]);
         assert_eq!(process_exit_code(&relayed), 3);
-        assert_eq!(process_exit_code(&anyhow::anyhow!("boom")), 1);
+        let keyed = oxdock_core::exec::diagnostics::eval_exit_requested(3);
+        assert_eq!(process_exit_code(&keyed), 3);
+        let keyed_wrapped = oxdock_core::exec::diagnostics::eval_exit_requested(3)
+            .with_contexts(vec!["step 1".to_string()]);
+        assert_eq!(process_exit_code(&keyed_wrapped), 3);
+        assert_eq!(process_exit_code(&errors::shell_needs_tty()), 1);
         assert_eq!(
-            process_exit_code(&anyhow::Error::new(ExitRequest(300))),
+            process_exit_code(
+                &oxdock_diagnostics::Diagnostic::new(
+                    "t.exit",
+                    "exit 300".to_string(),
+                    oxdock_diagnostics::Diagnostic::make_fields(&[]),
+                )
+                .with_source(StdArc::new(ExitRequest::new(300)))
+            ),
             255,
             "codes clamp to the portable range"
         );
         assert_eq!(
-            process_exit_code(&anyhow::Error::new(ExitRequest(-1))),
+            process_exit_code(
+                &oxdock_diagnostics::Diagnostic::new(
+                    "t.exit",
+                    "exit -1".to_string(),
+                    oxdock_diagnostics::Diagnostic::make_fields(&[]),
+                )
+                .with_source(StdArc::new(ExitRequest::new(-1)))
+            ),
             0,
             "negative codes clamp to zero"
         );
@@ -2270,7 +2293,7 @@ mod windows_shell_tests {
     use super::*;
 
     #[test]
-    fn command_path_strips_verbatim_prefix() -> Result<()> {
+    fn command_path_strips_verbatim_prefix() -> DiagnosticResult<()> {
         let temp = GuardedPath::tempdir()?;
         let converted = oxdock_fs::command_path(temp.as_guarded_path());
         let as_str = converted.as_ref().display().to_string();

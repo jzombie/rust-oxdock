@@ -34,6 +34,21 @@ use oxdock_pipe::ScriptPipe;
 
 use crate::validate::{EndpointKey, VirtualEndpoint};
 
+/// Canonical module and func labels. Single spelling for the table
+/// below, the bound checks, and every caller tag, so a rename is one
+/// edit. Short bases (`LISTEN`, `SERVE`, ...) stay inline: single use
+/// each in the table.
+pub(crate) const MOD_NET: &str = "NET";
+pub(crate) const MOD_SSH: &str = "SSH";
+pub(crate) const FUNC_NET_LISTEN: &str = "NET_LISTEN";
+pub(crate) const FUNC_NET_CONNECT: &str = "NET_CONNECT";
+pub(crate) const FUNC_NET_PORT: &str = "NET_PORT";
+pub(crate) const FUNC_NET_ADDR: &str = "NET_ADDR";
+pub(crate) const FUNC_NET_ACCEPT: &str = "NET_ACCEPT";
+pub(crate) const FUNC_SSH_SERVE: &str = "SSH_SERVE";
+pub(crate) const FUNC_SSH_CONNECT: &str = "SSH_CONNECT";
+pub(crate) const FUNC_SSH_EXEC: &str = "SSH_EXEC";
+
 /// Cap on queued memory sessions per service: a client loop with no
 /// `ACCEPT` consumer must fail loudly instead of leaking pipe backends
 /// without bound. Mirrors the SSH `CHANNEL_CAPACITY = 64` precedent.
@@ -560,13 +575,17 @@ pub fn classify_service_call(module: &str, name: &str) -> Option<&'static str> {
         None => (None, name),
     };
     match (module, mod_part, base) {
-        ("NET", _, "NET_LISTEN") | ("NET", Some("NET"), "LISTEN") => Some("NET_LISTEN"),
-        ("NET", _, "NET_CONNECT") | ("NET", Some("NET"), "CONNECT") => Some("NET_CONNECT"),
-        ("NET", _, "NET_PORT") | ("NET", Some("NET"), "PORT") => Some("NET_PORT"),
-        ("NET", _, "NET_ADDR") | ("NET", Some("NET"), "ADDR") => Some("NET_ADDR"),
-        ("SSH", _, "SSH_SERVE") | ("SSH", Some("SSH"), "SERVE") => Some("SSH_SERVE"),
-        ("SSH", _, "SSH_CONNECT") | ("SSH", Some("SSH"), "CONNECT") => Some("SSH_CONNECT"),
-        ("SSH", _, "SSH_EXEC") | ("SSH", Some("SSH"), "EXEC") => Some("SSH_EXEC"),
+        (MOD_NET, _, FUNC_NET_LISTEN) | (MOD_NET, Some(MOD_NET), "LISTEN") => Some(FUNC_NET_LISTEN),
+        (MOD_NET, _, FUNC_NET_CONNECT) | (MOD_NET, Some(MOD_NET), "CONNECT") => {
+            Some(FUNC_NET_CONNECT)
+        }
+        (MOD_NET, _, FUNC_NET_PORT) | (MOD_NET, Some(MOD_NET), "PORT") => Some(FUNC_NET_PORT),
+        (MOD_NET, _, FUNC_NET_ADDR) | (MOD_NET, Some(MOD_NET), "ADDR") => Some(FUNC_NET_ADDR),
+        (MOD_SSH, _, FUNC_SSH_SERVE) | (MOD_SSH, Some(MOD_SSH), "SERVE") => Some(FUNC_SSH_SERVE),
+        (MOD_SSH, _, FUNC_SSH_CONNECT) | (MOD_SSH, Some(MOD_SSH), "CONNECT") => {
+            Some(FUNC_SSH_CONNECT)
+        }
+        (MOD_SSH, _, FUNC_SSH_EXEC) | (MOD_SSH, Some(MOD_SSH), "EXEC") => Some(FUNC_SSH_EXEC),
         _ => None,
     }
 }
@@ -580,8 +599,8 @@ fn check_service_bound(
     func: &str,
     service: &str,
 ) -> DiagnosticResult<()> {
-    if func == "NET_PORT" || func == "NET_ADDR" {
-        let noun = if func == "NET_ADDR" {
+    if func == FUNC_NET_PORT || func == FUNC_NET_ADDR {
+        let noun = if func == FUNC_NET_ADDR {
             "address"
         } else {
             "port"
@@ -591,7 +610,7 @@ fn check_service_bound(
     let endpoint = crate::validate::parse_virtual_endpoint(service, func)?;
     let key = EndpointKey::tcp(endpoint);
     let sockets = match func {
-        "SSH_SERVE" | "SSH_CONNECT" | "SSH_EXEC" => SocketRequirement::SocketRequired,
+        FUNC_SSH_SERVE | FUNC_SSH_CONNECT | FUNC_SSH_EXEC => SocketRequirement::SocketRequired,
         _ => SocketRequirement::SocketlessOk,
     };
     match registry.slot_kind(&key) {

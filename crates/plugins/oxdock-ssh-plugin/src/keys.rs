@@ -37,7 +37,12 @@ pub fn load_or_create_host_key<P: ProcessManager>(
             .map_err(ssh_diag::host_key_encode_failed)?;
         match resolver.write_private_file(&guarded, pem.as_bytes()) {
             Ok(()) => return Ok(Some(key)),
-            Err(err) if is_io_kind(&err, std::io::ErrorKind::AlreadyExists) => {
+            Err(err)
+                if is_io_kind(
+                    &anyhow::Error::from(err.clone()),
+                    std::io::ErrorKind::AlreadyExists,
+                ) =>
+            {
                 // Lost the first-start race: the winner creates the file
                 // empty (`create_new`) and fills it after, so a first
                 // read here can catch a partial PEM. Retry briefly; a
@@ -51,7 +56,7 @@ pub fn load_or_create_host_key<P: ProcessManager>(
                 // partial so the next boot regenerates instead of
                 // tripping the parse gate on our own rubbish.
                 let _ = resolver.remove_file(&guarded);
-                return Err(ssh_diag::host_key_write_failed(&err));
+                return Err(err);
             }
         }
     }

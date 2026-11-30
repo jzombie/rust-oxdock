@@ -111,7 +111,7 @@ impl CommandBuilder {
         #[cfg(miri)]
         {
             let snap = self.snapshot();
-            synthetic_status(&snap).map_err(proc_diag::from_anyhow)
+            Ok(synthetic_status(&snap))
         }
 
         #[cfg(not(miri))]
@@ -126,7 +126,7 @@ impl CommandBuilder {
         #[cfg(miri)]
         {
             let snap = self.snapshot();
-            synthetic_output(&snap).map_err(proc_diag::from_anyhow)
+            Ok(synthetic_output(&snap))
         }
 
         #[cfg(not(miri))]

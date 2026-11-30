@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use oxdock_diagnostics::{DiagnosticResult as Result, flatten_chain};
 
 use crate::errors;
 use muxio_core::rpc::rpc_internals::RpcStreamEvent;
@@ -131,6 +131,9 @@ type HelloMap = Arc<Mutex<HashMap<u32, Vec<u8>>>>;
 /// Serve one transport lifetime: register handlers, then block until the
 /// host closes stdin. Exactly one exec per transport; the exec runs on a
 /// worker thread while the server read loop stays alive for live stdin.
+/// Handler registration failures surface behind the keyed
+/// `serve_handler_register_failed` owner (foreign
+/// `RpcServiceEndpointError` inlined as cause text).
 pub fn serve() -> Result<()> {
     use std::io::IsTerminal;
     if std::io::stdin().is_terminal() || std::io::stdout().is_terminal() {
@@ -153,7 +156,8 @@ pub fn serve() -> Result<()> {
             move |event, responder, _ctx| {
                 answer_handshake_event(&hellos, &surface, &module_digest, event, &responder);
             },
-        ))?;
+        ))
+        .map_err(|err| errors::serve_handler_register_failed("handshake", &err))?;
     }
 
     // Exec: the full section state machine below. One exec per
@@ -165,7 +169,8 @@ pub fn serve() -> Result<()> {
             move |event, responder, _ctx| {
                 exec_event(&exec_map, &responder, event);
             },
-        ))?;
+        ))
+        .map_err(|err| errors::serve_handler_register_failed("exec", &err))?;
     }
 
     // Close: acknowledge and let the host drop the transport.
@@ -177,7 +182,8 @@ pub fn serve() -> Result<()> {
                     responder.respond(Vec::new(), true);
                 }
             },
-        ))?;
+        ))
+        .map_err(|err| errors::serve_handler_register_failed("close", &err))?;
     }
 
     // All handlers are registered before the first byte routes: the
@@ -201,7 +207,7 @@ fn exec_event(exec_map: &ExecMap, responder: &StreamResponder, event: RpcStreamE
         } => {
             let entry = execs.entry(rpc_request_id).or_insert_with(GuestExec::new);
             if let Err(err) = feed_exec(entry, &bytes) {
-                let message = format!("{err:#}");
+                let message = flatten_chain(&err);
                 execs.remove(&rpc_request_id);
                 send_result(
                     responder,
@@ -269,7 +275,10 @@ fn feed_exec(exec: &mut GuestExec, bytes: &[u8]) -> Result<()> {
             return Err(errors::fetch_tar_no_stage());
         };
         use sha2::Digest;
-        stage.spill.write_all(chunk)?;
+        stage
+            .spill
+            .write_all(chunk)
+            .map_err(|err| errors::serve_fetch_spill_write_failed(&err))?;
         hash.update(chunk);
         exec.fetch_remaining -= take as u64;
         cursor = rest;
@@ -336,7 +345,11 @@ fn start_exec(exec: &mut GuestExec, responder: StreamResponder) {
     let staging = match prepare_staging(&mut stage.spill) {
         Ok(staging) => staging,
         Err(err) => {
-            fail_started_exec(&responder, exec, &format!("fetch unpack: {err:#}"));
+            fail_started_exec(
+                &responder,
+                exec,
+                &format!("fetch unpack: {}", flatten_chain(&err)),
+            );
             return;
         }
     };
@@ -410,19 +423,27 @@ fn prepare_staging(
             let mut writer = resolver.open_write(&dest)?;
             let mut buf = [0u8; 65536];
             loop {
-                let n = reader.read(&mut buf)?;
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|err| errors::serve_fetch_member_failed(&path, &err))?;
                 if n == 0 {
                     break;
                 }
-                writer.write_all(&buf[..n])?;
+                writer
+                    .write_all(&buf[..n])
+                    .map_err(|err| errors::serve_fetch_member_failed(&path, &err))?;
             }
-            writer.flush()?;
+            writer
+                .flush()
+                .map_err(|err| errors::serve_fetch_member_failed(&path, &err))?;
             Ok(())
         }
         tar::StreamedEntry::Symlink { path, target } => {
             // Fetch symlinks resolve to content host-side already; a
             // symlink member here is unexpected. Refuse rather than guess.
-            Err(errors::fetch_symlink_refused(&path, &target))
+            Err(anyhow::Error::from(errors::fetch_symlink_refused(
+                &path, &target,
+            )))
         }
     })?;
     Ok((staging, dir, resolver))
@@ -515,7 +536,7 @@ fn run_guest_engine(
                 send_result(
                     &responder,
                     false,
-                    &format!("{err:#}"),
+                    &flatten_chain(&err),
                     String::new(),
                     script_hash,
                     stdout_hash,
@@ -530,8 +551,8 @@ fn run_guest_engine(
             // Guest EXIT relays its code on the wire: the host re-raises
             // it as its own EXIT so the CLI exits with what the guest
             // asked for.
-            let code = crate::exit_code_of(&err);
-            (false, Some(format!("{err:#}")), code)
+            let code = crate::exit_code_of_diag(&err);
+            (false, Some(flatten_chain(&err)), code)
         }
     };
     let result = types::ExecResult {
@@ -657,11 +678,14 @@ fn pack_manifest(
     // leaking scope discipline — see below.
     let mut hashing = tar::HashingWriter::new(&mut spill);
     tar::pack_to(&mut hashing, &mut files, &dirs)?;
-    hashing.flush()?;
+    hashing
+        .flush()
+        .map_err(|err| errors::serve_push_spill_flush_failed(&err))?;
     drop(hashing);
     spill.rewind()?;
     // Hash by re-reading (one extra disk pass, O(1) memory).
-    let (sha, len) = oxdock_utils::hash_stream(&mut spill)?;
+    let (sha, len) = oxdock_utils::hash_stream(&mut spill)
+        .map_err(|err| errors::serve_push_spill_hash_failed(&err))?;
     spill.rewind()?;
     Ok((len, sha, spill, push_dir))
 }
