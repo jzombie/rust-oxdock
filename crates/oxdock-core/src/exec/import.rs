@@ -13,8 +13,6 @@
 
 use std::collections::HashMap;
 
-use anyhow::Result;
-
 use super::diagnostics as import_diag;
 use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{GuardedPath, WorkspaceFs};
@@ -34,14 +32,14 @@ use super::steps::{Flow, StepCtx, execute_steps};
 /// CWD). Each resolved path stays guard-checked under its own root;
 /// general file ops keep workspace containment. Single owner for the
 /// fallback so expansion, execution, and dry-run previews agree.
-fn read_import_bytes(fs: &dyn WorkspaceFs, resolved: &GuardedPath) -> Result<Vec<u8>> {
+fn read_import_bytes(fs: &dyn WorkspaceFs, resolved: &GuardedPath) -> DiagnosticResult<Vec<u8>> {
     match fs.read_file(resolved) {
         Ok(bytes) => Ok(bytes),
         Err(first) => {
             #[cfg(miri)]
             {
                 let _ = resolved;
-                Err(anyhow::Error::from(first))
+                Err(first)
             }
             #[cfg(not(miri))]
             {
@@ -54,15 +52,15 @@ fn read_import_bytes(fs: &dyn WorkspaceFs, resolved: &GuardedPath) -> Result<Vec
                 // Missing files fail here too; return the original
                 // workspace error to preserve the containment message.
                 if !fs.is_host_backed() {
-                    return Err(anyhow::Error::from(first));
+                    return Err(first);
                 }
                 let root = resolved.root();
                 match oxdock_fs::PathResolver::new(root, root) {
                     Ok(fallback) => match fallback.read_file(resolved) {
                         Ok(bytes) => Ok(bytes),
-                        Err(_) => Err(anyhow::Error::from(first)),
+                        Err(_) => Err(first),
                     },
-                    Err(_) => Err(anyhow::Error::from(first)),
+                    Err(_) => Err(first),
                 }
             }
         }
@@ -374,8 +372,8 @@ fn read_and_parse_import(
     path: &str,
     table: &ModuleTable,
 ) -> DiagnosticResult<Vec<Step>> {
-    let bytes = read_import_bytes(fs, resolved)
-        .map_err(|e| import_diag::import_cannot_read(path, &super::args::lift_dispatch_error(e)))?;
+    let bytes =
+        read_import_bytes(fs, resolved).map_err(|e| import_diag::import_cannot_read(path, &e))?;
     let text = std::str::from_utf8(&bytes).map_err(|e| import_diag::import_bad_utf8(path, &e))?;
     let table = table.clone();
     let mut reserved = super::native::builtin_function_names();
@@ -1623,7 +1621,7 @@ fn load_file<P: ProcessManager>(
         });
     }
     let bytes = read_import_bytes(state.fs.as_ref(), &resolved)
-        .map_err(|e| import_diag::import_cannot_read(path, &super::args::lift_dispatch_error(e)))?;
+        .map_err(|e| import_diag::import_cannot_read(path, &e))?;
     let text = std::str::from_utf8(&bytes).map_err(|e| import_diag::import_bad_utf8(path, &e))?;
     let table = state.module_table.clone();
     let mut reserved = super::native::builtin_function_names();

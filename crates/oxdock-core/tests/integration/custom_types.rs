@@ -9,6 +9,7 @@ use oxdock_core::{
     Engine, EngineOutput, Field, HostModule, OxDockFn, OxDockType, RecordSchema, STD_MODULE_NAME,
     TypeTag, Value,
 };
+use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 use oxdock_fs::{GuardedPath, GuardedTempDir, PathResolver, WorkspaceFs};
 use oxdock_func_macro::{oxdock_func, oxdock_type};
 use oxdock_process::MockProcessManager;
@@ -30,15 +31,19 @@ impl fmt::Display for Tag {
 
 /// Mint one opaque label.
 #[oxdock_func(pure)]
-fn make_tag() -> anyhow::Result<Value> {
+fn make_tag() -> DiagnosticResult<Value> {
     Ok(Value::mint_heap(Tag::descriptor(), Tag("demo".to_string())))
 }
 
 /// Read the payload back out through a descriptor-checked typed read.
 #[oxdock_func(pure, returns = TypeTag::String)]
-fn read_tag(val: Value) -> anyhow::Result<Value> {
+fn read_tag(val: Value) -> DiagnosticResult<Value> {
     let Some(tag) = val.read_heap::<Tag>(Tag::descriptor()) else {
-        anyhow::bail!("READ_TAG() expects an opaque TAG value");
+        return Err(Diagnostic::new(
+            "test.tag.expects_tag",
+            "READ_TAG() expects an opaque TAG value".to_string(),
+            Diagnostic::make_fields(&[]),
+        ));
     };
     Ok(Value::string(tag.0.clone()))
 }
@@ -564,7 +569,7 @@ impl fmt::Display for Matrix {
 
 /// Mint a fixed 2x2 grid.
 #[oxdock_func(pure)]
-fn make_matrix() -> anyhow::Result<Value> {
+fn make_matrix() -> DiagnosticResult<Value> {
     Ok(Value::mint_heap(
         Matrix::descriptor(),
         Matrix(vec![vec![1, 2], vec![3, 4]]),
@@ -573,24 +578,38 @@ fn make_matrix() -> anyhow::Result<Value> {
 
 /// Read one cell by row and column. Out-of-bounds indices are an error.
 #[oxdock_func(pure, returns = TypeTag::Int)]
-fn matrix_get(board: Value, row: i64, col: i64) -> anyhow::Result<Value> {
+fn matrix_get(board: Value, row: i64, col: i64) -> DiagnosticResult<Value> {
     let Some(grid) = board.read_heap::<Matrix>(Matrix::descriptor()) else {
-        anyhow::bail!("MATRIX_GET() expects a MATRIX value");
+        return Err(Diagnostic::new(
+            "test.matrix.expects_matrix",
+            "MATRIX_GET() expects a MATRIX value".to_string(),
+            Diagnostic::make_fields(&[]),
+        ));
     };
     let cell = usize::try_from(row)
         .ok()
         .and_then(|r| grid.0.get(r))
         .and_then(|r| usize::try_from(col).ok().and_then(|c| r.get(c)))
         .copied()
-        .ok_or_else(|| anyhow::anyhow!("MATRIX_GET() index [{row}, {col}] out of bounds"))?;
+        .ok_or_else(|| {
+            Diagnostic::new(
+                "test.matrix.out_of_bounds",
+                format!("MATRIX_GET() index [{row}, {col}] out of bounds"),
+                Diagnostic::make_fields(&[]),
+            )
+        })?;
     Ok(Value::int(cell))
 }
 
 /// Count the rows.
 #[oxdock_func(pure, returns = TypeTag::Int)]
-fn matrix_rows(board: Value) -> anyhow::Result<Value> {
+fn matrix_rows(board: Value) -> DiagnosticResult<Value> {
     let Some(grid) = board.read_heap::<Matrix>(Matrix::descriptor()) else {
-        anyhow::bail!("MATRIX_ROWS() expects a MATRIX value");
+        return Err(Diagnostic::new(
+            "test.matrix.expects_matrix",
+            "MATRIX_ROWS() expects a MATRIX value".to_string(),
+            Diagnostic::make_fields(&[]),
+        ));
     };
     Ok(Value::int(grid.0.len() as i64))
 }

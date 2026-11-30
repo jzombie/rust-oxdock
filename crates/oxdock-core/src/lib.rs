@@ -3,6 +3,7 @@ extern crate self as oxdock_core;
 pub mod exec;
 pub mod pipeline;
 pub use exec::*;
+pub use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 pub use oxdock_parser::{
     Arg, ArgType, CommandMeta, CommandSpec, Example, SCRIPT_MODULE_NAME, STD_MODULE_NAME, StepKind,
     all_metadata, all_structural_metadata, lower_command,

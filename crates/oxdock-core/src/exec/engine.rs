@@ -4,7 +4,7 @@
 //! assembly) lives here, so downstream integrations never touch it:
 //!
 //! ```rust
-//! use oxdock_core::{Engine, OxDockFn, OxDockType, Value};
+//! use oxdock_core::{DiagnosticResult, Engine, OxDockFn, OxDockType, Value};
 //! use oxdock_func_macro::{oxdock_func, oxdock_type};
 //! use std::fmt;
 //!
@@ -21,7 +21,7 @@
 //!
 //! /// Mint one opaque label.
 //! #[oxdock_func(pure)]
-//! fn engine_make_tag() -> anyhow::Result<Value> {
+//! fn engine_make_tag() -> DiagnosticResult<Value> {
 //!     Ok(Value::mint_heap(EngineTag::descriptor(), EngineTag("demo".into())))
 //! }
 //!
@@ -59,12 +59,12 @@
 //!
 //! ```rust
 //! use oxdock_func_macro::{oxdock_func, oxdock_type};
-//! use ::oxdock_core::{OxDockFn, OxDockType};
+//! use ::oxdock_core::{DiagnosticResult, OxDockFn, OxDockType};
 //! use ::oxdock_process::DefaultProcessManager;
 //!
 //! /// Echo one value back.
 //! #[oxdock_func(pure, name = "ECHO_VAL")]
-//! fn echo_val(val: ::oxdock_core::Value) -> ::anyhow::Result<::oxdock_core::Value> {
+//! fn echo_val(val: ::oxdock_core::Value) -> ::oxdock_core::DiagnosticResult<::oxdock_core::Value> {
 //!     Ok(val)
 //! }
 //!
@@ -73,7 +73,7 @@
 //! fn env_or<P: ::oxdock_core::ProcessManager>(
 //!     cx: &mut ::oxdock_core::StepCtx<P>,
 //!     key: String,
-//! ) -> ::anyhow::Result<::oxdock_core::Value> {
+//! ) -> ::oxdock_core::DiagnosticResult<::oxdock_core::Value> {
 //!     Ok(::oxdock_core::Value::string(cx.get_env(&key).unwrap_or_default()))
 //! }
 //!

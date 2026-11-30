@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use anyhow::Result;
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 use oxdock_fs::to_forward_slashes;
 use oxdock_fs::{GuardedPath, WorkspaceSelection};
@@ -871,10 +870,11 @@ pub struct FuncMeta {
 
 /// Pure scalar function: no filesystem, no scope, no process access.
 /// Usable from both AST evaluation and compiled RPN math.
-pub type PureFn = Arc<dyn Fn(Vec<Value>) -> Result<Value> + Send + Sync>;
+pub type PureFn = Arc<dyn Fn(Vec<Value>) -> DiagnosticResult<Value> + Send + Sync>;
 
 /// Stateful/IO function with full step context (fs, cwd, envs, vars, pipes).
-pub type NativeFn<P> = Arc<dyn Fn(&mut StepCtx<P>, Vec<Value>) -> Result<Value> + Send + Sync>;
+pub type NativeFn<P> =
+    Arc<dyn Fn(&mut StepCtx<P>, Vec<Value>) -> DiagnosticResult<Value> + Send + Sync>;
 
 /// Export hook for a DSL function, implemented by `#[oxdock_func]` on a
 /// registration marker. The engine calls `registration()` and never names
@@ -1154,7 +1154,7 @@ pub fn placeholder_resolver(table: Arc<PureTable>) -> oxdock_process::Placeholde
                     .flat_map(|(m, entries)| entries.keys().map(move |f| format!("{m}::{f}")))
                     .collect();
                 known.sort();
-                anyhow::Error::new(std_diag::func_placeholder_unknown(module, func, &known))
+                std_diag::func_placeholder_unknown(module, func, &known)
             })?;
         callee(args)
     })
@@ -2044,8 +2044,8 @@ fn int(
     /// Value to convert to `INT`.
     #[union(Int, Float, String, Bool)]
     val: Value,
-) -> Result<Value> {
-    Ok(super::args::int_from_value(val)?)
+) -> DiagnosticResult<Value> {
+    super::args::int_from_value(val)
 }
 
 /// Convert a value to FLOAT.
@@ -2067,8 +2067,8 @@ fn float(
     /// Value to convert to `FLOAT`.
     #[union(Float, Int, String)]
     val: Value,
-) -> Result<Value> {
-    Ok(super::args::float_from_value(val)?)
+) -> DiagnosticResult<Value> {
+    super::args::float_from_value(val)
 }
 
 /// Format a byte count canonically (`500B`, `10KB`, `2MB`, `1GB`,
@@ -2092,11 +2092,9 @@ fn float(
 fn format_byte_count(
     /// Byte count to format; negatives fail.
     bytes: i64,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     if bytes < 0 {
-        return Err(anyhow::Error::new(
-            std_diag::std_format_byte_count_negative(bytes),
-        ));
+        return Err(std_diag::std_format_byte_count_negative(bytes));
     }
     Ok(Value::string(oxdock_parser::command::format_byte_count(
         bytes as u64,
@@ -2152,12 +2150,10 @@ fn parse_byte_count(
     /// Byte-count token to parse, or bytes already.
     #[union(Int, Float, String)]
     text: Value,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     if let Some(n) = text.as_i64() {
         if n < 0 {
-            return Err(anyhow::Error::new(std_diag::std_parse_byte_count_negative(
-                n,
-            )));
+            return Err(std_diag::std_parse_byte_count_negative(n));
         }
         return Ok(Value::int(n));
     }
@@ -2165,18 +2161,13 @@ fn parse_byte_count(
         if f.is_finite() && f.fract() == 0.0 && f >= 0.0 && f <= i64::MAX as f64 {
             return Ok(Value::int(f as i64));
         }
-        return Err(anyhow::Error::new(std_diag::std_parse_byte_count_integral(
-            f,
-        )));
+        return Err(std_diag::std_parse_byte_count_integral(f));
     }
     let Some(s) = text.as_str() else {
-        return Err(anyhow::Error::new(std_diag::std_parse_byte_count_shape(
-            &text,
-        )));
+        return Err(std_diag::std_parse_byte_count_shape(&text));
     };
     let n = oxdock_parser::command::parse_byte_count(s)?;
-    let n = i64::try_from(n)
-        .map_err(|_| anyhow::Error::new(std_diag::std_parse_byte_count_range(s)))?;
+    let n = i64::try_from(n).map_err(|_| std_diag::std_parse_byte_count_range(s))?;
     Ok(Value::int(n))
 }
 
@@ -2201,11 +2192,9 @@ fn parse_byte_count(
 fn format_duration(
     /// Milliseconds to format; negatives fail.
     millis: i64,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     if millis < 0 {
-        return Err(anyhow::Error::new(std_diag::std_format_duration_negative(
-            millis,
-        )));
+        return Err(std_diag::std_format_duration_negative(millis));
     }
     Ok(Value::string(oxdock_parser::command::format_duration(
         &std::time::Duration::from_millis(millis as u64),
@@ -2238,10 +2227,10 @@ fn format_duration(
 fn parse_duration(
     /// Duration token to parse.
     text: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let duration = oxdock_parser::command::parse_duration(&text)?;
     let millis = i64::try_from(duration.as_millis())
-        .map_err(|_| anyhow::Error::new(std_diag::std_parse_duration_range(&text)))?;
+        .map_err(|_| std_diag::std_parse_duration_range(&text))?;
     Ok(Value::int(millis))
 }
 
@@ -2267,9 +2256,9 @@ fn glob<P: ProcessManager>(
     /// Glob pattern matched against workspace paths.
     #[union(String, Path)]
     pattern: Value,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let text = super::args::string_or_path_text(&pattern)?;
-    Ok(super::args::glob_from_value(&[Value::string(text)], cx)?)
+    super::args::glob_from_value(&[Value::string(text)], cx)
 }
 
 /// Load and parse a TOML file.
@@ -2291,12 +2280,9 @@ fn load_toml<P: ProcessManager>(
     /// Workspace file path to load and parse as TOML.
     #[union(String, Path)]
     path: Value,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let text = super::args::string_or_path_text(&path)?;
-    Ok(super::args::load_toml_from_value(
-        &[Value::string(text)],
-        cx,
-    )?)
+    super::args::load_toml_from_value(&[Value::string(text)], cx)
 }
 
 /// Load and parse a JSON file.
@@ -2321,12 +2307,9 @@ fn load_json<P: ProcessManager>(
     /// Workspace file path to load and parse as JSON.
     #[union(String, Path)]
     path: Value,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let text = super::args::string_or_path_text(&path)?;
-    Ok(super::args::load_json_from_value(
-        &[Value::string(text)],
-        cx,
-    )?)
+    super::args::load_json_from_value(&[Value::string(text)], cx)
 }
 
 /// Hash a workspace file or directory with SHA-256.
@@ -2353,7 +2336,7 @@ fn hash_sha256<P: ProcessManager>(
     /// Workspace file or directory path to hash.
     #[union(String, Path)]
     path: Value,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     use sha2::Digest;
 
     let text = super::args::string_or_path_text(&path)?;
@@ -2385,7 +2368,7 @@ fn hash_sha256<P: ProcessManager>(
     ASSERT_CONTAINS $c "sub"
     "###
 )]
-fn cwd<P: ProcessManager>(cx: &mut StepCtx<P>) -> Result<Value> {
+fn cwd<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
     if cx.state.fs.is_snapshot_pending() {
         return Ok(Value::string(super::SNAPSHOT_PENDING_DISPLAY.to_string()));
     }
@@ -2411,8 +2394,8 @@ fn cwd<P: ProcessManager>(cx: &mut StepCtx<P>) -> Result<Value> {
 fn parse_toml(
     /// TOML text already held in memory.
     text: String,
-) -> Result<Value> {
-    Ok(super::args::parse_toml_from_value(Value::string(text))?)
+) -> DiagnosticResult<Value> {
+    super::args::parse_toml_from_value(Value::string(text))
 }
 
 /// Parse JSON text already held in memory.
@@ -2442,8 +2425,8 @@ fn parse_toml(
 fn parse_json(
     /// JSON text already held in memory.
     text: String,
-) -> Result<Value> {
-    Ok(super::args::parse_json_from_value(Value::string(text))?)
+) -> DiagnosticResult<Value> {
+    super::args::parse_json_from_value(Value::string(text))
 }
 
 /// Describe a filesystem entry.
@@ -2468,12 +2451,9 @@ fn path_type<P: ProcessManager>(
     /// Workspace path of the entry to describe.
     #[union(String, Path)]
     path: Value,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let text = super::args::string_or_path_text(&path)?;
-    Ok(super::args::path_type_from_value(
-        &[Value::string(text)],
-        cx,
-    )?)
+    super::args::path_type_from_value(&[Value::string(text)], cx)
 }
 
 /// Report whether an ordinary file can be created at a path.
@@ -2503,12 +2483,9 @@ fn path_writable<P: ProcessManager>(
     /// Workspace path to probe for file creation.
     #[union(String, Path)]
     path: Value,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let text = super::args::string_or_path_text(&path)?;
-    Ok(super::args::path_writable_from_value(
-        &[Value::string(text)],
-        cx,
-    )?)
+    super::args::path_writable_from_value(&[Value::string(text)], cx)
 }
 
 /// Report whether a name resolves to an executable file (#100).
@@ -2543,9 +2520,9 @@ fn is_exec<P: ProcessManager>(
     /// Command name or file path to probe.
     #[union(String, Path)]
     name: Value,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let text = super::args::string_or_path_text(&name)?;
-    Ok(super::args::is_exec_from_value(&[Value::string(text)], cx)?)
+    super::args::is_exec_from_value(&[Value::string(text)], cx)
 }
 
 /// Report whether a workspace path names an ordinary file.
@@ -2573,7 +2550,7 @@ fn is_file<P: ProcessManager>(
     /// Workspace path to probe.
     #[union(String, Path)]
     path: Value,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let text = super::args::string_or_path_text(&path)?;
     Ok(Value::bool(super::args::path_is_file(cx, &text)))
 }
@@ -2603,7 +2580,7 @@ fn is_dir<P: ProcessManager>(
     /// Workspace path to probe.
     #[union(String, Path)]
     path: Value,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let text = super::args::string_or_path_text(&path)?;
     Ok(Value::bool(super::args::path_is_dir(cx, &text)))
 }
@@ -2632,7 +2609,7 @@ fn exists<P: ProcessManager>(
     /// Workspace path to probe.
     #[union(String, Path)]
     path: Value,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let text = super::args::string_or_path_text(&path)?;
     Ok(Value::bool(super::args::path_exists(cx, &text)))
 }
@@ -2659,8 +2636,8 @@ fn has_key(
     map: BTreeMap<String, Value>,
     /// Key to look up.
     key: String,
-) -> Result<Value> {
-    Ok(super::args::has_key_from_value(Value::map(map), &key)?)
+) -> DiagnosticResult<Value> {
+    super::args::has_key_from_value(Value::map(map), &key)
 }
 
 /// Read one map entry with a default for missing keys.
@@ -2687,7 +2664,7 @@ fn get(
     key: String,
     /// Default for absent keys.
     default: Value,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     Ok(map.get(&key).cloned().unwrap_or(default))
 }
 
@@ -2717,12 +2694,8 @@ fn map_set(
     key: String,
     /// Value to store.
     value: Value,
-) -> Result<Value> {
-    Ok(super::args::map_set_from_value(
-        Value::map(map),
-        key,
-        value,
-    )?)
+) -> DiagnosticResult<Value> {
+    super::args::map_set_from_value(Value::map(map), key, value)
 }
 
 /// Draw a random FLOAT uniformly from [0, 1), optionally seeded.
@@ -2765,14 +2738,14 @@ fn rand<P: ProcessManager>(
     #[options("seed?: INT")]
     #[optional]
     options: BTreeMap<String, Value>,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let _ = cx;
     // `check_options` in the wrapper verified the shape above; the
     // read below narrows infallibly after.
     let seed = options
         .get("seed")
         .map(|value| value.as_i64().expect("check_options verified INT"));
-    Ok(super::args::rand_float_from_value(seed)?)
+    super::args::rand_float_from_value(seed)
 }
 
 /// Encode a STRING as standard base64.
@@ -2793,8 +2766,8 @@ fn rand<P: ProcessManager>(
 fn base64_encode(
     /// Text to encode.
     text: String,
-) -> Result<Value> {
-    Ok(super::args::base64_encode_from_value(Value::string(text))?)
+) -> DiagnosticResult<Value> {
+    super::args::base64_encode_from_value(Value::string(text))
 }
 
 /// Decode standard base64 to a STRING.
@@ -2816,8 +2789,8 @@ fn base64_encode(
 fn base64_decode(
     /// Base64 text to decode.
     text: String,
-) -> Result<Value> {
-    Ok(super::args::base64_decode_from_value(Value::string(text))?)
+) -> DiagnosticResult<Value> {
+    super::args::base64_decode_from_value(Value::string(text))
 }
 
 /// Encode a script value as JSON with one trailing newline.
@@ -2839,8 +2812,8 @@ fn to_json(
     /// Value to encode as JSON.
     #[union(String, Int, Float, Bool, List, Map)]
     value: Value,
-) -> Result<Value> {
-    Ok(super::args::to_json_from_value(value)?)
+) -> DiagnosticResult<Value> {
+    super::args::to_json_from_value(value)
 }
 
 /// Name the word a value holds, for data-driven branching.
@@ -2862,8 +2835,8 @@ fn to_json(
 fn type_of(
     /// Value whose word to name.
     value: Value,
-) -> Result<Value> {
-    Ok(super::args::type_of_from_value(value)?)
+) -> DiagnosticResult<Value> {
+    super::args::type_of_from_value(value)
 }
 
 /// Merge a LIST of MAPs in order under one duplicate policy.
@@ -2894,11 +2867,11 @@ fn merge_maps(
     /// Duplicate policy.
     #[values("fail_on_duplicate", "overwrite")]
     policy: String,
-) -> Result<Value> {
-    Ok(super::args::merge_maps_from_value(
+) -> DiagnosticResult<Value> {
+    super::args::merge_maps_from_value(
         Value::list(maps.into_iter().map(Value::map).collect()),
         policy,
-    )?)
+    )
 }
 
 /// Report the running engine version.
@@ -2915,7 +2888,7 @@ fn merge_maps(
     ASSERT_CONTAINS $v "."
     "###
 )]
-fn version() -> Result<Value> {
+fn version() -> DiagnosticResult<Value> {
     Ok(Value::string(env!("CARGO_PKG_VERSION").to_string()))
 }
 
@@ -2932,7 +2905,7 @@ fn version() -> Result<Value> {
     ASSERT_CONTAINS $names "STD::INT"
     "###
 )]
-fn functions<P: ProcessManager>(cx: &mut StepCtx<P>) -> Result<Value> {
+fn functions<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
     let mut names: Vec<String> = cx
         .state
         .list_functions()
@@ -2961,7 +2934,7 @@ fn functions<P: ProcessManager>(cx: &mut StepCtx<P>) -> Result<Value> {
     ASSERT_EQ $n 0
     "###
 )]
-fn argv<P: ProcessManager>(cx: &mut StepCtx<P>) -> Result<Value> {
+fn argv<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
     Ok(Value::list(
         cx.state
             .io
@@ -2998,9 +2971,7 @@ impl<P: ProcessManager> OxDockFn<P> for ParseArgs {
     fn registration() -> HostRegistration<P> {
         let func: NativeFn<P> = Arc::new(|cx: &mut StepCtx<P>, values: Vec<Value>| {
             if values.len() != 1 {
-                return Err(anyhow::Error::new(std_diag::std_parse_args_arity(
-                    values.len(),
-                )));
+                return Err(std_diag::std_parse_args_arity(values.len()));
             }
             let mut iter = values.into_iter();
             let args_val = iter.next().expect("arity checked above");
@@ -3430,9 +3401,7 @@ impl<P: ProcessManager> OxDockFn<P> for ParseFlags {
     fn registration() -> HostRegistration<P> {
         let func: NativeFn<P> = Arc::new(|cx: &mut StepCtx<P>, values: Vec<Value>| {
             if values.len() != 1 {
-                return Err(anyhow::Error::new(std_diag::std_parse_flags_arity(
-                    values.len(),
-                )));
+                return Err(std_diag::std_parse_flags_arity(values.len()));
             }
             let mut iter = values.into_iter();
             let args_val = iter.next().expect("arity checked above");
@@ -3440,12 +3409,12 @@ impl<P: ProcessManager> OxDockFn<P> for ParseFlags {
             let specs = resolve_flags_specs(cx)?;
             let (raw, positionals) = tokenize_raw_args(args)?;
             if !positionals.is_empty() {
-                return Err(anyhow::Error::new(std_diag::std_parse_flags_positional(
+                return Err(std_diag::std_parse_flags_positional(
                     &positionals
                         .iter()
                         .map(|pos| pos.to_string())
                         .collect::<Vec<_>>(),
-                )));
+                ));
             }
             Ok(Value::map(coerce_flags(&specs, &raw)?))
         });
@@ -3495,9 +3464,7 @@ impl<P: ProcessManager> OxDockFn<P> for ParsePositionals {
     fn registration() -> HostRegistration<P> {
         let func: NativeFn<P> = Arc::new(|_: &mut StepCtx<P>, values: Vec<Value>| {
             if values.len() != 1 {
-                return Err(anyhow::Error::new(std_diag::std_parse_positionals_arity(
-                    values.len(),
-                )));
+                return Err(std_diag::std_parse_positionals_arity(values.len()));
             }
             let mut iter = values.into_iter();
             let args_val = iter.next().expect("arity checked above");
@@ -3626,15 +3593,13 @@ fn describe<P: ProcessManager>(
     cx: &mut StepCtx<P>,
     /// Qualified function name (`MODULE::NAME`).
     name: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     if split_qualified(&name).is_none() && name != KEYWORD_INSPECT {
-        return Err(anyhow::Error::new(std_diag::func_describe_unqualified(
-            &name,
-        )));
+        return Err(std_diag::func_describe_unqualified(&name));
     }
     cx.state
         .describe_function(&name)
-        .ok_or_else(|| anyhow::Error::new(std_diag::func_unknown(&name)))
+        .ok_or_else(|| std_diag::func_unknown(&name))
 }
 
 /// List all known type names.
@@ -3651,7 +3616,7 @@ fn describe<P: ProcessManager>(
     ASSERT_CONTAINS $names "STRING"
     "###
 )]
-fn types<P: ProcessManager>(cx: &mut StepCtx<P>) -> Result<Value> {
+fn types<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
     Ok(Value::list(
         cx.state
             .type_names()
@@ -3700,7 +3665,7 @@ fn type_describe<P: ProcessManager>(
     cx: &mut StepCtx<P>,
     /// Type name to describe.
     name: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     if let Some(descriptor) = cx.state.describe_type(&name) {
         let mut map = BTreeMap::new();
         map.insert(
@@ -3734,7 +3699,7 @@ fn type_describe<P: ProcessManager>(
         );
         return Ok(Value::map(map));
     }
-    Err(anyhow::Error::new(std_diag::std_unknown_type(&name)))
+    Err(std_diag::std_unknown_type(&name))
 }
 
 /// Path of the running interpreter binary.
@@ -3784,7 +3749,7 @@ fn type_describe<P: ProcessManager>(
     ASSERT_CONTAINS $out "child sees Grace!"
     "###
 )]
-fn interpreter<P: ProcessManager>(cx: &mut StepCtx<P>) -> Result<Value> {
+fn interpreter<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
     if let Some(staged) = cx.state.io.interpreter_override() {
         return Ok(Value::string(staged));
     }
@@ -3849,7 +3814,7 @@ fn interpreter<P: ProcessManager>(cx: &mut StepCtx<P>) -> Result<Value> {
     ASSERT_EQ $via "imported: hi Bo\n"
     "###
 )]
-fn is_main<P: ProcessManager>(cx: &mut StepCtx<P>) -> Result<Value> {
+fn is_main<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
     let main = match cx.state.module_stack.last() {
         None | Some(None) => true,
         Some(Some(_)) => false,
@@ -3885,7 +3850,7 @@ fn is_terminal<P: ProcessManager>(
     /// Stream name: `stdin`, `stdout`, or `stderr` (exact match).
     #[values("stdin", "stdout", "stderr")]
     stream_name: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     use std::io::IsTerminal;
     let terminal = match stream_name.as_str() {
         "stdin" => {
@@ -3951,9 +3916,7 @@ fn is_terminal<P: ProcessManager>(
             }
         }
         _ => {
-            return Err(anyhow::Error::new(std_diag::std_is_terminal_expected(
-                &stream_name,
-            )));
+            return Err(std_diag::std_is_terminal_expected(&stream_name));
         }
     };
     Ok(Value::bool(terminal))
@@ -3983,12 +3946,10 @@ fn semaphore_new<P: ProcessManager>(
     cx: &mut StepCtx<P>,
     /// Maximum concurrent holders; must be positive.
     max: i64,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let _ = cx;
     if max <= 0 {
-        return Err(anyhow::Error::new(std_diag::std_semaphore_needs_positive(
-            max,
-        )));
+        return Err(std_diag::std_semaphore_needs_positive(max));
     }
     Ok(Value::semaphore(max as usize))
 }
@@ -4037,7 +3998,7 @@ fn semaphore_try_acquire<P: ProcessManager>(
     cx: &mut StepCtx<P>,
     /// Semaphore handle from `SEMAPHORE_NEW`.
     sem: Arc<SemaphoreState>,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let _ = cx;
     let mut map = BTreeMap::new();
     if sem.try_acquire() {
@@ -4073,7 +4034,7 @@ fn semaphore_try_acquire<P: ProcessManager>(
 fn semaphore_available(
     /// Semaphore handle from `SEMAPHORE_NEW`.
     sem: Arc<SemaphoreState>,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     Ok(Value::int(sem.available() as i64))
 }
 
@@ -4137,23 +4098,14 @@ fn text_trim<P: ProcessManager>(
     /// Text to trim.
     #[union(String, Pipe)]
     text: Value,
-) -> Result<Value> {
-    Ok(super::args::mirror_stream(
-        cx,
-        "TEXT_TRIM",
-        &text,
-        super::args::TextPump::Trim,
-    )?)
+) -> DiagnosticResult<Value> {
+    super::args::mirror_stream(cx, "TEXT_TRIM", &text, super::args::TextPump::Trim)
 }
 
 /// Template projection of `TEXT_TRIM`: the same trim for `{{ }}`
 /// placeholders, which carry no step IO for pipes.
-fn text_trim_string(text: Value) -> Result<Value> {
-    Ok(super::args::mirror_string(
-        "TEXT_TRIM",
-        &text,
-        super::args::TextPump::Trim,
-    )?)
+fn text_trim_string(text: Value) -> DiagnosticResult<Value> {
+    super::args::mirror_string("TEXT_TRIM", &text, super::args::TextPump::Trim)
 }
 
 /// Strip one leading prefix, returning the input unchanged when absent.
@@ -4213,23 +4165,23 @@ fn text_trim_prefix<P: ProcessManager>(
     text: Value,
     /// Leading prefix to remove once.
     prefix: String,
-) -> Result<Value> {
-    Ok(super::args::mirror_stream(
+) -> DiagnosticResult<Value> {
+    super::args::mirror_stream(
         cx,
         "TEXT_TRIM_PREFIX",
         &text,
         super::args::TextPump::TrimPrefix(prefix),
-    )?)
+    )
 }
 
 /// Template projection of `TEXT_TRIM_PREFIX`: the same strip for
 /// `{{ }}` placeholders, which carry no step IO for pipes.
-fn text_trim_prefix_string(text: Value, prefix: String) -> Result<Value> {
-    Ok(super::args::mirror_string(
+fn text_trim_prefix_string(text: Value, prefix: String) -> DiagnosticResult<Value> {
+    super::args::mirror_string(
         "TEXT_TRIM_PREFIX",
         &text,
         super::args::TextPump::TrimPrefix(prefix),
-    )?)
+    )
 }
 
 /// Strip one trailing suffix, returning the input unchanged when absent.
@@ -4287,23 +4239,23 @@ fn text_trim_suffix<P: ProcessManager>(
     text: Value,
     /// Trailing suffix to remove once.
     suffix: String,
-) -> Result<Value> {
-    Ok(super::args::mirror_stream(
+) -> DiagnosticResult<Value> {
+    super::args::mirror_stream(
         cx,
         "TEXT_TRIM_SUFFIX",
         &text,
         super::args::TextPump::TrimSuffix(suffix),
-    )?)
+    )
 }
 
 /// Template projection of `TEXT_TRIM_SUFFIX`: the same strip for
 /// `{{ }}` placeholders, which carry no step IO for pipes.
-fn text_trim_suffix_string(text: Value, suffix: String) -> Result<Value> {
-    Ok(super::args::mirror_string(
+fn text_trim_suffix_string(text: Value, suffix: String) -> DiagnosticResult<Value> {
+    super::args::mirror_string(
         "TEXT_TRIM_SUFFIX",
         &text,
         super::args::TextPump::TrimSuffix(suffix),
-    )?)
+    )
 }
 
 /// Join a directory and a file name with the host-native separator.
@@ -4337,7 +4289,7 @@ fn path_join<P: ProcessManager>(
     /// File half of the destination.
     #[union(String, Path)]
     name: Value,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let d = super::args::string_or_path_text(&dir)?;
     let n = super::args::string_or_path_text(&name)?;
     Ok(Value::string(oxdock_fs::join_native(&d, &n)))
@@ -4368,10 +4320,9 @@ fn path_base(
     /// Path whose final segment to bind.
     #[union(String, Path)]
     path: Value,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let text = super::args::string_or_path_text(&path)?;
-    let base = oxdock_fs::path_base(&text)
-        .map_err(|e| anyhow::Error::new(std_diag::std_path_base_failed(&e)))?;
+    let base = oxdock_fs::path_base(&text).map_err(|e| std_diag::std_path_base_failed(&e))?;
     Ok(Value::string(base))
 }
 
@@ -4405,11 +4356,10 @@ fn path_rel(
     /// Path below the base to relativize.
     #[union(String, Path)]
     path: Value,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let b = super::args::string_or_path_text(&base)?;
     let p = super::args::string_or_path_text(&path)?;
-    let rel = oxdock_fs::path_rel(&b, &p)
-        .map_err(|e| anyhow::Error::new(std_diag::std_path_rel_failed(&e)))?;
+    let rel = oxdock_fs::path_rel(&b, &p).map_err(|e| std_diag::std_path_rel_failed(&e))?;
     Ok(Value::string(rel))
 }
 
@@ -4461,23 +4411,14 @@ fn text_to_upper<P: ProcessManager>(
     /// Text to uppercase.
     #[union(String, Pipe)]
     text: Value,
-) -> Result<Value> {
-    Ok(super::args::mirror_stream(
-        cx,
-        "TEXT_TO_UPPER",
-        &text,
-        super::args::TextPump::ToUpper,
-    )?)
+) -> DiagnosticResult<Value> {
+    super::args::mirror_stream(cx, "TEXT_TO_UPPER", &text, super::args::TextPump::ToUpper)
 }
 
 /// Template projection of `TEXT_TO_UPPER`: the same fold for `{{ }}`
 /// placeholders, which carry no step IO for pipes.
-fn text_to_upper_string(text: Value) -> Result<Value> {
-    Ok(super::args::mirror_string(
-        "TEXT_TO_UPPER",
-        &text,
-        super::args::TextPump::ToUpper,
-    )?)
+fn text_to_upper_string(text: Value) -> DiagnosticResult<Value> {
+    super::args::mirror_string("TEXT_TO_UPPER", &text, super::args::TextPump::ToUpper)
 }
 
 /// Lowercase text with full Unicode mapping.
@@ -4528,23 +4469,14 @@ fn text_to_lower<P: ProcessManager>(
     /// Text to lowercase.
     #[union(String, Pipe)]
     text: Value,
-) -> Result<Value> {
-    Ok(super::args::mirror_stream(
-        cx,
-        "TEXT_TO_LOWER",
-        &text,
-        super::args::TextPump::ToLower,
-    )?)
+) -> DiagnosticResult<Value> {
+    super::args::mirror_stream(cx, "TEXT_TO_LOWER", &text, super::args::TextPump::ToLower)
 }
 
 /// Template projection of `TEXT_TO_LOWER`: the same fold for `{{ }}`
 /// placeholders, which carry no step IO for pipes.
-fn text_to_lower_string(text: Value) -> Result<Value> {
-    Ok(super::args::mirror_string(
-        "TEXT_TO_LOWER",
-        &text,
-        super::args::TextPump::ToLower,
-    )?)
+fn text_to_lower_string(text: Value) -> DiagnosticResult<Value> {
+    super::args::mirror_string("TEXT_TO_LOWER", &text, super::args::TextPump::ToLower)
 }
 
 /// Replace every literal occurrence of `from` with `to`.
@@ -4604,23 +4536,23 @@ fn text_replace<P: ProcessManager>(
     from: String,
     /// Literal replacement text.
     to: String,
-) -> Result<Value> {
-    Ok(super::args::mirror_stream(
+) -> DiagnosticResult<Value> {
+    super::args::mirror_stream(
         cx,
         FUNC_TEXT_REPLACE,
         &text,
         super::args::TextPump::ReplaceLiteral { from, to },
-    )?)
+    )
 }
 
 /// Template projection of `TEXT_REPLACE`: the same rewrite for `{{ }}`
 /// placeholders, which carry no step IO for pipes.
-fn text_replace_string(text: Value, from: String, to: String) -> Result<Value> {
-    Ok(super::args::mirror_string(
+fn text_replace_string(text: Value, from: String, to: String) -> DiagnosticResult<Value> {
+    super::args::mirror_string(
         FUNC_TEXT_REPLACE,
         &text,
         super::args::TextPump::ReplaceLiteral { from, to },
-    )?)
+    )
 }
 
 /// Replace every regex match, expanding `$1` and `$name` captures.
@@ -4681,7 +4613,7 @@ fn text_replace_regex<P: ProcessManager>(
     pattern: String,
     /// Replacement with `$1` and `$name` capture expansion.
     replacement: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     if let Some(s) = text.as_str() {
         let out = super::args::text_replace_regex_str(
             s,
@@ -4698,18 +4630,18 @@ fn text_replace_regex<P: ProcessManager>(
         &replacement,
         FUNC_TEXT_REPLACE_REGEX,
     )?;
-    Ok(super::args::write_completed_pipe(
-        cx,
-        FUNC_TEXT_REPLACE_REGEX,
-        out,
-    )?)
+    super::args::write_completed_pipe(cx, FUNC_TEXT_REPLACE_REGEX, out)
 }
 
 /// Template projection of `TEXT_REPLACE_REGEX`: the same rewrite for
 /// `{{ }}` placeholders, which carry no step IO for pipes.
-fn text_replace_regex_string(text: Value, pattern: String, replacement: String) -> Result<Value> {
+fn text_replace_regex_string(
+    text: Value,
+    pattern: String,
+    replacement: String,
+) -> DiagnosticResult<Value> {
     let Some(s) = text.as_str() else {
-        return Err(std_diag::std_pipe_needs_step_io(FUNC_TEXT_REPLACE_REGEX).into());
+        return Err(std_diag::std_pipe_needs_step_io(FUNC_TEXT_REPLACE_REGEX));
     };
     let out =
         super::args::text_replace_regex_str(s, &pattern, &replacement, FUNC_TEXT_REPLACE_REGEX)?;
@@ -4740,7 +4672,7 @@ fn text_split(
     text: String,
     /// Literal delimiter; empty splits into characters.
     delimiter: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     Ok(super::args::text_list_value(super::args::text_split_str(
         &text, &delimiter,
     )))
@@ -4763,7 +4695,7 @@ fn text_join(
     elements: Vec<String>,
     /// Literal delimiter placed between elements.
     delimiter: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     Ok(Value::string(elements.join(delimiter.as_str())))
 }
 
@@ -4799,10 +4731,10 @@ fn text_join(
 fn shell_split_args(
     /// Shell command string to split into words.
     command: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     match shell_words::split(&command) {
         Ok(words) => Ok(super::args::text_list_value(words)),
-        Err(err) => Err(anyhow::Error::new(std_diag::std_shell_split_failed(&err))),
+        Err(err) => Err(std_diag::std_shell_split_failed(&err)),
     }
 }
 
@@ -4834,7 +4766,7 @@ fn shell_split_args(
 fn shell_join_args(
     /// Words to join into a shell command string.
     words: Vec<String>,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     Ok(Value::string(shell_words::join(&words)))
 }
 
@@ -4873,7 +4805,7 @@ fn shell_join_args(
 fn text_lines(
     /// Text to split into lines.
     text: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     Ok(super::args::text_list_value(super::args::text_lines_str(
         &text,
     )))
@@ -4898,7 +4830,7 @@ fn text_lines(
 fn text_fields(
     /// Text to split into fields.
     text: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     Ok(super::args::text_list_value(super::args::text_fields_str(
         &text,
     )))
@@ -4934,7 +4866,7 @@ fn text_lines_range(
     from: i64,
     /// Last line, inclusive; past the end clamps.
     to: i64,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     Ok(super::args::text_list_value(
         super::args::text_lines_range_str(&text, from, to, FUNC_TEXT_LINES_RANGE)?,
     ))
@@ -4966,7 +4898,7 @@ fn text_match(
     text: String,
     /// Regex pattern to match.
     pattern: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let re = super::args::text_compile_pattern(FUNC_TEXT_MATCH, &pattern)?;
     Ok(Value::bool(re.is_match(&text)))
 }
@@ -4994,20 +4926,16 @@ fn bool_convert(
     /// Value to convert to `BOOL`.
     #[union(Bool, String)]
     val: Value,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     if let Some(b) = val.as_bool() {
         return Ok(Value::bool(b));
     }
     let Some(s) = val.as_str() else {
-        return Err(anyhow::Error::new(std_diag::std_bool_needs_bool_or_string(
-            &val,
-        )));
+        return Err(std_diag::std_bool_needs_bool_or_string(&val));
     };
     match super::args::parse_bool_str(s) {
         Some(b) => Ok(Value::bool(b)),
-        None => Err(anyhow::Error::new(std_diag::std_bool_cannot_coerce(
-            FUNC_BOOL, s,
-        ))),
+        None => Err(std_diag::std_bool_cannot_coerce(FUNC_BOOL, s)),
     }
 }
 
@@ -5040,16 +4968,13 @@ fn bool_or(
     text: String,
     /// Absent-value default, used when the text is blank.
     default: bool,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     if text.trim().is_empty() {
         return Ok(Value::bool(default));
     }
     match super::args::parse_bool_str(&text) {
         Some(b) => Ok(Value::bool(b)),
-        None => Err(anyhow::Error::new(std_diag::std_bool_cannot_coerce(
-            FUNC_BOOL_OR,
-            &text,
-        ))),
+        None => Err(std_diag::std_bool_cannot_coerce(FUNC_BOOL_OR, &text)),
     }
 }
 
@@ -5078,7 +5003,7 @@ fn text_extract(
     text: String,
     /// Regex pattern with capture groups.
     pattern: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let groups = super::args::text_extract_str(&text, &pattern, FUNC_TEXT_EXTRACT)?;
     Ok(super::args::text_list_value(groups))
 }
@@ -5108,7 +5033,7 @@ fn text_starts_with(
     text: String,
     /// Literal prefix to look for.
     prefix: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     Ok(Value::bool(text.starts_with(prefix.as_str())))
 }
 
@@ -5137,7 +5062,7 @@ fn text_ends_with(
     text: String,
     /// Literal suffix to look for.
     suffix: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     Ok(Value::bool(text.ends_with(suffix.as_str())))
 }
 
@@ -5196,12 +5121,10 @@ fn contains(
     haystack: Value,
     /// Literal substring or member to look for.
     needle: Value,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     if let Some(text) = haystack.as_str() {
         let Some(n) = needle.as_str() else {
-            return Err(anyhow::Error::new(std_diag::std_contains_needle_type(
-                needle.type_name(),
-            )));
+            return Err(std_diag::std_contains_needle_type(needle.type_name()));
         };
         return Ok(Value::bool(text.contains(n)));
     }
@@ -5213,9 +5136,7 @@ fn contains(
         }
         return Ok(Value::bool(false));
     }
-    Err(anyhow::Error::new(std_diag::std_contains_haystack_type(
-        haystack.type_name(),
-    )))
+    Err(std_diag::std_contains_haystack_type(haystack.type_name()))
 }
 
 /// Deduplicate a `LIST`, keeping the first occurrence of each member.
@@ -5263,7 +5184,7 @@ fn contains(
 fn unique(
     /// List to deduplicate.
     items: Vec<Value>,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let mut out: Vec<Value> = Vec::with_capacity(items.len());
     for item in items {
         if !out
@@ -5312,7 +5233,7 @@ fn len(
     /// Value to measure.
     #[union(String, List, Map)]
     value: Value,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     if let Some(text) = value.as_str() {
         return Ok(Value::int(text.chars().count() as i64));
     }
@@ -5322,9 +5243,7 @@ fn len(
     if let Some(entries) = value.as_map() {
         return Ok(Value::int(entries.len() as i64));
     }
-    Err(anyhow::Error::new(std_diag::std_len_unexpected_type(
-        value.type_name(),
-    )))
+    Err(std_diag::std_len_unexpected_type(value.type_name()))
 }
 
 /// Count non-overlapping literal occurrences of a needle.
@@ -5353,7 +5272,7 @@ fn text_count(
     text: String,
     /// Literal needle to count; empty fails closed.
     needle: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let n = super::args::text_count_str(&text, &needle, FUNC_TEXT_COUNT)?;
     Ok(Value::int(n))
 }
@@ -5386,7 +5305,7 @@ fn text_count_matches(
     text: String,
     /// Regex pattern tested per line.
     pattern: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let n = super::args::text_count_matches_str(&text, &pattern, FUNC_TEXT_COUNT_MATCHES)?;
     Ok(Value::int(n))
 }
@@ -5454,7 +5373,7 @@ fn text_grep(
     #[options("invert?: BOOL")]
     #[optional]
     options: BTreeMap<String, Value>,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     // `check_options` in the wrapper verified the shape above (keys
     // and value types); the read below narrows infallibly after.
     let invert = super::args::text_invert_flag(&options);
@@ -5501,7 +5420,7 @@ fn eof<P: ProcessManager>(
     cx: &mut StepCtx<P>,
     /// Pipe handle to query for end of stream.
     pipe: PipeHandle,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let info = cx.state.io.inspect_pipe(&pipe);
     Ok(Value::bool(info.closed && info.buffered == 0))
 }
@@ -5631,7 +5550,7 @@ fn task_poll<P: ProcessManager>(
     cx: &mut StepCtx<P>,
     /// Task handle from ASYNC.
     task: HandleValue,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     let entry =
         super::handlers::resolve_task_entry_by_id(task.0, &format!("TASK_POLL({})", task.0), cx)?;
     let obs = entry.observe_completion();
@@ -5940,9 +5859,13 @@ mod tests {
         // known names route to the entry, unknown names fail with
         // the sorted known-functions listing.
         let echo: PureFn = Arc::new(|args| {
-            args.into_iter()
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("ECHO needs 1 arg"))
+            args.into_iter().next().ok_or_else(|| {
+                Diagnostic::new(
+                    "test.echo.arity",
+                    "ECHO needs 1 arg".to_string(),
+                    Diagnostic::make_fields(&[]),
+                )
+            })
         });
         let mut entries = HashMap::new();
         entries.insert("ECHO".to_string(), echo);
@@ -6099,7 +6022,7 @@ mod tests {
         // through. Table-driven so a twinless mirror op fails here
         // naming it.
         let pipe = Value::pipe_fresh();
-        type TwinCase = (&'static str, Box<dyn Fn() -> Result<Value>>);
+        type TwinCase = (&'static str, Box<dyn Fn() -> DiagnosticResult<Value>>);
         let cases: Vec<TwinCase> = vec![
             (
                 "TEXT_TRIM",
@@ -6162,7 +6085,7 @@ mod tests {
             Some("hello")
         );
         // Pipes refuse through the shared message on every twin.
-        let pipe_cases: Vec<(&str, Result<Value>)> = vec![
+        let pipe_cases: Vec<(&str, DiagnosticResult<Value>)> = vec![
             ("TEXT_TRIM", text_trim_string(pipe.clone())),
             (
                 "TEXT_TRIM_PREFIX",

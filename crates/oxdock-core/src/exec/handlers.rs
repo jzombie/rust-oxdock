@@ -1,4 +1,4 @@
-use anyhow::Result;
+use oxdock_diagnostics::DiagnosticResult;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
@@ -54,7 +54,7 @@ fn top_level_flow(flow: Flow) -> oxdock_diagnostics::DiagnosticResult<()> {
 pub(super) fn inherit_env<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     keys: &[String],
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     // Entry prelude capture: top-level `INHERIT_ENV` names and values
     // belong to the entry file, re-read from the engine on every
     // entry call. Never caller env: this reads only `io` overrides
@@ -138,7 +138,7 @@ pub(super) fn workdir<P: ProcessManager>(
 pub(super) fn workspace<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     target: &WorkspaceTarget,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     // Selection only, no disk I/O. The snapshot side stays pending until the
     // first snapshot-targeted choke point materializes it (issue #131).
     // CACHE ensures its persistent directory on first cache-targeted use
@@ -172,7 +172,7 @@ pub(super) fn env<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     key: &str,
     value: &str,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     Arc::make_mut(&mut cx.state.envs).insert(key.to_owned(), value.to_owned());
     // Entry prelude capture: the entry record's init store holds the
     // entry file's own top-level `ENV` declarations seeding every
@@ -678,7 +678,7 @@ fn flatten_exec_value(
     Ok(())
 }
 
-pub(super) fn echo<P: ProcessManager>(cx: &mut StepCtx<'_, P>, msg: &str) -> Result<()> {
+pub(super) fn echo<P: ProcessManager>(cx: &mut StepCtx<'_, P>, msg: &str) -> DiagnosticResult<()> {
     // One formatted write, not `writeln!`: the formatting machinery
     // emits the text and the newline as separate writes, and each one
     // re-locks the shared parent behind task tees, so concurrent
@@ -699,12 +699,12 @@ pub(super) fn echo<P: ProcessManager>(cx: &mut StepCtx<'_, P>, msg: &str) -> Res
 pub(crate) fn dispatch_sleep_step<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Sleep { duration } = step else {
         unreachable!()
     };
     let duration = super::args::resolve_arg_as_duration(duration, cx)?;
-    Ok(sleep(cx, &duration)?)
+    sleep(cx, &duration)
 }
 
 /// Dispatch `SLEEP <duration>` : park the step without spawning a shell.
@@ -771,7 +771,7 @@ pub(super) fn copy<P: ProcessManager>(
     let to_abs = place_file_in_dir(cx.state.fs.as_ref(), &from_abs, to, &to_abs)
         .map_err(|e| diag::eval_copy_failed(from, to, &e))?;
     copy_entry(cx.state.fs.as_ref(), &from_abs, &to_abs)
-        .map_err(|e| diag::eval_copy_failed(from, to, &super::args::lift_dispatch_error(e)))?;
+        .map_err(|e| diag::eval_copy_failed(from, to, &e))?;
     Ok(())
 }
 
@@ -1012,7 +1012,7 @@ fn append_archive_tree<W: std::io::Write>(
         builder
             .append_data(&mut header, &rel, std::io::empty())
             .map_err(|e| {
-                diag::eval_archive_failed(src, dst, &super::args::lift_dispatch_error(e.into()))
+                diag::eval_archive_failed(src, dst, &diag::eval_dispatch_fallback(&e.to_string()))
             })?;
     }
     for (rel, guard) in files {
@@ -1033,7 +1033,7 @@ fn append_archive_tree<W: std::io::Write>(
         builder
             .append_data(&mut header, &rel, &mut reader)
             .map_err(|e| {
-                diag::eval_archive_failed(src, dst, &super::args::lift_dispatch_error(e.into()))
+                diag::eval_archive_failed(src, dst, &diag::eval_dispatch_fallback(&e.to_string()))
             })?;
     }
     Ok(())
@@ -1086,10 +1086,10 @@ pub(super) fn archive<P: ProcessManager>(
             dst,
         )?;
         let mut out = builder.into_inner().map_err(|e| {
-            diag::eval_archive_failed(src, dst, &super::args::lift_dispatch_error(e.into()))
+            diag::eval_archive_failed(src, dst, &diag::eval_dispatch_fallback(&e.to_string()))
         })?;
         std::io::Write::flush(&mut out).map_err(|e| {
-            diag::eval_archive_failed(src, dst, &super::args::lift_dispatch_error(e.into()))
+            diag::eval_archive_failed(src, dst, &diag::eval_dispatch_fallback(&e.to_string()))
         })?;
     } else {
         let encoder = GzEncoder::new(out, Compression::default());
@@ -1106,11 +1106,11 @@ pub(super) fn archive<P: ProcessManager>(
         builder
             .into_inner()
             .map_err(|e| {
-                diag::eval_archive_failed(src, dst, &super::args::lift_dispatch_error(e.into()))
+                diag::eval_archive_failed(src, dst, &diag::eval_dispatch_fallback(&e.to_string()))
             })?
             .try_finish()
             .map_err(|e| {
-                diag::eval_archive_failed(src, dst, &super::args::lift_dispatch_error(e.into()))
+                diag::eval_archive_failed(src, dst, &diag::eval_dispatch_fallback(&e.to_string()))
             })?;
     }
     Ok(())
@@ -1165,37 +1165,37 @@ pub(super) fn unarchive<P: ProcessManager>(
                 // planted links stay the filesystem layers' job, and
                 // those run next, on every member, in every mode.
                 let rel = sanitize_rel(&path).map_err(|err| {
-                    anyhow::Error::new(diag::eval_unarchive_member_failed(src, dst, &err))
+                    anyhow::Error::from(diag::eval_unarchive_member_failed(src, dst, &err))
                 })?;
                 PathResolver::refuse_link_ancestors(&dst_abs, &rel).map_err(|e| {
-                    anyhow::Error::new(diag::eval_unarchive_member_failed(src, dst, &e))
+                    anyhow::Error::from(diag::eval_unarchive_member_failed(src, dst, &e))
                 })?;
                 let dir = dst_abs.join(&rel).map_err(|e| {
-                    anyhow::Error::new(diag::eval_unarchive_member_failed(src, dst, &e))
+                    anyhow::Error::from(diag::eval_unarchive_member_failed(src, dst, &e))
                 })?;
                 fs.create_dir_all(&dir).map_err(|e| {
-                    anyhow::Error::new(diag::eval_unarchive_member_failed(src, dst, &e))
+                    anyhow::Error::from(diag::eval_unarchive_member_failed(src, dst, &e))
                 })?;
                 deferred_dir_modes.push((dir, mode));
             }
             StreamedEntry::File { path, mode, reader } => {
                 let rel = sanitize_rel(&path).map_err(|err| {
-                    anyhow::Error::new(diag::eval_unarchive_member_failed(src, dst, &err))
+                    anyhow::Error::from(diag::eval_unarchive_member_failed(src, dst, &err))
                 })?;
                 PathResolver::refuse_link_ancestors(&dst_abs, &rel).map_err(|e| {
-                    anyhow::Error::new(diag::eval_unarchive_member_failed(src, dst, &e))
+                    anyhow::Error::from(diag::eval_unarchive_member_failed(src, dst, &e))
                 })?;
                 let file = dst_abs.join(&rel).map_err(|e| {
-                    anyhow::Error::new(diag::eval_unarchive_member_failed(src, dst, &e))
+                    anyhow::Error::from(diag::eval_unarchive_member_failed(src, dst, &e))
                 })?;
                 fs.ensure_parent_dir(&file).map_err(|e| {
-                    anyhow::Error::new(diag::eval_unarchive_member_failed(src, dst, &e))
+                    anyhow::Error::from(diag::eval_unarchive_member_failed(src, dst, &e))
                 })?;
                 // Link-refusing open: a symlink planted at the member
                 // path fails here instead of truncating its target,
                 // and the descriptor must stay under the destination.
                 let mut out = fs.open_write_nofollow(&file, &dst_abs).map_err(|e| {
-                    anyhow::Error::new(diag::eval_unarchive_member_failed(src, dst, &e))
+                    anyhow::Error::from(diag::eval_unarchive_member_failed(src, dst, &e))
                 })?;
                 // Metered copy: bombs read small and write huge, so the
                 // cap counts member bytes out, not archive bytes in. The
@@ -1206,33 +1206,31 @@ pub(super) fn unarchive<P: ProcessManager>(
                 };
                 std::io::copy(&mut capped, &mut out).map_err(|e| {
                     if e.kind() == std::io::ErrorKind::QuotaExceeded {
-                        anyhow::Error::new(diag::eval_unarchive_expansion_cap(src, dst, cap, &path))
+                        anyhow::Error::from(diag::eval_unarchive_expansion_cap(
+                            src, dst, cap, &path,
+                        ))
                     } else {
-                        anyhow::Error::new(diag::eval_unarchive_member_failed(
+                        anyhow::Error::from(diag::eval_unarchive_member_failed(
                             src,
                             dst,
-                            &super::args::lift_dispatch_error(e.into()),
+                            &diag::eval_dispatch_fallback(&e.to_string()),
                         ))
                     }
                 })?;
                 remaining = capped.remaining;
                 std::io::Write::flush(&mut out).map_err(|e| {
-                    anyhow::Error::new(diag::eval_unarchive_member_failed(
+                    anyhow::Error::from(diag::eval_unarchive_member_failed(
                         src,
                         dst,
-                        &super::args::lift_dispatch_error(e.into()),
+                        &diag::eval_dispatch_fallback(&e.to_string()),
                     ))
                 })?;
                 restore_archive_mode(fs, &file, mode).map_err(|e| {
-                    anyhow::Error::new(diag::eval_unarchive_member_failed(
-                        src,
-                        dst,
-                        &super::args::lift_dispatch_error(e),
-                    ))
+                    anyhow::Error::from(diag::eval_unarchive_member_failed(src, dst, &e))
                 })?;
             }
             StreamedEntry::Symlink { path, target } => {
-                return Err(anyhow::Error::new(diag::eval_unarchive_refuses_symlink(
+                return Err(anyhow::Error::from(diag::eval_unarchive_refuses_symlink(
                     src, dst, &path, &target,
                 )));
             }
@@ -1241,9 +1239,8 @@ pub(super) fn unarchive<P: ProcessManager>(
     })
     .map_err(|e| diag::eval_unarchive_failed(src, dst, &e))?;
     for (dir, mode) in deferred_dir_modes.into_iter().rev() {
-        restore_archive_mode(fs, &dir, mode).map_err(|e| {
-            diag::eval_unarchive_restore_mode_failed(src, dst, &super::args::lift_dispatch_error(e))
-        })?;
+        restore_archive_mode(fs, &dir, mode)
+            .map_err(|e| diag::eval_unarchive_restore_mode_failed(src, dst, &e))?;
     }
     Ok(())
 }
@@ -1293,7 +1290,7 @@ fn restore_archive_mode(
     fs: &dyn oxdock_fs::WorkspaceFs,
     path: &GuardedPath,
     mode: u32,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let mode = mode & 0o7777;
     if mode != 0 {
         fs.set_permissions_mode_unix(path, mode)?;
@@ -1642,13 +1639,13 @@ pub(super) fn write<P: ProcessManager>(
             writer.write_all(&buf[..n]).map_err(|e| {
                 diag::eval_write_stream_failed(
                     &target.display().to_string(),
-                    &super::args::lift_dispatch_error(e.into()),
+                    &diag::eval_dispatch_fallback(&e.to_string()),
                 )
             })?;
             writer.flush().map_err(|e| {
                 diag::eval_write_stream_failed(
                     &target.display().to_string(),
-                    &super::args::lift_dispatch_error(e.into()),
+                    &diag::eval_dispatch_fallback(&e.to_string()),
                 )
             })?;
         }
@@ -1698,13 +1695,13 @@ pub(super) fn append<P: ProcessManager>(
             writer.write_all(&buf[..n]).map_err(|e| {
                 diag::eval_append_failed(
                     &target.display().to_string(),
-                    &super::args::lift_dispatch_error(e.into()),
+                    &diag::eval_dispatch_fallback(&e.to_string()),
                 )
             })?;
             writer.flush().map_err(|e| {
                 diag::eval_append_failed(
                     &target.display().to_string(),
-                    &super::args::lift_dispatch_error(e.into()),
+                    &diag::eval_dispatch_fallback(&e.to_string()),
                 )
             })?;
         }
@@ -1733,7 +1730,7 @@ pub(super) fn replace<P: ProcessManager>(
             Ok(value) => Ok(value),
             Err(err) => {
                 if let Some(text) = snapshot.describe(module, func) {
-                    return Err(anyhow::Error::new(diag::eval_placeholder_miss_text(&text)));
+                    return Err(diag::eval_placeholder_miss_text(&text));
                 }
                 Err(err)
             }
@@ -1761,7 +1758,7 @@ pub(super) fn replace<P: ProcessManager>(
                 let n = reader.read(&mut buf).map_err(|e| {
                     diag::eval_expand_read_failed(
                         &target.display().to_string(),
-                        &super::args::lift_dispatch_error(e.into()),
+                        &diag::eval_dispatch_fallback(&e.to_string()),
                     )
                 })?;
                 if n == 0 {
@@ -2191,12 +2188,12 @@ pub(crate) fn with_io<P: ProcessManager>(
     idx: usize,
     bindings: &[IoBinding],
     cmd: &StepKind,
-) -> Result<Flow> {
+) -> DiagnosticResult<Flow> {
     let (step_stdin, next_expose_stdin, step_stdout, step_stderr, out_pipe, stdin_pipe) =
         resolve_io_streams(cx, bindings, cmd)?;
     let tty = tty_request(bindings, cmd)?;
 
-    Ok(super::steps::execute_single_step_with_generation(
+    super::steps::execute_single_step_with_generation(
         cx.state,
         cx.process,
         cmd,
@@ -2209,7 +2206,7 @@ pub(crate) fn with_io<P: ProcessManager>(
         out_pipe,
         stdin_pipe,
         tty,
-    )?)
+    )
 }
 
 /// Extract the pty request from `WITH_IO` bindings, enforcing the
@@ -2639,7 +2636,7 @@ pub(crate) fn define_func<P: ProcessManager>(
     return_type: &str,
     is_async: bool,
     body: &[Step],
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     // Resolve param and return type names where the directory lives, so the
     // registry only ever holds tags. Unknown names fail here naming
     // the function and every known type and schema.
@@ -2867,7 +2864,7 @@ pub(crate) fn call_func_value<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     name: &str,
     args: &[Expr],
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     // Resolve, gate, evaluate, execute: the phase owners below serve
     // statement calls, expression calls, and RPN math alike.
     let entry = resolve_call_entry(cx, name)?;
@@ -2880,7 +2877,7 @@ pub(crate) fn call_func_value<P: ProcessManager>(
     for arg in args {
         arg_vals.push(super::args::evaluate_expr(arg, cx)?);
     }
-    Ok(execute_call_entry(cx, name, entry, arg_vals, false)?)
+    execute_call_entry(cx, name, entry, arg_vals, false)
 }
 
 /// Execute a resolved entry with evaluated arguments. Single owner
@@ -2991,7 +2988,7 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
             } else if let Some((envs, inherit_names, _, _)) = callee_ctx {
                 cx.state.reset_module_env(envs);
                 if !inherit_names.is_empty() {
-                    inherit_env(cx, &inherit_names).map_err(super::args::lift_dispatch_error)?;
+                    inherit_env(cx, &inherit_names)?;
                 }
             }
             // Omitted trailing optionals fill with zero values before
@@ -3110,7 +3107,7 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
             }
         }
     }
-    .map_err(|err| diag::eval_call_failed(name, &super::args::lift_dispatch_error(err)))?;
+    .map_err(|err| diag::eval_call_failed(name, &err))?;
     super::args::check_host_return_value(
         &format!("function `{}` returned", super::base_name(name)),
         &entry.meta.returns,
@@ -3171,7 +3168,7 @@ pub(crate) fn handle_return<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     idx: usize,
     expr: &Expr,
-) -> Result<Flow> {
+) -> DiagnosticResult<Flow> {
     let value = super::args::evaluate_expr(expr, cx)?;
     Ok(Flow::Return { idx, value })
 }
@@ -3228,7 +3225,7 @@ pub(crate) fn assign<P: ProcessManager>(
     decl_type: String,
     expr: &Expr,
     is_const: bool,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let value = super::args::evaluate_expr(expr, cx)?;
     let clean_var = var.trim_start_matches('$').to_string();
     let tag = cx.state.resolve_tag(&decl_type)?;
@@ -3246,7 +3243,7 @@ pub(crate) fn set_var_value<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     var: &str,
     expr: &Expr,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let value = super::args::evaluate_expr(expr, cx)?;
     let clean_var = var.trim_start_matches('$').to_string();
     cx.state.mutate_var(&clean_var, value)?;
@@ -3345,7 +3342,7 @@ pub(crate) fn assign_capture<P: ProcessManager>(
             }
             let guard = arm_deadline(cx, deadline);
             let result = if bindings.is_empty() {
-                call_func_value(cx, name, args).map_err(super::args::lift_dispatch_error)
+                call_func_value(cx, name, args)
             } else {
                 (|| {
                     let (step_stdin, expose_stdin, step_stdout, step_stderr, out_pipe, stdin_pipe) =
@@ -3367,7 +3364,6 @@ pub(crate) fn assign_capture<P: ProcessManager>(
                         tty: None,
                     };
                     call_func_value(&mut sub_cx, name, args)
-                        .map_err(super::args::lift_dispatch_error)
                 })()
             };
             let value = disarm_deadline(cx, guard, deadline, result)?;
@@ -3429,10 +3425,10 @@ pub(crate) fn if_then<P: ProcessManager>(
     then_body: &[Step],
     else_ifs: &[(Box<Expr>, Vec<Step>)],
     else_body: &Option<Vec<Step>>,
-) -> Result<Flow> {
+) -> DiagnosticResult<Flow> {
     let val = super::args::evaluate_expr(cond, cx)?;
     if super::args::is_truthy(&val)? {
-        return Ok(super::steps::execute_scoped_steps(
+        return super::steps::execute_scoped_steps(
             cx.state,
             cx.process,
             then_body,
@@ -3443,12 +3439,12 @@ pub(crate) fn if_then<P: ProcessManager>(
             cx.out_pipe.clone(),
             cx.stdin_pipe.clone(),
             false,
-        )?);
+        );
     }
     for (else_cond, else_block) in else_ifs {
         let val = super::args::evaluate_expr(else_cond.as_ref(), cx)?;
         if super::args::is_truthy(&val)? {
-            return Ok(super::steps::execute_scoped_steps(
+            return super::steps::execute_scoped_steps(
                 cx.state,
                 cx.process,
                 else_block,
@@ -3459,11 +3455,11 @@ pub(crate) fn if_then<P: ProcessManager>(
                 cx.out_pipe.clone(),
                 cx.stdin_pipe.clone(),
                 false,
-            )?);
+            );
         }
     }
     if let Some(body) = else_body {
-        return Ok(super::steps::execute_scoped_steps(
+        return super::steps::execute_scoped_steps(
             cx.state,
             cx.process,
             body,
@@ -3474,7 +3470,7 @@ pub(crate) fn if_then<P: ProcessManager>(
             cx.out_pipe.clone(),
             cx.stdin_pipe.clone(),
             false,
-        )?);
+        );
     }
     Ok(Flow::Done)
 }
@@ -3490,7 +3486,7 @@ pub(crate) fn switch_run<P: ProcessManager>(
     discriminant: &Option<Box<Expr>>,
     cases: &[(Vec<Expr>, Vec<Step>)],
     default_body: &Option<Vec<Step>>,
-) -> Result<Flow> {
+) -> DiagnosticResult<Flow> {
     let mut chosen: Option<&Vec<Step>> = None;
     if let Some(disc) = discriminant {
         let target = super::args::evaluate_expr(disc, cx)?;
@@ -3734,30 +3730,30 @@ fn pin_async_keepers<P: ProcessManager>(
 pub(crate) fn dispatch_run<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Run(arg) = step else {
         unreachable!()
     };
     let cmd = super::args::resolve_arg(arg, cx)?;
     let cmd = super::args::expand_dsl_vars(&cmd, cx.state)?;
-    Ok(run(cx, &cmd)?)
+    run(cx, &cmd)
 }
 
 pub(crate) fn dispatch_run_exec<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::RunExec { argv } = step else {
         unreachable!()
     };
     let resolved = resolve_run_exec_argv(argv, cx)?;
-    Ok(run_argv(cx, &resolved)?)
+    run_argv(cx, &resolved)
 }
 
 pub(crate) fn dispatch_async_block<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::AsyncBlock { body } = step else {
         unreachable!()
     };
@@ -3865,7 +3861,7 @@ pub(crate) fn dispatch_async_block<P: ProcessManager>(
 pub(crate) fn dispatch_echo<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Echo(arg) = step else {
         unreachable!()
     };
@@ -3876,18 +3872,18 @@ pub(crate) fn dispatch_echo<P: ProcessManager>(
 pub(crate) fn dispatch_workdir<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Workdir(arg) = step else {
         unreachable!()
     };
     let path = super::args::resolve_arg(arg, cx)?;
-    Ok(workdir(cx, &path)?)
+    workdir(cx, &path)
 }
 
 pub(crate) fn dispatch_workspace<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Workspace(target) = step else {
         unreachable!()
     };
@@ -3897,7 +3893,7 @@ pub(crate) fn dispatch_workspace<P: ProcessManager>(
 pub(crate) fn dispatch_remote<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::RemoteBlock {
         target,
         vars,
@@ -3914,7 +3910,7 @@ pub(crate) fn dispatch_remote<P: ProcessManager>(
 pub(crate) fn dispatch_env<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Env { key, value } = step else {
         unreachable!()
     };
@@ -3925,7 +3921,7 @@ pub(crate) fn dispatch_env<P: ProcessManager>(
 pub(crate) fn dispatch_copy<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Copy {
         from_workspace,
         from_host,
@@ -3942,30 +3938,25 @@ pub(crate) fn dispatch_copy<P: ProcessManager>(
     }
     let from_resolved = super::args::resolve_arg(from, cx)?;
     let to_resolved = super::args::resolve_arg(to, cx)?;
-    Ok(copy(
-        cx,
-        from_workspace.clone(),
-        &from_resolved,
-        &to_resolved,
-    )?)
+    copy(cx, from_workspace.clone(), &from_resolved, &to_resolved)
 }
 
 pub(crate) fn dispatch_archive<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Archive { src, dst, raw } = step else {
         unreachable!()
     };
     let src_resolved = super::args::resolve_arg(src, cx)?;
     let dst_resolved = super::args::resolve_arg(dst, cx)?;
-    Ok(archive(cx, &src_resolved, &dst_resolved, *raw)?)
+    archive(cx, &src_resolved, &dst_resolved, *raw)
 }
 
 pub(crate) fn dispatch_unarchive<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Unarchive {
         src,
         dst,
@@ -3977,18 +3968,13 @@ pub(crate) fn dispatch_unarchive<P: ProcessManager>(
     let src_resolved = super::args::resolve_arg(src, cx)?;
     let dst_resolved = super::args::resolve_arg(dst, cx)?;
     let cap_resolved = super::args::resolve_arg_opt(max_bytes, cx)?;
-    Ok(unarchive(
-        cx,
-        &src_resolved,
-        &dst_resolved,
-        cap_resolved.as_deref(),
-    )?)
+    unarchive(cx, &src_resolved, &dst_resolved, cap_resolved.as_deref())
 }
 
 pub(crate) fn dispatch_copy_git<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::CopyGit {
         rev,
         from,
@@ -4001,19 +3987,19 @@ pub(crate) fn dispatch_copy_git<P: ProcessManager>(
     let rev_resolved = super::args::resolve_arg(rev, cx)?;
     let from_resolved = super::args::resolve_arg(from, cx)?;
     let to_resolved = super::args::resolve_arg(to, cx)?;
-    Ok(copy_git(
+    copy_git(
         cx,
         &rev_resolved,
         &from_resolved,
         &to_resolved,
         *include_dirty,
-    )?)
+    )
 }
 
 pub(crate) fn dispatch_symlink<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Symlink {
         from_workspace,
         from,
@@ -4024,23 +4010,18 @@ pub(crate) fn dispatch_symlink<P: ProcessManager>(
     };
     let from_resolved = super::args::resolve_arg(from, cx)?;
     let to_resolved = super::args::resolve_arg(to, cx)?;
-    Ok(symlink(
-        cx,
-        from_workspace.clone(),
-        &from_resolved,
-        &to_resolved,
-    )?)
+    symlink(cx, from_workspace.clone(), &from_resolved, &to_resolved)
 }
 
 pub(crate) fn dispatch_mkdir<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Mkdir(arg) = step else {
         unreachable!()
     };
     let path = super::args::resolve_arg(arg, cx)?;
-    Ok(mkdir(cx, &path)?)
+    mkdir(cx, &path)
 }
 
 pub(super) fn install<P: ProcessManager>(
@@ -4061,64 +4042,63 @@ pub(super) fn install<P: ProcessManager>(
     cx.state
         .fs
         .install_file_atomic(&from_abs, &to_abs, EXECUTABLE_MODE)
-        .map_err(anyhow::Error::from)
-        .map_err(|e| diag::eval_install_failed(from, to, &super::args::lift_dispatch_error(e)))?;
+        .map_err(|e| diag::eval_install_failed(from, to, &e))?;
     Ok(())
 }
 
 pub(crate) fn dispatch_install<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Install { from, to } = step else {
         unreachable!()
     };
     let from_resolved = super::args::resolve_arg(from, cx)?;
     let to_resolved = super::args::resolve_arg(to, cx)?;
-    Ok(install(cx, &from_resolved, &to_resolved)?)
+    install(cx, &from_resolved, &to_resolved)
 }
 
 pub(crate) fn dispatch_set_executable<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::SetExecutable { path } = step else {
         unreachable!()
     };
     let resolved = super::args::resolve_arg(path, cx)?;
-    Ok(set_executable(cx, &resolved)?)
+    set_executable(cx, &resolved)
 }
 
 pub(crate) fn dispatch_ls<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Ls(arg) = step else {
         unreachable!()
     };
     let resolved = super::args::resolve_arg_opt(arg, cx)?;
-    Ok(ls(cx, &resolved)?)
+    ls(cx, &resolved)
 }
 
 pub(crate) fn dispatch_read<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Read(arg) = step else {
         unreachable!()
     };
     let resolved = super::args::resolve_arg_opt(arg, cx)?;
-    Ok(read(cx, &resolved)?)
+    read(cx, &resolved)
 }
 
 pub(crate) fn dispatch_read_line<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::ReadLine { var } = step else {
         unreachable!()
     };
-    Ok(read_line(cx, var)?)
+    read_line(cx, var)
 }
 
 /// Render the terminal prompt: `{message} [{default}]: ` with a default,
@@ -4216,7 +4196,7 @@ fn bind_prompt_var<P: ProcessManager>(
 pub(crate) fn dispatch_prompt<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Prompt {
         var,
         message,
@@ -4230,12 +4210,7 @@ pub(crate) fn dispatch_prompt<P: ProcessManager>(
         Some(d) => Some(super::args::resolve_arg(d, cx)?),
         None => None,
     };
-    Ok(prompt(
-        cx,
-        var,
-        &message_resolved,
-        default_resolved.as_deref(),
-    )?)
+    prompt(cx, var, &message_resolved, default_resolved.as_deref())
 }
 
 /// Dispatch `LIST_APPEND $list <item>` : append to a LIST binding in
@@ -4255,48 +4230,48 @@ pub(super) fn push_into<P: ProcessManager>(
 pub(crate) fn dispatch_push_into_step<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::ListAppend { list, item } = step else {
         unreachable!()
     };
     let value = super::args::evaluate_assert_operand(item, cx)?;
-    Ok(push_into(cx, list, value)?)
+    push_into(cx, list, value)
 }
 
 pub(crate) fn dispatch_write<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Write { path, contents } = step else {
         unreachable!()
     };
     let path_resolved = super::args::resolve_arg(path, cx)?;
     let contents_resolved = super::args::resolve_arg_opt(contents, cx)?;
-    Ok(write(cx, &path_resolved, contents_resolved.as_deref())?)
+    write(cx, &path_resolved, contents_resolved.as_deref())
 }
 
 pub(crate) fn dispatch_append<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Append { path, contents } = step else {
         unreachable!()
     };
     let path_resolved = super::args::resolve_arg(path, cx)?;
     let contents_resolved = super::args::resolve_arg_opt(contents, cx)?;
-    Ok(append(cx, &path_resolved, contents_resolved.as_deref())?)
+    append(cx, &path_resolved, contents_resolved.as_deref())
 }
 
 pub(crate) fn dispatch_append_line<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::AppendLine { path, contents } = step else {
         unreachable!()
     };
     let path_resolved = super::args::resolve_arg(path, cx)?;
     let contents_resolved = super::args::resolve_arg(contents, cx)?;
-    Ok(append_line(cx, &path_resolved, &contents_resolved)?)
+    append_line(cx, &path_resolved, &contents_resolved)
 }
 
 pub(super) fn append_line<P: ProcessManager>(
@@ -4401,24 +4376,24 @@ pub(super) fn remove<P: ProcessManager>(
 pub(crate) fn dispatch_remove<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Remove { path, recursive } = step else {
         unreachable!()
     };
     let path_resolved = super::args::resolve_arg(path, cx)?;
-    Ok(remove(cx, &path_resolved, *recursive)?)
+    remove(cx, &path_resolved, *recursive)
 }
 
 pub(crate) fn dispatch_expand<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Expand { path, overrides } = step else {
         unreachable!()
     };
     let path_resolved = super::args::resolve_arg_opt(path, cx)?;
     let overrides_resolved = super::args::resolve_overrides(overrides, cx)?;
-    Ok(replace(cx, &path_resolved, &overrides_resolved)?)
+    replace(cx, &path_resolved, &overrides_resolved)
 }
 
 fn dispatch_assert_equality<P: ProcessManager>(
@@ -4448,7 +4423,7 @@ fn dispatch_assert_equality<P: ProcessManager>(
 pub(crate) fn dispatch_assert_eq<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::AssertEq {
         hash,
         actual,
@@ -4457,20 +4432,13 @@ pub(crate) fn dispatch_assert_eq<P: ProcessManager>(
     else {
         unreachable!()
     };
-    Ok(dispatch_assert_equality(
-        hash,
-        actual,
-        expected,
-        cx,
-        Command::AssertEq.as_str(),
-        true,
-    )?)
+    dispatch_assert_equality(hash, actual, expected, cx, Command::AssertEq.as_str(), true)
 }
 
 pub(crate) fn dispatch_assert_ne<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::AssertNe {
         hash,
         actual,
@@ -4479,42 +4447,45 @@ pub(crate) fn dispatch_assert_ne<P: ProcessManager>(
     else {
         unreachable!()
     };
-    Ok(dispatch_assert_equality(
+    dispatch_assert_equality(
         hash,
         actual,
         expected,
         cx,
         Command::AssertNe.as_str(),
         false,
-    )?)
+    )
 }
 
 pub(crate) fn dispatch_assert_contains<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::AssertContains { haystack, needle } = step else {
         unreachable!()
     };
     let target = super::steps::resolve_assert_target(haystack, cx)?;
-    Ok(assert_contains(cx, 0, 0, &target, needle)?)
+    assert_contains(cx, 0, 0, &target, needle)
 }
 
 pub(crate) fn dispatch_exit<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Exit(code) = step else {
         unreachable!()
     };
     let code = super::args::resolve_arg_as_int(code, cx)?;
-    Ok(exit(cx, code)?)
+    exit(cx, code)
 }
 
 /// Write a `FAIL` message to stderr: same single-`write_all` atomicity
 /// as [`echo`], but on the error stream so failures never pollute
 /// captured stdout.
-pub(super) fn fail_message<P: ProcessManager>(cx: &mut StepCtx<'_, P>, msg: &str) -> Result<()> {
+pub(super) fn fail_message<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    msg: &str,
+) -> DiagnosticResult<()> {
     let line = format!("{msg}\n");
     write_stderr(cx.err.clone(), |writer| {
         writer
@@ -4535,7 +4506,7 @@ pub(crate) fn fail<P: ProcessManager>(
     code: &Option<Arg>,
     message: &Option<Arg>,
     body: &[Step],
-) -> Result<Flow> {
+) -> DiagnosticResult<Flow> {
     if !body.is_empty() {
         // Rerouted body stdout must not leak into the caller's
         // stdout pipe: `None` carries no backend, so a nested
@@ -4581,15 +4552,13 @@ pub(crate) fn fail<P: ProcessManager>(
         let msg = super::args::resolve_arg(msg, cx)?;
         fail_message(cx, &msg)?;
     }
-    exit(cx, code)
-        .map(|()| Flow::Done)
-        .map_err(anyhow::Error::from)
+    exit(cx, code).map(|()| Flow::Done)
 }
 
 pub(crate) fn dispatch_fail<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Fail {
         code,
         message,
@@ -4598,13 +4567,13 @@ pub(crate) fn dispatch_fail<P: ProcessManager>(
     else {
         unreachable!()
     };
-    Ok(top_level_flow(fail(cx, code, message, body)?)?)
+    top_level_flow(fail(cx, code, message, body)?)
 }
 
 pub(crate) fn dispatch_inherit_env<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::InheritEnv { keys } = step else {
         unreachable!()
     };
@@ -4614,11 +4583,11 @@ pub(crate) fn dispatch_inherit_env<P: ProcessManager>(
 pub(crate) fn dispatch_isolated_inherit_env<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::IsolatedInheritEnv { keys } = step else {
         unreachable!()
     };
-    Ok(isolated_inherit_env(cx, keys)?)
+    isolated_inherit_env(cx, keys)
 }
 
 // ── Structural dispatch wrappers ────────────────────────────────────────────
@@ -4626,7 +4595,7 @@ pub(crate) fn dispatch_isolated_inherit_env<P: ProcessManager>(
 pub(crate) fn dispatch_for_loop<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::For {
         key_var,
         key_type,
@@ -4638,7 +4607,7 @@ pub(crate) fn dispatch_for_loop<P: ProcessManager>(
     else {
         unreachable!()
     };
-    Ok(top_level_flow(for_loop(
+    top_level_flow(for_loop(
         cx,
         key_var.as_deref(),
         key_type.clone(),
@@ -4646,13 +4615,13 @@ pub(crate) fn dispatch_for_loop<P: ProcessManager>(
         var_type.clone(),
         in_expr,
         body,
-    )?)?)
+    )?)
 }
 
 pub(crate) fn dispatch_if_then<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::If {
         cond,
         then_body,
@@ -4662,15 +4631,13 @@ pub(crate) fn dispatch_if_then<P: ProcessManager>(
     else {
         unreachable!()
     };
-    Ok(top_level_flow(if_then(
-        cx, cond, then_body, else_ifs, else_body,
-    )?)?)
+    top_level_flow(if_then(cx, cond, then_body, else_ifs, else_body)?)
 }
 
 pub(crate) fn dispatch_switch<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Switch {
         discriminant,
         cases,
@@ -4679,18 +4646,13 @@ pub(crate) fn dispatch_switch<P: ProcessManager>(
     else {
         unreachable!()
     };
-    Ok(top_level_flow(switch_run(
-        cx,
-        discriminant,
-        cases,
-        default_body,
-    )?)?)
+    top_level_flow(switch_run(cx, discriminant, cases, default_body)?)
 }
 
 pub(crate) fn dispatch_set<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Set { var, expr } = step else {
         unreachable!()
     };
@@ -4700,27 +4662,27 @@ pub(crate) fn dispatch_set<P: ProcessManager>(
 pub(crate) fn dispatch_with_io<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::WithIo { bindings, cmd } = step else {
         unreachable!()
     };
-    Ok(top_level_flow(with_io(cx, 0, 0, bindings, cmd)?)?)
+    top_level_flow(with_io(cx, 0, 0, bindings, cmd)?)
 }
 
 pub(crate) fn dispatch_with_io_block<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::WithIoBlock { bindings } = step else {
         unreachable!()
     };
-    Ok(with_io_block(cx, 0, 0, bindings)?)
+    with_io_block(cx, 0, 0, bindings)
 }
 
 pub(crate) fn dispatch_func_def<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::FuncDef {
         name,
         params,
@@ -4738,17 +4700,17 @@ pub(crate) fn dispatch_func_def<P: ProcessManager>(
 pub(crate) fn dispatch_import_file<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::ImportFile { path, alias } = step else {
         unreachable!()
     };
-    Ok(super::import::import_file(cx, path, alias).map(|_| ())?)
+    super::import::import_file(cx, path, alias).map(|_| ())
 }
 
 pub(crate) fn dispatch_import_funcs<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::ImportFuncs {
         path,
         alias,
@@ -4758,19 +4720,13 @@ pub(crate) fn dispatch_import_funcs<P: ProcessManager>(
     else {
         unreachable!()
     };
-    Ok(super::import::import_funcs(
-        cx,
-        path,
-        alias.as_deref(),
-        func_names,
-        type_names,
-    )?)
+    super::import::import_funcs(cx, path, alias.as_deref(), func_names, type_names)
 }
 
 pub(crate) fn dispatch_call<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Call { name, args } = step else {
         unreachable!()
     };
@@ -4780,41 +4736,41 @@ pub(crate) fn dispatch_call<P: ProcessManager>(
 pub(crate) fn dispatch_return<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Return { expr, .. } = step else {
         unreachable!()
     };
-    Ok(top_level_flow(handle_return(cx, 0, expr)?)?)
+    top_level_flow(handle_return(cx, 0, expr)?)
 }
 
 pub(crate) fn dispatch_while_loop<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::While { cond, body } = step else {
         unreachable!()
     };
-    Ok(top_level_flow(while_loop(cx, cond, body)?)?)
+    top_level_flow(while_loop(cx, cond, body)?)
 }
 
 pub(crate) fn dispatch_break<P: ProcessManager>(
     step: &StepKind,
     _cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Break = step else {
         unreachable!()
     };
-    Err(anyhow::Error::new(diag::eval_break_outside_loop()))
+    Err(diag::eval_break_outside_loop())
 }
 
 pub(crate) fn dispatch_continue<P: ProcessManager>(
     step: &StepKind,
     _cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Continue = step else {
         unreachable!()
     };
-    Err(anyhow::Error::new(diag::eval_continue_outside_loop()))
+    Err(diag::eval_continue_outside_loop())
 }
 
 // ── AWAIT / AssignAsync handlers ─────────────────────────────────────────
@@ -5335,7 +5291,7 @@ pub(crate) fn dispatch_cancel<P: ProcessManager>(
 pub(crate) fn dispatch_bind_step<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Bind {
         var,
         decl_type,
@@ -5378,45 +5334,45 @@ pub(crate) fn dispatch_bind_step<P: ProcessManager>(
 pub(crate) fn dispatch_await_step<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Await { var, .. } = step else {
         unreachable!()
     };
-    Ok(dispatch_await(var, cx)?)
+    dispatch_await(var, cx)
 }
 
 /// Pipeline dispatch wrapper for `Cancel`
 pub(crate) fn dispatch_cancel_step<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Cancel { var, .. } = step else {
         unreachable!()
     };
-    Ok(dispatch_cancel(var, cx)?)
+    dispatch_cancel(var, cx)
 }
 
 /// Pipeline dispatch wrapper for `Timeout`
 pub(crate) fn dispatch_timeout_step<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Timeout { duration, body } = step else {
         unreachable!()
     };
     let duration = super::args::resolve_arg_as_duration(duration, cx)?;
-    Ok(top_level_flow(timeout(cx, &duration, body)?)?)
+    top_level_flow(timeout(cx, &duration, body)?)
 }
 
 /// Pipeline dispatch wrapper for `Isolated`
 pub(crate) fn dispatch_isolated_step<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
-) -> Result<()> {
+) -> DiagnosticResult<()> {
     let StepKind::Isolated { body } = step else {
         unreachable!()
     };
-    Ok(top_level_flow(isolated(cx, body)?)?)
+    top_level_flow(isolated(cx, body)?)
 }
 
 /// Owned deadline watch shared by `TIMEOUT` steps and deadline-bound
@@ -5565,7 +5521,7 @@ pub(crate) fn timeout<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     duration: &std::time::Duration,
     body: &[Step],
-) -> Result<Flow> {
+) -> DiagnosticResult<Flow> {
     let guard = arm_deadline(cx, Some(*duration));
     let result = super::steps::execute_scoped_steps(
         cx.state,
@@ -5579,7 +5535,7 @@ pub(crate) fn timeout<P: ProcessManager>(
         cx.stdin_pipe.clone(),
         true,
     );
-    disarm_deadline(cx, guard, Some(*duration), result).map_err(anyhow::Error::from)
+    disarm_deadline(cx, guard, Some(*duration), result)
 }
 
 /// RAII scope for `ISOLATED` bodies: snapshots the script env, clears it,
@@ -5633,7 +5589,10 @@ impl<P: ProcessManager> Drop for IsolatedScopeGuard<'_, '_, P> {
 /// top of that seed. Variables, pipes, and files flow through
 /// untouched; scope exit restores the prior environment via the
 /// guard, on every path.
-pub(crate) fn isolated<P: ProcessManager>(cx: &mut StepCtx<'_, P>, body: &[Step]) -> Result<Flow> {
+pub(crate) fn isolated<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    body: &[Step],
+) -> DiagnosticResult<Flow> {
     let mut guard = IsolatedScopeGuard::enter(cx);
     // Reborrow through the guard once: field borrows off a direct `&mut`
     // place stay disjoint (unlike repeated `DerefMut` autorefs), so the
@@ -5656,9 +5615,7 @@ pub(crate) fn isolated<P: ProcessManager>(cx: &mut StepCtx<'_, P>, body: &[Step]
     // Inner steps number from the block, not the script: name the
     // boundary so `step 1: RUN ...` inside ISOLATED never reads as the
     // script's first step.
-    result
-        .map_err(|e| e.with_contexts(vec![diag::eval_inside_isolated().to_string()]))
-        .map_err(anyhow::Error::from)
+    result.map_err(|e| e.with_contexts(vec![diag::eval_inside_isolated().to_string()]))
 }
 
 /// Resolve a block allowlist against the enclosing `ISOLATED` snapshot

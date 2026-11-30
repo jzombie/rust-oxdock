@@ -31,7 +31,7 @@ pub use self::args::{
 #[cfg(any(test, feature = "test-harness"))]
 pub use self::conformance::assert_module_returns_conformance;
 pub use self::engine::{Engine, EngineOutput};
-pub use self::exit::{ExitRequest, exit_code_of, exit_code_of_diag};
+pub use self::exit::{ExitRequest, exit_code_of_diag};
 pub(crate) use self::handlers::{
     dispatch_append, dispatch_append_line, dispatch_archive, dispatch_assert_contains,
     dispatch_assert_eq, dispatch_assert_ne, dispatch_async_block, dispatch_await_step,
@@ -167,8 +167,9 @@ pub fn run_steps_with_context_result_with_io(
 fn error_with_snapshot(diag: Diagnostic, snapshot_section: String) -> Diagnostic {
     // The failure is already a keyed diagnostic by the time it reaches
     // the runner boundary (step failures carry their key from
-    // `step_error`, foreign errors lift through `lift_dispatch_error`
-    // with the `dispatch_failed` fallback, bare exits ride the keyed
+    // `step_error`, foreign errors arrive keyed with the
+    // `dispatch_failed` fallback wrapping unkeyed tails at their own
+    // site, bare exits ride the keyed
     // `exit_requested` carrier): the snapshot section attaches as
     // provenance with the exit code and call-path frames riding
     // natively. The `snapshot_context` constructor stays reserved for

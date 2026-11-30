@@ -1,4 +1,4 @@
-use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
+use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::EntryKind;
 use oxdock_fs::env as oxdock_env;
 use oxdock_fs::to_forward_slashes;
@@ -353,65 +353,6 @@ pub(crate) fn resolve_arg_state<P: ProcessManager>(
     }
 }
 
-/// Lift a dispatch-layer `anyhow` failure into a `Diagnostic` without
-/// losing the chain. Outer `.context(...)` frames (such as the `step N`
-/// locations `step_error` attaches around `execute_steps`) replay
-/// natively via `with_contexts`, a keyed diagnostic keeps its
-/// key/span/fields, and a bare `ExitRequest` code rides typed
-/// (chained via `with_source`, preserving the prior source) instead
-/// of flattening into the fallback. Single owner for the
-/// anyhow-to-Diagnostic direction: every dispatch site in this file
-/// routes here instead of restating the downcast. `handlers.rs`
-/// loop/call bodies reuse this owner for the same direction
-/// (`execute_steps`, `inherit_env` interiors) instead of restating it.
-pub(crate) fn lift_dispatch_error(err: anyhow::Error) -> Diagnostic {
-    // Lossless chain reclamation, mirroring `step_error` and `reap`:
-    // outer non-request frames replay natively, the exit code rides
-    // typed only when the chain lacks one, and sources survive.
-    let code = super::exit::exit_code_of(&err);
-    if let Some(found) = err
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<Diagnostic>())
-        .cloned()
-    {
-        let mut outer_frames: Vec<String> = Vec::new();
-        for cause in err.chain() {
-            if cause.downcast_ref::<Diagnostic>().is_some() {
-                break;
-            }
-            if cause.downcast_ref::<super::exit::ExitRequest>().is_none()
-                // Transport echoes (`anyhow::Error::from(diag)`)
-                // restate the reclaimed message verbatim; keeping
-                // them would print every cause twice.
-                && cause.to_string() != found.message()
-            {
-                outer_frames.push(cause.to_string());
-            }
-        }
-        let mut diag = found.with_contexts(outer_frames);
-        if let Some(code) = code
-            && super::exit::exit_code_of_diag(&diag).is_none()
-        {
-            let request = match diag.shared_source() {
-                Some(prior) => super::exit::ExitRequest::with_source(code, prior),
-                None => super::exit::ExitRequest::new(code),
-            };
-            diag = diag.with_source(std::sync::Arc::new(request));
-        }
-        return diag;
-    }
-    if let Some(code) = code {
-        let mut outer_frames: Vec<String> = Vec::new();
-        for cause in err.chain() {
-            if cause.downcast_ref::<super::exit::ExitRequest>().is_none() {
-                outer_frames.push(cause.to_string());
-            }
-        }
-        return args_diag::eval_exit_requested(code).with_contexts(outer_frames);
-    }
-    args_diag::eval_dispatch_fallback(&format!("{err:#}"))
-}
-
 /// Resolve an [`Arg`] : handles all variants.
 pub(crate) fn resolve_arg<P: ProcessManager>(
     arg: &Arg,
@@ -561,9 +502,7 @@ pub(crate) fn evaluate_expr<P: ProcessManager>(
         // fresh scope and yield the boundary value, mirroring a zero-arg
         // function body (see `handlers::block_value`).
         Expr::Block(body) => super::handlers::block_value(cx, body),
-        Expr::Call { name, args } => {
-            super::handlers::call_func_value(cx, name, args).map_err(lift_dispatch_error)
-        }
+        Expr::Call { name, args } => super::handlers::call_func_value(cx, name, args),
         // Variable inspection carries the binding name unevaluated (see
         // `Expr::Inspect`): no function-name matching happens here.
         // Gates through the single owner so reads fail exactly like
@@ -1956,7 +1895,7 @@ pub(crate) fn expand_string<P: ProcessManager>(
                             ) {
                                 return Err(args_diag::eval_template_placeholder_miss(&text));
                             }
-                            return Err(lift_dispatch_error(err));
+                            return Err(err);
                         }
                     };
                     output.push_str(&format_value_for_string(&result)?);
@@ -2795,44 +2734,6 @@ pub(crate) fn text_list_value(items: Vec<String>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn lift_dispatch_error_keeps_keyed_diagnostics() {
-        let keyed = args_diag::eval_undefined_var("x");
-        let key = keyed.key().to_string();
-        let text = keyed.message().to_string();
-        let lifted = lift_dispatch_error(anyhow::Error::new(keyed));
-        assert_eq!(lifted.key(), key);
-        assert_eq!(lifted.message(), text);
-        let fallback = lift_dispatch_error(anyhow::anyhow!("boom"));
-        assert_eq!(fallback.key(), "dsl.eval.dispatch_failed");
-        assert_eq!(fallback.message(), "boom");
-    }
-
-    #[test]
-    fn lift_dispatch_error_preserves_frames_and_exit_codes() {
-        use crate::exec::exit::{ExitRequest, exit_code_of_diag};
-
-        // Keyed diagnostic under outer `step N` frames: frames replay
-        // natively via `contexts`, key and message survive intact.
-        let keyed = args_diag::eval_undefined_var("x");
-        let key = keyed.key().to_string();
-        let text = keyed.message().to_string();
-        let framed = anyhow::Error::new(keyed).context("step 2, line 3");
-        let lifted = lift_dispatch_error(framed);
-        assert_eq!(lifted.key(), key);
-        assert_eq!(lifted.message(), text);
-        assert_eq!(lifted.contexts(), &["step 2, line 3".to_string()]);
-
-        // Bare exit request under an outer frame: the code rides typed
-        // on the keyed carrier (never flattened into the fallback)
-        // and the frame survives alongside it.
-        let bare = anyhow::Error::new(ExitRequest::new(3)).context("step 1, line 2");
-        let lifted = lift_dispatch_error(bare);
-        assert_eq!(lifted.message(), ExitRequest::new(3).to_string());
-        assert_eq!(exit_code_of_diag(&lifted), Some(3));
-        assert_eq!(lifted.contexts(), &["step 1, line 2".to_string()]);
-    }
 
     #[test]
     fn pop_stack_underflow_returns_error() {

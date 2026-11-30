@@ -21,7 +21,15 @@ use std::sync::{Arc, Mutex};
 /// so the host `exit_status` wrapper keys off them exactly like the
 /// production session relay.
 fn mock_failed(err: anyhow::Error) -> Diagnostic {
-    let code = oxdock_core::exit_code_of(&err);
+    // Single owner for the code lookup is `exit_code_of_diag`
+    // (Diagnostic-side): this anyhow chain can only carry a code
+    // via a wrapped guest Diagnostic (guest EXIT relays through
+    // `Error::from(diag)`), so reclaim the first keyed payload
+    // in-chain and reuse the Diagnostic owner.
+    let code = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<Diagnostic>())
+        .and_then(oxdock_core::exit_code_of_diag);
     let mut diag = Diagnostic::new(
         "test.remote.mock_failed",
         format!("{err:#}"),

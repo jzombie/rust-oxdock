@@ -4674,14 +4674,21 @@ fn host_round_trip_through_adapters() {
         }
     }
     let relay: NativeFn<MockProcessManager> = Arc::new(|cx, vals| {
+        fn io_diag(e: std::io::Error) -> oxdock_diagnostics::Diagnostic {
+            oxdock_diagnostics::Diagnostic::new(
+                "test.pipe.io",
+                e.to_string(),
+                oxdock_diagnostics::Diagnostic::make_fields(&[]),
+            )
+        }
         let mut src = PipeStream::reader(cx.pipe_reader(&vals[0])?);
         let mut dst = PipeStream::writer(cx.pipe_writer(&vals[1])?);
-        std::io::copy(&mut src, &mut dst)?;
-        dst.flush()?;
+        std::io::copy(&mut src, &mut dst).map_err(io_diag)?;
+        dst.flush().map_err(io_diag)?;
         let minted = cx.new_pipe();
         let mut seed = PipeStream::writer(cx.pipe_writer(&minted)?);
-        seed.write_all(b"seed\n")?;
-        seed.flush()?;
+        seed.write_all(b"seed\n").map_err(io_diag)?;
+        seed.flush().map_err(io_diag)?;
         Ok(minted)
     });
     let module = HostModule {
@@ -4803,10 +4810,13 @@ fn expand_placeholder_calls_pure_host_function() {
         }
     }
     let shout: PureFn = Arc::new(|vals| {
-        let s = vals
-            .first()
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("SHOUT expects one string"))?;
+        let s = vals.first().and_then(|v| v.as_str()).ok_or_else(|| {
+            oxdock_diagnostics::Diagnostic::new(
+                "test.shout.arity",
+                "SHOUT expects one string".to_string(),
+                oxdock_diagnostics::Diagnostic::make_fields(&[]),
+            )
+        })?;
         Ok(Value::string(s.to_uppercase()))
     });
     let module = HostModule {
@@ -6064,7 +6074,11 @@ fn host_take_twice_on_os_bails() {
     let probe: NativeFn<MockProcessManager> = Arc::new(|cx, vals| {
         let _first = cx.pipe_reader(&vals[0])?;
         match cx.pipe_reader(&vals[0]) {
-            Ok(_) => anyhow::bail!("second take must fail"),
+            Ok(_) => Err(oxdock_diagnostics::Diagnostic::new(
+                "test.pipe.take_twice",
+                "second take must fail".to_string(),
+                oxdock_diagnostics::Diagnostic::make_fields(&[]),
+            )),
             Err(err) => Ok(Value::string(format!("{err:#}"))),
         }
     });

@@ -25,7 +25,15 @@ use std::sync::{Arc, Mutex};
 /// host `exit_status` wrapper keys off them exactly like the
 /// production session relay.
 fn mock_failed(err: anyhow::Error) -> Diagnostic {
-    let code = oxdock_core::exit_code_of(&err);
+    // Single owner for the code lookup is `exit_code_of_diag`
+    // (Diagnostic-side): this anyhow chain can only carry a code
+    // via a wrapped guest Diagnostic (guest EXIT relays through
+    // `Error::from(diag)`), so reclaim the first keyed payload
+    // in-chain and reuse the Diagnostic owner.
+    let code = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<Diagnostic>())
+        .and_then(oxdock_core::exit_code_of_diag);
     let mut diag = Diagnostic::new(
         "test.remote.mock_failed",
         format!("{err:#}"),
@@ -818,11 +826,13 @@ fn fail_block_remote_gets_no_caller_stdout_pipe() {
         .map(|_| ())
         .map_err(anyhow::Error::from)
         .expect_err("FAIL must abort");
-    assert_eq!(
-        oxdock_core::exit_code_of(&err),
-        Some(1),
-        "FAIL without a code exits 1, got: {err:#}"
-    );
+    // The anyhow chain carries the failed Diagnostic; reclaim it
+    // and reuse the Diagnostic-side code owner.
+    let code = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<Diagnostic>())
+        .and_then(oxdock_core::exit_code_of_diag);
+    assert_eq!(code, Some(1), "FAIL without a code exits 1, got: {err:#}");
     assert!(
         !seen.load(std::sync::atomic::Ordering::SeqCst),
         "REMOTE in a FAIL block must not see the caller's stdout pipe"
@@ -852,8 +862,14 @@ fn remote_guest_exit_fails_host_step() {
     )
     .map(|_| ())
     .expect_err("guest EXIT must fail the REMOTE step");
+    // The anyhow chain carries the failed Diagnostic; reclaim it
+    // and reuse the Diagnostic-side code owner.
+    let code = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<Diagnostic>())
+        .and_then(oxdock_core::exit_code_of_diag);
     assert_eq!(
-        oxdock_core::exit_code_of(&err),
+        code,
         Some(3),
         "guest exit code must relay as a value, got: {err:#}"
     );

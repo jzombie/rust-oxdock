@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::diagnostics as state_diag;
-use oxdock_diagnostics::DiagnosticResult;
+use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 use oxdock_fs::{CargoScratch, GuardedPath, WorkspaceFs, WorkspaceSelection};
 use oxdock_parser::{
     Field, GuardExpr, KEYWORD_TYPE, LIST_TYPE_NAME, Step, TypeDescriptor, TypeTag, Value, sigil_var,
@@ -61,8 +61,8 @@ const TASK_TAIL_CAP: usize = 64 * 1024;
 /// render this prefix, so tests and diagnostics match one string.
 /// Free function (not a method) so host-function extractors and
 /// macro-generated wrappers share it without a state handle.
-pub fn const_mutation_error(what: &str) -> anyhow::Error {
-    anyhow::Error::new(state_diag::eval_const_mutation(what))
+pub fn const_mutation_error(what: &str) -> Diagnostic {
+    state_diag::eval_const_mutation(what)
 }
 
 /// Execution state for one script run. Public so hosts can register
@@ -694,8 +694,8 @@ impl TaskEntry {
                 Err(err) => {
                     // Diagnostic-native completion: `try_wait` already
                     // returns the keyed payload, so no anyhow echo is
-                    // needed. `exit_code_of_diag` mirrors `exit_code_of`
-                    // over the same source walk, and `flatten_chain`
+                    // needed. `exit_code_of_diag` walks the `Diagnostic`
+                    // source chain for the code, and `flatten_chain`
                     // renders exactly what `{err:#}` printed for the
                     // single-wrap chain, keeping the stored text
                     // byte-identical.

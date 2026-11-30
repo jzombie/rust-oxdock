@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [0.47.0-alpha] - 2026-11-30
+
+### Changed
+
+- [breaking] Host Rust API only, scripts are unaffected: Complete the #350 diagnostics unification (#356), implementing the functional-macro migration designed in 0.46.0-alpha: every `#[oxdock_func]` body and the func-macro codegen now return `DiagnosticResult` (`PureFn`/`NativeFn`, `PlaceholderCall`, `define_pipeline!` handlers, and exec dispatch included), and `const_mutation_error` returns `Diagnostic`. The macro emits keyed `dsl.func.arg_*` constructors with byte-identical messages and zero `::anyhow::bail!`; `oxdock-render` gains 45 keyed `render.*` `Diagnostic` constructors with `DiagnosticResult` returns; `anyhow` survives only as a transparent transport type at foreign boundaries (russh `Handler` assoc types, tar unpack driver callbacks, `from_anyhow` reclaim owners) and in test harnesses. No script-visible behavior change: all diagnostic messages are byte-identical.
+- `Diagnostic` and `DiagnosticResult` are re-exported unconditionally from `oxdock-core` and the `oxdock` facade (no longer feature-gated).
+
+### Removed
+
+- [breaking] Host Rust API only, scripts are unaffected: `exit_code_of(&anyhow::Error)` (use `exit_code_of_diag(&Diagnostic)`), `lift_dispatch_error`, and the `oxdock-process` `from_anyhow` / `synthetic_failed` / `synthetic_failed_fallback` owners are deleted.
+- `anyhow` dropped from the `[dependencies]` of `oxdock-process` (dev-only now), `oxdock-markdown-plugin`, `oxdock-macros`, and `oxdock-remote-proto`.
+
 ## [0.46.0-alpha] - 2026-11-30
 
 ### Added

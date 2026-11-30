@@ -10,23 +10,25 @@
 mod command_ref;
 mod env_contracts;
 
-use anyhow::Result;
 use oxdock_core::{FuncMeta, HostModule, OxDockFn, TypeDescriptor, TypeTag, Value};
+use oxdock_diagnostics::DiagnosticResult;
 use oxdock_func_macro::oxdock_func;
 use oxdock_process::{DefaultProcessManager, ProcessManager};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use crate::diagnostics as render_diag;
+
 /// Generated command index table from parser metadata, so docs can never
 /// list a removed command.
 #[oxdock_func(pure, returns = TypeTag::String)]
-fn command_index() -> Result<Value> {
+fn command_index() -> DiagnosticResult<Value> {
     Ok(Value::string(command_ref::render_index()))
 }
 
 /// Generated command body from parser metadata.
 #[oxdock_func(pure, returns = TypeTag::String)]
-fn command_body() -> Result<Value> {
+fn command_body() -> DiagnosticResult<Value> {
     Ok(Value::string(command_ref::render_body()?))
 }
 
@@ -34,13 +36,13 @@ fn command_body() -> Result<Value> {
 /// Rendered separately from the command body so templates place the
 /// Value types section independently of the command details.
 #[oxdock_func(pure, returns = TypeTag::String)]
-fn value_types() -> Result<Value> {
+fn value_types() -> DiagnosticResult<Value> {
     Ok(Value::string(command_ref::render_value_types()))
 }
 
 /// Generated function reference from the `#[oxdock_func]` registry.
 #[oxdock_func(pure, returns = TypeTag::String)]
-fn function_reference() -> Result<Value> {
+fn function_reference() -> DiagnosticResult<Value> {
     Ok(Value::string(command_ref::render_function_reference()?))
 }
 
@@ -48,7 +50,7 @@ fn function_reference() -> Result<Value> {
 /// `## Contexts` section every master that embeds a function reference
 /// includes exactly once, so `**Contexts:**` links resolve unambiguously.
 #[oxdock_func(pure, returns = TypeTag::String)]
-fn context_reference() -> Result<Value> {
+fn context_reference() -> DiagnosticResult<Value> {
     Ok(Value::string(command_ref::render_context_reference()))
 }
 
@@ -56,13 +58,13 @@ fn context_reference() -> Result<Value> {
 /// Empty module scope (see `parse_expression_str`): arithmetic over
 /// variables and literals is the demo shape, calls need imports and fail.
 #[oxdock_func(pure, returns = TypeTag::String)]
-fn lower_math(source: String) -> Result<Value> {
+fn lower_math(source: String) -> DiagnosticResult<Value> {
     Ok(Value::string(command_ref::render_lowered_math(&source)?))
 }
 
 /// Generated function reference for one plugin module.
 #[oxdock_func(pure, returns = TypeTag::String)]
-fn plugin_function_reference(module: String) -> Result<Value> {
+fn plugin_function_reference(module: String) -> DiagnosticResult<Value> {
     let entry = plugin_entry(&module)?;
     Ok(Value::string(command_ref::render_plugin_reference(
         &entry.metas,
@@ -72,7 +74,7 @@ fn plugin_function_reference(module: String) -> Result<Value> {
 
 /// Generated value-type reference for one plugin module's handle types.
 #[oxdock_func(pure, returns = TypeTag::String)]
-fn plugin_type_reference(module: String) -> Result<Value> {
+fn plugin_type_reference(module: String) -> DiagnosticResult<Value> {
     let entry = plugin_entry(&module)?;
     Ok(Value::string(command_ref::render_plugin_types(
         &entry.types,
@@ -84,7 +86,7 @@ fn plugin_type_reference(module: String) -> Result<Value> {
 /// seed tables, so the documented defaults can never drift from the
 /// seeded ones.
 #[oxdock_func(pure, returns = TypeTag::String)]
-fn env_contracts() -> Result<Value> {
+fn env_contracts() -> DiagnosticResult<Value> {
     Ok(Value::string(env_contracts::render_env_contracts()?))
 }
 
@@ -94,7 +96,7 @@ fn env_contracts() -> Result<Value> {
 /// domain, not in the generic engine. Unknown keys fail listing the
 /// known ones, the same strict UX as unknown placeholder calls.
 #[oxdock_func(pure, returns = TypeTag::String)]
-fn generated(key: String) -> Result<Value> {
+fn generated(key: String) -> DiagnosticResult<Value> {
     match key.as_str() {
         "command_index" => command_index(),
         "command_body" => command_body(),
@@ -121,10 +123,7 @@ fn generated(key: String) -> Result<Value> {
                 "markdown_function_reference",
                 "env_contracts",
             ];
-            anyhow::bail!(
-                "unknown generated key '{key}'; known keys: {}",
-                KNOWN.join(", ")
-            )
+            Err(render_diag::oxdock_unknown_generated_key(&key, KNOWN))
         }
     }
 }
@@ -198,15 +197,12 @@ fn plugin_docs() -> &'static HashMap<String, PluginDocs> {
 
 /// Look up one plugin's docs by module name, bailing with the known
 /// names so a renamed module fails the run instead of rendering empty.
-fn plugin_entry(module: &str) -> Result<&'static PluginDocs> {
+fn plugin_entry(module: &str) -> DiagnosticResult<&'static PluginDocs> {
     let docs = plugin_docs();
     docs.get(module).ok_or_else(|| {
         let mut known: Vec<&str> = docs.keys().map(String::as_str).collect();
         known.sort_unstable();
-        anyhow::anyhow!(
-            "unknown plugin module '{module}'; known modules: {}",
-            known.join(", ")
-        )
+        render_diag::oxdock_unknown_plugin_module(module, &known)
     })
 }
 

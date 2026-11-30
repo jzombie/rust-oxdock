@@ -37,17 +37,24 @@ use super::function_names::{
 /// in the constructors this bulk touches; remaining keys migrate as
 /// their bulks land.
 const FIELD_ARGV: &str = "argv";
+const FIELD_ALLOWED: &str = "allowed";
 const FIELD_CODE: &str = "code";
 const FIELD_COMMAND: &str = "command";
 const FIELD_DECLARES: &str = "declares";
 const FIELD_DETAIL: &str = "detail";
+const FIELD_EXPECTED: &str = "expected";
+const FIELD_FUNCTION: &str = "function";
 const FIELD_GOT: &str = "got";
+const FIELD_MAX: &str = "max";
+const FIELD_MIN: &str = "min";
+const FIELD_PARAM: &str = "param";
 const FIELD_REASON: &str = "reason";
 const FIELD_SNAPSHOT: &str = "snapshot";
 const FIELD_STATUS: &str = "status";
 const FIELD_STEP: &str = "step";
 const FIELD_TARGET: &str = "target";
 const FIELD_TASK: &str = "task";
+const FIELD_VALUE: &str = "value";
 const FIELD_VAR: &str = "var";
 const FIELD_YIELD: &str = "yield";
 
@@ -944,6 +951,176 @@ pub fn func_unknown(name: &str) -> Diagnostic {
     )
 }
 
+/// Exact arity mismatch at a host-function call site. Takes the
+/// caller-rendered base name and the expected/got counts; joining
+/// lives here. Single owner for the macro-generated arity check so
+/// the message stays byte-identical to the retired `bail!`.
+pub fn func_arg_arity_exact(func: &str, expected: usize, got: usize) -> Diagnostic {
+    let message = format!("{func}() expects {expected} argument(s), got {got}");
+    Diagnostic::new(
+        "dsl.func.arg_arity_exact",
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_EXPECTED, &expected.to_string()),
+            (FIELD_GOT, &got.to_string()),
+        ]),
+    )
+}
+
+/// Ranged arity mismatch (trailing optional MAP params). Takes the
+/// caller-rendered base name and the required/max/got counts.
+pub fn func_arg_arity_range(func: &str, min: usize, max: usize, got: usize) -> Diagnostic {
+    let message = format!("{func}() expects {min} to {max} argument(s), got {got}");
+    Diagnostic::new(
+        "dsl.func.arg_arity_range",
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_MIN, &min.to_string()),
+            (FIELD_MAX, &max.to_string()),
+            (FIELD_GOT, &got.to_string()),
+        ]),
+    )
+}
+
+/// String extractor mismatch. Takes the function and parameter names;
+/// quoting lives here.
+pub fn func_arg_must_be_string(func: &str, param: &str) -> Diagnostic {
+    let message = format!("{func}() argument `${param}` must be a STRING");
+    Diagnostic::new(
+        "dsl.func.arg_must_be_string",
+        message,
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, func), (FIELD_PARAM, param)]),
+    )
+}
+
+/// Closed value-set mismatch. Takes the function and parameter names,
+/// the admitted values, and the received string; joining and quoting
+/// live here.
+pub fn func_arg_must_be_one_of(func: &str, param: &str, allowed: &[&str], got: &str) -> Diagnostic {
+    let joined = allowed.join(", ");
+    let message = format!("{func}() argument `${param}` must be one of: {joined}, got {got:?}");
+    Diagnostic::new(
+        "dsl.func.arg_must_be_one_of",
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_PARAM, param),
+            (FIELD_ALLOWED, &joined),
+            (FIELD_GOT, got),
+        ]),
+    )
+}
+
+/// Non-finite float. Takes the function and parameter names plus the
+/// offending value; debug rendering lives here.
+pub fn func_arg_must_be_finite(func: &str, param: &str, value: f64) -> Diagnostic {
+    let message = format!("{func}() argument `${param}` must be finite, found FLOAT ({value:?})");
+    Diagnostic::new(
+        "dsl.func.arg_must_be_finite",
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_PARAM, param),
+            (FIELD_VALUE, &format!("{value:?}")),
+        ]),
+    )
+}
+
+/// Bool extractor mismatch on a string value. Takes the function and
+/// parameter names plus the received string; quoting lives here.
+pub fn func_arg_must_be_bool(func: &str, param: &str, got: &str) -> Diagnostic {
+    let message = format!("{func}() argument `${param}` must be a Bool, found {got:?}");
+    Diagnostic::new(
+        "dsl.func.arg_must_be_bool",
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_PARAM, param),
+            (FIELD_GOT, got),
+        ]),
+    )
+}
+
+/// Bool extractor mismatch on a non-string word. Takes the function
+/// and parameter names plus the offending word; debug rendering
+/// lives here.
+pub fn func_arg_must_be_bool_or_string(func: &str, param: &str, got: &super::Value) -> Diagnostic {
+    let message = format!("{func}() argument `${param}` must be a Bool or String, found {got:?}");
+    Diagnostic::new(
+        "dsl.func.arg_must_be_bool_or_string",
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_PARAM, param),
+            (FIELD_GOT, &format!("{got:?}")),
+        ]),
+    )
+}
+
+/// Pipe extractor mismatch. Takes the function and parameter names
+/// plus the received type name.
+pub fn func_arg_must_be_pipe(func: &str, param: &str, got: &str) -> Diagnostic {
+    let message = format!("{func}() argument `${param}` must be a PIPE, got {got}");
+    Diagnostic::new(
+        "dsl.func.arg_must_be_pipe",
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_PARAM, param),
+            (FIELD_GOT, got),
+        ]),
+    )
+}
+
+/// Semaphore extractor mismatch. Takes the function and parameter
+/// names plus the received type name.
+pub fn func_arg_must_be_semaphore(func: &str, param: &str, got: &str) -> Diagnostic {
+    let message = format!("{func}() argument `${param}` must be a SEMAPHORE, got {got}");
+    Diagnostic::new(
+        "dsl.func.arg_must_be_semaphore",
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_PARAM, param),
+            (FIELD_GOT, got),
+        ]),
+    )
+}
+
+/// Handle extractor mismatch. Takes the function and parameter names
+/// plus the received type name.
+pub fn func_arg_must_be_handle(func: &str, param: &str, got: &str) -> Diagnostic {
+    let message = format!("{func}() argument `${param}` must be a HANDLE, got {got}");
+    Diagnostic::new(
+        "dsl.func.arg_must_be_handle",
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_PARAM, param),
+            (FIELD_GOT, got),
+        ]),
+    )
+}
+
+/// Custom payload extractor mismatch. Takes the function and
+/// parameter names plus the expected descriptor name and the
+/// received type name.
+pub fn func_arg_expects_custom(func: &str, param: &str, expected: &str, got: &str) -> Diagnostic {
+    let message = format!("{func}() argument `${param}` expects a {expected} value, got {got}");
+    Diagnostic::new(
+        "dsl.func.arg_expects_custom",
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_PARAM, param),
+            (FIELD_EXPECTED, expected),
+            (FIELD_GOT, got),
+        ]),
+    )
+}
+
 /// Runtime unknown function with an import hint suffix. Takes the
 /// name and the hint (empty when no file exports the base); joining
 /// lives here. One key covers the registry, script-site, and RPN
@@ -1695,15 +1872,15 @@ pub fn eval_expected_int(got: &str) -> Diagnostic {
 /// Dispatch into a not-yet-migrated `anyhow` layer (placeholder
 /// calls, block bodies, statement/RPN call entries) that returned an
 /// error carrying no keyed diagnostic. Takes the failure verbatim:
-/// keyed diagnostics keep their keys through `lift_dispatch_error`
-/// downcast and never reach here, so this is the rare unkeyed tail.
+/// keyed diagnostics keep their keys through native `?` propagation
+/// and never reach here, so this is the rare unkeyed tail.
 pub fn eval_dispatch_failed(reason: &Diagnostic) -> Diagnostic {
     eval_dispatch_fallback(&flatten_chain(reason))
 }
 
 /// Unkeyed dispatch fallback. Takes the pre-rendered anyhow chain
 /// text verbatim (like `operation_failed`); rendering lives here.
-/// Single owner for the `lift_dispatch_error` fallback so the
+/// Single owner for the dispatch fallback so the
 /// anyhow-to-Diagnostic direction keeps one keyed home.
 pub fn eval_dispatch_fallback(reason_text: &str) -> Diagnostic {
     Diagnostic::new(
@@ -6754,6 +6931,17 @@ mod tests {
             func_placeholder_unknown("M", "F", &["M::F".to_string()]).key(),
             func_describe_unqualified("F").key(),
             func_unknown("F").key(),
+            func_arg_arity_exact("F", 1, 0).key(),
+            func_arg_arity_range("F", 1, 2, 3).key(),
+            func_arg_must_be_string("F", "p").key(),
+            func_arg_must_be_one_of("F", "p", &["a", "b"], "c").key(),
+            func_arg_must_be_finite("F", "p", f64::INFINITY).key(),
+            func_arg_must_be_bool("F", "p", "x").key(),
+            func_arg_must_be_bool_or_string("F", "p", &crate::Value::string("x".to_string())).key(),
+            func_arg_must_be_pipe("F", "p", "STRING").key(),
+            func_arg_must_be_semaphore("F", "p", "STRING").key(),
+            func_arg_must_be_handle("F", "p", "STRING").key(),
+            func_arg_expects_custom("F", "p", "T", "STRING").key(),
             eval_call_unknown("F", "").key(),
             eval_call_unknown_rpn("F", "").key(),
             eval_call_return_tag_failed("F", eval_remove_missing("x")).key(),
@@ -7194,6 +7382,95 @@ mod tests {
                 .contains("`M::F`")
         );
         assert_eq!(func_unknown("F").message(), "unknown function `F`");
+        assert_eq!(
+            func_arg_arity_exact("F", 1, 0).key(),
+            "dsl.func.arg_arity_exact"
+        );
+        assert_eq!(
+            func_arg_arity_exact("F", 1, 0).message(),
+            "F() expects 1 argument(s), got 0"
+        );
+        assert_eq!(
+            func_arg_arity_range("F", 1, 2, 3).key(),
+            "dsl.func.arg_arity_range"
+        );
+        assert_eq!(
+            func_arg_arity_range("F", 1, 2, 3).message(),
+            "F() expects 1 to 2 argument(s), got 3"
+        );
+        assert_eq!(
+            func_arg_must_be_string("F", "p").key(),
+            "dsl.func.arg_must_be_string"
+        );
+        assert_eq!(
+            func_arg_must_be_string("F", "p").message(),
+            "F() argument `$p` must be a STRING"
+        );
+        assert_eq!(
+            func_arg_must_be_one_of("F", "p", &["a", "b"], "c").key(),
+            "dsl.func.arg_must_be_one_of"
+        );
+        assert_eq!(
+            func_arg_must_be_one_of("F", "p", &["a", "b"], "c").message(),
+            "F() argument `$p` must be one of: a, b, got \"c\""
+        );
+        assert_eq!(
+            func_arg_must_be_finite("F", "p", f64::INFINITY).key(),
+            "dsl.func.arg_must_be_finite"
+        );
+        assert_eq!(
+            func_arg_must_be_finite("F", "p", f64::INFINITY).message(),
+            "F() argument `$p` must be finite, found FLOAT (inf)"
+        );
+        assert_eq!(
+            func_arg_must_be_bool("F", "p", "x").key(),
+            "dsl.func.arg_must_be_bool"
+        );
+        assert_eq!(
+            func_arg_must_be_bool("F", "p", "x").message(),
+            "F() argument `$p` must be a Bool, found \"x\""
+        );
+        assert_eq!(
+            func_arg_must_be_bool_or_string("F", "p", &crate::Value::string("x".to_string())).key(),
+            "dsl.func.arg_must_be_bool_or_string"
+        );
+        assert_eq!(
+            func_arg_must_be_bool_or_string("F", "p", &crate::Value::string("x".to_string()))
+                .message(),
+            "F() argument `$p` must be a Bool or String, found STRING(\"x\")"
+        );
+        assert_eq!(
+            func_arg_must_be_pipe("F", "p", "STRING").key(),
+            "dsl.func.arg_must_be_pipe"
+        );
+        assert_eq!(
+            func_arg_must_be_pipe("F", "p", "STRING").message(),
+            "F() argument `$p` must be a PIPE, got STRING"
+        );
+        assert_eq!(
+            func_arg_must_be_semaphore("F", "p", "STRING").key(),
+            "dsl.func.arg_must_be_semaphore"
+        );
+        assert_eq!(
+            func_arg_must_be_semaphore("F", "p", "STRING").message(),
+            "F() argument `$p` must be a SEMAPHORE, got STRING"
+        );
+        assert_eq!(
+            func_arg_must_be_handle("F", "p", "STRING").key(),
+            "dsl.func.arg_must_be_handle"
+        );
+        assert_eq!(
+            func_arg_must_be_handle("F", "p", "STRING").message(),
+            "F() argument `$p` must be a HANDLE, got STRING"
+        );
+        assert_eq!(
+            func_arg_expects_custom("F", "p", "T", "STRING").key(),
+            "dsl.func.arg_expects_custom"
+        );
+        assert_eq!(
+            func_arg_expects_custom("F", "p", "T", "STRING").message(),
+            "F() argument `$p` expects a T value, got STRING"
+        );
         assert_eq!(eval_call_unknown("F", "").message(), "unknown function `F`");
         assert_eq!(
             eval_call_unknown("F", " (did you mean `X`?)").message(),

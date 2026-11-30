@@ -14,7 +14,6 @@ publish.workspace = true
 proc-macro = true
 
 [dependencies]
-anyhow.workspace = true
 oxdock-build.workspace = true
 oxdock-core = { workspace = true }
 oxdock-embed.workspace = true

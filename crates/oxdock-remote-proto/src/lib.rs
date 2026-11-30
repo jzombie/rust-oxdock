@@ -3,7 +3,7 @@
 //! Three stable muxio methods ([`methods`]), a content-derived protocol
 //! digest (no manual version), JSON control types ([`types`]), and the
 //! chunk/exclusion constants both ends enforce. Dependency-light by design
-//! (`anyhow`, `serde`, `serde_json`, `sha2`, `muxio-rpc-service`, plus the
+//! (`serde`, `serde_json`, `sha2`, `muxio-rpc-service`, plus the
 //! leaf `oxdock-utils` for digest hex):
 //! usable from the NET plugin, the guest serve loop, and minimal test
 //! harnesses. Never depends on `oxdock-core`, `oxdock-parser`, or

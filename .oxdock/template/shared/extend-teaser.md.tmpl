@@ -6,7 +6,7 @@ instead of heap boxing; both forms, with stateful functions, live under
 [Extending OxDock from Rust](#extending-oxdock-from-rust) below.
 
 ```rust
-use oxdock::{Engine, HostModule, OxDockFn, OxDockType, Value, oxdock_func, oxdock_type};
+use oxdock::{Diagnostic, DiagnosticResult, Engine, HostModule, OxDockFn, OxDockType, Value, oxdock_func, oxdock_type};
 use oxdock::oxdock_core::TypeTag;
 use std::fmt;
 
@@ -26,7 +26,7 @@ impl fmt::Display for Stats {
 
 /// Summarize a string: `STATS("hello brave world")` carries its counts.
 #[oxdock_func(pure, name = "STATS")]
-fn summarize(text: String) -> anyhow::Result<Value> {
+fn summarize(text: String) -> DiagnosticResult<Value> {
     let words = text.split_whitespace().count();
     let chars = text.chars().count();
     Ok(Value::mint_heap(
@@ -37,9 +37,13 @@ fn summarize(text: String) -> anyhow::Result<Value> {
 
 /// Read the word count back out: `WORD_COUNT($s)` is an `INT`.
 #[oxdock_func(pure, returns = TypeTag::Int)]
-fn word_count(summary: Value) -> anyhow::Result<Value> {
+fn word_count(summary: Value) -> DiagnosticResult<Value> {
     let Some(stats) = summary.read_heap::<Stats>(Stats::descriptor()) else {
-        anyhow::bail!("WORD_COUNT() expects a STATS value");
+        return Err(Diagnostic::new(
+            "test.docs.word_count",
+            "WORD_COUNT() expects a STATS value".to_string(),
+            Diagnostic::make_fields(&[]),
+        ));
     };
     Ok(Value::int(stats.words as i64))
 }

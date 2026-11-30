@@ -1358,8 +1358,8 @@ pub fn operation_failed(reason: &Diagnostic) -> Diagnostic {
 /// for the foreign-boundary mapping (ureq, muxio, header decode)
 /// so every prefixed wrapper preserves keys instead of restating
 /// the downcast. Outer `.context(...)` frames above the keyed
-/// payload replay natively via `with_contexts` (mirroring
-/// `lift_dispatch_error`), so no chain text is lost at the flip
+/// payload replay natively via `with_contexts` (native `?`
+/// propagation), so no chain text is lost at the flip
 /// boundary.
 pub fn from_anyhow(err: anyhow::Error) -> Diagnostic {
     if let Some(found) = err

@@ -9,10 +9,12 @@
 //! This is core machinery: every pipeline registers it under the
 //! single canonical `DEFER` name.
 
-use anyhow::{Context, Result, bail};
 use oxdock_core::{HostModule, OxDockFn, PureTable, StepCtx, TypeTag, Value};
+use oxdock_diagnostics::DiagnosticResult;
 use oxdock_func_macro::oxdock_func;
 use oxdock_process::ProcessManager;
+
+use crate::diagnostics as render_diag;
 
 /// One compile-time sentinel framing, shared by mint and scan. Both
 /// edges carry the same random nonce, so neither edge can match
@@ -33,9 +35,9 @@ const ENVELOPE_ARGS: &str = "args";
 /// Check a deferral target names a `MODULE::FUNC` entry: two nonempty
 /// ASCII identifiers, so pass 2 can split and dispatch it without
 /// parsing code.
-fn check_target_shape(target: &str) -> Result<()> {
+fn check_target_shape(target: &str) -> DiagnosticResult<()> {
     let Some((module, func)) = target.split_once("::") else {
-        bail!("DEFER::DEFER target must be MODULE::FUNC, got {target:?}");
+        return Err(render_diag::defer_target_invalid_shape(target));
     };
     for part in [module, func] {
         if part.is_empty()
@@ -43,7 +45,7 @@ fn check_target_shape(target: &str) -> Result<()> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         {
-            bail!("DEFER::DEFER target must be MODULE::FUNC, got {target:?}");
+            return Err(render_diag::defer_target_invalid_shape(target));
         }
     }
     Ok(())
@@ -58,17 +60,12 @@ fn check_target_shape(target: &str) -> Result<()> {
 /// target plus its arguments: pass 2 decodes it natively without
 /// parsing DSL. Shared with the `DOCS` compat alias; the canonical
 /// name in errors below is the `DEFER` one.
-pub(crate) fn mint_deferred(target: &str, args: &[Value]) -> Result<String> {
+pub(crate) fn mint_deferred(target: &str, args: &[Value]) -> DiagnosticResult<String> {
     use base64::Engine as _;
     check_target_shape(target)?;
     let mut arg_json = Vec::with_capacity(args.len());
     for arg in args {
-        arg_json.push(oxdock_core::value_to_json(arg).with_context(|| {
-            format!(
-                "DEFER::DEFER args hold {} values, which cannot cross the pass boundary",
-                arg.type_name()
-            )
-        })?);
+        arg_json.push(oxdock_core::value_to_json(arg)?);
     }
     let envelope = serde_json::json!({
         ENVELOPE_TARGET: target,
@@ -88,26 +85,26 @@ struct Deferred {
 /// and options. Anything that fails here was never minted by
 /// [`mint_deferred`]: corrupt framing, undecodable payloads, and
 /// missing keys all bail instead of dispatching blind.
-fn decode_deferred(sentinel: &str) -> Result<Deferred> {
+fn decode_deferred(sentinel: &str) -> DiagnosticResult<Deferred> {
     use base64::Engine as _;
     let payload = sentinel
         .strip_prefix(SENTINEL_PREFIX)
         .and_then(|rest| rest.strip_suffix(SENTINEL_SUFFIX))
-        .ok_or_else(|| anyhow::anyhow!("deferred sentinel has invalid framing"))?;
+        .ok_or_else(render_diag::defer_sentinel_invalid_framing)?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
-        .map_err(|_| anyhow::anyhow!("deferred sentinel payload is not base64url"))?;
-    let envelope: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow::anyhow!("deferred sentinel payload is not JSON"))?;
+        .map_err(|_| render_diag::defer_sentinel_not_base64url())?;
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| render_diag::defer_sentinel_not_json())?;
     let target = envelope
         .get(ENVELOPE_TARGET)
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("deferred sentinel is missing its target"))?;
+        .ok_or_else(render_diag::defer_sentinel_missing_target)?;
     check_target_shape(target)?;
     let args_json = envelope
         .get(ENVELOPE_ARGS)
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| anyhow::anyhow!("deferred sentinel is missing its args"))?;
+        .ok_or_else(render_diag::defer_sentinel_missing_args)?;
     let mut args = Vec::with_capacity(args_json.len());
     for item in args_json {
         args.push(oxdock_core::json_to_value(item.clone()));
@@ -165,7 +162,7 @@ fn defer(
     /// Remaining arguments forwarded to the target after the document text.
     #[union(String, Int, Float, Bool, List, Map)]
     args: Vec<Value>,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     Ok(Value::string(mint_deferred(&target, &args)?))
 }
 
@@ -182,7 +179,7 @@ fn expand_deferred<P: ProcessManager>(
     cx: &mut StepCtx<P>,
     /// Fully rendered document text possibly holding sentinels.
     full_text: String,
-) -> Result<Value> {
+) -> DiagnosticResult<Value> {
     Ok(Value::string(expand_text(
         &cx.pure_functions(),
         &full_text,
@@ -193,7 +190,7 @@ fn expand_deferred<P: ProcessManager>(
 /// pure-function table. Shared with the `DOCS` compat alias: both
 /// entry points dispatch identically, so behavior cannot drift
 /// between the canonical name and the alias.
-pub(crate) fn expand_text(table: &PureTable, full_text: &str) -> Result<String> {
+pub(crate) fn expand_text(table: &PureTable, full_text: &str) -> DiagnosticResult<String> {
     let mut out = String::with_capacity(full_text.len());
     for span in split_sentinels(full_text) {
         if !is_sentinel(span) {
@@ -201,9 +198,10 @@ pub(crate) fn expand_text(table: &PureTable, full_text: &str) -> Result<String> 
             continue;
         }
         let deferred = decode_deferred(span)?;
-        let (module, func) = deferred.target.split_once("::").ok_or_else(|| {
-            anyhow::anyhow!("deferred target '{}' is not MODULE::FUNC", deferred.target)
-        })?;
+        let (module, func) = deferred
+            .target
+            .split_once("::")
+            .ok_or_else(|| render_diag::defer_target_not_qualified(&deferred.target))?;
         let callee = table
             .get(module)
             .and_then(|entries| entries.get(func))
@@ -213,11 +211,7 @@ pub(crate) fn expand_text(table: &PureTable, full_text: &str) -> Result<String> 
                     .flat_map(|(m, entries)| entries.keys().map(move |f| format!("{m}::{f}")))
                     .collect();
                 known.sort();
-                anyhow::anyhow!(
-                    "unknown deferred target '{}'; known functions: {}",
-                    deferred.target,
-                    known.join(", ")
-                )
+                render_diag::defer_unknown_target(&deferred.target, &known)
             })?;
         let rendered = {
             let mut call_args = Vec::with_capacity(deferred.args.len() + 1);
@@ -225,13 +219,9 @@ pub(crate) fn expand_text(table: &PureTable, full_text: &str) -> Result<String> 
             call_args.extend(deferred.args.iter().cloned());
             callee(call_args)
         }
-        .with_context(|| format!("deferred call '{}' failed", deferred.target))?;
+        .map_err(|err| render_diag::defer_call_failed(&deferred.target, &err))?;
         let text = rendered.as_str().ok_or_else(|| {
-            anyhow::anyhow!(
-                "deferred call '{}' must return a STRING, got {}",
-                deferred.target,
-                rendered.type_name()
-            )
+            render_diag::defer_call_not_string(&deferred.target, rendered.type_name())
         })?;
         out.push_str(text);
     }
