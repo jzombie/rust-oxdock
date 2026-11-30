@@ -2955,7 +2955,10 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
             // validate against the same view (see phase 1), so imports
             // never leak bare names yet self-contained files keep
             // working. Harvested types stay global by explicit request.
-            let owner_aliases: Vec<(String, String)> = module_key
+            // Qualified imports resolve against the defining file's own
+            // imports (#340): `TYPES::FOO` in leaf must see leaf's
+            // `IMPORT [... AS TYPES]`, never the entry's aliases.
+            let mut owner_aliases: Vec<(String, String)> = module_key
                 .as_deref()
                 .and_then(|key| cx.state.modules.get(key))
                 .map(|record| super::typing::collect_type_aliases(&record.steps, cx.state))
@@ -2963,6 +2966,29 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
+            if let Some(owner) = module_key.as_deref() {
+                let owner_unit = super::import::unit_key(Some(owner)).to_string();
+                let targets = super::import::unit_alias_targets(cx.state, &owner_unit);
+                for (alias, files) in &targets {
+                    for (file_opt, _) in files {
+                        let Some(file) = file_opt else { continue };
+                        let Some(record) = cx.state.modules.get(file) else {
+                            continue;
+                        };
+                        let Ok(file_aliases) =
+                            super::typing::collect_type_aliases(&record.steps, cx.state)
+                        else {
+                            continue;
+                        };
+                        for (name, target) in file_aliases {
+                            if !record.exports.types.iter().any(|e| e == &name) {
+                                continue;
+                            }
+                            owner_aliases.push((oxdock_parser::qualify(alias, &name), target));
+                        }
+                    }
+                }
+            }
             let saved_type_aliases = cx.state.type_aliases.clone();
             for (name, target) in &owner_aliases {
                 cx.state.register_alias(name.clone(), target.clone());

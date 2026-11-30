@@ -3616,10 +3616,46 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         idx: usize,
         depth: usize,
         var: &str,
+        tag: &TypeTag,
     ) -> DiagnosticResult<()> {
         let rhs = self.infer_expr(expr, env, scope, idx, depth + 1)?;
         if matches!(rhs, StaticTy::Void) {
             return Err(check_diag::check_void_block_bind(idx + 1, var));
+        }
+        // Static counterpart of runtime `coerce_value`: fail where
+        // coercion provably fails (wrong member, missing required
+        // field, extra key). `ANY` defers to the runtime walk, and
+        // `ANY` declarations accept everything. Bare `LIST`/`MAP`
+        // (empty or heterogeneous literals, dynamic shapes) defer:
+        // empties satisfy elementwise vacuously at runtime, and
+        // heterogeneous shapes lost precision at inference. Unions
+        // admit when some member admits (mirror-stream `STRING|PIPE`
+        // returns): the runtime verifies which variant flows.
+        if let StaticTy::Ty(actual) = &rhs {
+            if matches!(actual, TypeTag::Any) || matches!(tag, TypeTag::Any) {
+                return Ok(());
+            }
+            if matches!(actual, TypeTag::List | TypeTag::Map) {
+                return Ok(());
+            }
+            if let TypeTag::Union(_, members) = actual {
+                let mut first_err: Option<Diagnostic> = None;
+                for member in members.iter() {
+                    match self.check_arg(tag, StaticTy::Ty(member.clone()), &step_ctx(idx)) {
+                        Ok(()) => return Ok(()),
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            self.check_arg(tag, rhs, &step_ctx(idx))?;
         }
         Ok(())
     }
@@ -4079,7 +4115,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     .map_err(|err| check_diag::check_step_wrap(idx + 1, err))?;
                 match rhs {
                     oxdock_parser::BindRhs::Expr(expr) => {
-                        self.check_plain_rhs(expr, env, scope, idx, depth, var)?;
+                        self.check_plain_rhs(expr, env, scope, idx, depth, var, &tag)?;
                     }
                     oxdock_parser::BindRhs::Capture(cmd) => {
                         self.check_capture_rhs(
@@ -4754,9 +4790,16 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     }
                 }
                 for field in a_fields.iter() {
-                    if !e_fields.iter().any(|known| known.name == field.name) {
-                        return Err(check_diag::check_record_unknown_field(ctx, &field.name));
+                    if e_fields.iter().any(|known| known.name == field.name) {
+                        continue;
                     }
+                    // Optional actual fields may be absent at runtime
+                    // (e.g. `PARSE_ARGS` omits `positionals` when empty):
+                    // only required extras provably fail.
+                    if field.optional || field.default.is_some() {
+                        continue;
+                    }
+                    return Err(check_diag::check_record_unknown_field(ctx, &field.name));
                 }
                 Ok(())
             }
@@ -4766,6 +4809,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 }
                 Ok(())
             }
+            // Bare `LIST`/`MAP` (unknown shape: dynamic values, host
+            // returns like `PARSE_ARGS` flags) defer to the runtime
+            // walk: empties satisfy vacuously there, and unknowns may
+            // still satisfy. Concrete mismatches (wrong member, extra
+            // key) use shaped inference and still fail above.
+            (TypeTag::Map, TypeTag::Record(_))
+            | (TypeTag::Map, TypeTag::MapOf(_))
+            | (TypeTag::List, TypeTag::ListOf(_)) => Ok(()),
             (TypeTag::ListOf(_), TypeTag::List)
             | (TypeTag::Record(_), TypeTag::Map)
             | (TypeTag::MapOf(_), TypeTag::Map) => Ok(()),
@@ -5504,7 +5555,11 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             }
         }
         if parts.is_empty() {
-            return Ok(StaticTy::Ty(TypeTag::Map));
+            // Empty literal is a known-empty shape, not an unknown
+            // map: an empty record satisfies optional-only records and
+            // map payloads vacuously, while required fields still fail
+            // missing. Bare `MAP` would reject every record (#340).
+            return Ok(StaticTy::Ty(TypeTag::Record(Vec::new().into())));
         }
         let spelling = format!("{MAP_TYPE_NAME}<{}>", parts.join(", "));
         Ok(self

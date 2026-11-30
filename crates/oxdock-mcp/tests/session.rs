@@ -3,7 +3,8 @@
 
 use indoc::indoc;
 use oxdock_core::{
-    Engine, McpSession, StreamHook, TeeStream, Value, parse_script_with_modules_and_exports,
+    Engine, FuncKind, FuncMeta, HostModule, HostRegistration, McpSession, StreamHook, TeeStream,
+    Value, parse_script_with_modules_and_exports,
 };
 use oxdock_fs::{GuardedPath, MockFs, PathResolver, WorkspaceFs};
 use oxdock_mcp::{McpServerConfig, init_handler};
@@ -820,4 +821,64 @@ fn session_imports_resolve_against_entry_file_dir() {
         .call("F", vec![Value::string("x".to_string())])
         .expect("call");
     assert_eq!(out.value.as_str(), Some("entry-dir"));
+}
+
+#[test]
+fn nested_host_module_import_serves_as_tool() {
+    // #338: nested file IMPORTs of a host module must resolve under
+    // `--mcp` exactly like run/`--dry-run`. `McpSession::init` sets
+    // `state.module_table` from staged modules, so the lib's
+    // `IMPORT [DEMO]` parses against DEMO, not STD-only.
+    use std::sync::Arc;
+    let greet: oxdock_core::PureFn = Arc::new(|_| Ok(Value::string("hi".to_string())));
+    let demo = HostModule {
+        name: "DEMO".to_string(),
+        funcs: vec![HostRegistration::Pure {
+            name: "GREET".to_string(),
+            meta: FuncMeta {
+                name: "DEMO::GREET".to_string(),
+                module: "DEMO".to_string(),
+                kind: FuncKind::HostPure,
+                params: Some(vec![]),
+                returns: Some(oxdock_core::TypeTag::String),
+                rpn: false,
+                summary: "test-only",
+                docs: "test-only",
+                examples: &[],
+            },
+            func: greet,
+        }],
+        types: vec![],
+        record_schemas: vec![],
+        states: vec![],
+    };
+    let fs = MockFs::new();
+    let lib = fs.root().join("lib.oxdock").expect("lib path");
+    fs.write_file(
+        &lib,
+        b"IMPORT [DEMO]\nFUNC HELLO(): STRING {\n RETURN DEMO::GREET()\n}\nEXPORT HELLO\n",
+    )
+    .expect("seed lib");
+    let mut engine = Engine::new();
+    engine.register_module(demo.clone());
+    let parsed = parse_script_with_modules_and_exports(
+        indoc! {r#"
+            IMPORT [DEMO, "lib.oxdock" AS LIB]
+            EXPORT [FUNC TOOL]
+            FUNC TOOL(): STRING { RETURN LIB::HELLO() }
+        "#},
+        engine.module_table(),
+    )
+    .expect("parse");
+    let mut session = McpSession::init(
+        Box::new(fs),
+        default_process_manager(),
+        vec![demo],
+        Vec::new(),
+        &parsed,
+        None,
+    )
+    .expect("nested host import resolves under mcp");
+    let out = session.call("TOOL", vec![]).expect("call");
+    assert_eq!(out.value.as_str(), Some("hi"));
 }

@@ -5140,7 +5140,7 @@ fn union_declaration_rejects_string_for_numeric_slot() {
     let fs: Box<dyn WorkspaceFs> = Box::new(MockFs::new());
     let err = run_expect_err(fs, &steps, MockProcessManager::default());
     assert!(
-        format!("{err:#}").contains("expected INT|FLOAT"),
+        format!("{err:#}").contains("INT|FLOAT"),
         "names the set: {err:#}"
     );
 }
@@ -11780,4 +11780,170 @@ fn snapshot_outer_without_exit_has_no_source() {
         std::error::Error::source(&out).is_none(),
         "sourceless stays single: {out:#}"
     );
+}
+
+#[test]
+fn plain_let_wrong_member_type_fails_statically() {
+    // #341: dry-run must fail where live fails (member type).
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        TYPE SMALL = MAP<approved: BOOL>
+        FUNC MAIN(): VOID {
+            LET $r: SMALL = {approved: "yes"}
+        }
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("expected `BOOL`, got `STRING`"),
+        "{err:#}"
+    );
+}
+
+#[test]
+fn plain_let_missing_field_fails_statically() {
+    // #341: missing required field fails statically.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        TYPE SMALL = MAP<approved: BOOL, count: INT>
+        FUNC MAIN(): VOID {
+            LET $r: SMALL = {approved: true}
+        }
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("missing field `count`"),
+        "{err:#}"
+    );
+}
+
+#[test]
+fn plain_let_extra_key_fails_statically() {
+    // #341: extra unknown key fails statically.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        TYPE SMALL = MAP<approved: BOOL>
+        FUNC MAIN(): VOID {
+            LET $r: SMALL = {approved: true, extra: 1}
+        }
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("unknown field `extra`"),
+        "{err:#}"
+    );
+}
+
+#[test]
+fn runtime_let_qualified_type_resolves_against_defining_file() {
+    // #340: `TYPES::FOO` in leaf resolves against leaf's own imports,
+    // not the entry's. Entry never imports TYPES directly.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "types.oxfile",
+        indoc! {r#"
+            IMPORT [STD]
+            WORKSPACE SYSTEM
+            EXPORT [TYPE FOO]
+            TYPE FOO = MAP<name?: STRING>
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "leaf.oxfile",
+        indoc! {r#"
+            IMPORT [STD, "types.oxfile" AS TYPES]
+            WORKSPACE SYSTEM
+            EXPORT [FUNC GO]
+            FUNC GO(): STRING {
+                LET $c: TYPES::FOO = {}
+                RETURN STD::TO_JSON($c)
+            }
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "mid.oxfile",
+        indoc! {r#"
+            IMPORT [STD, "leaf.oxfile" AS LEAF]
+            WORKSPACE SYSTEM
+            EXPORT [FUNC GO]
+            FUNC GO(): STRING {
+                RETURN LEAF::GO()
+            }
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD, "mid.oxfile" AS MID]
+        WORKSPACE SYSTEM
+        EXPORT [FUNC MAIN]
+        FUNC MAIN(): VOID {
+            LET $s: STRING = MID::GO()
+        }
+        MAIN()
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("defining-file imports resolve at runtime");
+    // Empty optional-only record serializes to `{}`.
+    assert_eq!(
+        bindings.get("s").and_then(|v| v.as_str()),
+        None,
+        "MAIN returns VOID; success itself is the assertion"
+    );
+}
+
+#[test]
+fn exported_cross_module_custom_type_validates() {
+    // #334: lib exports TYPE + FUNC naming it bare, mid EXPORTs a caller
+    // into that func, entry imports both. Validation must succeed;
+    // bare `CONFIG` resolves in lib's own scope.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            IMPORT [STD]
+            EXPORT [FUNC CONFIG_MODEL_OVERRIDE, FUNC CONFIG_LOAD]
+            EXPORT TYPE CONFIG
+            TYPE CONFIG = MAP<m?: STRING>
+            FUNC CONFIG_LOAD(): CONFIG {
+                LET $empty: CONFIG = {}
+                RETURN $empty
+            }
+            FUNC CONFIG_MODEL_OVERRIDE(): STRING {
+                LET $cfg: CONFIG = CONFIG_LOAD()
+                RETURN "x"
+            }
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "mid.oxfile",
+        indoc! {r#"
+            IMPORT [STD, "lib.oxfile" AS LIB]
+            EXPORT [FUNC GO]
+            FUNC GO(): VOID {
+                LET $s: STRING = LIB::CONFIG_MODEL_OVERRIDE()
+                ECHO $s
+            }
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT ["lib.oxfile" AS LIB, "mid.oxfile" AS P]
+        FUNC PROBE(): VOID {
+            ECHO "hi"
+        }
+    "#});
+    run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("cross-module custom type validates");
 }
