@@ -2,7 +2,6 @@
 // shell that supports the patterns exercised in tests: sleep, printf/echo with
 // env interpolation, redirection, and exit codes. IO is routed through the
 // workspace filesystem so we never touch the host.
-use anyhow::Result;
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 use std::process::ExitStatus;
 
@@ -57,7 +56,7 @@ impl BackgroundHandle for SyntheticBgHandle {
         self.last_polled = now;
 
         if self.remaining.is_zero() {
-            apply_actions(&self.ctx, &self.actions).map_err(proc_diag::from_anyhow)?;
+            apply_actions(&self.ctx, &self.actions)?;
             self.applied = true;
             Ok(Some(self.status))
         } else {
@@ -79,7 +78,7 @@ impl BackgroundHandle for SyntheticBgHandle {
             if !self.remaining.is_zero() {
                 std::thread::sleep(self.remaining);
             }
-            apply_actions(&self.ctx, &self.actions).map_err(proc_diag::from_anyhow)?;
+            apply_actions(&self.ctx, &self.actions)?;
             self.applied = true;
         }
         Ok(self.status)
@@ -130,8 +129,7 @@ impl ProcessManager for SyntheticProcessManager {
             CommandMode::Foreground => {
                 let needs_bytes = matches!(stdout, CommandStdout::Capture)
                     || matches!(stdout, CommandStdout::Stream(_));
-                let (out, status) =
-                    execute_sync(ctx, script, needs_bytes).map_err(proc_diag::from_anyhow)?;
+                let (out, status) = execute_sync(ctx, script, needs_bytes)?;
                 if !status.success() {
                     return Err(proc_diag::run_command_failed(&script, &status));
                 }
@@ -158,7 +156,7 @@ impl ProcessManager for SyntheticProcessManager {
                     if matches!(stderr, CommandStderr::Stream(_)) {
                         return Err(proc_diag::run_bg_stderr_stream_unsupported_miri());
                     }
-                    let plan = plan_background(ctx, script).map_err(proc_diag::from_anyhow)?;
+                    let plan = plan_background(ctx, script)?;
                     Ok(CommandResult::Background(plan))
                 }
             },
@@ -193,8 +191,7 @@ impl ProcessManager for SyntheticProcessManager {
             CommandMode::Foreground => {
                 let needs_bytes = matches!(stdout, CommandStdout::Capture)
                     || matches!(stdout, CommandStdout::Stream(_));
-                let (out, status) =
-                    execute_argv_sync(ctx, argv, needs_bytes).map_err(proc_diag::from_anyhow)?;
+                let (out, status) = execute_argv_sync(ctx, argv, needs_bytes);
                 if !status.success() {
                     return Err(proc_diag::run_command_failed(&argv, &status));
                 }
@@ -220,7 +217,7 @@ impl ProcessManager for SyntheticProcessManager {
                     if matches!(stderr, CommandStderr::Stream(_)) {
                         return Err(proc_diag::run_bg_stderr_stream_unsupported_miri());
                     }
-                    let plan = plan_argv_background(ctx, argv).map_err(proc_diag::from_anyhow)?;
+                    let plan = plan_argv_background(ctx, argv);
                     Ok(CommandResult::Background(plan))
                 }
             },
@@ -237,7 +234,7 @@ fn execute_argv_sync(
     _ctx: &CommandContext,
     argv: &[String],
     capture: bool,
-) -> Result<(Vec<u8>, ExitStatus)> {
+) -> (Vec<u8>, ExitStatus) {
     let mut stdout = Vec::new();
     let mut status = exit_status_from_code(0);
     match argv[0].as_str() {
@@ -269,11 +266,11 @@ fn execute_argv_sync(
         }
         _ => {}
     }
-    Ok((stdout, status))
+    (stdout, status)
 }
 
 #[cfg(miri)]
-fn plan_argv_background(ctx: &CommandContext, argv: &[String]) -> Result<SyntheticBgHandle> {
+fn plan_argv_background(ctx: &CommandContext, argv: &[String]) -> SyntheticBgHandle {
     let mut ready = std::time::Duration::ZERO;
     let mut status = exit_status_from_code(0);
     match argv[0].as_str() {
@@ -292,7 +289,7 @@ fn plan_argv_background(ctx: &CommandContext, argv: &[String]) -> Result<Synthet
     }
     let min_ready = std::time::Duration::from_millis(50);
     ready = ready.max(min_ready);
-    Ok(SyntheticBgHandle {
+    SyntheticBgHandle {
         ctx: ctx.clone(),
         actions: Vec::new(),
         remaining: ready,
@@ -300,7 +297,7 @@ fn plan_argv_background(ctx: &CommandContext, argv: &[String]) -> Result<Synthet
         status,
         applied: false,
         killed: false,
-    })
+    }
 }
 
 #[cfg(miri)]
@@ -308,7 +305,7 @@ fn execute_sync(
     ctx: &CommandContext,
     script: &str,
     capture: bool,
-) -> Result<(Vec<u8>, ExitStatus)> {
+) -> DiagnosticResult<(Vec<u8>, ExitStatus)> {
     let mut stdout = Vec::new();
     let mut status = exit_status_from_code(0);
     let resolver = PathResolver::new(
@@ -350,7 +347,7 @@ fn execute_sync(
 }
 
 #[cfg(miri)]
-fn plan_background(ctx: &CommandContext, script: &str) -> Result<SyntheticBgHandle> {
+fn plan_background(ctx: &CommandContext, script: &str) -> DiagnosticResult<SyntheticBgHandle> {
     let resolver = PathResolver::new(
         ctx.workspace_root().as_path(),
         ctx.build_context().as_path(),
@@ -403,7 +400,7 @@ fn parse_command(
     ctx: &CommandContext,
     resolver: &PathResolver,
     capture: bool,
-) -> Result<(Option<CommandAction>, std::time::Duration, Option<i32>)> {
+) -> DiagnosticResult<(Option<CommandAction>, std::time::Duration, Option<i32>)> {
     let (core, redirect) = split_redirect(cmd);
     let tokens: Vec<&str> = core.split_whitespace().collect();
     if tokens.is_empty() {
@@ -588,7 +585,7 @@ fn normalize_shell(script: &str) -> String {
 }
 
 #[cfg(miri)]
-fn apply_actions(ctx: &CommandContext, actions: &[Action]) -> Result<()> {
+fn apply_actions(ctx: &CommandContext, actions: &[Action]) -> DiagnosticResult<()> {
     let resolver = PathResolver::new(
         ctx.workspace_root().as_path(),
         ctx.build_context().as_path(),
@@ -608,14 +605,14 @@ fn apply_actions(ctx: &CommandContext, actions: &[Action]) -> Result<()> {
 }
 
 #[cfg(miri)]
-pub(crate) fn synthetic_status(snapshot: &crate::builder::CommandSnapshot) -> Result<ExitStatus> {
-    Ok(synthetic_output(snapshot)?.status)
+pub(crate) fn synthetic_status(snapshot: &crate::builder::CommandSnapshot) -> ExitStatus {
+    synthetic_output(snapshot).status
 }
 
 #[cfg(miri)]
 pub(crate) fn synthetic_output(
     snapshot: &crate::builder::CommandSnapshot,
-) -> Result<crate::builder::CommandOutput> {
+) -> crate::builder::CommandOutput {
     use crate::builder::CommandOutput;
 
     let program = snapshot.program.to_string_lossy().to_string();
@@ -632,15 +629,15 @@ pub(crate) fn synthetic_output(
         return simulate_cargo(&args);
     }
 
-    Ok(CommandOutput {
+    CommandOutput {
         status: exit_status_from_code(0),
         stdout: Vec::new(),
         stderr: Vec::new(),
-    })
+    }
 }
 
 #[cfg(miri)]
-fn simulate_git(args: &[String]) -> Result<crate::builder::CommandOutput> {
+fn simulate_git(args: &[String]) -> crate::builder::CommandOutput {
     use crate::builder::CommandOutput;
 
     let mut iter = args.iter();
@@ -650,23 +647,23 @@ fn simulate_git(args: &[String]) -> Result<crate::builder::CommandOutput> {
     let remaining: Vec<String> = iter.map(|s| s.to_string()).collect();
 
     if remaining.len() >= 2 && remaining[0] == "rev-parse" && remaining[1] == "HEAD" {
-        return Ok(CommandOutput {
+        return CommandOutput {
             status: exit_status_from_code(0),
             stdout: b"HEAD\n".to_vec(),
             stderr: Vec::new(),
-        });
+        };
     }
 
     // Default success for init/add/commit and other read-only queries.
-    Ok(CommandOutput {
+    CommandOutput {
         status: exit_status_from_code(0),
         stdout: Vec::new(),
         stderr: Vec::new(),
-    })
+    }
 }
 
 #[cfg(miri)]
-fn simulate_cargo(args: &[String]) -> Result<crate::builder::CommandOutput> {
+fn simulate_cargo(args: &[String]) -> crate::builder::CommandOutput {
     use crate::builder::CommandOutput;
 
     // Heuristic: manifests containing "build_exit_fail" should fail to mimic fixture.
@@ -674,11 +671,11 @@ fn simulate_cargo(args: &[String]) -> Result<crate::builder::CommandOutput> {
     if args.iter().any(|a| a.contains("build_exit_fail")) {
         status = exit_status_from_code(1);
     }
-    Ok(CommandOutput {
+    CommandOutput {
         status,
         stdout: Vec::new(),
         stderr: Vec::new(),
-    })
+    }
 }
 
 // Unit tests for the Miri-only synthetic process backend. This module only

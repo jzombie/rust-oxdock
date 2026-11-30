@@ -230,11 +230,17 @@ do NOT count as closure)
       pins; dep retained for the portable-pty foreign
       boundary, same basis as the prior retention note)
 - [ ] `oxdock-process` (REOPENED: B2 flipped the trait but
-      `from_anyhow` owners stay while `&anyhow::Error` ctor
-      params/bridges, the external `expand.rs`
-      `PlaceholderCall` boundary, and B9 `cfg(windows)`
-      `child.rs` remain; each must gain a keyed owner or
-      lossless lift; dep drops only at zero `anyhow::` paths)
+      `from_anyhow` owners stay while the external
+      `expand.rs` `PlaceholderCall` boundary remains
+      (entangled with the `PureFn`/func-macro redesign,
+      own D bullet); dep drops only at zero `anyhow::`
+      paths. DONE since reopen: B9 `cfg(windows)`
+      `child.rs` (typed `job_assign_io_failed`, shell
+      passthrough), Miri `synthetic.rs` backend (all 11
+      helpers native: 5 fallible to `DiagnosticResult`,
+      6 infallible to plain values, 8 boundary lifts
+      deleted); `&anyhow::Error` ctor params zero
+      workspace-wide)
 - [x] `oxdock-pipe` (zero `anyhow` paths in src, no dep;
       trivially clean)
 - [x] `oxdock-build` (CLOSED 2026-11-29: 2 concrete-type
@@ -3316,3 +3322,42 @@ Batches stay file-sized with the standard per-bulk gates.
   paths still verify on Windows CI). `job_assign_failed`
   and `spawn_interactive_window_failed` remain as the
   flattening/passthrough owners, natively pinned.
+
+- C-process-Miri (2026-11-30, dedicated Miri bulk sequenced
+  by the B9 close: "remaining miri anyhow::Result
+  internals and their boundary lifts stay for a dedicated
+  Miri bulk"). All 11 `synthetic.rs` (cfg(miri)) helpers
+  off `anyhow::Result`: 5 fallible to `DiagnosticResult`
+  (`execute_sync`, `plan_background`, `parse_command`,
+  `apply_actions`, plus earlier `resolve_write`; `?` on
+  the `oxdock-fs` `DiagnosticResult` callees rides native
+  now) and 6 infallible to plain values
+  (`execute_argv_sync` to `(Vec<u8>, ExitStatus)`,
+  `plan_argv_background` to `SyntheticBgHandle`,
+  `synthetic_status`/`synthetic_output`/`simulate_git`/
+  `simulate_cargo` to `ExitStatus`/`CommandOutput`
+  directly, `Ok` wrappers removed). 8 boundary lifts
+  deleted with zero behavior change (no new ctors: the
+  helpers never constructed errors, they only
+  transported `oxdock-fs` diagnostics through a
+  lossy-to-lossless round trip): 6 in `synthetic.rs`
+  (`try_wait`/`wait`/`run_command`/`run_argv` x2) now
+  native `?`/plain calls, 2 in `builder.rs` Miri arms
+  (`status`/`output`) now `Ok(...)` of plain values.
+  `use anyhow::Result` removed from `synthetic.rs`;
+  remaining production `anyhow` in the crate is the
+  sanctioned boundary only (`expand.rs`
+  `PlaceholderCall` alias + its `from_anyhow` lift,
+  entangled with the `PureFn`/func-macro D bullet;
+  `diagnostics.rs` `from_anyhow` owner + fallback).
+  Test module untouched (`.expect` rides both `Result`
+  types). Gates: `cargo test -p oxdock-process` green
+  (122), `cargo clippy -p oxdock-process --all-targets`
+  zero warnings, `rustfmt --edition 2024 --check` clean
+  on both touched files, `RUSTFLAGS="--cfg miri" cargo
+  check -p oxdock-process --all-targets` clean (the
+  established Miri-arm type-check; first pass caught 2
+  leftover `Ok` wrappers in the infallible bodies).
+  Native `cargo test` cannot execute the Miri backend
+  (no Miri runner on this host); runtime Miri paths
+  verify on Windows CI / the `miri-nightly` job.
