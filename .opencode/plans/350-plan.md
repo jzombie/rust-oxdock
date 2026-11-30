@@ -363,15 +363,30 @@ prior "permanent / accept-as-is / won't-fix" closes are revoked.
       `anyhow::anyhow!`/`bail!`/`Error::new`/`.context()`
       across all CLI `src` files; tests pin both keys;
       see log)
-- [ ] Out of scope, transport-only: test-only crates
-      (test-harness / logic-tests / fixture / doc-tests) may
-      hold flipped callees via `From`, but MUST NOT construct
-      user-facing errors via `anyhow::Error::new`/`bail!`;
-      keyed pins stay byte-identical. Dev tooling (`xtask`,
-      render tooling) is exempt from the production
-      `DiagnosticResult` conversion and dep-removal rule, but
-      MUST NOT introduce new user-facing `anyhow`
-      construction sites.
+- [x] Out of scope, transport-only: test-only crates
+      (CLOSED 2026-11-30 as verify-and-close, zero code
+      changes: audit proves every `anyhow` construction
+      site is harness-internal, never DSL user-facing;
+      `logic-tests` `lib.rs` 25 + `ast_runner.rs` 50 sites
+      are spec-loading/fixture-setup/expectation-mismatch
+      failures surfaced to repo developers via
+      libtest-mimic, `mock_remote.rs` 8 sites stay anyhow
+      internally per the B3b test-mock rule (single
+      trait-boundary conversion via `mock_failed` +
+      `ExitRequest` chaining), `ast_runner.rs:157` wraps
+      recorded text only to feed the `&dyn Display`
+      `assert_error_matches` comparison,
+      `fixture`/`recording.rs`/`doc-tests`/`xtask` hold
+      zero construction sites (`fixture` `anyhow` hits
+      are `Result`/`Context`/`ensure` imports plus version
+      pins inside generated manifest text, i.e. fixture
+      data); zero `Error::new`/`::bail!` in any test
+      crate; keyed pins byte-identical by construction
+      (text comparison) and green; see log).
+      Dev tooling (`xtask`, render tooling) is exempt
+      from the production `DiagnosticResult` conversion
+      and dep-removal rule, but MUST NOT introduce new
+      user-facing `anyhow` construction sites.
 - [x] B9 Windows-only code (CLOSED 2026-11-30, REVISED
       same day per review: the close stands, but on a
       corrected basis. `assign_job` returns
@@ -3361,3 +3376,35 @@ Batches stay file-sized with the standard per-bulk gates.
   Native `cargo test` cannot execute the Miri backend
   (no Miri runner on this host); runtime Miri paths
   verify on Windows CI / the `miri-nightly` job.
+
+- D-test-crates (2026-11-30, verify-and-close, zero code
+  changes). Full inventory: `logic-tests` `lib.rs` 25
+  `anyhow!`/`bail!` sites (harness `Result` flows: trial
+  build, fixture setup, `assert_error_matches`/`Equals`
+  mismatch reports), `ast_runner.rs` 50 sites (case-spec
+  parsing, coverage-table validation, run/LS/CWD/hash
+  expectation failures, bridge bind-retry), `mock_remote.rs`
+  8 sites (sealed-guest IO helpers, converted at the
+  single `RemoteRunner` trait boundary via `mock_failed`
+  + `ExitRequest` source chaining per the B3b test-mock
+  rule, whose doc comment already states the out-of-scope
+  basis). `recording.rs` zero; `oxdock-fixture` zero
+  construction sites (`use anyhow::{Context, Result,
+  ensure}` for builder validation; remaining `anyhow`
+  hits are version pins inside generated fixture
+  `Cargo.toml` text plus a TOML key lookup, i.e. fixture
+  data). `oxdock-doc-tests` is an 11-line rustdoc shim;
+  `xtask/src/main.rs` (19 lines, docs build script) holds
+  zero `anyhow`. No `anyhow::Error::new`/`::bail!` in any
+  test crate. None of these errors reach DSL users: they
+  surface as libtest-mimic trial failures to repo
+  developers, and `assert_error_matches` compares on
+  `&dyn Display` text so keyed pins are carrier-agnostic
+  and byte-identical. Gates: `cargo test -p oxdock-fixture`
+  green (7), `cargo test -p oxdock-logic-tests --lib`
+  green (5), `cargo test -p oxdock-logic-tests --test
+  smoke_script_conformance` green (3),
+  `docs_conformance` green (8, real script runs incl.
+  error fences), `cargo clippy -p oxdock-logic-tests -p
+  oxdock-fixture -p oxdock-doc-tests --all-targets` zero
+  warnings. No files touched except the plan.
