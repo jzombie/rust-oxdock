@@ -15,6 +15,20 @@ use oxdock_func_macro::{oxdock_func, oxdock_type};
 use oxdock_process::MockProcessManager;
 use std::fmt;
 
+/// Walk one `Diagnostic` source chain for a needle: wrappers render
+/// one layer only, so gating reasons (inner `unknown type`) live
+/// down-chain, never in the outer message.
+fn diagnostic_chain_contains(err: &Diagnostic, needle: &str) -> bool {
+    let mut current: Option<&dyn std::error::Error> = Some(err);
+    while let Some(node) = current {
+        if node.to_string().contains(needle) {
+            return true;
+        }
+        current = std::error::Error::source(node);
+    }
+    false
+}
+
 /// Opaque label type.
 ///
 /// The annotated struct IS the payload: the macro derives monomorphic heap
@@ -50,11 +64,10 @@ fn read_tag(val: Value) -> DiagnosticResult<Value> {
 
 fn run_with_tag_hosts(root: &GuardedPath, script: &str) -> Result<(), anyhow::Error> {
     let mut engine = Engine::new();
-    engine.register_type::<Tag>();
     engine.register_module(HostModule {
         name: "TEST".to_string(),
         funcs: vec![MakeTag::registration(), ReadTag::registration()],
-        types: vec![],
+        types: vec![Tag::descriptor()],
         record_schemas: vec![],
         states: vec![],
     });
@@ -99,6 +112,20 @@ fn guard_root(temp: &GuardedTempDir) -> GuardedPath {
 fn emp_fields() -> std::sync::Arc<[Field]> {
     std::sync::Arc::from([Field {
         name: "name".to_string(),
+        ty: TypeTag::String,
+        docs: "",
+        optional: false,
+        default: None,
+
+        alias: None,
+    }])
+}
+
+/// Second host-owned shape under the same bare name: distinct field
+/// so cross-module coexistence proves qualified isolation.
+fn emp_other_fields() -> std::sync::Arc<[Field]> {
+    std::sync::Arc::from([Field {
+        name: "title".to_string(),
         ty: TypeTag::String,
         docs: "",
         optional: false,
@@ -374,16 +401,16 @@ fn custom_type_flows_through_declare_and_hosts() {
 
 #[test]
 fn type_alias_collisions_with_host_type_and_schema_fail() {
-    // `collect_type_aliases` rejects names the host owns: a custom
-    // type and a registered record schema both win over `TYPE`.
+    // Builtins win over `TYPE`: `TYPE STRING` fails. Module-owned host
+    // types never block a bare alias: `TYPE TAG` alongside `TEST::TAG`
+    // and `TYPE EMP` alongside `TEST::EMP` both run.
     let temp = GuardedPath::tempdir().unwrap();
     let root = guard_root(&temp);
     let mut engine = Engine::new();
-    engine.register_type::<Tag>();
     engine.register_module(HostModule {
         name: "TEST".to_string(),
         funcs: vec![MakeTag::registration(), ReadTag::registration()],
-        types: vec![],
+        types: vec![Tag::descriptor()],
         record_schemas: vec![RecordSchema {
             name: "EMP",
             fields: emp_fields(),
@@ -391,21 +418,36 @@ fn type_alias_collisions_with_host_type_and_schema_fail() {
         states: vec![],
     });
     let err = engine
-        .run_script(&root, "TYPE TAG = MAP\n")
-        .expect_err("host type collision must fail");
+        .run_script(&root, "TYPE STRING = MAP\n")
+        .expect_err("builtin collision must fail");
     assert!(
-        err.to_string()
-            .contains("collides with registered host type `TAG`"),
+        err.to_string().contains("collides with a builtin type"),
         "{err}"
     );
-    let err = engine
-        .run_script(&root, "TYPE EMP = MAP\n")
-        .expect_err("schema collision must fail");
-    assert!(
-        err.to_string()
-            .contains("collides with registered record schema `EMP`"),
-        "{err}"
-    );
+    engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                TYPE EMP = MAP<name: STRING>
+                LET $e: EMP = {name: "a"}
+                WRITE out.txt "{{ $e.name }}"
+            "#},
+        )
+        .expect("bare alias alongside module-owned host schema runs");
+    assert_eq!(read_trimmed(&root.join("out.txt").unwrap()), "a");
+    engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD, TEST]
+                TYPE TAG2 = TAG
+                LET $t: TAG2 = MAKE_TAG()
+                WRITE tag2.txt "ok"
+            "#},
+        )
+        .expect("bare alias of imported host type runs");
+    assert_eq!(read_trimmed(&root.join("tag2.txt").unwrap()), "ok");
 }
 
 #[test]
@@ -443,11 +485,10 @@ fn engine_runs_with_custom_process_manager() {
     let resolver = PathResolver::new_guarded(root.clone(), root.clone()).unwrap();
     let fs: Box<dyn WorkspaceFs> = Box::new(resolver);
     let mut engine = Engine::<MockProcessManager>::new_custom();
-    engine.register_type::<Tag>();
     engine.register_module(HostModule {
         name: "TEST".to_string(),
         funcs: vec![MakeTag::registration(), ReadTag::registration()],
-        types: vec![],
+        types: vec![Tag::descriptor()],
         record_schemas: vec![],
         states: vec![],
     });
@@ -616,7 +657,6 @@ fn matrix_rows(board: Value) -> DiagnosticResult<Value> {
 
 fn run_with_matrix_hosts(root: &GuardedPath, script: &str) -> Result<EngineOutput, anyhow::Error> {
     let mut engine = Engine::new();
-    engine.register_type::<Matrix>();
     engine.register_module(HostModule {
         name: "TEST".to_string(),
         funcs: vec![
@@ -624,7 +664,7 @@ fn run_with_matrix_hosts(root: &GuardedPath, script: &str) -> Result<EngineOutpu
             MatrixGet::registration(),
             MatrixRows::registration(),
         ],
-        types: vec![],
+        types: vec![Matrix::descriptor()],
         record_schemas: vec![],
         states: vec![],
     });
@@ -641,6 +681,15 @@ impl std::fmt::Display for ImpostorTag {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "impostor:{}", self.0)
     }
+}
+
+/// Mint the impostor payload (same bare `TAG`, distinct descriptor).
+#[oxdock_func(pure)]
+fn make_impostor_tag() -> DiagnosticResult<Value> {
+    Ok(Value::mint_heap(
+        ImpostorTag::descriptor(),
+        ImpostorTag("impostor".to_string()),
+    ))
 }
 
 #[test]
@@ -701,11 +750,10 @@ fn same_base_name_in_different_modules_coexists() {
     let temp = GuardedPath::tempdir().unwrap();
     let root = guard_root(&temp);
     let mut engine = Engine::new();
-    engine.register_type::<Tag>();
     engine.register_module(HostModule {
         name: "TEST".to_string(),
         funcs: vec![MakeTag::registration(), ReadTag::registration()],
-        types: vec![],
+        types: vec![Tag::descriptor()],
         record_schemas: vec![],
         states: vec![],
     });
@@ -734,27 +782,647 @@ fn same_base_name_in_different_modules_coexists() {
 }
 
 #[test]
-#[should_panic(expected = "already registered for a different descriptor")]
-fn conflicting_payload_type_for_live_name_panics() {
+fn union_preserves_distinct_customs_sharing_bare_name() {
+    // `TEST::TAG` and `OTHER::TAG` share bare `TAG` with distinct
+    // descriptors: union construction must keep both members instead
+    // of collapsing on the erased name.
     let temp = GuardedPath::tempdir().unwrap();
     let root = guard_root(&temp);
     let mut engine = Engine::new();
-    engine.register_type::<Tag>();
     engine.register_module(HostModule {
         name: "TEST".to_string(),
-        funcs: vec![MakeTag::registration(), ReadTag::registration()],
-        types: vec![],
+        funcs: vec![MakeTag::registration()],
+        types: vec![Tag::descriptor()],
         record_schemas: vec![],
         states: vec![],
     });
-    engine.register_type::<ImpostorTag>();
+    engine.register_module(HostModule {
+        name: "OTHER".to_string(),
+        funcs: vec![MakeImpostorTag::registration()],
+        types: vec![ImpostorTag::descriptor()],
+        record_schemas: vec![],
+        states: vec![],
+    });
+    engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD, TEST, OTHER]
+                LET $a: TEST::TAG | OTHER::TAG = MAKE_TAG()
+                LET $b: TEST::TAG | OTHER::TAG = OTHER::MAKE_IMPOSTOR_TAG()
+                WRITE out.txt "{{ $a }}::{{ $b }}"
+            "#},
+        )
+        .expect("union keeps both customs");
+    assert_eq!(
+        read_trimmed(&root.join("out.txt").unwrap()),
+        "tag:demo::impostor:impostor"
+    );
+}
+
+#[test]
+#[should_panic(expected = "already registered with different shape")]
+fn conflicting_payload_type_for_live_name_panics() {
+    let _temp = GuardedPath::tempdir().unwrap();
+    let _root = guard_root(&_temp);
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![MakeTag::registration(), ReadTag::registration()],
+        types: vec![Tag::descriptor()],
+        record_schemas: vec![],
+        states: vec![],
+    });
+    // Same (module, name), different descriptor: the single gatekeeper
+    // panics instead of aliasing two layouts.
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![],
+        types: vec![ImpostorTag::descriptor()],
+        record_schemas: vec![],
+        states: vec![],
+    });
+}
+
+/// Host record schemas resolve import-gated: `TEST::EMP` needs
+/// `IMPORT [TEST]`, bare `EMP` needs exactly one imported holder.
+/// `IMPORT [STD]` alone leaves both spellings unknown; same-shape
+/// re-imports stay idempotent.
+#[test]
+fn host_record_schema_resolves_qualified_and_bare() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![],
+        types: vec![],
+        record_schemas: vec![RecordSchema {
+            name: "EMP",
+            fields: emp_fields(),
+        }],
+        states: vec![],
+    });
     engine
         .run_script(
             &root,
             indoc! {r#"
                 IMPORT [STD, TEST]
+                LET $qual: TEST::EMP = {name: "b"}
+                LET $bare: EMP = {name: "a"}
+                FUNC ECHO_EMP($e: TEST::EMP): TEST::EMP {
+                    RETURN $e
+                }
+                LET $round: TEST::EMP = ECHO_EMP({name: "c"})
+                WRITE out.txt "{{ $qual.name }}::{{ $bare.name }}::{{ $round.name }}"
+            "#},
+        )
+        .expect("imported qualified and bare resolve");
+    assert_eq!(
+        read_trimmed(&root.join("out.txt").unwrap()),
+        "b::a::c",
+        "single import serves both spellings"
+    );
+    // Without the module import both spellings fail closed.
+    for spelling in ["EMP", "TEST::EMP"] {
+        let err = engine
+            .run_script(
+                &root,
+                &format!("IMPORT [STD]\nLET $x: {spelling} = {{name: \"z\"}}\n"),
+            )
+            .expect_err("unimported host type must fail");
+        assert!(
+            err.to_string().contains("unknown type"),
+            "{spelling} fails closed without import: {err}"
+        );
+    }
+}
+
+/// Two host modules sharing one bare schema name stay isolated:
+/// each qualified spelling keeps its own shape when imported, bare
+/// resolves with exactly one importer and fails ambiguous with two.
+/// Same qualified with different fields panics at registration.
+#[test]
+fn host_record_schemas_share_bare_across_modules_via_qualified() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![],
+        types: vec![],
+        record_schemas: vec![RecordSchema {
+            name: "EMP",
+            fields: emp_fields(),
+        }],
+        states: vec![],
+    });
+    engine.register_module(HostModule {
+        name: "OTHER".to_string(),
+        funcs: vec![],
+        types: vec![],
+        record_schemas: vec![RecordSchema {
+            name: "EMP",
+            fields: emp_other_fields(),
+        }],
+        states: vec![],
+    });
+    engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD, TEST, OTHER]
+                LET $a: TEST::EMP = {name: "a"}
+                LET $b: OTHER::EMP = {title: "b"}
+                WRITE out.txt "{{ $a.name }}::{{ $b.title }}"
+            "#},
+        )
+        .expect("qualified isolates cross-module bare collision");
+    assert_eq!(
+        read_trimmed(&root.join("out.txt").unwrap()),
+        "a::b",
+        "each qualified keeps its shape"
+    );
+    // Single import: bare resolves to the one holder.
+    engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD, TEST]
+                LET $bare: EMP = {name: "c"}
+                WRITE bare.txt "{{ $bare.name }}"
+            "#},
+        )
+        .expect("single-import bare resolves");
+    assert_eq!(read_trimmed(&root.join("bare.txt").unwrap()), "c");
+    // Two importers with distinct shapes: bare fails ambiguous, never
+    // first-winner.
+    let err = engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD, TEST, OTHER]
+                LET $bare: EMP = {name: "c"}
+            "#},
+        )
+        .expect_err("dual-import bare must fail ambiguous");
+    assert!(
+        err.to_string().contains("ambiguous") || err.to_string().contains("collides"),
+        "bare ambiguity fails closed: {err:#}"
+    );
+    // Unimported qualified stays invisible.
+    let err = engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD, TEST]
+                LET $b: OTHER::EMP = {title: "x"}
+            "#},
+        )
+        .expect_err("unimported qualified must fail");
+    assert!(
+        err.to_string().contains("unknown type"),
+        "unimported qualified fails closed: {err}"
+    );
+    // Shape mismatch on a qualified spelling still fails closed.
+    let err = engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD, TEST]
+                LET $bad: TEST::EMP = {title: "nope"}
+            "#},
+        )
+        .expect_err("qualified with foreign shape must fail");
+    assert!(
+        format!("{err:#}").contains("missing field")
+            || format!("{err:#}").contains("TypeMismatch")
+            || err.to_string().contains("mismatch"),
+        "qualified mismatch fails closed: {err:#}"
+    );
+}
+
+#[test]
+#[should_panic(expected = "type name `TEST::EMP` already registered with different shape")]
+fn duplicate_qualified_record_schema_panics() {
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![],
+        types: vec![],
+        record_schemas: vec![RecordSchema {
+            name: "EMP",
+            fields: emp_fields(),
+        }],
+        states: vec![],
+    });
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![],
+        types: vec![],
+        record_schemas: vec![RecordSchema {
+            name: "EMP",
+            fields: emp_other_fields(),
+        }],
+        states: vec![],
+    });
+}
+
+/// Host descriptor types live in their owning module: `TEST::TAG` names
+/// the payload with `IMPORT [TEST]`, and bare `TAG` resolves only while
+/// `TEST` is imported. Unimported modules leave both spellings unknown,
+/// while each qualified spelling keeps its own shape.
+#[test]
+fn host_descriptor_types_resolve_qualified() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![MakeTag::registration(), ReadTag::registration()],
+        types: vec![Tag::descriptor()],
+        record_schemas: vec![],
+        states: vec![],
+    });
+    engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD, TEST]
+                LET $t: TEST::TAG = MAKE_TAG()
+                LET $bare: TAG = MAKE_TAG()
+                LET $s: STRING = READ_TAG($t)
+                LET $info: MAP<name: STRING, summary: STRING, docs: STRING> = TYPE_DESCRIBE("TEST::TAG")
+                WRITE out.txt "{{ $s }}::{{ $info.name }}"
+            "#},
+        )
+        .expect("qualified descriptor resolves");
+    assert_eq!(
+        read_trimmed(&root.join("out.txt").unwrap()),
+        "demo::TAG",
+        "qualified descriptor names the payload"
+    );
+    // Same bare different descriptors across modules coexist.
+    let temp2 = GuardedPath::tempdir().unwrap();
+    let root2 = guard_root(&temp2);
+    let mut engine2 = Engine::new();
+    engine2.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![MakeTag::registration()],
+        types: vec![Tag::descriptor()],
+        record_schemas: vec![],
+        states: vec![],
+    });
+    engine2.register_module(HostModule {
+        name: "OTHER".to_string(),
+        funcs: vec![],
+        types: vec![ImpostorTag::descriptor()],
+        record_schemas: vec![],
+        states: vec![],
+    });
+    engine2
+        .run_script(
+            &root2,
+            indoc! {r#"
+                IMPORT [STD, TEST, OTHER]
+                LET $t: TEST::TAG = MAKE_TAG()
+                LET $a: MAP<name: STRING, summary: STRING, docs: STRING> = TYPE_DESCRIBE("TEST::TAG")
+                LET $b: MAP<name: STRING, summary: STRING, docs: STRING> = TYPE_DESCRIBE("OTHER::TAG")
+                WRITE out.txt "{{ $a.name }}::{{ $b.name }}"
+            "#},
+        )
+        .expect("cross-module descriptors coexist via qualified");
+    assert_eq!(
+        read_trimmed(&root2.join("out.txt").unwrap()),
+        "TAG::TAG",
+        "both qualified descriptors resolve"
+    );
+    // Introspection is scoped too: OTHER stays invisible without import.
+    let err = engine2
+        .run_script(
+            &root2,
+            indoc! {r#"
+                IMPORT [STD, TEST]
+                LET $b: MAP<name: STRING, summary: STRING, docs: STRING> = TYPE_DESCRIBE("OTHER::TAG")
+            "#},
+        )
+        .expect_err("unimported TYPE_DESCRIBE must fail");
+    assert!(
+        diagnostic_chain_contains(&err, "unknown type"),
+        "introspection respects imports: {err:#}"
+    );
+    // Bare with a single importer resolves to that holder.
+    engine2
+        .run_script(
+            &root2,
+            indoc! {r#"
+                IMPORT [STD, TEST]
                 LET $t: TAG = MAKE_TAG()
             "#},
         )
-        .unwrap();
+        .expect("single-import bare resolves");
+    // Both importers with distinct descriptors: bare is ambiguous.
+    let err = engine2
+        .run_script(
+            &root2,
+            indoc! {r#"
+                IMPORT [STD, TEST, OTHER]
+                LET $t: TAG = MAKE_TAG()
+            "#},
+        )
+        .expect_err("dual-import bare with distinct descriptors must fail");
+    assert!(
+        err.to_string().contains("ambiguous") || err.to_string().contains("collides"),
+        "bare ambiguity fails closed: {err:#}"
+    );
+}
+
+/// Bare and qualified host-module types without an explicit import
+/// fail closed: `EMP` never leaks globally and `TEST::EMP` needs
+/// `IMPORT [TEST]`. An explicit `IMPORT [TYPE EMP FROM "TEST"]`
+/// harvest documents the dependency.
+#[test]
+fn bare_host_module_type_fails_closed_naming_qualified() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![],
+        types: vec![],
+        record_schemas: vec![RecordSchema {
+            name: "EMP",
+            fields: emp_fields(),
+        }],
+        states: vec![],
+    });
+    let err = engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                LET $e: EMP = {name: "a"}
+            "#},
+        )
+        .expect_err("bare module-owned schema must fail");
+    assert!(
+        err.to_string().contains("unknown type `EMP`"),
+        "bare fails closed: {err}"
+    );
+    engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD, TEST]
+                LET $e: TEST::EMP = {name: "a"}
+                WRITE out.txt "{{ $e.name }}"
+            "#},
+        )
+        .expect("qualified resolves with import");
+    assert_eq!(read_trimmed(&root.join("out.txt").unwrap()), "a");
+    for spelling in ["EMP", "TEST::EMP"] {
+        let err = engine
+            .run_script(
+                &root,
+                &format!("IMPORT [STD]\nLET $x: {spelling} = {{name: \"z\"}}\n"),
+            )
+            .expect_err("unimported host type must fail");
+        assert!(
+            err.to_string().contains("unknown type"),
+            "{spelling} fails closed without import: {err}"
+        );
+    }
+    // Explicit host harvest validates the dependency (typo check)
+    // but grants no visibility on its own: use still needs IMPORT [TEST].
+    let err = engine
+        .run_script(&root, "IMPORT [STD]\nIMPORT [TYPE NOPE FROM \"TEST\"]\n")
+        .expect_err("unknown host TYPE harvest must fail");
+    assert!(
+        err.to_string().contains("NOPE"),
+        "harvest typo fails closed: {err}"
+    );
+    engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD, TEST]
+                IMPORT [TYPE EMP FROM "TEST"]
+                LET $bare: EMP = {name: "b"}
+                LET $qual: TEST::EMP = {name: "c"}
+                WRITE out2.txt "{{ $bare.name }}::{{ $qual.name }}"
+            "#},
+        )
+        .expect("harvest alongside module import validates");
+    assert_eq!(read_trimmed(&root.join("out2.txt").unwrap()), "b::c");
+}
+
+/// File aliases cannot collide with host module names: `IMPORT
+/// ["d.oxfile" AS TEST]` with host `TEST` registered fails at parse,
+/// so an unimported host module can never hijack an explicit file
+/// alias through qualified reads (file targets bind first anyway).
+#[test]
+fn file_alias_shadows_host_module_for_qualified_types() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "d.oxfile",
+        indoc! {r#"
+            TYPE THING = MAP<x: STRING>
+            EXPORT [TYPE THING]
+        "#},
+    );
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![],
+        types: vec![],
+        record_schemas: vec![RecordSchema {
+            name: "THING",
+            fields: emp_other_fields(),
+        }],
+        states: vec![],
+    });
+    let err = engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD, TEST]
+                IMPORT ["d.oxfile" AS TEST]
+                LET $t: TEST::THING = {x: "hi"}
+            "#},
+        )
+        .expect_err("alias colliding with host module must fail");
+    assert!(
+        err.to_string().contains("collides with module"),
+        "parse guards the alias: {err}"
+    );
+}
+
+/// Shape equality is exact: same field names with different field
+/// types, optionality, or defaults are different shapes, so
+/// re-registering the qualified schema panics instead of merging.
+#[test]
+#[should_panic(expected = "type name `TEST::EMP` already registered with different shape")]
+fn duplicate_qualified_record_schema_distinct_field_types_panics() {
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![],
+        types: vec![],
+        record_schemas: vec![RecordSchema {
+            name: "EMP",
+            fields: emp_fields(),
+        }],
+        states: vec![],
+    });
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![],
+        types: vec![],
+        record_schemas: vec![RecordSchema {
+            name: "EMP",
+            fields: std::sync::Arc::from([Field {
+                name: "name".to_string(),
+                ty: TypeTag::Int,
+                docs: "",
+                optional: false,
+                default: None,
+                alias: None,
+            }]),
+        }],
+        states: vec![],
+    });
+}
+
+/// Same field names with different optionality are different shapes.
+#[test]
+#[should_panic(expected = "type name `TEST::EMP` already registered with different shape")]
+fn duplicate_qualified_record_schema_distinct_optional_panics() {
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![],
+        types: vec![],
+        record_schemas: vec![RecordSchema {
+            name: "EMP",
+            fields: emp_fields(),
+        }],
+        states: vec![],
+    });
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![],
+        types: vec![],
+        record_schemas: vec![RecordSchema {
+            name: "EMP",
+            fields: std::sync::Arc::from([Field {
+                name: "name".to_string(),
+                ty: TypeTag::String,
+                docs: "",
+                optional: true,
+                default: None,
+                alias: None,
+            }]),
+        }],
+        states: vec![],
+    });
+}
+
+/// Registration validates names: empty module names, `::` in any
+/// name, and builtin-shadowing type names all panic fast instead of
+/// poisoning the directory.
+#[test]
+#[should_panic(expected = "non-empty")]
+fn empty_host_module_name_panics() {
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: String::new(),
+        funcs: vec![],
+        types: vec![Tag::descriptor()],
+        record_schemas: vec![],
+        states: vec![],
+    });
+}
+
+/// A host type name containing `::` panics: qualified spellings are
+/// composed, never registered literally.
+#[test]
+#[should_panic(expected = "must not contain")]
+fn qualified_spelling_as_type_name_panics() {
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![],
+        types: vec![],
+        record_schemas: vec![RecordSchema {
+            name: "BAD::NAME",
+            fields: emp_fields(),
+        }],
+        states: vec![],
+    });
+}
+
+/// A host type shadowing a builtin (`STRING`, `INT`, ...) panics:
+/// builtins always win, so the registration is rejected loudly.
+#[test]
+#[should_panic(expected = "shadows a builtin type")]
+fn builtin_shadowing_host_schema_panics() {
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![],
+        types: vec![],
+        record_schemas: vec![RecordSchema {
+            name: "STRING",
+            fields: emp_fields(),
+        }],
+        states: vec![],
+    });
+}
+
+/// Introspection is import-scoped: `TYPES()` lists globals plus the
+/// calling unit's imported modules only, never unimported ones.
+#[test]
+fn types_lists_only_imported_host_modules() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![],
+        types: vec![],
+        record_schemas: vec![RecordSchema {
+            name: "EMP",
+            fields: emp_fields(),
+        }],
+        states: vec![],
+    });
+    engine.register_module(HostModule {
+        name: "OTHER".to_string(),
+        funcs: vec![],
+        types: vec![],
+        record_schemas: vec![RecordSchema {
+            name: "FROB",
+            fields: emp_other_fields(),
+        }],
+        states: vec![],
+    });
+    let out = engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD, TEST]
+                LET $names: LIST<STRING> = TYPES()
+                WRITE names.txt "{{ $names }}"
+            "#},
+        )
+        .expect("TYPES runs");
+    assert_eq!(out.bindings.len(), 1);
+    let listed = read_trimmed(&root.join("names.txt").unwrap());
+    assert!(listed.contains("EMP"), "imported module listed: {listed}");
+    assert!(
+        !listed.contains("FROB"),
+        "unimported module never leaks: {listed}"
+    );
 }

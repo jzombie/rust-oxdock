@@ -173,7 +173,12 @@ pub(super) fn classify_alias_call(
         }
     }
     if files.is_empty() {
-        return AliasResolution::Unknown;
+        // Host-only branches (bare `IMPORT [MOD]` markers, host
+        // harvest aliases) hold no file functions: qualified host
+        // calls resolve globally like before, never unknown here.
+        // Type gating lives in the type resolvers, not the call
+        // classifier, so markers stay invisible to functions.
+        return AliasResolution::Global;
     }
     let overlaps = |left: &[Option<&GuardExpr>], right: &[Option<&GuardExpr>]| {
         left.iter()
@@ -3778,13 +3783,34 @@ fn describe<P: ProcessManager>(
     "###
 )]
 fn types<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
-    Ok(Value::list(
-        cx.state
-            .type_names()
-            .into_iter()
-            .map(Value::string)
-            .collect(),
-    ))
+    // Scoped to the calling unit: startup plus bare names for imported
+    // host modules only, so unimported modules never leak. No
+    // `MODULE::` prefixes here: bare is the norm after import.
+    use oxdock_parser::startup_descriptors;
+    let unit = super::import::active_unit_key(cx.state);
+    let targets = super::import::unit_alias_targets(cx.state, &unit);
+    let imported = super::state::TypeSnapshot::imported_host_modules(&targets);
+    let mut names: Vec<String> = startup_descriptors()
+        .into_iter()
+        .map(|(name, _)| name.to_string())
+        .collect();
+    for module in &imported {
+        if let Some(owned) = cx.state.type_env.host_modules.get(module) {
+            let mut bare: Vec<&String> = owned.types.keys().collect();
+            bare.sort();
+            for name in bare {
+                if !names.contains(name) {
+                    names.push((*name).clone());
+                }
+            }
+        }
+    }
+    for name in cx.state.alias_names() {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Ok(Value::list(names.into_iter().map(Value::string).collect()))
 }
 
 /// Describe one type by name.
@@ -3827,21 +3853,33 @@ fn type_describe<P: ProcessManager>(
     /// Type name to describe.
     name: String,
 ) -> DiagnosticResult<Value> {
-    if let Some(descriptor) = cx.state.describe_type(&name) {
-        let mut map = BTreeMap::new();
-        map.insert(
-            "name".to_string(),
-            Value::string(descriptor.name.to_string()),
-        );
-        map.insert(
-            "summary".to_string(),
-            Value::string(descriptor.summary.to_string()),
-        );
-        map.insert(
-            "docs".to_string(),
-            Value::string(descriptor.docs.to_string()),
-        );
-        return Ok(Value::map(map));
+    // Descriptor reads gate through the calling unit's imports, so
+    // unimported host modules stay invisible here. Resolved customs
+    // describe from their own descriptor, so bare `TAG` after
+    // `IMPORT [TEST]` works with no `TEST::` prefix; builtins fall
+    // back to the gated startup entries. Aliases are checked after
+    // (they introspect under their own name).
+    if let Ok(tag) = cx.state.resolve_tag(&name) {
+        let descriptor = match tag {
+            TypeTag::Custom(descriptor) => Some(descriptor),
+            _ => cx.state.describe_type(&name),
+        };
+        if let Some(descriptor) = descriptor {
+            let mut map = BTreeMap::new();
+            map.insert(
+                "name".to_string(),
+                Value::string(descriptor.name.to_string()),
+            );
+            map.insert(
+                "summary".to_string(),
+                Value::string(descriptor.summary.to_string()),
+            );
+            map.insert(
+                "docs".to_string(),
+                Value::string(descriptor.docs.to_string()),
+            );
+            return Ok(Value::map(map));
+        }
     }
     // Script aliases have no descriptor but introspect the same way:
     // the entry names the alias and its canonical target spelling.
@@ -5922,98 +5960,94 @@ impl<P: ProcessManager> HostModule<P> {
     }
 }
 
+/// Single owner for host-module name gating: non-empty, no `::`.
+/// Both staging (`Engine`) and live (`ExecState`) registration run here,
+/// so function-only modules cannot bypass the check.
+pub(crate) fn check_module_name(name: &str) {
+    if name.is_empty() {
+        panic!("module name must be non-empty");
+    }
+    if name.contains(MODULE_SEPARATOR) {
+        panic!("module name `{name}` must not contain `{MODULE_SEPARATOR}`");
+    }
+}
+
+/// Single owner for applying one [`HostModule`] to live registries:
+/// functions, host types/schemas, and shared states. Staging validation
+/// replays every staged module through here into throwaway registries;
+/// live registration runs the new module through here once.
+pub(crate) fn apply_host_module<P: ProcessManager>(
+    functions: &mut FunctionRegistry<P>,
+    type_env: &mut super::state::TypeSnapshot,
+    states: &mut std::collections::HashMap<
+        (String, std::any::TypeId),
+        std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    >,
+    module: &HostModule<P>,
+) {
+    for registration in &module.funcs {
+        match registration {
+            HostRegistration::Stateful { name, meta, func } => {
+                functions.register_host(
+                    &module.name,
+                    name.clone(),
+                    meta.clone(),
+                    std::sync::Arc::clone(func),
+                );
+            }
+            HostRegistration::Pure { name, meta, func } => {
+                functions.register_pure_host(
+                    &module.name,
+                    name.clone(),
+                    meta.clone(),
+                    std::sync::Arc::clone(func),
+                );
+            }
+            HostRegistration::Both {
+                name,
+                meta,
+                func,
+                template,
+            } => {
+                functions.register_both_host(
+                    &module.name,
+                    name.clone(),
+                    meta.clone(),
+                    std::sync::Arc::clone(func),
+                    std::sync::Arc::clone(template),
+                );
+            }
+        }
+    }
+    for descriptor in &module.types {
+        type_env.insert_host_type(&module.name, descriptor.name, TypeTag::Custom(descriptor));
+    }
+    for schema in &module.record_schemas {
+        type_env.insert_host_type(
+            &module.name,
+            schema.name,
+            TypeTag::Record(schema.fields.clone()),
+        );
+    }
+    for state in &module.states {
+        states.insert(
+            (module.name.clone(), state.id),
+            std::sync::Arc::clone(&state.state),
+        );
+    }
+}
+
 impl<P: ProcessManager> ExecState<P> {
     /// Register one [`HostModule`]: every function becomes callable as
     /// `MODULE::NAME`, every type joins the run's name directory.
     pub fn register_module(&mut self, module: HostModule<P>) {
-        for registration in module.funcs {
-            match registration {
-                HostRegistration::Stateful { name, meta, func } => {
-                    self.functions.register_host(&module.name, name, meta, func);
-                }
-                HostRegistration::Pure { name, meta, func } => {
-                    self.functions
-                        .register_pure_host(&module.name, name, meta, func);
-                }
-                HostRegistration::Both {
-                    name,
-                    meta,
-                    func,
-                    template,
-                } => {
-                    self.functions
-                        .register_both_host(&module.name, name, meta, func, template);
-                }
-            }
-        }
-        for descriptor in module.types {
-            // Ownership lives on the entry, never a side map: `HM::T`
-            // filters by `entry.module`.
-            if let Some(live) = self.type_env.types.get(descriptor.name) {
-                if !std::ptr::eq(live.descriptor, descriptor) {
-                    panic!(
-                        "type name `{}` already registered for a different descriptor",
-                        descriptor.name
-                    );
-                }
-            } else {
-                self.type_env.types.insert(
-                    descriptor.name.to_string(),
-                    super::state::HostTypeEntry {
-                        descriptor,
-                        module: module.name.clone(),
-                    },
-                );
-                // Digest fold mirrors `register_type` for startup globals.
-                self.type_env.type_env_digest ^= {
-                    use std::hash::Hasher;
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    h.write_u8(b't');
-                    h.write(descriptor.name.as_bytes());
-                    h.write(descriptor.name.as_bytes());
-                    h.finish()
-                };
-            }
-        }
-        for schema in module.record_schemas {
-            if let Some(live) = self.type_env.record_schemas.get(schema.name) {
-                if live.fields.len() != schema.fields.len()
-                    || live
-                        .fields
-                        .iter()
-                        .zip(schema.fields.iter())
-                        .any(|(a, b)| a.name != b.name)
-                {
-                    panic!(
-                        "record schema `{}` already registered with different fields",
-                        schema.name
-                    );
-                }
-            } else {
-                let rendered = oxdock_parser::render_structural(&oxdock_parser::TypeTag::Record(
-                    schema.fields.clone(),
-                ));
-                self.type_env.record_schemas.insert(
-                    schema.name.to_string(),
-                    super::state::RecordSchemaEntry {
-                        fields: schema.fields,
-                        module: module.name.clone(),
-                    },
-                );
-                self.type_env.type_env_digest ^= {
-                    use std::hash::Hasher;
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    h.write_u8(b's');
-                    h.write(schema.name.as_bytes());
-                    h.write(rendered.as_bytes());
-                    h.finish()
-                };
-            }
-        }
-        for state in module.states {
-            self.module_states
-                .insert((module.name.clone(), state.id), state.state);
-        }
+        check_module_name(&module.name);
+        apply_host_module(
+            &mut self.functions,
+            &mut self.type_env,
+            &mut self.module_states,
+            &module,
+        );
     }
 
     /// All visible functions: natives plus hosts plus current DSL definitions.

@@ -122,6 +122,14 @@ fn dry_run_walk(
     out: &mut Vec<DryRunStep>,
 ) -> DiagnosticResult<()> {
     for step in steps {
+        // Bare module markers are directives, never file imports: no
+        // listing entry, no file load. Single owner
+        // (`bare_module_marker`) decides what counts.
+        if let Some(module) = step.kind.bare_module_marker()
+            && table.modules.contains_key(module)
+        {
+            continue;
+        }
         out.push(DryRunStep {
             file: file.to_string(),
             step: step.clone(),
@@ -138,6 +146,7 @@ fn dry_run_walk(
             type_names,
             ..
         } = &step.kind
+            && step.kind.bare_module_marker().is_none()
         {
             // Harvests never execute the file body: only its nested
             // imports load, mirroring execution. Host type-only imports
@@ -311,6 +320,13 @@ fn dry_run_walk_top_imports(
     out: &mut Vec<DryRunStep>,
 ) -> DiagnosticResult<()> {
     for step in steps {
+        // Markers are directives: no listing entry. Single owner
+        // (`bare_module_marker`) decides.
+        if let Some(module) = step.kind.bare_module_marker()
+            && table.modules.contains_key(module)
+        {
+            continue;
+        }
         match &step.kind {
             StepKind::ImportFile { .. } | StepKind::ImportFuncs { .. } => {
                 out.push(DryRunStep {
@@ -322,6 +338,12 @@ fn dry_run_walk_top_imports(
         }
     }
     for step in steps {
+        // Markers record no file. Single owner decides.
+        if let Some(module) = step.kind.bare_module_marker()
+            && table.modules.contains_key(module)
+        {
+            continue;
+        }
         if let StepKind::ImportFile { path, .. } = &step.kind {
             let (key, body, nested_dir) = dry_run_load(fs, dir, path, table, stack, cache)?;
             stack.push(key.clone());
@@ -334,6 +356,7 @@ fn dry_run_walk_top_imports(
             type_names,
             ..
         } = &step.kind
+            && step.kind.bare_module_marker().is_none()
         {
             match dry_run_load(fs, dir, path, table, stack, cache) {
                 Ok((key, body, nested_dir)) => {
@@ -465,32 +488,48 @@ pub(crate) fn import_funcs<P: ProcessManager>(
     func_names: &[String],
     type_names: &[String],
 ) -> DiagnosticResult<()> {
+    // Bare module marker: records `MOD -> host MOD` under the importing
+    // unit so host-type resolution gates on scope. Single owner
+    // (`is_bare_module_parts`) decides what counts.
+    if oxdock_parser::is_bare_module_parts(path, alias, func_names, type_names)
+        && cx.state.module_table.modules.contains_key(path)
+    {
+        record_executed_alias_full(cx.state, path, None, Some(path.to_string()));
+        return Ok(());
+    }
     // Host plugin types use the same `IMPORT [TYPE X FROM MOD]` syntax as
     // script types: when the path names a known host module (not a file)
-    // and only types are harvested, validate the types resolve globally
-    // (host plus script aliases, like `resolve_tag`) and return. Types
-    // are global, so no persistence is needed; the import documents the
-    // dependency and fails fast on typos. Mixed func+type harvests from
-    // host modules stay unsupported: use `IMPORT [MOD]` for host funcs.
-    if func_names.is_empty() && !type_names.is_empty() {
+    // and only types are harvested, validate the types resolve as
+    // module-owned (`MOD::X`) or globals and return. Host-module
+    // entries are qualified-only (no bare persistence), so the import
+    // documents the dependency and fails fast on typos. Mixed
+    // func+type harvests from host modules stay unsupported: use
+    // `IMPORT [MOD]` for host funcs.
+    {
         // Entry-first probe shared with expansion: a sibling file named
         // like a host module routes to the file when present.
         let base = import_base(cx.state);
         let stack = cx.state.import_stack.clone();
         let file_exists = top_level_file_exists(cx.state, &base, &stack, path);
-        if !file_exists && cx.state.module_table.modules.contains_key(path) {
-            for name in type_names {
-                cx.state
-                    .resolve_tag(name)
-                    .map_err(|e| import_diag::import_unknown_type(path, name, Some(e)))?;
+        if is_host_type_harvest_site(
+            file_exists,
+            cx.state.module_table.modules.contains_key(path),
+            func_names,
+            type_names,
+        ) {
+            if let Some(missing) = cx.state.type_env.missing_host_harvest(path, type_names) {
+                return Err(import_diag::import_unknown_type(path, &missing, None));
             }
             if let Some(alias) = alias {
-                // Harvest aliases register like file imports; no funcs
-                // to define. Recorded with no defining file but the
-                // host name so type binding filters to that host's
-                // own types (never every host module's).
+                // Aliased harvests register the alias for qualified
+                // `ALIAS::TYPE` reads. Self-import gating in
+                // `imported_host_modules` keeps this from opening
+                // bare names.
                 record_executed_alias_full(cx.state, alias, None, Some(path.to_string()));
             }
+            // Bare harvests validate only; visibility still needs
+            // IMPORT [MOD]. Recording the host would open every
+            // unharvested type as bare, so record nothing here.
             return Ok(());
         }
     }
@@ -788,17 +827,26 @@ fn resolve_own_type_harvests_inner<P: ProcessManager>(
         if harvest_types.is_empty() {
             continue;
         }
-        if harvest_funcs.is_empty() {
+        {
             let base = import_base(cx.state);
-            let resolved_opt = base.join(harvest_path).ok();
-            let file_exists = resolved_opt
-                .as_ref()
-                .is_some_and(|r| cx.state.fs.entry_kind(r).is_ok());
-            if !file_exists && cx.state.module_table.modules.contains_key(harvest_path) {
-                for name in harvest_types {
-                    cx.state.resolve_tag(name).map_err(|e| {
-                        import_diag::import_unknown_type(harvest_path, name, Some(e))
-                    })?;
+            let stack = cx.state.import_stack.clone();
+            let file_exists = top_level_file_exists(cx.state, &base, &stack, harvest_path);
+            if is_host_type_harvest_site(
+                file_exists,
+                cx.state.module_table.modules.contains_key(harvest_path),
+                harvest_funcs,
+                harvest_types,
+            ) {
+                if let Some(missing) = cx
+                    .state
+                    .type_env
+                    .missing_host_harvest(harvest_path, harvest_types)
+                {
+                    return Err(import_diag::import_unknown_type(
+                        harvest_path,
+                        &missing,
+                        None,
+                    ));
                 }
                 continue;
             }
@@ -1288,20 +1336,37 @@ fn expand_walk<P: ProcessManager>(
                 func_names,
                 type_names,
             } => {
+                // Bare module markers record no file: they only seed
+                // host-type scope. Single owner decides.
+                if oxdock_parser::is_bare_module_parts(
+                    path,
+                    alias.as_deref(),
+                    func_names,
+                    type_names,
+                ) && state.module_table.modules.contains_key(path)
+                {
+                    expand_walk_kind(state, &step.kind, dir, stack, files)?;
+                    continue;
+                }
                 // Host plugin types share the harvest syntax: a type-only
                 // harvest naming a known host module validates the types
-                // resolve globally and records no file. Entry-first probe
+                // resolve as module-owned (`MOD::X`) or globals and
+                // records no file. Entry-first probe
                 // (see `top_level_file_exists`): a sibling file named like
                 // a host module routes to the file when present. Mixed
                 // func+type harvests from host modules stay unsupported (use
                 // `IMPORT [MOD]` for host funcs).
-                if func_names.is_empty() && !type_names.is_empty() {
+                {
                     let file_exists = top_level_file_exists(state, dir, stack, path);
-                    if !file_exists && state.module_table.modules.contains_key(path) {
-                        for name in type_names {
-                            state.resolve_tag(name).map_err(|e| {
-                                import_diag::import_unknown_type(path, name, Some(e))
-                            })?;
+                    if is_host_type_harvest_site(
+                        file_exists,
+                        state.module_table.modules.contains_key(path),
+                        func_names,
+                        type_names,
+                    ) {
+                        if let Some(missing) = state.type_env.missing_host_harvest(path, type_names)
+                        {
+                            return Err(import_diag::import_unknown_type(path, &missing, None));
                         }
                         // No file body to recurse into; still walk nested
                         // bodies of the step itself (none for imports).
@@ -1365,15 +1430,30 @@ fn expand_walk_top<P: ProcessManager>(
                 func_names,
                 type_names,
             } => {
+                // Bare module markers record no file (see `expand_walk`).
+                // Single owner decides.
+                if oxdock_parser::is_bare_module_parts(
+                    path,
+                    alias.as_deref(),
+                    func_names,
+                    type_names,
+                ) && state.module_table.modules.contains_key(path)
+                {
+                    continue;
+                }
                 // Host type-only harvests record no file (same entry-first
                 // probe as `expand_walk` above).
-                if func_names.is_empty() && !type_names.is_empty() {
+                {
                     let file_exists = top_level_file_exists(state, dir, stack, path);
-                    if !file_exists && state.module_table.modules.contains_key(path) {
-                        for name in type_names {
-                            state.resolve_tag(name).map_err(|e| {
-                                import_diag::import_unknown_type(path, name, Some(e))
-                            })?;
+                    if is_host_type_harvest_site(
+                        file_exists,
+                        state.module_table.modules.contains_key(path),
+                        func_names,
+                        type_names,
+                    ) {
+                        if let Some(missing) = state.type_env.missing_host_harvest(path, type_names)
+                        {
+                            return Err(import_diag::import_unknown_type(path, &missing, None));
                         }
                         continue;
                     }
@@ -2204,4 +2284,17 @@ pub(crate) fn top_level_file_exists<P: ProcessManager>(
 ) -> bool {
     resolve_top_level(state, dir, stack, path)
         .is_ok_and(|resolved| state.fs.entry_kind(&resolved).is_ok())
+}
+
+/// Single owner for host-type-harvest site classification: type-only
+/// harvests naming a known host module with no sibling file route to
+/// the host path. All runtime and expansion probes run here so the
+/// file-vs-host decision cannot drift between call sites.
+pub(crate) fn is_host_type_harvest_site(
+    file_exists: bool,
+    modules_contains: bool,
+    func_names: &[String],
+    type_names: &[String],
+) -> bool {
+    func_names.is_empty() && !type_names.is_empty() && !file_exists && modules_contains
 }

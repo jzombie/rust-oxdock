@@ -21,7 +21,6 @@ use super::io::{ExecIo, StreamHandle, StreamHook, teed_stderr, teed_stdout};
 use super::native::{FuncMeta, HostModule};
 use super::state::ExecState;
 use super::steps::Flow;
-use super::typing::TypeDescriptor;
 use super::{Value, execute_steps};
 use oxdock_fs::WorkspaceFs;
 
@@ -63,7 +62,6 @@ impl<P: ProcessManager> McpSession<P> {
         fs: Box<dyn WorkspaceFs>,
         process: P,
         modules: Vec<HostModule<P>>,
-        types: Vec<&'static TypeDescriptor>,
         parsed: &ParsedScript,
         entry_file: Option<oxdock_fs::GuardedPath>,
     ) -> DiagnosticResult<Self> {
@@ -89,9 +87,6 @@ impl<P: ProcessManager> McpSession<P> {
         }
         for module in modules {
             state.register_module(module);
-        }
-        for descriptor in types {
-            state.register_type(descriptor);
         }
         state.functions.set_script_docs(&parsed.func_docs);
 

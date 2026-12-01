@@ -1841,7 +1841,9 @@ fn statement_position_errors_carry_step_numbers() {
         .next()
         .unwrap_or_default()
         .to_string();
-    assert_eq!(first, "step 1: INT() expects 1 argument(s), got 2", "{err}");
+    // Modules-only imports record one self-import marker step, so the
+    // failing call is step 2.
+    assert_eq!(first, "step 2: INT() expects 1 argument(s), got 2", "{err}");
 }
 
 #[test]

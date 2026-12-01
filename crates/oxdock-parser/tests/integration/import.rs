@@ -41,6 +41,14 @@ fn parse(script: &str) -> Result<Vec<oxdock_parser::Step>, oxdock_parser::ParseE
     parse_script_with_modules(script, mock_lower, HashSet::new(), table())
 }
 
+/// Meaningful steps minus modules-only self-import markers: `IMPORT
+/// [MOD]` records `MOD -> host MOD` for import-scoped type gating,
+/// so tests about calls and files skip the directive steps. Tests
+/// about mixed module/file imports pin the markers explicitly.
+fn meaningful(steps: Vec<oxdock_parser::Step>) -> Vec<oxdock_parser::Step> {
+    crate::common::strip_self_import_markers(steps)
+}
+
 fn call_name(steps: &[oxdock_parser::Step], idx: usize) -> String {
     match &steps[idx].kind {
         StepKind::Call { name, .. } => name.clone(),
@@ -50,34 +58,41 @@ fn call_name(steps: &[oxdock_parser::Step], idx: usize) -> String {
 
 #[test]
 fn import_brings_bare_calls_into_scope() {
-    let steps = parse(indoc! {r#"
+    let steps = meaningful(
+        parse(indoc! {r#"
         IMPORT [ALPHA]
         GLOB("*.txt")
     "#})
-    .expect("import parses");
-    // IMPORT emits zero runtime steps.
+        .expect("import parses"),
+    );
+    // Modules-only IMPORT records one self-import marker; the call is
+    // the one meaningful step.
     assert_eq!(steps.len(), 1, "{steps:?}");
     assert_eq!(call_name(&steps, 0), "ALPHA::GLOB");
 }
 
 #[test]
 fn import_bare_module_form_works() {
-    let steps = parse(indoc! {r#"
+    let steps = meaningful(
+        parse(indoc! {r#"
         IMPORT ALPHA
         GLOB("*.txt")
     "#})
-    .expect("bare import parses");
+        .expect("bare import parses"),
+    );
     assert_eq!(steps.len(), 1, "{steps:?}");
     assert_eq!(call_name(&steps, 0), "ALPHA::GLOB");
 }
 
 #[test]
 fn import_in_let_rhs_resolves() {
-    let steps = parse(indoc! {r#"
+    let steps = meaningful(
+        parse(indoc! {r#"
         IMPORT [ALPHA]
         LET $files: LIST = GLOB("*.txt")
     "#})
-    .expect("import parses");
+        .expect("import parses"),
+    );
     assert_eq!(steps.len(), 1, "{steps:?}");
     let StepKind::Bind {
         rhs: oxdock_parser::BindRhs::Expr(expr),
@@ -151,13 +166,15 @@ fn import_reverts_on_block_exit() {
 
 #[test]
 fn import_inside_block_applies_within() {
-    let steps = parse(indoc! {r#"
+    let steps = meaningful(
+        parse(indoc! {r#"
         [bool:true] {
         IMPORT [ALPHA]
         GLOB("*.txt")
         }
     "#})
-    .expect("block import parses");
+        .expect("block import parses"),
+    );
     assert_eq!(steps.len(), 1, "{steps:?}");
     assert_eq!(call_name(&steps, 0), "ALPHA::GLOB");
 }
@@ -167,14 +184,16 @@ fn script_definitions_win_over_opaque_imports() {
     // Opaque membership is unknown, so a SCRIPT definition deterministically
     // wins: no ambiguity to report. (Known-module names stay reserved, see
     // func_shadow_native and func_cannot_shadow_module_function.)
-    let steps = parse(indoc! {r#"
+    let steps = meaningful(
+        parse(indoc! {r#"
         FUNC FOO($p: STRING): STRING {
         RETURN $p
         }
         IMPORT [OPAQ]
         FOO("x")
     "#})
-    .expect("script def parses");
+        .expect("script def parses"),
+    );
     assert_eq!(call_name(&steps, 1), "SCRIPT::FOO");
 }
 
@@ -828,11 +847,13 @@ fn import_cannot_be_guarded() {
 
 #[test]
 fn lone_opaque_import_determines_target() {
-    let steps = parse(indoc! {r#"
+    let steps = meaningful(
+        parse(indoc! {r#"
         IMPORT [OPAQ]
         FOO("x")
     "#})
-    .expect("opaque import parses");
+        .expect("opaque import parses"),
+    );
     assert_eq!(call_name(&steps, 0), "OPAQ::FOO");
 }
 
@@ -1111,11 +1132,21 @@ fn file_import_mixed_modules_and_files() {
         LIB::FOO("a")
     "#})
     .expect("mixed import parses");
-    // Module entry emits no step; the file entry emits one.
-    assert_eq!(steps.len(), 3, "{steps:?}");
-    assert!(matches!(&steps[0].kind, StepKind::ImportFile { alias, .. } if alias == "LIB"));
-    assert_eq!(call_name(&steps, 1), "ALPHA::GLOB");
-    assert_eq!(call_name(&steps, 2), "LIB::FOO");
+    // The module entry emits one self-import marker ahead of the file
+    // entry; meaningful calls follow in source order.
+    assert_eq!(steps.len(), 4, "{steps:?}");
+    assert!(matches!(
+        &steps[0].kind,
+        StepKind::ImportFuncs {
+            alias: None,
+            func_names,
+            type_names,
+            ..
+        } if func_names.is_empty() && type_names.is_empty()
+    ));
+    assert!(matches!(&steps[1].kind, StepKind::ImportFile { alias, .. } if alias == "LIB"));
+    assert_eq!(call_name(&steps, 2), "ALPHA::GLOB");
+    assert_eq!(call_name(&steps, 3), "LIB::FOO");
 }
 
 #[test]
@@ -1125,23 +1156,34 @@ fn file_import_multiline_mixed_form() {
                 "./lib.oxdock" AS LIB, "./nested.oxdock" AS NEST]
     "#})
     .expect("multiline mixed import parses");
-    assert_eq!(steps.len(), 2, "{steps:?}");
-    let StepKind::ImportFile { alias: a0, .. } = &steps[0].kind else {
-        panic!("expected ImportFile, got {:?}", steps[0].kind);
-    };
-    let StepKind::ImportFile { alias: a1, .. } = &steps[1].kind else {
+    assert_eq!(steps.len(), 3, "{steps:?}");
+    assert!(matches!(
+        &steps[0].kind,
+        StepKind::ImportFuncs {
+            alias: None,
+            func_names,
+            type_names,
+            ..
+        } if func_names.is_empty() && type_names.is_empty()
+    ));
+    let StepKind::ImportFile { alias: a0, .. } = &steps[1].kind else {
         panic!("expected ImportFile, got {:?}", steps[1].kind);
+    };
+    let StepKind::ImportFile { alias: a1, .. } = &steps[2].kind else {
+        panic!("expected ImportFile, got {:?}", steps[2].kind);
     };
     assert_eq!((a0.as_str(), a1.as_str()), ("LIB", "NEST"));
 }
 
 #[test]
 fn file_import_bare_module_still_works() {
-    let steps = parse(indoc! {r#"
+    let steps = meaningful(
+        parse(indoc! {r#"
         IMPORT ALPHA
         GLOB("*.txt")
     "#})
-    .expect("bare module import still parses");
+        .expect("bare module import still parses"),
+    );
     assert_eq!(steps.len(), 1, "{steps:?}");
     assert_eq!(call_name(&steps, 0), "ALPHA::GLOB");
 }
@@ -1289,10 +1331,19 @@ fn file_import_from_mixed_with_modules() {
         GLOB("*.txt")
     "#})
     .expect("mixed FROM parses");
-    assert_eq!(steps.len(), 3, "{steps:?}");
-    assert!(matches!(&steps[0].kind, StepKind::ImportFuncs { .. }));
-    assert_eq!(call_name(&steps, 1), "SCRIPT::FUNC_A");
-    assert_eq!(call_name(&steps, 2), "ALPHA::GLOB");
+    assert_eq!(steps.len(), 4, "{steps:?}");
+    assert!(matches!(
+        &steps[0].kind,
+        StepKind::ImportFuncs {
+            alias: None,
+            func_names,
+            type_names,
+            ..
+        } if func_names.is_empty() && type_names.is_empty()
+    ));
+    assert!(matches!(&steps[1].kind, StepKind::ImportFuncs { .. }));
+    assert_eq!(call_name(&steps, 2), "SCRIPT::FUNC_A");
+    assert_eq!(call_name(&steps, 3), "ALPHA::GLOB");
 }
 
 #[test]
@@ -1442,9 +1493,18 @@ fn file_import_from_single_bracket_aliased() {
 fn file_import_from_single_bracket_mixed() {
     let steps = parse("IMPORT [ALPHA, FOO FROM \"lib.oxdock\", \"b.oxdock\" AS B]\n")
         .expect("mixed single FROM parses");
-    assert_eq!(steps.len(), 2, "{steps:?}");
-    assert!(matches!(&steps[0].kind, StepKind::ImportFuncs { .. }));
-    assert!(matches!(&steps[1].kind, StepKind::ImportFile { .. }));
+    assert_eq!(steps.len(), 3, "{steps:?}");
+    assert!(matches!(
+        &steps[0].kind,
+        StepKind::ImportFuncs {
+            alias: None,
+            func_names,
+            type_names,
+            ..
+        } if func_names.is_empty() && type_names.is_empty()
+    ));
+    assert!(matches!(&steps[1].kind, StepKind::ImportFuncs { .. }));
+    assert!(matches!(&steps[2].kind, StepKind::ImportFile { .. }));
 }
 
 #[test]
@@ -1510,9 +1570,9 @@ fn file_import_single_bracket_aliased_multi_type_harvest() {
 fn file_import_single_bracket_bare_word_keeps_module_reading() {
     let steps = parse("IMPORT [ALPHA, TYPE BETA FROM \"lib.oxfile\"]\n")
         .expect("module plus harvest parses");
-    assert_eq!(steps.len(), 1, "{steps:?}");
-    let StepKind::ImportFuncs { type_names, .. } = &steps[0].kind else {
-        panic!("expected ImportFuncs, got {:?}", steps[0].kind);
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    let StepKind::ImportFuncs { type_names, .. } = &steps[1].kind else {
+        panic!("expected ImportFuncs, got {:?}", steps[1].kind);
     };
     assert_eq!(type_names, &["BETA".to_string()]);
 }
@@ -1530,9 +1590,9 @@ fn file_import_bare_multi_harvest_suggests_explicit_kinds() {
 fn file_import_known_module_plus_harvest_keeps_module_reading() {
     let steps = parse("IMPORT [ALPHA, TYPE BETA FROM \"lib.oxdock\"]\n")
         .expect("module plus harvest parses");
-    assert_eq!(steps.len(), 1, "{steps:?}");
-    let StepKind::ImportFuncs { type_names, .. } = &steps[0].kind else {
-        panic!("expected ImportFuncs, got {:?}", steps[0].kind);
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    let StepKind::ImportFuncs { type_names, .. } = &steps[1].kind else {
+        panic!("expected ImportFuncs, got {:?}", steps[1].kind);
     };
     assert_eq!(type_names, &["BETA".to_string()]);
 }

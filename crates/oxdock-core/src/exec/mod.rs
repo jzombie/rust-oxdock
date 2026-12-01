@@ -61,8 +61,7 @@ pub use self::native::{
     std_module_table,
 };
 pub use self::state::{
-    ExecState, HostTypeEntry, MAX_RUNNING_TASKS, RecordSchemaEntry, TypeRegistry, TypeSnapshot,
-    const_mutation_error,
+    ExecState, MAX_RUNNING_TASKS, RegisteredType, TypeRegistry, TypeSnapshot, const_mutation_error,
 };
 pub use self::static_check::check_exact_tags;
 pub use self::steps::StepCtx;
@@ -216,10 +215,10 @@ pub fn run_steps_with_lazy_snapshot(
     steps: &[Step],
     io: ExecIo,
 ) -> DiagnosticResult<LazyRunOutput> {
-    run_steps_with_lazy_snapshot_and_modules(build_context, steps, io, Vec::new(), Vec::new())
+    run_steps_with_lazy_snapshot_and_modules(build_context, steps, io, Vec::new())
 }
 
-/// Same as [`run_steps_with_lazy_snapshot`], plus host modules and types
+/// Same as [`run_steps_with_lazy_snapshot`], plus host modules
 /// (see [`run_steps_with_manager_with_modules`]). Lets binary hosts that
 /// run on the lazy snapshot path expose plugin surface without changing
 /// CLI semantics.
@@ -228,16 +227,8 @@ pub fn run_steps_with_lazy_snapshot_and_modules(
     steps: &[Step],
     io: ExecIo,
     modules: Vec<HostModule<DefaultProcessManager>>,
-    types: Vec<&'static TypeDescriptor>,
 ) -> DiagnosticResult<LazyRunOutput> {
-    run_steps_with_lazy_snapshot_and_modules_and_entry(
-        build_context,
-        steps,
-        io,
-        modules,
-        types,
-        None,
-    )
+    run_steps_with_lazy_snapshot_and_modules_and_entry(build_context, steps, io, modules, None)
 }
 
 /// Same as [`run_steps_with_lazy_snapshot_and_modules`], plus the entry
@@ -248,7 +239,6 @@ pub fn run_steps_with_lazy_snapshot_and_modules_and_entry(
     steps: &[Step],
     io: ExecIo,
     modules: Vec<HostModule<DefaultProcessManager>>,
-    types: Vec<&'static TypeDescriptor>,
     entry_file: Option<GuardedPath>,
 ) -> DiagnosticResult<LazyRunOutput> {
     let mut resolver = PathResolver::new_lazy(build_context.clone())?;
@@ -261,7 +251,6 @@ pub fn run_steps_with_lazy_snapshot_and_modules_and_entry(
         default_process_manager(),
         io,
         modules,
-        types,
         entry_file,
     ) {
         Ok((final_cwd, fs, bindings)) => Ok(LazyRunOutput {
@@ -343,13 +332,13 @@ pub fn run_steps_with_manager<P: ProcessManager>(
     process: P,
     io: ExecIo,
 ) -> DiagnosticResult<(GuardedPath, Box<dyn WorkspaceFs>, BTreeMap<String, Value>)> {
-    run_steps_with_manager_with_modules(fs, steps, process, io, Vec::new(), Vec::new())
+    run_steps_with_manager_with_modules(fs, steps, process, io, Vec::new())
 }
 
-/// Same as [`run_steps_with_manager`], plus host modules and types. Each
+/// Same as [`run_steps_with_manager`], plus host modules. Each
 /// module's functions become callable as `MODULE::NAME` with full step
-/// context; each type descriptor becomes visible to `TYPES()` and valid for
-/// `LET $x: NAME` declarations carrying same-named opaque payloads.
+/// context; each module's types become visible to `TYPES()` after
+/// `IMPORT [MODULE]` and valid for bare `LET $x: NAME` declarations.
 /// Authors should derive entries with `#[oxdock_func]` / `#[oxdock_type]`
 /// (see `oxdock-func-macro`) and group them into [`HostModule`] instead of
 /// hand-writing metadata and glue.
@@ -360,23 +349,20 @@ pub fn run_steps_with_manager_with_modules<P: ProcessManager>(
     process: P,
     io: ExecIo,
     modules: Vec<HostModule<P>>,
-    types: Vec<&'static self::typing::TypeDescriptor>,
 ) -> DiagnosticResult<(GuardedPath, Box<dyn WorkspaceFs>, BTreeMap<String, Value>)> {
-    run_steps_with_manager_with_modules_and_entry(fs, steps, process, io, modules, types, None)
+    run_steps_with_manager_with_modules_and_entry(fs, steps, process, io, modules, None)
 }
 
 /// Same as [`run_steps_with_manager_with_modules`], plus the entry script
 /// file (#115): top-level relative `IMPORT` paths resolve against its
 /// parent directory. `None` resolves imports against the workspace root.
 #[allow(clippy::type_complexity)]
-#[allow(clippy::too_many_arguments)]
 pub fn run_steps_with_manager_with_modules_and_entry<P: ProcessManager>(
     fs: Box<dyn WorkspaceFs>,
     steps: &[Step],
     process: P,
     io: ExecIo,
     modules: Vec<HostModule<P>>,
-    types: Vec<&'static self::typing::TypeDescriptor>,
     entry_file: Option<GuardedPath>,
 ) -> DiagnosticResult<(GuardedPath, Box<dyn WorkspaceFs>, BTreeMap<String, Value>)> {
     let mut state = new_state(fs, io)?;
@@ -389,9 +375,6 @@ pub fn run_steps_with_manager_with_modules_and_entry<P: ProcessManager>(
     }
     for module in modules {
         state.register_module(module);
-    }
-    for descriptor in types {
-        state.register_type(descriptor);
     }
     finish_run(state, process, steps)
 }
@@ -515,7 +498,6 @@ pub fn validate_steps_with_fs_modules_and_entry<P: ProcessManager>(
     fs: Box<dyn WorkspaceFs>,
     steps: &[Step],
     modules: Vec<HostModule<P>>,
-    types: Vec<&'static TypeDescriptor>,
     entry_file: Option<GuardedPath>,
 ) -> DiagnosticResult<()> {
     let mut state = new_state(fs, ExecIo::new())?;
@@ -523,9 +505,6 @@ pub fn validate_steps_with_fs_modules_and_entry<P: ProcessManager>(
     state.module_table = build_module_table(&modules);
     for module in modules {
         state.register_module(module);
-    }
-    for descriptor in types {
-        state.register_type(descriptor);
     }
     validate_closure_for_run(&mut state, steps).map(|_| ())
 }

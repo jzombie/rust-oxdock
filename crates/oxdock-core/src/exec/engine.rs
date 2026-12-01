@@ -29,11 +29,10 @@
 //!     let temp = oxdock_fs::GuardedPath::tempdir().unwrap();
 //!     let root = temp.as_guarded_path().clone();
 //!     let mut engine = Engine::new();
-//!     engine.register_type::<EngineTag>();
 //!     engine.register_module(oxdock_core::HostModule {
 //!         name: "DEMO".to_string(),
 //!         funcs: vec![EngineMakeTag::registration()],
-//!         types: vec![],
+//!         types: vec![EngineTag::descriptor()],
 //!         record_schemas: vec![],
 //!         states: vec![],
 //!     });
@@ -133,16 +132,14 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
 
 use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{GuardedPath, PathResolver, WorkspaceFs};
-use oxdock_parser::{MODULE_SEPARATOR, Step, Value};
+use oxdock_parser::{Step, Value};
 use oxdock_process::{DefaultProcessManager, ProcessManager, default_process_manager};
 
 use super::io::ExecIo;
 use super::native::{HostModule, HostRegistration, std_module_table};
-use super::typing::{OxDockType, TypeDescriptor};
 
 /// Output of one [`Engine`] run: the final working directory, the filesystem
 /// handle the run executed against, and the top-level script variable
@@ -176,7 +173,6 @@ impl fmt::Debug for EngineOutput {
 /// are chosen per run, so one engine serves many roots.
 pub struct Engine<P: ProcessManager = DefaultProcessManager> {
     modules: Vec<HostModule<P>>,
-    types: Vec<&'static TypeDescriptor>,
     io: ExecIo,
 }
 
@@ -189,7 +185,6 @@ impl<P: ProcessManager> Engine<P> {
     pub fn new_custom() -> Self {
         Self {
             modules: Vec::new(),
-            types: Vec::new(),
             io: ExecIo::new(),
         }
     }
@@ -201,47 +196,26 @@ impl<P: ProcessManager> Engine<P> {
         self
     }
 
-    /// Stage the transport behind `REMOTE` blocks for every run.
-    /// Chainable. Without this every `REMOTE` step bails naming the NET
-    /// plugin; the CLI registers its SSH session here at startup.
-    pub fn set_remote_runner(&mut self, runner: Arc<dyn super::remote::RemoteRunner>) -> &mut Self {
-        self.io.set_remote_runner(runner);
-        self
-    }
-
     /// Register a host library module: its functions become callable as
     /// `MODULE::NAME`, its types join the run's name directory. Chainable.
     /// Group `#[oxdock_func]` markers (for example `MakeTag` for
     /// `make_tag`) with their `#[oxdock_type]` payloads here. Panics on a
-    /// duplicate qualified name, including collisions with `STD` builtins;
-    /// the registry re-checks at run time for direct state users.
+    /// duplicate qualified function name, including collisions with `STD`
+    /// builtins, and on a duplicate qualified type or schema with a
+    /// different shape. Staging reuses the runtime gatekeepers
+    /// (`FunctionRegistry` + `TypeSnapshot::insert_host_type`), so the
+    /// registry re-check at run time cannot disagree.
     pub fn register_module(&mut self, module: HostModule<P>) -> &mut Self {
-        let mut seen: std::collections::HashSet<String> = super::builtin_function_names();
-        for staged in self.modules.iter().chain(std::iter::once(&module)) {
-            for registration in &staged.funcs {
-                let base = match registration {
-                    HostRegistration::Stateful { name, .. }
-                    | HostRegistration::Pure { name, .. }
-                    | HostRegistration::Both { name, .. } => name,
-                };
-                let qualified = format!("{}{MODULE_SEPARATOR}{base}", staged.name);
-                if !seen.insert(qualified.clone()) {
-                    panic!("duplicate function registration `{qualified}`");
-                }
+        super::native::check_module_name(&module.name);
+        {
+            let mut func_reg = super::native::FunctionRegistry::with_builtins();
+            let mut snapshot = super::state::TypeSnapshot::new();
+            let mut states = std::collections::HashMap::new();
+            for staged in self.modules.iter().chain(std::iter::once(&module)) {
+                super::native::apply_host_module(&mut func_reg, &mut snapshot, &mut states, staged);
             }
         }
         self.modules.push(module);
-        self
-    }
-
-    /// Register a `#[oxdock_type]` payload struct. Chainable. Staged for
-    /// the run: values mint straight from the payload type's own
-    /// descriptor, which needs no registration to exist.
-    pub fn register_type<T>(&mut self) -> &mut Self
-    where
-        T: OxDockType,
-    {
-        self.types.push(T::descriptor());
         self
     }
 
@@ -297,7 +271,6 @@ impl<P: ProcessManager> Engine<P> {
             process,
             self.io.clone(),
             self.modules.clone(),
-            self.types.clone(),
         )?;
         Ok(EngineOutput { cwd, fs, bindings })
     }
@@ -322,7 +295,6 @@ impl<P: ProcessManager> Engine<P> {
             process,
             self.io.clone(),
             self.modules.clone(),
-            self.types.clone(),
             Some(path.clone()),
         )?;
         Ok(EngineOutput { cwd, fs, bindings })
@@ -336,7 +308,6 @@ impl Engine<DefaultProcessManager> {
     pub fn new() -> Self {
         Self {
             modules: Vec::new(),
-            types: Vec::new(),
             io: ExecIo::new(),
         }
     }
@@ -367,8 +338,8 @@ impl Engine<DefaultProcessManager> {
     /// Run already parsed `steps` with the CLI default: a lazily-created
     /// snapshot. No temporary directory exists until the first
     /// snapshot-targeted resolution; reads fall through to the build
-    /// context. Carries the engine's registered host surface, IO, and
-    /// types; for bindings and the snapshot handle see the output.
+    /// context. Carries the engine's registered host surface and IO;
+    /// for bindings and the snapshot handle see the output.
     pub fn run_steps(
         &self,
         build_context: &GuardedPath,
@@ -379,7 +350,6 @@ impl Engine<DefaultProcessManager> {
             steps,
             self.io.clone(),
             self.modules.clone(),
-            self.types.clone(),
         )
     }
 }

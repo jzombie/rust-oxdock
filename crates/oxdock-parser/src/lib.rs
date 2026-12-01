@@ -43,7 +43,7 @@ pub use command::{
     ArgSpec, ArgType, CommandMeta, CommandSpec, Example, FlagSpec, FlagValueType, IoDirection,
     Stream,
 };
-pub use commands::{all_metadata, all_structural_metadata, lower_command};
+pub use commands::{all_metadata, all_structural_metadata, is_bare_module_parts, lower_command};
 pub use constants::*;
 pub use error::{ParseError, ParseErrorKind, ParseResult, SpanContext};
 pub use literal::{escape_dsl_string, render_dsl_literal, render_quoted};
@@ -66,8 +66,7 @@ pub use tag::{
     HANDLE_TYPE_NAME, INT_TYPE_NAME, LIST_TAG, LIST_TYPE_NAME, MAP_TAG, MAP_TYPE_NAME,
     MAX_GENERIC_DEPTH, PATH_TYPE_NAME, PERMIT_TYPE_NAME, PIPE_TYPE_NAME, SEMAPHORE_TYPE_NAME,
     STRING_TYPE_NAME, Spelled, SpelledDefault, SpelledField, TypeTag, VOID_TYPE_NAME,
-    canonicalize_spelling, check_value, check_value_at, intern_rendered, lookup_rendered,
-    parse_spelling, render_structural,
+    canonicalize_spelling, check_value, check_value_at, parse_spelling, render_structural,
 };
 #[cfg(feature = "proc-macro-api")]
 pub use tok::lex_tokens;

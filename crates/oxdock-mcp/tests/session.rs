@@ -28,15 +28,8 @@ fn init_session(script: &str) -> McpSession<oxdock_process::DefaultProcessManage
     let parsed =
         parse_script_with_modules_and_exports(script, engine.module_table()).expect("parse");
     let (fs, _root) = test_fs();
-    McpSession::init(
-        fs,
-        default_process_manager(),
-        Vec::new(),
-        Vec::new(),
-        &parsed,
-        None,
-    )
-    .expect("session init")
+    McpSession::init(fs, default_process_manager(), Vec::new(), &parsed, None)
+        .expect("session init")
 }
 
 #[test]
@@ -70,7 +63,6 @@ fn handler_config(script: &str) -> (McpServerConfig, GuardedPath) {
             script_path,
             script: script.to_string(),
             modules: Vec::new(),
-            types: Vec::new(),
             watch: false,
         },
         root,
@@ -308,15 +300,8 @@ fn qualified_opaque_export_still_registers() {
     // McpSession is core session machinery (state + registry); despite
     // the name it performs no JSON projection and opens no transport.
     let (fs, _root) = test_fs();
-    let session = McpSession::init(
-        fs,
-        default_process_manager(),
-        Vec::new(),
-        Vec::new(),
-        &parsed,
-        None,
-    )
-    .expect("session init must accept the export");
+    let session = McpSession::init(fs, default_process_manager(), Vec::new(), &parsed, None)
+        .expect("session init must accept the export");
     assert!(
         session
             .func_exports()
@@ -354,15 +339,8 @@ fn mcp_table_build_hard_fails_on_opaque_host_signature() {
     )
     .expect("parse");
     let (fs, _root) = test_fs();
-    let session = McpSession::init(
-        fs,
-        default_process_manager(),
-        Vec::new(),
-        Vec::new(),
-        &parsed,
-        None,
-    )
-    .expect("session init");
+    let session = McpSession::init(fs, default_process_manager(), Vec::new(), &parsed, None)
+        .expect("session init");
     let metas = session.tool_metas().expect("metas");
     let err = build_tool_table(metas, &HashMap::new())
         .expect_err("MCP must hard-fail, never silently skip");
@@ -397,7 +375,6 @@ fn reload_swaps_tools_and_keeps_old_on_broken_edit() {
 
     let root = test_fs().1;
     let modules = Vec::new();
-    let types = Vec::new();
     handler
         .reload(
             indoc! {r#"
@@ -407,7 +384,6 @@ fn reload_swaps_tools_and_keeps_old_on_broken_edit() {
             EXPORT SOLO
             "#},
             modules.clone(),
-            types.clone(),
             &root,
         )
         .expect("reload");
@@ -417,7 +393,7 @@ fn reload_swaps_tools_and_keeps_old_on_broken_edit() {
     );
 
     handler
-        .reload("FUNC BROKEN( {", modules, types, &root)
+        .reload("FUNC BROKEN( {", modules, &root)
         .expect_err("broken edit must fail");
     assert_eq!(
         handler.tool_names(),
@@ -444,16 +420,14 @@ fn status_reports_generation_and_failure() {
     assert_eq!(payload["last_reload"]["ok"], true);
     let first_hash = payload["script_sha256"].as_str().expect("hash").to_string();
 
-    handler
-        .reload(DEMO, Vec::new(), Vec::new(), &root)
-        .expect("reload");
+    handler.reload(DEMO, Vec::new(), &root).expect("reload");
     assert_eq!(handler.generation(), 2);
     let payload = handler.status_payload();
     assert_eq!(payload["generation"], 2);
     assert_eq!(payload["script_sha256"].as_str(), Some(first_hash.as_str()));
 
     handler
-        .reload("FUNC BROKEN( {", Vec::new(), Vec::new(), &root)
+        .reload("FUNC BROKEN( {", Vec::new(), &root)
         .expect_err("broken edit must fail");
     assert_eq!(handler.generation(), 2, "failed reload keeps generation");
     let payload = handler.status_payload();
@@ -719,7 +693,6 @@ fn reexported_import_serves_as_tool() {
         Box::new(fs),
         default_process_manager(),
         Vec::new(),
-        Vec::new(),
         &parsed,
         None,
     )
@@ -769,13 +742,12 @@ fn reload_without_watch_keeps_script_dir_import_resolution() {
         script_path: sub.join("main.oxdock").expect("script path"),
         script: script.to_string(),
         modules: Vec::new(),
-        types: Vec::new(),
         watch: false,
     };
     let handler = init_handler(config).expect("init");
     assert!(handler.tool_names().iter().any(|n| n == "F"));
     handler
-        .reload(script, Vec::new(), Vec::new(), &root)
+        .reload(script, Vec::new(), &root)
         .expect("reload keeps script-dir resolution");
     assert!(handler.tool_names().iter().any(|n| n == "F"));
 }
@@ -811,7 +783,6 @@ fn session_imports_resolve_against_entry_file_dir() {
     let mut session = McpSession::init(
         Box::new(fs),
         default_process_manager(),
-        Vec::new(),
         Vec::new(),
         &parsed,
         Some(entry),
@@ -874,7 +845,6 @@ fn nested_host_module_import_serves_as_tool() {
         Box::new(fs),
         default_process_manager(),
         vec![demo],
-        Vec::new(),
         &parsed,
         None,
     )

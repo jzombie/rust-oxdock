@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [0.50.0-alpha] - 2026-12-01
+
+### Fixed
+
+- Host-module types and record schemas are strictly import-scoped: `HostModule` entries no longer register globally visible bare `NAME` entries. Unimported modules leave both bare `NAME` and `MODULE::TYPE` unknown.
+- After `IMPORT [MOD]`, `MODULE::TYPE` resolves directly and bare `NAME` resolves when unambiguous across the importing unit's own imported host modules: two importers holding distinct shapes for one name fail as ambiguous, while identical shapes collapse to one tag.
+- File alias targets always bind before host modules, so an unimported host module can never hijack a file alias.
+- `TYPES()` lists only startup builtins plus the calling unit's imported modules. `TYPE_DESCRIBE` resolves through the same gated resolver, so unimported modules stay invisible to introspection.
+- Registration-time validation rejects empty module names, `::` in names, and builtin-shadowing names. Record-schema shape equality is exact (field name, type, optionality, default, alias).
+
+### Removed
+
+- [breaking] Host Rust API only, scripts are unaffected: the standalone `Engine::register_type` escape hatch is deleted. Register shared types through `HostModule.types`.
+
+### Changed
+
+- [breaking] Scripts are affected: unimported bare `NAME` and unimported `MOD::TYPE` spellings now fail closed as unknown types. Qualify under an explicit `IMPORT [MOD]`.
+
 ## [0.49.0-alpha] - 2026-12-01
 
 ### Added

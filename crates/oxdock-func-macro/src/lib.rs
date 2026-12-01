@@ -95,7 +95,7 @@ pub fn oxdock_func(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// `#[oxdock_type(name = "LIST", shared)]` selects the shared `Arc` path:
 /// clones bump a refcount instead of deep-copying (for immutable container
 /// payloads; mint with `Value::mint_heap_shared`).
-/// Register with `Engine::register_type::<Payload>()`. Values ride words
+/// Register the descriptor in the owning `HostModule.types`. Values ride words
 /// minted with `Value::mint_heap` / `Value::mint_heap_shared` /
 /// `Value::mint_inline`, and are read back with `Value::read_heap` /
 /// `Value::read_inline`.

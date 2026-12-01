@@ -1015,6 +1015,24 @@ fn create_exec_state(fs: MockFs) -> ExecState<MockProcessManager> {
     state
 }
 
+/// Build per-unit type tables for direct-API tests, mirroring the
+/// production static build. The frozen resolver reads units only:
+/// poking the runtime alias directory never made names resolvable
+/// there, so tests go through `build_unit_tables` like every path.
+fn try_build_test_tables(
+    state: &mut ExecState<MockProcessManager>,
+    aliases: HashMap<String, String>,
+) -> oxdock_diagnostics::DiagnosticResult<()> {
+    let raw = HashMap::from([(super::import::ENTRY_UNIT.to_string(), aliases)]);
+    super::typing::build_unit_tables(
+        &mut state.type_env,
+        &raw,
+        &HashMap::new(),
+        &HashMap::new(),
+        &[],
+    )
+}
+
 fn run_with_mock_fs(steps: &[Step]) -> (GuardedPath, HashMap<String, Vec<u8>>) {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs.clone());
@@ -4932,7 +4950,7 @@ fn resolve_tag_rejects_bare_collections() {
 #[test]
 fn resolve_tag_accepts_optional_fields() {
     // A `?` suffix marks one field optional: it resolves into the
-    // flag, and identical spellings share one interned entry.
+    // flag, and identical spellings build structurally equal tags.
     let fs = MockFs::new();
     let state = create_exec_state(fs);
     let tag = state
@@ -4950,28 +4968,25 @@ fn resolve_tag_accepts_optional_fields() {
     let again = state
         .resolve_tag("MAP<held: BOOL,permit?: PERMIT>")
         .expect("resolves");
-    match (&tag, &again) {
-        (TypeTag::Record(a), TypeTag::Record(b)) => {
-            assert!(std::sync::Arc::ptr_eq(a, b), "shared entry");
-        }
-        _ => panic!("expected records"),
-    }
+    assert!(
+        super::typing::tags_equal(&tag, &again),
+        "identical spellings build equal tags"
+    );
 }
 
 #[test]
-fn resolve_tag_interns_identical_spellings_once() {
-    // Identical canonical spellings share one interned pointer;
-    // spaced forms canonicalize onto it, nesting included.
+fn resolve_tag_builds_equal_tags_for_identical_spellings() {
+    // Identical canonical spellings build equal tags; spaced forms
+    // canonicalize onto the same shape, nesting included. No shared
+    // cache stands behind this: every resolve builds fresh.
     let fs = MockFs::new();
     let state = create_exec_state(fs);
     let first = state.resolve_tag("LIST<MAP<ANY>>").expect("resolves");
     let second = state.resolve_tag("LIST< MAP< ANY > >").expect("resolves");
-    match (first, second) {
-        (TypeTag::ListOf(a), TypeTag::ListOf(b)) => {
-            assert!(std::sync::Arc::ptr_eq(&a, &b), "shared interned entry");
-        }
-        other => panic!("expected shaped lists, got {other:?}"),
-    }
+    assert!(
+        super::typing::tags_equal(&first, &second),
+        "canonical spellings build equal tags"
+    );
 }
 
 #[test]
@@ -5002,12 +5017,13 @@ fn resolve_tag_rejects_generic_arity_violations() {
         "{err:#}"
     );
     // Alias targets enforce the same rules: the violation rides
-    // through the alias hop instead of escaping it.
-    state
-        .type_env
-        .type_aliases
-        .insert("BAD".to_string(), "LIST<MAP, STRING>".to_string());
-    let err = state.resolve_tag("BAD").expect_err("alias arity must fail");
+    // through the alias hop instead of escaping it. The table build
+    // resolves eagerly, so the breakage surfaces there.
+    let err = try_build_test_tables(
+        &mut state,
+        HashMap::from([("BAD".to_string(), "LIST<MAP, STRING>".to_string())]),
+    )
+    .expect_err("alias arity must fail");
     assert!(
         format!("{err:#}").contains("`LIST` takes exactly one bare type argument"),
         "{err:#}"
@@ -5102,10 +5118,11 @@ fn resolve_tag_unions_admit_member_sets() {
         "MAP<name: STRING|PIPE>"
     );
     // Unions nest inside aliases through the shared path.
-    state
-        .type_env
-        .type_aliases
-        .insert("TEXTISH".to_string(), "STRING|PIPE".to_string());
+    try_build_test_tables(
+        &mut state,
+        HashMap::from([("TEXTISH".to_string(), "STRING|PIPE".to_string())]),
+    )
+    .expect("test tables build");
     let aliased = state
         .resolve_tag("TEXTISH")
         .expect("alias to union resolves");
@@ -5189,7 +5206,7 @@ fn int_params_reject_unconverted_words() {
 fn union_nests_inside_generics() {
     // Unions combine inside every generic, record, and alias
     // position through the shared resolve path: spellings derive
-    // from the members, and identical spellings intern once.
+    // from the members, and identical spellings build equal tags.
     use oxdock_parser::render_structural;
     let fs = MockFs::new();
     let state = create_exec_state(fs);
@@ -5208,16 +5225,17 @@ fn union_nests_inside_generics() {
         assert_eq!(render_structural(&tag), rendered, "{spelling}");
         let again = state.resolve_tag(spelling).expect("resolves");
         assert!(
-            super::static_check::tags_equal(&tag, &again),
-            "shared interned entry for {spelling}"
+            super::typing::tags_equal(&tag, &again),
+            "identical spellings build equal tags for {spelling}"
         );
     }
     // Alias-indirected unions combine too.
     let mut aliased = create_exec_state(MockFs::new());
-    aliased
-        .type_env
-        .type_aliases
-        .insert("U".to_string(), "INT|STRING".to_string());
+    try_build_test_tables(
+        &mut aliased,
+        HashMap::from([("U".to_string(), "INT|STRING".to_string())]),
+    )
+    .expect("test tables build");
     let tag = aliased.resolve_tag("LIST<U>").expect("alias leaf combines");
     assert_eq!(render_structural(&tag), "LIST<INT|STRING>");
     // Value shapes combine at the constructor level: a union member
@@ -5465,23 +5483,16 @@ fn func_bare_return_fails_non_string_slot() {
 
 #[test]
 fn resolve_tag_combines_schema_and_alias_leaves() {
-    use oxdock_parser::Field;
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
-    let schema_fields: std::sync::Arc<[Field]> = std::sync::Arc::from([Field {
-        name: "name".to_string(),
-        ty: TypeTag::String,
-        docs: "",
-        optional: false,
-        default: None,
-
-        alias: None,
-    }]);
-    state.register_record_schema("EMP", schema_fields);
-    state
-        .type_env
-        .type_aliases
-        .insert("PERSON".to_string(), "MAP<name: STRING>".to_string());
+    try_build_test_tables(
+        &mut state,
+        HashMap::from([
+            ("PERSON".to_string(), "MAP<name: STRING>".to_string()),
+            ("EMP".to_string(), "MAP<name: STRING>".to_string()),
+        ]),
+    )
+    .expect("test tables build");
     let tag = state
         .resolve_tag("LIST<PERSON>")
         .expect("alias leaf combines");
@@ -5505,8 +5516,9 @@ fn resolve_tag_rejects_deep_alias_chains() {
     // than the cap bails instead of recursing.
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
+    let mut aliases = HashMap::new();
     for n in 0..12 {
-        state.register_alias(
+        aliases.insert(
             format!("A{n}"),
             if n == 11 {
                 "MAP".to_string()
@@ -5515,7 +5527,9 @@ fn resolve_tag_rejects_deep_alias_chains() {
             },
         );
     }
-    let err = state.resolve_tag("A0").expect_err("deep chain must fail");
+    // The table build resolves eagerly, so the over-deep chain bails
+    // there instead of at first use: one choke, no lazy twin.
+    let err = try_build_test_tables(&mut state, aliases).expect_err("deep chain must fail");
     assert!(
         format!("{err:#}").contains("maximum generic depth"),
         "{err:#}"
@@ -5524,22 +5538,29 @@ fn resolve_tag_rejects_deep_alias_chains() {
 
 #[test]
 fn resolve_spelling_never_shares_across_alias_scopes() {
-    // The rendered-tag cache keys on spelling text, but a spelling
-    // naming an alias resolves through per-run directories: resolving
-    // one run's `MAP<flags: FLAGS>` must not poison a later run that
-    // spells it under different aliases.
+    // Resolution is per state with no shared cache: resolving one
+    // state's `MAP<flags: FLAGS>` can never leak into another state
+    // spelling it under different aliases.
     let fs = MockFs::new();
     let mut first = create_exec_state(fs);
-    first.register_alias("FLAGS".to_string(), "MAP<model: STRING>".to_string());
+    try_build_test_tables(
+        &mut first,
+        HashMap::from([("FLAGS".to_string(), "MAP<model: STRING>".to_string())]),
+    )
+    .expect("test tables build");
     let one = first
         .resolve_tag("MAP<flags: FLAGS>")
         .expect("first scope resolves");
     let fs = MockFs::new();
     let mut second = create_exec_state(fs);
-    second.register_alias(
-        "FLAGS".to_string(),
-        "MAP<retries: INT = 2, ratio: FLOAT = 2.5>".to_string(),
-    );
+    try_build_test_tables(
+        &mut second,
+        HashMap::from([(
+            "FLAGS".to_string(),
+            "MAP<retries: INT = 2, ratio: FLOAT = 2.5>".to_string(),
+        )]),
+    )
+    .expect("test tables build");
     let two = second
         .resolve_tag("MAP<flags: FLAGS>")
         .expect("second scope resolves");
@@ -5566,45 +5587,43 @@ fn resolve_spelling_never_shares_across_alias_scopes() {
 }
 
 #[test]
-fn env_digest_overwrite_remove_restore_mirror_content() {
-    // Zobrist discipline: overwrites back the old hash out, removals
-    // back their insertion out, restores swap whole directories. A
-    // digest must equal a fresh state holding the same content, so
-    // identical environments always share cache entries.
+fn alias_directory_overwrite_remove_restore_mirror_content() {
+    // No shared cache stands behind resolution: every resolve builds
+    // fresh from the current directory, so overwrite, removal, and
+    // restore are plain map operations with no digest to mirror.
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
-    let empty = state.type_env.type_env_digest;
+    assert!(state.type_env.alias_target("A").is_none(), "starts absent");
     state.register_alias("A".to_string(), "MAP<n: INT>".to_string());
-    let one = state.type_env.type_env_digest;
-    assert_ne!(one, empty, "insertion changes the digest");
+    assert_eq!(
+        state.type_env.alias_target("A").as_deref(),
+        Some("MAP<n: INT>")
+    );
     state.register_alias("A".to_string(), "MAP<n: STRING>".to_string());
-    assert_ne!(
-        state.type_env.type_env_digest, one,
-        "overwrite changes the digest"
+    assert_eq!(
+        state.type_env.alias_target("A").as_deref(),
+        Some("MAP<n: STRING>")
     );
     state.register_alias("A".to_string(), "MAP<n: INT>".to_string());
     assert_eq!(
-        state.type_env.type_env_digest, one,
-        "overwrite-back restores the digest exactly"
+        state.type_env.alias_target("A").as_deref(),
+        Some("MAP<n: INT>")
     );
     state.remove_alias("A");
-    assert_eq!(
-        state.type_env.type_env_digest, empty,
-        "removal restores the empty digest exactly"
-    );
+    assert!(state.type_env.alias_target("A").is_none(), "removal clears");
     state.remove_alias("A");
-    assert_eq!(
-        state.type_env.type_env_digest, empty,
-        "removing an absent name folds nothing"
+    assert!(
+        state.type_env.alias_target("A").is_none(),
+        "absent removal is noop"
     );
 }
 
 #[test]
-fn env_digest_revert_never_serves_stale_tags() {
+fn alias_revert_never_serves_stale_tags() {
     // The revert collision: A=1, then A=2, then back to A=1 must
-    // resolve to INT content even though a STRING-only state shares
-    // the same digest. Under ghost digests the revert lands on the
-    // STRING-only digest and serves its tag.
+    // resolve to INT content. With no shared cache every resolve
+    // builds fresh from its own directory, so scopes can never
+    // serve each other's tags.
     fn inner_scalar(tag: &TypeTag) -> TypeTag {
         let TypeTag::ListOf(element) = tag else {
             panic!("expected LIST, got {tag:?}");
@@ -5626,10 +5645,11 @@ fn env_digest_revert_never_serves_stale_tags() {
     let fs = MockFs::new();
     let mut string_only = create_exec_state(fs);
     string_only.register_alias("A".to_string(), "MAP<n: STRING>".to_string());
-    assert_ne!(
-        reverting.type_env.type_env_digest, string_only.type_env.type_env_digest,
-        "reverted content must not share the STRING-only digest"
-    );
+    try_build_test_tables(
+        &mut reverting,
+        HashMap::from([("A".to_string(), "MAP<n: INT>".to_string())]),
+    )
+    .expect("test tables build");
     let tag = reverting
         .resolve_tag("LIST<A>")
         .expect("reverted scope resolves");
@@ -5637,6 +5657,11 @@ fn env_digest_revert_never_serves_stale_tags() {
         matches!(inner_scalar(&tag), TypeTag::Int),
         "reverted scope resolves its own INT content, got {tag:?}"
     );
+    try_build_test_tables(
+        &mut string_only,
+        HashMap::from([("A".to_string(), "MAP<n: STRING>".to_string())]),
+    )
+    .expect("test tables build");
     let tag = string_only
         .resolve_tag("LIST<A>")
         .expect("string scope resolves");
@@ -8672,7 +8697,6 @@ fn file_import_entry_file_parent_resolves() {
         MockProcessManager::default(),
         ExecIo::new(),
         Vec::new(),
-        Vec::new(),
         Some(entry),
     )
     .expect("entry-relative import runs");
@@ -8730,7 +8754,6 @@ fn file_import_nested_resolves_against_importer_not_entry() {
         MockProcessManager::default(),
         ExecIo::new(),
         Vec::new(),
-        Vec::new(),
         Some(entry),
     )
     .expect("nested import resolves against importer dir");
@@ -8762,7 +8785,6 @@ fn file_import_dotdot_escape_fails_before_any_step() {
         &steps,
         MockProcessManager::default(),
         ExecIo::new(),
-        Vec::new(),
         Vec::new(),
         Some(entry),
     )
@@ -8805,7 +8827,6 @@ fn file_import_outside_entry_resolves_against_workspace_root() {
         &steps,
         MockProcessManager::default(),
         ExecIo::new(),
-        Vec::new(),
         Vec::new(),
         Some(entry),
     )
@@ -8860,7 +8881,6 @@ fn file_import_outside_entry_prefers_sibling_lib() {
         MockProcessManager::default(),
         ExecIo::new(),
         Vec::new(),
-        Vec::new(),
         Some(entry),
     )
     .expect("outside entry prefers sibling lib");
@@ -8900,7 +8920,6 @@ fn file_import_outside_entry_type_harvest_prefers_sibling() {
         &steps,
         MockProcessManager::default(),
         ExecIo::new(),
-        Vec::new(),
         Vec::new(),
         Some(entry),
     )
@@ -10283,7 +10302,6 @@ fn file_import_harvest_unexported_fails_upfront() {
         &steps,
         MockProcessManager::default(),
         ExecIo::new(),
-        Vec::new(),
         Vec::new(),
         None,
     )
@@ -11955,7 +11973,6 @@ fn dry_run_validation_rejects_top_level_bad_let_without_running() {
             Box::new(fs),
             &steps,
             Vec::new(),
-            Vec::new(),
             None,
         )
         .map_err(anyhow::Error::from)
@@ -12973,10 +12990,10 @@ fn guarded_let_member_into_union_joins() {
 #[test]
 fn host_harvest_cannot_lift_foreign_owned_type() {
     // Ownership: a bare host harvest naming `HOST_A` resolves
-    // builtins, `HOST_A`-owned types, and empty-module (global)
-    // registrations, but never a type owned by `HOST_B`.
-    // `host_owned_tag_free` is the single owner both qualified reads
-    // and harvest roots run.
+    // builtins and `HOST_A`-owned types only, never a type owned by
+    // `HOST_B`. Globals live in the `STD` partition, served under
+    // `STD` alone. `host_owned_tag_free` is the single owner both
+    // qualified reads and harvest roots run.
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
     let fields: std::sync::Arc<[oxdock_parser::Field]> =
@@ -12988,20 +13005,21 @@ fn host_harvest_cannot_lift_foreign_owned_type() {
             default: None,
             alias: None,
         }]);
-    state.type_env.record_schemas.insert(
-        "BTYPE".to_string(),
-        super::state::RecordSchemaEntry {
-            fields: fields.clone(),
-            module: "HOST_B".to_string(),
-        },
-    );
-    state.type_env.record_schemas.insert(
-        "GTYPE".to_string(),
-        super::state::RecordSchemaEntry {
-            fields: fields.clone(),
-            module: String::new(),
-        },
-    );
+    state
+        .type_env
+        .host_modules
+        .entry("HOST_B".to_string())
+        .or_default()
+        .types
+        .insert(
+            "BTYPE".to_string(),
+            super::state::RegisteredType {
+                tag: TypeTag::Record(fields.clone()),
+            },
+        );
+    state
+        .type_env
+        .insert_host_type("STD", "GTYPE", TypeTag::Record(fields.clone()));
     assert!(
         state
             .type_env
@@ -13020,8 +13038,12 @@ fn host_harvest_cannot_lift_foreign_owned_type() {
         state
             .type_env
             .host_owned_tag_free("HOST_A", "GTYPE")
-            .is_some(),
-        "empty-module GTYPE stays globally visible"
+            .is_none(),
+        "STD-partition GTYPE is invisible under HOST_A"
+    );
+    assert!(
+        state.type_env.host_owned_tag_free("STD", "GTYPE").is_some(),
+        "STD serves its own globals"
     );
     assert!(
         state

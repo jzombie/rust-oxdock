@@ -714,8 +714,8 @@ fn with_scope_aliases<P: ProcessManager, R>(
 /// the closure (no filesystem; expansion already loaded everything),
 /// EXPORT-gate each name, collision-checked loud like the runtime.
 /// Harvests are explicit global requests, so they merge globally;
-/// file-local defs never do. Host-module harvests validate globally
-/// and record nothing.
+/// file-local defs never do. Host-module harvests validate as
+/// module-owned (`MOD::X`) or globals and record nothing.
 fn merge_harvest<P: ProcessManager>(
     exec: &mut ExecState<P>,
     files: &[ClosureFile],
@@ -735,9 +735,8 @@ fn merge_harvest<P: ProcessManager>(
         super::import::resolve_static_top_level(entry_parent.as_ref(), dir, files, path, is_entry)
     else {
         if exec.module_table.modules.contains_key(path) {
-            for name in type_names {
-                exec.resolve_tag(name)
-                    .map_err(|err| check_diag::import_unknown_type(path, name, Some(err)))?;
+            if let Some(missing) = exec.type_env.missing_host_harvest(path, type_names) {
+                return Err(check_diag::import_unknown_type(path, &missing, None));
             }
             return Ok(());
         }
@@ -1491,70 +1490,7 @@ pub fn validate_script_types_counted<P: ProcessManager>(
 /// `'static` singletons, so pointer equality is the sound rule.
 /// Shared with the union resolve path for member deduplication.
 pub(super) fn tags_equal(left: &TypeTag, right: &TypeTag) -> bool {
-    // Different constructors never equate: one comparison up front,
-    // so below each variant lists once and a new variant fails to
-    // compile here until its rule is explicit. The `let-else`
-    // rejections are unreachable through the discriminant check;
-    // they stay loud (never panic) rather than assumed.
-    if std::mem::discriminant(left) != std::mem::discriminant(right) {
-        return false;
-    }
-    match left {
-        TypeTag::String
-        | TypeTag::Int
-        | TypeTag::Float
-        | TypeTag::Bool
-        | TypeTag::List
-        | TypeTag::Map
-        | TypeTag::Pipe
-        | TypeTag::Handle
-        | TypeTag::Void
-        | TypeTag::Duration
-        | TypeTag::Path
-        | TypeTag::Semaphore
-        | TypeTag::Permit
-        | TypeTag::Any => true,
-        TypeTag::Custom(a) => {
-            let TypeTag::Custom(b) = right else {
-                return false;
-            };
-            std::ptr::eq(*a, *b)
-        }
-        TypeTag::ListOf(a) => {
-            let TypeTag::ListOf(b) = right else {
-                return false;
-            };
-            tags_equal(a, b)
-        }
-        TypeTag::HandleOf(a) => {
-            let TypeTag::HandleOf(b) = right else {
-                return false;
-            };
-            tags_equal(a, b)
-        }
-        TypeTag::MapOf(a) => {
-            let TypeTag::MapOf(b) = right else {
-                return false;
-            };
-            tags_equal(a, b)
-        }
-        TypeTag::Record(a) => {
-            let TypeTag::Record(b) = right else {
-                return false;
-            };
-            std::sync::Arc::ptr_eq(a, b)
-        }
-        // Member sets compare order-free: construction deduplicates,
-        // so equal length plus full containment is set equality.
-        TypeTag::Union(_, a) => {
-            let TypeTag::Union(_, b) = right else {
-                return false;
-            };
-            a.len() == b.len()
-                && a.iter()
-                    .all(|member| b.iter().any(|other| tags_equal(member, other)))
-        }
-    }
+    super::typing::tags_equal(left, right)
 }
 
 /// Scalar pairs the runtime coercion admits by value. Single table
@@ -2071,6 +2007,21 @@ fn unit_imports(
                     alias: Some(alias),
                     ..
                 } => Some((path.clone(), alias.clone())),
+                StepKind::ImportFuncs {
+                    path,
+                    alias: None,
+                    func_names,
+                    type_names,
+                } if func_names.is_empty() && type_names.is_empty() => {
+                    // Bare module marker self-imports under its own name.
+                    Some((path.clone(), path.clone()))
+                }
+                StepKind::ImportFuncs {
+                    path: _,
+                    alias: None,
+                    func_names,
+                    type_names,
+                } if func_names.is_empty() && !type_names.is_empty() => None,
                 _ => None,
             }
         } else {
@@ -4840,12 +4791,26 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 self.record_walk_import(alias, path, step.guard.as_ref(), env);
                 Ok(live)
             }
-            StepKind::ImportFuncs { path, alias, .. } => {
+            StepKind::ImportFuncs {
+                path,
+                alias,
+                func_names,
+                type_names,
+            } => {
                 // Aliased harvests scope like file imports; bare
                 // harvests stay global (see `harvested`), untouched.
+                // Bare module markers (`IMPORT [TEST]`) self-record
+                // `TEST -> host TEST` so host-type gating sees them.
+                // Bare host harvests bind only via the harvested table,
+                // never via walk self-record.
                 self.check_step_args(&step.kind, env, scope, idx, depth)?;
                 if let Some(alias) = alias {
                     self.record_walk_import(alias, path, step.guard.as_ref(), env);
+                } else if func_names.is_empty()
+                    && type_names.is_empty()
+                    && self.exec.module_table.modules.contains_key(path)
+                {
+                    self.record_walk_import(path, path, step.guard.as_ref(), env);
                 }
                 Ok(live)
             }

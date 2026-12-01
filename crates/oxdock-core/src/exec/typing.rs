@@ -1,10 +1,11 @@
 //! Type-system integration for the executor.
 //!
-//! Name directories (which descriptor answers for `"TAG"`) live per
-//! execution state: one `HashMap` seeded with the startup descriptors,
-//! extended by the run's host descriptors. Words carry their own vtable,
-//! so lifecycle never consults any table; only name resolution (declaration
-//! checking, `TYPES()`, `TYPE_DESCRIBE`) reads the state map.
+//! Host types live per owning module (`host_modules`: `STD` plus every
+//! `HostModule`, one `RegisteredType` per `(module, name)`), never in a
+//! flat global map. Words carry their own vtable, so lifecycle never
+//! consults any table; only name resolution (declaration checking,
+//! `TYPES()`, `TYPE_DESCRIBE`) reads the per-module tables plus the
+//! per-unit frozen tables built for the closure.
 
 pub use oxdock_parser::{
     Field, HANDLE_TYPE_NAME, LIST_TAG, LIST_TYPE_NAME, MAP_TAG, MAP_TYPE_NAME, OxDockType,
@@ -19,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use oxdock_diagnostics::DiagnosticResult;
 use oxdock_parser::{
     MAX_GENERIC_DEPTH, MODULE_SEPARATOR, Spelled, SpelledField, Step, StepKind,
-    canonicalize_spelling, intern_rendered, lookup_rendered, parse_spelling, render_structural,
+    canonicalize_spelling, parse_spelling, qualify, render_structural,
 };
 use oxdock_process::ProcessManager;
 
@@ -81,34 +82,96 @@ pub fn check_options(
     Ok(())
 }
 
-/// Pure entry hash for the environment digest: the namespace byte
-/// names the collection (`b'a'` aliases, `b's'` schemas, `b't'`
-/// custom types), never the action. Set and removal of the same
-/// entry hash identically, so removal backs the insertion out
-/// exactly and the digest always mirrors current content.
-fn hash_env_entry(namespace: u8, name: &str, value: &str) -> u64 {
-    use std::hash::{DefaultHasher, Hasher};
-    let mut hasher = DefaultHasher::new();
-    hasher.write_u8(namespace);
-    hasher.write(name.as_bytes());
-    hasher.write(value.as_bytes());
-    hasher.finish()
+/// Single owner for tag identity: `Custom` compares descriptor
+/// identity (pointer), never the erased bare `desc.name` string, so
+/// `TEST::TAG` and `OTHER::TAG` with distinct descriptors never
+/// collapse. Records compare via [`record_fields_equal`]; all other
+/// tags compare structurally. Every same-shape collapse across
+/// imports runs here instead of restating `render_structural`.
+pub(crate) fn tags_equal(a: &TypeTag, b: &TypeTag) -> bool {
+    if std::mem::discriminant(a) != std::mem::discriminant(b) {
+        return false;
+    }
+    match (a, b) {
+        (TypeTag::Custom(x), TypeTag::Custom(y)) => std::ptr::eq(*x, *y),
+        (TypeTag::Record(f1), TypeTag::Record(f2)) => record_fields_equal(f1, f2),
+        (TypeTag::ListOf(x), TypeTag::ListOf(y))
+        | (TypeTag::MapOf(x), TypeTag::MapOf(y))
+        | (TypeTag::HandleOf(x), TypeTag::HandleOf(y)) => tags_equal(x, y),
+        (TypeTag::Union(_, xs), TypeTag::Union(_, ys)) => {
+            xs.len() == ys.len()
+                && xs.iter().all(|x| ys.iter().any(|y| tags_equal(x, y)))
+                && ys.iter().all(|y| xs.iter().any(|x| tags_equal(x, y)))
+        }
+        (TypeTag::String, TypeTag::String)
+        | (TypeTag::Int, TypeTag::Int)
+        | (TypeTag::Float, TypeTag::Float)
+        | (TypeTag::Bool, TypeTag::Bool)
+        | (TypeTag::List, TypeTag::List)
+        | (TypeTag::Map, TypeTag::Map)
+        | (TypeTag::Pipe, TypeTag::Pipe)
+        | (TypeTag::Handle, TypeTag::Handle)
+        | (TypeTag::Void, TypeTag::Void)
+        | (TypeTag::Duration, TypeTag::Duration)
+        | (TypeTag::Path, TypeTag::Path)
+        | (TypeTag::Semaphore, TypeTag::Semaphore)
+        | (TypeTag::Permit, TypeTag::Permit)
+        | (TypeTag::Any, TypeTag::Any) => true,
+        // Discriminant guard makes cross-variant unreachable; fail closed.
+        _ => false,
+    }
 }
 
-/// Fresh name directory seeded with the startup descriptors.
-pub(super) fn startup_type_map() -> HashMap<String, super::state::HostTypeEntry> {
-    startup_descriptors()
-        .into_iter()
-        .map(|(name, descriptor)| {
-            (
-                name.to_string(),
-                super::state::HostTypeEntry {
-                    descriptor,
-                    module: String::new(),
-                },
-            )
+/// Single owner for record-schema shape equality: exact field
+/// identity (name, type, optionality, default, alias). Field types
+/// compare via [`tags_equal`] so nested customs keep descriptor
+/// identity instead of collapsing on bare names. Every
+/// registration path runs here instead of restating field scans,
+/// so same-module conflicting shapes can never silently merge.
+pub(crate) fn record_fields_equal(
+    live: &std::sync::Arc<[Field]>,
+    next: &std::sync::Arc<[Field]>,
+) -> bool {
+    live.len() == next.len()
+        && live.iter().zip(next.iter()).all(|(a, b)| {
+            a.name == b.name
+                && tags_equal(&a.ty, &b.ty)
+                && a.optional == b.optional
+                && a.default == b.default
+                && a.alias == b.alias
         })
-        .collect()
+}
+
+/// Validate one host type or schema name at registration: non-empty,
+/// no `::`, not a builtin primitive or container keyword. Single
+/// owner so staging and runtime reject the same spellings.
+pub(crate) fn check_host_type_name(module: &str, name: &str, kind: &str) -> Result<(), String> {
+    if module.is_empty() {
+        return Err(format!("{kind} module name must be non-empty"));
+    }
+    if module.contains(MODULE_SEPARATOR) {
+        return Err(format!(
+            "{kind} module name `{module}` must not contain `{MODULE_SEPARATOR}`"
+        ));
+    }
+    if name.is_empty() {
+        return Err(format!("{kind} name must be non-empty"));
+    }
+    if name.contains(MODULE_SEPARATOR) {
+        return Err(format!(
+            "{kind} name `{name}` must not contain `{MODULE_SEPARATOR}`"
+        ));
+    }
+    if TypeTag::builtin(name).is_some() {
+        return Err(format!("{kind} name `{name}` shadows a builtin type"));
+    }
+    Ok(())
+}
+
+/// Fresh startup descriptors for the `STD` module seed.
+/// Single owner so `TypeSnapshot::new` cannot drift.
+pub(super) fn startup_type_map() -> Vec<(&'static str, &'static TypeDescriptor)> {
+    startup_descriptors().into_iter().collect()
 }
 
 /// Type exports per file key from live modules: shared helper so
@@ -136,71 +199,47 @@ struct TargetScope<'a> {
 }
 
 impl TypeSnapshot {
-    /// Register a host-defined type descriptor (usually `T::descriptor()`
-    /// for a `#[oxdock_type]` payload). Makes the name visible to `TYPES()`
-    /// and valid for `LET $x: NAME` declarations carrying same-named
-    /// payloads. Re-registering a name returns silently when the descriptor
-    /// is identical; a different descriptor under a live name panics
-    /// instead of aliasing two layouts.
-    pub fn register_type(&mut self, descriptor: &'static TypeDescriptor) {
-        if let Some(live) = self.types.get(descriptor.name) {
-            if !std::ptr::eq(live.descriptor, descriptor) {
-                panic!(
-                    "type name `{}` already registered for a different descriptor",
-                    descriptor.name
-                );
+    /// Single gatekeeper for host type/schema registration.
+    /// `(module, name)` keys one `RegisteredType`; a live entry with a
+    /// non-identical tag panics, identical re-registration is idempotent.
+    /// Identifier invariants (`check_host_type_name`) run here, so
+    /// staging and runtime cannot disagree.
+    pub(crate) fn insert_host_type(&mut self, module: &str, name: &str, tag: TypeTag) {
+        if let Err(msg) = check_host_type_name(module, name, "type") {
+            panic!("{msg}");
+        }
+        let owned = self.host_modules.entry(module.to_string()).or_default();
+        if let Some(live) = owned.types.get(name) {
+            if !tags_equal(&live.tag, &tag) {
+                panic!("type name `{module}::{name}` already registered with different shape");
             }
             return;
         }
-        self.types.insert(
-            descriptor.name.to_string(),
-            super::state::HostTypeEntry {
-                descriptor,
-                module: String::new(),
-            },
-        );
-        self.type_env_digest ^= hash_env_entry(b't', descriptor.name, descriptor.name);
+        owned
+            .types
+            .insert(name.to_string(), super::state::RegisteredType { tag });
     }
 
-    /// True when `name` names a registered type (startup or host).
-    pub fn is_known_type(&self, name: &str) -> bool {
-        self.types.contains_key(name)
-    }
-
-    /// Register a named record schema for shaped MAP bindings (usually
-    /// alongside the module that produces them). Makes the name valid
-    /// for `LET $x: NAME` declarations carrying conforming maps. A
-    /// different field table under a live name panics instead of
-    /// aliasing two shapes.
-    pub fn register_record_schema(&mut self, name: &'static str, fields: std::sync::Arc<[Field]>) {
-        if let Some(live) = self.record_schemas.get(name) {
-            if live.fields.len() != fields.len()
-                || live
-                    .fields
-                    .iter()
-                    .zip(fields.iter())
-                    .any(|(a, b)| a.name != b.name)
-            {
-                panic!("record schema `{name}` already registered with different fields");
-            }
-            return;
-        }
-        let rendered = render_structural(&TypeTag::Record(fields.clone()));
-        self.record_schemas.insert(
-            name.to_string(),
-            super::state::RecordSchemaEntry {
-                fields,
-                module: String::new(),
-            },
-        );
-        self.type_env_digest ^= hash_env_entry(b's', name, &rendered);
-    }
-
-    /// Every registered schema name, sorted. Backs discovery listings.
+    /// Every registered schema name: STD record shapes only, so
+    /// unknown-type errors never teach a `MODULE::` prefix. Scoped
+    /// listings (`TYPES()`) show bare for imports.
     pub fn schema_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.record_schemas.keys().cloned().collect();
-        names.sort();
-        names
+        let mut bare: Vec<String> = self
+            .host_modules
+            .get(crate::STD_MODULE_NAME)
+            .map(|owned| {
+                owned
+                    .types
+                    .iter()
+                    .filter_map(|(name, entry)| match &entry.tag {
+                        TypeTag::Record(_) => Some(name.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        bare.sort();
+        bare
     }
 
     /// Every script alias name, sorted. Backs discovery listings
@@ -222,7 +261,7 @@ impl TypeSnapshot {
     /// the schema directory, script aliases through the alias directory,
     /// generic spellings (`LIST<MAP>`, `MAP<name: STRING>`) rendered
     /// structurally, and unions (`STRING|PIPE`, including inside
-    /// generics) with one interned entry per distinct spelling.
+    /// generics) rendered structurally per call.
     /// Anything else bails listing every known type, schema, and alias.
     /// Single choke for every `LET`/`FUNC` declaration. Signature is
     /// stable: alias cycles and shared depth accounting thread
@@ -246,68 +285,112 @@ impl TypeSnapshot {
             exports,
         };
         if canonical.contains('<') || canonical.contains('|') {
-            return self.resolve_spelling_with_targets(&scope, &canonical, &mut Vec::new(), 0);
+            return self.resolve_spelling_with_targets(&scope, &canonical, 0);
         }
-        self.resolve_named_with_targets(&scope, &canonical, &mut Vec::new(), 0)
+        self.resolve_named_with_targets(&scope, &canonical, 0)
     }
 
-    /// Host-owned tag for `HM::T`: builtins always, plus the named
-    /// custom or schema when its entry module matches `host` or is
-    /// empty. Empty module means global registration (`register_type`,
-    /// startup descriptors): globally visible, so any host alias may
-    /// serve it. A non-empty foreign module never leaks across hosts.
-    /// Ownership lives on the descriptor entry, never a side map.
-    /// Single owner for host-module attribution: qualified reads and
-    /// harvest roots both run here.
+    /// Partitioned module-owned tag for `HOST` + bare `NAME`:
+    /// reads `host_modules[HOST]` only. Builtins answer here too so
+    /// harvest roots share one owner. Single owner for
+    /// module-partition reads.
+    pub(super) fn host_module_tag(&self, host: &str, name: &str) -> Option<TypeTag> {
+        if let Some(tag) = TypeTag::builtin(name) {
+            return Some(tag);
+        }
+        let owned = self.host_modules.get(host)?;
+        owned.types.get(name).map(|entry| entry.tag.clone())
+    }
+
+    /// Host-owned tag for `HM::T`: one owner, no global fallback.
+    /// Builtins plus the partitioned `host_modules[HM]` entry only.
+    /// Single owner for host-module attribution.
     pub(super) fn host_owned_tag_free(&self, host: &str, name: &str) -> Option<TypeTag> {
-        if let Some(tag) = TypeTag::builtin(name) {
-            return Some(tag);
-        }
-        if let Some(entry) = self.types.get(name) {
-            if entry.module == host || entry.module.is_empty() {
-                return Some(TypeTag::Custom(entry.descriptor));
-            }
-            return None;
-        }
-        if let Some(entry) = self.record_schemas.get(name) {
-            if entry.module == host || entry.module.is_empty() {
-                return Some(TypeTag::Record(entry.fields.clone()));
-            }
-            return None;
-        }
-        None
+        self.host_module_tag(host, name)
     }
 
-    /// Bare global lookup: builtins, host customs, record schemas.
-    /// Single owner for this prefix so scoped and legacy paths plus
-    /// the clean resolver never restate it. Returns the raw tag;
-    /// callers run `check_tag_known` for records.
+    /// Imported host modules for one unit: every `host` branch in its
+    /// live `AliasTargets` (self-imports `TEST -> host TEST` from
+    /// `IMPORT [TEST]` plus `IMPORT [TYPE X FROM "TEST"]` harvest
+    /// aliases). Sorted, deduped. Single owner so frozen and clean
+    /// resolvers collect the same set.
+    pub(super) fn imported_host_modules(alias_targets: &AliasTargets) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (alias, targets) in alias_targets {
+            for target in targets {
+                if let Some(host) = &target.host
+                    && alias == host
+                    && !out.iter().any(|m| m == host)
+                {
+                    out.push(host.clone());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Bare `NAME` across one unit's imported host modules: 0 matches
+    /// unknown, 1 returns, same-shape collapses, distinct shapes are
+    /// ambiguous naming every `MOD::NAME` holder. Never first-winner:
+    /// registration order must not pick the answer. Globals (builtins
+    /// plus `entry.module.is_empty()`) answer underneath imports.
+    fn bare_across_imports(
+        &self,
+        alias_targets: &AliasTargets,
+        name: &str,
+    ) -> Option<DiagnosticResult<TypeTag>> {
+        let modules = Self::imported_host_modules(alias_targets);
+        if modules.is_empty() {
+            return None;
+        }
+        let mut matches: Vec<(String, TypeTag)> = Vec::new();
+        for module in &modules {
+            if let Some(tag) = self.host_module_tag(module, name) {
+                // Builtins are global, not per-module matches.
+                if TypeTag::builtin(name).is_some() {
+                    return Some(Ok(tag));
+                }
+                matches.push((module.clone(), tag));
+            }
+        }
+        if matches.is_empty() {
+            return None;
+        }
+        if matches.iter().all(|(_, t)| tags_equal(t, &matches[0].1)) {
+            return Some(Ok(matches.into_iter().next().expect("nonempty checked").1));
+        }
+        let mut holders: Vec<String> = matches.iter().map(|(m, _)| qualify(m, name)).collect();
+        holders.sort();
+        let existing = holders.first().cloned().unwrap_or_default();
+        let target = holders[1..].join(", ");
+        Some(Err(typing_diag::typing_harvest_collision(
+            name, &existing, &target,
+        )))
+    }
+
+    /// Bare builtin lookup: builtins only. No global fallback:
+    /// every non-builtin needs an import. Single owner so the scoped
+    /// frozen path and the clean resolver never restate it.
     fn bare_builtin_host_schema(&self, name: &str) -> Option<TypeTag> {
-        if let Some(tag) = TypeTag::builtin(name) {
-            return Some(tag);
-        }
-        if let Some(entry) = self.types.get(name) {
-            return Some(TypeTag::Custom(entry.descriptor));
-        }
-        if let Some(entry) = self.record_schemas.get(name) {
-            return Some(TypeTag::Record(entry.fields.clone()));
-        }
-        None
+        TypeTag::builtin(name)
     }
 
     /// Qualified `ALIAS::BASE` through the active `AliasTargets`:
-    /// every target exporting `BASE` contributes its tag plus guard;
-    /// 0 matches unknown, 1 returns, same-shape collapses, distinct
-    /// shapes are ambiguous regardless of guards: types never degrade
-    /// to `Any`, so platform-conditional branches must agree on shape.
+    /// file targets bind first, so an unimported host module can never
+    /// hijack an explicit file alias. Host branches resolve only when
+    /// `ALIAS` names an imported host module; unimported hosts stay
+    /// invisible under both bare and qualified spellings. 0 matches
+    /// unknown, 1 returns, same-shape collapses, distinct shapes are
+    /// ambiguous regardless of guards: types never degrade to `Any`.
     fn resolve_qualified_frozen(
         &self,
         scope: &TargetScope<'_>,
         alias: &str,
         base: &str,
     ) -> DiagnosticResult<TypeTag> {
-        let Some(entries) = scope.alias_targets.get(alias) else {
-            return Err(typing_diag::typing_unknown(
+        let unknown = || {
+            typing_diag::typing_unknown(
                 &format!(
                     "{}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}",
                     scope.unit
@@ -315,79 +398,81 @@ impl TypeSnapshot {
                 &self.type_names(),
                 &self.schema_names(),
                 &self.alias_names(),
-            ));
+            )
         };
-        let mut matches: Vec<(TypeTag, Option<oxdock_parser::GuardExpr>)> = Vec::new();
-        for target in entries {
-            if let Some(fkey) = &target.file {
-                let is_exported = scope
-                    .exports
-                    .get(fkey)
-                    .is_some_and(|v| v.iter().any(|e| e == base));
-                if !is_exported {
-                    continue;
-                }
-                if let Some(tag) = self
-                    .type_registry
-                    .units
-                    .get(fkey)
-                    .and_then(|m| m.get(base))
-                    .cloned()
+        // Qualified builtins never resolve: `MOD::STRING` fails closed
+        // even when `MOD` is imported. Bare builtins stay global via
+        // `bare_builtin_host_schema`; hosts cannot shadow them.
+        if TypeTag::builtin(base).is_some() {
+            return Err(unknown());
+        }
+        if let Some(entries) = scope.alias_targets.get(alias) {
+            let mut matches: Vec<(TypeTag, Option<oxdock_parser::GuardExpr>)> = Vec::new();
+            let mut saw_file = false;
+            for target in entries {
+                if let Some(fkey) = &target.file {
+                    saw_file = true;
+                    let is_exported = scope
+                        .exports
+                        .get(fkey)
+                        .is_some_and(|v| v.iter().any(|e| e == base));
+                    if !is_exported {
+                        continue;
+                    }
+                    if let Some(tag) = self
+                        .type_registry
+                        .units
+                        .get(fkey)
+                        .and_then(|m| m.get(base))
+                        .cloned()
+                    {
+                        matches.push((tag, target.guard.clone()));
+                        continue;
+                    }
+                    // Exported but absent from the unit table: a broken
+                    // export with no local definition. Fail closed.
+                    return Err(unknown());
+                } else if let Some(host) = &target.host
+                    && let Some(tag) = self.host_owned_tag_free(host, base)
                 {
                     matches.push((tag, target.guard.clone()));
-                    continue;
                 }
-                // Exported but absent from the unit table: a broken
-                // export with no local definition. The parser gates
-                // `EXPORT TYPE` on a local `TYPE`, so no re-export path
-                // exists here; fail closed instead of consulting another
-                // unit's harvests.
-                return Err(typing_diag::typing_unknown(
-                    &format!(
-                        "{}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}",
-                        scope.unit
-                    ),
-                    &self.type_names(),
-                    &self.schema_names(),
-                    &self.alias_names(),
-                ));
-            } else if let Some(host) = &target.host
-                && let Some(tag) = self.host_owned_tag_free(host, base)
-            {
-                matches.push((tag, target.guard.clone()));
             }
+            // File-bound aliases resolve strictly through file targets:
+            // host branches never mix into a file alias.
+            if saw_file {
+                if matches.is_empty() {
+                    return Err(unknown());
+                }
+                if matches.iter().all(|(t, _)| tags_equal(t, &matches[0].0)) {
+                    return Ok(matches.into_iter().next().expect("nonempty checked").0);
+                }
+                return Err(typing_diag::typing_ambiguous(alias, base));
+            }
+            if !matches.is_empty() {
+                if matches.iter().all(|(t, _)| tags_equal(t, &matches[0].0)) {
+                    return Ok(matches.into_iter().next().expect("nonempty checked").0);
+                }
+                return Err(typing_diag::typing_ambiguous(alias, base));
+            }
+            return Err(unknown());
         }
-        if matches.is_empty() {
-            return Err(typing_diag::typing_unknown(
-                &format!(
-                    "{}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}",
-                    scope.unit
-                ),
-                &self.type_names(),
-                &self.schema_names(),
-                &self.alias_names(),
-            ));
-        }
-        let first = render_structural(&matches[0].0);
-        if matches.iter().all(|(t, _)| render_structural(t) == first) {
-            return Ok(matches.into_iter().next().expect("nonempty checked").0);
-        }
-        // Distinct shapes never degrade to `Any`: no escape hatch for
-        // types. Guards decide which branch runs, never what the name
-        // means, so disjoint distinct shapes fail exactly like
-        // overlapping ones.
-        Err(typing_diag::typing_ambiguous(alias, base))
+        // No alias binding: unimported hosts stay invisible. Fail
+        // closed instead of falling back to a global host map.
+        Err(unknown())
     }
 
     /// Resolve one bare name through the frozen registry: unit table,
-    /// that unit's harvested imports, builtins and global host types.
-    /// When no table covers the unit (direct API without a closure),
-    /// falls back to the legacy global alias directory.
+    /// that unit's harvested imports, imported host modules (never
+    /// first-winner: distinct shapes across imports are ambiguous),
+    /// then builtins. One rule for every unit, table or not: host
+    /// shapes need an import and file aliases live per unit, so a
+    /// unit without a table fails closed exactly like one with it.
+    /// Direct-API callers build tables like every other path.
     fn resolve_bare_frozen(
         &self,
         scope: &TargetScope<'_>,
         name: &str,
-        resolving: &mut Vec<String>,
         depth: usize,
     ) -> DiagnosticResult<TypeTag> {
         if depth > MAX_GENERIC_DEPTH {
@@ -412,38 +497,22 @@ impl TypeSnapshot {
         {
             return Ok(tag);
         }
-        if self.type_registry.units.contains_key(scope.unit) {
-            if let Some(tag) = self.bare_builtin_host_schema(name) {
-                if matches!(tag, TypeTag::Record(_)) {
-                    self.check_tag_known(DECLARATION_SITE, &tag, false)?;
-                }
-                return Ok(tag);
-            }
-            // Tables built: file-private aliases stay per unit, never
-            // global. Qualified handled by caller; bare misses here.
-            return Err(typing_diag::typing_unknown(
-                name,
-                &self.type_names(),
-                &self.schema_names(),
-                &self.alias_names(),
-            ));
-        }
-        // No table: legacy single-file path with global aliases.
-        if let Some(tag) = self.bare_builtin_host_schema(name) {
+        if let Some(outcome) = self.bare_across_imports(scope.alias_targets, name) {
+            let tag = outcome?;
             if matches!(tag, TypeTag::Record(_)) {
                 self.check_tag_known(DECLARATION_SITE, &tag, false)?;
             }
             return Ok(tag);
         }
-        if let Some(target) = self.type_aliases.get(name).cloned() {
-            if resolving.iter().any(|s| s.as_str() == name) {
-                resolving.push(name.to_string());
-                return Err(typing_diag::alias_cycle(resolving));
+        // Builtins stay global; everything else needed a table, a
+        // harvest, or an import above. Bare misses fail closed here
+        // for table-less units exactly as for table-covered ones.
+        // Qualified spellings are handled by the caller, never here.
+        if let Some(tag) = self.bare_builtin_host_schema(name) {
+            if matches!(tag, TypeTag::Record(_)) {
+                self.check_tag_known(DECLARATION_SITE, &tag, false)?;
             }
-            resolving.push(name.to_string());
-            let out = self.resolve_spelling_with_targets(scope, &target, resolving, depth + 1);
-            resolving.pop();
-            return out;
+            return Ok(tag);
         }
         Err(typing_diag::typing_unknown(
             name,
@@ -461,7 +530,6 @@ impl TypeSnapshot {
         &self,
         scope: &TargetScope<'_>,
         name: &str,
-        resolving: &mut Vec<String>,
         depth: usize,
     ) -> DiagnosticResult<TypeTag> {
         if depth > MAX_GENERIC_DEPTH {
@@ -472,70 +540,37 @@ impl TypeSnapshot {
             check_bare_payload(base)?;
             return self.resolve_qualified_frozen(scope, alias, base);
         }
-        self.resolve_bare_frozen(scope, name, resolving, depth)
+        self.resolve_bare_frozen(scope, name, depth)
     }
 
     /// Resolve one canonical spelling that may carry `<...>` args.
-    /// Frozen units never touch the process-global intern table:
-    /// that table keys on spelling plus run digest only, so one
-    /// unit's `LIST<INNER>` would poison another unit (or another
-    /// function-local `IMPORT` frame) sharing the spelling. Scoped
-    /// resolution builds fresh tags per call instead; the legacy
-    /// single-file path (empty registry) keeps interning.
+    /// One scoped path for every unit: parse the spelling, then build
+    /// a fresh tag per call. No process-global intern table: a cache
+    /// keyed on spelling alone would let one unit's `LIST<INNER>`
+    /// poison another unit (or another function-local `IMPORT` frame)
+    /// sharing the spelling.
     fn resolve_spelling_with_targets(
         &self,
         scope: &TargetScope<'_>,
         canonical: &str,
-        resolving: &mut Vec<String>,
         depth: usize,
     ) -> DiagnosticResult<TypeTag> {
-        if !self.type_registry.units.is_empty() {
-            let spelled = parse_spelling(canonical)?;
-            return self.build_rendered_with_targets(scope, &spelled, resolving, depth);
-        }
-        let key = format!("{}\x1f{:016x}", canonical, self.type_env_digest);
-        if let Some(hit) = lookup_rendered(&key) {
-            return Ok(hit);
-        }
         let spelled = parse_spelling(canonical)?;
-        let tag = self.build_rendered_with_targets(scope, &spelled, resolving, depth)?;
-        Ok(intern_rendered(key, tag))
+        self.build_rendered_with_targets(scope, &spelled, depth)
     }
 
-    /// Record one alias binding, folding it into the digest. An
-    /// overwrite backs the old target out before mixing the new one
-    /// in, so the digest always mirrors current content; identical
-    /// re-registration folds nothing, so re-importing the same file
-    /// shares cache entries instead of forking them.
+    /// Record one alias binding.
     pub(super) fn register_alias(&mut self, name: String, target: String) {
-        if let Some(old) = self.type_aliases.insert(name.clone(), target.clone()) {
-            if old == target {
-                return;
-            }
-            self.type_env_digest ^= hash_env_entry(b'a', &name, &old);
-        }
-        self.type_env_digest ^= hash_env_entry(b'a', &name, &target);
+        self.type_aliases.insert(name, target);
     }
 
-    /// Drop one alias binding, backing its hash out of the digest.
-    /// Absent names change nothing and fold nothing.
+    /// Drop one alias binding. Absent names change nothing.
     pub(super) fn remove_alias(&mut self, name: &str) {
-        if let Some(old) = self.type_aliases.remove(name) {
-            self.type_env_digest ^= hash_env_entry(b'a', name, &old);
-        }
+        self.type_aliases.remove(name);
     }
 
-    /// Replace the whole alias directory (save/restore paths). Backs
-    /// the entire current directory out and mixes the entire next
-    /// one in: swaps are bounded and infrequent next to lookups, and
-    /// the digest stays an exact mirror of content either way.
+    /// Replace the whole alias directory (save/restore paths).
     pub(super) fn restore_aliases(&mut self, next: HashMap<String, String>) {
-        for (name, target) in &self.type_aliases {
-            self.type_env_digest ^= hash_env_entry(b'a', name, target);
-        }
-        for (name, target) in &next {
-            self.type_env_digest ^= hash_env_entry(b'a', name, target);
-        }
         self.type_aliases = next;
     }
 
@@ -544,7 +579,6 @@ impl TypeSnapshot {
         &self,
         scope: &TargetScope<'_>,
         spelled: &Spelled,
-        resolving: &mut Vec<String>,
         depth: usize,
     ) -> DiagnosticResult<TypeTag> {
         if depth > MAX_GENERIC_DEPTH {
@@ -554,15 +588,14 @@ impl TypeSnapshot {
             ));
         }
         match spelled {
-            Spelled::Named(name) => self.resolve_named_with_targets(scope, name, resolving, depth),
+            Spelled::Named(name) => self.resolve_named_with_targets(scope, name, depth),
             Spelled::Generic { name, args } => {
-                self.build_generic_with_targets(scope, name, args, resolving, depth)
+                self.build_generic_with_targets(scope, name, args, depth)
             }
             Spelled::Union(members) => {
                 let mut resolved = Vec::with_capacity(members.len());
                 for member in members {
-                    resolved
-                        .push(self.build_rendered_with_targets(scope, member, resolving, depth)?);
+                    resolved.push(self.build_rendered_with_targets(scope, member, depth)?);
                 }
                 Ok(finish_union(resolved)?)
             }
@@ -576,7 +609,6 @@ impl TypeSnapshot {
         scope: &TargetScope<'_>,
         name: &str,
         args: &[SpelledField],
-        resolving: &mut Vec<String>,
         depth: usize,
     ) -> DiagnosticResult<TypeTag> {
         // Qualified `ALIAS::BASE` heads never build builtins and never
@@ -595,11 +627,11 @@ impl TypeSnapshot {
                     &self.alias_names(),
                 ));
             }
-            self.resolve_named_with_targets(scope, name, resolving, depth)?;
+            self.resolve_named_with_targets(scope, name, depth)?;
             return Err(typing_diag::typing_no_args(name));
         }
         if name != LIST_TYPE_NAME && name != MAP_TYPE_NAME && name != HANDLE_TYPE_NAME {
-            self.resolve_named_with_targets(scope, name, resolving, depth)?;
+            self.resolve_named_with_targets(scope, name, depth)?;
             return Err(typing_diag::typing_no_args(name));
         }
         if name == HANDLE_TYPE_NAME {
@@ -613,7 +645,7 @@ impl TypeSnapshot {
             else {
                 return Err(typing_diag::typing_handle_arity());
             };
-            let payload = self.build_rendered_with_targets(scope, payload, resolving, depth + 1)?;
+            let payload = self.build_rendered_with_targets(scope, payload, depth + 1)?;
             return Ok(TypeTag::HandleOf(std::sync::Arc::new(payload)));
         }
         if name == LIST_TYPE_NAME {
@@ -627,7 +659,7 @@ impl TypeSnapshot {
             else {
                 return Err(typing_diag::typing_list_arity());
             };
-            let element = self.build_rendered_with_targets(scope, element, resolving, depth + 1)?;
+            let element = self.build_rendered_with_targets(scope, element, depth + 1)?;
             return Ok(TypeTag::ListOf(std::sync::Arc::new(element)));
         }
         if name == MAP_TYPE_NAME
@@ -643,7 +675,7 @@ impl TypeSnapshot {
             // `MAP<STRING>`, `MAP<ANY>`) is the unknown-key map with
             // that value type. Named `name: TYPE` fields still build
             // records below; plain `MAP` never resolves.
-            let value_tag = self.build_rendered_with_targets(scope, inner, resolving, depth + 1)?;
+            let value_tag = self.build_rendered_with_targets(scope, inner, depth + 1)?;
             return Ok(TypeTag::MapOf(std::sync::Arc::new(value_tag)));
         }
         let mut fields = Vec::with_capacity(args.len());
@@ -651,7 +683,7 @@ impl TypeSnapshot {
             let Some(field_name) = arg.name.as_ref() else {
                 return Err(typing_diag::typing_map_bare(name));
             };
-            let ty = self.build_rendered_with_targets(scope, &arg.ty, resolving, depth + 1)?;
+            let ty = self.build_rendered_with_targets(scope, &arg.ty, depth + 1)?;
             let default = match &arg.default {
                 None => None,
                 Some(lit) => {
@@ -772,11 +804,12 @@ pub fn collect_type_aliases(
         if TypeTag::builtin(name).is_some() {
             return Err(typing_diag::alias_builtin_collision(name));
         }
-        if type_env.types.contains_key(name) {
+        // Script aliases collide with STD host types only: module-owned
+        // types need an import and never block a bare alias.
+        if let Some(std_types) = type_env.host_modules.get(crate::STD_MODULE_NAME)
+            && std_types.types.contains_key(name)
+        {
             return Err(typing_diag::alias_host_collision(name));
-        }
-        if type_env.record_schemas.contains_key(name) {
-            return Err(typing_diag::alias_schema_collision(name));
         }
         if func_names.contains(name) {
             return Err(typing_diag::alias_func_collision(name));
@@ -816,6 +849,9 @@ struct CleanResolver<'a> {
 }
 
 impl<'a> CleanResolver<'a> {
+    /// Bare globals only (builtins plus `entry.module.is_empty()`
+    /// registrations): module-owned entries are qualified-only and
+    /// never answer here.
     fn builtin_or_host(&self, name: &str) -> Option<TypeTag> {
         // Bare LIST/MAP/HANDLE never resolve here: they need payloads.
         // Returning them would let `TYPE H = HANDLE` slip through the
@@ -843,11 +879,10 @@ impl<'a> CleanResolver<'a> {
     /// file harvests resolve in the defining file (recursing through
     /// further harvests with cycle detection). Host harvests resolve
     /// through the shared host-ownership rule, so `HOST_A` can never
-    /// lift a type owned by `HOST_B`, while empty-module (global)
-    /// registrations stay visible everywhere. Single owner for
-    /// harvest roots: the build pre-pass and the on-demand use-site
-    /// path both run here, so eager and lazy harvests cannot drift.
-    /// Anything unresolvable fails closed.
+    /// lift a type owned by `HOST_B`. Single owner for harvest roots:
+    /// the build pre-pass and the on-demand use-site path both run
+    /// here, so eager and lazy harvests cannot drift. Anything
+    /// unresolvable fails closed.
     fn harvest_tag(
         &mut self,
         defining: &Option<String>,
@@ -903,6 +938,9 @@ impl<'a> CleanResolver<'a> {
             chain.push(format!("{unit}{MODULE_SEPARATOR}{name}"));
             return Err(typing_diag::alias_cycle(&chain));
         }
+        if self.stack.len() > MAX_GENERIC_DEPTH {
+            return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
+        }
         if let Some(target) = self.raw_bare.get(unit).and_then(|m| m.get(name)).cloned() {
             self.stack.push((unit.to_string(), name.to_string()));
             let spelled = parse_spelling(&target)?;
@@ -933,6 +971,15 @@ impl<'a> CleanResolver<'a> {
         // declaration error so `TYPE H = HANDLE` names the rule
         // instead of falling through to `unknown type`.
         check_bare_payload(name)?;
+        // Imported host modules first (never first-winner: distinct
+        // shapes across imports are ambiguous), then builtins.
+        if let Some(targets) = self.targets.get(unit)
+            && let Some(outcome) = self.state.bare_across_imports(targets, name)
+        {
+            let tag = outcome?;
+            self.state.check_tag_known(DECLARATION_SITE, &tag, false)?;
+            return Ok(tag);
+        }
         if let Some(tag) = self.builtin_or_host(name) {
             // Bare host/builtins are global; collapsing across units is
             // intended (they are not file-private). Every composite
@@ -1084,24 +1131,31 @@ impl<'a> CleanResolver<'a> {
         alias: &str,
         base: &str,
     ) -> DiagnosticResult<TypeTag> {
-        let targets = self.targets.get(importer_unit);
-        let Some(entries) = targets.and_then(|m| m.get(alias)) else {
-            return Err(typing_diag::typing_unknown(
+        let unknown = || {
+            typing_diag::typing_unknown(
                 &format!("{importer_unit}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}"),
                 &self.state.type_names(),
                 &self.state.schema_names(),
                 &self.state.alias_names(),
-            ));
+            )
         };
-        // Collect every target exporting FOO: 0 matches unknown,
-        // 1 match returns, same-shape collapses, distinct shapes are
-        // ambiguous regardless of guards (no `Any` escape hatch for
-        // types). Every failure propagates: no poison, no silent
-        // skips, so broken exports fail the closure even when unused.
-        // Same-shape matches collapse regardless of guards.
+        if TypeTag::builtin(base).is_some() {
+            return Err(unknown());
+        }
+        let targets = self.targets.get(importer_unit);
+        let Some(entries) = targets.and_then(|m| m.get(alias)) else {
+            // No alias binding: unimported hosts stay invisible.
+            return Err(unknown());
+        };
+        // Collect every target exporting FOO: file targets bind
+        // first, so a file alias never falls through to a host
+        // module of the same name. Host branches resolve only when
+        // explicitly imported under this alias.
         let mut matches: Vec<(TypeTag, Option<oxdock_parser::GuardExpr>)> = Vec::new();
+        let mut saw_file = false;
         for target in entries {
             if let Some(fkey) = &target.file {
+                saw_file = true;
                 let exported = self.exports.get(fkey);
                 let is_exported = exported.is_some_and(|v| v.iter().any(|e| e == base));
                 if !is_exported {
@@ -1115,19 +1169,25 @@ impl<'a> CleanResolver<'a> {
                 matches.push((tag, target.guard.clone()));
             }
         }
+        if saw_file {
+            if matches.is_empty() {
+                return Err(unknown());
+            }
+            if matches
+                .iter()
+                .all(|(tag, _)| tags_equal(tag, &matches[0].0))
+            {
+                return Ok(matches.into_iter().next().expect("nonempty checked").0);
+            }
+            return Err(typing_diag::typing_ambiguous(alias, base));
+        }
         if matches.is_empty() {
-            return Err(typing_diag::typing_unknown(
-                &format!("{importer_unit}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}"),
-                &self.state.type_names(),
-                &self.state.schema_names(),
-                &self.state.alias_names(),
-            ));
+            return Err(unknown());
         }
         // Same shape everywhere: one tag regardless of guards.
-        let first_render = render_structural(&matches[0].0);
         if matches
             .iter()
-            .all(|(tag, _)| render_structural(tag) == first_render)
+            .all(|(tag, _)| tags_equal(tag, &matches[0].0))
         {
             return Ok(matches.into_iter().next().expect("nonempty checked").0);
         }
@@ -1238,7 +1298,13 @@ pub fn build_unit_tables(
         resolver.harvested.insert(key, tag);
     }
     for (unit, names) in raw_bare {
-        for name in names.keys() {
+        // Sorted for deterministic builds: HashMap order is random
+        // per process and the first failure wins, so chain heads
+        // (`A0`) resolve before their tails and depth budgets trip
+        // instead of being masked by leaf errors.
+        let mut ordered: Vec<&String> = names.keys().collect();
+        ordered.sort();
+        for name in ordered {
             // Every failure propagates: broken exports fail the closure
             // even when unused. No poison, no silent skips.
             let tag = resolver.resolve_bare(unit, name)?;
@@ -1292,7 +1358,20 @@ impl TypeSnapshot {
     fn check_tag_known(&self, what: &str, tag: &TypeTag, top_void: bool) -> DiagnosticResult<()> {
         match tag {
             TypeTag::Custom(descriptor) => {
-                if !self.types.contains_key(descriptor.name) {
+                // Identity against the unified table: a descriptor is
+                // known when any module holds its pointer. Never
+                // round-trips through bare `desc.name`.
+                let mut known = false;
+                for owned in self.host_modules.values() {
+                    if owned.types.values().any(|entry| match &entry.tag {
+                        TypeTag::Custom(live) => std::ptr::eq(*live, *descriptor),
+                        _ => false,
+                    }) {
+                        known = true;
+                        break;
+                    }
+                }
+                if !known {
                     return Err(typing_diag::typing_unregistered(
                         what,
                         descriptor.name,
@@ -1357,29 +1436,80 @@ impl TypeSnapshot {
         self.check_tag_known(what, tag, true)
     }
 
-    /// Resolve a descriptor by name, or `None` when unregistered.
+    /// Resolve a descriptor by qualified `MODULE::NAME`, or `None`.
+    /// Bare names never resolve here, except builtins: callers resolve
+    /// bare via imports first, then confirm identity via
+    /// `check_tag_known`. Builtins describe through the gated `STD`
+    /// entries so `TYPE_DESCRIBE("STRING")` keeps working.
     pub fn describe_type(&self, name: &str) -> Option<&'static TypeDescriptor> {
-        self.types.get(name).map(|e| e.descriptor)
+        if let Some((module, base)) = name.split_once(MODULE_SEPARATOR) {
+            if base.contains(MODULE_SEPARATOR) {
+                return None;
+            }
+            let owned = self.host_modules.get(module)?;
+            return match owned.types.get(base).map(|entry| entry.tag.clone())? {
+                TypeTag::Custom(descriptor) => Some(descriptor),
+                _ => None,
+            };
+        }
+        TypeTag::builtin(name)?;
+        match self
+            .host_modules
+            .get(crate::STD_MODULE_NAME)?
+            .types
+            .get(name)
+            .map(|entry| entry.tag.clone())?
+        {
+            TypeTag::Custom(descriptor) => Some(descriptor),
+            _ => None,
+        }
     }
 
-    /// Every registered type name: startup descriptors first, then hosts in
-    /// registration order, then script aliases.
+    /// Every registered type name: startup descriptors plus script
+    /// aliases. Module-owned types never list here. Scoped listings
+    /// (`TYPES()`) show bare for imports.
     pub fn type_names(&self) -> Vec<String> {
         let mut names: Vec<String> = startup_descriptors()
             .into_iter()
             .map(|(name, _)| name.to_string())
             .collect();
-        for name in self.types.keys() {
-            if !names.iter().any(|n| n == name) {
-                names.push(name.clone());
-            }
-        }
         for name in self.alias_names() {
             if !names.contains(&name) {
                 names.push(name);
             }
         }
         names
+    }
+
+    /// Direct qualified host tag for `MODULE::NAME` from the unified
+    /// per-module table. Single owner for the direct qualified read.
+    pub(crate) fn qualified_host_tag(&self, qualified: &str) -> Option<TypeTag> {
+        let (module, base) = qualified.split_once(MODULE_SEPARATOR)?;
+        if base.contains(MODULE_SEPARATOR) {
+            return None;
+        }
+        let owned = self.host_modules.get(module)?;
+        owned.types.get(base).map(|entry| entry.tag.clone())
+    }
+
+    /// Single owner for host-type harvest validation: ownership only,
+    /// never caller-scope `resolve_tag`. Returns the owned tag when
+    /// `module` owns `name`, `None` otherwise (builtins included: they
+    /// are global, not harvestable from arbitrary modules).
+    pub(super) fn host_harvest_tag(&self, module: &str, name: &str) -> Option<TypeTag> {
+        self.qualified_host_tag(&qualify(module, name))
+    }
+
+    /// Single owner for host-harvest validation over a name list:
+    /// returns the first name `module` does not own, `None` when all
+    /// are owned. Ownership-only, never caller-scope `resolve_tag`,
+    /// so `STRING` or caller-visible aliases cannot validate a
+    /// foreign harvest and no `expect_err` can panic.
+    pub(super) fn missing_host_harvest(&self, module: &str, names: &[String]) -> Option<String> {
+        names
+            .iter()
+            .find(|name| self.host_harvest_tag(module, name).is_none())
+            .cloned()
     }
 }
 
@@ -1409,21 +1539,6 @@ impl<P: ProcessManager> ExecState<P> {
     /// Type exports per file key from live modules.
     pub(crate) fn module_type_exports(state: &ExecState<P>) -> HashMap<String, Vec<String>> {
         module_type_exports_map(state)
-    }
-
-    /// Explicit delegation to the embedded snapshot: `ExecState` is
-    /// not a smart pointer to `TypeSnapshot`, so each forwarded query
-    /// names its owner instead of relying on `Deref` coercion.
-    pub fn register_type(&mut self, descriptor: &'static TypeDescriptor) {
-        self.type_env.register_type(descriptor);
-    }
-
-    pub fn is_known_type(&self, name: &str) -> bool {
-        self.type_env.is_known_type(name)
-    }
-
-    pub fn register_record_schema(&mut self, name: &'static str, fields: std::sync::Arc<[Field]>) {
-        self.type_env.register_record_schema(name, fields);
     }
 
     pub fn schema_names(&self) -> Vec<String> {

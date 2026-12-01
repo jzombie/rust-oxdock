@@ -416,7 +416,6 @@ impl ReleaseRun {
             self.manager.clone(),
             self.io.clone(),
             modules,
-            Vec::new(),
         )?;
         Ok(())
     }
@@ -808,17 +807,11 @@ fn missing_section_fails_naming_the_needle() -> Result<()> {
     let modules = vec![oxdock_markdown_plugin::module_with::<RecordingManager>()];
     let fs: Box<dyn oxdock_fs::WorkspaceFs> =
         Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
-    let err = oxdock_core::run_steps_with_manager_with_modules(
-        fs,
-        &steps,
-        manager.clone(),
-        io,
-        modules,
-        Vec::new(),
-    )
-    .map(|_| ())
-    .map_err(anyhow::Error::from)
-    .expect_err("missing section must fail");
+    let err =
+        oxdock_core::run_steps_with_manager_with_modules(fs, &steps, manager.clone(), io, modules)
+            .map(|_| ())
+            .map_err(anyhow::Error::from)
+            .expect_err("missing section must fail");
     let rendered = format!("{err:#}");
     assert!(
         rendered.contains("[9.9.9-t]"),

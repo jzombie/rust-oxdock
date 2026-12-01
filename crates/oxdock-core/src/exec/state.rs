@@ -6,9 +6,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use super::diagnostics as state_diag;
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 use oxdock_fs::{CargoScratch, GuardedPath, WorkspaceFs, WorkspaceSelection};
-use oxdock_parser::{
-    Field, GuardExpr, KEYWORD_TYPE, LIST_TYPE_NAME, Step, TypeDescriptor, TypeTag, Value, sigil_var,
-};
+use oxdock_parser::{GuardExpr, KEYWORD_TYPE, LIST_TYPE_NAME, Step, TypeTag, Value, sigil_var};
 use oxdock_process::{BackgroundHandle, CancelHub, CommandContext, ProcessManager};
 
 use super::exit::exit_code_of_diag;
@@ -325,23 +323,23 @@ pub(super) struct CallAliasFrame {
     pub(super) targets: super::native::AliasTargets,
 }
 
-/// Host type entry: descriptor plus owning module (`""` for
-/// startup globals). Ownership lives with the descriptor entry,
-/// never in a side map, so `HM::T` filters by `entry.module`.
+/// Unified host type entry: custom descriptor or record shape as one
+/// `TypeTag`. Single owner for module-owned types: `(module, name)`
+/// keys, never flat `MODULE::NAME` strings, never `module.is_empty()`
+/// sentinels. A module cannot hold both a descriptor and a schema
+/// under one bare name: one entry per `(module, name)`.
 #[derive(Clone)]
-pub struct HostTypeEntry {
-    pub descriptor: &'static TypeDescriptor,
-    pub module: String,
+pub struct RegisteredType {
+    pub tag: TypeTag,
 }
 
-/// Record schema entry: field table plus owning module, matching
-/// [`HostTypeEntry`] so host schemas filter the same way.
-#[derive(Clone, Debug)]
-pub struct RecordSchemaEntry {
-    pub fields: std::sync::Arc<[Field]>,
-    pub module: String,
+/// Host-owned types for one module, keyed by bare `NAME`.
+/// One map for descriptors and schemas together, so cross-kind
+/// collisions under one name fail instead of shadowing.
+#[derive(Clone, Default)]
+pub struct HostModuleTypes {
+    pub types: HashMap<String, RegisteredType>,
 }
-
 /// Frozen per-unit type registry: bare `NAME` to `TypeTag` per
 /// defining unit plus harvested globals visible everywhere.
 /// Qualified `ALIAS::NAME` resolves on demand through the active
@@ -368,24 +366,31 @@ pub struct TypeRegistry {
 /// an empty directory that misses builtins.
 #[derive(Clone)]
 pub struct TypeSnapshot {
-    pub types: HashMap<String, HostTypeEntry>,
-    pub record_schemas: HashMap<String, RecordSchemaEntry>,
+    pub host_modules: HashMap<String, HostModuleTypes>,
     pub type_aliases: HashMap<String, String>,
     pub type_registry: TypeRegistry,
-    pub type_env_digest: u64,
 }
 
 impl TypeSnapshot {
-    /// Fresh snapshot seeded with startup descriptors. Single owner
-    /// for the seed so `new_state`, test constructors, and external
-    /// LSP callers cannot drift or forget builtins.
+    /// Fresh snapshot seeded with startup descriptors under `STD`.
+    /// Single owner for the seed so `new_state`, test constructors,
+    /// and external LSP callers cannot drift or forget builtins.
     pub fn new() -> Self {
+        let mut host_modules: HashMap<String, HostModuleTypes> = HashMap::new();
+        let mut std_types = HostModuleTypes::default();
+        for (_, descriptor) in super::typing::startup_type_map() {
+            std_types.types.insert(
+                descriptor.name.to_string(),
+                RegisteredType {
+                    tag: TypeTag::Custom(descriptor),
+                },
+            );
+        }
+        host_modules.insert(crate::STD_MODULE_NAME.to_string(), std_types);
         Self {
-            types: super::typing::startup_type_map(),
-            record_schemas: HashMap::new(),
+            host_modules,
             type_aliases: HashMap::new(),
             type_registry: TypeRegistry::default(),
-            type_env_digest: 0,
         }
     }
 }

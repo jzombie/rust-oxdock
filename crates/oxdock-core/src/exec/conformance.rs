@@ -287,21 +287,14 @@ fn run_example<P: ProcessManager + Clone + Send + 'static>(
                 .map_err(|err| format!("fs setup: {err:#}"))?;
             resolver.set_workspace_root(fs_root.clone());
             let fs: Box<dyn WorkspaceFs> = Box::new(resolver);
-            crate::run_steps_with_manager_with_modules(
-                fs,
-                &steps,
-                process,
-                ExecIo::new(),
-                modules,
-                Vec::new(),
-            )
-            .map(|_| ())
-            // Chain rendering rides the anyhow carrier: the bare
-            // `Diagnostic` Display holds the message plus span only,
-            // while doc needles (e.g. `PARSE_ARGS` reasons) live in
-            // the source chain the snapshot renderer folds in for
-            // users. Wrapping restores the exact pre-flip text.
-            .map_err(|err| format!("{:#}", anyhow::Error::from(err)))
+            crate::run_steps_with_manager_with_modules(fs, &steps, process, ExecIo::new(), modules)
+                .map(|_| ())
+                // Chain rendering rides the anyhow carrier: the bare
+                // `Diagnostic` Display holds the message plus span only,
+                // while doc needles (e.g. `PARSE_ARGS` reasons) live in
+                // the source chain the snapshot renderer folds in for
+                // users. Wrapping restores the exact pre-flip text.
+                .map_err(|err| format!("{:#}", anyhow::Error::from(err)))
         })();
         let _ = done_tx.send(outcome);
     });

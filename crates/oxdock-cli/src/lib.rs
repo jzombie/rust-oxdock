@@ -104,27 +104,13 @@ fn cli_host_modules_with(
     modules
 }
 
-/// Host types bundled into the CLI runner alongside [`cli_host_modules`].
-fn cli_host_types() -> Vec<&'static TypeDescriptor> {
-    #[cfg(feature = "net")]
-    let net: &[&'static TypeDescriptor] = &[oxdock_net_plugin::NetListenerTag::descriptor()];
-    #[cfg(not(feature = "net"))]
-    let net: &[&'static TypeDescriptor] = &[];
-    #[cfg(feature = "ssh")]
-    let ssh: &[&'static TypeDescriptor] = &[
-        oxdock_ssh_plugin::SshServerTag::descriptor(),
-        oxdock_ssh_plugin::SshSessionTag::descriptor(),
-    ];
-    #[cfg(not(feature = "ssh"))]
-    let ssh: &[&'static TypeDescriptor] = &[];
-    net.iter().chain(ssh.iter()).copied().collect()
-}
-
 /// Run parsed steps with the CLI host surface under a lazy snapshot:
-/// one place where the CLI module set, types, and entry file meet the
+/// one place where the CLI module set and entry file meet the
 /// lazy-snapshot runner, so the net/non-net module wiring lives here
-/// instead of at every call site. Callers differ only in IO setup
-/// (stdin handling, remote runners) and what they do with the output.
+/// instead of at every call site. Host types ride inside their modules
+/// (`HostModule.types`), never as standalone globals. Callers differ
+/// only in IO setup (stdin handling, remote runners) and what they do
+/// with the output.
 fn run_cli_steps(
     workspace_root: &GuardedPath,
     steps: &[Step],
@@ -138,7 +124,6 @@ fn run_cli_steps(
         steps,
         io,
         cli_host_modules_with(registry),
-        cli_host_types(),
         entry_file,
     )
 }
@@ -278,7 +263,6 @@ fn print_dry_run(
             fs,
             steps,
             cli_host_modules_with(None),
-            cli_host_types(),
             entry_file.clone(),
         )?;
     }
@@ -1968,7 +1952,7 @@ mod tests {
         let resolver = PathResolver::new(workspace_root.as_path(), workspace_root.as_path())?;
         let script = indoc! {"
             IMPORT [STD, SSH]
-            LET $m: SSH_SERVE_INFO = SSH_SERVE(\"cli-ssh-svc\", {username: \"test\", password: \"test123\"})
+            LET $m: SSH::SSH_SERVE_INFO = SSH_SERVE(\"cli-ssh-svc\", {username: \"test\", password: \"test123\"})
             SSH_CLOSE($m.server)
         "};
         resolver.write_file(&script_path, script.as_bytes())?;
@@ -2108,7 +2092,7 @@ mod tests {
         let resolver = PathResolver::new(workspace_root.as_path(), workspace_root.as_path())?;
         let script = indoc! {"
             IMPORT [STD, SSH]
-            LET $m: SSH_SERVE_INFO = SSH_SERVE(\"23301\", {username: \"test\", password: \"test123\"})
+            LET $m: SSH::SSH_SERVE_INFO = SSH_SERVE(\"23301\", {username: \"test\", password: \"test123\"})
             SSH_CLOSE($m.server)
         "};
         resolver.write_file(&script_path, script.as_bytes())?;
