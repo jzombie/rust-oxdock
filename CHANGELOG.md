@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [0.48.0-alpha] - 2026-12-01
+
+### Added
+
+- Qualified `ALIAS::NAME` type spellings in `TYPE`, `LET`, `FOR`, and `FUNC` signatures (#341, #340, #338, #334): the parser accepts a single `::` qualified tail on an uppercase base and stores the joined spelling so per-unit resolution can split it without re-parsing. Overlapping imports of distinct types under one alias fail with the new `dsl.typing.ambiguous` diagnostic, distinct from `dsl.alias.cycle`.
+- Per-unit type resolution APIs (Host Rust API only, scripts are unaffected): `resolve_tag_for_unit`, `resolve_script_params_for_unit`, and `module_type_exports_map`. Function parameter types resolve in the defining unit's tables, so unimported qualified param types fail per defining file.
+- Regression coverage for colliding `BASE::ID` shapes, dry-run leakage without a call, exported defaults, homogeneous `MAP<INT>` cases, and cross-unit generic isolation (`scoped_generic_inner_never_shares_across_units`).
+
+### Changed
+
+- [breaking] Scripts are affected: type resolution is per defining unit (#341, #340, #338, #334). Qualified types resolve against the defining file's imports rather than the entry's aliases; file-private aliases stay per unit and never leak globally; exports canonicalize in the defining module's namespace so private names cannot be hijacked through an importer. Callee execution strips caller bare and qualified aliases the callee does not define or import. Scripts that relied on entry-alias leakage or cross-unit private names now fail closed as unknown or ambiguous.
+- [breaking] Scripts are affected: plain `LET` bindings on maps and records validate statically. Unknown fields and value mismatches fail at dry-run through one shared record-field helper instead of passing validation and failing only at runtime coercion. Blanket empty-record leniency is removed for union, record, map, and list expectations.
+- [breaking] Host Rust API only, scripts are unaffected: host type and record-schema ownership lives on the entry (`HostTypeEntry`/`RecordSchemaEntry` with `module`), never a side map. Harvest registration filters by defining module path so cross-module types cannot leak; duplicate registration with a different descriptor or shape still panics.
+- [breaking] Host Rust API only, scripts are unaffected: the `*_with_targets` resolution family takes one `TargetScope` (`unit`, `alias_targets`, `exports`) instead of three restated params. `build_generic_with_targets` drops from 8 to 6 params with no `#[allow(clippy::too_many_arguments)]`; behavior is unchanged.
+- `PARSE_ARGS` doc shapes declare the optional slot explicitly: `TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>` since empty positionals are omitted. All native examples and generated references (`README.md`, command references, crate docs, function-reference fragment) regenerate with the optional slot.
+- `oxdock-render` `EXPAND_TEMPLATE` `env` stays open as `MAP<ANY>` instead of narrowing to `MAP<STRING>`: pipeline-built maps come from `MAP_SET` (which returns `MAP<ANY>`), so the narrowed shape rejected every pipeline caller at static time. Runtime enforcement is unchanged (non-`STRING` env values fail naming the key). Pipeline `$gvmaps` is typed `LIST<MAP<ANY>>` to match `MERGE_MAPS`.
+
+### Fixed
+
+- `McpSession::init` populates `state.module_table` so nested module imports resolve under MCP like they do in script mode.
+- Type alias collection errors propagate during execution setup instead of being ignored.
+- `MODULE_SEPARATOR` is the single owner for `::` rendering in placeholder diagnostics and registry listings; no hardcoded `"::"` remains on those paths.
+
 ## [0.47.0-alpha] - 2026-11-30
 
 ### Changed
