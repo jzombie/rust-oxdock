@@ -176,7 +176,10 @@ pub(crate) fn coerce_value(value: Value, expected: &TypeTag) -> DiagnosticResult
     // error is the honest one (call boundaries already report it
     // through `check_value_at`; declarations match them now).
     if let Err(err) = oxdock_parser::check_value(expected, &value) {
-        if matches!(expected, TypeTag::ListOf(_) | TypeTag::Record(_)) {
+        if matches!(
+            expected,
+            TypeTag::ListOf(_) | TypeTag::Record(_) | TypeTag::MapOf(_)
+        ) {
             return Err(args_diag::coerce_check_failed(&err));
         }
     } else {

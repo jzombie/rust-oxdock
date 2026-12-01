@@ -12441,6 +12441,48 @@ fn empty_map_literal_binds_homogeneous_map() {
 }
 
 #[test]
+fn parsed_json_wrong_value_type_fails_at_runtime() {
+    // Dynamic `ANY` from `PARSE_JSON` defers static checking; the
+    // runtime `LET` coercion still rejects a mismatched value naming
+    // the position. Simulates an endpoint body declared as the wrong
+    // `MAP` shape.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        WORKSPACE SYSTEM
+        LET $body: STRING = "{\"a\": 1}"
+        LET $ok: MAP<INT> = PARSE_JSON($body)
+        ASSERT_EQ $ok.a 1
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("matching JSON binds homogeneous map");
+    assert!(
+        bindings
+            .get("ok")
+            .and_then(|v| v.as_map())
+            .is_some_and(|m| m.len() == 1),
+        "matching body binds clean"
+    );
+    let fs2 = MockFs::new();
+    let steps2 = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        WORKSPACE SYSTEM
+        LET $body: STRING = "{\"a\": \"bad\"}"
+        LET $bad: MAP<INT> = PARSE_JSON($body)
+    "#});
+    let err = run_expect_err(Box::new(fs2), &steps2, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("expected INT"),
+        "mismatched body must fail: {err:#}"
+    );
+}
+
+#[test]
 fn exported_record_defaults_materialize() {
     // Exported `MAP<retries: INT = 3>` keeps its default through the
     // per-unit `TypeTag` tables (no string round-trip loss): `{}` fills
