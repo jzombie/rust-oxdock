@@ -327,7 +327,8 @@ impl TypeSnapshot {
                 if !is_exported {
                     continue;
                 }
-                if let Some(tag) = self.type_registry
+                if let Some(tag) = self
+                    .type_registry
                     .units
                     .get(fkey)
                     .and_then(|m| m.get(base))
@@ -393,7 +394,8 @@ impl TypeSnapshot {
             return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
         }
         check_bare_payload(name)?;
-        if let Some(tag) = self.type_registry
+        if let Some(tag) = self
+            .type_registry
             .units
             .get(scope.unit)
             .and_then(|m| m.get(name))
@@ -401,7 +403,8 @@ impl TypeSnapshot {
         {
             return Ok(tag);
         }
-        if let Some(tag) = self.type_registry
+        if let Some(tag) = self
+            .type_registry
             .harvested
             .get(scope.unit)
             .and_then(|m| m.get(name))
@@ -746,9 +749,11 @@ fn finish_union(members: Vec<TypeTag>) -> DiagnosticResult<TypeTag> {
 /// schema, and top-level `FUNC` names are static errors
 /// naming the offender. Nested `TYPE` steps cannot occur
 /// (the parser rejects them); hand-built ones never resolve.
-pub fn collect_type_aliases<P: ProcessManager>(
+/// Takes only the snapshot so LSP builds aliases without an
+/// `ExecState`.
+pub fn collect_type_aliases(
     steps: &[Step],
-    exec: &ExecState<P>,
+    type_env: &TypeSnapshot,
 ) -> DiagnosticResult<HashMap<String, String>> {
     let mut func_names = HashSet::new();
     for step in steps {
@@ -767,10 +772,10 @@ pub fn collect_type_aliases<P: ProcessManager>(
         if TypeTag::builtin(name).is_some() {
             return Err(typing_diag::alias_builtin_collision(name));
         }
-        if exec.type_env.types.contains_key(name) {
+        if type_env.types.contains_key(name) {
             return Err(typing_diag::alias_host_collision(name));
         }
-        if exec.type_env.record_schemas.contains_key(name) {
+        if type_env.record_schemas.contains_key(name) {
             return Err(typing_diag::alias_schema_collision(name));
         }
         if func_names.contains(name) {
@@ -786,7 +791,7 @@ pub fn collect_type_aliases<P: ProcessManager>(
 /// (`None` for file harvests, `Some` for host harvests; exactly one
 /// is set). Bare names collide closure-wide across units (mirroring the
 /// runtime bare-global merge) while resolution stays per importing unit.
-pub(crate) struct HarvestRequest {
+pub struct HarvestRequest {
     pub importer: String,
     pub defining: Option<String>,
     pub host: Option<String>,
@@ -1154,8 +1159,10 @@ fn describe_harvest_source(defining: &Option<String>, host: &Option<String>) -> 
     }
 }
 
-pub(crate) fn build_unit_tables<P: ProcessManager>(
-    state: &mut ExecState<P>,
+/// Build per-unit bare tables directly on a snapshot so LSP can
+/// construct type environments without an `ExecState`.
+pub fn build_unit_tables(
+    type_env: &mut TypeSnapshot,
     raw_bare: &HashMap<String, HashMap<String, String>>,
     targets: &HashMap<String, super::native::AliasTargets>,
     exports: &HashMap<String, Vec<String>>,
@@ -1194,15 +1201,15 @@ pub(crate) fn build_unit_tables<P: ProcessManager>(
         );
     }
     let mut resolver = CleanResolver {
-        state: &*state,
+        state: &*type_env,
         raw_bare,
         targets,
         exports,
         harvests: harvest_map,
         bare_cache: HashMap::new(),
         stack: Vec::new(),
-        harvested: state
-            .type_env.type_registry
+        harvested: type_env
+            .type_registry
             .harvested
             .iter()
             .flat_map(|(unit, map)| {
@@ -1255,11 +1262,11 @@ pub(crate) fn build_unit_tables<P: ProcessManager>(
         .entry(super::import::ENTRY_UNIT.to_string())
         .or_default();
     drop(resolver);
-    state.type_env.type_registry.units = bare_tags;
+    type_env.type_registry.units = bare_tags;
     // Merge per-unit harvested imports back into the registry.
     for ((unit, name), tag) in harvested {
-        state
-            .type_env.type_registry
+        type_env
+            .type_registry
             .harvested
             .entry(unit)
             .or_default()
@@ -1350,7 +1357,6 @@ impl TypeSnapshot {
         self.check_tag_known(what, tag, true)
     }
 
-
     /// Resolve a descriptor by name, or `None` when unregistered.
     pub fn describe_type(&self, name: &str) -> Option<&'static TypeDescriptor> {
         self.types.get(name).map(|e| e.descriptor)
@@ -1405,6 +1411,72 @@ impl<P: ProcessManager> ExecState<P> {
         module_type_exports_map(state)
     }
 
+    /// Explicit delegation to the embedded snapshot: `ExecState` is
+    /// not a smart pointer to `TypeSnapshot`, so each forwarded query
+    /// names its owner instead of relying on `Deref` coercion.
+    pub fn register_type(&mut self, descriptor: &'static TypeDescriptor) {
+        self.type_env.register_type(descriptor);
+    }
+
+    pub fn is_known_type(&self, name: &str) -> bool {
+        self.type_env.is_known_type(name)
+    }
+
+    pub fn register_record_schema(&mut self, name: &'static str, fields: std::sync::Arc<[Field]>) {
+        self.type_env.register_record_schema(name, fields);
+    }
+
+    pub fn schema_names(&self) -> Vec<String> {
+        self.type_env.schema_names()
+    }
+
+    pub fn alias_names(&self) -> Vec<String> {
+        self.type_env.alias_names()
+    }
+
+    pub fn alias_target(&self, name: &str) -> Option<String> {
+        self.type_env.alias_target(name)
+    }
+
+    pub fn resolve_tag_with_targets(
+        &self,
+        unit: &str,
+        alias_targets: &AliasTargets,
+        exports: &HashMap<String, Vec<String>>,
+        name: &str,
+    ) -> DiagnosticResult<TypeTag> {
+        self.type_env
+            .resolve_tag_with_targets(unit, alias_targets, exports, name)
+    }
+
+    pub(super) fn register_alias(&mut self, name: String, target: String) {
+        self.type_env.register_alias(name, target);
+    }
+
+    pub(super) fn remove_alias(&mut self, name: &str) {
+        self.type_env.remove_alias(name);
+    }
+
+    pub(super) fn restore_aliases(&mut self, next: HashMap<String, String>) {
+        self.type_env.restore_aliases(next);
+    }
+
+    pub fn check_declaration_tag(&self, what: &str, tag: &TypeTag) -> DiagnosticResult<()> {
+        self.type_env.check_declaration_tag(what, tag)
+    }
+
+    pub fn check_return_tag(&self, what: &str, tag: &TypeTag) -> DiagnosticResult<()> {
+        self.type_env.check_return_tag(what, tag)
+    }
+
+    pub fn describe_type(&self, name: &str) -> Option<&'static TypeDescriptor> {
+        self.type_env.describe_type(name)
+    }
+
+    pub fn type_names(&self) -> Vec<String> {
+        self.type_env.type_names()
+    }
+
     /// Fail fast when any registered function declares param or return
     /// type names outside the type directory. Runs once per run before
     /// the first step executes: param arity and `LET` coercion already
@@ -1420,7 +1492,7 @@ impl<P: ProcessManager> ExecState<P> {
                 for (position, param) in params.iter().enumerate() {
                     if let Some(expected) = param.param_type.as_ref() {
                         let what = format!("param '{}' of '{}'", param.name, meta.name);
-                        self.type_env.check_tag_known( &what, expected, false)?;
+                        self.type_env.check_tag_known(&what, expected, false)?;
                     }
                     if param.param_type.is_none() && param.allowed.is_some() {
                         return Err(typing_diag::func_param_values_without_type(
@@ -1459,7 +1531,7 @@ impl<P: ProcessManager> ExecState<P> {
             }
             if let Some(returns) = meta.returns.as_ref() {
                 let what = format!("return of '{}'", meta.name);
-                self.type_env.check_tag_known( &what, returns, true)?;
+                self.type_env.check_tag_known(&what, returns, true)?;
             }
         }
         Ok(())

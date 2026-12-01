@@ -755,7 +755,7 @@ fn merge_harvest<P: ProcessManager>(
     let Some(file) = files.iter().find(|f| f.key == key) else {
         return Err(check_diag::import_not_in_closure(path));
     };
-    let aliases = super::typing::collect_type_aliases(&file.steps, exec)?;
+    let aliases = super::typing::collect_type_aliases(&file.steps, &exec.type_env)?;
     for name in type_names {
         // Harvest validity lives in `super::import::gate_harvested_name`
         // (single owner, shared with the runtime): gate first, persist
@@ -955,12 +955,12 @@ pub fn validate_script_closure<P: ProcessManager>(
             let mut raw_bare: HashMap<String, HashMap<String, String>> = HashMap::new();
             raw_bare.insert(
                 super::import::ENTRY_UNIT.to_string(),
-                super::typing::collect_type_aliases(entry, exec)?,
+                super::typing::collect_type_aliases(entry, &exec.type_env)?,
             );
             for file in files {
                 raw_bare.insert(
                     file.key.clone(),
-                    super::typing::collect_type_aliases(&file.steps, exec)?,
+                    super::typing::collect_type_aliases(&file.steps, &exec.type_env)?,
                 );
             }
             let mut targets_all: HashMap<String, super::native::AliasTargets> = HashMap::new();
@@ -1018,7 +1018,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                 }
             }
             super::typing::build_unit_tables(
-                exec,
+                &mut exec.type_env,
                 &raw_bare,
                 &targets_all,
                 &exports_map,
@@ -1049,9 +1049,10 @@ pub fn validate_script_closure<P: ProcessManager>(
                 &mut body_scopes,
             );
         }
-        let entry_defs: Vec<(String, String)> = super::typing::collect_type_aliases(entry, exec)?
-            .into_iter()
-            .collect();
+        let entry_defs: Vec<(String, String)> =
+            super::typing::collect_type_aliases(entry, &exec.type_env)?
+                .into_iter()
+                .collect();
         let mut entry_lets: Vec<GuardedLet> = Vec::new();
         with_scope_aliases(exec, &entry_defs, |exec| {
             let mut checker = Checker::new(exec);
@@ -1109,7 +1110,7 @@ pub fn validate_script_closure<P: ProcessManager>(
         })?;
         for file in files {
             let defs: Vec<(String, String)> =
-                super::typing::collect_type_aliases(&file.steps, exec)?
+                super::typing::collect_type_aliases(&file.steps, &exec.type_env)?
                     .into_iter()
                     .collect();
             with_scope_aliases(exec, &defs, |exec| {
@@ -1215,7 +1216,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                     .iter()
                     .find(|f| f.key == *module)
                     .map(|file| {
-                        super::typing::collect_type_aliases(&file.steps, exec)
+                        super::typing::collect_type_aliases(&file.steps, &exec.type_env)
                             .map(|aliases| aliases.into_iter().collect())
                     })
                     .transpose()?
@@ -1294,7 +1295,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                 .iter()
                 .find(|f| f.key == module)
                 .map(|file| {
-                    super::typing::collect_type_aliases(&file.steps, exec)
+                    super::typing::collect_type_aliases(&file.steps, &exec.type_env)
                         .map(|aliases| aliases.into_iter().collect())
                 })
                 .transpose()?
@@ -1425,7 +1426,7 @@ pub fn validate_script_closure<P: ProcessManager>(
         })?;
         for file in files {
             let defs: Vec<(String, String)> =
-                super::typing::collect_type_aliases(&file.steps, exec)?
+                super::typing::collect_type_aliases(&file.steps, &exec.type_env)?
                     .into_iter()
                     .collect();
             let targets = file_targets.get(&file.key).cloned().unwrap_or_default();
@@ -1730,11 +1731,7 @@ fn union_covers(members: &[TypeTag], other: &TypeTag) -> bool {
 /// coercion inside collections. Single owner for every nested
 /// position, shared by static checking and LSP hover and completion.
 /// No `Checker` state: recursion threads only tags and context.
-pub fn check_exact_tags(
-    expected: &TypeTag,
-    actual: &TypeTag,
-    ctx: &str,
-) -> DiagnosticResult<()> {
+pub fn check_exact_tags(expected: &TypeTag, actual: &TypeTag, ctx: &str) -> DiagnosticResult<()> {
     if tags_equal(expected, actual) {
         return Ok(());
     }
@@ -1788,11 +1785,7 @@ pub fn check_exact_tags(
                         {
                             return Err(check_diag::check_missing_field(ctx, &field.name));
                         }
-                        check_exact_tags(
-                            &field.ty,
-                            &found.ty,
-                            &format!("{ctx}.{}", field.name),
-                        )?;
+                        check_exact_tags(&field.ty, &found.ty, &format!("{ctx}.{}", field.name))?;
                     }
                     None if field.optional || field.default.is_some() => {}
                     None => {

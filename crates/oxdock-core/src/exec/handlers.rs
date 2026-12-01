@@ -2964,11 +2964,18 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
             // Scope resolution to the callee unit. Tables were built
             // during the static closure; direct-API runs without a
             // closure build them lazily here from live modules.
-            if !cx.state.type_env.type_registry.units.contains_key(&owner_unit) {
+            if !cx
+                .state
+                .type_env
+                .type_registry
+                .units
+                .contains_key(&owner_unit)
+            {
                 let mut raw_bare: HashMap<String, HashMap<String, String>> = HashMap::new();
                 for (unit, record) in cx.state.modules.iter() {
                     // `ENTRY_UNIT` record holds entry steps when present.
-                    let aliases = super::typing::collect_type_aliases(&record.steps, cx.state)?;
+                    let aliases =
+                        super::typing::collect_type_aliases(&record.steps, &cx.state.type_env)?;
                     raw_bare.insert(unit.clone(), aliases);
                 }
                 let mut targets_all: HashMap<String, super::native::AliasTargets> = HashMap::new();
@@ -2993,7 +3000,7 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                 // silently missing: the closure path above is the
                 // owner for harvest-aware builds.
                 super::typing::build_unit_tables(
-                    cx.state,
+                    &mut cx.state.type_env,
                     &raw_bare,
                     &targets_all,
                     &exports_map,

@@ -512,7 +512,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
     cx.state.import_stack.push(resolved.clone());
     let saved_aliases = cx.state.type_env.type_aliases.clone();
     let outcome: DiagnosticResult<()> = (|| {
-        let aliases = super::typing::collect_type_aliases(&steps, cx.state)?;
+        let aliases = super::typing::collect_type_aliases(&steps, &cx.state.type_env)?;
         for (name, target) in aliases {
             cx.state.register_alias(name, target);
         }
@@ -609,7 +609,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
         // funcs) with collision checks. Harvesting an unexported type
         // fails here, before anything registers.
         {
-            let file_aliases = super::typing::collect_type_aliases(&steps, cx.state)?;
+            let file_aliases = super::typing::collect_type_aliases(&steps, &cx.state.type_env)?;
             for name in type_names {
                 // Same single owner as funcs above: gate first, persist
                 // after. The alias fetch below cannot miss (gated), but
@@ -804,7 +804,8 @@ fn resolve_own_type_harvests_inner<P: ProcessManager>(
             }
         }
         let harvested = load_import(cx.state, harvest_path)?;
-        let file_aliases = super::typing::collect_type_aliases(&harvested.steps, cx.state)?;
+        let file_aliases =
+            super::typing::collect_type_aliases(&harvested.steps, &cx.state.type_env)?;
         for name in harvest_types {
             // Same single owner as `import_funcs`: gate first, persist
             // after. The fetch below cannot miss (gated), but keeps loud
@@ -888,7 +889,7 @@ fn ensure_module_init<P: ProcessManager>(
     let saved_aliases = cx.state.type_env.type_aliases.clone();
     let saved_isolated = std::mem::take(&mut cx.state.isolated_stack);
     let outcome: DiagnosticResult<Value> = (|| {
-        let aliases = super::typing::collect_type_aliases(steps, cx.state)?;
+        let aliases = super::typing::collect_type_aliases(steps, &cx.state.type_env)?;
         for (name, target) in aliases {
             cx.state.register_alias(name, target);
         }
@@ -1078,7 +1079,7 @@ pub(crate) fn import_file<P: ProcessManager>(
     // Phase 1 (no pushes): merge aliases, validate, register views.
     // Runs on every import so new aliases attach and bodies re-check.
     let phase_one: DiagnosticResult<Option<Value>> = (|| {
-        let aliases = super::typing::collect_type_aliases(&steps, cx.state)?;
+        let aliases = super::typing::collect_type_aliases(&steps, &cx.state.type_env)?;
         for (name, target) in &aliases {
             cx.state.register_alias(name.clone(), target.clone());
         }
@@ -1166,7 +1167,7 @@ pub(crate) fn import_file<P: ProcessManager>(
     // bare plus `ALIAS::NAME`, exactly like func views. Runs on every
     // import (including cached re-imports) so new aliases attach.
     {
-        if let Ok(aliases) = super::typing::collect_type_aliases(&steps, cx.state) {
+        if let Ok(aliases) = super::typing::collect_type_aliases(&steps, &cx.state.type_env) {
             // Temporarily merge full aliases so nested-type targets
             // resolve, then filter to exported for persistence.
             for (name, target) in &aliases {

@@ -1001,7 +1001,7 @@ fn create_exec_state(fs: MockFs) -> ExecState<MockProcessManager> {
         validated_modules: std::collections::HashSet::new(),
         module_stack: Vec::new(),
         module_table: super::native::std_module_table(),
-        type_env: super::state::TypeSnapshot { types: super::typing::startup_type_map(), record_schemas: std::collections::HashMap::new(), type_aliases: std::collections::HashMap::new(), type_registry: Default::default(), type_env_digest: 0 },
+        type_env: super::state::TypeSnapshot::new(),
         module_states: std::collections::HashMap::new(),
         call_depth: 0,
         init_inherit_stack: Vec::new(),
@@ -5004,7 +5004,8 @@ fn resolve_tag_rejects_generic_arity_violations() {
     // Alias targets enforce the same rules: the violation rides
     // through the alias hop instead of escaping it.
     state
-        .type_env.type_aliases
+        .type_env
+        .type_aliases
         .insert("BAD".to_string(), "LIST<MAP, STRING>".to_string());
     let err = state.resolve_tag("BAD").expect_err("alias arity must fail");
     assert!(
@@ -5102,7 +5103,8 @@ fn resolve_tag_unions_admit_member_sets() {
     );
     // Unions nest inside aliases through the shared path.
     state
-        .type_env.type_aliases
+        .type_env
+        .type_aliases
         .insert("TEXTISH".to_string(), "STRING|PIPE".to_string());
     let aliased = state
         .resolve_tag("TEXTISH")
@@ -5213,7 +5215,8 @@ fn union_nests_inside_generics() {
     // Alias-indirected unions combine too.
     let mut aliased = create_exec_state(MockFs::new());
     aliased
-        .type_env.type_aliases
+        .type_env
+        .type_aliases
         .insert("U".to_string(), "INT|STRING".to_string());
     let tag = aliased.resolve_tag("LIST<U>").expect("alias leaf combines");
     assert_eq!(render_structural(&tag), "LIST<INT|STRING>");
@@ -5476,7 +5479,8 @@ fn resolve_tag_combines_schema_and_alias_leaves() {
     }]);
     state.register_record_schema("EMP", schema_fields);
     state
-        .type_env.type_aliases
+        .type_env
+        .type_aliases
         .insert("PERSON".to_string(), "MAP<name: STRING>".to_string());
     let tag = state
         .resolve_tag("LIST<PERSON>")
@@ -5569,25 +5573,28 @@ fn env_digest_overwrite_remove_restore_mirror_content() {
     // identical environments always share cache entries.
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
-    let empty = state.type_env_digest;
+    let empty = state.type_env.type_env_digest;
     state.register_alias("A".to_string(), "MAP<n: INT>".to_string());
-    let one = state.type_env_digest;
+    let one = state.type_env.type_env_digest;
     assert_ne!(one, empty, "insertion changes the digest");
     state.register_alias("A".to_string(), "MAP<n: STRING>".to_string());
-    assert_ne!(state.type_env_digest, one, "overwrite changes the digest");
+    assert_ne!(
+        state.type_env.type_env_digest, one,
+        "overwrite changes the digest"
+    );
     state.register_alias("A".to_string(), "MAP<n: INT>".to_string());
     assert_eq!(
-        state.type_env_digest, one,
+        state.type_env.type_env_digest, one,
         "overwrite-back restores the digest exactly"
     );
     state.remove_alias("A");
     assert_eq!(
-        state.type_env_digest, empty,
+        state.type_env.type_env_digest, empty,
         "removal restores the empty digest exactly"
     );
     state.remove_alias("A");
     assert_eq!(
-        state.type_env_digest, empty,
+        state.type_env.type_env_digest, empty,
         "removing an absent name folds nothing"
     );
 }
@@ -5620,7 +5627,7 @@ fn env_digest_revert_never_serves_stale_tags() {
     let mut string_only = create_exec_state(fs);
     string_only.register_alias("A".to_string(), "MAP<n: STRING>".to_string());
     assert_ne!(
-        reverting.type_env_digest, string_only.type_env_digest,
+        reverting.type_env.type_env_digest, string_only.type_env.type_env_digest,
         "reverted content must not share the STRING-only digest"
     );
     let tag = reverting
@@ -10978,8 +10985,8 @@ fn workflow_inline_scripts_pass_static_gate() {
                 validated_modules: std::collections::HashSet::new(),
                 module_stack: Vec::new(),
                 module_table: super::native::std_module_table(),
-                type_env: super::state::TypeSnapshot { types: super::typing::startup_type_map(), record_schemas: std::collections::HashMap::new(), type_aliases: std::collections::HashMap::new(), type_registry: Default::default(), type_env_digest: 0 },
-        module_states: std::collections::HashMap::new(),
+                type_env: super::state::TypeSnapshot::new(),
+                module_states: std::collections::HashMap::new(),
                 call_depth: 0,
                 init_inherit_stack: Vec::new(),
                 task_id: 0,
@@ -10988,7 +10995,7 @@ fn workflow_inline_scripts_pass_static_gate() {
             };
             state.push_var_scope();
             let aliases =
-                super::typing::collect_type_aliases(&steps, &state).expect("aliases");
+                super::typing::collect_type_aliases(&steps, &state.type_env).expect("aliases");
             state.restore_aliases(aliases);
             state.validate_function_type_tags().expect("tags");
             let closure =
@@ -12996,19 +13003,31 @@ fn host_harvest_cannot_lift_foreign_owned_type() {
         },
     );
     assert!(
-        state.host_owned_tag_free("HOST_A", "BTYPE").is_none(),
+        state
+            .type_env
+            .host_owned_tag_free("HOST_A", "BTYPE")
+            .is_none(),
         "HOST_A must never lift HOST_B-owned BTYPE"
     );
     assert!(
-        state.host_owned_tag_free("HOST_B", "BTYPE").is_some(),
+        state
+            .type_env
+            .host_owned_tag_free("HOST_B", "BTYPE")
+            .is_some(),
         "HOST_B serves its own BTYPE"
     );
     assert!(
-        state.host_owned_tag_free("HOST_A", "GTYPE").is_some(),
+        state
+            .type_env
+            .host_owned_tag_free("HOST_A", "GTYPE")
+            .is_some(),
         "empty-module GTYPE stays globally visible"
     );
     assert!(
-        state.host_owned_tag_free("HOST_A", "STRING").is_some(),
+        state
+            .type_env
+            .host_owned_tag_free("HOST_A", "STRING")
+            .is_some(),
         "builtins resolve under any host"
     );
 }

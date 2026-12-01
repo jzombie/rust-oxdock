@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
-use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -364,8 +363,10 @@ pub struct TypeRegistry {
 /// ProcessManager-free type environment snapshot for LSP and other
 /// downstream crates. Embedded in `ExecState<P>` so runtime and
 /// static paths share one owner, while external consumers query
-/// types without instantiating `ExecState<P>`.
-#[derive(Clone, Default)]
+/// types without instantiating `ExecState<P>`. `new` seeds startup
+/// descriptors; `Default` does the same so `default()` never yields
+/// an empty directory that misses builtins.
+#[derive(Clone)]
 pub struct TypeSnapshot {
     pub types: HashMap<String, HostTypeEntry>,
     pub record_schemas: HashMap<String, RecordSchemaEntry>,
@@ -374,16 +375,24 @@ pub struct TypeSnapshot {
     pub type_env_digest: u64,
 }
 
-impl<P: ProcessManager> Deref for ExecState<P> {
-    type Target = TypeSnapshot;
-    fn deref(&self) -> &Self::Target {
-        &self.type_env
+impl TypeSnapshot {
+    /// Fresh snapshot seeded with startup descriptors. Single owner
+    /// for the seed so `new_state`, test constructors, and external
+    /// LSP callers cannot drift or forget builtins.
+    pub fn new() -> Self {
+        Self {
+            types: super::typing::startup_type_map(),
+            record_schemas: HashMap::new(),
+            type_aliases: HashMap::new(),
+            type_registry: TypeRegistry::default(),
+            type_env_digest: 0,
+        }
     }
 }
 
-impl<P: ProcessManager> DerefMut for ExecState<P> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.type_env
+impl Default for TypeSnapshot {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

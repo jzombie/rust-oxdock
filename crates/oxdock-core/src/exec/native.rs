@@ -261,11 +261,7 @@ pub(super) fn missing_import_hint<'a>(
     let imported_as = |file: &str| {
         let mut aliases: Vec<&str> = unit_targets
             .iter()
-            .filter(|(_, targets)| {
-                targets
-                    .iter()
-                    .any(|t| t.file.as_deref() == Some(file))
-            })
+            .filter(|(_, targets)| targets.iter().any(|t| t.file.as_deref() == Some(file)))
             .map(|(alias, _)| alias.as_str())
             .collect();
         aliases.sort();
@@ -829,10 +825,7 @@ pub(super) fn spellings_for_defining_file(
     let mut direct = Vec::new();
     let mut ambiguous = Vec::new();
     for (alias, files) in unit_targets {
-        if !files
-            .iter()
-            .any(|t| t.file.as_deref() == Some(defining))
-        {
+        if !files.iter().any(|t| t.file.as_deref() == Some(defining)) {
             continue;
         }
         let spelling = qualify(alias, base);
@@ -1157,10 +1150,7 @@ impl TypeSnapshot {
             let tag = self
                 .resolve_tag_with_targets(unit, alias_targets, type_exports, ptype)
                 .map_err(|err| std_diag::func_param_type(func_name, err))?;
-            self.check_declaration_tag(
-                &format!("function `{func_name}` param `${clean}`"),
-                &tag,
-            )?;
+            self.check_declaration_tag(&format!("function `{func_name}` param `${clean}`"), &tag)?;
             if *optional {
                 optional_zero_value(&tag)
                     .map(|_| ())
@@ -1180,13 +1170,9 @@ pub fn resolve_script_params_with_targets<P: ProcessManager>(
     func_name: &str,
     params: &[(String, String, bool)],
 ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
-    state.type_env.resolve_script_params(
-        unit,
-        alias_targets,
-        type_exports,
-        func_name,
-        params,
-    )
+    state
+        .type_env
+        .resolve_script_params(unit, alias_targets, type_exports, func_name, params)
 }
 
 /// Unit-scoped param resolution: `ptype` resolves in `unit`'s tables,
