@@ -95,7 +95,7 @@ use oxdock_process::ProcessManager;
 use super::{
     ExecState, FuncMeta, FuncParam, diagnostics as check_diag,
     import::{ClosureFile, ClosureSite},
-    required_arity, resolve_script_params,
+    required_arity,
 };
 
 /// Maximum expression nesting and nested-body descent. Parser-bounded
@@ -429,10 +429,20 @@ struct Checker<'a, P: ProcessManager> {
     /// the body's own imports to its frame, so function-local imports
     /// resolve without leaking into sibling functions or the top level.
     body_scopes: BodyScopes,
+    /// `EXPORT TYPE` names per module key for qualified type
+    /// verification: `ALIAS::FOO` resolves only when the target file
+    /// exports `FOO`. Populated from the closure alongside const and
+    /// func exports; single owner with those maps.
+    module_type_exports: HashMap<String, Vec<String>>,
     /// Nesting depth inside `ISOLATED` bodies: the isolated allowlist node
     /// is legal only below an `ISOLATED` head, at any depth including
     /// through nested blocks and nested `ISOLATED` itself.
     isolated_depth: usize,
+    /// Unit whose type tables scope this walk: the owning file's key
+    /// (`entry` for entry bodies). Set per body/file so unimported
+    /// `ALIAS::NAME` fails closed per unit instead of leaking via the
+    /// shared `ExecState`.
+    active_unit: String,
 }
 
 /// Closure tables plus the unit under check, so an `IMPORT` step
@@ -494,9 +504,12 @@ pub fn validate_import_body_types<P: ProcessManager>(
     module: &str,
 ) -> DiagnosticResult<()> {
     let mut checker = Checker::new(exec);
+    checker.active_unit = super::import::unit_key(Some(module)).to_string();
     checker.module_lets.insert(
         module.to_string(),
-        module_lets(steps, exec)?.into_iter().collect(),
+        module_lets_for_unit(steps, exec, super::import::unit_key(Some(module)))?
+            .into_iter()
+            .collect(),
     );
     checker
         .module_env_unions
@@ -521,9 +534,12 @@ pub(crate) fn harvest_touches_module<P: ProcessManager>(
     names: &[String],
 ) -> DiagnosticResult<Option<String>> {
     let mut checker = Checker::new(exec);
+    checker.active_unit = super::import::unit_key(Some(module)).to_string();
     checker.module_lets.insert(
         module.to_string(),
-        module_lets(steps, exec)?.into_iter().collect(),
+        module_lets_for_unit(steps, exec, super::import::unit_key(Some(module)))?
+            .into_iter()
+            .collect(),
     );
     checker
         .module_env_unions
@@ -546,7 +562,7 @@ pub(crate) fn harvest_touches_module<P: ProcessManager>(
         else {
             continue;
         };
-        let probe_key = format!("__probe__::{name}");
+        let probe_key = format!("__probe__{MODULE_SEPARATOR}{name}");
         checker.define_collected(
             &probe_key,
             vec![probe_key.clone()],
@@ -576,19 +592,56 @@ fn module_lets<P: ProcessManager>(
     steps: &[Step],
     exec: &ExecState<P>,
 ) -> DiagnosticResult<Vec<GuardedLet>> {
-    Ok(module_lets_indexed(steps, exec)?
+    module_lets_for_unit(steps, exec, super::import::ENTRY_UNIT)
+}
+
+/// Unit-scoped top-level `LET`s: `decl_type` resolves in `unit`'s
+/// tables so a file's own `CONFIG` never leaks or hijacks.
+fn module_lets_for_unit<P: ProcessManager>(
+    steps: &[Step],
+    exec: &ExecState<P>,
+    unit: &str,
+) -> DiagnosticResult<Vec<GuardedLet>> {
+    Ok(module_lets_indexed_for_unit(steps, exec, unit)?
         .into_iter()
         .map(|(binding, _)| binding)
         .collect())
 }
 
-/// Top-level `LET` declarations with their step indices: backs
-/// earliest-call seeding so entry functions only observe bindings
-/// declared before their first reachable call. Single owner for the
-/// binding-form match; [`module_lets`] strips the indices.
-fn module_lets_indexed<P: ProcessManager>(
+fn module_lets_for_unit_with_targets<P: ProcessManager>(
     steps: &[Step],
     exec: &ExecState<P>,
+    unit: &str,
+    alias_targets: &super::native::AliasTargets,
+    type_exports: &HashMap<String, Vec<String>>,
+) -> DiagnosticResult<Vec<GuardedLet>> {
+    Ok(
+        module_lets_indexed_for_unit_with_targets(steps, exec, unit, alias_targets, type_exports)?
+            .into_iter()
+            .map(|(binding, _)| binding)
+            .collect(),
+    )
+}
+
+fn module_lets_indexed_for_unit<P: ProcessManager>(
+    steps: &[Step],
+    exec: &ExecState<P>,
+    unit: &str,
+) -> DiagnosticResult<Vec<(GuardedLet, usize)>> {
+    // Single-file / runtime path: live `AliasTargets` for the unit.
+    // Closure validation passes explicit file targets via the
+    // `_with_targets` twin below, so unimported names fail per file.
+    let alias_targets = super::import::unit_alias_targets(exec, unit);
+    let exports = super::typing::module_type_exports_map(exec);
+    module_lets_indexed_for_unit_with_targets(steps, exec, unit, &alias_targets, &exports)
+}
+
+fn module_lets_indexed_for_unit_with_targets<P: ProcessManager>(
+    steps: &[Step],
+    exec: &ExecState<P>,
+    unit: &str,
+    alias_targets: &super::native::AliasTargets,
+    type_exports: &HashMap<String, Vec<String>>,
 ) -> DiagnosticResult<Vec<(GuardedLet, usize)>> {
     let mut out = Vec::new();
     for (idx, step) in steps.iter().enumerate() {
@@ -606,7 +659,7 @@ fn module_lets_indexed<P: ProcessManager>(
                 ..
             } => {
                 let tag = exec
-                    .resolve_tag(decl_type)
+                    .resolve_tag_with_targets(unit, alias_targets, type_exports, decl_type)
                     .map_err(|err| check_diag::check_var_tag(var, err))?;
                 out.push((
                     GuardedLet {
@@ -821,90 +874,6 @@ fn merge_harvests_in<P: ProcessManager>(
 /// explicit global requests (collision-checked loud); a bare `IMPORT`
 /// of a file exposes its exports only as `ALIAS::NAME`.
 ///
-/// Render one closure file's exported type in its defining file's
-/// own namespace: bare locals plus the file's own qualified imports,
-/// expanded recursively, so importers never evaluate private names
-/// (`INNER`) or the exporter's aliases (`BASE::BAR`) in their own
-/// scope. Host aliases bind global host types. Resolution or cycle
-/// failures fall back to the raw target so unresolvable-but-unused
-/// exports never break files that never name them; use sites still
-/// fail loudly when they actually resolve the name.
-fn canonical_export_spelling_static<P: ProcessManager>(
-    exec: &mut ExecState<P>,
-    files: &[ClosureFile],
-    file_targets: &HashMap<String, super::native::AliasTargets>,
-    defining_key: &str,
-    name: &str,
-    stack: &mut Vec<(String, String)>,
-) -> String {
-    let Some(defining) = files.iter().find(|f| f.key == defining_key) else {
-        return name.to_string();
-    };
-    let bare = match super::typing::collect_type_aliases(&defining.steps, exec) {
-        Ok(aliases) => aliases,
-        Err(_) => return name.to_string(),
-    };
-    let Some(target) = bare.get(name).cloned() else {
-        return name.to_string();
-    };
-    if stack.iter().any(|(f, n)| f == defining_key && n == name) {
-        return target;
-    }
-    stack.push((defining_key.to_string(), name.to_string()));
-    let outcome: DiagnosticResult<String> = (|| {
-        let mut view: HashMap<String, String> = HashMap::new();
-        for (local, local_target) in &bare {
-            view.insert(local.clone(), local_target.clone());
-        }
-        if let Some(targets) = file_targets.get(defining_key) {
-            for (alias, entries) in targets {
-                for (file_opt, _) in entries {
-                    match file_opt {
-                        Some(imported_key) => {
-                            let exported: Vec<String> = files
-                                .iter()
-                                .find(|f| &f.key == imported_key)
-                                .map(|f| f.exports.types.clone())
-                                .unwrap_or_default();
-                            for exported_name in &exported {
-                                let rendered = canonical_export_spelling_static(
-                                    exec,
-                                    files,
-                                    file_targets,
-                                    imported_key,
-                                    exported_name,
-                                    stack,
-                                );
-                                view.insert(qualify(alias, exported_name), rendered);
-                            }
-                        }
-                        None => {
-                            let globals: Vec<String> = exec
-                                .types
-                                .keys()
-                                .cloned()
-                                .chain(exec.record_schemas.keys().cloned())
-                                .collect();
-                            for global in globals {
-                                view.insert(qualify(alias, &global), global);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let saved = exec.type_aliases.clone();
-        for (alias_name, alias_target) in &view {
-            exec.register_alias(alias_name.clone(), alias_target.clone());
-        }
-        let resolved = exec.resolve_tag(&target);
-        exec.restore_aliases(saved);
-        Ok(render_structural(&resolved?))
-    })();
-    stack.pop();
-    outcome.unwrap_or(target)
-}
-
 pub fn validate_script_closure<P: ProcessManager>(
     entry: &[Step],
     files: &[super::import::ClosureFile],
@@ -977,45 +946,116 @@ pub fn validate_script_closure<P: ProcessManager>(
             unit_imports(&file.steps, &file.dir, files, None, &mut targets);
             file_targets.insert(file.key.clone(), targets);
         }
-        // Qualified exports: a bare `IMPORT ["f" AS C]` exposes the
-        // file's EXPORTed types only as `C::NAME`, mirroring func
-        // views, so nothing bare leaks into the importer. Same-name
-        // types in different files coexist; collisions fail loud.
-        // Targets render in the defining file's own namespace (never
-        // the importer's), so `C::FOO` with `FOO = MAP<x: INNER>`
-        // resolves `INNER` where it is defined.
-        for file in files {
-            let full = file.sites.iter().any(|site| {
-                site.alias.is_some() && site.func_names.is_none() && site.type_names.is_none()
-            });
-            if !full {
-                continue;
+        // Per-unit canonical type tables: each importer's qualified
+        // `ALIAS::NAME` resolves in the defining file's own namespace
+        // (never the importer's), storing `TypeTag` directly so
+        // defaults and aliases survive. Scoped lookup keeps unimported
+        // names unknown per unit (dry-run fails closed) and lets
+        // independent files reuse the same alias without colliding.
+        {
+            let mut raw_bare: HashMap<String, HashMap<String, String>> = HashMap::new();
+            raw_bare.insert(
+                super::import::ENTRY_UNIT.to_string(),
+                super::typing::collect_type_aliases(entry, exec)?,
+            );
+            for file in files {
+                raw_bare.insert(
+                    file.key.clone(),
+                    super::typing::collect_type_aliases(&file.steps, exec)?,
+                );
             }
-            let defs = super::typing::collect_type_aliases(&file.steps, exec)?;
-            for site in &file.sites {
-                if site.alias.is_none() || site.func_names.is_some() || site.type_names.is_some() {
-                    continue;
+            let mut targets_all: HashMap<String, super::native::AliasTargets> = HashMap::new();
+            targets_all.insert(super::import::ENTRY_UNIT.to_string(), entry_targets.clone());
+            for (k, v) in &file_targets {
+                targets_all.insert(k.clone(), v.clone());
+            }
+            let mut exports_map: HashMap<String, Vec<String>> = HashMap::new();
+            for file in files {
+                exports_map.insert(file.key.clone(), file.exports.types.clone());
+            }
+            // Harvested bare globals: explicit bare `TYPE T` harvests
+            // resolve in their defining file's namespace, then stay
+            // visible everywhere. Two-pass: first build bare/qualified
+            // without harvests, then lift harvested tags from the
+            // defining file's bare table (or host dirs), then rebuild
+            // so locals referencing harvests resolve.
+            super::typing::build_unit_tables(exec, &raw_bare, &targets_all, &exports_map)?;
+            {
+                let mut to_harvest: Vec<(Option<String>, String, String)> = Vec::new();
+                // (defining file key or None for host, type name, host path)
+                let mut scan_steps = |steps: &[Step], dir: &GuardedPath, is_entry: bool| {
+                    for step in steps {
+                        if let StepKind::ImportFuncs {
+                            path,
+                            alias,
+                            func_names,
+                            type_names,
+                        } = &step.kind
+                            && !type_names.is_empty()
+                            && func_names.is_empty()
+                            && alias.is_none()
+                        {
+                            let defining = super::import::resolve_static_top_level(
+                                entry_parent.as_ref(),
+                                dir,
+                                files,
+                                path,
+                                is_entry,
+                            );
+                            for t in type_names {
+                                to_harvest.push((defining.clone(), t.clone(), path.clone()));
+                            }
+                        }
+                    }
+                };
+                scan_steps(entry, &entry_base, true);
+                for file in files {
+                    scan_steps(&file.steps, &file.dir, false);
                 }
-                for name in &file.exports.types {
-                    if defs.contains_key(name) {
-                        let rendered = canonical_export_spelling_static(
-                            exec,
-                            files,
-                            &file_targets,
-                            &file.key,
-                            name,
-                            &mut Vec::new(),
-                        );
-                        super::import::insert_imported_type(
-                            exec,
-                            name,
-                            &rendered,
-                            site.alias.as_deref(),
-                            &file.path,
-                        )?;
+                let mut made_progress = false;
+                for (defining_opt, tname, host_path) in &to_harvest {
+                    if exec.type_registry.harvested.contains_key(tname) {
+                        continue;
+                    }
+                    if let Some(fkey) = defining_opt {
+                        if let Some(tag) = exec
+                            .type_registry
+                            .units
+                            .get(fkey)
+                            .and_then(|m| m.get(tname))
+                            .cloned()
+                        {
+                            exec.type_registry.harvested.insert(tname.clone(), tag);
+                            made_progress = true;
+                        }
+                    } else {
+                        // Host harvest: validate globally, store bare.
+                        // Unknown host types fail here naming the site.
+                        if let Ok(tag) = exec.resolve_tag(tname) {
+                            // Only store if the host module actually owns
+                            // it or it is a builtin; `resolve_tag` with
+                            // empty tables would otherwise accept any
+                            // global alias. Filter via entry owners.
+                            let owned = exec.types.contains_key(tname)
+                                || exec.record_schemas.contains_key(tname)
+                                || oxdock_parser::TypeTag::builtin(tname).is_some();
+                            if owned {
+                                exec.type_registry.harvested.insert(tname.clone(), tag);
+                                made_progress = true;
+                            }
+                        }
+                        let _ = host_path;
                     }
                 }
+                if made_progress {
+                    super::typing::build_unit_tables(exec, &raw_bare, &targets_all, &exports_map)?;
+                }
             }
+            // Direct host harvests (`IMPORT [HOST AS HM]` type-only) still
+            // need `HM::HOST_TYPE` entries for the importing unit: the
+            // table builder already binds host-owned types per alias, so
+            // no global insertion here (which previously leaked across
+            // units and collided on same-alias reuse).
         }
         // Per-function overlays: file-top imports plus each body
         // subtree, so function-local imports resolve inside their
@@ -1042,6 +1082,13 @@ pub fn validate_script_closure<P: ProcessManager>(
         let mut entry_lets: Vec<GuardedLet> = Vec::new();
         with_scope_aliases(exec, &entry_defs, |exec| {
             let mut checker = Checker::new(exec);
+            checker.active_unit = super::import::ENTRY_UNIT.to_string();
+            checker.alias_targets = entry_targets.clone();
+            checker.file_targets = file_targets.clone();
+            checker.module_type_exports = files
+                .iter()
+                .map(|f| (f.key.clone(), f.exports.types.clone()))
+                .collect();
             checker.collect(entry)?;
             // Entry file frame (#322): index the entry top-level
             // `FUNC`s under the entry unit key, mirroring
@@ -1078,7 +1125,13 @@ pub fn validate_script_closure<P: ProcessManager>(
             }
             extend_funcs_checked(&mut all_funcs, checker.funcs, "entry")?;
             home_funcs.extend(checker.home_funcs);
-            entry_lets = module_lets(entry, exec)?;
+            entry_lets = module_lets_for_unit_with_targets(
+                entry,
+                exec,
+                super::import::ENTRY_UNIT,
+                &entry_targets,
+                &checker.module_type_exports,
+            )?;
             Ok(())
         })?;
         for file in files {
@@ -1088,6 +1141,13 @@ pub fn validate_script_closure<P: ProcessManager>(
                     .collect();
             with_scope_aliases(exec, &defs, |exec| {
                 let mut checker = Checker::new(exec);
+                checker.active_unit = file.key.clone();
+                checker.alias_targets = file_targets.get(&file.key).cloned().unwrap_or_default();
+                checker.file_targets = file_targets.clone();
+                checker.module_type_exports = files
+                    .iter()
+                    .map(|f| (f.key.clone(), f.exports.types.clone()))
+                    .collect();
                 for site in &file.sites {
                     checker.collect_site(site, file)?;
                 }
@@ -1095,7 +1155,16 @@ pub fn validate_script_closure<P: ProcessManager>(
                 extend_funcs_checked(&mut all_funcs, checker.funcs, &file.path)?;
                 home_funcs.extend(checker.home_funcs);
                 harvest_first.extend(checker.harvest_first);
-                all_lets.insert(file.key.clone(), module_lets(&file.steps, exec)?);
+                all_lets.insert(
+                    file.key.clone(),
+                    module_lets_for_unit_with_targets(
+                        &file.steps,
+                        exec,
+                        &file.key,
+                        &checker.alias_targets,
+                        &checker.module_type_exports,
+                    )?,
+                );
                 all_const_exports.insert(file.key.clone(), file.exports.consts.clone());
                 Ok(())
             })?;
@@ -1146,7 +1215,17 @@ pub fn validate_script_closure<P: ProcessManager>(
         // Earliest-call LET views for entry functions (entry runs
         // top level sequentially, so calls only observe earlier
         // bindings; module bodies keep their whole-file union).
-        let entry_let_scopes = entry_let_scopes(entry, &all_funcs, exec)?;
+        let type_exports_for_scopes: HashMap<String, Vec<String>> = files
+            .iter()
+            .map(|f| (f.key.clone(), f.exports.types.clone()))
+            .collect();
+        let entry_let_scopes = entry_let_scopes(
+            entry,
+            &all_funcs,
+            exec,
+            &entry_targets,
+            &type_exports_for_scopes,
+        )?;
         // Infer every collected function under its owner's scope
         // FIRST, into one shared memo, so call sites reuse
         // owner-checked signatures instead of inferring in whatever
@@ -1214,6 +1293,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &file_targets,
                     import_ctx,
                 );
+                checker.active_unit = super::import::unit_key(owner.as_deref()).to_string();
                 let ty = checker.func_return(&key, 0)?;
                 inferred.insert(key.clone(), ty);
                 Ok(())
@@ -1285,6 +1365,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &file_targets,
                     import_ctx,
                 );
+                checker.active_unit = module.clone();
                 let ty = checker.func_return_owned(&info, &canonical, 0)?;
                 inferred.insert(canonical.clone(), ty);
                 Ok(())
@@ -1327,6 +1408,10 @@ pub fn validate_script_closure<P: ProcessManager>(
             checker.module_func_exports = files
                 .iter()
                 .map(|file| (file.key.clone(), file.exports.funcs.clone()))
+                .collect();
+            checker.module_type_exports = files
+                .iter()
+                .map(|file| (file.key.clone(), file.exports.types.clone()))
                 .collect();
             checker.entry_lets = entry_lets.to_vec();
             checker.entry_let_scopes = entry_let_scopes.clone();
@@ -1842,10 +1927,17 @@ fn unit_imports(
         let is_entry = entry_parent.is_some();
         // Host harvests have no closure file: record an explicit
         // host branch so disjoint file+host aliases never collapse
-        // to `Canonical` (see `classify_alias_call`).
+        // to `Canonical` (see `classify_alias_call`). The host name
+        // rides along so type binding filters to that host's own
+        // types (never every host module's).
         let defining =
             super::import::resolve_static_top_level(entry_parent, dir, files, &path, is_entry);
-        unit.push((defining, step.guard.clone()));
+        let host = if defining.is_none() {
+            Some(path.clone())
+        } else {
+            None
+        };
+        unit.push((defining, host, step.guard.clone()));
     }
 }
 
@@ -1979,8 +2071,16 @@ fn entry_let_scopes<P: ProcessManager>(
     entry: &[Step],
     all_funcs: &HashMap<String, FuncInfo>,
     exec: &ExecState<P>,
+    alias_targets: &super::native::AliasTargets,
+    type_exports: &HashMap<String, Vec<String>>,
 ) -> DiagnosticResult<HashMap<(String, usize, usize), Vec<GuardedLet>>> {
-    let indexed = module_lets_indexed(entry, exec)?;
+    let indexed = module_lets_indexed_for_unit_with_targets(
+        entry,
+        exec,
+        super::import::ENTRY_UNIT,
+        alias_targets,
+        type_exports,
+    )?;
     // Direct top-level mentions per bare name (definitions excluded:
     // their bodies run at call time, not at their step).
     let mut top_direct: HashMap<String, usize> = HashMap::new();
@@ -2196,10 +2296,14 @@ impl Env {
         &mut self,
         alias: String,
         defining: Option<String>,
+        host: Option<String>,
         guard: Option<GuardExpr>,
     ) {
         if let Some(frame) = self.import_frames.last_mut() {
-            frame.entry(alias).or_default().push((defining, guard));
+            frame
+                .entry(alias)
+                .or_default()
+                .push((defining, host, guard));
         }
     }
 
@@ -2488,12 +2592,42 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             file_targets: HashMap::new(),
             module_func_exports: HashMap::new(),
             body_scopes: HashMap::new(),
+            module_type_exports: HashMap::new(),
             isolated_depth: 0,
+            active_unit: super::import::ENTRY_UNIT.to_string(),
         }
     }
 
     fn func_keys(&self) -> Vec<String> {
         self.funcs.keys().cloned().collect()
+    }
+
+    /// Unit-scoped type resolution for this walk: the owning unit's
+    /// frozen tables plus this walk's unit-top alias targets (never
+    /// caller globals), so unimported `ALIAS::NAME` fails closed per
+    /// body. Function-local and block-local `IMPORT`s resolve via
+    /// `effective_alias_targets` at walk sites; this top-level entry
+    /// covers collection and other unit-top-only paths.
+    fn resolve_tag(&self, name: &str) -> DiagnosticResult<TypeTag> {
+        self.exec.resolve_tag_with_targets(
+            &self.active_unit,
+            &self.alias_targets,
+            &self.module_type_exports,
+            name,
+        )
+    }
+
+    /// Walk-site resolution with block imports layered: what every
+    /// qualified read in a body scope resolves against. Single owner
+    /// with `effective_alias_targets` so calls, consts, and types
+    /// agree on the namespace.
+    fn resolve_tag_in_env(&self, env: &Env, name: &str) -> DiagnosticResult<TypeTag> {
+        self.exec.resolve_tag_with_targets(
+            &self.active_unit,
+            &self.effective_alias_targets(env),
+            &self.module_type_exports,
+            name,
+        )
     }
 
     /// Phase A: collect every `FuncDef` in the tree, resolving param
@@ -3041,9 +3175,15 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         line: usize,
         col: usize,
     ) -> DiagnosticResult<FuncInfo> {
-        let resolved = resolve_script_params(self.exec, name, params)?;
+        let resolved = Self::resolve_params_with_targets(
+            self.exec,
+            &self.active_unit,
+            &self.alias_targets,
+            &self.module_type_exports,
+            name,
+            params,
+        )?;
         let declared = self
-            .exec
             .resolve_tag(return_type)
             .map_err(|err| check_diag::check_func_tag(name, err))?;
         self.exec
@@ -3059,6 +3199,38 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             line,
             col,
         })
+    }
+
+    /// Param resolution through explicit targets (unit-top for
+    /// collection, effective for walk sites): `ptype` resolves in the
+    /// defining file's namespace, so unimported qualified param types
+    /// fail per file. Single owner with `native::resolve_script_params`
+    /// so static and runtime agree on arity and zero-value gates.
+    fn resolve_params_with_targets(
+        exec: &ExecState<P>,
+        unit: &str,
+        alias_targets: &super::native::AliasTargets,
+        type_exports: &HashMap<String, Vec<String>>,
+        func_name: &str,
+        params: &[(String, String, bool)],
+    ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
+        let mut resolved = Vec::with_capacity(params.len());
+        for (pname, ptype, optional) in params {
+            let clean = pname.trim_start_matches('$').to_string();
+            let tag = exec
+                .resolve_tag_with_targets(unit, alias_targets, type_exports, ptype)
+                .map_err(|err| super::diagnostics::func_param_type(func_name, err))?;
+            exec.check_declaration_tag(&format!("function `{func_name}` param `${clean}`"), &tag)?;
+            if *optional {
+                super::native::optional_zero_value(&tag)
+                    .map(|_| ())
+                    .map_err(|err| {
+                        super::diagnostics::func_optional_param(func_name, &clean, err)
+                    })?;
+            }
+            resolved.push((clean, tag, *optional));
+        }
+        Ok(resolved)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3364,35 +3536,41 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         steps: &[Step],
         module: Option<&str>,
     ) -> DiagnosticResult<()> {
-        let mut env = Env::one_frame(Vec::new());
-        if let Some(module) = module {
-            let mut lets: HashMap<String, Vec<Binding>> = HashMap::new();
-            for entry in self.module_lets.get(module).cloned().unwrap_or_default() {
-                lets.entry(entry.name).or_default().push(Binding {
-                    tag: entry.tag,
-                    guard: entry.guard,
-                    is_const: entry.is_const,
+        let unit = super::import::unit_key(module).to_string();
+        let saved_unit = std::mem::replace(&mut self.active_unit, unit);
+        let outcome: DiagnosticResult<()> = (|| {
+            let mut env = Env::one_frame(Vec::new());
+            if let Some(module) = module {
+                let mut lets: HashMap<String, Vec<Binding>> = HashMap::new();
+                for entry in self.module_lets.get(module).cloned().unwrap_or_default() {
+                    lets.entry(entry.name).or_default().push(Binding {
+                        tag: entry.tag,
+                        guard: entry.guard,
+                        is_const: entry.is_const,
+                    });
+                }
+                env.module = Some(ModuleScope {
+                    key: module.to_string(),
+                    lets,
+                    touched: std::rc::Rc::new(std::cell::Cell::new(false)),
                 });
             }
-            env.module = Some(ModuleScope {
-                key: module.to_string(),
-                lets,
-                touched: std::rc::Rc::new(std::cell::Cell::new(false)),
-            });
-        }
-        let scope = Scope {
-            label,
-            ret: RetCtx::Func(KEYWORD_IMPORT.to_string()),
-            loops: 0,
-            switches: 0,
-            site: None,
-            line: 0,
-            col: 0,
-            idx: 0,
-        };
-        let out = self.walk_body(steps, &mut env, &scope, 0)?;
-        let _ = out;
-        Ok(())
+            let scope = Scope {
+                label,
+                ret: RetCtx::Func(KEYWORD_IMPORT.to_string()),
+                loops: 0,
+                switches: 0,
+                site: None,
+                line: 0,
+                col: 0,
+                idx: 0,
+            };
+            let out = self.walk_body(steps, &mut env, &scope, 0)?;
+            let _ = out;
+            Ok(())
+        })();
+        self.active_unit = saved_unit;
+        outcome
     }
 
     /// Top-level steps run with an empty environment: undeclared
@@ -3535,8 +3713,11 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         };
         // Function-local imports scope to this body (mirroring the
         // runtime dynamic extent): swap in the body's overlay,
-        // restoring the unit sets afterward on every path.
+        // restoring the unit sets afterward on every path. Type
+        // resolution also scopes to the owning unit so unimported
+        // qualified names fail per body, never via caller globals.
         let unit = super::import::unit_key(info.module.as_deref());
+        let saved_unit = std::mem::replace(&mut self.active_unit, unit.to_string());
         let overlay = self
             .body_scopes
             .get(&(unit.to_string(), info.name.clone(), info.line, info.col))
@@ -3546,6 +3727,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         if let Some(targets) = saved {
             self.alias_targets = targets;
         }
+        self.active_unit = saved_unit;
         let out = out?;
         if !enforce_types {
             // Touch probe: reads are recorded in the module scope
@@ -3977,7 +4159,12 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             path,
             rctx.is_entry,
         );
-        env.append_import_target(alias.to_string(), defining, guard.cloned());
+        let host = if defining.is_none() {
+            Some(path.to_string())
+        } else {
+            None
+        };
+        env.append_import_target(alias.to_string(), defining, host, guard.cloned());
     }
 
     fn walk_step(
@@ -4119,16 +4306,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             } => {
                 self.infer_expr(in_expr, env, scope, idx, depth + 1)?;
                 let val_tag = self
-                    .exec
-                    .resolve_tag(var_type)
+                    .resolve_tag_in_env(env, var_type)
                     .map_err(|err| check_diag::check_step_wrap(idx + 1, err))?;
                 let mut fork = env.fork();
                 fork.insert_top(clean_var(var), val_tag, step.guard.as_ref());
                 if let Some(key) = key_var {
                     let key_tag = match key_type {
                         Some(name) => self
-                            .exec
-                            .resolve_tag(name)
+                            .resolve_tag_in_env(env, name)
                             .map_err(|err| check_diag::check_step_wrap(idx + 1, err))?,
                         None => TypeTag::Int,
                     };
@@ -4163,10 +4348,17 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 body,
                 ..
             } => {
-                let resolved = resolve_script_params(self.exec, name, params)?;
+                let effective = self.effective_alias_targets(env);
+                let resolved = Self::resolve_params_with_targets(
+                    self.exec,
+                    &self.active_unit,
+                    &effective,
+                    &self.module_type_exports,
+                    name,
+                    params,
+                )?;
                 let declared = self
-                    .exec
-                    .resolve_tag(return_type)
+                    .resolve_tag_in_env(env, return_type)
                     .map_err(|err| check_diag::check_func_tag(name, err))?;
                 self.exec
                     .check_return_tag(&format!("function `{name}` returns"), &declared)
@@ -4213,8 +4405,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 // reports HANDLE-headed before VOID position. No
                 // per-form restatement of the tag gate or const branch.
                 let tag = self
-                    .exec
-                    .resolve_tag(decl_type)
+                    .resolve_tag_in_env(env, decl_type)
                     .map_err(|err| check_diag::check_step_wrap(idx + 1, err))?;
                 match rhs {
                     oxdock_parser::BindRhs::Expr(expr) => {
@@ -4577,7 +4768,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                                     &clean_var(list),
                                 ));
                             };
-                            Self::check_exact(&expected, &actual, &step_ctx(idx))?;
+                            self.check_exact(&expected, &actual, &step_ctx(idx))?;
                         }
                     }
                     _ => {}
@@ -4861,7 +5052,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 | (TypeTag::Map, TypeTag::MapOf(_))
                 | (TypeTag::List, TypeTag::ListOf(_))
         ) {
-            return Self::check_exact(expected, &actual, ctx);
+            return self.check_exact(expected, &actual, ctx);
         }
         Err(exact_mismatch(ctx, expected, &actual))
     }
@@ -4872,7 +5063,12 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// checks exactly), so mismatches fail here naming the position.
     /// Record comparison is order-free: same names with compatible
     /// types satisfy regardless of declaration order.
-    fn check_exact(expected: &TypeTag, actual: &TypeTag, ctx: &str) -> DiagnosticResult<()> {
+    fn check_exact(
+        &mut self,
+        expected: &TypeTag,
+        actual: &TypeTag,
+        ctx: &str,
+    ) -> DiagnosticResult<()> {
         if tags_equal(expected, actual) {
             return Ok(());
         }
@@ -4883,11 +5079,17 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             // Homogeneous element tags describe every element, so a
             // mismatch fails every index including the first: report
             // it indexed, mirroring the runtime walk's `[0]` path.
+            // Recursive `check_arg` (not `check_exact`) so nested
+            // empties (`{}` into `MAP<INT>`, `[{}]` into
+            // `LIST<MAP<INT>>`) and unions coerce exactly like the
+            // runtime walk instead of failing statically.
             (TypeTag::ListOf(a), TypeTag::ListOf(e)) => {
-                Self::check_exact(e, a, &format!("{ctx}[0]"))
+                self.check_arg(e, StaticTy::Ty(a.as_ref().clone()), &format!("{ctx}[0]"))
             }
-            (TypeTag::MapOf(a), TypeTag::MapOf(e)) => Self::check_exact(e, a, ctx),
-            (TypeTag::HandleOf(a), TypeTag::HandleOf(e)) => Self::check_exact(e, a, ctx),
+            (TypeTag::MapOf(a), TypeTag::MapOf(e)) => {
+                self.check_arg(e, StaticTy::Ty(a.as_ref().clone()), ctx)
+            }
+            (TypeTag::HandleOf(a), TypeTag::HandleOf(e)) => self.check_exact(e, a, ctx),
             (TypeTag::HandleOf(a), TypeTag::Handle) => {
                 if matches!(a.as_ref(), TypeTag::Void) {
                     return Err(exact_mismatch(ctx, expected, actual));
@@ -4906,7 +5108,44 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             (TypeTag::Record(a_fields), TypeTag::Record(e_fields)) => {
                 for field in e_fields.iter() {
                     match a_fields.iter().find(|found| found.name == field.name) {
-                        Some(found) => Self::check_exact(&field.ty, &found.ty, ctx)?,
+                        Some(found) => {
+                            // Strict first (preserves dry-run for uncalled
+                            // bodies and backtick diagnostics); fall back
+                            // to `check_arg` only for unions/empties
+                            // where the runtime walk admits more than
+                            // exact equality (matching ListOf/MapOf).
+                            // Scalar coercible pairs (STRING->BOOL,
+                            // INT->STRING) stay strict here, since
+                            // `coerce_value` is strict inside records.
+                            if self.check_exact(&field.ty, &found.ty, ctx).is_err() {
+                                let lenient = matches!(
+                                    (&field.ty, &found.ty),
+                                    (
+                                        _,
+                                        TypeTag::Union(..)
+                                            | TypeTag::Record(_)
+                                            | TypeTag::Map
+                                            | TypeTag::List,
+                                    ) | (
+                                        TypeTag::Union(..)
+                                            | TypeTag::Record(_)
+                                            | TypeTag::Map
+                                            | TypeTag::List,
+                                        _,
+                                    )
+                                ) || matches!(
+                                    &found.ty,
+                                    TypeTag::Record(f) if f.is_empty()
+                                );
+                                if !lenient
+                                    || self
+                                        .check_arg(&field.ty, StaticTy::Ty(found.ty.clone()), ctx)
+                                        .is_err()
+                                {
+                                    return self.check_exact(&field.ty, &found.ty, ctx);
+                                }
+                            }
+                        }
                         // Optional or defaulted fields may be absent:
                         // binding fills defaults before verifying, so
                         // absence here only fails required fields.
@@ -4931,7 +5170,36 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             }
             (TypeTag::Record(a_fields), TypeTag::MapOf(inner)) => {
                 for field in a_fields.iter() {
-                    Self::check_exact(inner, &field.ty, ctx)?;
+                    // Same strict-first rule as Record-vs-Record above:
+                    // scalar mismatches fail statically (dry-run for
+                    // uncalled bodies), unions/empties defer to
+                    // `check_arg` like ListOf/MapOf elements.
+                    if self.check_exact(inner, &field.ty, ctx).is_err() {
+                        let inner_tag: &TypeTag = inner.as_ref();
+                        let lenient = matches!(
+                            (inner_tag, &field.ty),
+                            (
+                                _,
+                                TypeTag::Union(..)
+                                    | TypeTag::Record(_)
+                                    | TypeTag::Map
+                                    | TypeTag::List,
+                            ) | (
+                                TypeTag::Union(..)
+                                    | TypeTag::Record(_)
+                                    | TypeTag::Map
+                                    | TypeTag::List,
+                                _,
+                            )
+                        ) || matches!(&field.ty, TypeTag::Record(f) if f.is_empty());
+                        if !lenient
+                            || self
+                                .check_arg(inner, StaticTy::Ty(field.ty.clone()), ctx)
+                                .is_err()
+                        {
+                            return self.check_exact(inner, &field.ty, ctx);
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -4953,7 +5221,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     && a_members.iter().all(|actual| {
                         e_members
                             .iter()
-                            .any(|member| Self::check_exact(member, actual, ctx).is_ok())
+                            .any(|member| self.check_exact(member, actual, ctx).is_ok())
                     })
                 {
                     Ok(())
@@ -4970,7 +5238,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             (_, TypeTag::Union(_, e_members)) => {
                 if e_members
                     .iter()
-                    .any(|member| Self::check_exact(member, actual, ctx).is_ok())
+                    .any(|member| self.check_exact(member, actual, ctx).is_ok())
                 {
                     Ok(())
                 } else {
@@ -5647,14 +5915,12 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 return Ok(StaticTy::Ty(TypeTag::List));
             };
             return Ok(self
-                .exec
                 .resolve_tag(&spelling)
                 .map(StaticTy::Ty)
                 .unwrap_or(StaticTy::Ty(TypeTag::List)));
         }
         let spelling = format!("{LIST_TYPE_NAME}<{}>", render_structural(first));
         Ok(self
-            .exec
             .resolve_tag(&spelling)
             .map(StaticTy::Ty)
             .unwrap_or(StaticTy::Ty(TypeTag::List)))
@@ -5689,7 +5955,6 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         }
         let spelling = format!("{MAP_TYPE_NAME}<{}>", parts.join(", "));
         Ok(self
-            .exec
             .resolve_tag(&spelling)
             .map(StaticTy::Ty)
             .unwrap_or(StaticTy::Ty(TypeTag::Map)))
@@ -6305,17 +6570,49 @@ mod tests {
         // ANY passes), exactly like LIST<ANY> vs LIST<STRING> — the
         // strict top-down checker (is_compatible) has no such
         // deferral by design.
+        use oxdock_fs::MockFs;
+        let fs = MockFs::new();
+        let state: ExecState<MockProcessManager> =
+            crate::exec::new_state(Box::new(fs), crate::exec::ExecIo::new()).expect("state");
+        let mut checker = Checker::new(&state);
         use std::sync::Arc;
-        type C = Checker<'static, MockProcessManager>;
         let string_handle = || TypeTag::HandleOf(Arc::new(TypeTag::String));
         let void_handle = || TypeTag::HandleOf(Arc::new(TypeTag::Void));
         let any_handle = || TypeTag::HandleOf(Arc::new(TypeTag::Any));
-        assert!(C::check_exact(&TypeTag::Handle, &string_handle(), "t").is_ok());
-        assert!(C::check_exact(&TypeTag::Handle, &void_handle(), "t").is_err());
-        assert!(C::check_exact(&string_handle(), &string_handle(), "t").is_ok());
-        assert!(C::check_exact(&string_handle(), &any_handle(), "t").is_ok());
-        assert!(C::check_exact(&any_handle(), &TypeTag::Handle, "t").is_ok());
-        assert!(C::check_exact(&string_handle(), &TypeTag::Handle, "t").is_err());
-        assert!(C::check_exact(&void_handle(), &TypeTag::Handle, "t").is_err());
+        assert!(
+            checker
+                .check_exact(&TypeTag::Handle, &string_handle(), "ctx")
+                .is_ok()
+        );
+        assert!(
+            checker
+                .check_exact(&TypeTag::Handle, &void_handle(), "ctx")
+                .is_err()
+        );
+        assert!(
+            checker
+                .check_exact(&string_handle(), &string_handle(), "ctx")
+                .is_ok()
+        );
+        assert!(
+            checker
+                .check_exact(&string_handle(), &any_handle(), "ctx")
+                .is_ok()
+        );
+        assert!(
+            checker
+                .check_exact(&any_handle(), &TypeTag::Handle, "ctx")
+                .is_ok()
+        );
+        assert!(
+            checker
+                .check_exact(&string_handle(), &TypeTag::Handle, "ctx")
+                .is_err()
+        );
+        assert!(
+            checker
+                .check_exact(&void_handle(), &TypeTag::Handle, "ctx")
+                .is_err()
+        );
     }
 }

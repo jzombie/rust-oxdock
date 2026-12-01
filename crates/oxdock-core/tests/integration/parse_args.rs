@@ -82,10 +82,11 @@ fn parse_args_flags_only_shape_omits_positionals() {
     let root = guard_root(&temp);
     let script = indoc! {r#"
         IMPORT [STD]
-        # Empty positionals are omitted, so a flags only shape
-        # binds clean.
+        # Empty positionals are omitted, so declare the slot optional
+        # to bind a flags-only run clean.
         TYPE FLAGS = MAP<model: STRING>
-        TYPE PARSED = MAP<flags: FLAGS>
+        TYPE POSITIONS = LIST<STRING>
+        TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
         LET $parsed: PARSED = PARSE_ARGS(["--model=x"])
         LET $flags: FLAGS = $parsed.flags
         ASSERT_EQ $flags.model "x"
@@ -117,7 +118,8 @@ fn parse_args_missing_required_and_unknown_flag_fail() {
     let missing = indoc! {r#"
         IMPORT [STD]
         TYPE FLAGS = MAP<model: STRING>
-        TYPE PARSED = MAP<flags: FLAGS>
+        TYPE POSITIONS = LIST<STRING>
+        TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
         LET $parsed: PARSED = PARSE_ARGS([])
     "#};
     let err = run_err(&root, missing);
@@ -125,7 +127,8 @@ fn parse_args_missing_required_and_unknown_flag_fail() {
     let unknown = indoc! {r#"
         IMPORT [STD]
         TYPE FLAGS = MAP<model: STRING>
-        TYPE PARSED = MAP<flags: FLAGS>
+        TYPE POSITIONS = LIST<STRING>
+        TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
         LET $parsed: PARSED = PARSE_ARGS(["--model=x", "--nope=1"])
     "#};
     let err = run_err(&root, unknown);

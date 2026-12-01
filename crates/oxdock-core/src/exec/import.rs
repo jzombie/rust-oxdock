@@ -22,7 +22,6 @@ use oxdock_parser::{
 };
 use oxdock_process::ProcessManager;
 
-use super::resolve_script_params;
 use super::state::{ExecState, RawFuncDef, ScopeAliasFrame};
 use super::steps::{Flow, StepCtx, execute_steps};
 
@@ -466,10 +465,10 @@ pub(crate) fn import_funcs<P: ProcessManager>(
             }
             if let Some(alias) = alias {
                 // Harvest aliases register like file imports; no funcs
-                // to define. Recorded with no defining file so the
-                // runtime placeholder gate still treats the alias
-                // as known.
-                record_executed_alias(cx.state, alias, None);
+                // to define. Recorded with no defining file but the
+                // host name so type binding filters to that host's
+                // own types (never every host module's).
+                record_executed_alias_full(cx.state, alias, None, Some(path.to_string()));
             }
             return Ok(());
         }
@@ -535,8 +534,9 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                 // This preserves loud failure without restating it.
                 return Err(import_diag::import_unknown_function(path, name));
             };
-            let resolved_params = resolve_script_params(cx.state, name, &def.0)?;
-            let return_tag = cx.state.resolve_tag(&def.1)?;
+            let resolved_params =
+                super::native::resolve_script_params_for_unit(cx.state, &key, name, &def.0)?;
+            let return_tag = cx.state.resolve_tag_for_unit(&key, &def.1)?;
             cx.state
                 .check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
             // Owner-tagged with the module: calls resolve names against
@@ -1094,8 +1094,10 @@ pub(crate) fn import_file<P: ProcessManager>(
             {
                 let canonical = super::native::file_func_key(&key, name);
                 if cx.state.functions.get(&canonical).is_none() {
-                    let resolved_params = resolve_script_params(cx.state, name, params)?;
-                    let return_tag = cx.state.resolve_tag(return_type)?;
+                    let resolved_params = super::native::resolve_script_params_for_unit(
+                        cx.state, &key, name, params,
+                    )?;
+                    let return_tag = cx.state.resolve_tag_for_unit(&key, return_type)?;
                     cx.state
                         .check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
                     cx.state.functions.define_file_func(
@@ -2077,6 +2079,19 @@ pub(crate) fn record_executed_alias<P: ProcessManager>(
     alias: &str,
     defining: Option<String>,
 ) {
+    record_executed_alias_full(state, alias, defining, None);
+}
+
+/// Full alias record carrying the host module name for host-only
+/// imports (`IMPORT [STD AS S]` records `S -> host STD`). File
+/// imports pass `Some(key)` with `None` host; host imports pass
+/// `None` file with `Some(host)`.
+pub(crate) fn record_executed_alias_full<P: ProcessManager>(
+    state: &mut ExecState<P>,
+    alias: &str,
+    defining: Option<String>,
+    host: Option<String>,
+) {
     let unit = active_unit_key(state);
     let depth = state.scope_stack.len();
     if let Some(frame) = state
@@ -2090,7 +2105,7 @@ pub(crate) fn record_executed_alias<P: ProcessManager>(
             .targets
             .entry(alias.to_string())
             .or_default()
-            .push((defining, None));
+            .push((defining, host, None));
         return;
     }
     if !state.scope_stack.is_empty() && !state.init_scope_depths.contains(&depth) {
@@ -2104,14 +2119,14 @@ pub(crate) fn record_executed_alias<P: ProcessManager>(
                 .targets
                 .entry(alias.to_string())
                 .or_default()
-                .push((defining, None));
+                .push((defining, host, None));
             return;
         }
         let mut targets = super::native::AliasTargets::new();
         targets
             .entry(alias.to_string())
             .or_default()
-            .push((defining, None));
+            .push((defining, host, None));
         state.scope_alias_frames.push(ScopeAliasFrame {
             depth,
             unit,
@@ -2125,7 +2140,7 @@ pub(crate) fn record_executed_alias<P: ProcessManager>(
         .or_default()
         .entry(alias.to_string())
         .or_default();
-    targets.push((defining, None));
+    targets.push((defining, host, None));
 }
 
 /// Static-phase twin of [`resolve_top_level`]: no filesystem reads.

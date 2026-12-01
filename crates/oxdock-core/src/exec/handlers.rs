@@ -2639,9 +2639,12 @@ pub(crate) fn define_func<P: ProcessManager>(
 ) -> DiagnosticResult<()> {
     // Resolve param and return type names where the directory lives, so the
     // registry only ever holds tags. Unknown names fail here naming
-    // the function and every known type and schema.
-    let resolved = super::resolve_script_params(cx.state, name, params)?;
-    let return_tag = cx.state.resolve_tag(return_type)?;
+    // the function and every known type and schema. Resolution scopes
+    // to the defining file's unit (owner on the module stack), never
+    // the importer's active unit, so `CONFIG` in lib resolves in lib.
+    let owner_unit = super::import::unit_key(cx.state.current_module().as_deref()).to_string();
+    let resolved = super::resolve_script_params_for_unit(cx.state, &owner_unit, name, params)?;
+    let return_tag = cx.state.resolve_tag_for_unit(&owner_unit, return_type)?;
     cx.state
         .check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
     // Runtime counterpart of the parse-time scope validation; the single
@@ -2950,90 +2953,43 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                 cx.state.fs.restore_selection(*selection);
                 cx.state.cwd = cwd.clone();
             }
-            // Module-owned bodies resolve their own file's TYPE aliases
-            // first, shadowing globals for the call: a file's bodies
-            // validate against the same view (see phase 1), so imports
-            // never leak bare names yet self-contained files keep
-            // working. Harvested types stay global by explicit request.
-            // Qualified imports resolve against the defining file's own
-            // namespace (#340): `TYPES::FOO` with `FOO = MAP<x: INNER>`
-            // canonicalizes `INNER` in `types.oxfile` before entering
-            // the importer's table, so neither private names nor the
-            // exporter's aliases leak or hijack the caller's scope.
-            // Entry functions (`module_key == None`) resolve against
-            // the entry unit exactly like modules do.
+            // Per-unit frozen namespace: the callee resolves in its
+            // own unit's tables (built in the defining file's
+            // namespace), never caller entries. `resolve_tag` reads
+            // `active_unit_key` plus `unit_alias_targets`, which
+            // already see the pushed call frame, so no clone, diff,
+            // wipe, or restore here: function-local and block-local
+            // `IMPORT`s work for types exactly like `FUNC` calls.
             let owner_unit = super::import::unit_key(module_key.as_deref()).to_string();
-            let caller_unit = super::import::active_unit_key(cx.state);
-            let owner_steps: Vec<Step> = if let Some(owner) = module_key.as_deref() {
-                cx.state
-                    .modules
-                    .get(owner)
-                    .map(|record| record.steps.clone())
-                    .unwrap_or_default()
-            } else {
-                cx.state
-                    .modules
-                    .get(super::import::ENTRY_UNIT)
-                    .map(|record| record.steps.clone())
-                    .unwrap_or_default()
-            };
-            let mut owner_aliases: Vec<(String, String)> =
-                super::typing::collect_type_aliases(&owner_steps, cx.state)?
-                    .into_iter()
-                    .collect();
-            let qualified =
-                super::typing::canonical_qualified_aliases_for_unit(cx.state, &owner_unit)?;
-            owner_aliases.extend(qualified);
-            // Isolate the callee namespace: drop caller-unit bare
-            // aliases the callee does not define and caller qualified
-            // aliases the callee does not import, keeping harvested
-            // globals (never defined in the caller unit) intact.
-            let caller_steps: Vec<Step> = if caller_unit == super::import::ENTRY_UNIT {
-                cx.state
-                    .modules
-                    .get(super::import::ENTRY_UNIT)
-                    .map(|record| record.steps.clone())
-                    .unwrap_or_default()
-            } else {
-                cx.state
-                    .modules
-                    .get(&caller_unit)
-                    .map(|record| record.steps.clone())
-                    .unwrap_or_default()
-            };
-            let caller_bare: std::collections::HashSet<String> =
-                super::typing::collect_type_aliases(&caller_steps, cx.state)
-                    .map(|aliases| aliases.into_keys().collect())
-                    .unwrap_or_default();
-            let owner_bare: std::collections::HashSet<String> = owner_aliases
-                .iter()
-                .filter(|(name, _)| !name.contains("::"))
-                .map(|(name, _)| name.clone())
-                .collect();
-            let owner_qualified: std::collections::HashSet<String> = owner_aliases
-                .iter()
-                .filter(|(name, _)| name.contains("::"))
-                .map(|(name, _)| name.clone())
-                .collect();
-            let saved_type_aliases = cx.state.type_aliases.clone();
-            let stale: Vec<String> = cx
-                .state
-                .type_aliases
-                .keys()
-                .filter(|key| {
-                    if key.contains("::") {
-                        !owner_qualified.contains(*key)
-                    } else {
-                        caller_bare.contains(*key) && !owner_bare.contains(*key)
+            // Scope resolution to the callee unit. Tables were built
+            // during the static closure; direct-API runs without a
+            // closure build them lazily here from live modules.
+            if !cx.state.type_registry.units.contains_key(&owner_unit) {
+                let mut raw_bare: HashMap<String, HashMap<String, String>> = HashMap::new();
+                for (unit, record) in cx.state.modules.iter() {
+                    // `ENTRY_UNIT` record holds entry steps when present.
+                    if let Ok(aliases) =
+                        super::typing::collect_type_aliases(&record.steps, cx.state)
+                    {
+                        raw_bare.insert(unit.clone(), aliases);
                     }
-                })
-                .cloned()
-                .collect();
-            for key in stale {
-                cx.state.remove_alias(&key);
-            }
-            for (name, target) in &owner_aliases {
-                cx.state.register_alias(name.clone(), target.clone());
+                }
+                let mut targets_all: HashMap<String, super::native::AliasTargets> = HashMap::new();
+                for unit in raw_bare.keys() {
+                    targets_all.insert(
+                        unit.clone(),
+                        super::import::unit_alias_targets(cx.state, unit),
+                    );
+                }
+                targets_all.insert(
+                    owner_unit.clone(),
+                    super::import::unit_alias_targets(cx.state, &owner_unit),
+                );
+                let mut exports_map: HashMap<String, Vec<String>> = HashMap::new();
+                for (unit, record) in cx.state.modules.iter() {
+                    exports_map.insert(unit.clone(), record.exports.types.clone());
+                }
+                super::typing::build_unit_tables(cx.state, &raw_bare, &targets_all, &exports_map)?;
             }
             // Module-owned bodies execute with their module on the
             // context stack, so name resolution falls back to the
@@ -3147,7 +3103,6 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
             cx.state.isolated_stack = saved_isolated;
             cx.state.call_depth -= 1;
             let _ = cx.state.module_stack.pop();
-            cx.state.restore_aliases(saved_type_aliases);
             return match (outcome, pop_res) {
                 (Ok(value), Ok(())) => {
                     let _ = (&def.return_type, &def.return_spelling, def.is_async);

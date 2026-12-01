@@ -56,7 +56,8 @@ pub use self::native::{
     FuncKind, FuncMeta, FuncParam, FunctionRegistry, HostModule, HostRegistration, NativeFn,
     OxDockFn, ParamOption, PreRunCheck, PureFn, PureTable, RecordSchema, builtin_function_metas,
     builtin_function_names, check_script_param_tags, fill_optional_args, optional_zero_value,
-    placeholder_resolver, required_arity, resolve_script_params, std_module_table,
+    placeholder_resolver, required_arity, resolve_script_params, resolve_script_params_for_unit,
+    std_module_table,
 };
 pub use self::state::ExecState;
 pub use self::state::MAX_RUNNING_TASKS;
@@ -463,6 +464,7 @@ pub(crate) fn new_state<P: ProcessManager>(
         record_schemas: std::collections::HashMap::new(),
         module_states: std::collections::HashMap::new(),
         type_aliases: std::collections::HashMap::new(),
+        type_registry: Default::default(),
         type_env_digest: 0,
         call_depth: 0,
         init_inherit_stack: Vec::new(),

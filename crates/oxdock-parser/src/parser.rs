@@ -4361,6 +4361,14 @@ fn parse_type_atom(toks: &[Tok], pos: usize) -> Option<usize> {
         _ => return None,
     }
     let mut p = skip_type_nl(toks, pos + 1);
+    // Qualified `ALIAS::NAME`: two colons plus a second uppercase word.
+    // The renderer joins tokens joint-aware so the spelling keeps `::`.
+    if matches!(toks.get(p).map(|t| &t.kind), Some(TokKind::Punct(':')))
+        && matches!(toks.get(p + 1).map(|t| &t.kind), Some(TokKind::Punct(':')))
+        && matches!(toks.get(p + 2).map(|t| &t.kind), Some(TokKind::Word(w)) if is_upper_ident(w))
+    {
+        p = skip_type_nl(toks, p + 3);
+    }
     if matches!(toks.get(p).map(|t| &t.kind), Some(TokKind::Punct('<'))) {
         p = parse_type_args(toks, skip_type_nl(toks, p + 1))?;
         p = skip_type_nl(toks, p);

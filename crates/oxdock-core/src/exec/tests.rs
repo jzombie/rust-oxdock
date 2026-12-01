@@ -1005,6 +1005,7 @@ fn create_exec_state(fs: MockFs) -> ExecState<MockProcessManager> {
         record_schemas: std::collections::HashMap::new(),
         module_states: std::collections::HashMap::new(),
         type_aliases: std::collections::HashMap::new(),
+        type_registry: Default::default(),
         type_env_digest: 0,
         call_depth: 0,
         init_inherit_stack: Vec::new(),
@@ -4998,7 +4999,7 @@ fn resolve_tag_rejects_generic_arity_violations() {
         "{err:#}"
     );
     let err = state
-        .resolve_tag("MAP<STRING>")
+        .resolve_tag("MAP<STRING, INT>")
         .expect_err("bare MAP field must fail");
     assert!(
         format!("{err:#}").contains("`MAP` fields require `name: TYPE`"),
@@ -8258,6 +8259,87 @@ fn file_import_same_type_name_coexists_namespaced() {
 }
 
 #[test]
+fn scoped_generic_inner_never_shares_across_units() {
+    // Regression for cross-unit intern poisoning: `LIST<INNER>` must
+    // resolve per defining unit, never through a process-global
+    // spelling cache. `a` defines `INNER = STRING`, `b` defines
+    // `INNER = INT`; both entry lists bind and `b` rejects strings.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a_inner.oxdock",
+        indoc! {r#"
+            TYPE INNER = STRING
+            FUNC TAKE($x: LIST<INNER>): STRING {
+                RETURN "a"
+            }
+            EXPORT TAKE
+            EXPORT TYPE INNER
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "b_inner.oxdock",
+        indoc! {r#"
+            TYPE INNER = INT
+            FUNC TAKE($x: LIST<INNER>): STRING {
+                RETURN "b"
+            }
+            EXPORT TAKE
+            EXPORT TYPE INNER
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT ["a_inner.oxdock" AS A]
+        IMPORT ["b_inner.oxdock" AS B]
+        LET $a: STRING = A::TAKE(["ok"])
+        LET $b: STRING = B::TAKE([1])
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("per-unit LIST<INNER> coexists");
+    assert_eq!(bindings.get("a").and_then(|v| v.as_str()), Some("a"));
+    assert_eq!(bindings.get("b").and_then(|v| v.as_str()), Some("b"));
+    // Wrong element for `b` fails: `STRING` never coerces into `INT`.
+    let fs2 = MockFs::new();
+    seed_lib(
+        &fs2,
+        "a_inner.oxdock",
+        indoc! {r#"
+            TYPE INNER = STRING
+            FUNC TAKE($x: LIST<INNER>): STRING {
+                RETURN "a"
+            }
+            EXPORT TAKE
+            EXPORT TYPE INNER
+        "#},
+    );
+    seed_lib(
+        &fs2,
+        "b_inner.oxdock",
+        indoc! {r#"
+            TYPE INNER = INT
+            FUNC TAKE($x: LIST<INNER>): STRING {
+                RETURN "b"
+            }
+            EXPORT TAKE
+            EXPORT TYPE INNER
+        "#},
+    );
+    let bad = parse_entry(indoc! {r#"
+        IMPORT ["a_inner.oxdock" AS A]
+        IMPORT ["b_inner.oxdock" AS B]
+        LET $b: STRING = B::TAKE(["bad"])
+    "#});
+    let err = run_expect_err(Box::new(fs2), &bad, MockProcessManager::default());
+    assert!(format!("{err:#}").contains("INT"), "{err:#}");
+}
+
+#[test]
 fn file_import_from_runs_nested_imports() {
     let fs = MockFs::new();
     seed_lib(
@@ -10904,6 +10986,7 @@ fn workflow_inline_scripts_pass_static_gate() {
                 record_schemas: std::collections::HashMap::new(),
                 module_states: std::collections::HashMap::new(),
                 type_aliases: std::collections::HashMap::new(),
+                type_registry: Default::default(),
                 type_env_digest: 0,
                 call_depth: 0,
                 init_inherit_stack: Vec::new(),
@@ -11683,7 +11766,7 @@ fn missing_import_hint_names_exporter_and_spelling() {
     let mut targets: super::native::AliasTargets = HashMap::new();
     targets.insert(
         "LIB".to_string(),
-        vec![(Some("shared.oxfile".to_string()), None)],
+        vec![(Some("shared.oxfile".to_string()), None, None)],
     );
     let hint =
         super::native::missing_import_hint(files.clone(), &targets, "LIB2::OUT_DIR").expect("hint");
@@ -11723,7 +11806,7 @@ fn missing_import_hint_names_exporter_and_spelling() {
     // exists.
     targets.insert(
         "LIBB".to_string(),
-        vec![(Some("shared.oxfile".to_string()), None)],
+        vec![(Some("shared.oxfile".to_string()), None, None)],
     );
     let hint =
         super::native::missing_import_hint(files.clone(), &targets, "LIB::OUT_DIR").expect("hint");
@@ -12075,11 +12158,13 @@ fn qualified_export_rejects_caller_scope_shape() {
 
 #[test]
 fn qualified_export_expands_transitive_import_alias() {
-    // Two-unit chain with colliding aliases: `types.oxfile` imports
-    // `base.oxfile AS BASE` (for a func) and exports `FOO` naming
-    // private `INNER`; `leaf.oxfile` imports a *different* file as
-    // `BASE`. `TYPES::FOO` must expand against the exporter's own
-    // unit targets, never the importer's colliding `BASE`.
+    // Two-hop qualified chain with colliding aliases: `base.oxfile`
+    // exports `ID = STRING`, `other.oxfile` exports `ID = INT`;
+    // `types.oxfile` imports `base AS BASE` and exports
+    // `FOO = MAP<id?: BASE::ID>`. `leaf` imports `types AS TYPES`
+    // plus a *different* `other AS BASE`. `TYPES::FOO` must expand
+    // against the exporter's own `BASE::ID = STRING`, never the
+    // importer's colliding `BASE::ID = INT`.
     let fs = MockFs::new();
     seed_lib(
         &fs,
@@ -12087,10 +12172,18 @@ fn qualified_export_expands_transitive_import_alias() {
         indoc! {r#"
             IMPORT [STD]
             WORKSPACE SYSTEM
-            EXPORT [FUNC PING]
-            FUNC PING(): STRING {
-                RETURN "base"
-            }
+            EXPORT [TYPE ID]
+            TYPE ID = STRING
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "other.oxfile",
+        indoc! {r#"
+            IMPORT [STD]
+            WORKSPACE SYSTEM
+            EXPORT [TYPE ID]
+            TYPE ID = INT
         "#},
     );
     seed_lib(
@@ -12100,20 +12193,7 @@ fn qualified_export_expands_transitive_import_alias() {
             IMPORT [STD, "base.oxfile" AS BASE]
             WORKSPACE SYSTEM
             EXPORT [TYPE FOO]
-            TYPE INNER = STRING
-            TYPE FOO = MAP<id?: INNER>
-        "#},
-    );
-    seed_lib(
-        &fs,
-        "other.oxfile",
-        indoc! {r#"
-            IMPORT [STD]
-            WORKSPACE SYSTEM
-            EXPORT [FUNC PING]
-            FUNC PING(): STRING {
-                RETURN "other"
-            }
+            TYPE FOO = MAP<id?: BASE::ID>
         "#},
     );
     seed_lib(
@@ -12125,7 +12205,6 @@ fn qualified_export_expands_transitive_import_alias() {
             EXPORT [FUNC GO]
             FUNC GO(): STRING {
                 LET $c: TYPES::FOO = {id: "ok"}
-                LET $who: STRING = BASE::PING()
                 RETURN $c.id
             }
         "#},
@@ -12145,7 +12224,64 @@ fn qualified_export_expands_transitive_import_alias() {
     assert_eq!(
         bindings.get("out").and_then(|v| v.as_str()),
         Some("ok"),
-        "TYPES::FOO carries defining-file STRING despite colliding BASE"
+        "TYPES::FOO carries base STRING despite colliding BASE"
+    );
+    // Same fixture, wrong shape: `{id: 1}` fits only the importer's
+    // colliding `BASE::ID = INT`, so it must fail against the
+    // exporter's `STRING` without any `BASE::ID` collision.
+    let fs2 = MockFs::new();
+    for (name, content) in [
+        (
+            "base.oxfile",
+            indoc! {r#"
+                IMPORT [STD]
+                WORKSPACE SYSTEM
+                EXPORT [TYPE ID]
+                TYPE ID = STRING
+            "#},
+        ),
+        (
+            "other.oxfile",
+            indoc! {r#"
+                IMPORT [STD]
+                WORKSPACE SYSTEM
+                EXPORT [TYPE ID]
+                TYPE ID = INT
+            "#},
+        ),
+        (
+            "types.oxfile",
+            indoc! {r#"
+                IMPORT [STD, "base.oxfile" AS BASE]
+                WORKSPACE SYSTEM
+                EXPORT [TYPE FOO]
+                TYPE FOO = MAP<id?: BASE::ID>
+            "#},
+        ),
+        (
+            "leaf.oxfile",
+            indoc! {r#"
+                IMPORT [STD, "types.oxfile" AS TYPES, "other.oxfile" AS BASE]
+                WORKSPACE SYSTEM
+                EXPORT [FUNC GO]
+                FUNC GO(): STRING {
+                    LET $c: TYPES::FOO = {id: 1}
+                    RETURN "unreachable"
+                }
+            "#},
+        ),
+    ] {
+        seed_lib(&fs2, name, content);
+    }
+    let steps2 = parse_entry(indoc! {r#"
+        IMPORT [STD, "leaf.oxfile" AS LEAF]
+        WORKSPACE SYSTEM
+        LET $out: STRING = LEAF::GO()
+    "#});
+    let err = run_expect_err(Box::new(fs2), &steps2, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("expected `STRING`"),
+        "importer INT must fail exporter STRING: {err:#}"
     );
 }
 
@@ -12251,14 +12387,16 @@ fn entry_type_resolves_in_entry_function() {
 
 #[test]
 fn empty_map_literal_binds_homogeneous_map() {
-    // `{}` into `MAP<ANY>` (`MapOf`) succeeds vacuously, and
-    // populated literals check elementwise against the value type.
+    // `{}` into `MAP<INT>` (`MapOf`) succeeds vacuously; populated
+    // literals check elementwise; mismatched values fail naming the
+    // position; nested empties coerce like the runtime walk.
     let fs = MockFs::new();
     let steps = parse_entry(indoc! {r#"
         IMPORT [STD]
         WORKSPACE SYSTEM
-        LET $m: MAP<ANY> = {}
-        LET $n: MAP<ANY> = {a: 1}
+        LET $m: MAP<INT> = {}
+        LET $n: MAP<INT> = {a: 1}
+        LET $xs: LIST<MAP<INT>> = [{}]
     "#});
     let (_, _, bindings) = run_steps_with_manager(
         Box::new(fs),
@@ -12280,6 +12418,114 @@ fn empty_map_literal_binds_homogeneous_map() {
             .and_then(|v| v.as_map())
             .is_some_and(|m| m.len() == 1),
         "populated map binds clean"
+    );
+    assert!(
+        bindings
+            .get("xs")
+            .and_then(|v| v.as_list())
+            .is_some_and(|l| l.len() == 1),
+        "nested empty binds clean"
+    );
+    // Mismatched value type fails statically.
+    let fs2 = MockFs::new();
+    let steps2 = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        WORKSPACE SYSTEM
+        LET $bad: MAP<INT> = {a: "bad"}
+    "#});
+    let err = run_expect_err(Box::new(fs2), &steps2, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("expected `INT`"),
+        "bad value must fail: {err:#}"
+    );
+}
+
+#[test]
+fn exported_record_defaults_materialize() {
+    // Exported `MAP<retries: INT = 3>` keeps its default through the
+    // per-unit `TypeTag` tables (no string round-trip loss): `{}` fills
+    // to `3` at runtime.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "types.oxfile",
+        indoc! {r#"
+            IMPORT [STD]
+            WORKSPACE SYSTEM
+            EXPORT [TYPE CFG]
+            TYPE CFG = MAP<retries: INT = 3>
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "leaf.oxfile",
+        indoc! {r#"
+            IMPORT [STD, "types.oxfile" AS TYPES]
+            WORKSPACE SYSTEM
+            EXPORT [FUNC GO]
+            FUNC GO(): INT {
+                LET $c: TYPES::CFG = {}
+                RETURN $c.retries
+            }
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD, "leaf.oxfile" AS LEAF]
+        WORKSPACE SYSTEM
+        LET $out: INT = LEAF::GO()
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("exported default materializes");
+    assert_eq!(
+        bindings.get("out").and_then(|v| v.as_i64()),
+        Some(3),
+        "default retries fills"
+    );
+}
+
+#[test]
+fn caller_qualified_type_fails_dry_run_without_call() {
+    // Unimported `TYPES::FOO` fails static validation even when the
+    // offending function is never called: dry-run sees the same
+    // per-unit tables as execution.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "types.oxfile",
+        indoc! {r#"
+            IMPORT [STD]
+            WORKSPACE SYSTEM
+            EXPORT [TYPE FOO]
+            TYPE FOO = MAP<a?: STRING>
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "leaf.oxfile",
+        indoc! {r#"
+            IMPORT [STD]
+            WORKSPACE SYSTEM
+            EXPORT [FUNC GO]
+            FUNC GO(): STRING {
+                LET $c: TYPES::FOO = {}
+                RETURN "unreachable"
+            }
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD, "types.oxfile" AS TYPES, "leaf.oxfile" AS LEAF]
+        WORKSPACE SYSTEM
+        LET $ok: STRING = "never calls GO"
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("TYPES::FOO"),
+        "dry-run must fail closed without a call: {err:#}"
     );
 }
 

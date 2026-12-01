@@ -113,14 +113,18 @@ pub struct ExecState<P: ProcessManager> {
     /// additionally refuses writes through `LET`-bound aliases.
     pub(super) const_scopes: Vec<HashSet<String>>,
     /// Name directory for type resolution: startup descriptors plus the
-    /// run's host descriptors. Words carry their own vtables, so this map
-    /// serves only name queries (declarations, `TYPES()`, `TYPE_DESCRIBE`).
-    pub(super) types: HashMap<String, &'static TypeDescriptor>,
+    /// run's host descriptors. Each entry carries its owning module
+    /// (`""` for startup globals): `HM::T` sees only `HOST`'s own
+    /// types, never every host module's. Words carry their own
+    /// vtables, so this map serves only name queries (declarations,
+    /// `TYPES()`, `TYPE_DESCRIBE`).
+    pub(super) types: HashMap<String, HostTypeEntry>,
     /// Named record schemas for shaped MAP bindings: schema name to its
-    /// field table. Populated from host modules alongside descriptors, so
-    /// `LET $s: SSH_SESSION_INFO` resolves exactly when the owning module
-    /// is registered. Impossible to reference an unregistered schema.
-    pub(super) record_schemas: HashMap<String, Arc<[Field]>>,
+    /// field table plus owning module. Populated from host modules
+    /// alongside descriptors, so `LET $s: SSH_SESSION_INFO` resolves
+    /// exactly when the owning module is registered. Impossible to
+    /// reference an unregistered schema.
+    pub(super) record_schemas: HashMap<String, RecordSchemaEntry>,
     /// Module-shared state stashed at registration, keyed by owning
     /// module name plus value type. Bodies fetch it through
     /// `StepCtx::module_state` instead of hand-built closures, so
@@ -132,6 +136,13 @@ pub struct ExecState<P: ProcessManager> {
     /// from top-level `TYPE` steps before the static pass, so forward
     /// references resolve run-wide at first coercion.
     pub(super) type_aliases: HashMap<String, String>,
+    /// Frozen per-unit type registry: bare `NAME` to `TypeTag` per
+    /// defining unit plus harvested globals visible everywhere.
+    /// Built once per closure from each file's own namespace;
+    /// qualified `ALIAS::NAME` resolves on demand through the
+    /// active `AliasTargets` plus `guards_overlap`, never from a
+    /// precomputed qualified table.
+    pub(super) type_registry: TypeRegistry,
     /// Digest of the type environment above (aliases, schemas, custom
     /// types), folded per mutation: interned rendered tags key on
     /// spelling plus this digest, so one run's alias-dependent
@@ -337,6 +348,38 @@ pub(super) struct CallAliasFrame {
     pub(super) unit: String,
     pub(super) depth: usize,
     pub(super) targets: super::native::AliasTargets,
+}
+
+/// Host type entry: descriptor plus owning module (`""` for
+/// startup globals). Ownership lives with the descriptor entry,
+/// never in a side map, so `HM::T` filters by `entry.module`.
+#[derive(Clone)]
+pub(super) struct HostTypeEntry {
+    pub(super) descriptor: &'static TypeDescriptor,
+    pub(super) module: String,
+}
+
+/// Record schema entry: field table plus owning module, matching
+/// [`HostTypeEntry`] so host schemas filter the same way.
+#[derive(Clone)]
+pub(super) struct RecordSchemaEntry {
+    pub(super) fields: std::sync::Arc<[Field]>,
+    pub(super) module: String,
+}
+
+/// Frozen per-unit type registry: bare `NAME` to `TypeTag` per
+/// defining unit plus harvested globals visible everywhere.
+/// Qualified `ALIAS::NAME` resolves on demand through the active
+/// `AliasTargets` plus `guards_overlap`, never from a precomputed
+/// table, so function-local and block-local `IMPORT`s work for
+/// types exactly like they do for `FUNC` calls.
+#[derive(Clone, Default)]
+pub(super) struct TypeRegistry {
+    /// Defining unit key to bare `NAME` to resolved tag.
+    pub(super) units: HashMap<String, HashMap<String, TypeTag>>,
+    /// Harvested bare globals: explicit `TYPE T` harvests resolved
+    /// in their defining file's namespace, visible in every unit.
+    pub(super) harvested: HashMap<String, TypeTag>,
 }
 
 /// One parsed file module (#115), keyed by resolved display path: parse
@@ -960,6 +1003,7 @@ impl<P: ProcessManager> ExecState<P> {
             record_schemas: self.record_schemas.clone(),
             module_states: self.module_states.clone(),
             type_aliases: self.type_aliases.clone(),
+            type_registry: self.type_registry.clone(),
             type_env_digest: self.type_env_digest,
             call_depth: self.call_depth,
             init_inherit_stack: self.init_inherit_stack.clone(),

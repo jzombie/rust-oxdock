@@ -18,7 +18,7 @@ use oxdock_parser::{
     KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE, KEYWORD_RETURN, KEYWORD_RUN,
     KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP, KEYWORD_SWITCH, KEYWORD_SYMLINK, KEYWORD_TIMEOUT,
     KEYWORD_TYPE, KEYWORD_UNARCHIVE, KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WRITE,
-    LIST_TYPE_NAME, MAP_TYPE_NAME, PERMIT_TYPE_NAME, PIPE_TYPE_NAME, ParseError,
+    LIST_TYPE_NAME, MAP_TYPE_NAME, MODULE_SEPARATOR, PERMIT_TYPE_NAME, PIPE_TYPE_NAME, ParseError,
     SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME, Spelled, TypeTag, VOID_TYPE_NAME, render_structural,
 };
 
@@ -366,6 +366,22 @@ pub fn alias_func_collision(name: &str) -> Diagnostic {
         "dsl.alias.func_collision",
         message,
         Diagnostic::make_fields(&[("name", name)]),
+    )
+}
+
+/// Ambiguous qualified type across overlapping imports: the same
+/// `ALIAS::NAME` names distinct shapes from multiple files whose
+/// guards overlap, so no single tag can be chosen. Distinct from
+/// `alias_cycle`: this is an import ambiguity, never a recursion.
+pub fn typing_ambiguous(alias: &str, base: &str) -> Diagnostic {
+    let qualified = format!("{alias}::{base}");
+    let message = format!(
+        "type `{qualified}` is ambiguous: alias `{alias}` imports distinct types for `{base}` from multiple files with overlapping guards"
+    );
+    Diagnostic::new(
+        "dsl.typing.ambiguous",
+        message,
+        Diagnostic::make_fields(&[("name", &qualified), ("alias", alias), ("base", base)]),
     )
 }
 
@@ -920,8 +936,9 @@ pub fn func_placeholder_unknown(module: &str, func: &str, known: &[String]) -> D
     let mut known: Vec<&str> = known.iter().map(|s| s.as_str()).collect();
     known.sort();
     let joined = known.join(", ");
-    let message =
-        format!("unknown placeholder function `{module}::{func}`; known functions: {joined}");
+    let message = format!(
+        "unknown placeholder function `{module}{MODULE_SEPARATOR}{func}`; known functions: {joined}"
+    );
     Diagnostic::new(
         "dsl.func.placeholder_unknown",
         message,
