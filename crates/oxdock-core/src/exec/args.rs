@@ -2,7 +2,9 @@ use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::EntryKind;
 use oxdock_fs::env as oxdock_env;
 use oxdock_fs::to_forward_slashes;
-use oxdock_parser::{Arg, ArgPart, ArithOp, CompareOp, Expr, LogicalOp, MathOp, TypeTag, VAR_SIGIL_CHAR, Value};
+use oxdock_parser::{
+    Arg, ArgPart, ArithOp, CompareOp, Expr, LogicalOp, MathOp, TypeTag, VAR_SIGIL_CHAR, Value,
+};
 use oxdock_pipe::{SharedInput, SharedOutput, SpillBuffer};
 use oxdock_process::{ProcessManager, format_value_for_string};
 use std::collections::BTreeMap;

@@ -653,6 +653,26 @@ pub fn parse_dollar_qualified(rest: &str) -> Option<(&str, &str, Vec<String>)> {
     Some((alias, name, keys))
 }
 
+/// Single owner for `$` shape split: qualified `$A::B[.k]` vs bare
+/// `$rest`. Both placeholder and arg classifiers route here, so a new
+/// `$` shape lands once.
+pub enum DollarShape<'a> {
+    Qualified {
+        alias: &'a str,
+        name: &'a str,
+        keys: Vec<String>,
+    },
+    Bare(&'a str),
+}
+
+pub fn dollar_shape(rest: &str) -> DollarShape<'_> {
+    if let Some((alias, name, keys)) = parse_dollar_qualified(rest) {
+        DollarShape::Qualified { alias, name, keys }
+    } else {
+        DollarShape::Bare(rest)
+    }
+}
+
 /// Classify one trimmed placeholder key. Shape only, no resolution:
 /// runtimes keep their own check order (e.g. overrides-first) and
 /// their own trimming, sources, and errors.
@@ -661,10 +681,12 @@ pub fn classify_placeholder_key(key: &str) -> PlaceholderKey<'_> {
         return PlaceholderKey::Empty;
     }
     if let Some(rest) = key.strip_prefix(VAR_SIGIL_CHAR) {
-        if let Some((alias, name, keys)) = parse_dollar_qualified(rest) {
-            return PlaceholderKey::DollarQualified { alias, name, keys };
+        match dollar_shape(rest) {
+            DollarShape::Qualified { alias, name, keys } => {
+                return PlaceholderKey::DollarQualified { alias, name, keys };
+            }
+            DollarShape::Bare(bare) => return PlaceholderKey::Dollar(bare),
         }
-        return PlaceholderKey::Dollar(rest);
     }
     if let Some(rest) = key.strip_prefix("env:") {
         return PlaceholderKey::Env(rest);
@@ -790,10 +812,12 @@ pub enum TemplateArg<'a> {
 pub fn classify_template_arg(src: &str) -> TemplateArg<'_> {
     let src = src.trim();
     if let Some(rest) = src.strip_prefix(VAR_SIGIL_CHAR) {
-        if let Some((alias, name, keys)) = parse_dollar_qualified(rest) {
-            return TemplateArg::DollarQualified { alias, name, keys };
+        match dollar_shape(rest) {
+            DollarShape::Qualified { alias, name, keys } => {
+                return TemplateArg::DollarQualified { alias, name, keys };
+            }
+            DollarShape::Bare(bare) => return TemplateArg::Dollar(bare),
         }
-        return TemplateArg::Dollar(rest);
     }
     if parse_string_literal(src).is_some() {
         return TemplateArg::Str(src);

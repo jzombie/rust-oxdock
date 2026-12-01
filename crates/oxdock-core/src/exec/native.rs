@@ -9,8 +9,8 @@ use oxdock_parser::value::HandleValue;
 use oxdock_parser::{
     Field, GuardExpr, KEYWORD_CONST, KEYWORD_EXPORT, KEYWORD_FROM, KEYWORD_FUNC, KEYWORD_IMPORT,
     KEYWORD_INSPECT, KEYWORD_LET, KEYWORD_TYPE, MODULE_SEPARATOR, SCRIPT_MODULE_NAME,
-    STD_MODULE_NAME, SemaphoreState, Step, TypeTag, VAR_SIGIL_CHAR, Value, base_name,
-    guards_overlap, qualify, render_structural, split_qualified,
+    STD_MODULE_NAME, SemaphoreState, Step, TypeTag, Value, base_name, guards_overlap, qualify,
+    render_structural, split_qualified, strip_sigil,
 };
 use oxdock_pipe::PipeHandle;
 use oxdock_process::{CommandStdin, DefaultProcessManager, ProcessManager};
@@ -54,6 +54,12 @@ pub(super) fn ambiguous_alias_message(alias: &str, name: &str, files: &HashSet<S
         "function `{alias}::{name}` is ambiguous: alias `{alias}` is imported from multiple files ({})",
         files.join(", ")
     )
+}
+
+/// Single owner for the `function` to `CONST` wording shift.
+/// All const-ambiguity sites route here, never restating `replacen`.
+pub(super) fn const_ambiguous_message(alias: &str, name: &str, files: &HashSet<String>) -> String {
+    ambiguous_alias_message(alias, name, files).replacen("function", KEYWORD_CONST, 1)
 }
 
 /// One `ALIAS::FUNC` spelling's fate under a unit's alias targets.
@@ -514,11 +520,9 @@ impl std::fmt::Display for ForwardError {
                     chain.join(" -> ")
                 )
             }
-            ForwardError::HopAmbiguous { alias, base, files } => write!(
-                f,
-                "{}",
-                ambiguous_alias_message(alias, base, files).replacen("function", KEYWORD_CONST, 1)
-            ),
+            ForwardError::HopAmbiguous { alias, base, files } => {
+                write!(f, "{}", const_ambiguous_message(alias, base, files))
+            }
         }
     }
 }
@@ -1122,17 +1126,22 @@ pub fn resolve_script_params<P: ProcessManager>(
 
 /// Unit-scoped param resolution: `ptype` resolves in `unit`'s tables,
 /// so unimported qualified param types fail per defining file.
-pub fn resolve_script_params_for_unit<P: ProcessManager>(
+/// Single owner for param loops: static and runtime funnel here with
+/// explicit targets, so arity and zero-value gates cannot drift.
+/// LSP calls this directly with effective targets for hover/completion.
+pub fn resolve_script_params_with_targets<P: ProcessManager>(
     state: &ExecState<P>,
     unit: &str,
+    alias_targets: &AliasTargets,
+    type_exports: &HashMap<String, Vec<String>>,
     func_name: &str,
     params: &[(String, String, bool)],
 ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
     let mut resolved = Vec::with_capacity(params.len());
     for (pname, ptype, optional) in params {
-        let clean = pname.trim_start_matches(VAR_SIGIL_CHAR).to_string();
+        let clean = strip_sigil(pname).to_string();
         let tag = state
-            .resolve_tag_for_unit(unit, ptype)
+            .resolve_tag_with_targets(unit, alias_targets, type_exports, ptype)
             .map_err(|err| std_diag::func_param_type(func_name, err))?;
         state.check_declaration_tag(&format!("function `{func_name}` param `${clean}`"), &tag)?;
         if *optional {
@@ -1143,6 +1152,26 @@ pub fn resolve_script_params_for_unit<P: ProcessManager>(
         resolved.push((clean, tag, *optional));
     }
     Ok(resolved)
+}
+
+/// Unit-scoped param resolution: `ptype` resolves in `unit`'s tables,
+/// so unimported qualified param types fail per defining file.
+pub fn resolve_script_params_for_unit<P: ProcessManager>(
+    state: &ExecState<P>,
+    unit: &str,
+    func_name: &str,
+    params: &[(String, String, bool)],
+) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
+    let alias_targets = super::import::unit_alias_targets(state, unit);
+    let type_exports = ExecState::<P>::module_type_exports(state);
+    resolve_script_params_with_targets(
+        state,
+        unit,
+        &alias_targets,
+        &type_exports,
+        func_name,
+        params,
+    )
 }
 
 /// Validate already-resolved script param tags: the zero-value gate

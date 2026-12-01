@@ -87,7 +87,7 @@ use oxdock_parser::template::{
 };
 use oxdock_parser::{
     CompareOp, ExportKind, Expr, GuardExpr, IoBinding, MathOp, PipeTarget, Step, StepKind, TypeTag,
-    VAR_SIGIL_CHAR, Value, base_name, qualify, sigil_var, split_qualified,
+    Value, base_name, qualify, sigil_var, split_qualified, strip_sigil,
 };
 use oxdock_process::ProcessManager;
 
@@ -1793,7 +1793,7 @@ fn classify_guard(guard: Option<&GuardExpr>) -> GuardClass {
 /// trim it before registry calls), so lookups match declarations
 /// regardless of spelling.
 fn clean_var(name: &str) -> String {
-    name.trim_start_matches(VAR_SIGIL_CHAR).to_string()
+    strip_sigil(name).to_string()
 }
 
 /// Single owner for binding reads in static checking: every `Var`,
@@ -3254,7 +3254,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// Param resolution through explicit targets (unit-top for
     /// collection, effective for walk sites): `ptype` resolves in the
     /// defining file's namespace, so unimported qualified param types
-    /// fail per file. Single owner with `native::resolve_script_params`
+    /// fail per file. Delegates to `native::resolve_script_params_with_targets`
     /// so static and runtime agree on arity and zero-value gates.
     fn resolve_params_with_targets(
         exec: &ExecState<P>,
@@ -3264,23 +3264,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         func_name: &str,
         params: &[(String, String, bool)],
     ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
-        let mut resolved = Vec::with_capacity(params.len());
-        for (pname, ptype, optional) in params {
-            let clean = pname.trim_start_matches(VAR_SIGIL_CHAR).to_string();
-            let tag = exec
-                .resolve_tag_with_targets(unit, alias_targets, type_exports, ptype)
-                .map_err(|err| super::diagnostics::func_param_type(func_name, err))?;
-            exec.check_declaration_tag(&format!("function `{func_name}` param `${clean}`"), &tag)?;
-            if *optional {
-                super::native::optional_zero_value(&tag)
-                    .map(|_| ())
-                    .map_err(|err| {
-                        super::diagnostics::func_optional_param(func_name, &clean, err)
-                    })?;
-            }
-            resolved.push((clean, tag, *optional));
-        }
-        Ok(resolved)
+        super::native::resolve_script_params_with_targets(
+            exec,
+            unit,
+            alias_targets,
+            type_exports,
+            func_name,
+            params,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

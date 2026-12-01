@@ -719,17 +719,13 @@ pub fn import_const_no_alias(qualified: &str, alias: &str) -> Diagnostic {
 
 /// Ambiguous `CONST` alias across files. Takes the alias, the name,
 /// and the holder files; joining and the `function`->`CONST` wording
-/// live here with the single owner in `native`.
+/// live in the single owner in `native`.
 pub fn import_const_ambiguous(
     alias: &str,
     name: &str,
     files: &std::collections::HashSet<String>,
 ) -> Diagnostic {
-    let message = super::native::ambiguous_alias_message(alias, name, files).replacen(
-        "function",
-        KEYWORD_CONST,
-        1,
-    );
+    let message = super::native::const_ambiguous_message(alias, name, files);
     Diagnostic::new(
         "dsl.import.const_ambiguous",
         message,
@@ -6434,8 +6430,8 @@ pub fn check_const_no_alias_at(pos: &str, qualified: &str, alias: &str) -> Diagn
 }
 
 /// Static ambiguous `CONST` alias. Takes the step position, alias,
-/// name, and holder files; the `function`->`CONST` wording lives here
-/// with the single owner in `super::native`.
+/// name, and holder files; the `function`->`CONST` wording lives in
+/// the single owner in `super::native`.
 pub fn check_const_ambiguous_at(
     pos: &str,
     alias: &str,
@@ -6444,11 +6440,7 @@ pub fn check_const_ambiguous_at(
 ) -> Diagnostic {
     let message = format!(
         "{pos}: {}",
-        super::native::ambiguous_alias_message(alias, name, files).replacen(
-            "function",
-            KEYWORD_CONST,
-            1
-        )
+        super::native::const_ambiguous_message(alias, name, files)
     );
     Diagnostic::new(
         "dsl.check.const_ambiguous_at",

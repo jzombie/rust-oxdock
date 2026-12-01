@@ -31,6 +31,23 @@ use super::state::ExecState;
 /// so resolve paths never restate the string.
 const DECLARATION_SITE: &str = "declaration";
 
+/// Single owner for bare `LIST`/`MAP`/`HANDLE` rejection. Every bare
+/// and qualified-base lookup routes here, so a new bare container
+/// spells its error once. Returns `Err` for bare containers, `Ok`
+/// otherwise.
+fn check_bare_payload(name: &str) -> DiagnosticResult<()> {
+    if name == MAP_TYPE_NAME {
+        return Err(typing_diag::typing_bare_map());
+    }
+    if name == LIST_TYPE_NAME {
+        return Err(typing_diag::typing_bare_list());
+    }
+    if name == HANDLE_TYPE_NAME {
+        return Err(typing_diag::typing_bare_handle());
+    }
+    Ok(())
+}
+
 /// Check an options map against its declared keys: unknown keys fail
 /// listing the known ones, so script typos fail fast instead of
 /// silently ignored. Shared by generated extractors and hand-built
@@ -284,6 +301,23 @@ impl<P: ProcessManager> ExecState<P> {
         None
     }
 
+    /// Bare global lookup: builtins, host customs, record schemas.
+    /// Single owner for this prefix so scoped and legacy paths plus
+    /// the clean resolver never restate it. Returns the raw tag;
+    /// callers run `check_tag_known` for records.
+    fn bare_builtin_host_schema(&self, name: &str) -> Option<TypeTag> {
+        if let Some(tag) = TypeTag::builtin(name) {
+            return Some(tag);
+        }
+        if let Some(entry) = self.types.get(name) {
+            return Some(TypeTag::Custom(entry.descriptor));
+        }
+        if let Some(entry) = self.record_schemas.get(name) {
+            return Some(TypeTag::Record(entry.fields.clone()));
+        }
+        None
+    }
+
     /// Qualified `ALIAS::BASE` through the active `AliasTargets`:
     /// every target exporting `BASE` contributes its tag plus guard;
     /// 0 matches unknown, 1 returns, same-shape collapses, distinct
@@ -382,15 +416,7 @@ impl<P: ProcessManager> ExecState<P> {
         if depth > MAX_GENERIC_DEPTH {
             return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
         }
-        if name == MAP_TYPE_NAME {
-            return Err(typing_diag::typing_bare_map());
-        }
-        if name == LIST_TYPE_NAME {
-            return Err(typing_diag::typing_bare_list());
-        }
-        if name == HANDLE_TYPE_NAME {
-            return Err(typing_diag::typing_bare_handle());
-        }
+        check_bare_payload(name)?;
         if let Some(tag) = self
             .type_registry
             .units
@@ -410,15 +436,10 @@ impl<P: ProcessManager> ExecState<P> {
             return Ok(tag);
         }
         if self.type_registry.units.contains_key(scope.unit) {
-            if let Some(tag) = TypeTag::builtin(name) {
-                return Ok(tag);
-            }
-            if let Some(entry) = self.types.get(name) {
-                return Ok(TypeTag::Custom(entry.descriptor));
-            }
-            if let Some(entry) = self.record_schemas.get(name) {
-                let tag = TypeTag::Record(entry.fields.clone());
-                self.check_tag_known(DECLARATION_SITE, &tag, false)?;
+            if let Some(tag) = self.bare_builtin_host_schema(name) {
+                if matches!(tag, TypeTag::Record(_)) {
+                    self.check_tag_known(DECLARATION_SITE, &tag, false)?;
+                }
                 return Ok(tag);
             }
             // Tables built: file-private aliases stay per unit, never
@@ -431,15 +452,10 @@ impl<P: ProcessManager> ExecState<P> {
             ));
         }
         // No table: legacy single-file path with global aliases.
-        if let Some(tag) = TypeTag::builtin(name) {
-            return Ok(tag);
-        }
-        if let Some(entry) = self.types.get(name) {
-            return Ok(TypeTag::Custom(entry.descriptor));
-        }
-        if let Some(entry) = self.record_schemas.get(name) {
-            let tag = TypeTag::Record(entry.fields.clone());
-            self.check_tag_known(DECLARATION_SITE, &tag, false)?;
+        if let Some(tag) = self.bare_builtin_host_schema(name) {
+            if matches!(tag, TypeTag::Record(_)) {
+                self.check_tag_known(DECLARATION_SITE, &tag, false)?;
+            }
             return Ok(tag);
         }
         if let Some(target) = self.type_aliases.get(name).cloned() {
@@ -476,15 +492,7 @@ impl<P: ProcessManager> ExecState<P> {
         }
         if let Some((alias, base)) = name.split_once(MODULE_SEPARATOR) {
             // Bare LIST/MAP/HANDLE never qualified: reject like bare.
-            if base == MAP_TYPE_NAME {
-                return Err(typing_diag::typing_bare_map());
-            }
-            if base == LIST_TYPE_NAME {
-                return Err(typing_diag::typing_bare_list());
-            }
-            if base == HANDLE_TYPE_NAME {
-                return Err(typing_diag::typing_bare_handle());
-            }
+            check_bare_payload(base)?;
             return self.resolve_qualified_frozen(scope, alias, base);
         }
         self.resolve_bare_frozen(scope, name, resolving, depth)
@@ -833,19 +841,10 @@ impl<'a, P: ProcessManager> CleanResolver<'a, P> {
         // Bare LIST/MAP/HANDLE never resolve here: they need payloads.
         // Returning them would let `TYPE H = HANDLE` slip through the
         // per-unit tables and pass the declaration gate later.
-        if name == MAP_TYPE_NAME || name == LIST_TYPE_NAME || name == HANDLE_TYPE_NAME {
+        if check_bare_payload(name).is_err() {
             return None;
         }
-        if let Some(tag) = TypeTag::builtin(name) {
-            return Some(tag);
-        }
-        if let Some(entry) = self.state.types.get(name) {
-            return Some(TypeTag::Custom(entry.descriptor));
-        }
-        if let Some(entry) = self.state.record_schemas.get(name) {
-            return Some(TypeTag::Record(entry.fields.clone()));
-        }
-        None
+        self.state.bare_builtin_host_schema(name)
     }
 
     /// Host-owned tag for the resolver: the shared
@@ -855,7 +854,7 @@ impl<'a, P: ProcessManager> CleanResolver<'a, P> {
     fn host_owned_tag(&self, host: &str, name: &str) -> Option<TypeTag> {
         // Bare LIST/MAP/HANDLE need payloads: fail with the
         // declaration error downstream instead of resolving here.
-        if name == MAP_TYPE_NAME || name == LIST_TYPE_NAME || name == HANDLE_TYPE_NAME {
+        if check_bare_payload(name).is_err() {
             return None;
         }
         self.state.host_owned_tag_free(host, name)
@@ -954,15 +953,7 @@ impl<'a, P: ProcessManager> CleanResolver<'a, P> {
         // Bare LIST/MAP/HANDLE need payloads: fail here with the
         // declaration error so `TYPE H = HANDLE` names the rule
         // instead of falling through to `unknown type`.
-        if name == MAP_TYPE_NAME {
-            return Err(typing_diag::typing_bare_map());
-        }
-        if name == LIST_TYPE_NAME {
-            return Err(typing_diag::typing_bare_list());
-        }
-        if name == HANDLE_TYPE_NAME {
-            return Err(typing_diag::typing_bare_handle());
-        }
+        check_bare_payload(name)?;
         if let Some(tag) = self.builtin_or_host(name) {
             // Bare host/builtins are global; collapsing across units is
             // intended (they are not file-private). Every composite
