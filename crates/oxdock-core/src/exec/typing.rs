@@ -438,12 +438,10 @@ impl TypeSnapshot {
                 &self.alias_names_for_unit(scope.unit),
             )
         };
-        // Qualified builtins never resolve: `MOD::STRING` fails closed
-        // even when `MOD` is imported. Bare builtins stay global via
-        // `bare_builtin_host_schema`; hosts cannot shadow them.
-        if TypeTag::builtin(base).is_some() {
-            return Err(unknown());
-        }
+        // Leaf fetch only: split, bare-payload, builtin, and
+        // multi-separator checks live in `resolve_leaf_shared`.
+        // Qualified builtins never reach here; bare builtins stay
+        // global via `bare_builtin_host_schema`.
         let Some(entries) = scope.alias_targets.get(alias) else {
             // No alias binding: unimported hosts stay invisible. Fail
             // closed instead of falling back to a global host map.
@@ -557,22 +555,20 @@ impl TypeSnapshot {
     /// Resolve one bare or qualified leaf through the frozen tables.
     /// Alias targets loop back through the spelling path, so
     /// `LIST<PERSON>` combines; each alias hop costs 1 of the shared
-    /// depth budget and repeats bail naming the cycle.
+    /// depth budget and repeats bail naming the cycle. Thin leaf
+    /// owner behind the shared walker: split and checks live in
+    /// `resolve_leaf_shared`, fetches live in the frozen tables.
     fn resolve_named_with_targets(
         &self,
         scope: &TargetScope<'_>,
         name: &str,
         depth: usize,
     ) -> DiagnosticResult<TypeTag> {
-        if depth > MAX_GENERIC_DEPTH {
-            return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
-        }
-        if let Some((alias, base)) = name.split_once(MODULE_SEPARATOR) {
-            // Bare LIST/MAP/HANDLE never qualified: reject like bare.
-            check_bare_payload(base)?;
-            return self.resolve_qualified_frozen(scope, alias, base);
-        }
-        self.resolve_bare_frozen(scope, name, depth)
+        let mut lookup = FrozenLookup {
+            snapshot: self,
+            scope,
+        };
+        resolve_leaf_shared(&mut lookup, scope.unit, name, depth)
     }
 
     /// Resolve one canonical spelling that may carry `<...>` args.
@@ -580,7 +576,7 @@ impl TypeSnapshot {
     /// a fresh tag per call. No process-global intern table: a cache
     /// keyed on spelling alone would let one unit's `LIST<INNER>`
     /// poison another unit (or another function-local `IMPORT` frame)
-    /// sharing the spelling.
+    /// sharing the spelling. Runs the shared walker.
     fn resolve_spelling_with_targets(
         &self,
         scope: &TargetScope<'_>,
@@ -611,162 +607,248 @@ impl TypeSnapshot {
         self.raw_aliases.insert(unit.to_string(), next);
     }
 
-    /// Target-explicit rendering shared by runtime and static check.
+    /// Target-explicit rendering: runs the shared walker with the
+    /// frozen leaf adapter. Single owner for shape logic; tables
+    /// differ only in leaf fetches.
     fn build_rendered_with_targets(
         &self,
         scope: &TargetScope<'_>,
         spelled: &Spelled,
         depth: usize,
     ) -> DiagnosticResult<TypeTag> {
-        if depth > MAX_GENERIC_DEPTH {
-            return Err(typing_diag::typing_max_depth_spelled(
-                MAX_GENERIC_DEPTH,
-                spelled,
-            ));
+        let mut lookup = FrozenLookup {
+            snapshot: self,
+            scope,
+        };
+        resolve_spelled_shared(&mut lookup, scope.unit, spelled, depth)
+    }
+}
+
+/// Single `Spelled` walker behind a leaf-lookup trait: one owner
+/// for the bare/qualified split, qualified builtin rejection,
+/// multi-separator rejection, generic heads (`LIST`/`MAP`/`HANDLE`
+/// build, anything else names then fails `no_args`), unions, and
+/// depth gating. `CleanResolver` (build-time, raw spellings plus
+/// on-demand harvests) and the frozen registry (run-time, prebuilt
+/// tags) differ only in leaf fetches, never in shape logic.
+pub(crate) trait SpelledLookup {
+    /// Bare `NAME` leaf (no `::`, no `<...>`): table, harvest, host,
+    /// or builtin. Alias targets may recurse into the shared walker.
+    fn resolve_bare_leaf(
+        &mut self,
+        unit: &str,
+        name: &str,
+        depth: usize,
+    ) -> DiagnosticResult<TypeTag>;
+    /// Qualified `ALIAS::BASE` leaf: `BASE` is already checked (bare
+    /// payload rejected, builtins rejected, single separator). File
+    /// targets bind first, host branches only without files.
+    fn resolve_qualified_leaf(
+        &mut self,
+        importer_unit: &str,
+        alias: &str,
+        base: &str,
+    ) -> DiagnosticResult<TypeTag>;
+    /// Unknown-spelling error with per-unit listings. Always `Err`.
+    fn unknown(&self, unit: &str, spelling: &str) -> DiagnosticResult<TypeTag>;
+}
+
+/// One leaf split for every resolver: `ALIAS::BASE` checks bare
+/// payload, rejects builtins, rejects multi-separator, then
+/// delegates; bare delegates directly. Depth gate lives here so
+/// both walkers share one budget check.
+fn resolve_leaf_shared<L: SpelledLookup>(
+    lookup: &mut L,
+    unit: &str,
+    name: &str,
+    depth: usize,
+) -> DiagnosticResult<TypeTag> {
+    if depth > MAX_GENERIC_DEPTH {
+        return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
+    }
+    if let Some((alias, base)) = name.split_once(MODULE_SEPARATOR) {
+        check_bare_payload(base)?;
+        if TypeTag::builtin(base).is_some() {
+            return lookup.unknown(unit, name);
         }
-        match spelled {
-            Spelled::Named(name) => self.resolve_named_with_targets(scope, name, depth),
-            Spelled::Generic { name, args } => {
-                self.build_generic_with_targets(scope, name, args, depth)
+        if base.contains(MODULE_SEPARATOR) {
+            return lookup.unknown(unit, name);
+        }
+        return lookup.resolve_qualified_leaf(unit, alias, base);
+    }
+    lookup.resolve_bare_leaf(unit, name, depth)
+}
+
+/// One spelling walker for every resolver: named leaves via the
+/// trait, generics via the shared builder, unions flattened via
+/// `finish_union`. Depth threads through alias hops and nesting.
+fn resolve_spelled_shared<L: SpelledLookup>(
+    lookup: &mut L,
+    unit: &str,
+    spelled: &Spelled,
+    depth: usize,
+) -> DiagnosticResult<TypeTag> {
+    if depth > MAX_GENERIC_DEPTH {
+        return Err(typing_diag::typing_max_depth_spelled(
+            MAX_GENERIC_DEPTH,
+            spelled,
+        ));
+    }
+    match spelled {
+        Spelled::Named(name) => resolve_leaf_shared(lookup, unit, name, depth),
+        Spelled::Generic { name, args } => {
+            build_generic_shared(lookup, unit, name, args, depth)
+        }
+        Spelled::Union(members) => {
+            let mut out = Vec::with_capacity(members.len());
+            for member in members {
+                out.push(resolve_spelled_shared(lookup, unit, member, depth)?);
             }
-            Spelled::Union(members) => {
-                let mut resolved = Vec::with_capacity(members.len());
-                for member in members {
-                    resolved.push(self.build_rendered_with_targets(scope, member, depth)?);
+            finish_union(out)
+        }
+    }
+}
+
+/// One generic builder for every resolver: qualified heads never
+/// build builtins and never strip `ALIAS` blindly; non-container
+/// heads resolve to name the real problem then fail `no_args`;
+/// `LIST`/`HANDLE`/homogeneous-`MAP` build directly, record forms
+/// build field-wise with shared duplicate/alias checks.
+fn build_generic_shared<L: SpelledLookup>(
+    lookup: &mut L,
+    unit: &str,
+    name: &str,
+    args: &[SpelledField],
+    depth: usize,
+) -> DiagnosticResult<TypeTag> {
+    if let Some((_alias, base)) = name.split_once(MODULE_SEPARATOR) {
+        if base.contains(MODULE_SEPARATOR) {
+            return lookup.unknown(unit, name);
+        }
+        resolve_leaf_shared(lookup, unit, name, depth)?;
+        return Err(typing_diag::typing_no_args(name));
+    }
+    if name != LIST_TYPE_NAME && name != MAP_TYPE_NAME && name != HANDLE_TYPE_NAME {
+        resolve_leaf_shared(lookup, unit, name, depth)?;
+        return Err(typing_diag::typing_no_args(name));
+    }
+    if name == HANDLE_TYPE_NAME {
+        let [SpelledField {
+            name: None,
+            ty: payload,
+            ..
+        }] = args
+        else {
+            return Err(typing_diag::typing_handle_arity());
+        };
+        let payload = resolve_spelled_shared(lookup, unit, payload, depth + 1)?;
+        return Ok(TypeTag::HandleOf(std::sync::Arc::new(payload)));
+    }
+    if name == LIST_TYPE_NAME {
+        let [SpelledField {
+            name: None,
+            ty: element,
+            ..
+        }] = args
+        else {
+            return Err(typing_diag::typing_list_arity());
+        };
+        let element = resolve_spelled_shared(lookup, unit, element, depth + 1)?;
+        return Ok(TypeTag::ListOf(std::sync::Arc::new(element)));
+    }
+    if let [SpelledField {
+        name: None,
+        ty: inner,
+        ..
+    }] = args
+    {
+        let value_tag = resolve_spelled_shared(lookup, unit, inner, depth + 1)?;
+        return Ok(TypeTag::MapOf(std::sync::Arc::new(value_tag)));
+    }
+    let mut fields = Vec::with_capacity(args.len());
+    for arg in args {
+        let Some(field_name) = arg.name.as_ref() else {
+            return Err(typing_diag::typing_map_bare(name));
+        };
+        let ty = resolve_spelled_shared(lookup, unit, &arg.ty, depth + 1)?;
+        let default = match &arg.default {
+            None => None,
+            Some(lit) => {
+                let value = lit.to_value();
+                check_value(&ty, &value).map_err(|_| {
+                    typing_diag::typing_default_mismatch(field_name, &render_structural(&ty))
+                })?;
+                Some(value)
+            }
+        };
+        fields.push(Field {
+            name: field_name.clone(),
+            ty,
+            docs: "",
+            optional: arg.optional,
+            default,
+            alias: arg.alias.clone(),
+        });
+    }
+    {
+        use std::collections::HashMap;
+        let mut seen: HashMap<&str, &str> = HashMap::new();
+        for field in &fields {
+            if let Some(prev) = seen.insert(field.name.as_str(), field.name.as_str()) {
+                let _ = prev;
+                return Err(typing_diag::map_duplicate_field(&field.name));
+            }
+            if let Some(alias) = field.alias.as_ref() {
+                if alias == &field.name {
+                    return Err(typing_diag::alias_self(&field.name, alias));
                 }
-                Ok(finish_union(resolved)?)
+                if let Some(owner) = seen.insert(alias.as_str(), field.name.as_str()) {
+                    return Err(typing_diag::alias_clash(alias, &field.name, owner));
+                }
             }
         }
     }
+    Ok(TypeTag::Record(std::sync::Arc::from(fields)))
+}
 
-    /// Target-explicit generic builder shared by runtime and static.
-    #[allow(clippy::disallowed_methods)]
-    fn build_generic_with_targets(
-        &self,
-        scope: &TargetScope<'_>,
+/// Frozen leaf adapter: `TypeSnapshot` plus one unit's live targets
+/// and exports behind the shared walker. Bare and qualified leaves
+/// read the prebuilt tables; generics and unions run shared.
+struct FrozenLookup<'a> {
+    snapshot: &'a TypeSnapshot,
+    scope: &'a TargetScope<'a>,
+}
+
+impl SpelledLookup for FrozenLookup<'_> {
+    fn resolve_bare_leaf(
+        &mut self,
+        unit: &str,
         name: &str,
-        args: &[SpelledField],
         depth: usize,
     ) -> DiagnosticResult<TypeTag> {
-        // Qualified `ALIAS::BASE` heads never build builtins and never
-        // strip `ALIAS` blindly. Multi-separator names fail unknown;
-        // `LIST`/`MAP`/`HANDLE` heads resolve to name the real problem
-        // then fail `no_args`: file-owned `BASE` is a custom type taking
-        // no args, and host aliases never own builtin constructors, so
-        // the bare `LIST<...>` spelling is the only builder. Single
-        // owner with `CleanResolver::resolve_spelled` below.
-        if let Some((_alias, base)) = name.split_once(MODULE_SEPARATOR) {
-            if base.contains(MODULE_SEPARATOR) {
-                return Err(typing_diag::typing_unknown(
-                    name,
-                    &self.type_names_for_unit(scope.unit),
-                    &self.schema_names(),
-                    &self.alias_names_for_unit(scope.unit),
-                ));
-            }
-            self.resolve_named_with_targets(scope, name, depth)?;
-            return Err(typing_diag::typing_no_args(name));
-        }
-        if name != LIST_TYPE_NAME && name != MAP_TYPE_NAME && name != HANDLE_TYPE_NAME {
-            self.resolve_named_with_targets(scope, name, depth)?;
-            return Err(typing_diag::typing_no_args(name));
-        }
-        if name == HANDLE_TYPE_NAME {
-            let [
-                SpelledField {
-                    name: None,
-                    ty: payload,
-                    ..
-                },
-            ] = args
-            else {
-                return Err(typing_diag::typing_handle_arity());
-            };
-            let payload = self.build_rendered_with_targets(scope, payload, depth + 1)?;
-            return Ok(TypeTag::HandleOf(std::sync::Arc::new(payload)));
-        }
-        if name == LIST_TYPE_NAME {
-            let [
-                SpelledField {
-                    name: None,
-                    ty: element,
-                    ..
-                },
-            ] = args
-            else {
-                return Err(typing_diag::typing_list_arity());
-            };
-            let element = self.build_rendered_with_targets(scope, element, depth + 1)?;
-            return Ok(TypeTag::ListOf(std::sync::Arc::new(element)));
-        }
-        if name == MAP_TYPE_NAME
-            && let [
-                SpelledField {
-                    name: None,
-                    ty: inner,
-                    ..
-                },
-            ] = args
-        {
-            // Homogeneous map: a single bare value type (`MAP<INT>`,
-            // `MAP<STRING>`, `MAP<ANY>`) is the unknown-key map with
-            // that value type. Named `name: TYPE` fields still build
-            // records below; plain `MAP` never resolves.
-            let value_tag = self.build_rendered_with_targets(scope, inner, depth + 1)?;
-            return Ok(TypeTag::MapOf(std::sync::Arc::new(value_tag)));
-        }
-        let mut fields = Vec::with_capacity(args.len());
-        for arg in args {
-            let Some(field_name) = arg.name.as_ref() else {
-                return Err(typing_diag::typing_map_bare(name));
-            };
-            let ty = self.build_rendered_with_targets(scope, &arg.ty, depth + 1)?;
-            let default = match &arg.default {
-                None => None,
-                Some(lit) => {
-                    let value = lit.to_value();
-                    check_value(&ty, &value).map_err(|_| {
-                        typing_diag::typing_default_mismatch(
-                            field_name,
-                            &oxdock_parser::render_structural(&ty),
-                        )
-                    })?;
-                    Some(value)
-                }
-            };
-            fields.push(Field {
-                name: field_name.clone(),
-                ty,
-                docs: "",
-                optional: arg.optional,
-                default,
-                alias: arg.alias.clone(),
-            });
-        }
-        // Alias uniqueness: one spelling maps to one field. Canonical
-        // names and aliases share one namespace, so a clash fails here
-        // naming both sides instead of shadowing at parse time.
-        // Owner: typing. Single constructors, stable keys, no ad hoc
-        // strings at call sites.
-        {
-            use std::collections::HashMap;
-            let mut seen: HashMap<&str, &str> = HashMap::new();
-            for field in &fields {
-                if let Some(prev) = seen.insert(field.name.as_str(), field.name.as_str()) {
-                    let _ = prev;
-                    return Err(typing_diag::map_duplicate_field(&field.name));
-                }
-                if let Some(alias) = field.alias.as_ref() {
-                    if alias == &field.name {
-                        return Err(typing_diag::alias_self(&field.name, alias));
-                    }
-                    if let Some(owner) = seen.insert(alias.as_str(), field.name.as_str()) {
-                        return Err(typing_diag::alias_clash(alias, &field.name, owner));
-                    }
-                }
-            }
-        }
-        Ok(TypeTag::Record(std::sync::Arc::from(fields)))
+        let _ = unit;
+        self.snapshot.resolve_bare_frozen(self.scope, name, depth)
+    }
+
+    fn resolve_qualified_leaf(
+        &mut self,
+        importer_unit: &str,
+        alias: &str,
+        base: &str,
+    ) -> DiagnosticResult<TypeTag> {
+        let _ = importer_unit;
+        self.snapshot
+            .resolve_qualified_frozen(self.scope, alias, base)
+    }
+
+    fn unknown(&self, unit: &str, spelling: &str) -> DiagnosticResult<TypeTag> {
+        let _ = unit;
+        Err(typing_diag::typing_unknown(
+            spelling,
+            &self.snapshot.type_names_for_unit(self.scope.unit),
+            &self.snapshot.schema_names(),
+            &self.snapshot.alias_names_for_unit(self.scope.unit),
+        ))
     }
 }
 
@@ -885,6 +967,36 @@ struct CleanResolver<'a> {
     harvested: HashMap<(String, String), TypeTag>,
 }
 
+impl SpelledLookup for CleanResolver<'_> {
+    fn resolve_bare_leaf(
+        &mut self,
+        unit: &str,
+        name: &str,
+        depth: usize,
+    ) -> DiagnosticResult<TypeTag> {
+        let _ = depth;
+        self.resolve_bare(unit, name)
+    }
+
+    fn resolve_qualified_leaf(
+        &mut self,
+        importer_unit: &str,
+        alias: &str,
+        base: &str,
+    ) -> DiagnosticResult<TypeTag> {
+        self.resolve_qualified(importer_unit, alias, base)
+    }
+
+    fn unknown(&self, unit: &str, spelling: &str) -> DiagnosticResult<TypeTag> {
+        Err(typing_diag::typing_unknown(
+            spelling,
+            &self.state.type_names_for_unit(unit),
+            &self.state.schema_names(),
+            &self.state.alias_names_for_unit(unit),
+        ))
+    }
+}
+
 impl<'a> CleanResolver<'a> {
     /// Bare globals only (builtins plus `entry.module.is_empty()`
     /// registrations): module-owned entries are qualified-only and
@@ -982,7 +1094,7 @@ impl<'a> CleanResolver<'a> {
         if let Some(target) = self.raw_bare.get(unit).and_then(|m| m.get(name)).cloned() {
             self.stack.push((unit.to_string(), name.to_string()));
             let spelled = parse_spelling(&target)?;
-            let out = self.resolve_spelled(unit, &spelled, 0);
+            let out = resolve_spelled_shared(self, unit, &spelled, 0);
             self.stack.pop();
             let tag = out?;
             self.bare_cache.insert(key, tag.clone());
@@ -1037,132 +1149,6 @@ impl<'a> CleanResolver<'a> {
         ))
     }
 
-    fn resolve_spelled(
-        &mut self,
-        unit: &str,
-        spelled: &Spelled,
-        depth: usize,
-    ) -> DiagnosticResult<TypeTag> {
-        if depth > MAX_GENERIC_DEPTH {
-            return Err(typing_diag::typing_max_depth_spelled(
-                MAX_GENERIC_DEPTH,
-                spelled,
-            ));
-        }
-        match spelled {
-            Spelled::Named(name) => {
-                if let Some((alias, base)) = name.split_once(MODULE_SEPARATOR) {
-                    self.resolve_qualified(unit, alias, base)
-                } else {
-                    self.resolve_bare(unit, name)
-                }
-            }
-            Spelled::Generic { name, args } => {
-                if name == LIST_TYPE_NAME {
-                    let [field] = args.as_slice() else {
-                        return Err(typing_diag::typing_list_arity());
-                    };
-                    if field.name.is_some() {
-                        return Err(typing_diag::typing_list_arity());
-                    }
-                    let inner = self.resolve_spelled(unit, &field.ty, depth + 1)?;
-                    return Ok(TypeTag::ListOf(std::sync::Arc::new(inner)));
-                }
-                if name == HANDLE_TYPE_NAME {
-                    let [field] = args.as_slice() else {
-                        return Err(typing_diag::typing_handle_arity());
-                    };
-                    if field.name.is_some() {
-                        return Err(typing_diag::typing_handle_arity());
-                    }
-                    let inner = self.resolve_spelled(unit, &field.ty, depth + 1)?;
-                    return Ok(TypeTag::HandleOf(std::sync::Arc::new(inner)));
-                }
-                if name == MAP_TYPE_NAME {
-                    if let [field] = args.as_slice()
-                        && field.name.is_none()
-                    {
-                        let inner = self.resolve_spelled(unit, &field.ty, depth + 1)?;
-                        return Ok(TypeTag::MapOf(std::sync::Arc::new(inner)));
-                    }
-                    let mut fields = Vec::with_capacity(args.len());
-                    for arg in args {
-                        let Some(fname) = arg.name.as_ref() else {
-                            return Err(typing_diag::typing_map_bare(name));
-                        };
-                        let ty = self.resolve_spelled(unit, &arg.ty, depth + 1)?;
-                        let default = match &arg.default {
-                            None => None,
-                            Some(lit) => {
-                                let v = lit.to_value();
-                                check_value(&ty, &v).map_err(|_| {
-                                    typing_diag::typing_default_mismatch(
-                                        fname,
-                                        &render_structural(&ty),
-                                    )
-                                })?;
-                                Some(v)
-                            }
-                        };
-                        fields.push(Field {
-                            name: fname.clone(),
-                            ty,
-                            docs: "",
-                            optional: arg.optional,
-                            default,
-                            alias: arg.alias.clone(),
-                        });
-                    }
-                    // Alias uniqueness mirrors `build_rendered`.
-                    {
-                        use std::collections::HashSet;
-                        let mut seen = HashSet::new();
-                        for f in &fields {
-                            if !seen.insert(f.name.clone()) {
-                                return Err(typing_diag::alias_func_collision(&f.name));
-                            }
-                            if let Some(a) = &f.alias
-                                && !seen.insert(a.clone())
-                            {
-                                return Err(typing_diag::alias_func_collision(a));
-                            }
-                        }
-                    }
-                    return Ok(TypeTag::Record(std::sync::Arc::from(fields)));
-                }
-                // Any other head resolves to name the real problem.
-                // Qualified heads never strip `ALIAS` blindly and never
-                // build builtins: multi-separator names fail unknown, and
-                // `LIST`/`MAP`/`HANDLE` heads resolve to name the real
-                // problem then fail `no_args`. Host aliases never own
-                // builtin constructors, so bare `LIST<...>` is the only
-                // builder. Single owner with
-                // `ExecState::build_generic_with_targets` above.
-                if let Some((alias, base)) = name.split_once(MODULE_SEPARATOR) {
-                    if base.contains(MODULE_SEPARATOR) {
-                        return Err(typing_diag::typing_unknown(
-                            name,
-                            &self.state.type_names_for_unit(unit),
-                            &self.state.schema_names(),
-                            &self.state.alias_names_for_unit(unit),
-                        ));
-                    }
-                    let _ = self.resolve_qualified(unit, alias, base)?;
-                    return Err(typing_diag::typing_no_args(name));
-                }
-                let _ = self.resolve_bare(unit, name)?;
-                Err(typing_diag::typing_no_args(name))
-            }
-            Spelled::Union(members) => {
-                let mut out = Vec::with_capacity(members.len());
-                for m in members {
-                    out.push(self.resolve_spelled(unit, m, depth)?);
-                }
-                finish_union(out)
-            }
-        }
-    }
-
     fn resolve_qualified(
         &mut self,
         importer_unit: &str,
@@ -1177,9 +1163,8 @@ impl<'a> CleanResolver<'a> {
                 &self.state.alias_names_for_unit(importer_unit),
             )
         };
-        if TypeTag::builtin(base).is_some() {
-            return Err(unknown());
-        }
+        // Leaf fetch only: builtin, bare-payload, and multi-separator
+        // checks live in `resolve_leaf_shared`.
         let targets = self.targets.get(importer_unit);
         let Some(entries) = targets.and_then(|m| m.get(alias)) else {
             // No alias binding: unimported hosts stay invisible.

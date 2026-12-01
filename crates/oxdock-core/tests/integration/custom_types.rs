@@ -1517,3 +1517,96 @@ fn types_lists_only_imported_host_modules() {
         "unimported module never leaks: {listed}"
     );
 }
+
+/// Lexical order: a qualified `ALIAS::TYPE` use before its `IMPORT`
+/// fails closed statically, exactly like runtime (which records on
+/// execution). The ordered form passes. Single owner: the top-level
+/// walk accumulates imports in visit order, never from a whole-file
+/// pre-seed.
+#[test]
+fn qualified_type_use_before_import_fails_lexically() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE PUBLIC_T = MAP<y: STRING>
+            FUNC MK($y: STRING): STRING {
+                LET $t: PUBLIC_T = {y: $y}
+                RETURN $t.y
+            }
+            EXPORT [TYPE PUBLIC_T, FUNC MK]
+        "#},
+    );
+    // Use before import: static must fail, matching runtime order.
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                LET $t: L::PUBLIC_T = {y: "a"}
+                IMPORT ["lib.oxfile" AS L]
+            "#},
+        )
+        .expect_err("use before import must fail statically");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("unknown type") && rendered.contains("L"),
+        "use-before-import fails closed naming the alias: {rendered}"
+    );
+    // Ordered form passes.
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxfile" AS L]
+                LET $t: L::PUBLIC_T = {y: "a"}
+                ASSERT_EQ $t.y "a"
+            "#},
+        )
+        .expect("ordered import passes");
+}
+
+/// Block pop parity for `IMPORT [MOD]`: a bare-module marker inside a
+/// block gates bare host-type reads for the rest of that block only.
+/// Past the closing brace both layers fail closed.
+#[test]
+fn bare_module_marker_is_block_scoped_for_types() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    // Inside the block the marker opens bare `TAG`.
+    run_with_tag_hosts(
+        &root,
+        indoc! {r#"
+            IMPORT [STD]
+            LET $go: BOOL = true
+            IF $go {
+                IMPORT [TEST]
+                LET $t: TAG = MAKE_TAG()
+                LET $s: STRING = READ_TAG($t)
+                ASSERT_EQ $s "demo"
+            }
+        "#},
+    )
+    .expect("block marker opens bare TAG inside");
+    // Past the block the marker has unwound: static and runtime agree.
+    let err = run_with_tag_hosts(
+        &root,
+        indoc! {r#"
+            IMPORT [STD]
+            LET $go: BOOL = true
+            IF $go {
+                IMPORT [TEST]
+            }
+            LET $t: TAG = MAKE_TAG()
+        "#},
+    )
+    .expect_err("block marker must not leak past its block");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("unknown function") || rendered.contains("unknown type"),
+        "unwound block import fails closed (func and type unwind together): {rendered}"
+    );
+}

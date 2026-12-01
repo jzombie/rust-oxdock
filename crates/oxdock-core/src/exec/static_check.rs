@@ -1396,6 +1396,13 @@ pub fn validate_script_closure<P: ProcessManager>(
             checker
         }
         with_scope_aliases(exec, super::import::ENTRY_UNIT, &entry_defs, |exec| {
+            // Lexical order: top-level walks start from an empty base
+            // and accumulate imports in walk order (`record_walk_import`
+            // appends as steps are visited), so a use before its
+            // `IMPORT` fails closed exactly like runtime (which records
+            // on execution). Function bodies stay lenient via the
+            // full `body_scopes` overlays swapped in per body.
+            let empty_targets: super::native::AliasTargets = HashMap::new();
             seeded_checker(
                 exec,
                 &all_funcs,
@@ -1408,7 +1415,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                 &inferred,
                 entry,
                 files,
-                &entry_targets,
+                &empty_targets,
                 &body_scopes,
                 &entry_let_scopes,
                 &file_targets,
@@ -1426,8 +1433,8 @@ pub fn validate_script_closure<P: ProcessManager>(
                 super::typing::collect_type_aliases(&file.steps, &exec.type_env)?
                     .into_iter()
                     .collect();
-            let targets = file_targets.get(&file.key).cloned().unwrap_or_default();
             with_scope_aliases(exec, &file.key, &defs, |exec| {
+                let empty_targets: super::native::AliasTargets = HashMap::new();
                 seeded_checker(
                     exec,
                     &all_funcs,
@@ -1440,7 +1447,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &inferred,
                     entry,
                     files,
-                    &targets,
+                    &empty_targets,
                     &body_scopes,
                     &entry_let_scopes,
                     &file_targets,
