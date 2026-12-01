@@ -827,7 +827,7 @@ impl<'a> CleanResolver<'a> {
     }
 
     /// Host-owned tag for the resolver: the shared
-    /// [`ExecState::host_owned_tag_free`] rule, minus bare
+    /// [`TypeSnapshot::host_owned_tag_free`] rule, minus bare
     /// `LIST`/`MAP`/`HANDLE`, which need payloads and fail with their
     /// declaration errors instead of resolving here.
     fn host_owned_tag(&self, host: &str, name: &str) -> Option<TypeTag> {
