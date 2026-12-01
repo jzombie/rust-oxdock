@@ -613,10 +613,7 @@ impl<P: ProcessManager> ExecState<P> {
             self.resolve_named_with_targets(scope, name, resolving, depth)?;
             return Err(typing_diag::typing_no_args(name));
         }
-        if name != LIST_TYPE_NAME
-            && name != MAP_TYPE_NAME
-            && name != HANDLE_TYPE_NAME
-        {
+        if name != LIST_TYPE_NAME && name != MAP_TYPE_NAME && name != HANDLE_TYPE_NAME {
             self.resolve_named_with_targets(scope, name, resolving, depth)?;
             return Err(typing_diag::typing_no_args(name));
         }
@@ -1209,14 +1206,9 @@ pub(crate) fn build_unit_tables<P: ProcessManager>(
     for req in harvests {
         match harvest_sources.get(&req.name) {
             None => {
-                harvest_sources.insert(
-                    req.name.clone(),
-                    (req.defining.clone(), req.host.clone()),
-                );
+                harvest_sources.insert(req.name.clone(), (req.defining.clone(), req.host.clone()));
             }
-            Some((defining, host))
-                if defining == &req.defining && host == &req.host =>
-            {
+            Some((defining, host)) if defining == &req.defining && host == &req.host => {
                 // Same source harvested twice: idempotent.
             }
             Some((defining, host)) => {

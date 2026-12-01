@@ -12121,11 +12121,7 @@ fn runtime_let_bare_harvest_resolves_against_defining_file() {
         WORKSPACE SYSTEM
         LET $leak: FOO = {}
     "#});
-    let err = run_expect_err(
-        Box::new(fs),
-        &leak_steps,
-        MockProcessManager::default(),
-    );
+    let err = run_expect_err(Box::new(fs), &leak_steps, MockProcessManager::default());
     assert!(
         format!("{err:#}").to_lowercase().contains("unknown"),
         "entry bare FOO must fail closed, got: {err:#}"
@@ -13206,10 +13202,7 @@ fn mixed_func_type_harvest_resolves_type() {
         ExecIo::new(),
     )
     .expect("mixed harvest resolves type");
-    assert_eq!(
-        bindings.get("v").and_then(|v| v.as_str()),
-        Some("ok")
-    );
+    assert_eq!(bindings.get("v").and_then(|v| v.as_str()), Some("ok"));
 }
 
 #[test]
@@ -13382,8 +13375,7 @@ fn bare_harvest_reexport_without_local_type_fails_closed() {
     "#});
     let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
     assert!(
-        format!("{err:#}").contains("EXPORT TYPE")
-            || format!("{err:#}").contains("does not match"),
+        format!("{err:#}").contains("EXPORT TYPE") || format!("{err:#}").contains("does not match"),
         "harvest re-export without local TYPE must fail closed: {err:#}"
     );
 }
@@ -13518,8 +13510,7 @@ fn cross_unit_distinct_bare_harvests_collide() {
     "#});
     let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
     assert!(
-        format!("{err:#}").contains("ambiguous")
-            || format!("{err:#}").contains("collides"),
+        format!("{err:#}").contains("ambiguous") || format!("{err:#}").contains("collides"),
         "distinct-source bare harvests must collide: {err:#}"
     );
 }
@@ -13550,8 +13541,7 @@ fn qualified_builtin_generics_validate_alias() {
     "#});
     let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
     assert!(
-        format!("{err:#}").contains("no args")
-            || format!("{err:#}").contains("LIST"),
+        format!("{err:#}").contains("no args") || format!("{err:#}").contains("LIST"),
         "LIB::LIST<INT> must not build builtin: {err:#}"
     );
     let fs = MockFs::new();
@@ -13722,10 +13712,7 @@ fn heterogeneous_maplike_lists_keep_element_shapes() {
             "LET $m: MAP<INT> = {a: 1}\nLET $n: MAP<STRING> = {b: \"ok\"}\nLET $ys: LIST<MAP<INT|STRING>> = [$m, $n]",
             true,
         ),
-        (
-            "LET $xs: LIST<LIST<INT|STRING>> = [[1], [\"ok\"]]",
-            true,
-        ),
+        ("LET $xs: LIST<LIST<INT|STRING>> = [[1], [\"ok\"]]", true),
     ];
     for (script, ok) in cases {
         let fs = MockFs::new();

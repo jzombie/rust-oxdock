@@ -982,44 +982,37 @@ pub fn validate_script_closure<P: ProcessManager>(
             // fails the closure even when unused.
             let mut to_harvest: Vec<super::typing::HarvestRequest> = Vec::new();
             {
-                let mut scan_steps = |importer: &str,
-                                      steps: &[Step],
-                                      dir: &GuardedPath,
-                                      is_entry: bool| {
-                    for step in steps {
-                        if let StepKind::ImportFuncs {
-                            path,
-                            alias,
-                            type_names,
-                            ..
-                        } = &step.kind
-                            && !type_names.is_empty()
-                            && alias.is_none()
-                        {
-                            let defining = super::import::resolve_static_top_level(
-                                entry_parent.as_ref(),
-                                dir,
-                                files,
+                let mut scan_steps =
+                    |importer: &str, steps: &[Step], dir: &GuardedPath, is_entry: bool| {
+                        for step in steps {
+                            if let StepKind::ImportFuncs {
                                 path,
-                                is_entry,
-                            );
-                            for t in type_names {
-                                to_harvest.push(super::typing::HarvestRequest {
-                                    importer: importer.to_string(),
-                                    defining: defining.clone(),
-                                    host: defining.is_none().then(|| path.clone()),
-                                    name: t.clone(),
-                                });
+                                alias,
+                                type_names,
+                                ..
+                            } = &step.kind
+                                && !type_names.is_empty()
+                                && alias.is_none()
+                            {
+                                let defining = super::import::resolve_static_top_level(
+                                    entry_parent.as_ref(),
+                                    dir,
+                                    files,
+                                    path,
+                                    is_entry,
+                                );
+                                for t in type_names {
+                                    to_harvest.push(super::typing::HarvestRequest {
+                                        importer: importer.to_string(),
+                                        defining: defining.clone(),
+                                        host: defining.is_none().then(|| path.clone()),
+                                        name: t.clone(),
+                                    });
+                                }
                             }
                         }
-                    }
-                };
-                scan_steps(
-                    super::import::ENTRY_UNIT,
-                    entry,
-                    &entry_base,
-                    true,
-                );
+                    };
+                scan_steps(super::import::ENTRY_UNIT, entry, &entry_base, true);
                 for file in files {
                     scan_steps(&file.key, &file.steps, &file.dir, false);
                 }
@@ -1665,9 +1658,11 @@ fn structural_tags_equal(left: &TypeTag, right: &TypeTag) -> bool {
         }
         (TypeTag::Union(_, a_members), TypeTag::Union(_, b_members)) => {
             a_members.len() == b_members.len()
-                && a_members
-                    .iter()
-                    .all(|member| b_members.iter().any(|other| structural_tags_equal(member, other)))
+                && a_members.iter().all(|member| {
+                    b_members
+                        .iter()
+                        .any(|other| structural_tags_equal(member, other))
+                })
         }
         _ => false,
     }
@@ -5156,12 +5151,8 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             (TypeTag::ListOf(a), TypeTag::ListOf(e)) => {
                 self.check_exact(e, a.as_ref(), &format!("{ctx}[0]"))
             }
-            (TypeTag::MapOf(a), TypeTag::MapOf(e)) => {
-                self.check_exact(e, a.as_ref(), ctx)
-            }
-            (TypeTag::HandleOf(a), TypeTag::HandleOf(e)) => {
-                self.check_exact(e, a, ctx)
-            }
+            (TypeTag::MapOf(a), TypeTag::MapOf(e)) => self.check_exact(e, a.as_ref(), ctx),
+            (TypeTag::HandleOf(a), TypeTag::HandleOf(e)) => self.check_exact(e, a, ctx),
             (TypeTag::HandleOf(a), TypeTag::Handle) => {
                 if matches!(a.as_ref(), TypeTag::Void) {
                     return Err(exact_mismatch(ctx, expected, actual));
@@ -5188,10 +5179,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                                 && found.optional
                                 && found.default.is_none()
                             {
-                                return Err(check_diag::check_missing_field(
-                                    ctx,
-                                    &field.name,
-                                ));
+                                return Err(check_diag::check_missing_field(ctx, &field.name));
                             }
                             // `Field.alias` is CLI-only: values carry
                             // the canonical key, and the runtime walk
@@ -5933,10 +5921,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 }
                 let mut distinct: Vec<TypeTag> = Vec::new();
                 for tag in tags.iter() {
-                    if !distinct
-                        .iter()
-                        .any(|kept| structural_tags_equal(kept, tag))
-                    {
+                    if !distinct.iter().any(|kept| structural_tags_equal(kept, tag)) {
                         distinct.push(tag.clone());
                     }
                 }
@@ -5945,9 +5930,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 } else {
                     TypeTag::union(distinct)
                 };
-                return Ok(StaticTy::Ty(TypeTag::ListOf(std::sync::Arc::new(
-                    joined,
-                ))));
+                return Ok(StaticTy::Ty(TypeTag::ListOf(std::sync::Arc::new(joined))));
             }
             return Ok(StaticTy::Ty(TypeTag::List));
         }
@@ -6673,7 +6656,10 @@ mod tests {
         let union_ab = TypeTag::union(vec![TypeTag::Int, TypeTag::String]);
         let union_ba = TypeTag::union(vec![TypeTag::String, TypeTag::Int]);
         assert!(structural_tags_equal(&union_ab, &union_ba));
-        assert!(!structural_tags_equal(&inner_ab, &rec(vec![("a", TypeTag::Int)])));
+        assert!(!structural_tags_equal(
+            &inner_ab,
+            &rec(vec![("a", TypeTag::Int)])
+        ));
     }
 
     #[test]
@@ -6701,12 +6687,16 @@ mod tests {
         let bad = TypeTag::Record(vec![field("req", TypeTag::String)].into());
         let good = TypeTag::Record(vec![field("req", TypeTag::Int)].into());
         assert!(checker.check_exact(&target, &TypeTag::Map, "ctx").is_ok());
-        assert!(checker
-            .check_exact(&target, &TypeTag::union(vec![bad, TypeTag::Map]), "ctx")
-            .is_err());
-        assert!(checker
-            .check_exact(&target, &TypeTag::union(vec![good, TypeTag::Map]), "ctx")
-            .is_ok());
+        assert!(
+            checker
+                .check_exact(&target, &TypeTag::union(vec![bad, TypeTag::Map]), "ctx")
+                .is_err()
+        );
+        assert!(
+            checker
+                .check_exact(&target, &TypeTag::union(vec![good, TypeTag::Map]), "ctx")
+                .is_ok()
+        );
     }
 
     #[test]
