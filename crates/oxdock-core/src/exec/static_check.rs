@@ -1029,22 +1029,31 @@ pub fn validate_script_closure<P: ProcessManager>(
                             made_progress = true;
                         }
                     } else {
-                        // Host harvest: validate globally, store bare.
-                        // Unknown host types fail here naming the site.
-                        if let Ok(tag) = exec.resolve_tag(tname) {
-                            // Only store if the host module actually owns
-                            // it or it is a builtin; `resolve_tag` with
-                            // empty tables would otherwise accept any
-                            // global alias. Filter via entry owners.
-                            let owned = exec.types.contains_key(tname)
-                                || exec.record_schemas.contains_key(tname)
-                                || oxdock_parser::TypeTag::builtin(tname).is_some();
-                            if owned {
-                                exec.type_registry.harvested.insert(tname.clone(), tag);
-                                made_progress = true;
+                        // Host harvest: only the named host module or
+                        // a builtin may contribute. Ownership lives on
+                        // the descriptor entry, so `HOST_A` never lifts
+                        // a type owned by `HOST_B`.
+                        let owned_tag = if let Some(tag) = TypeTag::builtin(tname) {
+                            Some(tag)
+                        } else if let Some(entry) = exec.types.get(tname) {
+                            if entry.module == *host_path {
+                                Some(TypeTag::Custom(entry.descriptor))
+                            } else {
+                                None
                             }
+                        } else if let Some(entry) = exec.record_schemas.get(tname) {
+                            if entry.module == *host_path {
+                                Some(TypeTag::Record(entry.fields.clone()))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(tag) = owned_tag {
+                            exec.type_registry.harvested.insert(tname.clone(), tag);
+                            made_progress = true;
                         }
-                        let _ = host_path;
                     }
                 }
                 if made_progress {
@@ -5057,6 +5066,40 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         Err(exact_mismatch(ctx, expected, &actual))
     }
 
+    /// Strict-first record field check shared by Record-vs-Record
+    /// and Record-vs-MapOf: scalar mismatches fail statically
+    /// (dry-run for uncalled bodies), unions/empties defer to
+    /// `check_arg` like ListOf/MapOf elements. Returns the original
+    /// strict error when the lenient path does not apply or fails,
+    /// never re-running the strict check.
+    fn check_record_field(
+        &mut self,
+        expected: &TypeTag,
+        actual: &TypeTag,
+        ctx: &str,
+    ) -> DiagnosticResult<()> {
+        if let Err(err) = self.check_exact(expected, actual, ctx) {
+            let lenient = matches!(
+                (expected, actual),
+                (
+                    _,
+                    TypeTag::Union(..) | TypeTag::Record(_) | TypeTag::Map | TypeTag::List,
+                ) | (
+                    TypeTag::Union(..) | TypeTag::Record(_) | TypeTag::Map | TypeTag::List,
+                    _,
+                )
+            ) || matches!(actual, TypeTag::Record(f) if f.is_empty());
+            if !lenient
+                || self
+                    .check_arg(expected, StaticTy::Ty(actual.clone()), ctx)
+                    .is_err()
+            {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
     /// Exact shape compatibility for same-constructor tags: element by
     /// element, field by field, with `ANY` deferring to the runtime
     /// walk. No scalar coercion applies inside collections (the walk
@@ -5109,42 +5152,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 for field in e_fields.iter() {
                     match a_fields.iter().find(|found| found.name == field.name) {
                         Some(found) => {
-                            // Strict first (preserves dry-run for uncalled
-                            // bodies and backtick diagnostics); fall back
-                            // to `check_arg` only for unions/empties
-                            // where the runtime walk admits more than
-                            // exact equality (matching ListOf/MapOf).
-                            // Scalar coercible pairs (STRING->BOOL,
-                            // INT->STRING) stay strict here, since
-                            // `coerce_value` is strict inside records.
-                            if self.check_exact(&field.ty, &found.ty, ctx).is_err() {
-                                let lenient = matches!(
-                                    (&field.ty, &found.ty),
-                                    (
-                                        _,
-                                        TypeTag::Union(..)
-                                            | TypeTag::Record(_)
-                                            | TypeTag::Map
-                                            | TypeTag::List,
-                                    ) | (
-                                        TypeTag::Union(..)
-                                            | TypeTag::Record(_)
-                                            | TypeTag::Map
-                                            | TypeTag::List,
-                                        _,
-                                    )
-                                ) || matches!(
-                                    &found.ty,
-                                    TypeTag::Record(f) if f.is_empty()
-                                );
-                                if !lenient
-                                    || self
-                                        .check_arg(&field.ty, StaticTy::Ty(found.ty.clone()), ctx)
-                                        .is_err()
-                                {
-                                    return self.check_exact(&field.ty, &found.ty, ctx);
-                                }
-                            }
+                            self.check_record_field(&field.ty, &found.ty, ctx)?;
                         }
                         // Optional or defaulted fields may be absent:
                         // binding fills defaults before verifying, so
@@ -5170,36 +5178,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             }
             (TypeTag::Record(a_fields), TypeTag::MapOf(inner)) => {
                 for field in a_fields.iter() {
-                    // Same strict-first rule as Record-vs-Record above:
-                    // scalar mismatches fail statically (dry-run for
-                    // uncalled bodies), unions/empties defer to
-                    // `check_arg` like ListOf/MapOf elements.
-                    if self.check_exact(inner, &field.ty, ctx).is_err() {
-                        let inner_tag: &TypeTag = inner.as_ref();
-                        let lenient = matches!(
-                            (inner_tag, &field.ty),
-                            (
-                                _,
-                                TypeTag::Union(..)
-                                    | TypeTag::Record(_)
-                                    | TypeTag::Map
-                                    | TypeTag::List,
-                            ) | (
-                                TypeTag::Union(..)
-                                    | TypeTag::Record(_)
-                                    | TypeTag::Map
-                                    | TypeTag::List,
-                                _,
-                            )
-                        ) || matches!(&field.ty, TypeTag::Record(f) if f.is_empty());
-                        if !lenient
-                            || self
-                                .check_arg(inner, StaticTy::Ty(field.ty.clone()), ctx)
-                                .is_err()
-                        {
-                            return self.check_exact(inner, &field.ty, ctx);
-                        }
-                    }
+                    self.check_record_field(inner, &field.ty, ctx)?;
                 }
                 Ok(())
             }

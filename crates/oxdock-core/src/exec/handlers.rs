@@ -2968,11 +2968,8 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                 let mut raw_bare: HashMap<String, HashMap<String, String>> = HashMap::new();
                 for (unit, record) in cx.state.modules.iter() {
                     // `ENTRY_UNIT` record holds entry steps when present.
-                    if let Ok(aliases) =
-                        super::typing::collect_type_aliases(&record.steps, cx.state)
-                    {
-                        raw_bare.insert(unit.clone(), aliases);
-                    }
+                    let aliases = super::typing::collect_type_aliases(&record.steps, cx.state)?;
+                    raw_bare.insert(unit.clone(), aliases);
                 }
                 let mut targets_all: HashMap<String, super::native::AliasTargets> = HashMap::new();
                 for unit in raw_bare.keys() {
