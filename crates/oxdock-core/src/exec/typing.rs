@@ -26,6 +26,7 @@ use oxdock_process::ProcessManager;
 use super::diagnostics as typing_diag;
 use super::native::AliasTargets;
 use super::state::ExecState;
+use super::state::TypeSnapshot;
 
 /// Site label for declaration-position tag validation. Single owner
 /// so resolve paths never restate the string.
@@ -134,7 +135,7 @@ struct TargetScope<'a> {
     exports: &'a HashMap<String, Vec<String>>,
 }
 
-impl<P: ProcessManager> ExecState<P> {
+impl TypeSnapshot {
     /// Register a host-defined type descriptor (usually `T::descriptor()`
     /// for a `#[oxdock_type]` payload). Makes the name visible to `TYPES()`
     /// and valid for `LET $x: NAME` declarations carrying same-named
@@ -226,23 +227,6 @@ impl<P: ProcessManager> ExecState<P> {
     /// Single choke for every `LET`/`FUNC` declaration. Signature is
     /// stable: alias cycles and shared depth accounting thread
     /// internally, so all call sites gain generics with zero edits.
-    pub fn resolve_tag(&self, name: &str) -> DiagnosticResult<TypeTag> {
-        let unit = super::import::active_unit_key(self);
-        let alias_targets = super::import::unit_alias_targets(self, &unit);
-        let exports = Self::module_type_exports(self);
-        self.resolve_tag_with_targets(&unit, &alias_targets, &exports, name)
-    }
-
-    /// Unit-scoped resolution: the checker threads its own unit (it
-    /// holds only `&ExecState`). Reads live `AliasTargets` for the
-    /// unit so function-local and block-local `IMPORT`s resolve for
-    /// types exactly like they do for `FUNC` calls.
-    pub fn resolve_tag_for_unit(&self, unit: &str, name: &str) -> DiagnosticResult<TypeTag> {
-        let alias_targets = super::import::unit_alias_targets(self, unit);
-        let exports = Self::module_type_exports(self);
-        self.resolve_tag_with_targets(unit, &alias_targets, &exports, name)
-    }
-
     /// Explicit-target resolution shared by runtime and static check:
     /// runtime passes `unit_alias_targets`, static passes
     /// `effective_alias_targets` (unit-top plus walk frames). Single
@@ -265,14 +249,6 @@ impl<P: ProcessManager> ExecState<P> {
             return self.resolve_spelling_with_targets(&scope, &canonical, &mut Vec::new(), 0);
         }
         self.resolve_named_with_targets(&scope, &canonical, &mut Vec::new(), 0)
-    }
-
-    /// Type exports per file key for qualified verification: file
-    /// `EXPORT TYPE` names from live modules (runtime) or the closure
-    /// (static passes its own map). Single owner for the shape so both
-    /// twins read the same table.
-    pub(crate) fn module_type_exports(state: &ExecState<P>) -> HashMap<String, Vec<String>> {
-        module_type_exports_map(state)
     }
 
     /// Host-owned tag for `HM::T`: builtins always, plus the named
@@ -342,8 +318,8 @@ impl<P: ProcessManager> ExecState<P> {
             ));
         };
         let mut matches: Vec<(TypeTag, Option<oxdock_parser::GuardExpr>)> = Vec::new();
-        for (file_opt, host_opt, guard) in entries {
-            if let Some(fkey) = file_opt {
+        for target in entries {
+            if let Some(fkey) = &target.file {
                 let is_exported = scope
                     .exports
                     .get(fkey)
@@ -351,14 +327,13 @@ impl<P: ProcessManager> ExecState<P> {
                 if !is_exported {
                     continue;
                 }
-                if let Some(tag) = self
-                    .type_registry
+                if let Some(tag) = self.type_registry
                     .units
                     .get(fkey)
                     .and_then(|m| m.get(base))
                     .cloned()
                 {
-                    matches.push((tag, guard.clone()));
+                    matches.push((tag, target.guard.clone()));
                     continue;
                 }
                 // Exported but absent from the unit table: a broken
@@ -375,10 +350,10 @@ impl<P: ProcessManager> ExecState<P> {
                     &self.schema_names(),
                     &self.alias_names(),
                 ));
-            } else if let Some(host) = host_opt
+            } else if let Some(host) = &target.host
                 && let Some(tag) = self.host_owned_tag_free(host, base)
             {
-                matches.push((tag, guard.clone()));
+                matches.push((tag, target.guard.clone()));
             }
         }
         if matches.is_empty() {
@@ -418,8 +393,7 @@ impl<P: ProcessManager> ExecState<P> {
             return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
         }
         check_bare_payload(name)?;
-        if let Some(tag) = self
-            .type_registry
+        if let Some(tag) = self.type_registry
             .units
             .get(scope.unit)
             .and_then(|m| m.get(name))
@@ -427,8 +401,7 @@ impl<P: ProcessManager> ExecState<P> {
         {
             return Ok(tag);
         }
-        if let Some(tag) = self
-            .type_registry
+        if let Some(tag) = self.type_registry
             .harvested
             .get(scope.unit)
             .and_then(|m| m.get(name))
@@ -794,10 +767,10 @@ pub fn collect_type_aliases<P: ProcessManager>(
         if TypeTag::builtin(name).is_some() {
             return Err(typing_diag::alias_builtin_collision(name));
         }
-        if exec.types.contains_key(name) {
+        if exec.type_env.types.contains_key(name) {
             return Err(typing_diag::alias_host_collision(name));
         }
-        if exec.record_schemas.contains_key(name) {
+        if exec.type_env.record_schemas.contains_key(name) {
             return Err(typing_diag::alias_schema_collision(name));
         }
         if func_names.contains(name) {
@@ -826,8 +799,8 @@ pub(crate) struct HarvestRequest {
 /// Stores `TypeTag` directly so defaults and field aliases survive.
 /// Every failure propagates: broken exports fail the closure even
 /// when unused, so no dead code hides a bad shape.
-struct CleanResolver<'a, P: ProcessManager> {
-    state: &'a ExecState<P>,
+struct CleanResolver<'a> {
+    state: &'a TypeSnapshot,
     raw_bare: &'a HashMap<String, HashMap<String, String>>,
     targets: &'a HashMap<String, super::native::AliasTargets>,
     exports: &'a HashMap<String, Vec<String>>,
@@ -837,7 +810,7 @@ struct CleanResolver<'a, P: ProcessManager> {
     harvested: HashMap<(String, String), TypeTag>,
 }
 
-impl<'a, P: ProcessManager> CleanResolver<'a, P> {
+impl<'a> CleanResolver<'a> {
     fn builtin_or_host(&self, name: &str) -> Option<TypeTag> {
         // Bare LIST/MAP/HANDLE never resolve here: they need payloads.
         // Returning them would let `TYPE H = HANDLE` slip through the
@@ -1122,19 +1095,19 @@ impl<'a, P: ProcessManager> CleanResolver<'a, P> {
         // skips, so broken exports fail the closure even when unused.
         // Same-shape matches collapse regardless of guards.
         let mut matches: Vec<(TypeTag, Option<oxdock_parser::GuardExpr>)> = Vec::new();
-        for (file_opt, host_opt, guard) in entries {
-            if let Some(fkey) = file_opt {
+        for target in entries {
+            if let Some(fkey) = &target.file {
                 let exported = self.exports.get(fkey);
                 let is_exported = exported.is_some_and(|v| v.iter().any(|e| e == base));
                 if !is_exported {
                     continue;
                 }
                 let tag = self.resolve_bare(fkey, base)?;
-                matches.push((tag, guard.clone()));
-            } else if let Some(host) = host_opt
+                matches.push((tag, target.guard.clone()));
+            } else if let Some(host) = &target.host
                 && let Some(tag) = self.host_owned_tag(host, base)
             {
-                matches.push((tag, guard.clone()));
+                matches.push((tag, target.guard.clone()));
             }
         }
         if matches.is_empty() {
@@ -1229,7 +1202,7 @@ pub(crate) fn build_unit_tables<P: ProcessManager>(
         bare_cache: HashMap::new(),
         stack: Vec::new(),
         harvested: state
-            .type_registry
+            .type_env.type_registry
             .harvested
             .iter()
             .flat_map(|(unit, map)| {
@@ -1282,11 +1255,11 @@ pub(crate) fn build_unit_tables<P: ProcessManager>(
         .entry(super::import::ENTRY_UNIT.to_string())
         .or_default();
     drop(resolver);
-    state.type_registry.units = bare_tags;
+    state.type_env.type_registry.units = bare_tags;
     // Merge per-unit harvested imports back into the registry.
     for ((unit, name), tag) in harvested {
         state
-            .type_registry
+            .type_env.type_registry
             .harvested
             .entry(unit)
             .or_default()
@@ -1295,7 +1268,7 @@ pub(crate) fn build_unit_tables<P: ProcessManager>(
     Ok(())
 }
 
-impl<P: ProcessManager> ExecState<P> {
+impl TypeSnapshot {
     /// Check one tag against the directories: customs must name a
     /// registered descriptor, shaped tags recurse into fields and
     /// elements, builtins are variants and cannot be misspelled.
@@ -1377,6 +1350,61 @@ impl<P: ProcessManager> ExecState<P> {
         self.check_tag_known(what, tag, true)
     }
 
+
+    /// Resolve a descriptor by name, or `None` when unregistered.
+    pub fn describe_type(&self, name: &str) -> Option<&'static TypeDescriptor> {
+        self.types.get(name).map(|e| e.descriptor)
+    }
+
+    /// Every registered type name: startup descriptors first, then hosts in
+    /// registration order, then script aliases.
+    pub fn type_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = startup_descriptors()
+            .into_iter()
+            .map(|(name, _)| name.to_string())
+            .collect();
+        for name in self.types.keys() {
+            if !names.iter().any(|n| n == name) {
+                names.push(name.clone());
+            }
+        }
+        for name in self.alias_names() {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+}
+
+impl<P: ProcessManager> ExecState<P> {
+    /// Resolve a source-level type name via live alias targets.
+    /// Impure wrapper around the pure snapshot query: derives
+    /// targets from import state, then delegates to
+    /// `TypeSnapshot::resolve_tag_with_targets` so LSP and runtime
+    /// share one owner.
+    pub fn resolve_tag(&self, name: &str) -> DiagnosticResult<TypeTag> {
+        let unit = super::import::active_unit_key(self);
+        let alias_targets = super::import::unit_alias_targets(self, &unit);
+        let exports = Self::module_type_exports(self);
+        self.type_env
+            .resolve_tag_with_targets(&unit, &alias_targets, &exports, name)
+    }
+
+    /// Unit-scoped resolution for checkers holding only `&ExecState`.
+    /// Derives live targets for `unit`, then delegates to the snapshot.
+    pub fn resolve_tag_for_unit(&self, unit: &str, name: &str) -> DiagnosticResult<TypeTag> {
+        let alias_targets = super::import::unit_alias_targets(self, unit);
+        let exports = Self::module_type_exports(self);
+        self.type_env
+            .resolve_tag_with_targets(unit, &alias_targets, &exports, name)
+    }
+
+    /// Type exports per file key from live modules.
+    pub(crate) fn module_type_exports(state: &ExecState<P>) -> HashMap<String, Vec<String>> {
+        module_type_exports_map(state)
+    }
+
     /// Fail fast when any registered function declares param or return
     /// type names outside the type directory. Runs once per run before
     /// the first step executes: param arity and `LET` coercion already
@@ -1392,7 +1420,7 @@ impl<P: ProcessManager> ExecState<P> {
                 for (position, param) in params.iter().enumerate() {
                     if let Some(expected) = param.param_type.as_ref() {
                         let what = format!("param '{}' of '{}'", param.name, meta.name);
-                        Self::check_tag_known(self, &what, expected, false)?;
+                        self.type_env.check_tag_known( &what, expected, false)?;
                     }
                     if param.param_type.is_none() && param.allowed.is_some() {
                         return Err(typing_diag::func_param_values_without_type(
@@ -1431,34 +1459,9 @@ impl<P: ProcessManager> ExecState<P> {
             }
             if let Some(returns) = meta.returns.as_ref() {
                 let what = format!("return of '{}'", meta.name);
-                Self::check_tag_known(self, &what, returns, true)?;
+                self.type_env.check_tag_known( &what, returns, true)?;
             }
         }
         Ok(())
-    }
-
-    /// Resolve a descriptor by name, or `None` when unregistered.
-    pub fn describe_type(&self, name: &str) -> Option<&'static TypeDescriptor> {
-        self.types.get(name).map(|e| e.descriptor)
-    }
-
-    /// Every registered type name: startup descriptors first, then hosts in
-    /// registration order, then script aliases.
-    pub fn type_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = startup_descriptors()
-            .into_iter()
-            .map(|(name, _)| name.to_string())
-            .collect();
-        for name in self.types.keys() {
-            if !names.iter().any(|n| n == name) {
-                names.push(name.clone());
-            }
-        }
-        for name in self.alias_names() {
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
-        names
     }
 }

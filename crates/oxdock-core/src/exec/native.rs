@@ -22,7 +22,7 @@ use super::function_names::{
     FUNC_TEXT_LINES_RANGE, FUNC_TEXT_MATCH, FUNC_TEXT_REPLACE, FUNC_TEXT_REPLACE_REGEX,
 };
 use super::io::StreamHandle;
-use super::state::ExecState;
+use super::state::{ExecState, TypeSnapshot};
 use super::steps::StepCtx;
 use super::typing::TypeDescriptor;
 
@@ -101,7 +101,18 @@ pub(super) enum AliasResolution {
 /// alias are ambiguous); unguarded imports overlap everything. Runtime
 /// records `None` file with `Some(host)` for host imports (its imports
 /// execute once taken).
-pub type AliasTarget = (Option<String>, Option<String>, Option<GuardExpr>);
+/// One alias target: defining file, host module, and import guard.
+/// Named fields so external callers cannot transpose the two
+/// `Option<String>` positions. `file` is `Some` for file imports,
+/// `host` is `Some` for host harvests, `guard` carries the import
+/// guard when present.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AliasTarget {
+    pub file: Option<String>,
+    pub host: Option<String>,
+    pub guard: Option<GuardExpr>,
+}
+
 pub type AliasTargets = HashMap<String, Vec<AliasTarget>>;
 
 /// Shared frame-walk precedence for script resolution (#322):
@@ -152,13 +163,13 @@ pub(super) fn classify_alias_call(
     // guard)` entries are host-harvest branches holding no file functions.
     let mut files: Vec<(&str, Vec<Option<&GuardExpr>>)> = Vec::new();
     let mut host_guards: Vec<Option<&GuardExpr>> = Vec::new();
-    for (file, _host, guard) in entries {
-        match file {
+    for target in entries {
+        match &target.file {
             Some(path) => match files.iter_mut().find(|(known, _)| *known == path) {
-                Some((_, guards)) => guards.push(guard.as_ref()),
-                None => files.push((path, vec![guard.as_ref()])),
+                Some((_, guards)) => guards.push(target.guard.as_ref()),
+                None => files.push((path, vec![target.guard.as_ref()])),
             },
-            None => host_guards.push(guard.as_ref()),
+            None => host_guards.push(target.guard.as_ref()),
         }
     }
     if files.is_empty() {
@@ -253,7 +264,7 @@ pub(super) fn missing_import_hint<'a>(
             .filter(|(_, targets)| {
                 targets
                     .iter()
-                    .any(|(target, _, _)| target.as_deref() == Some(file))
+                    .any(|t| t.file.as_deref() == Some(file))
             })
             .map(|(alias, _)| alias.as_str())
             .collect();
@@ -337,7 +348,7 @@ pub(super) fn missing_const_hint<S: ModuleGraphView>(
         .map(|entries| {
             entries
                 .iter()
-                .filter_map(|(file, _, _)| file.as_ref())
+                .filter_map(|t| t.file.as_ref())
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default()
@@ -820,7 +831,7 @@ pub(super) fn spellings_for_defining_file(
     for (alias, files) in unit_targets {
         if !files
             .iter()
-            .any(|(file, _, _)| file.as_deref() == Some(defining))
+            .any(|t| t.file.as_deref() == Some(defining))
         {
             continue;
         }
@@ -1129,6 +1140,38 @@ pub fn resolve_script_params<P: ProcessManager>(
 /// Single owner for param loops: static and runtime funnel here with
 /// explicit targets, so arity and zero-value gates cannot drift.
 /// LSP calls this directly with effective targets for hover/completion.
+/// ProcessManager-free query on a closure snapshot; `ExecState`
+/// wrappers delegate here so logic lives once.
+impl TypeSnapshot {
+    pub fn resolve_script_params(
+        &self,
+        unit: &str,
+        alias_targets: &AliasTargets,
+        type_exports: &HashMap<String, Vec<String>>,
+        func_name: &str,
+        params: &[(String, String, bool)],
+    ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
+        let mut resolved = Vec::with_capacity(params.len());
+        for (pname, ptype, optional) in params {
+            let clean = strip_sigil(pname).to_string();
+            let tag = self
+                .resolve_tag_with_targets(unit, alias_targets, type_exports, ptype)
+                .map_err(|err| std_diag::func_param_type(func_name, err))?;
+            self.check_declaration_tag(
+                &format!("function `{func_name}` param `${clean}`"),
+                &tag,
+            )?;
+            if *optional {
+                optional_zero_value(&tag)
+                    .map(|_| ())
+                    .map_err(|err| std_diag::func_optional_param(func_name, &clean, err))?;
+            }
+            resolved.push((clean, tag, *optional));
+        }
+        Ok(resolved)
+    }
+}
+
 pub fn resolve_script_params_with_targets<P: ProcessManager>(
     state: &ExecState<P>,
     unit: &str,
@@ -1137,21 +1180,13 @@ pub fn resolve_script_params_with_targets<P: ProcessManager>(
     func_name: &str,
     params: &[(String, String, bool)],
 ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
-    let mut resolved = Vec::with_capacity(params.len());
-    for (pname, ptype, optional) in params {
-        let clean = strip_sigil(pname).to_string();
-        let tag = state
-            .resolve_tag_with_targets(unit, alias_targets, type_exports, ptype)
-            .map_err(|err| std_diag::func_param_type(func_name, err))?;
-        state.check_declaration_tag(&format!("function `{func_name}` param `${clean}`"), &tag)?;
-        if *optional {
-            optional_zero_value(&tag)
-                .map(|_| ())
-                .map_err(|err| std_diag::func_optional_param(func_name, &clean, err))?;
-        }
-        resolved.push((clean, tag, *optional));
-    }
-    Ok(resolved)
+    state.type_env.resolve_script_params(
+        unit,
+        alias_targets,
+        type_exports,
+        func_name,
+        params,
+    )
 }
 
 /// Unit-scoped param resolution: `ptype` resolves in `unit`'s tables,
@@ -5928,7 +5963,7 @@ impl<P: ProcessManager> ExecState<P> {
         for descriptor in module.types {
             // Ownership lives on the entry, never a side map: `HM::T`
             // filters by `entry.module`.
-            if let Some(live) = self.types.get(descriptor.name) {
+            if let Some(live) = self.type_env.types.get(descriptor.name) {
                 if !std::ptr::eq(live.descriptor, descriptor) {
                     panic!(
                         "type name `{}` already registered for a different descriptor",
@@ -5936,7 +5971,7 @@ impl<P: ProcessManager> ExecState<P> {
                     );
                 }
             } else {
-                self.types.insert(
+                self.type_env.types.insert(
                     descriptor.name.to_string(),
                     super::state::HostTypeEntry {
                         descriptor,
@@ -5944,7 +5979,7 @@ impl<P: ProcessManager> ExecState<P> {
                     },
                 );
                 // Digest fold mirrors `register_type` for startup globals.
-                self.type_env_digest ^= {
+                self.type_env.type_env_digest ^= {
                     use std::hash::Hasher;
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     h.write_u8(b't');
@@ -5955,7 +5990,7 @@ impl<P: ProcessManager> ExecState<P> {
             }
         }
         for schema in module.record_schemas {
-            if let Some(live) = self.record_schemas.get(schema.name) {
+            if let Some(live) = self.type_env.record_schemas.get(schema.name) {
                 if live.fields.len() != schema.fields.len()
                     || live
                         .fields
@@ -5972,14 +6007,14 @@ impl<P: ProcessManager> ExecState<P> {
                 let rendered = oxdock_parser::render_structural(&oxdock_parser::TypeTag::Record(
                     schema.fields.clone(),
                 ));
-                self.record_schemas.insert(
+                self.type_env.record_schemas.insert(
                     schema.name.to_string(),
                     super::state::RecordSchemaEntry {
                         fields: schema.fields,
                         module: module.name.clone(),
                     },
                 );
-                self.type_env_digest ^= {
+                self.type_env.type_env_digest ^= {
                     use std::hash::Hasher;
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     h.write_u8(b's');
@@ -6367,11 +6402,14 @@ mod tests {
     fn fake_targets(pairs: &[(&str, &str)]) -> AliasTargets {
         let mut targets = AliasTargets::new();
         for (alias, file) in pairs {
-            targets.entry((*alias).to_string()).or_default().push((
-                Some((*file).to_string()),
-                None,
-                None,
-            ));
+            targets
+                .entry((*alias).to_string())
+                .or_default()
+                .push(AliasTarget {
+                    file: Some((*file).to_string()),
+                    host: None,
+                    guard: None,
+                });
         }
         targets
     }
@@ -6527,8 +6565,16 @@ mod tests {
         guarded.insert(
             "A".to_string(),
             vec![
-                (Some("lin".to_string()), None, Some(os_guard("linux"))),
-                (Some("mac".to_string()), None, Some(os_guard("macos"))),
+                AliasTarget {
+                    file: Some("lin".to_string()),
+                    host: None,
+                    guard: Some(os_guard("linux")),
+                },
+                AliasTarget {
+                    file: Some("mac".to_string()),
+                    host: None,
+                    guard: Some(os_guard("macos")),
+                },
             ],
         );
         let view = FakeView {

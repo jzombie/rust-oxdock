@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -113,41 +114,16 @@ pub struct ExecState<P: ProcessManager> {
     /// additionally refuses writes through `LET`-bound aliases.
     pub(super) const_scopes: Vec<HashSet<String>>,
     /// Name directory for type resolution: startup descriptors plus the
-    /// run's host descriptors. Each entry carries its owning module
-    /// (`""` for startup globals): `HM::T` sees only `HOST`'s own
-    /// types, never every host module's. Words carry their own
-    /// vtables, so this map serves only name queries (declarations,
-    /// `TYPES()`, `TYPE_DESCRIBE`).
-    pub(super) types: HashMap<String, HostTypeEntry>,
-    /// Named record schemas for shaped MAP bindings: schema name to its
-    /// field table plus owning module. Populated from host modules
-    /// alongside descriptors, so `LET $s: SSH_SESSION_INFO` resolves
-    /// exactly when the owning module is registered. Impossible to
-    /// reference an unregistered schema.
-    pub(super) record_schemas: HashMap<String, RecordSchemaEntry>,
+    /// run's host descriptors. Embedded snapshot so LSP queries types
+    /// without instantiating `ExecState<P>`. Each entry carries its
+    /// owning module (`""` for startup globals).
+    pub type_env: TypeSnapshot,
     /// Module-shared state stashed at registration, keyed by owning
     /// module name plus value type. Bodies fetch it through
     /// `StepCtx::module_state` instead of hand-built closures, so
     /// every entry can stay `#[oxdock_func]`.
     pub(super) module_states:
         HashMap<(String, std::any::TypeId), Arc<dyn std::any::Any + Send + Sync>>,
-    /// Script-level type aliases for this run: alias name to canonical
-    /// target spelling (`PERSON` to `MAP<name:STRING>`). Populated once
-    /// from top-level `TYPE` steps before the static pass, so forward
-    /// references resolve run-wide at first coercion.
-    pub(super) type_aliases: HashMap<String, String>,
-    /// Frozen per-unit type registry: bare `NAME` to `TypeTag` per
-    /// defining unit plus harvested globals visible everywhere.
-    /// Built once per closure from each file's own namespace;
-    /// qualified `ALIAS::NAME` resolves on demand through the
-    /// active `AliasTargets` plus `guards_overlap`, never from a
-    /// precomputed qualified table.
-    pub(super) type_registry: TypeRegistry,
-    /// Digest of the type environment above (aliases, schemas, custom
-    /// types), folded per mutation: interned rendered tags key on
-    /// spelling plus this digest, so one run's alias-dependent
-    /// shapes never share entries with another run's.
-    pub(super) type_env_digest: u64,
     /// Cancellation token for background thread teardown.
     #[allow(dead_code)]
     pub(super) cancel_token: Arc<AtomicBool>,
@@ -354,17 +330,17 @@ pub(super) struct CallAliasFrame {
 /// startup globals). Ownership lives with the descriptor entry,
 /// never in a side map, so `HM::T` filters by `entry.module`.
 #[derive(Clone)]
-pub(super) struct HostTypeEntry {
-    pub(super) descriptor: &'static TypeDescriptor,
-    pub(super) module: String,
+pub struct HostTypeEntry {
+    pub descriptor: &'static TypeDescriptor,
+    pub module: String,
 }
 
 /// Record schema entry: field table plus owning module, matching
 /// [`HostTypeEntry`] so host schemas filter the same way.
-#[derive(Clone)]
-pub(super) struct RecordSchemaEntry {
-    pub(super) fields: std::sync::Arc<[Field]>,
-    pub(super) module: String,
+#[derive(Clone, Debug)]
+pub struct RecordSchemaEntry {
+    pub fields: std::sync::Arc<[Field]>,
+    pub module: String,
 }
 
 /// Frozen per-unit type registry: bare `NAME` to `TypeTag` per
@@ -374,15 +350,41 @@ pub(super) struct RecordSchemaEntry {
 /// table, so function-local and block-local `IMPORT`s work for
 /// types exactly like they do for `FUNC` calls.
 #[derive(Clone, Default)]
-pub(super) struct TypeRegistry {
+pub struct TypeRegistry {
     /// Defining unit key to bare `NAME` to resolved tag.
-    pub(super) units: HashMap<String, HashMap<String, TypeTag>>,
+    pub units: HashMap<String, HashMap<String, TypeTag>>,
     /// Per-unit harvested bare imports: importer unit to bare `NAME`
     /// to resolved tag. Bare names are collision-checked globally
     /// (mirroring the runtime bare-global merge) while visibility stays
     /// per importing unit, so qualified reads never leak through
     /// unrelated harvests.
-    pub(super) harvested: HashMap<String, HashMap<String, TypeTag>>,
+    pub harvested: HashMap<String, HashMap<String, TypeTag>>,
+}
+
+/// ProcessManager-free type environment snapshot for LSP and other
+/// downstream crates. Embedded in `ExecState<P>` so runtime and
+/// static paths share one owner, while external consumers query
+/// types without instantiating `ExecState<P>`.
+#[derive(Clone, Default)]
+pub struct TypeSnapshot {
+    pub types: HashMap<String, HostTypeEntry>,
+    pub record_schemas: HashMap<String, RecordSchemaEntry>,
+    pub type_aliases: HashMap<String, String>,
+    pub type_registry: TypeRegistry,
+    pub type_env_digest: u64,
+}
+
+impl<P: ProcessManager> Deref for ExecState<P> {
+    type Target = TypeSnapshot;
+    fn deref(&self) -> &Self::Target {
+        &self.type_env
+    }
+}
+
+impl<P: ProcessManager> DerefMut for ExecState<P> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.type_env
+    }
 }
 
 /// One parsed file module (#115), keyed by resolved display path: parse
@@ -1002,12 +1004,8 @@ impl<P: ProcessManager> ExecState<P> {
             func_floors: self.func_floors.clone(),
             harvest_map: self.harvest_map.clone(),
             module_table: self.module_table.clone(),
-            types: self.types.clone(),
-            record_schemas: self.record_schemas.clone(),
+            type_env: self.type_env.clone(),
             module_states: self.module_states.clone(),
-            type_aliases: self.type_aliases.clone(),
-            type_registry: self.type_registry.clone(),
-            type_env_digest: self.type_env_digest,
             call_depth: self.call_depth,
             init_inherit_stack: self.init_inherit_stack.clone(),
             task_id: self.task_id,

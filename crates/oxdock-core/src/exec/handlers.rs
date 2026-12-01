@@ -2964,7 +2964,7 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
             // Scope resolution to the callee unit. Tables were built
             // during the static closure; direct-API runs without a
             // closure build them lazily here from live modules.
-            if !cx.state.type_registry.units.contains_key(&owner_unit) {
+            if !cx.state.type_env.type_registry.units.contains_key(&owner_unit) {
                 let mut raw_bare: HashMap<String, HashMap<String, String>> = HashMap::new();
                 for (unit, record) in cx.state.modules.iter() {
                     // `ENTRY_UNIT` record holds entry steps when present.

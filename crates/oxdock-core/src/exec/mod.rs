@@ -59,9 +59,10 @@ pub use self::native::{
     optional_zero_value, placeholder_resolver, required_arity, resolve_script_params,
     resolve_script_params_for_unit, resolve_script_params_with_targets, std_module_table,
 };
-pub use self::state::ExecState;
-pub use self::state::MAX_RUNNING_TASKS;
-pub use self::state::const_mutation_error;
+pub use self::state::{
+    ExecState, HostTypeEntry, RecordSchemaEntry, TypeRegistry, TypeSnapshot, const_mutation_error,
+    MAX_RUNNING_TASKS,
+};
 pub use self::static_check::check_exact_tags;
 pub use self::steps::StepCtx;
 pub use self::typing::{
@@ -461,12 +462,14 @@ pub(crate) fn new_state<P: ProcessManager>(
         validated_modules: std::collections::HashSet::new(),
         module_stack: Vec::new(),
         module_table: self::native::std_module_table(),
-        types: self::typing::startup_type_map(),
-        record_schemas: std::collections::HashMap::new(),
+        type_env: self::state::TypeSnapshot {
+            types: self::typing::startup_type_map(),
+            record_schemas: std::collections::HashMap::new(),
+            type_aliases: std::collections::HashMap::new(),
+            type_registry: Default::default(),
+            type_env_digest: 0,
+        },
         module_states: std::collections::HashMap::new(),
-        type_aliases: std::collections::HashMap::new(),
-        type_registry: Default::default(),
-        type_env_digest: 0,
         call_depth: 0,
         init_inherit_stack: Vec::new(),
         // Root flow is task 0; worker ids start at 1 (see next_task_id).
@@ -543,7 +546,8 @@ pub fn validate_closure_for_run<P: ProcessManager>(
     state: &mut ExecState<P>,
     steps: &[Step],
 ) -> DiagnosticResult<Vec<String>> {
-    state.restore_aliases(self::typing::collect_type_aliases(steps, state)?);
+    let aliases = self::typing::collect_type_aliases(steps, state)?;
+    state.restore_aliases(aliases);
     state.validate_function_type_tags()?;
     // Entry Frame-1 file scope (#322): index the entry top-level
     // `FUNC`s once. Every execution path (Engine, MCP, dry run)
@@ -562,7 +566,7 @@ pub fn validate_closure_for_run<P: ProcessManager>(
         .or_default();
     entry_record.steps = steps.to_vec();
     entry_record.top_funcs = top_funcs;
-    let saved_aliases = state.type_aliases.clone();
+    let saved_aliases = state.type_env.type_aliases.clone();
     let closure = self::import::expand_import_closure(state, steps)?;
     static_check::validate_script_closure(steps, &closure, state)?;
     state.restore_aliases(saved_aliases);

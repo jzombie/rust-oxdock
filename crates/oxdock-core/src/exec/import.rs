@@ -510,7 +510,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
     // file on the chain for cycle/depth detection and for
     // importer-relative resolution.
     cx.state.import_stack.push(resolved.clone());
-    let saved_aliases = cx.state.type_aliases.clone();
+    let saved_aliases = cx.state.type_env.type_aliases.clone();
     let outcome: DiagnosticResult<()> = (|| {
         let aliases = super::typing::collect_type_aliases(&steps, cx.state)?;
         for (name, target) in aliases {
@@ -683,7 +683,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
         for name in type_names {
             // Re-read from the post-import map: nested imports may have
             // run after the initial insert, so capture the final target.
-            if let Some(target) = cx.state.type_aliases.get(name).cloned() {
+            if let Some(target) = cx.state.type_env.type_aliases.get(name).cloned() {
                 persisted.push((name.clone(), target));
             }
         }
@@ -691,7 +691,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
         for (name, target) in persisted {
             // Collision-checked: re-importing the same target is
             // idempotent, differing targets fail naming both files.
-            if let Some(existing) = cx.state.type_aliases.get(&name) {
+            if let Some(existing) = cx.state.type_env.type_aliases.get(&name) {
                 if existing != &target {
                     return Err(import_diag::import_type_collision(
                         path, &name, existing, &target,
@@ -727,7 +727,7 @@ pub(crate) fn insert_imported_type<P: ProcessManager>(
         Some(alias) => qualify(alias, name),
         None => name.to_string(),
     };
-    if let Some(existing) = state.type_aliases.get(&key) {
+    if let Some(existing) = state.type_env.type_aliases.get(&key) {
         if existing != target {
             return Err(import_diag::import_type_collision(
                 path, name, existing, target,
@@ -885,7 +885,7 @@ fn ensure_module_init<P: ProcessManager>(
     // context from a fixed default, never caller ambient (#322).
     let saved_vars = std::mem::take(&mut cx.state.var_scopes);
     let saved_consts = std::mem::take(&mut cx.state.const_scopes);
-    let saved_aliases = cx.state.type_aliases.clone();
+    let saved_aliases = cx.state.type_env.type_aliases.clone();
     let saved_isolated = std::mem::take(&mut cx.state.isolated_stack);
     let outcome: DiagnosticResult<Value> = (|| {
         let aliases = super::typing::collect_type_aliases(steps, cx.state)?;
@@ -1074,7 +1074,7 @@ pub(crate) fn import_file<P: ProcessManager>(
     // Merge the imported file's type aliases for its own validation and
     // execution; restored after the import returns so aliases never leak
     // across the import boundary except through `EXPORT TYPE`.
-    let saved_aliases = cx.state.type_aliases.clone();
+    let saved_aliases = cx.state.type_env.type_aliases.clone();
     // Phase 1 (no pushes): merge aliases, validate, register views.
     // Runs on every import so new aliases attach and bodies re-check.
     let phase_one: DiagnosticResult<Option<Value>> = (|| {
@@ -2120,7 +2120,11 @@ fn push_alias_target(
     targets
         .entry(alias.to_string())
         .or_default()
-        .push((defining, host, None));
+        .push(super::native::AliasTarget {
+            file: defining,
+            host,
+            guard: None,
+        });
 }
 
 pub(crate) fn record_executed_alias_full<P: ProcessManager>(

@@ -1001,12 +1001,8 @@ fn create_exec_state(fs: MockFs) -> ExecState<MockProcessManager> {
         validated_modules: std::collections::HashSet::new(),
         module_stack: Vec::new(),
         module_table: super::native::std_module_table(),
-        types: super::typing::startup_type_map(),
-        record_schemas: std::collections::HashMap::new(),
+        type_env: super::state::TypeSnapshot { types: super::typing::startup_type_map(), record_schemas: std::collections::HashMap::new(), type_aliases: std::collections::HashMap::new(), type_registry: Default::default(), type_env_digest: 0 },
         module_states: std::collections::HashMap::new(),
-        type_aliases: std::collections::HashMap::new(),
-        type_registry: Default::default(),
-        type_env_digest: 0,
         call_depth: 0,
         init_inherit_stack: Vec::new(),
         task_id: 0,
@@ -5008,7 +5004,7 @@ fn resolve_tag_rejects_generic_arity_violations() {
     // Alias targets enforce the same rules: the violation rides
     // through the alias hop instead of escaping it.
     state
-        .type_aliases
+        .type_env.type_aliases
         .insert("BAD".to_string(), "LIST<MAP, STRING>".to_string());
     let err = state.resolve_tag("BAD").expect_err("alias arity must fail");
     assert!(
@@ -5106,7 +5102,7 @@ fn resolve_tag_unions_admit_member_sets() {
     );
     // Unions nest inside aliases through the shared path.
     state
-        .type_aliases
+        .type_env.type_aliases
         .insert("TEXTISH".to_string(), "STRING|PIPE".to_string());
     let aliased = state
         .resolve_tag("TEXTISH")
@@ -5217,7 +5213,7 @@ fn union_nests_inside_generics() {
     // Alias-indirected unions combine too.
     let mut aliased = create_exec_state(MockFs::new());
     aliased
-        .type_aliases
+        .type_env.type_aliases
         .insert("U".to_string(), "INT|STRING".to_string());
     let tag = aliased.resolve_tag("LIST<U>").expect("alias leaf combines");
     assert_eq!(render_structural(&tag), "LIST<INT|STRING>");
@@ -5480,7 +5476,7 @@ fn resolve_tag_combines_schema_and_alias_leaves() {
     }]);
     state.register_record_schema("EMP", schema_fields);
     state
-        .type_aliases
+        .type_env.type_aliases
         .insert("PERSON".to_string(), "MAP<name: STRING>".to_string());
     let tag = state
         .resolve_tag("LIST<PERSON>")
@@ -10982,12 +10978,8 @@ fn workflow_inline_scripts_pass_static_gate() {
                 validated_modules: std::collections::HashSet::new(),
                 module_stack: Vec::new(),
                 module_table: super::native::std_module_table(),
-                types: super::typing::startup_type_map(),
-                record_schemas: std::collections::HashMap::new(),
-                module_states: std::collections::HashMap::new(),
-                type_aliases: std::collections::HashMap::new(),
-                type_registry: Default::default(),
-                type_env_digest: 0,
+                type_env: super::state::TypeSnapshot { types: super::typing::startup_type_map(), record_schemas: std::collections::HashMap::new(), type_aliases: std::collections::HashMap::new(), type_registry: Default::default(), type_env_digest: 0 },
+        module_states: std::collections::HashMap::new(),
                 call_depth: 0,
                 init_inherit_stack: Vec::new(),
                 task_id: 0,
@@ -10995,9 +10987,9 @@ fn workflow_inline_scripts_pass_static_gate() {
                 _marker: std::marker::PhantomData,
             };
             state.push_var_scope();
-            state.restore_aliases(
-                super::typing::collect_type_aliases(&steps, &state).expect("aliases"),
-            );
+            let aliases =
+                super::typing::collect_type_aliases(&steps, &state).expect("aliases");
+            state.restore_aliases(aliases);
             state.validate_function_type_tags().expect("tags");
             let closure =
                 super::import::expand_import_closure(&mut state, &steps).expect("closure");
@@ -11766,7 +11758,11 @@ fn missing_import_hint_names_exporter_and_spelling() {
     let mut targets: super::native::AliasTargets = HashMap::new();
     targets.insert(
         "LIB".to_string(),
-        vec![(Some("shared.oxfile".to_string()), None, None)],
+        vec![super::native::AliasTarget {
+            file: Some("shared.oxfile".to_string()),
+            host: None,
+            guard: None,
+        }],
     );
     let hint =
         super::native::missing_import_hint(files.clone(), &targets, "LIB2::OUT_DIR").expect("hint");
@@ -11806,7 +11802,11 @@ fn missing_import_hint_names_exporter_and_spelling() {
     // exists.
     targets.insert(
         "LIBB".to_string(),
-        vec![(Some("shared.oxfile".to_string()), None, None)],
+        vec![super::native::AliasTarget {
+            file: Some("shared.oxfile".to_string()),
+            host: None,
+            guard: None,
+        }],
     );
     let hint =
         super::native::missing_import_hint(files.clone(), &targets, "LIB::OUT_DIR").expect("hint");
@@ -12981,14 +12981,14 @@ fn host_harvest_cannot_lift_foreign_owned_type() {
             default: None,
             alias: None,
         }]);
-    state.record_schemas.insert(
+    state.type_env.record_schemas.insert(
         "BTYPE".to_string(),
         super::state::RecordSchemaEntry {
             fields: fields.clone(),
             module: "HOST_B".to_string(),
         },
     );
-    state.record_schemas.insert(
+    state.type_env.record_schemas.insert(
         "GTYPE".to_string(),
         super::state::RecordSchemaEntry {
             fields: fields.clone(),

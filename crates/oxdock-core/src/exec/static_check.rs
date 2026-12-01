@@ -699,7 +699,7 @@ fn with_scope_aliases<P: ProcessManager, R>(
 ) -> DiagnosticResult<R> {
     let saved: Vec<(String, Option<String>)> = aliases
         .iter()
-        .map(|(name, _)| (name.clone(), exec.type_aliases.get(name).cloned()))
+        .map(|(name, _)| (name.clone(), exec.type_env.type_aliases.get(name).cloned()))
         .collect();
     for (name, target) in aliases {
         exec.register_alias(name.clone(), target.clone());
@@ -896,7 +896,7 @@ pub fn validate_script_closure<P: ProcessManager>(
     // globally), EXPORT-gated, collision-checked loud. Explicit
     // harvests are global requests; file-local defs stay per-file
     // below, so same-named types in different files coexist.
-    let saved_global = exec.type_aliases.clone();
+    let saved_global = exec.type_env.type_aliases.clone();
     let outcome: DiagnosticResult<()> = (|| {
         let entry_base = super::import::import_base(exec);
         merge_harvests_in(exec, files, &entry_base, entry, true)?;
@@ -2110,7 +2110,11 @@ fn unit_imports(
         } else {
             None
         };
-        unit.push((defining, host, step.guard.clone()));
+        unit.push(super::native::AliasTarget {
+            file: defining,
+            host,
+            guard: step.guard.clone(),
+        });
     }
 }
 
@@ -2476,7 +2480,11 @@ impl Env {
             frame
                 .entry(alias)
                 .or_default()
-                .push((defining, host, guard));
+                .push(super::native::AliasTarget {
+                    file: defining,
+                    host,
+                    guard,
+                });
         }
     }
 
