@@ -101,8 +101,8 @@ pub(super) enum AliasResolution {
 /// alias are ambiguous); unguarded imports overlap everything. Runtime
 /// records `None` file with `Some(host)` for host imports (its imports
 /// execute once taken).
-pub(super) type AliasTarget = (Option<String>, Option<String>, Option<GuardExpr>);
-pub(super) type AliasTargets = HashMap<String, Vec<AliasTarget>>;
+pub type AliasTarget = (Option<String>, Option<String>, Option<GuardExpr>);
+pub type AliasTargets = HashMap<String, Vec<AliasTarget>>;
 
 /// Shared frame-walk precedence for script resolution (#322):
 /// innermost nested frames, then the owning file top-level, then

@@ -53,15 +53,16 @@ pub use self::io::PushManifestSink;
 pub use self::io::{StreamChunk, StreamHook, TeeStream};
 pub use self::mcp::{McpCallOutput, McpSession};
 pub use self::native::{
-    FuncKind, FuncMeta, FuncParam, FunctionRegistry, HostModule, HostRegistration, NativeFn,
-    OxDockFn, ParamOption, PreRunCheck, PureFn, PureTable, RecordSchema, builtin_function_metas,
-    builtin_function_names, check_script_param_tags, fill_optional_args, optional_zero_value,
-    placeholder_resolver, required_arity, resolve_script_params, resolve_script_params_for_unit,
-    std_module_table,
+    AliasTarget, AliasTargets, FuncKind, FuncMeta, FuncParam, FunctionRegistry, HostModule,
+    HostRegistration, NativeFn, OxDockFn, ParamOption, PreRunCheck, PureFn, PureTable, RecordSchema,
+    builtin_function_metas, builtin_function_names, check_script_param_tags, fill_optional_args,
+    optional_zero_value, placeholder_resolver, required_arity, resolve_script_params,
+    resolve_script_params_for_unit, resolve_script_params_with_targets, std_module_table,
 };
 pub use self::state::ExecState;
 pub use self::state::MAX_RUNNING_TASKS;
 pub use self::state::const_mutation_error;
+pub use self::static_check::check_exact_tags;
 pub use self::steps::StepCtx;
 pub use self::typing::{
     Field, LIST_TAG, MAP_TAG, OxDockType, TypeDescriptor, TypeTag, Value, ValuePayload,

@@ -247,7 +247,8 @@ impl<P: ProcessManager> ExecState<P> {
     /// runtime passes `unit_alias_targets`, static passes
     /// `effective_alias_targets` (unit-top plus walk frames). Single
     /// owner for the bare/qualified split so the twins cannot drift.
-    pub(crate) fn resolve_tag_with_targets(
+    /// Pure query over a closure snapshot for LSP hover and completion.
+    pub fn resolve_tag_with_targets(
         &self,
         unit: &str,
         alias_targets: &AliasTargets,

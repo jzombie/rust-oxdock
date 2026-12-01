@@ -1724,6 +1724,129 @@ fn union_covers(members: &[TypeTag], other: &TypeTag) -> bool {
     }
 }
 
+/// Pure shape compatibility over a closure snapshot: exact shape
+/// compatibility for same-constructor tags, element by element, field
+/// by field, with `ANY` deferring to the runtime walk. No scalar
+/// coercion inside collections. Single owner for every nested
+/// position, shared by static checking and LSP hover and completion.
+/// No `Checker` state: recursion threads only tags and context.
+pub fn check_exact_tags(
+    expected: &TypeTag,
+    actual: &TypeTag,
+    ctx: &str,
+) -> DiagnosticResult<()> {
+    if tags_equal(expected, actual) {
+        return Ok(());
+    }
+    if matches!(expected, TypeTag::Any) || matches!(actual, TypeTag::Any) {
+        return Ok(());
+    }
+    if let TypeTag::Union(_, a_members) = actual {
+        if a_members.is_empty() {
+            return Err(exact_mismatch(ctx, expected, actual));
+        }
+        for member in a_members.iter() {
+            check_exact_tags(expected, member, ctx)?;
+        }
+        return Ok(());
+    }
+    if let TypeTag::Union(_, e_members) = expected {
+        for member in e_members.iter() {
+            if check_exact_tags(member, actual, ctx).is_ok() {
+                return Ok(());
+            }
+        }
+        return Err(exact_mismatch(ctx, expected, actual));
+    }
+    match (actual, expected) {
+        (TypeTag::ListOf(a), TypeTag::ListOf(e)) => {
+            check_exact_tags(e, a.as_ref(), &format!("{ctx}[0]"))
+        }
+        (TypeTag::MapOf(a), TypeTag::MapOf(e)) => check_exact_tags(e, a.as_ref(), ctx),
+        (TypeTag::HandleOf(a), TypeTag::HandleOf(e)) => check_exact_tags(e, a, ctx),
+        (TypeTag::HandleOf(a), TypeTag::Handle) => {
+            if matches!(a.as_ref(), TypeTag::Void) {
+                return Err(exact_mismatch(ctx, expected, actual));
+            }
+            Ok(())
+        }
+        (TypeTag::Handle, TypeTag::HandleOf(e)) => {
+            if matches!(e.as_ref(), TypeTag::Any) {
+                Ok(())
+            } else {
+                Err(exact_mismatch(ctx, expected, actual))
+            }
+        }
+        (TypeTag::Record(a_fields), TypeTag::Record(e_fields)) => {
+            for field in e_fields.iter() {
+                match a_fields.iter().find(|found| found.name == field.name) {
+                    Some(found) => {
+                        if !field.optional
+                            && field.default.is_none()
+                            && found.optional
+                            && found.default.is_none()
+                        {
+                            return Err(check_diag::check_missing_field(ctx, &field.name));
+                        }
+                        check_exact_tags(
+                            &field.ty,
+                            &found.ty,
+                            &format!("{ctx}.{}", field.name),
+                        )?;
+                    }
+                    None if field.optional || field.default.is_some() => {}
+                    None => {
+                        return Err(check_diag::check_missing_field(ctx, &field.name));
+                    }
+                }
+            }
+            for field in a_fields.iter() {
+                if e_fields.iter().any(|known| known.name == field.name) {
+                    continue;
+                }
+                return Err(check_diag::check_record_unknown_field(ctx, &field.name));
+            }
+            Ok(())
+        }
+        (TypeTag::Record(a_fields), TypeTag::MapOf(inner)) => {
+            for field in a_fields.iter() {
+                check_exact_tags(inner, &field.ty, &format!("{ctx}.{}", field.name))?;
+            }
+            Ok(())
+        }
+        (TypeTag::Map, TypeTag::Record(_))
+        | (TypeTag::Map, TypeTag::MapOf(_))
+        | (TypeTag::List, TypeTag::ListOf(_)) => Ok(()),
+        (TypeTag::ListOf(_), TypeTag::List)
+        | (TypeTag::Record(_), TypeTag::Map)
+        | (TypeTag::MapOf(_), TypeTag::Map) => Ok(()),
+        (TypeTag::MapOf(v_ty), TypeTag::Record(e_fields)) => {
+            for field in e_fields.iter() {
+                if field.optional || field.default.is_some() {
+                    continue;
+                }
+                let field_ctx = format!("{ctx}.{}", field.name);
+                if let TypeTag::Union(_, arms) = v_ty.as_ref() {
+                    let mut admitted = false;
+                    for arm in arms.iter() {
+                        if check_exact_tags(&field.ty, arm, &field_ctx).is_ok() {
+                            admitted = true;
+                            break;
+                        }
+                    }
+                    if !admitted {
+                        return Err(exact_mismatch(&field_ctx, &field.ty, v_ty));
+                    }
+                } else {
+                    check_exact_tags(&field.ty, v_ty, &field_ctx)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Err(exact_mismatch(ctx, expected, actual)),
+    }
+}
+
 /// Unify two terminal types: equal stays, any `ANY` widens to `ANY`
 /// (unidirectional — `ANY` never narrows to concrete), subset-union
 /// joins yield the enclosing union, same-kind containment widens to
@@ -5112,132 +5235,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         actual: &TypeTag,
         ctx: &str,
     ) -> DiagnosticResult<()> {
-        if tags_equal(expected, actual) {
-            return Ok(());
-        }
-        if matches!(expected, TypeTag::Any) || matches!(actual, TypeTag::Any) {
-            return Ok(());
-        }
-        // Actual union: every arm must satisfy expected (value may
-        // hold any arm). Empty actual unions admit nothing.
-        if let TypeTag::Union(_, a_members) = actual {
-            if a_members.is_empty() {
-                return Err(exact_mismatch(ctx, expected, actual));
-            }
-            for member in a_members.iter() {
-                self.check_exact(expected, member, ctx)?;
-            }
-            return Ok(());
-        }
-        // Expected union: some arm must admit actual.
-        if let TypeTag::Union(_, e_members) = expected {
-            for member in e_members.iter() {
-                if self.check_exact(member, actual, ctx).is_ok() {
-                    return Ok(());
-                }
-            }
-            return Err(exact_mismatch(ctx, expected, actual));
-        }
-        match (actual, expected) {
-            (TypeTag::ListOf(a), TypeTag::ListOf(e)) => {
-                self.check_exact(e, a.as_ref(), &format!("{ctx}[0]"))
-            }
-            (TypeTag::MapOf(a), TypeTag::MapOf(e)) => self.check_exact(e, a.as_ref(), ctx),
-            (TypeTag::HandleOf(a), TypeTag::HandleOf(e)) => self.check_exact(e, a, ctx),
-            (TypeTag::HandleOf(a), TypeTag::Handle) => {
-                if matches!(a.as_ref(), TypeTag::Void) {
-                    return Err(exact_mismatch(ctx, expected, actual));
-                }
-                Ok(())
-            }
-            (TypeTag::Handle, TypeTag::HandleOf(e)) => {
-                if matches!(e.as_ref(), TypeTag::Any) {
-                    Ok(())
-                } else {
-                    Err(exact_mismatch(ctx, expected, actual))
-                }
-            }
-            (TypeTag::Record(a_fields), TypeTag::Record(e_fields)) => {
-                for field in e_fields.iter() {
-                    match a_fields.iter().find(|found| found.name == field.name) {
-                        Some(found) => {
-                            // An optional actual field may be absent at
-                            // runtime, so it never satisfies a required
-                            // expected field. A defaulted actual field
-                            // was filled at binding, so it satisfies.
-                            if !field.optional
-                                && field.default.is_none()
-                                && found.optional
-                                && found.default.is_none()
-                            {
-                                return Err(check_diag::check_missing_field(ctx, &field.name));
-                            }
-                            // `Field.alias` is CLI-only: values carry
-                            // the canonical key, and the runtime walk
-                            // (`check_value_at`) matches by name alone.
-                            // Matching by name here mirrors runtime.
-                            self.check_exact(
-                                &field.ty,
-                                &found.ty,
-                                &format!("{ctx}.{}", field.name),
-                            )?;
-                        }
-                        None if field.optional || field.default.is_some() => {}
-                        None => {
-                            return Err(check_diag::check_missing_field(ctx, &field.name));
-                        }
-                    }
-                }
-                for field in a_fields.iter() {
-                    if e_fields.iter().any(|known| known.name == field.name) {
-                        continue;
-                    }
-                    return Err(check_diag::check_record_unknown_field(ctx, &field.name));
-                }
-                Ok(())
-            }
-            (TypeTag::Record(a_fields), TypeTag::MapOf(inner)) => {
-                for field in a_fields.iter() {
-                    self.check_exact(inner, &field.ty, &format!("{ctx}.{}", field.name))?;
-                }
-                Ok(())
-            }
-            // Bare unknowns defer to the runtime walk, which owns key
-            // checks against the actual value.
-            (TypeTag::Map, TypeTag::Record(_))
-            | (TypeTag::Map, TypeTag::MapOf(_))
-            | (TypeTag::List, TypeTag::ListOf(_)) => Ok(()),
-            (TypeTag::ListOf(_), TypeTag::List)
-            | (TypeTag::Record(_), TypeTag::Map)
-            | (TypeTag::MapOf(_), TypeTag::Map) => Ok(()),
-            // Unknown-key maps against closed records: every required
-            // field must admit the value payload, else the intersection
-            // is provably empty (no runtime map inhabits both).
-            (TypeTag::MapOf(v_ty), TypeTag::Record(e_fields)) => {
-                for field in e_fields.iter() {
-                    if field.optional || field.default.is_some() {
-                        continue;
-                    }
-                    let field_ctx = format!("{ctx}.{}", field.name);
-                    if let TypeTag::Union(_, arms) = v_ty.as_ref() {
-                        let mut admitted = false;
-                        for arm in arms.iter() {
-                            if self.check_exact(&field.ty, arm, &field_ctx).is_ok() {
-                                admitted = true;
-                                break;
-                            }
-                        }
-                        if !admitted {
-                            return Err(exact_mismatch(&field_ctx, &field.ty, v_ty));
-                        }
-                    } else {
-                        self.check_exact(&field.ty, v_ty, &field_ctx)?;
-                    }
-                }
-                Ok(())
-            }
-            _ => Err(exact_mismatch(ctx, expected, actual)),
-        }
+        check_exact_tags(expected, actual, ctx)
     }
 
     /// #319 missing-import suffix for an unknown function: empty
