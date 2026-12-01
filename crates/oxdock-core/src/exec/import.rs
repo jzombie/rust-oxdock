@@ -554,13 +554,13 @@ pub(crate) fn import_funcs<P: ProcessManager>(
     // Join the import stack like a full import: nested loads need this
     // file on the chain for cycle/depth detection and for
     // importer-relative resolution.
+    // Importer for bare-harvest persistence: captured before pushing,
+    // so nested work cannot re-attribute it.
+    let importer_unit = active_unit_key(cx.state);
     cx.state.import_stack.push(resolved.clone());
-    let saved_aliases = cx.state.type_env.type_aliases.clone();
     let outcome: DiagnosticResult<()> = (|| {
         let aliases = super::typing::collect_type_aliases(&steps, &cx.state.type_env)?;
-        for (name, target) in aliases {
-            cx.state.register_alias(name, target);
-        }
+        cx.state.set_raw_aliases_for_unit(&key, aliases.clone());
         // Proven once, trusted thereafter: files the static closure
         // pass validated (full nested-import knowledge, same cached
         // body) skip the single-file re-proof, which would only
@@ -663,7 +663,14 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                 let Some(target) = file_aliases.get(name) else {
                     return Err(import_diag::import_unknown_type(path, name, None));
                 };
-                insert_imported_type(cx.state, name, target, alias, path)?;
+                insert_imported_type_for_unit(
+                    cx.state,
+                    &importer_unit,
+                    name,
+                    target,
+                    alias,
+                    path,
+                )?;
             }
         }
         // Nested imports run per their own form with the harvested
@@ -716,37 +723,10 @@ pub(crate) fn import_funcs<P: ProcessManager>(
         Ok(())
     })();
     // import_funcs pushes no scope (nothing executes), so only the
-    // import stack unwinds here.
+    // import stack unwinds here. Per-unit raw maps isolate by
+    // construction: the file's defs live under its own key and bare
+    // harvests under the importer, so no save/restore is needed.
     let _ = cx.state.import_stack.pop();
-    // Harvest persists only the explicitly requested types (plus nested
-    // imports' contributions, which already persisted through their own
-    // calls): restore the pre-import map, then re-insert what this site
-    // imported. Funcs persist through the registry (no restore needed).
-    // Types merge bare globally (like host types), so no qualified keys.
-    {
-        let mut persisted: Vec<(String, String)> = Vec::new();
-        for name in type_names {
-            // Re-read from the post-import map: nested imports may have
-            // run after the initial insert, so capture the final target.
-            if let Some(target) = cx.state.type_env.type_aliases.get(name).cloned() {
-                persisted.push((name.clone(), target));
-            }
-        }
-        cx.state.restore_aliases(saved_aliases);
-        for (name, target) in persisted {
-            // Collision-checked: re-importing the same target is
-            // idempotent, differing targets fail naming both files.
-            if let Some(existing) = cx.state.type_env.type_aliases.get(&name) {
-                if existing != &target {
-                    return Err(import_diag::import_type_collision(
-                        path, &name, existing, &target,
-                    ));
-                }
-            } else {
-                cx.state.register_alias(name, target);
-            }
-        }
-    }
     outcome
 }
 
@@ -761,8 +741,9 @@ pub(crate) fn import_funcs<P: ProcessManager>(
 /// mirroring func views, so no file ever leaks bare names into its
 /// importer. Same target re-imports are idempotent, differing targets
 /// fail naming both files.
-pub(crate) fn insert_imported_type<P: ProcessManager>(
+pub(crate) fn insert_imported_type_for_unit<P: ProcessManager>(
     state: &mut ExecState<P>,
+    importer_unit: &str,
     name: &str,
     target: &str,
     alias: Option<&str>,
@@ -772,16 +753,30 @@ pub(crate) fn insert_imported_type<P: ProcessManager>(
         Some(alias) => qualify(alias, name),
         None => name.to_string(),
     };
-    if let Some(existing) = state.type_env.type_aliases.get(&key) {
+    let existing = state
+        .type_env
+        .raw_alias_target_for_unit(importer_unit, &key);
+    if let Some(existing) = existing {
         if existing != target {
             return Err(import_diag::import_type_collision(
-                path, name, existing, target,
+                path, name, &existing, target,
             ));
         }
     } else {
-        state.register_alias(key, target.to_string());
+        state.register_alias_for_unit(importer_unit, key, target.to_string());
     }
     Ok(())
+}
+
+pub(crate) fn insert_imported_type<P: ProcessManager>(
+    state: &mut ExecState<P>,
+    name: &str,
+    target: &str,
+    alias: Option<&str>,
+    path: &str,
+) -> DiagnosticResult<()> {
+    let importer = active_unit_key(state);
+    insert_imported_type_for_unit(state, &importer, name, target, alias, path)
 }
 /// Execute `IMPORT ["<path>" AS <ALIAS>]`: initialize the module on
 /// first import (executing its body once and draining its top-level
@@ -809,7 +804,10 @@ fn resolve_own_type_harvests<P: ProcessManager>(
         cx.state.import_stack.push(resolved.clone());
         true
     };
-    let outcome = resolve_own_type_harvests_inner(cx, steps);
+    // Owner for own-harvest persistence: the file itself, never the
+    // active importer. Bare harvests land in the file's own raw map.
+    let owner = resolved.display();
+    let outcome = resolve_own_type_harvests_inner(cx, steps, &owner);
     if pushed {
         let _ = cx.state.import_stack.pop();
     }
@@ -819,6 +817,7 @@ fn resolve_own_type_harvests<P: ProcessManager>(
 fn resolve_own_type_harvests_inner<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     steps: &[Step],
+    owner_unit: &str,
 ) -> DiagnosticResult<()> {
     for step in steps {
         let StepKind::ImportFuncs {
@@ -874,8 +873,9 @@ fn resolve_own_type_harvests_inner<P: ProcessManager>(
             let Some(target) = file_aliases.get(name) else {
                 return Err(import_diag::import_unknown_type(harvest_path, name, None));
             };
-            insert_imported_type(
+            insert_imported_type_for_unit(
                 cx.state,
+                owner_unit,
                 name,
                 target,
                 harvest_alias.as_deref(),
@@ -940,13 +940,10 @@ fn ensure_module_init<P: ProcessManager>(
     // context from a fixed default, never caller ambient (#322).
     let saved_vars = std::mem::take(&mut cx.state.var_scopes);
     let saved_consts = std::mem::take(&mut cx.state.const_scopes);
-    let saved_aliases = cx.state.type_env.type_aliases.clone();
     let saved_isolated = std::mem::take(&mut cx.state.isolated_stack);
     let outcome: DiagnosticResult<Value> = (|| {
         let aliases = super::typing::collect_type_aliases(steps, &cx.state.type_env)?;
-        for (name, target) in aliases {
-            cx.state.register_alias(name, target);
-        }
+        cx.state.set_raw_aliases_for_unit(key, aliases);
         cx.state.import_stack.push(resolved.clone());
         // Mark the isolation scope as a module top level (not a
         // lexical block): the init body's own direct imports land on
@@ -1103,7 +1100,7 @@ fn ensure_module_init<P: ProcessManager>(
     cx.state.const_scopes = saved_consts;
     cx.state.isolated_stack = saved_isolated;
     let _ = cx.state.import_stack.pop();
-    cx.state.restore_aliases(saved_aliases);
+    // Per-unit raw maps isolate by construction: no alias restore.
     match (outcome, pop_res) {
         (Ok(value), Ok(())) => Ok(value),
         (Err(e), _) => Err(e),
@@ -1126,17 +1123,14 @@ pub(crate) fn import_file<P: ProcessManager>(
     // zero-function imports leave no registry keys, so only this record
     // keeps the alias known (mirrors static `imported_aliases`).
     record_executed_alias(cx.state, alias, Some(key.clone()));
-    // Merge the imported file's type aliases for its own validation and
-    // execution; restored after the import returns so aliases never leak
-    // across the import boundary except through `EXPORT TYPE`.
-    let saved_aliases = cx.state.type_env.type_aliases.clone();
-    // Phase 1 (no pushes): merge aliases, validate, register views.
+    // Per-unit raw aliases isolate by construction: the file's defs live
+    // under its own key, exports persist under the importer, so no
+    // save/restore crosses the boundary.
+    // Phase 1 (no pushes): record aliases, validate, register views.
     // Runs on every import so new aliases attach and bodies re-check.
     let phase_one: DiagnosticResult<Option<Value>> = (|| {
         let aliases = super::typing::collect_type_aliases(&steps, &cx.state.type_env)?;
-        for (name, target) in &aliases {
-            cx.state.register_alias(name.clone(), target.clone());
-        }
+        cx.state.set_raw_aliases_for_unit(&key, aliases.clone());
         // Self-sufficiency: the file's own harvests satisfy its own
         // signatures (see `resolve_own_type_harvests`).
         resolve_own_type_harvests(cx, &steps, &resolved)?;
@@ -1188,10 +1182,11 @@ pub(crate) fn import_file<P: ProcessManager>(
                 }
             }
         }
-        // Persist the file's `EXPORT TYPE` names into the importer:
-        // bare plus `ALIAS::NAME` (mirroring func views), gated so
-        // unexported aliases never leak. Same-target re-imports are
-        // idempotent; differing targets fail.
+        // Persist the file's `EXPORT TYPE` names for introspection:
+        // `ALIAS::NAME` under the importer (mirroring func views), gated
+        // so unexported aliases never leak. Same-target re-imports are
+        // idempotent; differing targets fail. Bare resolution needs no
+        // persistence: qualified reads resolve in the defining unit.
         {
             let type_exported: std::collections::HashSet<&str> =
                 exports.types.iter().map(|e| e.as_str()).collect();
@@ -1215,36 +1210,10 @@ pub(crate) fn import_file<P: ProcessManager>(
         }
         Ok(None)
     })();
-    cx.state.restore_aliases(saved_aliases.clone());
     let cached = phase_one?;
-    // Whole-file type persistence: exported types survive the restore,
-    // bare plus `ALIAS::NAME`, exactly like func views. Runs on every
-    // import (including cached re-imports) so new aliases attach.
-    {
-        if let Ok(aliases) = super::typing::collect_type_aliases(&steps, &cx.state.type_env) {
-            // Temporarily merge full aliases so nested-type targets
-            // resolve, then filter to exported for persistence.
-            for (name, target) in &aliases {
-                cx.state.register_alias(name.clone(), target.clone());
-            }
-            let type_exported: std::collections::HashSet<&str> =
-                exports.types.iter().map(|e| e.as_str()).collect();
-            // Capture first to avoid borrow issues, then restore and
-            // re-insert only exported.
-            let mut to_persist: Vec<(String, String)> = Vec::new();
-            for (name, target) in &aliases {
-                if type_exported.contains(name.as_str()) {
-                    to_persist.push((name.clone(), target.clone()));
-                }
-            }
-            cx.state.restore_aliases(saved_aliases.clone());
-            for (name, target) in to_persist {
-                insert_imported_type(cx.state, &name, &target, Some(alias), path)?;
-            }
-        } else {
-            cx.state.restore_aliases(saved_aliases.clone());
-        }
-    }
+    // Whole-file type persistence already ran inside phase one (per-unit
+    // raw maps need no restore), including cached re-imports so new
+    // aliases attach.
     if let Some(value) = cached {
         return Ok(value);
     }

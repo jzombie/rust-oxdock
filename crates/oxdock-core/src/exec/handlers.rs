@@ -3006,6 +3006,9 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                     &exports_map,
                     &[],
                 )?;
+                for (unit, map) in &raw_bare {
+                    cx.state.set_raw_aliases_for_unit(unit, map.clone());
+                }
             }
             // Module-owned bodies execute with their module on the
             // context stack, so name resolution falls back to the

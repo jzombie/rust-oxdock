@@ -1030,7 +1030,11 @@ fn try_build_test_tables(
         &HashMap::new(),
         &HashMap::new(),
         &[],
-    )
+    )?;
+    for (unit, map) in &raw {
+        state.set_raw_aliases_for_unit(unit, map.clone());
+    }
+    Ok(())
 }
 
 fn run_with_mock_fs(steps: &[Step]) -> (GuardedPath, HashMap<String, Vec<u8>>) {
@@ -5587,40 +5591,60 @@ fn resolve_spelling_never_shares_across_alias_scopes() {
 }
 
 #[test]
-fn alias_directory_overwrite_remove_restore_mirror_content() {
-    // No shared cache stands behind resolution: every resolve builds
-    // fresh from the current directory, so overwrite, removal, and
-    // restore are plain map operations with no digest to mirror.
+fn alias_directory_per_unit_isolation() {
+    // Per-unit raw maps isolate by construction: same bare name in
+    // different units coexists, overwrite within a unit wins, and one
+    // unit never observes another's map.
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
+    let unit_a = "entry";
+    let unit_b = "other";
     assert!(
-        state.type_env.raw_alias_target("A").is_none(),
+        state
+            .type_env
+            .raw_alias_target_for_unit(unit_a, "A")
+            .is_none(),
         "starts absent"
     );
-    state.register_alias("A".to_string(), "MAP<n: INT>".to_string());
+    state.register_alias_for_unit(unit_a, "A".to_string(), "MAP<n: INT>".to_string());
     assert_eq!(
-        state.type_env.raw_alias_target("A").as_deref(),
+        state
+            .type_env
+            .raw_alias_target_for_unit(unit_a, "A")
+            .as_deref(),
         Some("MAP<n: INT>")
     );
-    state.register_alias("A".to_string(), "MAP<n: STRING>".to_string());
+    state.register_alias_for_unit(unit_a, "A".to_string(), "MAP<n: STRING>".to_string());
     assert_eq!(
-        state.type_env.raw_alias_target("A").as_deref(),
+        state
+            .type_env
+            .raw_alias_target_for_unit(unit_a, "A")
+            .as_deref(),
         Some("MAP<n: STRING>")
     );
-    state.register_alias("A".to_string(), "MAP<n: INT>".to_string());
+    // Sibling unit stays absent: no global leakage.
+    assert!(
+        state
+            .type_env
+            .raw_alias_target_for_unit(unit_b, "A")
+            .is_none(),
+        "sibling unit isolated"
+    );
+    state.register_alias_for_unit(unit_b, "A".to_string(), "MAP<n: INT>".to_string());
     assert_eq!(
-        state.type_env.raw_alias_target("A").as_deref(),
+        state
+            .type_env
+            .raw_alias_target_for_unit(unit_b, "A")
+            .as_deref(),
         Some("MAP<n: INT>")
     );
-    state.remove_alias("A");
-    assert!(
-        state.type_env.raw_alias_target("A").is_none(),
-        "removal clears"
-    );
-    state.remove_alias("A");
-    assert!(
-        state.type_env.raw_alias_target("A").is_none(),
-        "absent removal is noop"
+    // Overwriting one unit leaves the other untouched.
+    assert_eq!(
+        state
+            .type_env
+            .raw_alias_target_for_unit(unit_a, "A")
+            .as_deref(),
+        Some("MAP<n: STRING>")
     );
 }
 
@@ -5645,12 +5669,8 @@ fn alias_revert_never_serves_stale_tags() {
     }
     let fs = MockFs::new();
     let mut reverting = create_exec_state(fs);
-    reverting.register_alias("A".to_string(), "MAP<n: INT>".to_string());
-    reverting.register_alias("A".to_string(), "MAP<n: STRING>".to_string());
-    reverting.register_alias("A".to_string(), "MAP<n: INT>".to_string());
     let fs = MockFs::new();
     let mut string_only = create_exec_state(fs);
-    string_only.register_alias("A".to_string(), "MAP<n: STRING>".to_string());
     try_build_test_tables(
         &mut reverting,
         HashMap::from([("A".to_string(), "MAP<n: INT>".to_string())]),
@@ -11020,7 +11040,7 @@ fn workflow_inline_scripts_pass_static_gate() {
             state.push_var_scope();
             let aliases =
                 super::typing::collect_type_aliases(&steps, &state.type_env).expect("aliases");
-            state.restore_aliases(aliases);
+            state.set_raw_aliases_for_unit(super::import::ENTRY_UNIT, aliases);
             state.validate_function_type_tags().expect("tags");
             let closure =
                 super::import::expand_import_closure(&mut state, &steps).expect("closure");

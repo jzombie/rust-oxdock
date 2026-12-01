@@ -367,7 +367,11 @@ pub struct TypeRegistry {
 #[derive(Clone)]
 pub struct TypeSnapshot {
     pub host_modules: HashMap<String, HostModuleTypes>,
-    pub type_aliases: HashMap<String, String>,
+    /// Per-unit raw alias spellings: defining unit to bare `NAME`
+    /// to canonical target. Single owner for raw spellings; resolved
+    /// tags live in `type_registry`. No global merge, so file-private
+    /// `TYPE`s never leak across units by construction.
+    pub raw_aliases: HashMap<String, HashMap<String, String>>,
     pub type_registry: TypeRegistry,
 }
 
@@ -389,7 +393,7 @@ impl TypeSnapshot {
         host_modules.insert(crate::STD_MODULE_NAME.to_string(), std_types);
         Self {
             host_modules,
-            type_aliases: HashMap::new(),
+            raw_aliases: HashMap::new(),
             type_registry: TypeRegistry::default(),
         }
     }

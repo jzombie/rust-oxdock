@@ -521,7 +521,7 @@ pub fn validate_closure_for_run<P: ProcessManager>(
     steps: &[Step],
 ) -> DiagnosticResult<Vec<String>> {
     let aliases = self::typing::collect_type_aliases(steps, &state.type_env)?;
-    state.restore_aliases(aliases);
+    state.set_raw_aliases_for_unit(self::import::ENTRY_UNIT, aliases);
     state.validate_function_type_tags()?;
     // Entry Frame-1 file scope (#322): index the entry top-level
     // `FUNC`s once. Every execution path (Engine, MCP, dry run)
@@ -540,10 +540,10 @@ pub fn validate_closure_for_run<P: ProcessManager>(
         .or_default();
     entry_record.steps = steps.to_vec();
     entry_record.top_funcs = top_funcs;
-    let saved_aliases = state.type_env.type_aliases.clone();
+    // Per-unit raw maps isolate by construction: closure expansion and
+    // validation record under their own units, no save/restore.
     let closure = self::import::expand_import_closure(state, steps)?;
     static_check::validate_script_closure(steps, &closure, state)?;
-    state.restore_aliases(saved_aliases);
     let mut exported = Vec::new();
     for file in &closure {
         exported.extend(file.exports.types.iter().cloned());

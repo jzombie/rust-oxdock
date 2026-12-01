@@ -678,35 +678,20 @@ fn module_lets_indexed_for_unit_with_targets<P: ProcessManager>(
     Ok(out)
 }
 
-/// Run `f` with `aliases` merged into the global type directory,
-/// restoring the previous bindings afterward (stack discipline, so
-/// nested scopes combine). The closure pass checks every file with
-/// exactly its own aliases plus the shared harvests visible, never
-/// another file's defs.
+/// Run `f` with `aliases` recorded under `unit` in the per-unit raw
+/// map. No save/restore: units isolate by construction, so nested
+/// scopes never combine. The closure pass checks every file with
+/// exactly its own aliases, never another file's defs.
 fn with_scope_aliases<P: ProcessManager, R>(
     exec: &mut ExecState<P>,
+    unit: &str,
     aliases: &[(String, String)],
     f: impl FnOnce(&mut ExecState<P>) -> DiagnosticResult<R>,
 ) -> DiagnosticResult<R> {
-    let saved: Vec<(String, Option<String>)> = aliases
-        .iter()
-        .map(|(name, _)| (name.clone(), exec.type_env.type_aliases.get(name).cloned()))
-        .collect();
-    for (name, target) in aliases {
-        exec.register_alias(name.clone(), target.clone());
-    }
-    let outcome = f(&mut *exec);
-    for (name, prev) in saved {
-        match prev {
-            Some(target) => {
-                exec.register_alias(name, target);
-            }
-            None => {
-                exec.remove_alias(&name);
-            }
-        }
-    }
-    outcome
+    let map: std::collections::HashMap<String, String> =
+        aliases.iter().cloned().collect();
+    exec.set_raw_aliases_for_unit(unit, map);
+    f(&mut *exec)
 }
 
 /// Merge one `IMPORT [TYPE ...]` harvest into the global directory:
@@ -719,17 +704,30 @@ fn with_scope_aliases<P: ProcessManager, R>(
 fn merge_harvest<P: ProcessManager>(
     exec: &mut ExecState<P>,
     files: &[ClosureFile],
-    dir: &GuardedPath,
+    importer_unit: &str,
     path: &str,
     alias: Option<&str>,
     type_names: &[String],
-    is_entry: bool,
 ) -> DiagnosticResult<()> {
     // Entry-first resolution shared with expansion: `resolve_static_top_level`
     // probes the entry dir before `dir` for entry-unit imports, so an
     // outside-workspace entry finds its sibling lib instead of aborting
     // with "not in the import closure". Nested file units resolve purely
-    // against their own directory.
+    // against their own directory. The importer unit selects both: entry
+    // uses the live base with entry-first probing, files use their own
+    // directory without it.
+    let is_entry = importer_unit == super::import::ENTRY_UNIT;
+    let entry_base;
+    let dir: &GuardedPath = if is_entry {
+        entry_base = super::import::import_base(exec);
+        &entry_base
+    } else {
+        files
+            .iter()
+            .find(|f| f.key == importer_unit)
+            .map(|f| &f.dir)
+            .expect("importer unit has a closure file")
+    };
     let entry_parent = exec.entry_file.as_ref().and_then(|entry| entry.parent());
     let Some(key) =
         super::import::resolve_static_top_level(entry_parent.as_ref(), dir, files, path, is_entry)
@@ -761,7 +759,14 @@ fn merge_harvest<P: ProcessManager>(
         let Some(target) = aliases.get(name) else {
             return Err(check_diag::import_unknown_type(path, name, None));
         };
-        super::import::insert_imported_type(exec, name, target, alias, path)?;
+        super::import::insert_imported_type_for_unit(
+            exec,
+            importer_unit,
+            name,
+            target,
+            alias,
+            path,
+        )?;
     }
     Ok(())
 }
@@ -815,14 +820,14 @@ fn collect_func_harvest_edges<P: ProcessManager>(
 
 /// Merge every `IMPORT [TYPE ...]` harvest in `steps` (including
 /// nested bodies: validation is conservative, like expansion).
-/// `is_entry` selects entry-first closure-key resolution for the entry
-/// unit; file units resolve purely against their own directory.
+/// The importer unit selects entry-first closure-key resolution for
+/// the entry unit; file units resolve purely against their own
+/// directory (see `merge_harvest`).
 fn merge_harvests_in<P: ProcessManager>(
     exec: &mut ExecState<P>,
     files: &[ClosureFile],
-    dir: &GuardedPath,
+    importer_unit: &str,
     steps: &[Step],
-    is_entry: bool,
 ) -> DiagnosticResult<()> {
     for step in steps {
         if let StepKind::ImportFuncs {
@@ -836,15 +841,14 @@ fn merge_harvests_in<P: ProcessManager>(
             merge_harvest(
                 exec,
                 files,
-                dir,
+                importer_unit,
                 path,
                 alias.as_deref(),
                 type_names,
-                is_entry,
             )?;
         }
         for body in super::import::child_bodies(&step.kind) {
-            merge_harvests_in(exec, files, dir, body, is_entry)?;
+            merge_harvests_in(exec, files, importer_unit, body)?;
         }
     }
     Ok(())
@@ -881,17 +885,14 @@ pub fn validate_script_closure<P: ProcessManager>(
             }
         }
     }
-    // Global harvests first: every `IMPORT [TYPE ...]` across entry and
-    // files resolves through the closure (host modules validate
-    // globally), EXPORT-gated, collision-checked loud. Explicit
-    // harvests are global requests; file-local defs stay per-file
-    // below, so same-named types in different files coexist.
-    let saved_global = exec.type_env.type_aliases.clone();
+    // Per-unit harvests first: every `IMPORT [TYPE ...]` across entry
+    // and files resolves through the closure, EXPORT-gated,
+    // collision-checked loud. Harvests land under their importer unit;
+    // file-local defs stay per-file, so same-named types coexist.
     let outcome: DiagnosticResult<()> = (|| {
-        let entry_base = super::import::import_base(exec);
-        merge_harvests_in(exec, files, &entry_base, entry, true)?;
+        merge_harvests_in(exec, files, super::import::ENTRY_UNIT, entry)?;
         for file in files {
-            merge_harvests_in(exec, files, &file.dir, &file.steps, false)?;
+            merge_harvests_in(exec, files, &file.key, &file.steps)?;
         }
         // Collect funcs per unit so params resolve in the defining
         // file's scope. Harvested funcs land under their import alias
@@ -962,11 +963,11 @@ pub fn validate_script_closure<P: ProcessManager>(
             for file in files {
                 exports_map.insert(file.key.clone(), file.exports.types.clone());
             }
-            // Harvested bare globals: explicit bare `TYPE T` harvests
-            // resolve in their defining file's namespace on demand
-            // inside the single unit-table build below, then stay
-            // visible everywhere. No second pass: the request list is
-            // scanned first and handed to the builder, so locals
+            // Per-unit harvested bare imports: explicit bare `TYPE T`
+            // harvests resolve in their defining file's namespace on
+            // demand inside the single unit-table build below, then stay
+            // visible to their importer unit. No second pass: the request
+            // list is scanned first and handed to the builder, so locals
             // referencing harvests resolve in the same pass that
             // defines them. Every failure propagates: a broken harvest
             // fails the closure even when unused.
@@ -1014,6 +1015,11 @@ pub fn validate_script_closure<P: ProcessManager>(
                 &exports_map,
                 &to_harvest,
             )?;
+            // Persist per-unit raws for introspection (`TYPE_DESCRIBE`):
+            // resolved tables drive resolution, raws drive target text.
+            for (unit, map) in &raw_bare {
+                exec.set_raw_aliases_for_unit(unit, map.clone());
+            }
             // Direct host harvests (`IMPORT [HOST AS HM]` type-only) still
             // need `HM::HOST_TYPE` entries for the importing unit: the
             // table builder already binds host-owned types per alias, so
@@ -1044,7 +1050,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                 .into_iter()
                 .collect();
         let mut entry_lets: Vec<GuardedLet> = Vec::new();
-        with_scope_aliases(exec, &entry_defs, |exec| {
+        with_scope_aliases(exec, super::import::ENTRY_UNIT, &entry_defs, |exec| {
             let mut checker = Checker::new(exec);
             checker.active_unit = super::import::ENTRY_UNIT.to_string();
             checker.alias_targets = entry_targets.clone();
@@ -1103,7 +1109,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                 super::typing::collect_type_aliases(&file.steps, &exec.type_env)?
                     .into_iter()
                     .collect();
-            with_scope_aliases(exec, &defs, |exec| {
+            with_scope_aliases(exec, &file.key, &defs, |exec| {
                 let mut checker = Checker::new(exec);
                 checker.active_unit = file.key.clone();
                 checker.alias_targets = file_targets.get(&file.key).cloned().unwrap_or_default();
@@ -1219,7 +1225,8 @@ pub fn validate_script_closure<P: ProcessManager>(
                 None => entry_targets.clone(),
                 Some(module) => file_targets.get(module).cloned().unwrap_or_default(),
             };
-            with_scope_aliases(exec, &defs, |exec| {
+            let owner_unit = super::import::unit_key(owner.as_deref());
+            with_scope_aliases(exec, owner_unit, &defs, |exec| {
                 let import_ctx = match &owner {
                     None => Some(ImportResolveCtx {
                         files,
@@ -1292,7 +1299,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                 .unwrap_or_default();
             let owner_targets: super::native::AliasTargets =
                 file_targets.get(&module).cloned().unwrap_or_default();
-            with_scope_aliases(exec, &defs, |exec| {
+            with_scope_aliases(exec, &module, &defs, |exec| {
                 let import_ctx = if module == super::import::ENTRY_UNIT {
                     Some(ImportResolveCtx {
                         files,
@@ -1388,7 +1395,7 @@ pub fn validate_script_closure<P: ProcessManager>(
             checker.build_env_unions(entry, files);
             checker
         }
-        with_scope_aliases(exec, &entry_defs, |exec| {
+        with_scope_aliases(exec, super::import::ENTRY_UNIT, &entry_defs, |exec| {
             seeded_checker(
                 exec,
                 &all_funcs,
@@ -1420,7 +1427,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                     .into_iter()
                     .collect();
             let targets = file_targets.get(&file.key).cloned().unwrap_or_default();
-            with_scope_aliases(exec, &defs, |exec| {
+            with_scope_aliases(exec, &file.key, &defs, |exec| {
                 seeded_checker(
                     exec,
                     &all_funcs,
@@ -1449,7 +1456,7 @@ pub fn validate_script_closure<P: ProcessManager>(
         }
         Ok(())
     })();
-    exec.restore_aliases(saved_global);
+    // Per-unit raw maps isolate by construction: no global restore.
     if outcome.is_ok() {
         // Proven once, trusted thereafter: every file in the closure
         // passed with full nested-import knowledge, and the registry

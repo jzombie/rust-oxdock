@@ -263,10 +263,20 @@ impl TypeSnapshot {
     /// Unit-scoped alias names: only aliases defined in `unit` plus
     /// bare harvests visible to `unit`. Single owner for leak-free
     /// discovery so file-private `TYPE`s never leak across units.
+    /// Unions raw spellings, resolved units, and harvested imports:
+    /// raw covers pre-build introspection, resolved covers the
+    /// frozen tables.
     pub fn alias_names_for_unit(&self, unit: &str) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
-        if let Some(map) = self.type_registry.units.get(unit) {
+        if let Some(map) = self.raw_aliases.get(unit) {
             names.extend(map.keys().cloned());
+        }
+        if let Some(map) = self.type_registry.units.get(unit) {
+            for name in map.keys() {
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
         }
         if let Some(map) = self.type_registry.harvested.get(unit) {
             for name in map.keys() {
@@ -279,11 +289,11 @@ impl TypeSnapshot {
         names
     }
 
-    /// Raw alias target store. Private: discovery runs through
+    /// Raw alias target for one unit. Private: discovery runs through
     /// `alias_names_for_unit`; introspection through
     /// `ExecState::alias_target_for_unit` which gates visibility first.
-    pub(crate) fn raw_alias_target(&self, name: &str) -> Option<String> {
-        self.type_aliases.get(name).cloned()
+    pub(crate) fn raw_alias_target_for_unit(&self, unit: &str, name: &str) -> Option<String> {
+        self.raw_aliases.get(unit)?.get(name).cloned()
     }
 
     /// Resolve a source-level type name to its tag: builtins by closed
@@ -581,19 +591,24 @@ impl TypeSnapshot {
         self.build_rendered_with_targets(scope, &spelled, depth)
     }
 
-    /// Record one alias binding.
-    pub(super) fn register_alias(&mut self, name: String, target: String) {
-        self.type_aliases.insert(name, target);
+    /// Record one alias binding under its defining unit.
+    /// Per-unit only: imports never touch another unit's map, so
+    /// no save/restore is needed for isolation.
+    pub(super) fn register_alias_for_unit(&mut self, unit: &str, name: String, target: String) {
+        self.raw_aliases
+            .entry(unit.to_string())
+            .or_default()
+            .insert(name, target);
     }
 
-    /// Drop one alias binding. Absent names change nothing.
-    pub(super) fn remove_alias(&mut self, name: &str) {
-        self.type_aliases.remove(name);
-    }
-
-    /// Replace the whole alias directory (save/restore paths).
-    pub(super) fn restore_aliases(&mut self, next: HashMap<String, String>) {
-        self.type_aliases = next;
+    /// Replace a unit's whole raw alias map (closure build sets each
+    /// unit once from `collect_type_aliases`).
+    pub(super) fn set_raw_aliases_for_unit(
+        &mut self,
+        unit: &str,
+        next: HashMap<String, String>,
+    ) {
+        self.raw_aliases.insert(unit.to_string(), next);
     }
 
     /// Target-explicit rendering shared by runtime and static check.
@@ -1236,11 +1251,10 @@ pub fn build_unit_tables(
     harvests: &[HarvestRequest],
 ) -> DiagnosticResult<()> {
     let mut bare_tags: HashMap<String, HashMap<String, TypeTag>> = HashMap::new();
-    // Bare namespace is global at runtime (`type_aliases` merges bare
-    // harvests globally, collision-checked). Static mirrors that: the
-    // same bare name from distinct sources collides closure-wide,
-    // even across units. Resolution stays per-unit below so qualified
-    // reads never leak through unrelated harvests.
+    // Bare harvests collide closure-wide (same name from distinct
+    // sources fails), mirroring the per-unit collision check at
+    // runtime. Resolution stays per-unit below so qualified reads
+    // never leak through unrelated harvests.
     let mut harvest_sources: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
     for req in harvests {
         match harvest_sources.get(&req.name) {
@@ -1567,7 +1581,7 @@ impl<P: ProcessManager> ExecState<P> {
 
     pub fn alias_target_for_unit(&self, unit: &str, name: &str) -> Option<String> {
         // Only visible aliases introspect: file-private aliases from
-        // other units stay invisible even if the global map knows them.
+        // other units stay invisible by construction.
         if !self
             .type_env
             .alias_names_for_unit(unit)
@@ -1576,7 +1590,7 @@ impl<P: ProcessManager> ExecState<P> {
         {
             return None;
         }
-        self.type_env.raw_alias_target(name)
+        self.type_env.raw_alias_target_for_unit(unit, name)
     }
 
     pub fn resolve_tag_with_targets(
@@ -1590,16 +1604,12 @@ impl<P: ProcessManager> ExecState<P> {
             .resolve_tag_with_targets(unit, alias_targets, exports, name)
     }
 
-    pub(super) fn register_alias(&mut self, name: String, target: String) {
-        self.type_env.register_alias(name, target);
+    pub(super) fn register_alias_for_unit(&mut self, unit: &str, name: String, target: String) {
+        self.type_env.register_alias_for_unit(unit, name, target);
     }
 
-    pub(super) fn remove_alias(&mut self, name: &str) {
-        self.type_env.remove_alias(name);
-    }
-
-    pub(super) fn restore_aliases(&mut self, next: HashMap<String, String>) {
-        self.type_env.restore_aliases(next);
+    pub(super) fn set_raw_aliases_for_unit(&mut self, unit: &str, next: HashMap<String, String>) {
+        self.type_env.set_raw_aliases_for_unit(unit, next);
     }
 
     pub fn check_declaration_tag(&self, what: &str, tag: &TypeTag) -> DiagnosticResult<()> {
