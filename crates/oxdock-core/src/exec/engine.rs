@@ -137,7 +137,7 @@ use std::sync::Arc;
 
 use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{GuardedPath, PathResolver, WorkspaceFs};
-use oxdock_parser::{Step, Value};
+use oxdock_parser::{MODULE_SEPARATOR, Step, Value};
 use oxdock_process::{DefaultProcessManager, ProcessManager, default_process_manager};
 
 use super::io::ExecIo;
@@ -224,7 +224,7 @@ impl<P: ProcessManager> Engine<P> {
                     | HostRegistration::Pure { name, .. }
                     | HostRegistration::Both { name, .. } => name,
                 };
-                let qualified = format!("{}::{base}", staged.name);
+                let qualified = format!("{}{MODULE_SEPARATOR}{base}", staged.name);
                 if !seen.insert(qualified.clone()) {
                     panic!("duplicate function registration `{qualified}`");
                 }

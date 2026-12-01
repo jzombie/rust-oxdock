@@ -34,7 +34,8 @@ use crate::constants::{
     KEYWORD_REMOVE, KEYWORD_RETURN, KEYWORD_RUN, KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP,
     KEYWORD_SWITCH, KEYWORD_SYMLINK, KEYWORD_TIMEOUT, KEYWORD_TYPE, KEYWORD_UNARCHIVE,
     KEYWORD_WHILE, KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WORKSPACE, KEYWORD_WRITE,
-    WORKSPACE_CACHE, WORKSPACE_LOCAL, WORKSPACE_SNAPSHOT, WORKSPACE_SYSTEM, sigil_var,
+    VAR_SIGIL_CHAR, WORKSPACE_CACHE, WORKSPACE_LOCAL, WORKSPACE_SNAPSHOT, WORKSPACE_SYSTEM,
+    sigil_var, strip_sigil,
 };
 use crate::diagnostics as dsl_diag;
 use crate::error::{ParseError, ParseErrorKind, ParseResult, SpanContext};
@@ -114,6 +115,43 @@ fn join_value(args: Vec<Arg>, cmd_name: &str) -> ParseResult<Arg> {
         }
     }
     Ok(Arg::Parts(parts))
+}
+
+/// Single owner for `$var` operand lowering shared by `READ_LINE` and
+/// `PROMPT`. Every `$var` target routes here, so a new spelling lands
+/// once.
+fn lower_var_operand(
+    arg: Arg,
+    command: &'static str,
+    missing: impl FnOnce() -> oxdock_diagnostics::Diagnostic,
+    needs_sigil: impl FnOnce(&str) -> oxdock_diagnostics::Diagnostic,
+) -> ParseResult<String> {
+    let var = match arg {
+        Arg::Expr(Expr::Var { name, .. }) => name,
+        Arg::String(s, _) if s.starts_with(VAR_SIGIL_CHAR) || s.contains("{{") => {
+            strip_sigil(s.as_str()).to_string()
+        }
+        other => {
+            let got = other.render();
+            return Err(ParseError::from_diagnostic(
+                ParseErrorKind::Validation {
+                    command: command.to_string(),
+                },
+                needs_sigil(&got),
+                &SpanContext::line_only(0),
+            ));
+        }
+    };
+    if var.is_empty() {
+        return Err(ParseError::from_diagnostic(
+            ParseErrorKind::Validation {
+                command: command.to_string(),
+            },
+            missing(),
+            &SpanContext::line_only(0),
+        ));
+    }
+    Ok(var)
 }
 
 /// Canonical `lower_command` entry for direct callers holding one pre-joined
@@ -620,7 +658,7 @@ fn with_io_hint(got: &str, received: &str) -> String {
                     }
                     let valid = match binding {
                         None => true,
-                        Some(value) => value.strip_prefix('$').is_some_and(|var| {
+                        Some(value) => value.strip_prefix(VAR_SIGIL_CHAR).is_some_and(|var| {
                             !var.trim().is_empty()
                                 && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                         }),
@@ -2291,31 +2329,12 @@ declare_commands! {
                     &SpanContext::line_only(0),
                 )
             })?;
-            let var = match arg {
-                Arg::Expr(Expr::Var { name, .. }) => name,
-                // Quoted "$var" keeps its sigil through the generic string
-                // path; templates defer untouched exactly as before.
-                Arg::String(s, _) if s.starts_with('$') || s.contains("{{") => s.trim_start_matches('$').to_string(),
-                other => {
-                    let got = other.render();
-                    return Err(ParseError::from_diagnostic(
-                        ParseErrorKind::Validation {
-                            command: KEYWORD_READ_LINE.to_string(),
-                        },
-                        dsl_diag::read_line_requires_sigil(&got),
-                        &SpanContext::line_only(0),
-                    ));
-                }
-            };
-            if var.is_empty() {
-                return Err(ParseError::from_diagnostic(
-                    ParseErrorKind::Validation {
-                        command: KEYWORD_READ_LINE.to_string(),
-                    },
-                    dsl_diag::read_line_requires_variable(),
-                    &SpanContext::line_only(0),
-                ));
-            }
+            let var = lower_var_operand(
+                arg,
+                KEYWORD_READ_LINE,
+                dsl_diag::read_line_requires_variable,
+                dsl_diag::read_line_requires_sigil,
+            )?;
             Ok(StepKind::ReadLine { var })
         },
     ],
@@ -2357,29 +2376,12 @@ declare_commands! {
                     &SpanContext::line_only(0),
                 )
             })?;
-            let var = match var_arg {
-                Arg::Expr(Expr::Var { name, .. }) => name,
-                Arg::String(s, _) if s.starts_with('$') || s.contains("{{") => s.trim_start_matches('$').to_string(),
-                other => {
-                    let got = other.render();
-                    return Err(ParseError::from_diagnostic(
-                        ParseErrorKind::Validation {
-                            command: KEYWORD_PROMPT.to_string(),
-                        },
-                        dsl_diag::prompt_requires_sigil(&got),
-                        &SpanContext::line_only(0),
-                    ));
-                }
-            };
-            if var.is_empty() {
-                return Err(ParseError::from_diagnostic(
-                    ParseErrorKind::Validation {
-                        command: KEYWORD_PROMPT.to_string(),
-                    },
-                    dsl_diag::prompt_requires_variable(),
-                    &SpanContext::line_only(0),
-                ));
-            }
+            let var = lower_var_operand(
+                var_arg,
+                KEYWORD_PROMPT,
+                dsl_diag::prompt_requires_variable,
+                dsl_diag::prompt_requires_sigil,
+            )?;
             let message = it.next().ok_or_else(|| {
                 ParseError::from_diagnostic(
                     ParseErrorKind::Validation {
@@ -2981,7 +2983,7 @@ declare_commands! {
                 ))?;
             let list = match raw_list {
                 Arg::Expr(Expr::Var { name, .. }) => name,
-                Arg::String(s, _) => s.trim_start_matches('$').to_string(),
+                Arg::String(s, _) => strip_sigil(s.as_str()).to_string(),
                 other => {
                     let got = other.render();
                     return Err(ParseError::from_diagnostic(

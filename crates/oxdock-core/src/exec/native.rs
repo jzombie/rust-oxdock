@@ -10,7 +10,7 @@ use oxdock_parser::{
     Field, GuardExpr, KEYWORD_CONST, KEYWORD_EXPORT, KEYWORD_FROM, KEYWORD_FUNC, KEYWORD_IMPORT,
     KEYWORD_INSPECT, KEYWORD_LET, KEYWORD_TYPE, MODULE_SEPARATOR, SCRIPT_MODULE_NAME,
     STD_MODULE_NAME, SemaphoreState, Step, TypeTag, Value, base_name, guards_overlap, qualify,
-    render_structural, split_qualified,
+    render_structural, split_qualified, strip_sigil,
 };
 use oxdock_pipe::PipeHandle;
 use oxdock_process::{CommandStdin, DefaultProcessManager, ProcessManager};
@@ -22,7 +22,7 @@ use super::function_names::{
     FUNC_TEXT_LINES_RANGE, FUNC_TEXT_MATCH, FUNC_TEXT_REPLACE, FUNC_TEXT_REPLACE_REGEX,
 };
 use super::io::StreamHandle;
-use super::state::ExecState;
+use super::state::{ExecState, TypeSnapshot};
 use super::steps::StepCtx;
 use super::typing::TypeDescriptor;
 
@@ -54,6 +54,12 @@ pub(super) fn ambiguous_alias_message(alias: &str, name: &str, files: &HashSet<S
         "function `{alias}::{name}` is ambiguous: alias `{alias}` is imported from multiple files ({})",
         files.join(", ")
     )
+}
+
+/// Single owner for the `function` to `CONST` wording shift.
+/// All const-ambiguity sites route here, never restating `replacen`.
+pub(super) fn const_ambiguous_message(alias: &str, name: &str, files: &HashSet<String>) -> String {
+    ambiguous_alias_message(alias, name, files).replacen("function", KEYWORD_CONST, 1)
 }
 
 /// One `ALIAS::FUNC` spelling's fate under a unit's alias targets.
@@ -88,13 +94,26 @@ pub(super) enum AliasResolution {
     },
 }
 
-/// One unit's alias targets: defining file plus the import's guard.
-/// Single owner for the target-set shape; static and runtime tables
-/// share it. Guards decide ambiguity (overlapping guards importing
-/// different files under one alias are ambiguous); unguarded imports
-/// overlap everything. Runtime records `None` (its imports execute
-/// once taken).
-pub(super) type AliasTargets = HashMap<String, Vec<(Option<String>, Option<GuardExpr>)>>;
+/// One unit's alias targets: defining file, host module name for
+/// host-only imports, plus the import's guard. Single owner for the
+/// target-set shape; static and runtime tables share it. Guards decide
+/// ambiguity (overlapping guards importing different files under one
+/// alias are ambiguous); unguarded imports overlap everything. Runtime
+/// records `None` file with `Some(host)` for host imports (its imports
+/// execute once taken).
+/// One alias target: defining file, host module, and import guard.
+/// Named fields so external callers cannot transpose the two
+/// `Option<String>` positions. `file` is `Some` for file imports,
+/// `host` is `Some` for host harvests, `guard` carries the import
+/// guard when present.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AliasTarget {
+    pub file: Option<String>,
+    pub host: Option<String>,
+    pub guard: Option<GuardExpr>,
+}
+
+pub type AliasTargets = HashMap<String, Vec<AliasTarget>>;
 
 /// Shared frame-walk precedence for script resolution (#322):
 /// innermost nested frames, then the owning file top-level, then
@@ -140,17 +159,17 @@ pub(super) fn classify_alias_call(
     if entries.is_empty() {
         return AliasResolution::Unknown;
     }
-    // Distinct defining files in first-seen order; `(None, guard)`
-    // entries are host-harvest branches holding no file functions.
+    // Distinct defining files in first-seen order; `(None, Some(host),
+    // guard)` entries are host-harvest branches holding no file functions.
     let mut files: Vec<(&str, Vec<Option<&GuardExpr>>)> = Vec::new();
     let mut host_guards: Vec<Option<&GuardExpr>> = Vec::new();
-    for (file, guard) in entries {
-        match file {
+    for target in entries {
+        match &target.file {
             Some(path) => match files.iter_mut().find(|(known, _)| *known == path) {
-                Some((_, guards)) => guards.push(guard.as_ref()),
-                None => files.push((path, vec![guard.as_ref()])),
+                Some((_, guards)) => guards.push(target.guard.as_ref()),
+                None => files.push((path, vec![target.guard.as_ref()])),
             },
-            None => host_guards.push(guard.as_ref()),
+            None => host_guards.push(target.guard.as_ref()),
         }
     }
     if files.is_empty() {
@@ -242,11 +261,7 @@ pub(super) fn missing_import_hint<'a>(
     let imported_as = |file: &str| {
         let mut aliases: Vec<&str> = unit_targets
             .iter()
-            .filter(|(_, targets)| {
-                targets
-                    .iter()
-                    .any(|(target, _)| target.as_deref() == Some(file))
-            })
+            .filter(|(_, targets)| targets.iter().any(|t| t.file.as_deref() == Some(file)))
             .map(|(alias, _)| alias.as_str())
             .collect();
         aliases.sort();
@@ -329,7 +344,7 @@ pub(super) fn missing_const_hint<S: ModuleGraphView>(
         .map(|entries| {
             entries
                 .iter()
-                .filter_map(|(file, _)| file.as_ref())
+                .filter_map(|t| t.file.as_ref())
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default()
@@ -512,11 +527,9 @@ impl std::fmt::Display for ForwardError {
                     chain.join(" -> ")
                 )
             }
-            ForwardError::HopAmbiguous { alias, base, files } => write!(
-                f,
-                "{}",
-                ambiguous_alias_message(alias, base, files).replacen("function", KEYWORD_CONST, 1)
-            ),
+            ForwardError::HopAmbiguous { alias, base, files } => {
+                write!(f, "{}", const_ambiguous_message(alias, base, files))
+            }
         }
     }
 }
@@ -546,6 +559,86 @@ pub(super) fn chase_const_forward<S: ModuleGraphView>(
     terminals.sort();
     terminals.dedup();
     Ok(terminals)
+}
+
+/// Neutral failure of the shared qualified-`CONST` walk. Holders stay
+/// neutral so each side maps them with its own position context
+/// (static line/col, runtime none); chase failures already carry
+/// their keyed diagnostic. Single owner for the classify-then-chase
+/// flow: static tag reads and runtime value reads both run this one
+/// walk instead of restating it.
+pub(super) enum ConstWalkError {
+    /// The alias is unknown to the resolving unit.
+    NoAlias,
+    /// Several overlapping files hold the base.
+    HolderAmbiguous {
+        alias: String,
+        base: String,
+        files: HashSet<String>,
+    },
+    /// Forward chasing failed with its keyed diagnostic.
+    Forward(Diagnostic),
+}
+
+/// Terminal and holder files of one `ALIAS::NAME` read through the
+/// shared walk. Terminals are the defining files after forwarding;
+/// holders are the alias-target files for ambiguity reports.
+pub(super) struct ConstTerminals {
+    pub holders: Vec<String>,
+    pub terminals: Vec<String>,
+}
+
+/// Shared classify-then-chase flow for one qualified-`CONST` read:
+/// holder classification through [`const_holder_files`], then
+/// [`chase_const_forward`] per holder with terminals sorted and
+/// deduped. Both the static tag read and the runtime value read run
+/// this instead of restating the branches.
+pub(super) fn const_terminal_files<S: ModuleGraphView>(
+    view: &S,
+    unit_targets: &AliasTargets,
+    alias: &str,
+    name: &str,
+    qualified: &str,
+) -> Result<ConstTerminals, ConstWalkError> {
+    let holders = match const_holder_files(view, unit_targets, alias, name) {
+        ConstHolders::Found(holders) => holders,
+        ConstHolders::NoAlias => return Err(ConstWalkError::NoAlias),
+        ConstHolders::Ambiguous { alias, base, files } => {
+            return Err(ConstWalkError::HolderAmbiguous { alias, base, files });
+        }
+    };
+    let mut terminals: Vec<String> = Vec::new();
+    for file in &holders {
+        match chase_const_forward(view, file, name, qualified) {
+            Ok(mut found) => terminals.append(&mut found),
+            Err(diag) => return Err(ConstWalkError::Forward(diag)),
+        }
+    }
+    terminals.sort();
+    terminals.dedup();
+    Ok(ConstTerminals { holders, terminals })
+}
+
+/// Shared tag rule for platform branches: same tags read, differing
+/// tags name the holder files for the caller's ambiguity diagnostic.
+/// Single owner for the "branches must agree on shape" rule so no
+/// reader degrades to `Any`.
+pub(super) fn unified_const_tag(
+    tags: Vec<TypeTag>,
+    holders: Vec<String>,
+) -> Result<TypeTag, HashSet<String>> {
+    let Some(first) = tags.first().cloned() else {
+        return Err(holders.into_iter().collect());
+    };
+    let first_render = render_structural(&first);
+    if tags
+        .iter()
+        .all(|tag| render_structural(tag) == first_render)
+    {
+        Ok(first)
+    } else {
+        Err(holders.into_iter().collect())
+    }
 }
 
 fn chase_from<S: ModuleGraphView>(
@@ -732,10 +825,7 @@ pub(super) fn spellings_for_defining_file(
     let mut direct = Vec::new();
     let mut ambiguous = Vec::new();
     for (alias, files) in unit_targets {
-        if !files
-            .iter()
-            .any(|(file, _)| file.as_deref() == Some(defining))
-        {
+        if !files.iter().any(|t| t.file.as_deref() == Some(defining)) {
             continue;
         }
         let spelling = qualify(alias, base);
@@ -1030,21 +1120,79 @@ pub fn resolve_script_params<P: ProcessManager>(
     func_name: &str,
     params: &[(String, String, bool)],
 ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
-    let mut resolved = Vec::with_capacity(params.len());
-    for (pname, ptype, optional) in params {
-        let clean = pname.trim_start_matches('$').to_string();
-        let tag = state
-            .resolve_tag(ptype)
-            .map_err(|err| std_diag::func_param_type(func_name, err))?;
-        state.check_declaration_tag(&format!("function `{func_name}` param `${clean}`"), &tag)?;
-        if *optional {
-            optional_zero_value(&tag)
-                .map(|_| ())
-                .map_err(|err| std_diag::func_optional_param(func_name, &clean, err))?;
+    resolve_script_params_for_unit(
+        state,
+        &super::import::active_unit_key(state),
+        func_name,
+        params,
+    )
+}
+
+/// Unit-scoped param resolution: `ptype` resolves in `unit`'s tables,
+/// so unimported qualified param types fail per defining file.
+/// Single owner for param loops: static and runtime funnel here with
+/// explicit targets, so arity and zero-value gates cannot drift.
+/// LSP calls this directly with effective targets for hover/completion.
+/// ProcessManager-free query on a closure snapshot; `ExecState`
+/// wrappers delegate here so logic lives once.
+impl TypeSnapshot {
+    pub fn resolve_script_params(
+        &self,
+        unit: &str,
+        alias_targets: &AliasTargets,
+        type_exports: &HashMap<String, Vec<String>>,
+        func_name: &str,
+        params: &[(String, String, bool)],
+    ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
+        let mut resolved = Vec::with_capacity(params.len());
+        for (pname, ptype, optional) in params {
+            let clean = strip_sigil(pname).to_string();
+            let tag = self
+                .resolve_tag_with_targets(unit, alias_targets, type_exports, ptype)
+                .map_err(|err| std_diag::func_param_type(func_name, err))?;
+            self.check_declaration_tag(&format!("function `{func_name}` param `${clean}`"), &tag)?;
+            if *optional {
+                optional_zero_value(&tag)
+                    .map(|_| ())
+                    .map_err(|err| std_diag::func_optional_param(func_name, &clean, err))?;
+            }
+            resolved.push((clean, tag, *optional));
         }
-        resolved.push((clean, tag, *optional));
+        Ok(resolved)
     }
-    Ok(resolved)
+}
+
+pub fn resolve_script_params_with_targets<P: ProcessManager>(
+    state: &ExecState<P>,
+    unit: &str,
+    alias_targets: &AliasTargets,
+    type_exports: &HashMap<String, Vec<String>>,
+    func_name: &str,
+    params: &[(String, String, bool)],
+) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
+    state
+        .type_env
+        .resolve_script_params(unit, alias_targets, type_exports, func_name, params)
+}
+
+/// Unit-scoped param resolution: `ptype` resolves in `unit`'s tables,
+/// so unimported qualified param types fail per defining file.
+pub fn resolve_script_params_for_unit<P: ProcessManager>(
+    state: &ExecState<P>,
+    unit: &str,
+    func_name: &str,
+    params: &[(String, String, bool)],
+) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
+    let alias_targets = super::import::unit_alias_targets(state, unit);
+    let type_exports = ExecState::<P>::module_type_exports(state);
+    resolve_script_params_with_targets(
+        state,
+        unit,
+        &alias_targets,
+        &type_exports,
+        func_name,
+        params,
+    )
 }
 
 /// Validate already-resolved script param tags: the zero-value gate
@@ -1151,7 +1299,11 @@ pub fn placeholder_resolver(table: Arc<PureTable>) -> oxdock_process::Placeholde
             .ok_or_else(|| {
                 let mut known: Vec<String> = table
                     .iter()
-                    .flat_map(|(m, entries)| entries.keys().map(move |f| format!("{m}::{f}")))
+                    .flat_map(|(m, entries)| {
+                        entries
+                            .keys()
+                            .map(move |f| format!("{m}{MODULE_SEPARATOR}{f}"))
+                    })
                     .collect();
                 known.sort();
                 std_diag::func_placeholder_unknown(module, func, &known)
@@ -3061,9 +3213,11 @@ impl<P: ProcessManager> OxDockFn<P> for ParseArgs {
                         fence_meta: None,
                         code: indoc::indoc! {r#"
                             IMPORT [STD]
-                            # Empty positionals are omitted, so a flags only shape binds clean.
+                            # Empty positionals are omitted, so declare the slot
+                            # optional to bind a flags-only run clean.
                             TYPE FLAGS = MAP<model: STRING>
-                            TYPE PARSED = MAP<flags: FLAGS>
+                            TYPE POSITIONS = LIST<STRING>
+                            TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
                             LET $parsed: PARSED = PARSE_ARGS(["--model=x"])
                             LET $flags: FLAGS = $parsed.flags
                             ASSERT_EQ $flags.model "x"
@@ -3077,7 +3231,8 @@ impl<P: ProcessManager> OxDockFn<P> for ParseArgs {
                             # Defaults are literals only: INT, FLOAT, BOOL,
                             # and double-quoted STRING fill absent flags.
                             TYPE FLAGS = MAP<retries: INT = 2, ratio: FLOAT = 2.5, verbose: BOOL = true, model: STRING = "gpt-4">
-                            TYPE PARSED = MAP<flags: FLAGS>
+                            TYPE POSITIONS = LIST<STRING>
+                            TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
                             LET $parsed: PARSED = PARSE_ARGS([])
                             LET $flags: FLAGS = $parsed.flags
                             ASSERT_EQ $flags.retries 2
@@ -3095,7 +3250,8 @@ impl<P: ProcessManager> OxDockFn<P> for ParseArgs {
                             # Defaults are literals: a variable in place
                             # of a literal fails instead of evaluating.
                             TYPE FLAGS = MAP<n: INT = $x>
-                            TYPE PARSED = MAP<flags: FLAGS>
+                            TYPE POSITIONS = LIST<STRING>
+                            TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
                             LET $p: PARSED = PARSE_ARGS([])
                         "#},
                     },
@@ -3106,7 +3262,8 @@ impl<P: ProcessManager> OxDockFn<P> for ParseArgs {
                             IMPORT [STD]
                             # Absent required flags fail naming the flag.
                             TYPE FLAGS = MAP<model: STRING>
-                            TYPE PARSED = MAP<flags: FLAGS>
+                            TYPE POSITIONS = LIST<STRING>
+                            TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
                             LET $parsed: PARSED = PARSE_ARGS([])
                         "#},
                     },
@@ -3117,7 +3274,8 @@ impl<P: ProcessManager> OxDockFn<P> for ParseArgs {
                             IMPORT [STD]
                             # Undeclared flags fail instead of passing through.
                             TYPE FLAGS = MAP<model: STRING>
-                            TYPE PARSED = MAP<flags: FLAGS>
+                            TYPE POSITIONS = LIST<STRING>
+                            TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
                             LET $parsed: PARSED = PARSE_ARGS(["--model=x", "--nope=1"])
                         "#},
                     },
@@ -3129,7 +3287,8 @@ impl<P: ProcessManager> OxDockFn<P> for ParseArgs {
                             # One canonical key binds both spellings; the
                             # alias never appears as a separate key.
                             TYPE FLAGS = MAP<h: BOOL ALIAS help>
-                            TYPE PARSED = MAP<flags: FLAGS>
+                            TYPE POSITIONS = LIST<STRING>
+                            TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
                             LET $a: PARSED = PARSE_ARGS(["--help"])
                             ASSERT_EQ $a.flags.h true
                             LET $b: PARSED = PARSE_ARGS(["--h"])
@@ -3143,7 +3302,8 @@ impl<P: ProcessManager> OxDockFn<P> for ParseArgs {
                             IMPORT [STD]
                             # Canonical and alias together fail naming both.
                             TYPE FLAGS = MAP<h: BOOL ALIAS help>
-                            TYPE PARSED = MAP<flags: FLAGS>
+                            TYPE POSITIONS = LIST<STRING>
+                            TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
                             LET $p: PARSED = PARSE_ARGS(["--h", "--help"])
                         "#},
                     },
@@ -3154,7 +3314,8 @@ impl<P: ProcessManager> OxDockFn<P> for ParseArgs {
                             IMPORT [STD]
                             # Missing required flags name both spellings.
                             TYPE FLAGS = MAP<h: BOOL ALIAS help>
-                            TYPE PARSED = MAP<flags: FLAGS>
+                            TYPE POSITIONS = LIST<STRING>
+                            TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
                             LET $p: PARSED = PARSE_ARGS([])
                         "#},
                     },
@@ -5786,10 +5947,68 @@ impl<P: ProcessManager> ExecState<P> {
             }
         }
         for descriptor in module.types {
-            self.register_type(descriptor);
+            // Ownership lives on the entry, never a side map: `HM::T`
+            // filters by `entry.module`.
+            if let Some(live) = self.type_env.types.get(descriptor.name) {
+                if !std::ptr::eq(live.descriptor, descriptor) {
+                    panic!(
+                        "type name `{}` already registered for a different descriptor",
+                        descriptor.name
+                    );
+                }
+            } else {
+                self.type_env.types.insert(
+                    descriptor.name.to_string(),
+                    super::state::HostTypeEntry {
+                        descriptor,
+                        module: module.name.clone(),
+                    },
+                );
+                // Digest fold mirrors `register_type` for startup globals.
+                self.type_env.type_env_digest ^= {
+                    use std::hash::Hasher;
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    h.write_u8(b't');
+                    h.write(descriptor.name.as_bytes());
+                    h.write(descriptor.name.as_bytes());
+                    h.finish()
+                };
+            }
         }
         for schema in module.record_schemas {
-            self.register_record_schema(schema.name, schema.fields);
+            if let Some(live) = self.type_env.record_schemas.get(schema.name) {
+                if live.fields.len() != schema.fields.len()
+                    || live
+                        .fields
+                        .iter()
+                        .zip(schema.fields.iter())
+                        .any(|(a, b)| a.name != b.name)
+                {
+                    panic!(
+                        "record schema `{}` already registered with different fields",
+                        schema.name
+                    );
+                }
+            } else {
+                let rendered = oxdock_parser::render_structural(&oxdock_parser::TypeTag::Record(
+                    schema.fields.clone(),
+                ));
+                self.type_env.record_schemas.insert(
+                    schema.name.to_string(),
+                    super::state::RecordSchemaEntry {
+                        fields: schema.fields,
+                        module: module.name.clone(),
+                    },
+                );
+                self.type_env.type_env_digest ^= {
+                    use std::hash::Hasher;
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    h.write_u8(b's');
+                    h.write(schema.name.as_bytes());
+                    h.write(rendered.as_bytes());
+                    h.finish()
+                };
+            }
         }
         for state in module.states {
             self.module_states
@@ -6172,7 +6391,11 @@ mod tests {
             targets
                 .entry((*alias).to_string())
                 .or_default()
-                .push((Some((*file).to_string()), None));
+                .push(AliasTarget {
+                    file: Some((*file).to_string()),
+                    host: None,
+                    guard: None,
+                });
         }
         targets
     }
@@ -6328,8 +6551,16 @@ mod tests {
         guarded.insert(
             "A".to_string(),
             vec![
-                (Some("lin".to_string()), Some(os_guard("linux"))),
-                (Some("mac".to_string()), Some(os_guard("macos"))),
+                AliasTarget {
+                    file: Some("lin".to_string()),
+                    host: None,
+                    guard: Some(os_guard("linux")),
+                },
+                AliasTarget {
+                    file: Some("mac".to_string()),
+                    host: None,
+                    guard: Some(os_guard("macos")),
+                },
             ],
         );
         let view = FakeView {

@@ -59,19 +59,15 @@ fn expand_template<P: ProcessManager>(
     cx: &mut StepCtx<P>,
     raw: String,
     vars: BTreeMap<String, Value>,
-    env: BTreeMap<String, String>,
+    env: BTreeMap<String, Value>,
 ) -> DiagnosticResult<Value> {
-    // Narrowed maps (the extractor verified `MAP<ANY>` and
-    // `MAP<STRING>` above): re-wrap for the shared fragment path,
-    // which keeps its own checks for direct callers.
+    // Open maps (the extractor verified both above): re-wrap for the
+    // shared fragment path, which keeps its own checks (non-STRING
+    // env values fail naming the key) for direct callers.
     render_fragment(
         &raw,
         &Value::map(vars),
-        &Value::map(
-            env.into_iter()
-                .map(|(key, text)| (key, Value::string(text)))
-                .collect(),
-        ),
+        &Value::map(env),
         Some(cx.pure_functions()),
     )
 }
@@ -225,9 +221,12 @@ mod tests {
 
     #[test]
     fn expand_template_declares_map_shapes() {
-        // `vars` takes any map, `env` takes string-valued maps: the
-        // extractor enforces exactly what the fragment path checks,
-        // so the signature is the check.
+        // Both maps stay open: `vars` holds arbitrary values and
+        // `env` holds STRINGs built with `MAP_SET` (which returns
+        // `MAP<ANY>`), so a narrowed `MAP<STRING>` env would reject
+        // every pipeline-built map at static time. The fragment
+        // path checks STRING-ness at runtime naming the key, so
+        // the signature stays the check.
         let meta =
             match <ExpandTemplate as OxDockFn<oxdock_process::ShellProcessManager>>::registration()
             {
@@ -248,7 +247,7 @@ mod tests {
                 .unwrap_or_default()
         };
         assert_eq!(shape("vars"), "MAP<ANY>");
-        assert_eq!(shape("env"), "MAP<STRING>");
+        assert_eq!(shape("env"), "MAP<ANY>");
     }
 
     #[test]

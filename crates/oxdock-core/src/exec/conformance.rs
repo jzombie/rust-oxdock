@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use oxdock_fs::{GuardedPath, MockFs, PathResolver, WorkspaceFs};
-use oxdock_parser::{ModuleFuncs, ModuleTable, STD_MODULE_NAME};
+use oxdock_parser::{MODULE_SEPARATOR, ModuleFuncs, ModuleTable, STD_MODULE_NAME};
 
 use super::args::check_host_return_value;
 use super::base_name;
@@ -69,7 +69,7 @@ pub fn assert_module_returns_conformance<P: ProcessManager + Clone + Send + 'sta
             HostRegistration::Stateful { name, meta, .. } => (name.clone(), meta),
             HostRegistration::Both { name, meta, .. } => (name.clone(), meta),
         };
-        let qualified = format!("{module_name}::{base}");
+        let qualified = format!("{module_name}{MODULE_SEPARATOR}{base}");
         if meta.returns.is_none() {
             continue;
         }
@@ -390,11 +390,8 @@ fn mock_state<P: ProcessManager>() -> ExecState<P> {
         validated_modules: HashSet::new(),
         module_stack: Vec::new(),
         module_table: super::native::std_module_table(),
-        types: super::typing::startup_type_map(),
-        record_schemas: HashMap::new(),
-        module_states: HashMap::new(),
-        type_aliases: HashMap::new(),
-        type_env_digest: 0,
+        type_env: super::state::TypeSnapshot::new(),
+        module_states: std::collections::HashMap::new(),
         call_depth: 0,
         init_inherit_stack: Vec::new(),
         task_id: 0,

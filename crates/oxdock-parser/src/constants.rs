@@ -160,6 +160,13 @@ pub fn sigil_var(name: &str) -> String {
     format!("{VAR_SIGIL}{name}")
 }
 
+/// Strip the `$` sigil prefix. Single owner for sigil stripping, so
+/// every binding lookup trims the same way instead of restating
+/// `trim_start_matches`.
+pub fn strip_sigil(name: &str) -> &str {
+    name.trim_start_matches(VAR_SIGIL_CHAR)
+}
+
 /// `$ALIAS::NAME` rendering for diagnostics and `Display` impls.
 pub fn sigil_qualified(alias: &str, name: &str) -> String {
     format!("{VAR_SIGIL}{alias}{MODULE_SEPARATOR}{name}")

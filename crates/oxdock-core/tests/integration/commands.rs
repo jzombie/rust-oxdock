@@ -6062,7 +6062,7 @@ fn static_generic_annotations_enforce_shapes() {
     // Arity and shape misuse fail naming the rule.
     for (script, needle) in [
         ("LET $x: LIST<MAP, INT> = []\n", "`LIST` takes exactly one"),
-        ("LET $x: MAP<STRING> = {}\n", "`MAP` fields require"),
+        ("LET $x: MAP<STRING, INT> = {}\n", "`MAP` fields require"),
         ("LET $x: STRING<INT> = \"s\"\n", "takes no type arguments"),
         ("LET $x: NOPE<INT> = 1\n", "unknown type"),
     ] {

@@ -19,7 +19,7 @@ use oxdock_parser::constants::{
 };
 use oxdock_parser::{
     Arg, Command, Expr, IoBinding, IoStream, PipeTarget, Step, StepKind, TypeTag, Value,
-    WorkspaceTarget, render_structural, sigil_var,
+    WorkspaceTarget, render_structural, sigil_var, strip_sigil,
 };
 use oxdock_process::{
     BackgroundHandle, CommandOptions, CommandResult, CommandStderr, CommandStdin, CommandStdout,
@@ -1488,7 +1488,7 @@ pub(super) fn read_line<P: ProcessManager>(
     let CommandStdin::Stream(input_stream) = cx.stdin.clone() else {
         return Err(diag::eval_read_line_needs_stdin());
     };
-    let clean_var = var.trim_start_matches('$').to_string();
+    let clean_var = strip_sigil(var).to_string();
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -1531,7 +1531,7 @@ pub(super) fn inspect_var_map<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     var: &str,
 ) -> oxdock_diagnostics::DiagnosticResult<BTreeMap<String, Value>> {
-    let clean_var = var.trim_start_matches('$').to_string();
+    let clean_var = strip_sigil(var).to_string();
     let Some((decl_type, value)) = cx.state.get_var_typed(&clean_var) else {
         return Err(diag::eval_undefined_var(&clean_var));
     };
@@ -2515,7 +2515,7 @@ pub(crate) fn for_loop<P: ProcessManager>(
     body: &[Step],
 ) -> oxdock_diagnostics::DiagnosticResult<Flow> {
     let iterable = super::args::evaluate_expr(in_expr, cx)?;
-    let clean_val_var = val_var.trim_start_matches('$').to_string();
+    let clean_val_var = strip_sigil(val_var).to_string();
     let val_tag = cx.state.resolve_tag(&val_type)?;
 
     if let Some(items) = iterable.as_list() {
@@ -2525,7 +2525,7 @@ pub(crate) fn for_loop<P: ProcessManager>(
             // WORKSPACE mutations revert on every iteration boundary.
             cx.state.push_scope();
             if let Some(idx_name) = key_var {
-                let clean_idx = idx_name.trim_start_matches('$').to_string();
+                let clean_idx = strip_sigil(idx_name).to_string();
                 let kt = match &key_type {
                     Some(name) => cx.state.resolve_tag(name)?,
                     None => TypeTag::Int,
@@ -2570,7 +2570,7 @@ pub(crate) fn for_loop<P: ProcessManager>(
     }
     if let Some(map) = iterable.as_map() {
         let key_name = key_var.ok_or_else(diag::eval_for_needs_key_value)?;
-        let clean_key_var = key_name.trim_start_matches('$').to_string();
+        let clean_key_var = strip_sigil(key_name).to_string();
         let mut keys: Vec<_> = map.keys().cloned().collect();
         keys.sort();
 
@@ -2639,9 +2639,12 @@ pub(crate) fn define_func<P: ProcessManager>(
 ) -> DiagnosticResult<()> {
     // Resolve param and return type names where the directory lives, so the
     // registry only ever holds tags. Unknown names fail here naming
-    // the function and every known type and schema.
-    let resolved = super::resolve_script_params(cx.state, name, params)?;
-    let return_tag = cx.state.resolve_tag(return_type)?;
+    // the function and every known type and schema. Resolution scopes
+    // to the defining file's unit (owner on the module stack), never
+    // the importer's active unit, so `CONFIG` in lib resolves in lib.
+    let owner_unit = super::import::unit_key(cx.state.current_module().as_deref()).to_string();
+    let resolved = super::resolve_script_params_for_unit(cx.state, &owner_unit, name, params)?;
+    let return_tag = cx.state.resolve_tag_for_unit(&owner_unit, return_type)?;
     cx.state
         .check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
     // Runtime counterpart of the parse-time scope validation; the single
@@ -2950,22 +2953,59 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                 cx.state.fs.restore_selection(*selection);
                 cx.state.cwd = cwd.clone();
             }
-            // Module-owned bodies resolve their own file's TYPE aliases
-            // first, shadowing globals for the call: a file's bodies
-            // validate against the same view (see phase 1), so imports
-            // never leak bare names yet self-contained files keep
-            // working. Harvested types stay global by explicit request.
-            let owner_aliases: Vec<(String, String)> = module_key
-                .as_deref()
-                .and_then(|key| cx.state.modules.get(key))
-                .map(|record| super::typing::collect_type_aliases(&record.steps, cx.state))
-                .transpose()?
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-            let saved_type_aliases = cx.state.type_aliases.clone();
-            for (name, target) in &owner_aliases {
-                cx.state.register_alias(name.clone(), target.clone());
+            // Per-unit frozen namespace: the callee resolves in its
+            // own unit's tables (built in the defining file's
+            // namespace), never caller entries. `resolve_tag` reads
+            // `active_unit_key` plus `unit_alias_targets`, which
+            // already see the pushed call frame, so no clone, diff,
+            // wipe, or restore here: function-local and block-local
+            // `IMPORT`s work for types exactly like `FUNC` calls.
+            let owner_unit = super::import::unit_key(module_key.as_deref()).to_string();
+            // Scope resolution to the callee unit. Tables were built
+            // during the static closure; direct-API runs without a
+            // closure build them lazily here from live modules.
+            if !cx
+                .state
+                .type_env
+                .type_registry
+                .units
+                .contains_key(&owner_unit)
+            {
+                let mut raw_bare: HashMap<String, HashMap<String, String>> = HashMap::new();
+                for (unit, record) in cx.state.modules.iter() {
+                    // `ENTRY_UNIT` record holds entry steps when present.
+                    let aliases =
+                        super::typing::collect_type_aliases(&record.steps, &cx.state.type_env)?;
+                    raw_bare.insert(unit.clone(), aliases);
+                }
+                let mut targets_all: HashMap<String, super::native::AliasTargets> = HashMap::new();
+                for unit in raw_bare.keys() {
+                    targets_all.insert(
+                        unit.clone(),
+                        super::import::unit_alias_targets(cx.state, unit),
+                    );
+                }
+                targets_all.insert(
+                    owner_unit.clone(),
+                    super::import::unit_alias_targets(cx.state, &owner_unit),
+                );
+                let mut exports_map: HashMap<String, Vec<String>> = HashMap::new();
+                for (unit, record) in cx.state.modules.iter() {
+                    exports_map.insert(unit.clone(), record.exports.types.clone());
+                }
+                // Direct-API lazy build: no closure harvest scan here,
+                // so bare `IMPORT [TYPE T FROM "f"]` harvests have no
+                // requests to resolve on demand. Anything referencing
+                // such a name fails closed as unknown instead of
+                // silently missing: the closure path above is the
+                // owner for harvest-aware builds.
+                super::typing::build_unit_tables(
+                    &mut cx.state.type_env,
+                    &raw_bare,
+                    &targets_all,
+                    &exports_map,
+                    &[],
+                )?;
             }
             // Module-owned bodies execute with their module on the
             // context stack, so name resolution falls back to the
@@ -3079,7 +3119,6 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
             cx.state.isolated_stack = saved_isolated;
             cx.state.call_depth -= 1;
             let _ = cx.state.module_stack.pop();
-            cx.state.restore_aliases(saved_type_aliases);
             return match (outcome, pop_res) {
                 (Ok(value), Ok(())) => {
                     let _ = (&def.return_type, &def.return_spelling, def.is_async);
@@ -3227,7 +3266,7 @@ pub(crate) fn assign<P: ProcessManager>(
     is_const: bool,
 ) -> DiagnosticResult<()> {
     let value = super::args::evaluate_expr(expr, cx)?;
-    let clean_var = var.trim_start_matches('$').to_string();
+    let clean_var = strip_sigil(var).to_string();
     let tag = cx.state.resolve_tag(&decl_type)?;
     cx.state.declare_binding(clean_var, tag, value, is_const)?;
     Ok(())
@@ -3245,7 +3284,7 @@ pub(crate) fn set_var_value<P: ProcessManager>(
     expr: &Expr,
 ) -> DiagnosticResult<()> {
     let value = super::args::evaluate_expr(expr, cx)?;
-    let clean_var = var.trim_start_matches('$').to_string();
+    let clean_var = strip_sigil(var).to_string();
     cx.state.mutate_var(&clean_var, value)?;
     Ok(())
 }
@@ -3319,7 +3358,7 @@ pub(crate) fn assign_capture<P: ProcessManager>(
                 })()
             };
             let value = disarm_deadline(cx, guard, deadline, result)?;
-            let clean_var = var.trim_start_matches('$').to_string();
+            let clean_var = strip_sigil(var).to_string();
             let tag = cx.state.resolve_tag(&decl_type)?;
             cx.state.declare_binding(clean_var, tag, value, is_const)?;
             return Ok(Flow::Done);
@@ -3367,7 +3406,7 @@ pub(crate) fn assign_capture<P: ProcessManager>(
                 })()
             };
             let value = disarm_deadline(cx, guard, deadline, result)?;
-            let clean_var = var.trim_start_matches('$').to_string();
+            let clean_var = strip_sigil(var).to_string();
             let tag = cx.state.resolve_tag(&decl_type)?;
             cx.state.declare_binding(clean_var, tag, value, is_const)?;
             return Ok(Flow::Done);
@@ -3412,7 +3451,7 @@ pub(crate) fn assign_capture<P: ProcessManager>(
     let text = sink
         .drain_string_strict()
         .map_err(|err| diag::eval_capture_not_utf8(kw, var, err))?;
-    let clean_var = var.trim_start_matches('$').to_string();
+    let clean_var = strip_sigil(var).to_string();
     let tag = cx.state.resolve_tag(&decl_type)?;
     cx.state
         .declare_binding(clean_var, tag, Value::string(text), is_const)?;
@@ -4133,7 +4172,7 @@ pub(super) fn prompt<P: ProcessManager>(
     // reports false without touching a fd, so under Miri this always
     // takes the non-interactive branch below (default binds, else
     // bail). The terminal-reading tail is unreachable there.
-    let clean_var = var.trim_start_matches('$').to_string();
+    let clean_var = strip_sigil(var).to_string();
     // Interactivity needs both a host TTY and an unredirected
     // stdin: a `WITH_IO [stdin=...]` pipe can never answer a
     // prompt, so PROMPT short-circuits instead of blocking on it.
@@ -5206,12 +5245,8 @@ pub(crate) fn dispatch_await_capture<P: ProcessManager>(
     };
     if let Some(value) = return_value {
         let tag = cx.state.resolve_tag(&out_type)?;
-        cx.state.declare_binding(
-            out_var.trim_start_matches('$').to_string(),
-            tag,
-            value,
-            is_const,
-        )?;
+        cx.state
+            .declare_binding(strip_sigil(out_var).to_string(), tag, value, is_const)?;
         return Ok(());
     }
     if returns_value {
@@ -5219,7 +5254,7 @@ pub(crate) fn dispatch_await_capture<P: ProcessManager>(
     }
     let tag = cx.state.resolve_tag(&out_type)?;
     cx.state.declare_binding(
-        out_var.trim_start_matches('$').to_string(),
+        strip_sigil(out_var).to_string(),
         tag,
         Value::int(0),
         is_const,

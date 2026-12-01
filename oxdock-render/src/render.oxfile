@@ -84,7 +84,7 @@ FUNC RENDER_ALL($plugins: LIST<STRING>, $stages: LIST<STRING>, $types: STRING): 
         } ELSE {
             LIST_APPEND $gvpaths $cfg.global_values
         }
-        LET $gvmaps: LIST<ANY> = []
+        LET $gvmaps: LIST<MAP<ANY>> = []
         FOR $vp: STRING IN $gvpaths {
             LET $one: MAP<ANY> = LOAD_JSON($vp)
             LIST_APPEND $gvmaps $one

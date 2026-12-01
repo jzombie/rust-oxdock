@@ -83,6 +83,7 @@ impl<P: ProcessManager> McpSession<P> {
 
         let mut state = super::new_state(fs, io)?;
         state.entry_file = entry_file;
+        state.module_table = super::build_module_table(&modules);
         for module in &modules {
             module.check_pre_run(&parsed.steps)?;
         }

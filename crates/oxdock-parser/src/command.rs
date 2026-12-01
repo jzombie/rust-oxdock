@@ -3,7 +3,7 @@ use crate::diagnostics as dsl_diag;
 use crate::error::{ParseError, ParseErrorKind, ParseResult, SpanContext};
 use crate::{
     BOOL_TYPE_NAME, DURATION_TYPE_NAME, INT_TYPE_NAME, LIST_TYPE_NAME, PATH_TYPE_NAME,
-    STRING_TYPE_NAME,
+    STRING_TYPE_NAME, VAR_SIGIL_CHAR,
 };
 use oxdock_diagnostics::DiagnosticResult;
 
@@ -95,7 +95,7 @@ impl ArgType {
                 .map_err(|_| dsl_diag::expected_int(literal)),
             ArgType::Duration => parse_duration(literal).map(|_| ()),
             ArgType::List => {
-                if literal.starts_with('$') {
+                if literal.starts_with(VAR_SIGIL_CHAR) {
                     Ok(())
                 } else {
                     Err(dsl_diag::expected_var(literal))

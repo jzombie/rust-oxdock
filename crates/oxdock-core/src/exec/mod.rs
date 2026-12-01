@@ -53,21 +53,25 @@ pub use self::io::PushManifestSink;
 pub use self::io::{StreamChunk, StreamHook, TeeStream};
 pub use self::mcp::{McpCallOutput, McpSession};
 pub use self::native::{
-    FuncKind, FuncMeta, FuncParam, FunctionRegistry, HostModule, HostRegistration, NativeFn,
-    OxDockFn, ParamOption, PreRunCheck, PureFn, PureTable, RecordSchema, builtin_function_metas,
-    builtin_function_names, check_script_param_tags, fill_optional_args, optional_zero_value,
-    placeholder_resolver, required_arity, resolve_script_params, std_module_table,
+    AliasTarget, AliasTargets, FuncKind, FuncMeta, FuncParam, FunctionRegistry, HostModule,
+    HostRegistration, NativeFn, OxDockFn, ParamOption, PreRunCheck, PureFn, PureTable,
+    RecordSchema, builtin_function_metas, builtin_function_names, check_script_param_tags,
+    fill_optional_args, optional_zero_value, placeholder_resolver, required_arity,
+    resolve_script_params, resolve_script_params_for_unit, resolve_script_params_with_targets,
+    std_module_table,
 };
-pub use self::state::ExecState;
-pub use self::state::MAX_RUNNING_TASKS;
-pub use self::state::const_mutation_error;
+pub use self::state::{
+    ExecState, HostTypeEntry, MAX_RUNNING_TASKS, RecordSchemaEntry, TypeRegistry, TypeSnapshot,
+    const_mutation_error,
+};
+pub use self::static_check::check_exact_tags;
 pub use self::steps::StepCtx;
 pub use self::typing::{
-    Field, LIST_TAG, MAP_TAG, OxDockType, TypeDescriptor, TypeTag, Value, ValuePayload,
-    check_options, check_value, check_value_at, clone_boxed, clone_copy, clone_shared, drop_boxed,
-    drop_noop, drop_shared, eq_boxed, eq_inline, eq_shared, fmt_boxed, fmt_inline, fmt_shared,
-    load_inline, startup_descriptors, store_inline, type_anchor, unshare_boxed, unshare_inline,
-    unshare_shared,
+    Field, HarvestRequest, LIST_TAG, MAP_TAG, OxDockType, TypeDescriptor, TypeTag, Value,
+    ValuePayload, build_unit_tables, check_options, check_value, check_value_at, clone_boxed,
+    clone_copy, clone_shared, collect_type_aliases, drop_boxed, drop_noop, drop_shared, eq_boxed,
+    eq_inline, eq_shared, fmt_boxed, fmt_inline, fmt_shared, load_inline, startup_descriptors,
+    store_inline, type_anchor, unshare_boxed, unshare_inline, unshare_shared,
 };
 
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
@@ -459,11 +463,8 @@ pub(crate) fn new_state<P: ProcessManager>(
         validated_modules: std::collections::HashSet::new(),
         module_stack: Vec::new(),
         module_table: self::native::std_module_table(),
-        types: self::typing::startup_type_map(),
-        record_schemas: std::collections::HashMap::new(),
+        type_env: self::state::TypeSnapshot::new(),
         module_states: std::collections::HashMap::new(),
-        type_aliases: std::collections::HashMap::new(),
-        type_env_digest: 0,
         call_depth: 0,
         init_inherit_stack: Vec::new(),
         // Root flow is task 0; worker ids start at 1 (see next_task_id).
@@ -540,7 +541,8 @@ pub fn validate_closure_for_run<P: ProcessManager>(
     state: &mut ExecState<P>,
     steps: &[Step],
 ) -> DiagnosticResult<Vec<String>> {
-    state.restore_aliases(self::typing::collect_type_aliases(steps, state)?);
+    let aliases = self::typing::collect_type_aliases(steps, &state.type_env)?;
+    state.restore_aliases(aliases);
     state.validate_function_type_tags()?;
     // Entry Frame-1 file scope (#322): index the entry top-level
     // `FUNC`s once. Every execution path (Engine, MCP, dry run)
@@ -559,7 +561,7 @@ pub fn validate_closure_for_run<P: ProcessManager>(
         .or_default();
     entry_record.steps = steps.to_vec();
     entry_record.top_funcs = top_funcs;
-    let saved_aliases = state.type_aliases.clone();
+    let saved_aliases = state.type_env.type_aliases.clone();
     let closure = self::import::expand_import_closure(state, steps)?;
     static_check::validate_script_closure(steps, &closure, state)?;
     state.restore_aliases(saved_aliases);

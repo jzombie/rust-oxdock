@@ -30,7 +30,7 @@ Platform gating selects OS-specific steps, and remote targets bind over any stdi
 
 The syntax is line-oriented with optional semicolon terminators and a static type system checking scripts before the first step runs. Plain Rust functions become script functions with one attribute: `#[oxdock_func]` exports them into namespaced modules scripts call as `DEMO::NAME(...)`. See [Extending OxDock from Rust](#extending-oxdock-from-rust).
 
-[Documentation](https://docs.rs/oxdock/0.47.0-alpha/oxdock/)
+[Documentation](https://docs.rs/oxdock/0.48.0-alpha/oxdock/)
 
 Jump to the [Command Reference](#command-reference) below for the full
 command list with runnable examples, or view the standard library
@@ -63,11 +63,11 @@ Installs to `%LOCALAPPDATA%\Microsoft\WindowsApps`, already on PATH. Set `$env:I
 For a reproducible install, pin an explicit release:
 
 ```sh
-(export VERSION=v0.47.0-alpha; curl -fsSL https://raw.githubusercontent.com/jzombie/rust-oxdock/main/install.sh | bash)
+(export VERSION=v0.48.0-alpha; curl -fsSL https://raw.githubusercontent.com/jzombie/rust-oxdock/main/install.sh | bash)
 ```
 
 ```powershell
-$env:VERSION = 'v0.47.0-alpha'; (irm 'https://raw.githubusercontent.com/jzombie/rust-oxdock/main/install.ps1') | iex
+$env:VERSION = 'v0.48.0-alpha'; (irm 'https://raw.githubusercontent.com/jzombie/rust-oxdock/main/install.ps1') | iex
 ```
 
 </details>
@@ -82,7 +82,7 @@ release downloads: `NET`, `SSH`, `MARKDOWN`, plus `--mcp` hosting):
 From the registry:
 
 ```sh
-cargo install oxdock@0.47.0-alpha
+cargo install oxdock@0.48.0-alpha
 ```
 
 From a local checkout:
@@ -96,7 +96,7 @@ cargo install --path oxdock
 ### Add to Rust project
 
 ```sh
-cargo add oxdock@0.47.0-alpha
+cargo add oxdock@0.48.0-alpha
 ```
 
 ### Run a script with the CLI
@@ -5735,9 +5735,11 @@ ASSERT_EQ $propose false
 
 ```oxdock
 IMPORT [STD]
-# Empty positionals are omitted, so a flags only shape binds clean.
+# Empty positionals are omitted, so declare the slot
+# optional to bind a flags-only run clean.
 TYPE FLAGS = MAP<model: STRING>
-TYPE PARSED = MAP<flags: FLAGS>
+TYPE POSITIONS = LIST<STRING>
+TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
 LET $parsed: PARSED = PARSE_ARGS(["--model=x"])
 LET $flags: FLAGS = $parsed.flags
 ASSERT_EQ $flags.model "x"
@@ -5750,7 +5752,8 @@ IMPORT [STD]
 # Defaults are literals only: INT, FLOAT, BOOL,
 # and double-quoted STRING fill absent flags.
 TYPE FLAGS = MAP<retries: INT = 2, ratio: FLOAT = 2.5, verbose: BOOL = true, model: STRING = "gpt-4">
-TYPE PARSED = MAP<flags: FLAGS>
+TYPE POSITIONS = LIST<STRING>
+TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
 LET $parsed: PARSED = PARSE_ARGS([])
 LET $flags: FLAGS = $parsed.flags
 ASSERT_EQ $flags.retries 2
@@ -5767,7 +5770,8 @@ IMPORT [STD]
 # Defaults are literals: a variable in place
 # of a literal fails instead of evaluating.
 TYPE FLAGS = MAP<n: INT = $x>
-TYPE PARSED = MAP<flags: FLAGS>
+TYPE POSITIONS = LIST<STRING>
+TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
 LET $p: PARSED = PARSE_ARGS([])
 ```
 
@@ -5779,7 +5783,8 @@ LET $p: PARSED = PARSE_ARGS([])
 IMPORT [STD]
 # Absent required flags fail naming the flag.
 TYPE FLAGS = MAP<model: STRING>
-TYPE PARSED = MAP<flags: FLAGS>
+TYPE POSITIONS = LIST<STRING>
+TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
 LET $parsed: PARSED = PARSE_ARGS([])
 ```
 
@@ -5791,7 +5796,8 @@ LET $parsed: PARSED = PARSE_ARGS([])
 IMPORT [STD]
 # Undeclared flags fail instead of passing through.
 TYPE FLAGS = MAP<model: STRING>
-TYPE PARSED = MAP<flags: FLAGS>
+TYPE POSITIONS = LIST<STRING>
+TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
 LET $parsed: PARSED = PARSE_ARGS(["--model=x", "--nope=1"])
 ```
 
@@ -5804,7 +5810,8 @@ IMPORT [STD]
 # One canonical key binds both spellings; the
 # alias never appears as a separate key.
 TYPE FLAGS = MAP<h: BOOL ALIAS help>
-TYPE PARSED = MAP<flags: FLAGS>
+TYPE POSITIONS = LIST<STRING>
+TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
 LET $a: PARSED = PARSE_ARGS(["--help"])
 ASSERT_EQ $a.flags.h true
 LET $b: PARSED = PARSE_ARGS(["--h"])
@@ -5817,7 +5824,8 @@ ASSERT_EQ $b.flags.h true
 IMPORT [STD]
 # Canonical and alias together fail naming both.
 TYPE FLAGS = MAP<h: BOOL ALIAS help>
-TYPE PARSED = MAP<flags: FLAGS>
+TYPE POSITIONS = LIST<STRING>
+TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
 LET $p: PARSED = PARSE_ARGS(["--h", "--help"])
 ```
 
@@ -5829,7 +5837,8 @@ LET $p: PARSED = PARSE_ARGS(["--h", "--help"])
 IMPORT [STD]
 # Missing required flags name both spellings.
 TYPE FLAGS = MAP<h: BOOL ALIAS help>
-TYPE PARSED = MAP<flags: FLAGS>
+TYPE POSITIONS = LIST<STRING>
+TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
 LET $p: PARSED = PARSE_ARGS([])
 ```
 
@@ -8163,8 +8172,8 @@ let steps: Vec<oxdock_parser::Step> = oxdock! {
     LET $a: STRING = READ dist/alpha.txt
     LET $b: STRING = READ dist/beta.txt
     LET $p: STRING = READ dist/picked.txt
-    ASSERT_EQ $a "alpha OxDock 0.47.0-alpha"
-    ASSERT_EQ $b "beta OxDock 0.47.0-alpha"
+    ASSERT_EQ $a "alpha OxDock 0.48.0-alpha"
+    ASSERT_EQ $b "beta OxDock 0.48.0-alpha"
     ASSERT_EQ $p "alpha"
 };
 
@@ -8176,7 +8185,7 @@ let resolver = PathResolver::new(root.as_path(), root.as_path()).expect("resolve
 let out = root.join("dist/alpha.txt").expect("out path");
 assert_eq!(
     resolver.read_to_string(&out).expect("read out"),
-    "alpha OxDock 0.47.0-alpha"
+    "alpha OxDock 0.48.0-alpha"
 );
 ```
 
@@ -8863,13 +8872,13 @@ cargo +nightly miri test --workspace --all-features --lib --tests
 
 ## Citation
 
-If you use OxDock in published work, cite version `0.47.0-alpha` with the metadata in [CITATION.cff](./CITATION.cff).
+If you use OxDock in published work, cite version `0.48.0-alpha` with the metadata in [CITATION.cff](./CITATION.cff).
 
 ```bibtex
 @software{oxdock,
   author = "Jeremy Harris",
   title = "OxDock",
-  version = "0.47.0-alpha",
+  version = "0.48.0-alpha",
   url = "https://github.com/jzombie/rust-oxdock",
   license = "Apache-2.0"
 }

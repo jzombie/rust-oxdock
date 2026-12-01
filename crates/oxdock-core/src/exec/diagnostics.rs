@@ -18,7 +18,7 @@ use oxdock_parser::{
     KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE, KEYWORD_RETURN, KEYWORD_RUN,
     KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP, KEYWORD_SWITCH, KEYWORD_SYMLINK, KEYWORD_TIMEOUT,
     KEYWORD_TYPE, KEYWORD_UNARCHIVE, KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WRITE,
-    LIST_TYPE_NAME, MAP_TYPE_NAME, PERMIT_TYPE_NAME, PIPE_TYPE_NAME, ParseError,
+    LIST_TYPE_NAME, MAP_TYPE_NAME, MODULE_SEPARATOR, PERMIT_TYPE_NAME, PIPE_TYPE_NAME, ParseError,
     SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME, Spelled, TypeTag, VOID_TYPE_NAME, render_structural,
 };
 
@@ -369,6 +369,37 @@ pub fn alias_func_collision(name: &str) -> Diagnostic {
     )
 }
 
+/// Ambiguous qualified type across overlapping imports: the same
+/// `ALIAS::NAME` names distinct shapes from multiple files whose
+/// guards overlap, so no single tag can be chosen. Distinct from
+/// `alias_cycle`: this is an import ambiguity, never a recursion.
+pub fn typing_ambiguous(alias: &str, base: &str) -> Diagnostic {
+    let qualified = format!("{alias}::{base}");
+    let message = format!(
+        "type `{qualified}` is ambiguous: alias `{alias}` imports distinct types for `{base}` from multiple files with overlapping guards"
+    );
+    Diagnostic::new(
+        "dsl.typing.ambiguous",
+        message,
+        Diagnostic::make_fields(&[("name", &qualified), ("alias", alias), ("base", base)]),
+    )
+}
+
+/// Colliding bare harvests across distinct sources: the same bare
+/// `NAME` is harvested from different defining files or host modules,
+/// so the closure-global bare namespace cannot pick one. Same source
+/// harvested twice stays idempotent and never reaches here.
+pub fn typing_harvest_collision(name: &str, existing: &str, target: &str) -> Diagnostic {
+    let message = format!(
+        "type `{name}` is ambiguous: bare harvest `{name}` collides: already defined from `{existing}`, new source `{target}`"
+    );
+    Diagnostic::new(
+        "dsl.typing.ambiguous",
+        message,
+        Diagnostic::make_fields(&[("name", name), ("existing", existing), ("target", target)]),
+    )
+}
+
 /// Last `n` chars of `s` on a char boundary. Error messages carry
 /// tails, never whole buffers. Single owner: the MCP call-failure
 /// template below is the only user.
@@ -688,17 +719,13 @@ pub fn import_const_no_alias(qualified: &str, alias: &str) -> Diagnostic {
 
 /// Ambiguous `CONST` alias across files. Takes the alias, the name,
 /// and the holder files; joining and the `function`->`CONST` wording
-/// live here with the single owner in `native`.
+/// live in the single owner in `native`.
 pub fn import_const_ambiguous(
     alias: &str,
     name: &str,
     files: &std::collections::HashSet<String>,
 ) -> Diagnostic {
-    let message = super::native::ambiguous_alias_message(alias, name, files).replacen(
-        "function",
-        KEYWORD_CONST,
-        1,
-    );
+    let message = super::native::const_ambiguous_message(alias, name, files);
     Diagnostic::new(
         "dsl.import.const_ambiguous",
         message,
@@ -920,8 +947,9 @@ pub fn func_placeholder_unknown(module: &str, func: &str, known: &[String]) -> D
     let mut known: Vec<&str> = known.iter().map(|s| s.as_str()).collect();
     known.sort();
     let joined = known.join(", ");
-    let message =
-        format!("unknown placeholder function `{module}::{func}`; known functions: {joined}");
+    let message = format!(
+        "unknown placeholder function `{module}{MODULE_SEPARATOR}{func}`; known functions: {joined}"
+    );
     Diagnostic::new(
         "dsl.func.placeholder_unknown",
         message,
@@ -6402,8 +6430,8 @@ pub fn check_const_no_alias_at(pos: &str, qualified: &str, alias: &str) -> Diagn
 }
 
 /// Static ambiguous `CONST` alias. Takes the step position, alias,
-/// name, and holder files; the `function`->`CONST` wording lives here
-/// with the single owner in `super::native`.
+/// name, and holder files; the `function`->`CONST` wording lives in
+/// the single owner in `super::native`.
 pub fn check_const_ambiguous_at(
     pos: &str,
     alias: &str,
@@ -6412,11 +6440,7 @@ pub fn check_const_ambiguous_at(
 ) -> Diagnostic {
     let message = format!(
         "{pos}: {}",
-        super::native::ambiguous_alias_message(alias, name, files).replacen(
-            "function",
-            KEYWORD_CONST,
-            1
-        )
+        super::native::const_ambiguous_message(alias, name, files)
     );
     Diagnostic::new(
         "dsl.check.const_ambiguous_at",

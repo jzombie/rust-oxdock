@@ -12,7 +12,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::diagnostics as dsl_diag;
-use crate::{TypeDescriptor, Value, constants::VAR_SIGIL};
+use crate::{
+    TypeDescriptor, Value,
+    constants::{MODULE_SEPARATOR, VAR_SIGIL},
+};
 
 /// Maximum generic nesting for one spelling: syntactic `<` levels
 /// and alias hops share this budget at resolution, so neither deep
@@ -591,8 +594,34 @@ fn parse_spelled_shape(text: &str, depth: usize) -> Result<(Spelled, &str), Diag
             break;
         }
     }
-    let (name, mut rest) = text.split_at(end);
-    let name = name.to_string();
+    let (first_name, mut rest) = text.split_at(end);
+    let mut owned = first_name.to_string();
+    // Qualified `ALIAS::NAME` refs: the alias and base are both
+    // uppercase words; the spelling stores the joined form so
+    // per-unit resolution can split it without re-parsing.
+    if let Some(after_colons) = rest.strip_prefix(MODULE_SEPARATOR) {
+        let mut tail_chars = after_colons.char_indices();
+        let Some((_, tail_first)) = tail_chars.next() else {
+            return Err(dsl_diag::spelling_expected_type_name());
+        };
+        if !tail_first.is_ascii_uppercase() {
+            return Err(dsl_diag::spelling_expected_uppercase(
+                &tail_first.to_string(),
+            ));
+        }
+        let mut tail_end = tail_first.len_utf8();
+        for (idx, ch) in tail_chars {
+            if ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_' {
+                tail_end = idx + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let (tail_name, tail_rest) = after_colons.split_at(tail_end);
+        owned = format!("{owned}{MODULE_SEPARATOR}{tail_name}");
+        rest = tail_rest;
+    }
+    let name = owned;
     if !rest.starts_with('<') {
         return Ok((Spelled::Named(name), rest));
     }

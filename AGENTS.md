@@ -66,6 +66,15 @@ This is mandatory, no exceptions. Every rule lives in exactly one function: gram
 - **Helpers replace siblings**: introducing a helper (such as a resolver or classifier) must replace all sibling lookups in the same commit. A helper alongside surviving duplicates is drift, not ownership.
 - **Enforcement**: duplicated logic is duplicate work. Review rejects it, and it is not accepted as delivered work: it is removed or consolidated before the change lands.
 
+## No Hidden Rules (Escape Hatches)
+
+This is mandatory, no exceptions. A program that is broken is broken on every path: static validation, dry-run, execution, and probes agree, loudly.
+
+- **Fail closed, never degrade**: unknown names, ambiguous names, mismatched shapes, and broken exports fail with keyed diagnostics. Never fall back to `Any`, never skip-and-continue, never rebuild-and-retry to mask a first failure, never leave a broken entry absent so use sites guess. `Any` is an explicit dynamic type the script wrote, never a silent default the engine chose.
+- **One owner for static and runtime**: static analysis and execution share every rule through one function (holder classification and forward chasing, candidate order, tag and const unification, coercion admission). A static twin and a runtime twin that "agree today" is drift tomorrow: the second copy is removed and both call sites run the shared walk.
+- **Regression tests prove strictness**: every fix lands with tests that fail without it. Each test states the rule, asserts the keyed diagnostic (never a bare pass), and covers the boundary both ways: the rejected shape fails loudly and the adjacent legal shape still passes (same-shape collapse, member-into-union join, same-tag consts).
+- **No lenient modes**: single-file probes and direct-API paths fail exactly like the closure build. A context that "cannot know" must say unknown, never `Any`. Platform-conditional branches must agree on shape; guards decide which branch runs, never what a name means.
+
 ## Code Style
 
 - **Punctuation**: do not use em dashes or en dashes as punctuation in code comments, doc comments, or any other prose. Use periods or colons instead. Hyphens inside code, identifiers, crate names, CLI flags, and versions remain allowed. This extends the README prose-style rule below to all written text in the repo.

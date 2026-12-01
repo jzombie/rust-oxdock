@@ -113,30 +113,16 @@ pub struct ExecState<P: ProcessManager> {
     /// additionally refuses writes through `LET`-bound aliases.
     pub(super) const_scopes: Vec<HashSet<String>>,
     /// Name directory for type resolution: startup descriptors plus the
-    /// run's host descriptors. Words carry their own vtables, so this map
-    /// serves only name queries (declarations, `TYPES()`, `TYPE_DESCRIBE`).
-    pub(super) types: HashMap<String, &'static TypeDescriptor>,
-    /// Named record schemas for shaped MAP bindings: schema name to its
-    /// field table. Populated from host modules alongside descriptors, so
-    /// `LET $s: SSH_SESSION_INFO` resolves exactly when the owning module
-    /// is registered. Impossible to reference an unregistered schema.
-    pub(super) record_schemas: HashMap<String, Arc<[Field]>>,
+    /// run's host descriptors. Embedded snapshot so LSP queries types
+    /// without instantiating `ExecState<P>`. Each entry carries its
+    /// owning module (`""` for startup globals).
+    pub type_env: TypeSnapshot,
     /// Module-shared state stashed at registration, keyed by owning
     /// module name plus value type. Bodies fetch it through
     /// `StepCtx::module_state` instead of hand-built closures, so
     /// every entry can stay `#[oxdock_func]`.
     pub(super) module_states:
         HashMap<(String, std::any::TypeId), Arc<dyn std::any::Any + Send + Sync>>,
-    /// Script-level type aliases for this run: alias name to canonical
-    /// target spelling (`PERSON` to `MAP<name:STRING>`). Populated once
-    /// from top-level `TYPE` steps before the static pass, so forward
-    /// references resolve run-wide at first coercion.
-    pub(super) type_aliases: HashMap<String, String>,
-    /// Digest of the type environment above (aliases, schemas, custom
-    /// types), folded per mutation: interned rendered tags key on
-    /// spelling plus this digest, so one run's alias-dependent
-    /// shapes never share entries with another run's.
-    pub(super) type_env_digest: u64,
     /// Cancellation token for background thread teardown.
     #[allow(dead_code)]
     pub(super) cancel_token: Arc<AtomicBool>,
@@ -337,6 +323,77 @@ pub(super) struct CallAliasFrame {
     pub(super) unit: String,
     pub(super) depth: usize,
     pub(super) targets: super::native::AliasTargets,
+}
+
+/// Host type entry: descriptor plus owning module (`""` for
+/// startup globals). Ownership lives with the descriptor entry,
+/// never in a side map, so `HM::T` filters by `entry.module`.
+#[derive(Clone)]
+pub struct HostTypeEntry {
+    pub descriptor: &'static TypeDescriptor,
+    pub module: String,
+}
+
+/// Record schema entry: field table plus owning module, matching
+/// [`HostTypeEntry`] so host schemas filter the same way.
+#[derive(Clone, Debug)]
+pub struct RecordSchemaEntry {
+    pub fields: std::sync::Arc<[Field]>,
+    pub module: String,
+}
+
+/// Frozen per-unit type registry: bare `NAME` to `TypeTag` per
+/// defining unit plus harvested globals visible everywhere.
+/// Qualified `ALIAS::NAME` resolves on demand through the active
+/// `AliasTargets` plus `guards_overlap`, never from a precomputed
+/// table, so function-local and block-local `IMPORT`s work for
+/// types exactly like they do for `FUNC` calls.
+#[derive(Clone, Default)]
+pub struct TypeRegistry {
+    /// Defining unit key to bare `NAME` to resolved tag.
+    pub units: HashMap<String, HashMap<String, TypeTag>>,
+    /// Per-unit harvested bare imports: importer unit to bare `NAME`
+    /// to resolved tag. Bare names are collision-checked globally
+    /// (mirroring the runtime bare-global merge) while visibility stays
+    /// per importing unit, so qualified reads never leak through
+    /// unrelated harvests.
+    pub harvested: HashMap<String, HashMap<String, TypeTag>>,
+}
+
+/// ProcessManager-free type environment snapshot for LSP and other
+/// downstream crates. Embedded in `ExecState<P>` so runtime and
+/// static paths share one owner, while external consumers query
+/// types without instantiating `ExecState<P>`. `new` seeds startup
+/// descriptors; `Default` does the same so `default()` never yields
+/// an empty directory that misses builtins.
+#[derive(Clone)]
+pub struct TypeSnapshot {
+    pub types: HashMap<String, HostTypeEntry>,
+    pub record_schemas: HashMap<String, RecordSchemaEntry>,
+    pub type_aliases: HashMap<String, String>,
+    pub type_registry: TypeRegistry,
+    pub type_env_digest: u64,
+}
+
+impl TypeSnapshot {
+    /// Fresh snapshot seeded with startup descriptors. Single owner
+    /// for the seed so `new_state`, test constructors, and external
+    /// LSP callers cannot drift or forget builtins.
+    pub fn new() -> Self {
+        Self {
+            types: super::typing::startup_type_map(),
+            record_schemas: HashMap::new(),
+            type_aliases: HashMap::new(),
+            type_registry: TypeRegistry::default(),
+            type_env_digest: 0,
+        }
+    }
+}
+
+impl Default for TypeSnapshot {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// One parsed file module (#115), keyed by resolved display path: parse
@@ -956,11 +1013,8 @@ impl<P: ProcessManager> ExecState<P> {
             func_floors: self.func_floors.clone(),
             harvest_map: self.harvest_map.clone(),
             module_table: self.module_table.clone(),
-            types: self.types.clone(),
-            record_schemas: self.record_schemas.clone(),
+            type_env: self.type_env.clone(),
             module_states: self.module_states.clone(),
-            type_aliases: self.type_aliases.clone(),
-            type_env_digest: self.type_env_digest,
             call_depth: self.call_depth,
             init_inherit_stack: self.init_inherit_stack.clone(),
             task_id: self.task_id,

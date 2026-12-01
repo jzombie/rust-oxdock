@@ -2,7 +2,9 @@ use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::EntryKind;
 use oxdock_fs::env as oxdock_env;
 use oxdock_fs::to_forward_slashes;
-use oxdock_parser::{Arg, ArgPart, ArithOp, CompareOp, Expr, LogicalOp, MathOp, TypeTag, Value};
+use oxdock_parser::{
+    Arg, ArgPart, ArithOp, CompareOp, Expr, LogicalOp, MathOp, TypeTag, VAR_SIGIL_CHAR, Value,
+};
 use oxdock_pipe::{SharedInput, SharedOutput, SpillBuffer};
 use oxdock_process::{ProcessManager, format_value_for_string};
 use std::collections::BTreeMap;
@@ -176,7 +178,10 @@ pub(crate) fn coerce_value(value: Value, expected: &TypeTag) -> DiagnosticResult
     // error is the honest one (call boundaries already report it
     // through `check_value_at`; declarations match them now).
     if let Err(err) = oxdock_parser::check_value(expected, &value) {
-        if matches!(expected, TypeTag::ListOf(_) | TypeTag::Record(_)) {
+        if matches!(
+            expected,
+            TypeTag::ListOf(_) | TypeTag::Record(_) | TypeTag::MapOf(_)
+        ) {
             return Err(args_diag::coerce_check_failed(&err));
         }
     } else {
@@ -1925,8 +1930,8 @@ pub(crate) fn expand_dsl_vars<P: ProcessManager>(
     let mut output = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\\' && chars.peek() == Some(&'$') {
-            output.push('$');
+        if c == '\\' && chars.peek() == Some(&VAR_SIGIL_CHAR) {
+            output.push(VAR_SIGIL_CHAR);
             chars.next();
             continue;
         }
@@ -1942,7 +1947,7 @@ pub(crate) fn expand_dsl_vars<P: ProcessManager>(
             }
             continue;
         }
-        if c == '$' {
+        if c == VAR_SIGIL_CHAR {
             let mut var_name = String::new();
             while let Some(&ch) = chars.peek() {
                 if ch.is_ascii_alphanumeric() || ch == '_' {
@@ -1953,13 +1958,13 @@ pub(crate) fn expand_dsl_vars<P: ProcessManager>(
                 }
             }
             if var_name.is_empty() {
-                output.push('$');
+                output.push(VAR_SIGIL_CHAR);
                 continue;
             }
             if let Some(val) = state.get_var(&var_name) {
                 output.push_str(&format_value_for_string(&val)?);
             } else {
-                output.push('$');
+                output.push(VAR_SIGIL_CHAR);
                 output.push_str(&var_name);
             }
         } else {

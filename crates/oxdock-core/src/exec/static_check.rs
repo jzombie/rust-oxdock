@@ -86,16 +86,15 @@ use oxdock_parser::template::{
     PlaceholderKey, TemplateSegment, TemplateSegments, classify_placeholder_key,
 };
 use oxdock_parser::{
-    ANY_TYPE_NAME, CompareOp, ExportKind, Expr, GuardExpr, IoBinding, LIST_TYPE_NAME,
-    MAP_TYPE_NAME, MathOp, PipeTarget, Step, StepKind, TypeTag, Value, base_name, qualify,
-    render_structural, sigil_var, split_qualified,
+    CompareOp, ExportKind, Expr, GuardExpr, IoBinding, MathOp, PipeTarget, Step, StepKind, TypeTag,
+    Value, base_name, qualify, sigil_var, split_qualified, strip_sigil,
 };
 use oxdock_process::ProcessManager;
 
 use super::{
     ExecState, FuncMeta, FuncParam, diagnostics as check_diag,
     import::{ClosureFile, ClosureSite},
-    required_arity, resolve_script_params,
+    required_arity,
 };
 
 /// Maximum expression nesting and nested-body descent. Parser-bounded
@@ -429,10 +428,20 @@ struct Checker<'a, P: ProcessManager> {
     /// the body's own imports to its frame, so function-local imports
     /// resolve without leaking into sibling functions or the top level.
     body_scopes: BodyScopes,
+    /// `EXPORT TYPE` names per module key for qualified type
+    /// verification: `ALIAS::FOO` resolves only when the target file
+    /// exports `FOO`. Populated from the closure alongside const and
+    /// func exports; single owner with those maps.
+    module_type_exports: HashMap<String, Vec<String>>,
     /// Nesting depth inside `ISOLATED` bodies: the isolated allowlist node
     /// is legal only below an `ISOLATED` head, at any depth including
     /// through nested blocks and nested `ISOLATED` itself.
     isolated_depth: usize,
+    /// Unit whose type tables scope this walk: the owning file's key
+    /// (`entry` for entry bodies). Set per body/file so unimported
+    /// `ALIAS::NAME` fails closed per unit instead of leaking via the
+    /// shared `ExecState`.
+    active_unit: String,
 }
 
 /// Closure tables plus the unit under check, so an `IMPORT` step
@@ -494,9 +503,12 @@ pub fn validate_import_body_types<P: ProcessManager>(
     module: &str,
 ) -> DiagnosticResult<()> {
     let mut checker = Checker::new(exec);
+    checker.active_unit = super::import::unit_key(Some(module)).to_string();
     checker.module_lets.insert(
         module.to_string(),
-        module_lets(steps, exec)?.into_iter().collect(),
+        module_lets_for_unit(steps, exec, super::import::unit_key(Some(module)))?
+            .into_iter()
+            .collect(),
     );
     checker
         .module_env_unions
@@ -521,9 +533,12 @@ pub(crate) fn harvest_touches_module<P: ProcessManager>(
     names: &[String],
 ) -> DiagnosticResult<Option<String>> {
     let mut checker = Checker::new(exec);
+    checker.active_unit = super::import::unit_key(Some(module)).to_string();
     checker.module_lets.insert(
         module.to_string(),
-        module_lets(steps, exec)?.into_iter().collect(),
+        module_lets_for_unit(steps, exec, super::import::unit_key(Some(module)))?
+            .into_iter()
+            .collect(),
     );
     checker
         .module_env_unions
@@ -546,7 +561,7 @@ pub(crate) fn harvest_touches_module<P: ProcessManager>(
         else {
             continue;
         };
-        let probe_key = format!("__probe__::{name}");
+        let probe_key = format!("__probe__{MODULE_SEPARATOR}{name}");
         checker.define_collected(
             &probe_key,
             vec![probe_key.clone()],
@@ -576,19 +591,56 @@ fn module_lets<P: ProcessManager>(
     steps: &[Step],
     exec: &ExecState<P>,
 ) -> DiagnosticResult<Vec<GuardedLet>> {
-    Ok(module_lets_indexed(steps, exec)?
+    module_lets_for_unit(steps, exec, super::import::ENTRY_UNIT)
+}
+
+/// Unit-scoped top-level `LET`s: `decl_type` resolves in `unit`'s
+/// tables so a file's own `CONFIG` never leaks or hijacks.
+fn module_lets_for_unit<P: ProcessManager>(
+    steps: &[Step],
+    exec: &ExecState<P>,
+    unit: &str,
+) -> DiagnosticResult<Vec<GuardedLet>> {
+    Ok(module_lets_indexed_for_unit(steps, exec, unit)?
         .into_iter()
         .map(|(binding, _)| binding)
         .collect())
 }
 
-/// Top-level `LET` declarations with their step indices: backs
-/// earliest-call seeding so entry functions only observe bindings
-/// declared before their first reachable call. Single owner for the
-/// binding-form match; [`module_lets`] strips the indices.
-fn module_lets_indexed<P: ProcessManager>(
+fn module_lets_for_unit_with_targets<P: ProcessManager>(
     steps: &[Step],
     exec: &ExecState<P>,
+    unit: &str,
+    alias_targets: &super::native::AliasTargets,
+    type_exports: &HashMap<String, Vec<String>>,
+) -> DiagnosticResult<Vec<GuardedLet>> {
+    Ok(
+        module_lets_indexed_for_unit_with_targets(steps, exec, unit, alias_targets, type_exports)?
+            .into_iter()
+            .map(|(binding, _)| binding)
+            .collect(),
+    )
+}
+
+fn module_lets_indexed_for_unit<P: ProcessManager>(
+    steps: &[Step],
+    exec: &ExecState<P>,
+    unit: &str,
+) -> DiagnosticResult<Vec<(GuardedLet, usize)>> {
+    // Single-file / runtime path: live `AliasTargets` for the unit.
+    // Closure validation passes explicit file targets via the
+    // `_with_targets` twin below, so unimported names fail per file.
+    let alias_targets = super::import::unit_alias_targets(exec, unit);
+    let exports = super::typing::module_type_exports_map(exec);
+    module_lets_indexed_for_unit_with_targets(steps, exec, unit, &alias_targets, &exports)
+}
+
+fn module_lets_indexed_for_unit_with_targets<P: ProcessManager>(
+    steps: &[Step],
+    exec: &ExecState<P>,
+    unit: &str,
+    alias_targets: &super::native::AliasTargets,
+    type_exports: &HashMap<String, Vec<String>>,
 ) -> DiagnosticResult<Vec<(GuardedLet, usize)>> {
     let mut out = Vec::new();
     for (idx, step) in steps.iter().enumerate() {
@@ -606,7 +658,7 @@ fn module_lets_indexed<P: ProcessManager>(
                 ..
             } => {
                 let tag = exec
-                    .resolve_tag(decl_type)
+                    .resolve_tag_with_targets(unit, alias_targets, type_exports, decl_type)
                     .map_err(|err| check_diag::check_var_tag(var, err))?;
                 out.push((
                     GuardedLet {
@@ -647,7 +699,7 @@ fn with_scope_aliases<P: ProcessManager, R>(
 ) -> DiagnosticResult<R> {
     let saved: Vec<(String, Option<String>)> = aliases
         .iter()
-        .map(|(name, _)| (name.clone(), exec.type_aliases.get(name).cloned()))
+        .map(|(name, _)| (name.clone(), exec.type_env.type_aliases.get(name).cloned()))
         .collect();
     for (name, target) in aliases {
         exec.register_alias(name.clone(), target.clone());
@@ -703,7 +755,7 @@ fn merge_harvest<P: ProcessManager>(
     let Some(file) = files.iter().find(|f| f.key == key) else {
         return Err(check_diag::import_not_in_closure(path));
     };
-    let aliases = super::typing::collect_type_aliases(&file.steps, exec)?;
+    let aliases = super::typing::collect_type_aliases(&file.steps, &exec.type_env)?;
     for name in type_names {
         // Harvest validity lives in `super::import::gate_harvested_name`
         // (single owner, shared with the runtime): gate first, persist
@@ -820,6 +872,7 @@ fn merge_harvests_in<P: ProcessManager>(
 /// defs, so same-named types in different files coexist. Harvests are
 /// explicit global requests (collision-checked loud); a bare `IMPORT`
 /// of a file exposes its exports only as `ALIAS::NAME`.
+///
 pub fn validate_script_closure<P: ProcessManager>(
     entry: &[Step],
     files: &[super::import::ClosureFile],
@@ -843,41 +896,12 @@ pub fn validate_script_closure<P: ProcessManager>(
     // globally), EXPORT-gated, collision-checked loud. Explicit
     // harvests are global requests; file-local defs stay per-file
     // below, so same-named types in different files coexist.
-    let saved_global = exec.type_aliases.clone();
+    let saved_global = exec.type_env.type_aliases.clone();
     let outcome: DiagnosticResult<()> = (|| {
         let entry_base = super::import::import_base(exec);
         merge_harvests_in(exec, files, &entry_base, entry, true)?;
         for file in files {
             merge_harvests_in(exec, files, &file.dir, &file.steps, false)?;
-        }
-        // Qualified exports: a bare `IMPORT ["f" AS C]` exposes the
-        // file's EXPORTed types only as `C::NAME`, mirroring func
-        // views, so nothing bare leaks into the importer. Same-name
-        // types in different files coexist; collisions fail loud.
-        for file in files {
-            let full = file.sites.iter().any(|site| {
-                site.alias.is_some() && site.func_names.is_none() && site.type_names.is_none()
-            });
-            if !full {
-                continue;
-            }
-            let defs = super::typing::collect_type_aliases(&file.steps, exec)?;
-            for site in &file.sites {
-                if site.alias.is_none() || site.func_names.is_some() || site.type_names.is_some() {
-                    continue;
-                }
-                for name in &file.exports.types {
-                    if let Some(target) = defs.get(name) {
-                        super::import::insert_imported_type(
-                            exec,
-                            name,
-                            target,
-                            site.alias.as_deref(),
-                            &file.path,
-                        )?;
-                    }
-                }
-            }
         }
         // Collect funcs per unit so params resolve in the defining
         // file's scope. Harvested funcs land under their import alias
@@ -921,6 +945,91 @@ pub fn validate_script_closure<P: ProcessManager>(
             unit_imports(&file.steps, &file.dir, files, None, &mut targets);
             file_targets.insert(file.key.clone(), targets);
         }
+        // Per-unit canonical type tables: each importer's qualified
+        // `ALIAS::NAME` resolves in the defining file's own namespace
+        // (never the importer's), storing `TypeTag` directly so
+        // defaults and aliases survive. Scoped lookup keeps unimported
+        // names unknown per unit (dry-run fails closed) and lets
+        // independent files reuse the same alias without colliding.
+        {
+            let mut raw_bare: HashMap<String, HashMap<String, String>> = HashMap::new();
+            raw_bare.insert(
+                super::import::ENTRY_UNIT.to_string(),
+                super::typing::collect_type_aliases(entry, &exec.type_env)?,
+            );
+            for file in files {
+                raw_bare.insert(
+                    file.key.clone(),
+                    super::typing::collect_type_aliases(&file.steps, &exec.type_env)?,
+                );
+            }
+            let mut targets_all: HashMap<String, super::native::AliasTargets> = HashMap::new();
+            targets_all.insert(super::import::ENTRY_UNIT.to_string(), entry_targets.clone());
+            for (k, v) in &file_targets {
+                targets_all.insert(k.clone(), v.clone());
+            }
+            let mut exports_map: HashMap<String, Vec<String>> = HashMap::new();
+            for file in files {
+                exports_map.insert(file.key.clone(), file.exports.types.clone());
+            }
+            // Harvested bare globals: explicit bare `TYPE T` harvests
+            // resolve in their defining file's namespace on demand
+            // inside the single unit-table build below, then stay
+            // visible everywhere. No second pass: the request list is
+            // scanned first and handed to the builder, so locals
+            // referencing harvests resolve in the same pass that
+            // defines them. Every failure propagates: a broken harvest
+            // fails the closure even when unused.
+            let mut to_harvest: Vec<super::typing::HarvestRequest> = Vec::new();
+            {
+                let mut scan_steps =
+                    |importer: &str, steps: &[Step], dir: &GuardedPath, is_entry: bool| {
+                        for step in steps {
+                            if let StepKind::ImportFuncs {
+                                path,
+                                alias,
+                                type_names,
+                                ..
+                            } = &step.kind
+                                && !type_names.is_empty()
+                                && alias.is_none()
+                            {
+                                let defining = super::import::resolve_static_top_level(
+                                    entry_parent.as_ref(),
+                                    dir,
+                                    files,
+                                    path,
+                                    is_entry,
+                                );
+                                for t in type_names {
+                                    to_harvest.push(super::typing::HarvestRequest {
+                                        importer: importer.to_string(),
+                                        defining: defining.clone(),
+                                        host: defining.is_none().then(|| path.clone()),
+                                        name: t.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    };
+                scan_steps(super::import::ENTRY_UNIT, entry, &entry_base, true);
+                for file in files {
+                    scan_steps(&file.key, &file.steps, &file.dir, false);
+                }
+            }
+            super::typing::build_unit_tables(
+                &mut exec.type_env,
+                &raw_bare,
+                &targets_all,
+                &exports_map,
+                &to_harvest,
+            )?;
+            // Direct host harvests (`IMPORT [HOST AS HM]` type-only) still
+            // need `HM::HOST_TYPE` entries for the importing unit: the
+            // table builder already binds host-owned types per alias, so
+            // no global insertion here (which previously leaked across
+            // units and collided on same-alias reuse).
+        }
         // Per-function overlays: file-top imports plus each body
         // subtree, so function-local imports resolve inside their
         // function without leaking into sibling functions or the
@@ -940,12 +1049,20 @@ pub fn validate_script_closure<P: ProcessManager>(
                 &mut body_scopes,
             );
         }
-        let entry_defs: Vec<(String, String)> = super::typing::collect_type_aliases(entry, exec)?
-            .into_iter()
-            .collect();
+        let entry_defs: Vec<(String, String)> =
+            super::typing::collect_type_aliases(entry, &exec.type_env)?
+                .into_iter()
+                .collect();
         let mut entry_lets: Vec<GuardedLet> = Vec::new();
         with_scope_aliases(exec, &entry_defs, |exec| {
             let mut checker = Checker::new(exec);
+            checker.active_unit = super::import::ENTRY_UNIT.to_string();
+            checker.alias_targets = entry_targets.clone();
+            checker.file_targets = file_targets.clone();
+            checker.module_type_exports = files
+                .iter()
+                .map(|f| (f.key.clone(), f.exports.types.clone()))
+                .collect();
             checker.collect(entry)?;
             // Entry file frame (#322): index the entry top-level
             // `FUNC`s under the entry unit key, mirroring
@@ -982,16 +1099,29 @@ pub fn validate_script_closure<P: ProcessManager>(
             }
             extend_funcs_checked(&mut all_funcs, checker.funcs, "entry")?;
             home_funcs.extend(checker.home_funcs);
-            entry_lets = module_lets(entry, exec)?;
+            entry_lets = module_lets_for_unit_with_targets(
+                entry,
+                exec,
+                super::import::ENTRY_UNIT,
+                &entry_targets,
+                &checker.module_type_exports,
+            )?;
             Ok(())
         })?;
         for file in files {
             let defs: Vec<(String, String)> =
-                super::typing::collect_type_aliases(&file.steps, exec)?
+                super::typing::collect_type_aliases(&file.steps, &exec.type_env)?
                     .into_iter()
                     .collect();
             with_scope_aliases(exec, &defs, |exec| {
                 let mut checker = Checker::new(exec);
+                checker.active_unit = file.key.clone();
+                checker.alias_targets = file_targets.get(&file.key).cloned().unwrap_or_default();
+                checker.file_targets = file_targets.clone();
+                checker.module_type_exports = files
+                    .iter()
+                    .map(|f| (f.key.clone(), f.exports.types.clone()))
+                    .collect();
                 for site in &file.sites {
                     checker.collect_site(site, file)?;
                 }
@@ -999,7 +1129,16 @@ pub fn validate_script_closure<P: ProcessManager>(
                 extend_funcs_checked(&mut all_funcs, checker.funcs, &file.path)?;
                 home_funcs.extend(checker.home_funcs);
                 harvest_first.extend(checker.harvest_first);
-                all_lets.insert(file.key.clone(), module_lets(&file.steps, exec)?);
+                all_lets.insert(
+                    file.key.clone(),
+                    module_lets_for_unit_with_targets(
+                        &file.steps,
+                        exec,
+                        &file.key,
+                        &checker.alias_targets,
+                        &checker.module_type_exports,
+                    )?,
+                );
                 all_const_exports.insert(file.key.clone(), file.exports.consts.clone());
                 Ok(())
             })?;
@@ -1050,7 +1189,17 @@ pub fn validate_script_closure<P: ProcessManager>(
         // Earliest-call LET views for entry functions (entry runs
         // top level sequentially, so calls only observe earlier
         // bindings; module bodies keep their whole-file union).
-        let entry_let_scopes = entry_let_scopes(entry, &all_funcs, exec)?;
+        let type_exports_for_scopes: HashMap<String, Vec<String>> = files
+            .iter()
+            .map(|f| (f.key.clone(), f.exports.types.clone()))
+            .collect();
+        let entry_let_scopes = entry_let_scopes(
+            entry,
+            &all_funcs,
+            exec,
+            &entry_targets,
+            &type_exports_for_scopes,
+        )?;
         // Infer every collected function under its owner's scope
         // FIRST, into one shared memo, so call sites reuse
         // owner-checked signatures instead of inferring in whatever
@@ -1067,7 +1216,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                     .iter()
                     .find(|f| f.key == *module)
                     .map(|file| {
-                        super::typing::collect_type_aliases(&file.steps, exec)
+                        super::typing::collect_type_aliases(&file.steps, &exec.type_env)
                             .map(|aliases| aliases.into_iter().collect())
                     })
                     .transpose()?
@@ -1118,6 +1267,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &file_targets,
                     import_ctx,
                 );
+                checker.active_unit = super::import::unit_key(owner.as_deref()).to_string();
                 let ty = checker.func_return(&key, 0)?;
                 inferred.insert(key.clone(), ty);
                 Ok(())
@@ -1145,7 +1295,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                 .iter()
                 .find(|f| f.key == module)
                 .map(|file| {
-                    super::typing::collect_type_aliases(&file.steps, exec)
+                    super::typing::collect_type_aliases(&file.steps, &exec.type_env)
                         .map(|aliases| aliases.into_iter().collect())
                 })
                 .transpose()?
@@ -1189,6 +1339,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &file_targets,
                     import_ctx,
                 );
+                checker.active_unit = module.clone();
                 let ty = checker.func_return_owned(&info, &canonical, 0)?;
                 inferred.insert(canonical.clone(), ty);
                 Ok(())
@@ -1232,6 +1383,10 @@ pub fn validate_script_closure<P: ProcessManager>(
                 .iter()
                 .map(|file| (file.key.clone(), file.exports.funcs.clone()))
                 .collect();
+            checker.module_type_exports = files
+                .iter()
+                .map(|file| (file.key.clone(), file.exports.types.clone()))
+                .collect();
             checker.entry_lets = entry_lets.to_vec();
             checker.entry_let_scopes = entry_let_scopes.clone();
             checker.inferred = inferred.clone();
@@ -1271,7 +1426,7 @@ pub fn validate_script_closure<P: ProcessManager>(
         })?;
         for file in files {
             let defs: Vec<(String, String)> =
-                super::typing::collect_type_aliases(&file.steps, exec)?
+                super::typing::collect_type_aliases(&file.steps, &exec.type_env)?
                     .into_iter()
                     .collect();
             let targets = file_targets.get(&file.key).cloned().unwrap_or_default();
@@ -1445,8 +1600,8 @@ fn exact_mismatch(ctx: &str, expected: &TypeTag, actual: &TypeTag) -> Diagnostic
 }
 
 /// Map-kind tags: bare words, fixed shapes, and value shapes alike.
-/// Literals whose every element is maplike join to the unknown map
-/// shape instead of collapsing to a bare list.
+/// Literals whose every element is maplike join as a union over
+/// deduplicated shapes instead of collapsing to a bare list.
 fn is_maplike(tag: &TypeTag) -> bool {
     matches!(tag, TypeTag::Map | TypeTag::Record(_) | TypeTag::MapOf(_))
 }
@@ -1454,6 +1609,64 @@ fn is_maplike(tag: &TypeTag) -> bool {
 /// List-kind tags, mirroring [`is_maplike`] for nested lists.
 fn is_listlike(tag: &TypeTag) -> bool {
     matches!(tag, TypeTag::List | TypeTag::ListOf(_))
+}
+
+/// Recursive order-free structural equivalence: `Record` fields
+/// match order-free with recursion into field types, `ListOf` /
+/// `MapOf` / `HandleOf` recurse into payloads, `Union` members match
+/// order-free with recursion, and primitives / customs delegate to
+/// `tags_equal`. Single owner for list-literal deduplication, so
+/// key-reordered `[{a: 1, b: 2}, {b: 2, a: 1}]` collapses to one shape
+/// at any nesting depth.
+fn structural_tags_equal(left: &TypeTag, right: &TypeTag) -> bool {
+    if std::mem::discriminant(left) != std::mem::discriminant(right) {
+        return false;
+    }
+    match (left, right) {
+        (
+            TypeTag::String
+            | TypeTag::Int
+            | TypeTag::Float
+            | TypeTag::Bool
+            | TypeTag::List
+            | TypeTag::Map
+            | TypeTag::Pipe
+            | TypeTag::Handle
+            | TypeTag::Void
+            | TypeTag::Duration
+            | TypeTag::Path
+            | TypeTag::Semaphore
+            | TypeTag::Permit
+            | TypeTag::Any,
+            _,
+        ) => tags_equal(left, right),
+        (TypeTag::Custom(_), TypeTag::Custom(_)) => tags_equal(left, right),
+        (TypeTag::ListOf(a), TypeTag::ListOf(b))
+        | (TypeTag::MapOf(a), TypeTag::MapOf(b))
+        | (TypeTag::HandleOf(a), TypeTag::HandleOf(b)) => structural_tags_equal(a, b),
+        (TypeTag::Record(a_fields), TypeTag::Record(b_fields)) => {
+            if a_fields.len() != b_fields.len() {
+                return false;
+            }
+            a_fields.iter().all(|field| {
+                b_fields.iter().any(|other| {
+                    other.name == field.name
+                        && other.optional == field.optional
+                        && other.default.is_some() == field.default.is_some()
+                        && structural_tags_equal(&other.ty, &field.ty)
+                })
+            })
+        }
+        (TypeTag::Union(_, a_members), TypeTag::Union(_, b_members)) => {
+            a_members.len() == b_members.len()
+                && a_members.iter().all(|member| {
+                    b_members
+                        .iter()
+                        .any(|other| structural_tags_equal(member, other))
+                })
+        }
+        _ => false,
+    }
 }
 
 /// Top-down declared-return compatibility: recursive structural subtyping.
@@ -1501,9 +1714,136 @@ fn is_compatible(actual: &TypeTag, declared: &TypeTag) -> bool {
     }
 }
 
+/// Whether `other` fits inside a union's member set: a concrete
+/// type fits when it equals some member; a union fits when every
+/// one of its members equals some member here. Single owner for the
+/// subset half of [`unify`], so joins cannot drift from membership.
+fn union_covers(members: &[TypeTag], other: &TypeTag) -> bool {
+    match other {
+        TypeTag::Union(_, om) => om.iter().all(|m| members.iter().any(|s| tags_equal(s, m))),
+        _ => members.iter().any(|s| tags_equal(s, other)),
+    }
+}
+
+/// Pure shape compatibility over a closure snapshot: exact shape
+/// compatibility for same-constructor tags, element by element, field
+/// by field, with `ANY` deferring to the runtime walk. No scalar
+/// coercion inside collections. Single owner for every nested
+/// position, shared by static checking and LSP hover and completion.
+/// No `Checker` state: recursion threads only tags and context.
+pub fn check_exact_tags(expected: &TypeTag, actual: &TypeTag, ctx: &str) -> DiagnosticResult<()> {
+    if tags_equal(expected, actual) {
+        return Ok(());
+    }
+    if matches!(expected, TypeTag::Any) || matches!(actual, TypeTag::Any) {
+        return Ok(());
+    }
+    if let TypeTag::Union(_, a_members) = actual {
+        if a_members.is_empty() {
+            return Err(exact_mismatch(ctx, expected, actual));
+        }
+        for member in a_members.iter() {
+            check_exact_tags(expected, member, ctx)?;
+        }
+        return Ok(());
+    }
+    if let TypeTag::Union(_, e_members) = expected {
+        for member in e_members.iter() {
+            if check_exact_tags(member, actual, ctx).is_ok() {
+                return Ok(());
+            }
+        }
+        return Err(exact_mismatch(ctx, expected, actual));
+    }
+    match (actual, expected) {
+        (TypeTag::ListOf(a), TypeTag::ListOf(e)) => {
+            check_exact_tags(e, a.as_ref(), &format!("{ctx}[0]"))
+        }
+        (TypeTag::MapOf(a), TypeTag::MapOf(e)) => check_exact_tags(e, a.as_ref(), ctx),
+        (TypeTag::HandleOf(a), TypeTag::HandleOf(e)) => check_exact_tags(e, a, ctx),
+        (TypeTag::HandleOf(a), TypeTag::Handle) => {
+            if matches!(a.as_ref(), TypeTag::Void) {
+                return Err(exact_mismatch(ctx, expected, actual));
+            }
+            Ok(())
+        }
+        (TypeTag::Handle, TypeTag::HandleOf(e)) => {
+            if matches!(e.as_ref(), TypeTag::Any) {
+                Ok(())
+            } else {
+                Err(exact_mismatch(ctx, expected, actual))
+            }
+        }
+        (TypeTag::Record(a_fields), TypeTag::Record(e_fields)) => {
+            for field in e_fields.iter() {
+                match a_fields.iter().find(|found| found.name == field.name) {
+                    Some(found) => {
+                        if !field.optional
+                            && field.default.is_none()
+                            && found.optional
+                            && found.default.is_none()
+                        {
+                            return Err(check_diag::check_missing_field(ctx, &field.name));
+                        }
+                        check_exact_tags(&field.ty, &found.ty, &format!("{ctx}.{}", field.name))?;
+                    }
+                    None if field.optional || field.default.is_some() => {}
+                    None => {
+                        return Err(check_diag::check_missing_field(ctx, &field.name));
+                    }
+                }
+            }
+            for field in a_fields.iter() {
+                if e_fields.iter().any(|known| known.name == field.name) {
+                    continue;
+                }
+                return Err(check_diag::check_record_unknown_field(ctx, &field.name));
+            }
+            Ok(())
+        }
+        (TypeTag::Record(a_fields), TypeTag::MapOf(inner)) => {
+            for field in a_fields.iter() {
+                check_exact_tags(inner, &field.ty, &format!("{ctx}.{}", field.name))?;
+            }
+            Ok(())
+        }
+        (TypeTag::Map, TypeTag::Record(_))
+        | (TypeTag::Map, TypeTag::MapOf(_))
+        | (TypeTag::List, TypeTag::ListOf(_)) => Ok(()),
+        (TypeTag::ListOf(_), TypeTag::List)
+        | (TypeTag::Record(_), TypeTag::Map)
+        | (TypeTag::MapOf(_), TypeTag::Map) => Ok(()),
+        (TypeTag::MapOf(v_ty), TypeTag::Record(e_fields)) => {
+            for field in e_fields.iter() {
+                if field.optional || field.default.is_some() {
+                    continue;
+                }
+                let field_ctx = format!("{ctx}.{}", field.name);
+                if let TypeTag::Union(_, arms) = v_ty.as_ref() {
+                    let mut admitted = false;
+                    for arm in arms.iter() {
+                        if check_exact_tags(&field.ty, arm, &field_ctx).is_ok() {
+                            admitted = true;
+                            break;
+                        }
+                    }
+                    if !admitted {
+                        return Err(exact_mismatch(&field_ctx, &field.ty, v_ty));
+                    }
+                } else {
+                    check_exact_tags(&field.ty, v_ty, &field_ctx)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Err(exact_mismatch(ctx, expected, actual)),
+    }
+}
+
 /// Unify two terminal types: equal stays, any `ANY` widens to `ANY`
-/// (unidirectional — `ANY` never narrows to concrete), disjoint
-/// concrete types fail naming both.
+/// (unidirectional — `ANY` never narrows to concrete), subset-union
+/// joins yield the enclosing union, same-kind containment widens to
+/// the bare word, everything else fails naming both.
 fn unify(left: TypeTag, right: TypeTag, ctx: &str) -> DiagnosticResult<TypeTag> {
     if tags_equal(&left, &right) {
         return Ok(left);
@@ -1511,12 +1851,19 @@ fn unify(left: TypeTag, right: TypeTag, ctx: &str) -> DiagnosticResult<TypeTag> 
     if matches!(left, TypeTag::Any) || matches!(right, TypeTag::Any) {
         return Ok(TypeTag::Any);
     }
-    // Unions widen on mixed joins: member-wise unification would mint
-    // precise-but-unreadable sets, while `ANY` already means "defer
-    // to runtime" everywhere else joins give up precision. Identical
-    // unions unify exactly through `tags_equal` above.
-    if matches!(left, TypeTag::Union(..)) || matches!(right, TypeTag::Union(..)) {
-        return Ok(TypeTag::Any);
+    // Subset-union joins: a member (or sub-union) joining its own
+    // union yields the enclosing union. Partially overlapping or
+    // disjoint unions fall through and fail loudly below: no `Any`
+    // degradation, so joins never silently widen.
+    if let TypeTag::Union(_, ref members) = left
+        && union_covers(members, &right)
+    {
+        return Ok(left);
+    }
+    if let TypeTag::Union(_, ref members) = right
+        && union_covers(members, &left)
+    {
+        return Ok(right);
     }
     // Same-kind containment: a shaped value IS its bare word, so mixed
     // branches widen to the general tag instead of failing. Narrowing
@@ -1562,7 +1909,7 @@ fn classify_guard(guard: Option<&GuardExpr>) -> GuardClass {
 /// trim it before registry calls), so lookups match declarations
 /// regardless of spelling.
 fn clean_var(name: &str) -> String {
-    name.trim_start_matches('$').to_string()
+    strip_sigil(name).to_string()
 }
 
 /// Single owner for binding reads in static checking: every `Var`,
@@ -1746,10 +2093,21 @@ fn unit_imports(
         let is_entry = entry_parent.is_some();
         // Host harvests have no closure file: record an explicit
         // host branch so disjoint file+host aliases never collapse
-        // to `Canonical` (see `classify_alias_call`).
+        // to `Canonical` (see `classify_alias_call`). The host name
+        // rides along so type binding filters to that host's own
+        // types (never every host module's).
         let defining =
             super::import::resolve_static_top_level(entry_parent, dir, files, &path, is_entry);
-        unit.push((defining, step.guard.clone()));
+        let host = if defining.is_none() {
+            Some(path.clone())
+        } else {
+            None
+        };
+        unit.push(super::native::AliasTarget {
+            file: defining,
+            host,
+            guard: step.guard.clone(),
+        });
     }
 }
 
@@ -1883,8 +2241,16 @@ fn entry_let_scopes<P: ProcessManager>(
     entry: &[Step],
     all_funcs: &HashMap<String, FuncInfo>,
     exec: &ExecState<P>,
+    alias_targets: &super::native::AliasTargets,
+    type_exports: &HashMap<String, Vec<String>>,
 ) -> DiagnosticResult<HashMap<(String, usize, usize), Vec<GuardedLet>>> {
-    let indexed = module_lets_indexed(entry, exec)?;
+    let indexed = module_lets_indexed_for_unit_with_targets(
+        entry,
+        exec,
+        super::import::ENTRY_UNIT,
+        alias_targets,
+        type_exports,
+    )?;
     // Direct top-level mentions per bare name (definitions excluded:
     // their bodies run at call time, not at their step).
     let mut top_direct: HashMap<String, usize> = HashMap::new();
@@ -2100,10 +2466,18 @@ impl Env {
         &mut self,
         alias: String,
         defining: Option<String>,
+        host: Option<String>,
         guard: Option<GuardExpr>,
     ) {
         if let Some(frame) = self.import_frames.last_mut() {
-            frame.entry(alias).or_default().push((defining, guard));
+            frame
+                .entry(alias)
+                .or_default()
+                .push(super::native::AliasTarget {
+                    file: defining,
+                    host,
+                    guard,
+                });
         }
     }
 
@@ -2392,12 +2766,42 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             file_targets: HashMap::new(),
             module_func_exports: HashMap::new(),
             body_scopes: HashMap::new(),
+            module_type_exports: HashMap::new(),
             isolated_depth: 0,
+            active_unit: super::import::ENTRY_UNIT.to_string(),
         }
     }
 
     fn func_keys(&self) -> Vec<String> {
         self.funcs.keys().cloned().collect()
+    }
+
+    /// Unit-scoped type resolution for this walk: the owning unit's
+    /// frozen tables plus this walk's unit-top alias targets (never
+    /// caller globals), so unimported `ALIAS::NAME` fails closed per
+    /// body. Function-local and block-local `IMPORT`s resolve via
+    /// `effective_alias_targets` at walk sites; this top-level entry
+    /// covers collection and other unit-top-only paths.
+    fn resolve_tag(&self, name: &str) -> DiagnosticResult<TypeTag> {
+        self.exec.resolve_tag_with_targets(
+            &self.active_unit,
+            &self.alias_targets,
+            &self.module_type_exports,
+            name,
+        )
+    }
+
+    /// Walk-site resolution with block imports layered: what every
+    /// qualified read in a body scope resolves against. Single owner
+    /// with `effective_alias_targets` so calls, consts, and types
+    /// agree on the namespace.
+    fn resolve_tag_in_env(&self, env: &Env, name: &str) -> DiagnosticResult<TypeTag> {
+        self.exec.resolve_tag_with_targets(
+            &self.active_unit,
+            &self.effective_alias_targets(env),
+            &self.module_type_exports,
+            name,
+        )
     }
 
     /// Phase A: collect every `FuncDef` in the tree, resolving param
@@ -2945,9 +3349,15 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         line: usize,
         col: usize,
     ) -> DiagnosticResult<FuncInfo> {
-        let resolved = resolve_script_params(self.exec, name, params)?;
+        let resolved = Self::resolve_params_with_targets(
+            self.exec,
+            &self.active_unit,
+            &self.alias_targets,
+            &self.module_type_exports,
+            name,
+            params,
+        )?;
         let declared = self
-            .exec
             .resolve_tag(return_type)
             .map_err(|err| check_diag::check_func_tag(name, err))?;
         self.exec
@@ -2963,6 +3373,29 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             line,
             col,
         })
+    }
+
+    /// Param resolution through explicit targets (unit-top for
+    /// collection, effective for walk sites): `ptype` resolves in the
+    /// defining file's namespace, so unimported qualified param types
+    /// fail per file. Delegates to `native::resolve_script_params_with_targets`
+    /// so static and runtime agree on arity and zero-value gates.
+    fn resolve_params_with_targets(
+        exec: &ExecState<P>,
+        unit: &str,
+        alias_targets: &super::native::AliasTargets,
+        type_exports: &HashMap<String, Vec<String>>,
+        func_name: &str,
+        params: &[(String, String, bool)],
+    ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
+        super::native::resolve_script_params_with_targets(
+            exec,
+            unit,
+            alias_targets,
+            type_exports,
+            func_name,
+            params,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3268,35 +3701,41 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         steps: &[Step],
         module: Option<&str>,
     ) -> DiagnosticResult<()> {
-        let mut env = Env::one_frame(Vec::new());
-        if let Some(module) = module {
-            let mut lets: HashMap<String, Vec<Binding>> = HashMap::new();
-            for entry in self.module_lets.get(module).cloned().unwrap_or_default() {
-                lets.entry(entry.name).or_default().push(Binding {
-                    tag: entry.tag,
-                    guard: entry.guard,
-                    is_const: entry.is_const,
+        let unit = super::import::unit_key(module).to_string();
+        let saved_unit = std::mem::replace(&mut self.active_unit, unit);
+        let outcome: DiagnosticResult<()> = (|| {
+            let mut env = Env::one_frame(Vec::new());
+            if let Some(module) = module {
+                let mut lets: HashMap<String, Vec<Binding>> = HashMap::new();
+                for entry in self.module_lets.get(module).cloned().unwrap_or_default() {
+                    lets.entry(entry.name).or_default().push(Binding {
+                        tag: entry.tag,
+                        guard: entry.guard,
+                        is_const: entry.is_const,
+                    });
+                }
+                env.module = Some(ModuleScope {
+                    key: module.to_string(),
+                    lets,
+                    touched: std::rc::Rc::new(std::cell::Cell::new(false)),
                 });
             }
-            env.module = Some(ModuleScope {
-                key: module.to_string(),
-                lets,
-                touched: std::rc::Rc::new(std::cell::Cell::new(false)),
-            });
-        }
-        let scope = Scope {
-            label,
-            ret: RetCtx::Func(KEYWORD_IMPORT.to_string()),
-            loops: 0,
-            switches: 0,
-            site: None,
-            line: 0,
-            col: 0,
-            idx: 0,
-        };
-        let out = self.walk_body(steps, &mut env, &scope, 0)?;
-        let _ = out;
-        Ok(())
+            let scope = Scope {
+                label,
+                ret: RetCtx::Func(KEYWORD_IMPORT.to_string()),
+                loops: 0,
+                switches: 0,
+                site: None,
+                line: 0,
+                col: 0,
+                idx: 0,
+            };
+            let out = self.walk_body(steps, &mut env, &scope, 0)?;
+            let _ = out;
+            Ok(())
+        })();
+        self.active_unit = saved_unit;
+        outcome
     }
 
     /// Top-level steps run with an empty environment: undeclared
@@ -3439,8 +3878,11 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         };
         // Function-local imports scope to this body (mirroring the
         // runtime dynamic extent): swap in the body's overlay,
-        // restoring the unit sets afterward on every path.
+        // restoring the unit sets afterward on every path. Type
+        // resolution also scopes to the owning unit so unimported
+        // qualified names fail per body, never via caller globals.
         let unit = super::import::unit_key(info.module.as_deref());
+        let saved_unit = std::mem::replace(&mut self.active_unit, unit.to_string());
         let overlay = self
             .body_scopes
             .get(&(unit.to_string(), info.name.clone(), info.line, info.col))
@@ -3450,6 +3892,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         if let Some(targets) = saved {
             self.alias_targets = targets;
         }
+        self.active_unit = saved_unit;
         let out = out?;
         if !enforce_types {
             // Touch probe: reads are recorded in the module scope
@@ -3616,10 +4059,50 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         idx: usize,
         depth: usize,
         var: &str,
+        tag: &TypeTag,
     ) -> DiagnosticResult<()> {
         let rhs = self.infer_expr(expr, env, scope, idx, depth + 1)?;
         if matches!(rhs, StaticTy::Void) {
             return Err(check_diag::check_void_block_bind(idx + 1, var));
+        }
+        // Static counterpart of runtime `coerce_value`: fail where
+        // coercion provably fails (wrong member, missing required
+        // field, extra key). `ANY` defers to the runtime walk, and
+        // `ANY` declarations accept everything. Actual unions check
+        // inside `check_arg` (every member must coerce, diagnostics
+        // naming the full union); only the narrow mirror-stream
+        // `STRING|PIPE` pair admits existentially here, matching the
+        // runtime stream coercion.
+        self.check_value_against(tag, rhs, &step_ctx(idx))?;
+        Ok(())
+    }
+
+    /// Check an inferred value against a declared tag: the single
+    /// owner behind `LET`/`CONST` bindings and `$var = <expr>`
+    /// reassignment, so the two can never drift. `ANY` on either
+    /// side defers; the exact `STRING|PIPE` mirror-stream pair
+    /// admits existentially; everything else routes through
+    /// `check_arg` (unions included, naming the full union).
+    fn check_value_against(
+        &mut self,
+        tag: &TypeTag,
+        rhs: StaticTy,
+        ctx: &str,
+    ) -> DiagnosticResult<()> {
+        if let StaticTy::Ty(actual) = &rhs {
+            if matches!(actual, TypeTag::Any) || matches!(tag, TypeTag::Any) {
+                return Ok(());
+            }
+            if let TypeTag::Union(_, members) = actual {
+                let is_stream_pair = matches!(tag, TypeTag::String | TypeTag::Pipe)
+                    && members.len() == 2
+                    && members.iter().any(|m| matches!(m, TypeTag::String))
+                    && members.iter().any(|m| matches!(m, TypeTag::Pipe));
+                if is_stream_pair {
+                    return Ok(());
+                }
+            }
+            self.check_arg(tag, rhs, ctx)?;
         }
         Ok(())
     }
@@ -3841,7 +4324,12 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             path,
             rctx.is_entry,
         );
-        env.append_import_target(alias.to_string(), defining, guard.cloned());
+        let host = if defining.is_none() {
+            Some(path.to_string())
+        } else {
+            None
+        };
+        env.append_import_target(alias.to_string(), defining, host, guard.cloned());
     }
 
     fn walk_step(
@@ -3983,16 +4471,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             } => {
                 self.infer_expr(in_expr, env, scope, idx, depth + 1)?;
                 let val_tag = self
-                    .exec
-                    .resolve_tag(var_type)
+                    .resolve_tag_in_env(env, var_type)
                     .map_err(|err| check_diag::check_step_wrap(idx + 1, err))?;
                 let mut fork = env.fork();
                 fork.insert_top(clean_var(var), val_tag, step.guard.as_ref());
                 if let Some(key) = key_var {
                     let key_tag = match key_type {
                         Some(name) => self
-                            .exec
-                            .resolve_tag(name)
+                            .resolve_tag_in_env(env, name)
                             .map_err(|err| check_diag::check_step_wrap(idx + 1, err))?,
                         None => TypeTag::Int,
                     };
@@ -4027,10 +4513,17 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 body,
                 ..
             } => {
-                let resolved = resolve_script_params(self.exec, name, params)?;
+                let effective = self.effective_alias_targets(env);
+                let resolved = Self::resolve_params_with_targets(
+                    self.exec,
+                    &self.active_unit,
+                    &effective,
+                    &self.module_type_exports,
+                    name,
+                    params,
+                )?;
                 let declared = self
-                    .exec
-                    .resolve_tag(return_type)
+                    .resolve_tag_in_env(env, return_type)
                     .map_err(|err| check_diag::check_func_tag(name, err))?;
                 self.exec
                     .check_return_tag(&format!("function `{name}` returns"), &declared)
@@ -4069,17 +4562,22 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 // Single declaration owner: resolve the declared tag
                 // once, validate the right-hand side per `BindRhs`
                 // variant, then validate the position rule and declare
-                // once. RHS validation runs before the position rule so
-                // `ASYNC` reports HANDLE-headed before VOID position,
-                // matching the historical per-form order. No per-form
-                // restatement of the tag gate or the const branch.
+                // once. Plain expressions check the position rule first
+                // so a misplaced `VOID` names the tag even when the
+                // value also mismatches (`MAP<f: VOID> = {}` reports
+                // `VOID`, not a missing field). Other forms keep the
+                // historical order (RHS before position) so `ASYNC`
+                // reports HANDLE-headed before VOID position. No
+                // per-form restatement of the tag gate or const branch.
                 let tag = self
-                    .exec
-                    .resolve_tag(decl_type)
+                    .resolve_tag_in_env(env, decl_type)
                     .map_err(|err| check_diag::check_step_wrap(idx + 1, err))?;
                 match rhs {
                     oxdock_parser::BindRhs::Expr(expr) => {
-                        self.check_plain_rhs(expr, env, scope, idx, depth, var)?;
+                        self.exec
+                            .check_declaration_tag(&format!("step {}", idx + 1), &tag)
+                            .map_err(|err| check_diag::check_step_wrap(idx + 1, err))?;
+                        self.check_plain_rhs(expr, env, scope, idx, depth, var, &tag)?;
                     }
                     oxdock_parser::BindRhs::Capture(cmd) => {
                         self.check_capture_rhs(
@@ -4116,8 +4614,13 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 // step's path, not merely somewhere in scope. A bare
                 // existence check would accept a mutation on a path
                 // where the variable never binds.
-                let _ = env.read_guarded(&key, scope.site.as_ref())?;
-                self.infer_expr(expr, env, scope, idx, depth + 1)?;
+                let declared = env.read_guarded(&key, scope.site.as_ref())?;
+                let rhs = self.infer_expr(expr, env, scope, idx, depth + 1)?;
+                // Reassignment keeps the declared type: the runtime
+                // coerces through `mutate_var`, so the static gate
+                // shares `check_value_against` with `LET` exactly
+                // instead of inferring without checking.
+                self.check_value_against(&declared, rhs, &step_ctx(idx))?;
                 Ok(live)
             }
             StepKind::AsyncBlock { body } => {
@@ -4430,7 +4933,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                                     &clean_var(list),
                                 ));
                             };
-                            Self::check_exact(&expected, &actual, &step_ctx(idx))?;
+                            self.check_exact(&expected, &actual, &step_ctx(idx))?;
                         }
                     }
                     _ => {}
@@ -4645,13 +5148,22 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         // `INT` pair through the `STRING` member, never around it).
         // Actual-union goes first: every member must be admitted
         // (any member may flow), which reduces unions to members
-        // before the expected-union rule sees them. Expected-union
+        // before the expected-union rule sees them. Mismatches name
+        // the full union, never the single failing member. Expected-union
         // then admits where some member admits (the value holds one
         // runtime shape). Recursion bottoms out immediately:
         // construction flattens, so members never nest unions.
-        if let TypeTag::Union(_, members) = actual {
+        if let TypeTag::Union(_, members) = &actual {
+            if members.is_empty() {
+                return Err(exact_mismatch(ctx, expected, &actual));
+            }
             for member in members.iter() {
-                self.check_arg(expected, StaticTy::Ty((*member).clone()), ctx)?;
+                if self
+                    .check_arg(expected, StaticTy::Ty(member.clone()), ctx)
+                    .is_err()
+                {
+                    return Err(exact_mismatch(ctx, expected, &actual));
+                }
             }
             return Ok(());
         }
@@ -4701,107 +5213,30 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 | (TypeTag::MapOf(_), TypeTag::MapOf(_))
                 | (TypeTag::Record(_), TypeTag::Record(_))
                 | (TypeTag::Record(_), TypeTag::MapOf(_))
+                | (TypeTag::Map, TypeTag::Record(_))
+                | (TypeTag::Map, TypeTag::MapOf(_))
+                | (TypeTag::List, TypeTag::ListOf(_))
         ) {
-            return Self::check_exact(expected, &actual, ctx);
+            return self.check_exact(expected, &actual, ctx);
         }
         Err(exact_mismatch(ctx, expected, &actual))
     }
 
     /// Exact shape compatibility for same-constructor tags: element by
     /// element, field by field, with `ANY` deferring to the runtime
-    /// walk. No scalar coercion applies inside collections (the walk
-    /// checks exactly), so mismatches fail here naming the position.
-    /// Record comparison is order-free: same names with compatible
-    /// types satisfy regardless of declaration order.
-    fn check_exact(expected: &TypeTag, actual: &TypeTag, ctx: &str) -> DiagnosticResult<()> {
-        if tags_equal(expected, actual) {
-            return Ok(());
-        }
-        if matches!(expected, TypeTag::Any) || matches!(actual, TypeTag::Any) {
-            return Ok(());
-        }
-        match (actual, expected) {
-            (TypeTag::ListOf(a), TypeTag::ListOf(e)) | (TypeTag::MapOf(a), TypeTag::MapOf(e)) => {
-                Self::check_exact(e, a, ctx)
-            }
-            (TypeTag::HandleOf(a), TypeTag::HandleOf(e)) => Self::check_exact(e, a, ctx),
-            (TypeTag::HandleOf(a), TypeTag::Handle) => {
-                if matches!(a.as_ref(), TypeTag::Void) {
-                    return Err(exact_mismatch(ctx, expected, actual));
-                }
-                Ok(())
-            }
-            // Bare satisfies only bare or ANY-payload, mirroring
-            // is_compatible so element checks cannot drift either.
-            (TypeTag::Handle, TypeTag::HandleOf(e)) => {
-                if matches!(e.as_ref(), TypeTag::Any) {
-                    Ok(())
-                } else {
-                    Err(exact_mismatch(ctx, expected, actual))
-                }
-            }
-            (TypeTag::Record(a_fields), TypeTag::Record(e_fields)) => {
-                for field in e_fields.iter() {
-                    match a_fields.iter().find(|found| found.name == field.name) {
-                        Some(found) => Self::check_exact(&field.ty, &found.ty, ctx)?,
-                        // Optional or defaulted fields may be absent:
-                        // binding fills defaults before verifying, so
-                        // absence here only fails required fields.
-                        None if field.optional || field.default.is_some() => {}
-                        None => {
-                            return Err(check_diag::check_missing_field(ctx, &field.name));
-                        }
-                    }
-                }
-                for field in a_fields.iter() {
-                    if !e_fields.iter().any(|known| known.name == field.name) {
-                        return Err(check_diag::check_record_unknown_field(ctx, &field.name));
-                    }
-                }
-                Ok(())
-            }
-            (TypeTag::Record(a_fields), TypeTag::MapOf(inner)) => {
-                for field in a_fields.iter() {
-                    Self::check_exact(inner, &field.ty, ctx)?;
-                }
-                Ok(())
-            }
-            (TypeTag::ListOf(_), TypeTag::List)
-            | (TypeTag::Record(_), TypeTag::Map)
-            | (TypeTag::MapOf(_), TypeTag::Map) => Ok(()),
-            // Union sets match order-free both ways: construction
-            // deduplicates, so containment both ways is set equality.
-            (TypeTag::Union(_, a_members), TypeTag::Union(_, e_members)) => {
-                if a_members.len() == e_members.len()
-                    && a_members.iter().all(|actual| {
-                        e_members
-                            .iter()
-                            .any(|member| Self::check_exact(member, actual, ctx).is_ok())
-                    })
-                {
-                    Ok(())
-                } else {
-                    Err(exact_mismatch(ctx, expected, actual))
-                }
-            }
-            // A concrete actual against a union expectation (a union
-            // actual pairs with the arm above): some member must match
-            // exactly, since no coercion applies inside collections.
-            // Total over actual shapes by construction: every word is
-            // tested against the members, so future variants behave
-            // identically without listing.
-            (_, TypeTag::Union(_, e_members)) => {
-                if e_members
-                    .iter()
-                    .any(|member| Self::check_exact(member, actual, ctx).is_ok())
-                {
-                    Ok(())
-                } else {
-                    Err(exact_mismatch(ctx, expected, actual))
-                }
-            }
-            _ => Err(exact_mismatch(ctx, expected, actual)),
-        }
+    /// walk. No scalar coercion applies inside collections, so mismatches
+    /// fail here naming the position. Record comparison is order-free.
+    /// Single owner for every nested position: top-level and collection
+    /// elements run this walker, so positions cannot drift. Union members
+    /// never nest (construction flattens), so member iteration stays flat.
+    /// Handles use one shared payload rule here and in `is_compatible`.
+    fn check_exact(
+        &mut self,
+        expected: &TypeTag,
+        actual: &TypeTag,
+        ctx: &str,
+    ) -> DiagnosticResult<()> {
+        check_exact_tags(expected, actual, ctx)
     }
 
     /// #319 missing-import suffix for an unknown function: empty
@@ -5103,13 +5538,17 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         })
     }
 
-    /// Resolve one `$ALIAS::NAME` read to its `CONST` tag: the static
-    /// twin of [`import::resolve_const_ref`](super::import::resolve_const_ref).
-    /// Alias matching runs through the shared classifier; only
-    /// `EXPORT`ed `CONST` bindings resolve. Unknown aliases stay
-    /// lenient without the closure (single-file probes) and fail
-    /// closed on it; a `LET` spelling with the same name names the
-    /// real error (never exportable) instead of an unknown-name miss.
+    /// Resolve one `$ALIAS::NAME` read to its `CONST` tag. Holder
+    /// classification and forward chasing live once in
+    /// [`native`](super::native) (`const_holder_files`,
+    /// `chase_const_forward`, `missing_const_hint`) over the shared
+    /// `ModuleGraphView`, so static and runtime cannot drift; this is
+    /// the static tag-read over that shared walk (runtime reads values
+    /// in `import::resolve_const_ref`). Only `EXPORT`ed `CONST`
+    /// bindings resolve. Unknown aliases stay lenient without the
+    /// closure (single-file probes) and fail closed on it; a `LET`
+    /// spelling with the same name names the real error (never
+    /// exportable) instead of an unknown-name miss.
     fn resolve_const_ref(
         &self,
         alias: &str,
@@ -5118,7 +5557,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         scope: &Scope,
     ) -> DiagnosticResult<TypeTag> {
         use super::native::{
-            ConstHolders, chase_const_forward, const_holder_files, missing_const_hint,
+            ConstWalkError, const_terminal_files, missing_const_hint, unified_const_tag,
         };
         let at = || step_pos(scope.line, scope.col, scope.idx);
         let qualified = oxdock_parser::qualify(alias, name);
@@ -5127,24 +5566,20 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             targets: &self.file_targets,
             lets: &self.module_lets,
         };
-        // Holders through the shared walk: the static twin and the
-        // runtime twin classify identically, so a read accepted here
-        // serves there. Block imports layer over the unit table here
-        // too, unwinding with their block.
+        // One shared walk (classify + chase live in `native`): block
+        // imports layer over the unit table here too, unwinding with
+        // their block.
         let effective = self.effective_alias_targets(env);
-        let files = match const_holder_files(&view, &effective, alias, name) {
-            ConstHolders::Found(files) => files,
-            ConstHolders::NoAlias => {
-                if self.strict_qualified {
-                    return Err(check_diag::check_const_no_alias_at(
-                        &at(),
-                        &qualified,
-                        alias,
-                    ));
-                }
-                return Ok(TypeTag::Any);
+        let walk = match const_terminal_files(&view, &effective, alias, name, &qualified) {
+            Ok(walk) => walk,
+            Err(ConstWalkError::NoAlias) => {
+                return Err(check_diag::check_const_no_alias_at(
+                    &at(),
+                    &qualified,
+                    alias,
+                ));
             }
-            ConstHolders::Ambiguous { alias, base, files } => {
+            Err(ConstWalkError::HolderAmbiguous { alias, base, files }) => {
                 return Err(check_diag::check_const_ambiguous_at(
                     &at(),
                     &alias,
@@ -5152,50 +5587,50 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     &files,
                 ));
             }
+            Err(ConstWalkError::Forward(diag)) => {
+                return Err(check_diag::check_ctx_wrap(&at(), &diag));
+            }
         };
-        // Tag lookup over exporting files, following qualified
-        // forwards to the defining files first so the tag and the LET
-        // check read terminal bindings, never forwards. Disjoint
-        // terminals union like disjoint holders: same tags read, and
-        // differing tags fall back to `ANY` since only the live branch
-        // initializes.
+        // Tag read over the shared terminals: terminal bindings, never
+        // forwards. Same tags read; differing tags fail ambiguous
+        // through the shared rule, so platform branches must agree.
         let mut tags: Vec<TypeTag> = Vec::new();
-        for file in &files {
-            let terminals = chase_const_forward(&view, file, name, &qualified)
-                .map_err(|diag| check_diag::check_ctx_wrap(&at(), &diag))?;
-            for terminal in &terminals {
-                let Some(binding) = self
-                    .module_lets
-                    .get(terminal)
-                    .and_then(|lets| lets.iter().find(|entry| entry.name == name))
-                else {
-                    continue;
-                };
-                if !binding.is_const {
-                    return Err(check_diag::check_const_is_let_at(&at(), &qualified));
+        for terminal in &walk.terminals {
+            let Some(binding) = self
+                .module_lets
+                .get(terminal)
+                .and_then(|lets| lets.iter().find(|entry| entry.name == name))
+            else {
+                continue;
+            };
+            if !binding.is_const {
+                return Err(check_diag::check_const_is_let_at(&at(), &qualified));
+            }
+            tags.push(binding.tag.clone());
+        }
+        if tags.is_empty() {
+            let hint = missing_const_hint(&view, &effective, alias, name);
+            match hint {
+                Some(hint) => {
+                    return Err(check_diag::check_const_hinted_at(&at(), &qualified, &hint));
                 }
-                tags.push(binding.tag.clone());
-            }
-        }
-        if tags.len() > 1 {
-            let first = tags[0].clone();
-            if !tags.iter().all(|tag| tags_equal(&first, tag)) {
-                return Ok(TypeTag::Any);
-            }
-        }
-        match tags.into_iter().next() {
-            Some(tag) => Ok(tag),
-            None => {
-                let hint = missing_const_hint(&view, &effective, alias, name);
-                match hint {
-                    Some(hint) => Err(check_diag::check_const_hinted_at(&at(), &qualified, &hint)),
-                    None => Err(check_diag::check_const_no_alias_at(
+                None => {
+                    return Err(check_diag::check_const_no_alias_at(
                         &at(),
                         &qualified,
                         alias,
-                    )),
+                    ));
                 }
             }
+        }
+        match unified_const_tag(tags, walk.holders) {
+            Ok(tag) => Ok(tag),
+            Err(files) => Err(check_diag::check_const_ambiguous_at(
+                &at(),
+                alias,
+                name,
+                &files,
+            )),
         }
     }
 
@@ -5429,13 +5864,15 @@ fn ordering_pair(left: StaticTy, right: StaticTy, at: Option<&str>) -> Diagnosti
 }
 
 impl<'a, P: ProcessManager> Checker<'a, P> {
-    /// Infer a list literal's shape: homogeneous non-empty lists lock
-    /// their element tag through the interned spelling (shared with
-    /// declarations, so identical shapes unify). Uniformly maplike or
-    /// listlike elements join to the unknown shape (`LIST<MAP<ANY>>`,
-    /// `LIST<LIST<ANY>>`); anything else stays bare `LIST` for the
-    /// runtime walk to decide. Never fails: shapes that cannot be
-    /// spelled fall back instead of erroring.
+    /// Infer a list literal's shape directly as tags, never via a
+    /// spelling round-trip. Homogeneous lists lock their element tag;
+    /// heterogeneous maplike or listlike elements join as a union over
+    /// deduplicated shapes (order-free structural deduplication), so
+    /// every element keeps its shape for the shape walker; lists
+    /// containing `Any` defer (`ListOf(Map)`, `ListOf(ListOf(Any))`);
+    /// anything else stays bare `LIST`. Direct construction preserves
+    /// empty records (`{}`) that have no parsable spelling, so `[{}]`
+    /// never degrades to bare `LIST`.
     fn infer_list_literal(
         &mut self,
         items: &[Expr],
@@ -5455,39 +5892,49 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             return Ok(StaticTy::Ty(TypeTag::List));
         };
         if matches!(first, TypeTag::Any) || !tags.iter().all(|tag| tags_equal(first, tag)) {
-            let join = if tags.iter().all(is_maplike) {
-                Some(format!(
-                    "{LIST_TYPE_NAME}<{MAP_TYPE_NAME}<{ANY_TYPE_NAME}>>"
-                ))
-            } else if tags.iter().all(is_listlike) {
-                Some(format!(
-                    "{LIST_TYPE_NAME}<{LIST_TYPE_NAME}<{ANY_TYPE_NAME}>>"
-                ))
-            } else {
-                None
-            };
-            let Some(spelling) = join else {
-                return Ok(StaticTy::Ty(TypeTag::List));
-            };
-            return Ok(self
-                .exec
-                .resolve_tag(&spelling)
-                .map(StaticTy::Ty)
-                .unwrap_or(StaticTy::Ty(TypeTag::List)));
+            if tags.iter().all(is_maplike) || tags.iter().all(is_listlike) {
+                // Preserve every element shape: deduplicate order-free
+                // (nested reordered records collapse to one), then join
+                // distinct shapes as a union. The walker admits each arm
+                // in turn, so bad elements still fail while good unions
+                // pass. `Any` elements erase to the deferring shape so
+                // unknown values keep runtime checking.
+                if tags.iter().any(|tag| matches!(tag, TypeTag::Any)) {
+                    if tags.iter().all(is_maplike) {
+                        return Ok(StaticTy::Ty(TypeTag::ListOf(std::sync::Arc::new(
+                            TypeTag::Map,
+                        ))));
+                    }
+                    return Ok(StaticTy::Ty(TypeTag::ListOf(std::sync::Arc::new(
+                        TypeTag::ListOf(std::sync::Arc::new(TypeTag::Any)),
+                    ))));
+                }
+                let mut distinct: Vec<TypeTag> = Vec::new();
+                for tag in tags.iter() {
+                    if !distinct.iter().any(|kept| structural_tags_equal(kept, tag)) {
+                        distinct.push(tag.clone());
+                    }
+                }
+                let joined = if distinct.len() == 1 {
+                    distinct.into_iter().next().expect("nonempty checked")
+                } else {
+                    TypeTag::union(distinct)
+                };
+                return Ok(StaticTy::Ty(TypeTag::ListOf(std::sync::Arc::new(joined))));
+            }
+            return Ok(StaticTy::Ty(TypeTag::List));
         }
-        let spelling = format!("{LIST_TYPE_NAME}<{}>", render_structural(first));
-        Ok(self
-            .exec
-            .resolve_tag(&spelling)
-            .map(StaticTy::Ty)
-            .unwrap_or(StaticTy::Ty(TypeTag::List)))
+        Ok(StaticTy::Ty(TypeTag::ListOf(std::sync::Arc::new(
+            first.clone(),
+        ))))
     }
 
-    /// Infer a map literal's shape through its canonical spelling, so
-    /// conforming literals share the interned entry that declarations
-    /// resolve to. Source order is significant (spellings canonicalize
-    /// without reordering): matching declaration order unifies, anything
-    /// else falls back to bare shape handling downstream. Never fails.
+    /// Infer a map literal's shape directly as a record tag, never
+    /// via a spelling round-trip. Direct construction preserves
+    /// nested empty records (`{a: {}}`) that have no parsable
+    /// spelling, so outer containers never degrade to bare `MAP`.
+    /// Duplicate keys mirror runtime `BTreeMap` insert (last-wins):
+    /// every value evaluates in order, the last type wins.
     fn infer_map_literal(
         &mut self,
         entries: &[(String, Expr)],
@@ -5496,22 +5943,33 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         idx: usize,
         depth: usize,
     ) -> DiagnosticResult<StaticTy> {
-        let mut parts = Vec::with_capacity(entries.len());
+        if entries.is_empty() {
+            // Empty literal is a known-empty shape, not an unknown
+            // map: an empty record satisfies optional-only records and
+            // map payloads vacuously, while required fields still fail
+            // missing. Bare `MAP` would reject every record (#340).
+            return Ok(StaticTy::Ty(TypeTag::Record(Vec::new().into())));
+        }
+        let mut fields: Vec<oxdock_parser::Field> = Vec::with_capacity(entries.len());
         for (key, value) in entries {
-            match self.infer_expr(value, env, scope, idx, depth + 1)? {
-                StaticTy::Ty(tag) => parts.push(format!("{key}: {}", render_structural(&tag))),
+            let tag = match self.infer_expr(value, env, scope, idx, depth + 1)? {
+                StaticTy::Ty(tag) => tag,
                 StaticTy::Void => return Ok(StaticTy::Ty(TypeTag::Map)),
+            };
+            if let Some(pos) = fields.iter().position(|f| f.name == *key) {
+                fields[pos].ty = tag;
+            } else {
+                fields.push(oxdock_parser::Field {
+                    name: key.clone(),
+                    ty: tag,
+                    docs: "",
+                    optional: false,
+                    default: None,
+                    alias: None,
+                });
             }
         }
-        if parts.is_empty() {
-            return Ok(StaticTy::Ty(TypeTag::Map));
-        }
-        let spelling = format!("{MAP_TYPE_NAME}<{}>", parts.join(", "));
-        Ok(self
-            .exec
-            .resolve_tag(&spelling)
-            .map(StaticTy::Ty)
-            .unwrap_or(StaticTy::Ty(TypeTag::Map)))
+        Ok(StaticTy::Ty(TypeTag::Record(fields.into())))
     }
 
     /// Infer an expression's static type, running nested checks
@@ -5761,6 +6219,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
 mod tests {
     use super::*;
     use oxdock_parser::Guard;
+    use oxdock_parser::render_structural;
     use oxdock_process::MockProcessManager;
 
     fn static_bool(value: &str) -> GuardExpr {
@@ -5810,6 +6269,43 @@ mod tests {
             &unify(TypeTag::Any, TypeTag::Map, "t").expect("widen"),
             &TypeTag::Any
         ));
+        assert!(unify(TypeTag::Int, TypeTag::String, "t").is_err());
+    }
+
+    #[test]
+    fn unify_keeps_enclosing_union_for_subsets() {
+        // SEV-2: a member (or sub-union) joining its own union yields
+        // the enclosing union instead of failing or degrading to Any.
+        let union = TypeTag::union(vec![TypeTag::Int, TypeTag::String]);
+        assert!(tags_equal(
+            &unify(union.clone(), TypeTag::Int, "t").expect("member into union"),
+            &union
+        ));
+        assert!(tags_equal(
+            &unify(TypeTag::String, union.clone(), "t").expect("member into union"),
+            &union
+        ));
+        let wider = TypeTag::union(vec![TypeTag::Int, TypeTag::Float, TypeTag::String]);
+        let narrower = TypeTag::union(vec![TypeTag::Int, TypeTag::String]);
+        assert!(tags_equal(
+            &unify(wider.clone(), narrower.clone(), "t").expect("sub-union"),
+            &wider
+        ));
+        assert!(tags_equal(
+            &unify(narrower.clone(), wider.clone(), "t").expect("sub-union"),
+            &wider
+        ));
+        // Identical unions unify exactly.
+        assert!(tags_equal(
+            &unify(union.clone(), union.clone(), "t").expect("same union"),
+            &union
+        ));
+        // Disjoint and partially overlapping joins still fail loudly:
+        // no silent widening, no Any degradation.
+        assert!(unify(union.clone(), TypeTag::Bool, "t").is_err());
+        assert!(unify(TypeTag::Bool, union.clone(), "t").is_err());
+        let partial = TypeTag::union(vec![TypeTag::String, TypeTag::Bool]);
+        assert!(unify(union.clone(), partial.clone(), "t").is_err());
         assert!(unify(TypeTag::Int, TypeTag::String, "t").is_err());
     }
 
@@ -6116,6 +6612,84 @@ mod tests {
     }
 
     #[test]
+    fn structural_tags_equal_is_recursively_order_free() {
+        use std::sync::Arc;
+        let rec = |fields: Vec<(&str, TypeTag)>| {
+            TypeTag::Record(
+                fields
+                    .into_iter()
+                    .map(|(name, ty)| oxdock_parser::Field {
+                        name: name.to_string(),
+                        ty,
+                        docs: "",
+                        optional: false,
+                        default: None,
+                        alias: None,
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+            )
+        };
+        let inner_ab = rec(vec![("a", TypeTag::Int), ("b", TypeTag::Int)]);
+        let inner_ba = rec(vec![("b", TypeTag::Int), ("a", TypeTag::Int)]);
+        assert!(!tags_equal(&inner_ab, &inner_ba));
+        assert!(structural_tags_equal(&inner_ab, &inner_ba));
+        let outer_ab = rec(vec![("nested", inner_ab.clone())]);
+        let outer_ba = rec(vec![("nested", inner_ba.clone())]);
+        assert!(structural_tags_equal(&outer_ab, &outer_ba));
+        let list_ab = TypeTag::ListOf(Arc::new(inner_ab.clone()));
+        let list_ba = TypeTag::ListOf(Arc::new(inner_ba.clone()));
+        assert!(structural_tags_equal(&list_ab, &list_ba));
+        let map_ab = TypeTag::MapOf(Arc::new(inner_ab.clone()));
+        let map_ba = TypeTag::MapOf(Arc::new(inner_ba.clone()));
+        assert!(structural_tags_equal(&map_ab, &map_ba));
+        let union_ab = TypeTag::union(vec![TypeTag::Int, TypeTag::String]);
+        let union_ba = TypeTag::union(vec![TypeTag::String, TypeTag::Int]);
+        assert!(structural_tags_equal(&union_ab, &union_ba));
+        assert!(!structural_tags_equal(
+            &inner_ab,
+            &rec(vec![("a", TypeTag::Int)])
+        ));
+    }
+
+    #[test]
+    fn bare_map_union_preserves_bad_record() {
+        // (Record, Map) union preservation directly: bare MAP cannot be
+        // declared (the declaration gate rejects it), so no script-level
+        // FUNC param can carry it; exercise check_exact with synthetic
+        // tags. A bad record sibling is never erased by the deferring
+        // Map arm, while a good record sibling still defers cleanly.
+        use oxdock_fs::MockFs;
+        use oxdock_process::MockProcessManager;
+        let fs = MockFs::new();
+        let state: ExecState<MockProcessManager> =
+            crate::exec::new_state(Box::new(fs), crate::exec::ExecIo::new()).expect("state");
+        let mut checker = Checker::new(&state);
+        let field = |name: &str, ty: TypeTag| oxdock_parser::Field {
+            name: name.to_string(),
+            ty,
+            docs: "",
+            optional: false,
+            default: None,
+            alias: None,
+        };
+        let target = TypeTag::Record(vec![field("req", TypeTag::Int)].into());
+        let bad = TypeTag::Record(vec![field("req", TypeTag::String)].into());
+        let good = TypeTag::Record(vec![field("req", TypeTag::Int)].into());
+        assert!(checker.check_exact(&target, &TypeTag::Map, "ctx").is_ok());
+        assert!(
+            checker
+                .check_exact(&target, &TypeTag::union(vec![bad, TypeTag::Map]), "ctx")
+                .is_err()
+        );
+        assert!(
+            checker
+                .check_exact(&target, &TypeTag::union(vec![good, TypeTag::Map]), "ctx")
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn check_exact_handles_mirror_compatible() {
         // The element gate agrees with the canonical relation:
         // shaped satisfies bare unless VOID; bare satisfies only
@@ -6124,17 +6698,49 @@ mod tests {
         // ANY passes), exactly like LIST<ANY> vs LIST<STRING> — the
         // strict top-down checker (is_compatible) has no such
         // deferral by design.
+        use oxdock_fs::MockFs;
+        let fs = MockFs::new();
+        let state: ExecState<MockProcessManager> =
+            crate::exec::new_state(Box::new(fs), crate::exec::ExecIo::new()).expect("state");
+        let mut checker = Checker::new(&state);
         use std::sync::Arc;
-        type C = Checker<'static, MockProcessManager>;
         let string_handle = || TypeTag::HandleOf(Arc::new(TypeTag::String));
         let void_handle = || TypeTag::HandleOf(Arc::new(TypeTag::Void));
         let any_handle = || TypeTag::HandleOf(Arc::new(TypeTag::Any));
-        assert!(C::check_exact(&TypeTag::Handle, &string_handle(), "t").is_ok());
-        assert!(C::check_exact(&TypeTag::Handle, &void_handle(), "t").is_err());
-        assert!(C::check_exact(&string_handle(), &string_handle(), "t").is_ok());
-        assert!(C::check_exact(&string_handle(), &any_handle(), "t").is_ok());
-        assert!(C::check_exact(&any_handle(), &TypeTag::Handle, "t").is_ok());
-        assert!(C::check_exact(&string_handle(), &TypeTag::Handle, "t").is_err());
-        assert!(C::check_exact(&void_handle(), &TypeTag::Handle, "t").is_err());
+        assert!(
+            checker
+                .check_exact(&TypeTag::Handle, &string_handle(), "ctx")
+                .is_ok()
+        );
+        assert!(
+            checker
+                .check_exact(&TypeTag::Handle, &void_handle(), "ctx")
+                .is_err()
+        );
+        assert!(
+            checker
+                .check_exact(&string_handle(), &string_handle(), "ctx")
+                .is_ok()
+        );
+        assert!(
+            checker
+                .check_exact(&string_handle(), &any_handle(), "ctx")
+                .is_ok()
+        );
+        assert!(
+            checker
+                .check_exact(&any_handle(), &TypeTag::Handle, "ctx")
+                .is_ok()
+        );
+        assert!(
+            checker
+                .check_exact(&string_handle(), &TypeTag::Handle, "ctx")
+                .is_err()
+        );
+        assert!(
+            checker
+                .check_exact(&void_handle(), &TypeTag::Handle, "ctx")
+                .is_err()
+        );
     }
 }
