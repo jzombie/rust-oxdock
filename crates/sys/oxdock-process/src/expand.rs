@@ -455,6 +455,9 @@ fn lookup(
             return Err(expand_diag::invalid_placeholder_format(key));
         }
         PlaceholderKey::ConstRef { .. } | PlaceholderKey::KeyPath { .. } => {}
+        PlaceholderKey::Invalid(_) => {
+            return Err(expand_diag::invalid_placeholder_format(key));
+        }
         PlaceholderKey::Var(name) | PlaceholderKey::Bare(name) => {
             if !name.is_empty()
                 && name
@@ -1735,6 +1738,20 @@ mod tests {
                 left, right,
                 "quote style must not matter: {double} vs {single}"
             );
+        }
+    }
+
+    #[test]
+    fn malformed_qualified_placeholders_fail_closed() {
+        // `PlaceholderKey::Invalid` never resolves and never falls
+        // through silently: every malformed `$ALIAS::NAME` tail fails
+        // with the invalid-format diagnostic, mirroring the `Dollar`
+        // arm above.
+        for bad in ["{{ $LIB::M. }}", "{{ $LIB::M.bad-seg }}", "{{ $LIB:: }}"] {
+            let expander = StreamingExpand::new(&[], &HashMap::new());
+            let err = expander.expand_string(bad).expect_err("must fail");
+            assert_eq!(err.key(), "proc.expand.invalid_placeholder_format", "{bad}");
+            assert!(err.to_string().contains("invalid placeholder format"), "{err}");
         }
     }
 

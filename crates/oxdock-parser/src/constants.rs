@@ -25,6 +25,25 @@ pub const VAR_SIGIL_CHAR: char = '$';
 /// The sigil is one ASCII char: the `&str` and `char` views agree.
 const _: () = assert!(VAR_SIGIL.len() == 1 && VAR_SIGIL.as_bytes()[0] == VAR_SIGIL_CHAR as u8);
 
+/// Key-path separator (`.key`, `.0`): the dot between a binding and
+/// its projection segments, and between segments. Single owner for
+/// the spelling, so token loops, template splits, renderers, and
+/// diagnostics never restate it. Numeric fraction dots are a
+/// different rule (see the numeric-literal lexer) and never use this.
+pub const KEY_PATH_SEPARATOR: &str = ".";
+
+/// [`KEY_PATH_SEPARATOR`] as a `char`: the pattern form for tokenizer
+/// output (`TokKind::Punct`) and `char` push/split sites. Always
+/// identical to [`KEY_PATH_SEPARATOR`]; the assertion below locks the
+/// two together so the spelling still lives exactly once.
+pub const KEY_PATH_SEPARATOR_CHAR: char = '.';
+
+/// The separator is one ASCII char: the `&str` and `char` views agree.
+const _: () = assert!(
+    KEY_PATH_SEPARATOR.len() == 1
+        && KEY_PATH_SEPARATOR.as_bytes()[0] == KEY_PATH_SEPARATOR_CHAR as u8
+);
+
 /// Module holding the compiled-in builtins.
 pub const STD_MODULE_NAME: &str = "STD";
 

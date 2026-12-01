@@ -1500,6 +1500,11 @@ fails with the same message as a top-level write.
 bindings never cross the module boundary. Importers read
 the value as `$ALIAS::NAME` (see IMPORT).
 
+Qualified reads project like bare reads: `$ALIAS::NAME.key`,
+numeric indices, and chains traverse the exported value in
+every position bare key paths work. Projections stay frozen
+like the copied value, and dangling dots fail at parse time.
+
 
 **Examples:**
 

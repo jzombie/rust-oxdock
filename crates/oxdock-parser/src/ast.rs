@@ -16,7 +16,8 @@ use crate::constants::{
     KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE, KEYWORD_RETURN, KEYWORD_RUN,
     KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP, KEYWORD_SWITCH, KEYWORD_SYMLINK, KEYWORD_TIMEOUT,
     KEYWORD_TYPE, KEYWORD_UNARCHIVE, KEYWORD_WHILE, KEYWORD_WITH_IO, KEYWORD_WORKDIR,
-    KEYWORD_WORKSPACE, KEYWORD_WRITE, VAR_SIGIL, sigil_qualified,
+    KEYWORD_WORKSPACE, KEYWORD_WRITE, KEY_PATH_SEPARATOR, KEY_PATH_SEPARATOR_CHAR, VAR_SIGIL,
+    sigil_qualified,
 };
 
 /// One module's function surface for parse-time call resolution: the base
@@ -647,7 +648,11 @@ pub enum ArithOp {
 pub enum MathOp {
     PushConst(Value),
     Load { name: String },
-    LoadConstRef { alias: String, name: String },
+    LoadConstRef {
+        alias: String,
+        name: String,
+        keys: Vec<String>,
+    },
     LoadEnv(String),
     LoadKeyPath { base: String, keys: Vec<String> },
     Call { name: String, arity: usize },
@@ -681,14 +686,16 @@ pub enum Expr {
     Var {
         name: String,
     },
-    /// Qualified immutable read (`$ALIAS::NAME`): a `CONST` exported by
-    /// the module imported under `ALIAS`. Evaluation resolves through
-    /// the active unit's alias targets and fails closed on unknown
-    /// aliases, non-exported names, and `LET` bindings (never
-    /// exportable).
+    /// Qualified immutable read (`$ALIAS::NAME` with optional `.key`
+    /// projection): a `CONST` exported by the module imported under
+    /// `ALIAS`. Evaluation resolves through the active unit's alias
+    /// targets and fails closed on unknown aliases, non-exported
+    /// names, and `LET` bindings (never exportable). Non-empty `keys`
+    /// traverse the resolved value exactly like `$base.key`.
     ConstRef {
         alias: String,
         name: String,
+        keys: Vec<String>,
     },
     /// Environment read (`env:KEY`): resolves against the script
     /// environment at evaluation time.
@@ -1335,14 +1342,18 @@ impl fmt::Display for Expr {
             Expr::Var { name } => {
                 write!(f, "{VAR_SIGIL}{}", name)
             }
-            Expr::ConstRef { alias, name } => {
-                write!(f, "{}", sigil_qualified(alias, name))
+            Expr::ConstRef { alias, name, keys } => {
+                write!(f, "{}", sigil_qualified(alias, name))?;
+                for key in keys {
+                    write!(f, "{KEY_PATH_SEPARATOR}{key}")?;
+                }
+                Ok(())
             }
             Expr::Env(key) => write!(f, "env:{}", key),
             Expr::KeyPath { base, keys } => {
                 write!(f, "{VAR_SIGIL}{}", base)?;
                 for key in keys {
-                    write!(f, ".{}", key)?;
+                    write!(f, "{KEY_PATH_SEPARATOR}{key}")?;
                 }
                 Ok(())
             }
@@ -1459,12 +1470,19 @@ fn format_compiled_math(ops: &[MathOp]) -> String {
             MathOp::Load { name } => {
                 stack.push(format!("{VAR_SIGIL}{}", name));
             }
-            MathOp::LoadConstRef { alias, name } => stack.push(sigil_qualified(alias, name)),
+            MathOp::LoadConstRef { alias, name, keys } => {
+                let mut s = sigil_qualified(alias, name);
+                for key in keys {
+                    s.push(KEY_PATH_SEPARATOR_CHAR);
+                    s.push_str(key);
+                }
+                stack.push(s)
+            }
             MathOp::LoadEnv(key) => stack.push(format!("env:{}", key)),
             MathOp::LoadKeyPath { base, keys } => {
                 let mut s = format!("{VAR_SIGIL}{}", base);
                 for key in keys {
-                    s.push('.');
+                    s.push(KEY_PATH_SEPARATOR_CHAR);
                     s.push_str(key);
                 }
                 stack.push(s);

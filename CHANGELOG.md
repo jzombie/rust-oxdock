@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [0.49.0-alpha] - 2026-12-01
+
+### Added
+
+- Key-path projections on `$ALIAS::NAME` reads (#328): `$LIB::MAP.key`, `$LIB::LIST.0`, and chained paths work everywhere bare key paths do (LET values, call args, math, `FOR ... IN` sources, and `{{ }}` templates including placeholder call args). Reads traverse the resolved `CONST` through the shared descend/traverse owners, so static and runtime agree on missing keys with exact diagnostics; projections stay frozen like the copy-first path. Dangling dots fail closed at parse time naming the valid prefix, and malformed template tails fail in the static gate. A file's own named `TYPE` serves its own top-level `CONST` through the defining unit's tables, and nested qualified refs inside template call-arg map/list literals resolve through the `CONST` store on both sides (map entries split on a single `:` so `::` values stay whole).
+
+### Fixed
+
+- File-own named types failed as unknown in the defining file: import-site collection seeded module lets under `entry` instead of the owning unit (#328 follow-up). Unit attribution now uses the owning file key, so `TYPE LIMITS` + `CONST $C: LIMITS` in one lib validates and runs.
+- Nested `$ALIAS::NAME.key` inside `{{ FUNC(...) }}` map/list literals diverged: static inferred through the `CONST`-aware template-arg owner while runtime delegated to the override crate with no `CONST` store (`call_arg_invalid`), and `split_map_entry` split `::` (`map_entry_invalid`). Runtime recurses `CONST`-aware in `core` mirroring `infer_template_map`/`infer_template_list`, sharing one depth budget; the map-entry split is the single owner both phases share.
+
+### Changed
+
+- Scripts are affected: `$ALIAS::NAME.key` no longer fails with the copy-to-a-local hint (#328). The `dsl.check.placeholder_keypath`, `dsl.eval.const_arg_keypath`, and `dsl.eval.template_keypath` diagnostics are removed; `Expr::ConstRef` and `MathOp::LoadConstRef` carry the trailing `keys`. Malformed `$ALIAS::NAME` shapes (dangling dots, empty segments, stray `::`) fail deterministically as `dsl.check.invalid_placeholder_key` / `dsl.eval.template_invalid_key` in templates and `dsl.check.invalid_placeholder_arg` in call args, never as bare `$` paths; `KEY_PATH_SEPARATOR` is the single owner for the dot spelling.
+
 ## [0.48.0-alpha] - 2026-12-01
 
 ### Added

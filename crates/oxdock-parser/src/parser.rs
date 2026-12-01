@@ -99,7 +99,7 @@ use crate::constants::{
     KEYWORD_FROM, KEYWORD_FUNC, KEYWORD_IF, KEYWORD_IMPORT, KEYWORD_IN, KEYWORD_INHERIT_ENV,
     KEYWORD_INSPECT, KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_REMOTE, KEYWORD_RETURN, KEYWORD_RUN,
     KEYWORD_SWITCH, KEYWORD_TIMEOUT, KEYWORD_TYPE, KEYWORD_WHILE, KEYWORD_WITH_IO,
-    MODULE_SEPARATOR, VAR_SIGIL_CHAR, qualify, sigil_qualified, sigil_var,
+    KEY_PATH_SEPARATOR_CHAR, MODULE_SEPARATOR, VAR_SIGIL_CHAR, qualify, sigil_qualified, sigil_var,
 };
 use crate::diagnostics as dsl_diag;
 use crate::error::{ParseError, ParseErrorKind, ParseResult, SpanContext};
@@ -1356,55 +1356,30 @@ fn try_lone_value_expr(
             }
             _ => return Ok(None),
         };
-        // Qualified immutable read (`$ALIAS::NAME`). Key paths
-        // never ride qualified names: copy to a local first.
+        // Qualified immutable read (`$ALIAS::NAME[.key]`): key paths
+        // traverse the resolved CONST exactly like `$base.key`. Any
+        // trailing text after the full path fails closed: there is no
+        // grammar where trailing tokens fall back to word parsing.
         if let Some(name) = match_joint_qualified(cur.toks, cur.pos) {
-            if cur.toks.get(cur.pos + 3).is_some() {
-                if matches!(
-                    cur.toks.get(cur.pos + 3).map(|t| &t.kind),
-                    Some(TokKind::Punct('.'))
-                ) && cur.toks.get(cur.pos + 3).is_some_and(|t| t.joint)
-                {
-                    return Err(TokenError {
-                        diagnostic: None,
-                        hint: None,
-                        stmt,
-                        msg: crate::template::qualified_keypath_error(),
-                        line: 0,
-                        col: 0,
-                        kind: None,
-                    });
+            cur.pos += 3;
+            let root = sigil_qualified(&base, &name);
+            let keys = parse_joint_key_segments(&mut cur, &root)?;
+            if cur.pos != region.len() {
+                let mut display = root;
+                for key in &keys {
+                    display.push(KEY_PATH_SEPARATOR_CHAR);
+                    display.push_str(key);
                 }
-                return Err(TokenError {
-                    diagnostic: None,
-                    hint: None,
-                    stmt,
-                    msg: format!("unexpected text after {}", sigil_qualified(&base, &name)),
-                    line: 0,
-                    col: 0,
-                    kind: None,
-                });
+                return Err(cur.err(format!("unexpected text after {display}")));
             }
-            return Ok(Some(Arg::Expr(Expr::ConstRef { alias: base, name })));
+            return Ok(Some(Arg::Expr(Expr::ConstRef {
+                alias: base,
+                name,
+                keys,
+            })));
         }
-        let mut keys = Vec::new();
-        loop {
-            let dot = matches!(
-                cur.toks.get(cur.pos).map(|t| &t.kind),
-                Some(TokKind::Punct('.'))
-            ) && cur.toks.get(cur.pos).is_some_and(|t| t.joint);
-            let seg = cur.toks.get(cur.pos + 1);
-            let seg_ok = dot
-                && matches!(seg.map(|t| &t.kind), Some(TokKind::Word(w)) if is_key_segment(w))
-                && seg.is_some_and(|t| t.joint);
-            if !seg_ok {
-                break;
-            }
-            if let Some(TokKind::Word(w)) = seg.map(|t| &t.kind) {
-                keys.push(w.clone());
-            }
-            cur.pos += 2;
-        }
+        let root = sigil_var(&base);
+        let keys = parse_joint_key_segments(&mut cur, &root)?;
         if cur.pos != region.len() {
             return Ok(None);
         }
@@ -6851,13 +6826,43 @@ fn match_joint_qualified(toks: &[Tok], pos: usize) -> Option<String> {
 }
 
 fn is_key_segment(w: &str) -> bool {
-    !w.is_empty()
-        && (w.chars().all(|c| c.is_ascii_digit())
-            || (w
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')))
+    crate::template::is_key_segment_str(w)
+}
+
+/// Single owner for gapless `.key` segment consumption after a `$`
+/// read (qualified `$ALIAS::NAME` or bare `$base`): advances `cur`
+/// past every joint `.segment` pair. A joint dot with no valid joint
+/// key segment after it fails closed instead of leaking the raw `.`
+/// into surrounding parsing. `root` names the consumed read for the
+/// error (the full `$ALIAS::NAME[.keys]` or `$base[.keys]` path built
+/// so far, extended with each consumed key).
+fn parse_joint_key_segments(cur: &mut Cursor, root: &str) -> Result<Vec<String>, TokenError> {
+    let mut keys: Vec<String> = Vec::new();
+    loop {
+        let dot = matches!(
+            cur.toks.get(cur.pos).map(|t| &t.kind),
+            Some(TokKind::Punct(KEY_PATH_SEPARATOR_CHAR))
+        ) && cur.toks.get(cur.pos).is_some_and(|t| t.joint);
+        if !dot {
+            break;
+        }
+        let seg = cur.toks.get(cur.pos + 1);
+        let seg_ok = matches!(seg.map(|t| &t.kind), Some(TokKind::Word(w)) if is_key_segment(w))
+            && seg.is_some_and(|t| t.joint);
+        if !seg_ok {
+            let mut display = root.to_string();
+            for key in &keys {
+                display.push(KEY_PATH_SEPARATOR_CHAR);
+                display.push_str(key);
+            }
+            return Err(cur.err(format!("invalid key segment after {display}")));
+        }
+        if let Some(TokKind::Word(w)) = seg.map(|t| &t.kind) {
+            keys.push(w.clone());
+        }
+        cur.pos += 2;
+    }
+    Ok(keys)
 }
 
 fn is_env_key(w: &str) -> bool {
@@ -7025,38 +7030,20 @@ fn parse_expr_atom(cur: &mut Cursor, ctx: &ParseCtx) -> Result<Expr, TokenError>
                 }
                 _ => return Err(cur.err("`$` requires a variable name")),
             };
-            let mut keys = Vec::new();
-            // Qualified immutable read (`$ALIAS::NAME`). Key paths
-            // never ride qualified names: copy to a local first.
+            // Qualified immutable read (`$ALIAS::NAME[.key]`): key paths
+            // traverse the resolved CONST exactly like `$base.key`.
             if let Some(name) = match_joint_qualified(cur.toks, cur.pos) {
                 cur.pos += 3;
-                if matches!(
-                    cur.toks.get(cur.pos).map(|t| &t.kind),
-                    Some(TokKind::Punct('.'))
-                ) && cur.toks.get(cur.pos).is_some_and(|t| t.joint)
-                {
-                    return Err(cur.err(crate::template::qualified_keypath_error()));
-                }
-                return Ok(Expr::ConstRef { alias: base, name });
+                let root = sigil_qualified(&base, &name);
+                let keys = parse_joint_key_segments(&mut *cur, &root)?;
+                return Ok(Expr::ConstRef {
+                    alias: base,
+                    name,
+                    keys,
+                });
             }
-            loop {
-                // Key-path dots are gapless too (`~` without `gap`).
-                let dot = matches!(
-                    cur.toks.get(cur.pos).map(|t| &t.kind),
-                    Some(TokKind::Punct('.'))
-                ) && cur.toks.get(cur.pos).is_some_and(|t| t.joint);
-                let seg = cur.toks.get(cur.pos + 1);
-                let seg_ok = dot
-                    && matches!(seg.map(|t| &t.kind), Some(TokKind::Word(w)) if is_key_segment(w))
-                    && seg.is_some_and(|t| t.joint);
-                if !seg_ok {
-                    break;
-                }
-                if let Some(TokKind::Word(w)) = seg.map(|t| &t.kind) {
-                    keys.push(w.clone());
-                }
-                cur.pos += 2;
-            }
+            let root = sigil_var(&base);
+            let keys = parse_joint_key_segments(&mut *cur, &root)?;
             if keys.is_empty() {
                 Ok(Expr::Var { name: base })
             } else {
@@ -8163,12 +8150,15 @@ fn parse_set_body(
         // (e.g. `$M = MAP_SET($M, "a", 2)`).
         if matches!(
             cur.toks.get(cur.pos).map(|t| &t.kind),
-            Some(TokKind::Punct('.'))
+            Some(TokKind::Punct(KEY_PATH_SEPARATOR_CHAR))
         ) {
             let mut target = sigil_var(&var);
             let mut p = cur.pos;
             loop {
-                let dot = matches!(cur.toks.get(p).map(|t| &t.kind), Some(TokKind::Punct('.')));
+                let dot = matches!(
+                    cur.toks.get(p).map(|t| &t.kind),
+                    Some(TokKind::Punct(KEY_PATH_SEPARATOR_CHAR))
+                );
                 let word = match cur.toks.get(p + 1).map(|t| &t.kind) {
                     Some(TokKind::Word(w)) if is_key_segment(w) => w.clone(),
                     _ => break,
@@ -8176,7 +8166,7 @@ fn parse_set_body(
                 if !dot {
                     break;
                 }
-                target.push('.');
+                target.push(KEY_PATH_SEPARATOR_CHAR);
                 target.push_str(&word);
                 p += 2;
             }
@@ -11280,6 +11270,58 @@ mod tests {
             matches!(&steps[0].kind, crate::StepKind::FuncDef { name, .. } if name == "CALLER"),
             "first def kept, got: {:?}",
             steps[0].kind
+        );
+    }
+
+    #[test]
+    fn lone_qualified_value_rejects_trailing_text_and_bad_dots() {
+        // `try_lone_value_expr` is the lone-shape gate for unquoted
+        // command arguments: trailing text after a full
+        // `$ALIAS::NAME[.key...]` path fails closed with the whole
+        // path named, keys or not, and dangling dots fail naming the
+        // valid prefix. Both sides route through the shared
+        // `parse_joint_key_segments` helper, so no call site restates
+        // the loop.
+        use crate::ast::ModuleTable;
+        use std::collections::{HashMap, HashSet};
+        fn lower_fn(name: &str, args: Vec<Arg>) -> ParseResult<StepKind> {
+            test_lower_mock::lower(name, args)
+        }
+        let table = ModuleTable {
+            modules: HashMap::new(),
+        };
+        let reserved = HashSet::new();
+        let ctx = ParseCtx::empty(&lower_fn, &table, &reserved);
+        for (text, message) in [
+            ("$LIB::LIMITS::X", "unexpected text after $LIB::LIMITS"),
+            (
+                "$LIB::LIMITS.nested::X",
+                "unexpected text after $LIB::LIMITS.nested",
+            ),
+            ("$LIB::LIMITS.", "invalid key segment after $LIB::LIMITS"),
+            (
+                "$LIB::LIMITS.nested.",
+                "invalid key segment after $LIB::LIMITS.nested",
+            ),
+            ("$LIB::LIMITS..x", "invalid key segment after $LIB::LIMITS"),
+        ] {
+            let toks = crate::tok::lex_str(text).expect("must lex");
+            match try_lone_value_expr(&toks, 0, &ctx) {
+                Err(err) => assert!(
+                    err.msg.contains(message),
+                    "{text} must fail naming the path, got: {}",
+                    err.msg
+                ),
+                Ok(shape) => panic!("{text} must fail, got: {shape:?}"),
+            }
+        }
+        // Bare reads keep their fallthrough: trailing text that is not
+        // a joint key path misses the lone shape and renders raw
+        // downstream instead of failing here.
+        let toks = crate::tok::lex_str("$m/foo").expect("must lex");
+        assert!(
+            matches!(try_lone_value_expr(&toks, 0, &ctx), Ok(None)),
+            "bare trailing text must miss the lone shape"
         );
     }
 

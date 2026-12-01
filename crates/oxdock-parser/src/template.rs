@@ -16,7 +16,7 @@
 
 use oxdock_diagnostics::DiagnosticResult;
 
-use crate::constants::VAR_SIGIL_CHAR;
+use crate::constants::{KEY_PATH_SEPARATOR, VAR_SIGIL_CHAR};
 use crate::diagnostics as template_diag;
 
 /// One raw segment of template text: literal bytes, or one unescaped
@@ -537,14 +537,16 @@ pub enum PlaceholderKey<'a> {
     /// Empty key: every phase rejects it.
     Empty,
     /// `$` plus the raw rest: split through [`split_var_path`].
-    /// Never holds `ALIAS::NAME`: those classify as
-    /// [`PlaceholderKey::DollarQualified`].
+    /// Valid `ALIAS::NAME` shapes classify as
+    /// [`PlaceholderKey::DollarQualified`]; malformed qualified tails
+    /// (see [`is_malformed_dollar_qualified`]) classify as
+    /// [`PlaceholderKey::Invalid`], never here.
     Dollar(&'a str),
     /// `$ALIAS::NAME` with optional `.key` tail. Single owner for
     /// the split (see [`parse_dollar_qualified`]), so no call site
     /// restates [`crate::constants::split_qualified`].
-    /// The empty-tail shape resolves; a `.key` tail fails with
-    /// [`qualified_keypath_error`].
+    /// Both shapes resolve: the tail traverses the CONST value
+    /// exactly like `$base.key`.
     DollarQualified {
         alias: &'a str,
         name: &'a str,
@@ -567,6 +569,12 @@ pub enum PlaceholderKey<'a> {
     /// Bare identifier shape (`NAME`). Never resolves: phases reject
     /// it with [`bare_sigil_error`] (use `$NAME`).
     Var(&'a str),
+    /// Malformed `$ALIAS::NAME` shape (see
+    /// [`is_malformed_dollar_qualified`]). Never resolves and never
+    /// masquerades as [`PlaceholderKey::Dollar`]: phases reject it
+    /// with the invalid-placeholder-key diagnostic, exactly like
+    /// [`TemplateArg::Invalid`] does for call args.
+    Invalid(&'a str),
     /// Anything else, verbatim: script-var lookup, step-override
     /// lookup, or a hard error, per the caller's contract.
     Bare(&'a str),
@@ -600,14 +608,17 @@ pub fn parse_qualified_const(src: &str) -> Option<(&str, &str)> {
 /// and punctuation (`A.foo-bar`, `A.@#$`) never parse here, so
 /// static and runtime agree by construction.
 pub fn parse_bare_key_path(src: &str) -> Option<(&str, Vec<String>)> {
-    let (base, tail) = src.split_once('.')?;
+    let (base, tail) = src.split_once(KEY_PATH_SEPARATOR)?;
     if !is_bare_ident(base) {
         return None;
     }
     if tail.is_empty() {
         return None;
     }
-    let segs: Vec<String> = tail.split('.').map(|s| s.to_string()).collect();
+    let segs: Vec<String> = tail
+        .split(KEY_PATH_SEPARATOR)
+        .map(|s| s.to_string())
+        .collect();
     if segs.iter().any(|s| !is_bare_ident(s)) {
         return None;
     }
@@ -625,20 +636,25 @@ pub fn bare_sigil_error(src: &str) -> String {
     )
 }
 
-/// Error text for a key path on `$ALIAS::NAME`. Qualified reads
-/// never traverse: copy to a local binding first. Single owner for
-/// the wording, so every phase agrees word for word.
-pub fn qualified_keypath_error() -> String {
-    "key paths on $ALIAS::NAME are not supported; copy to a local with LET or CONST first"
-        .to_string()
+/// One `.key` segment spelling, shared with the token parser:
+/// digits-only indices (`0`) or `alpha/_`-start identifiers. Single
+/// owner for dot-tail validity, so `{{ }}` splits and token loops
+/// agree on every segment.
+pub fn is_key_segment_str(s: &str) -> bool {
+    !s.is_empty()
+        && (s.chars().all(|c| c.is_ascii_digit())
+            || (s.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')))
 }
 
 /// One `$ALIAS::NAME[.key...]` shape from post-`$` rest. Returns the
 /// alias, the name, and the dot tail (possibly empty). `None` means
-/// not that shape. Single owner for the `$`-qualified split (see
+/// not that shape (including malformed dot tails: trailing dots,
+/// empty segments, and invalid segment characters never produce
+/// entries here). Single owner for the `$`-qualified split (see
 /// [`crate::constants::split_qualified`]), so no call site restates it.
 pub fn parse_dollar_qualified(rest: &str) -> Option<(&str, &str, Vec<String>)> {
-    let (head, tail) = match rest.split_once('.') {
+    let (head, tail) = match rest.split_once(KEY_PATH_SEPARATOR) {
         Some((h, t)) => (h, Some(t)),
         None => (rest, None),
     };
@@ -647,14 +663,37 @@ pub fn parse_dollar_qualified(rest: &str) -> Option<(&str, &str, Vec<String>)> {
         return None;
     }
     let keys = match tail {
-        Some(t) => t.split('.').map(|s| s.to_string()).collect::<Vec<_>>(),
+        Some(t) => {
+            let segs: Vec<String> = t
+                .split(KEY_PATH_SEPARATOR)
+                .map(|s| s.to_string())
+                .collect();
+            if segs.iter().any(|s| !is_key_segment_str(s)) {
+                return None;
+            }
+            segs
+        }
         None => Vec::new(),
     };
     Some((alias, name, keys))
 }
 
+/// Whether post-`$` rest names a malformed `$ALIAS::NAME` shape: any
+/// string containing `::` that is not a valid qualified read (dangling
+/// qualifier, empty segments, invalid characters). No valid local
+/// `$` variable can ever contain `::`, so such shapes never resolve
+/// and never classify as bare `$` paths: callers reject them
+/// deterministically as invalid placeholder/call-arg key paths in
+/// both static check and eval. Single owner for the distinction, so
+/// classifiers never restate it.
+pub fn is_malformed_dollar_qualified(rest: &str) -> bool {
+    rest.contains(crate::constants::MODULE_SEPARATOR) && parse_dollar_qualified(rest).is_none()
+}
+
 /// Single owner for `$` shape split: qualified `$A::B[.k]` vs bare
-/// `$rest`. Both placeholder and arg classifiers route here, so a new
+/// `$rest`. Both placeholder and arg classifiers route here, then
+/// re-route malformed qualified tails (see
+/// [`is_malformed_dollar_qualified`]) to their invalid arms, so a new
 /// `$` shape lands once.
 pub enum DollarShape<'a> {
     Qualified {
@@ -685,7 +724,15 @@ pub fn classify_placeholder_key(key: &str) -> PlaceholderKey<'_> {
             DollarShape::Qualified { alias, name, keys } => {
                 return PlaceholderKey::DollarQualified { alias, name, keys };
             }
-            DollarShape::Bare(bare) => return PlaceholderKey::Dollar(bare),
+            // Malformed `$ALIAS::NAME` shapes never masquerade as bare
+            // `$` paths: reject them as invalid placeholders here,
+            // exactly like call args reject them as invalid args.
+            DollarShape::Bare(bare) => {
+                if is_malformed_dollar_qualified(bare) {
+                    return PlaceholderKey::Invalid(bare);
+                }
+                return PlaceholderKey::Dollar(bare);
+            }
         }
     }
     if let Some(rest) = key.strip_prefix("env:") {
@@ -713,7 +760,7 @@ pub fn classify_placeholder_key(key: &str) -> PlaceholderKey<'_> {
 /// runtime expansion. No validity judgment: callers decide what empty
 /// parts mean under their own contract.
 pub fn split_var_path(rest: &str) -> Vec<String> {
-    rest.split('.')
+    rest.split(KEY_PATH_SEPARATOR)
         .map(|part| part.trim().to_string())
         .collect()
 }
@@ -731,6 +778,7 @@ pub fn placeholder_vars(key: &str) -> Vec<TemplateVar> {
         PlaceholderKey::Empty => Vec::new(),
         PlaceholderKey::Dollar(rest) => parse_dollar_path(rest).into_iter().collect(),
         PlaceholderKey::DollarQualified { .. } => Vec::new(),
+        PlaceholderKey::Invalid(_) => Vec::new(),
         PlaceholderKey::Env(_) | PlaceholderKey::ScriptEnv(_) => Vec::new(),
         PlaceholderKey::Call(call) => {
             let mut out = Vec::new();
@@ -772,11 +820,12 @@ pub const MAX_TEMPLATE_ARG_DEPTH: usize = 16;
 /// result with its own types and errors.
 pub enum TemplateArg<'a> {
     /// `$` variable path: raw rest after `$` (validate with
-    /// [`parse_var_path`]). Never holds `ALIAS::NAME`: those classify
-    /// as [`TemplateArg::DollarQualified`].
+    /// [`parse_var_path`]). Never holds `ALIAS::NAME`: valid shapes
+    /// classify as [`TemplateArg::DollarQualified`], malformed ones
+    /// as [`TemplateArg::Invalid`].
     Dollar(&'a str),
-    /// `$ALIAS::NAME` with optional `.key` tail: the empty tail
-    /// resolves, a `.key` tail fails with [`qualified_keypath_error`].
+    /// `$ALIAS::NAME` with optional `.key` tail: both resolve, the
+    /// tail traversing the CONST value exactly like `$base.key`.
     /// Single owner for the split (see [`parse_dollar_qualified`]),
     /// so no call site restates [`crate::constants::split_qualified`].
     DollarQualified {
@@ -816,7 +865,15 @@ pub fn classify_template_arg(src: &str) -> TemplateArg<'_> {
             DollarShape::Qualified { alias, name, keys } => {
                 return TemplateArg::DollarQualified { alias, name, keys };
             }
-            DollarShape::Bare(bare) => return TemplateArg::Dollar(bare),
+            // Malformed `$ALIAS::NAME.` tails never masquerade as bare
+            // `$` paths: reject them as invalid args here, exactly like
+            // static check and eval do.
+            DollarShape::Bare(bare) => {
+                if is_malformed_dollar_qualified(bare) {
+                    return TemplateArg::Invalid(src);
+                }
+                return TemplateArg::Dollar(bare);
+            }
         }
     }
     if parse_string_literal(src).is_some() {
@@ -866,15 +923,53 @@ pub fn parse_scalar_literal(src: &str) -> Option<ScalarLit> {
     }
 }
 
-/// One `{key: value}` entry's key and value sources, split once on a
-/// top-level `:`. `None` when the entry is not exactly one pair.
+/// Top-level single-`:` separator indices in one atom scan. A `::`
+/// qualified separator never counts: an index fires only when neither
+/// neighbor is a `:` at depth zero. Single owner for colon logic;
+/// [`split_map_entry`] pulls the first index and rejects a second,
+/// so no call site restates the depth or `::` rule.
+fn single_colon_indices(atoms: &[Atom<'_>]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut depth: usize = 0;
+    let mut i = 0;
+    while i < atoms.len() {
+        match atoms[i].kind {
+            AtomKind::Open => depth += 1,
+            AtomKind::Close => depth = depth.saturating_sub(1),
+            AtomKind::Sep(':') if depth == 0 => {
+                let prev_double = i > 0 && matches!(atoms[i - 1].kind, AtomKind::Sep(':'));
+                let next_double =
+                    atoms.get(i + 1).is_some_and(|a| matches!(a.kind, AtomKind::Sep(':')));
+                if !prev_double && !next_double {
+                    out.push(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// One `{key: value}` entry's key and value sources, split once on
+/// the first top-level single `:`. A `::` qualified separator never
+/// splits: `$LIB::NAME` values stay whole, so nested qualified refs
+/// survive map literals in both static inference and runtime
+/// resolution. `None` when the entry is not exactly one pair.
 pub fn split_map_entry(entry: &str) -> Option<(String, String)> {
-    let mut parts = split_top_level(entry, ':');
-    if parts.len() != 2 {
+    let atoms = scan_atoms(entry);
+    let indices = single_colon_indices(&atoms);
+    if indices.len() != 1 {
         return None;
     }
-    let value = parts.pop().expect("split_map_entry checked len");
-    let key = parts.pop().expect("split_map_entry checked len");
+    let i = indices[0];
+    let key: String = atoms[..i].iter().map(|a| a.text).collect();
+    let value: String = atoms[i + 1..].iter().map(|a| a.text).collect();
+    let key = key.trim().to_string();
+    let value = value.trim().to_string();
+    if key.is_empty() || value.is_empty() {
+        return None;
+    }
     Some((key, value))
 }
 
@@ -1197,6 +1292,118 @@ mod tests {
         assert!(placeholder_vars("$").is_empty());
         assert!(placeholder_vars("$a.").is_empty());
         assert!(placeholder_vars("$.a").is_empty());
+    }
+
+    #[test]
+    fn qualified_dot_tails_validate_every_segment() {
+        use super::{
+            classify_placeholder_key, classify_template_arg, is_malformed_dollar_qualified,
+            parse_dollar_qualified, PlaceholderKey, TemplateArg,
+        };
+        // Valid shapes split with intact keys, including chained numerics.
+        assert_eq!(
+            parse_dollar_qualified("LIB::M"),
+            Some(("LIB", "M", Vec::new()))
+        );
+        assert_eq!(
+            parse_dollar_qualified("LIB::M.a"),
+            Some(("LIB", "M", vec!["a".to_string()]))
+        );
+        assert_eq!(
+            parse_dollar_qualified("LIB::M.a.0.1"),
+            Some((
+                "LIB",
+                "M",
+                vec!["a".to_string(), "0".to_string(), "1".to_string()]
+            ))
+        );
+        // Malformed tails never produce entries.
+        assert_eq!(parse_dollar_qualified("LIB::M."), None);
+        assert_eq!(parse_dollar_qualified("LIB::M..c"), None);
+        assert_eq!(parse_dollar_qualified("LIB::M.nested."), None);
+        assert_eq!(parse_dollar_qualified("LIB::M.bad-seg"), None);
+        assert_eq!(parse_dollar_qualified("LIB::M.a b"), None);
+        assert_eq!(parse_dollar_qualified("LIB::"), None);
+        assert_eq!(parse_dollar_qualified("::M"), None);
+        // The malformed distinction fires on any `::` string that is
+        // not a valid qualified read, with zero gaps.
+        for rest in [
+            "LIB::M.",
+            "LIB::M..c",
+            "LIB::M.nested.",
+            "LIB::M.bad-seg",
+            "LIB::",
+            "::M",
+            "LIB:::M",
+        ] {
+            assert!(is_malformed_dollar_qualified(rest), "{rest}");
+        }
+        for rest in ["LIB::M", "LIB::M.a.0", "foo.bar", "M", "LIB::M.a_b2"] {
+            assert!(!is_malformed_dollar_qualified(rest), "{rest}");
+        }
+        // Leading-digit names parse as shapes (both token and template
+        // sides agree) and fail closed at resolve time, never as
+        // malformed tails.
+        assert!(!is_malformed_dollar_qualified("LIB::0bad.a"));
+        assert!(matches!(
+            classify_template_arg("$LIB::0bad.a"),
+            TemplateArg::DollarQualified { .. }
+        ));
+        assert!(matches!(
+            classify_template_arg("$LIB::M."),
+            TemplateArg::Invalid(_)
+        ));
+        assert!(matches!(
+            classify_template_arg("$LIB::M.bad-seg"),
+            TemplateArg::Invalid(_)
+        ));
+        assert!(matches!(
+            classify_template_arg("$LIB::M.a"),
+            TemplateArg::DollarQualified { .. }
+        ));
+        // Placeholders reject malformed tails as invalid too, never as
+        // bare `$` paths.
+        assert!(matches!(
+            classify_placeholder_key("$LIB::M."),
+            PlaceholderKey::Invalid(_)
+        ));
+        assert!(matches!(
+            classify_placeholder_key("$LIB::M.bad-seg"),
+            PlaceholderKey::Invalid(_)
+        ));
+        assert!(matches!(
+            classify_placeholder_key("$LIB::"),
+            PlaceholderKey::Invalid(_)
+        ));
+        assert!(matches!(
+            classify_placeholder_key("$LIB::M.a"),
+            PlaceholderKey::DollarQualified { .. }
+        ));
+    }
+
+    #[test]
+    fn map_entries_keep_qualified_separators_whole() {
+        use super::split_map_entry;
+        // `::` never splits: qualified values stay whole in both
+        // static inference and runtime resolution.
+        assert_eq!(
+            split_map_entry("k: $LIB::ITEMS.0"),
+            Some(("k".to_string(), "$LIB::ITEMS.0".to_string()))
+        );
+        assert_eq!(
+            split_map_entry("k: $LIB::M.a.0"),
+            Some(("k".to_string(), "$LIB::M.a.0".to_string()))
+        );
+        // Quoted keys and nested literals keep their separators too.
+        assert_eq!(
+            split_map_entry("\"k\": {inner: $LIB::X}"),
+            Some(("\"k\"".to_string(), "{inner: $LIB::X}".to_string()))
+        );
+        // Genuine multi-pair entries still fail: exactly one pair.
+        assert_eq!(split_map_entry("k: a: b"), None);
+        assert_eq!(split_map_entry("k:"), None);
+        assert_eq!(split_map_entry(": v"), None);
+        assert_eq!(split_map_entry("k"), None);
     }
 
     #[test]

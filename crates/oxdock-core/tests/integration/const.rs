@@ -238,8 +238,7 @@ fn const_exports_read_through_alias() {
     );
     let script = indoc! {r#"
         # Exported CONSTs read as $ALIAS::NAME: in math
-        # and inside templates. Nested access copies to a local
-        # first (key paths never ride qualified names).
+        # and inside templates, including .key projections.
         IMPORT ["lib.oxdock" AS LIB]
         LET $v: STRING = $LIB::VERSION
         ASSERT_EQ $v "1.2.3"
@@ -817,27 +816,624 @@ fn const_forward_unread_broken_fails_at_load() {
 }
 
 #[test]
-fn const_keypath_on_alias_fails_with_copy_hint() {
+fn const_qualified_keypath_reads_everywhere() {
     let temp = GuardedPath::tempdir().unwrap();
     let root = guard_root(&temp);
     write_lib(
         &root,
         "lib.oxdock",
         indoc! {r#"
-            CONST $LIMITS: MAP<ANY> = {max: 10}
-            EXPORT CONST $LIMITS
+            CONST $BUNDLE: MAP<ANY> = {items: ["a", "b"], matrix: [[1, 2]], meta: {name: "ox"}}
+            CONST $MATRIX: LIST<LIST<INT>> = [[1, 2]]
+            CONST $TABLE: MAP<MAP<STRING>> = {row: {a: "x", b: "yz"}}
+            CONST $VERSION: STRING = "1.2.3"
+            EXPORT CONST $BUNDLE
+            EXPORT [CONST $MATRIX, CONST $TABLE, CONST $VERSION]
         "#},
     );
+    // Qualified key paths read in every position bare key paths do:
+    // LET values (single and chained keys), FOR sources, expression
+    // call args, math, templates, and placeholder call args.
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $first: STRING = $LIB::BUNDLE.items.0
+                ASSERT_EQ $first "a"
+                LET $cell: INT = $LIB::BUNDLE.matrix.0.1
+                ASSERT_EQ $cell 2
+                LET $name: STRING = $LIB::BUNDLE.meta.name
+                ASSERT_EQ $name "ox"
+                FOR $item: STRING IN $LIB::BUNDLE.items {
+                    ECHO "{{ $item }}"
+                }
+                LET $count: INT = STD::LEN($LIB::MATRIX.0)
+                ASSERT_EQ $count 2
+                LET $rows: INT = STD::LEN($LIB::TABLE.row)
+                ASSERT_EQ $rows 2
+                ASSERT_EQ $LIB::BUNDLE.items.0 "a"
+                ASSERT_EQ $LIB::BUNDLE.matrix.0.1 2
+                LET $sum: INT = $LIB::BUNDLE.matrix.0.1 + 1
+                ASSERT_EQ $sum 3
+                LET $w: STRING = "v{{ $LIB::VERSION }} cell={{ $LIB::BUNDLE.matrix.0.1 }}"
+                ASSERT_EQ $w "v1.2.3 cell=2"
+                LET $t: STRING = "{{ STD::LEN($LIB::MATRIX.0) }}"
+                ASSERT_EQ $t "2"
+                LET $u: STRING = "{{ STD::LEN($LIB::TABLE.row.a) }}"
+                ASSERT_EQ $u "1"
+            "#},
+        )
+        .expect("qualified key paths must read like bare key paths");
+}
+
+#[test]
+fn const_qualified_keypath_stays_frozen() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxdock",
+        indoc! {r#"
+            CONST $BUNDLE: MAP<ANY> = {items: ["a"], meta: {name: "ox"}}
+            EXPORT CONST $BUNDLE
+        "#},
+    );
+    // Projecting never thaws: writes through a projected copy fail
+    // with the frozen error, and projections are never mutation
+    // targets in the first place.
+    for script in [
+        indoc! {r#"
+            IMPORT [STD]
+            IMPORT ["lib.oxdock" AS LIB]
+            LET $items: LIST<STRING> = $LIB::BUNDLE.items
+            LIST_APPEND $items "c"
+        "#},
+        indoc! {r#"
+            IMPORT [STD]
+            IMPORT ["lib.oxdock" AS LIB]
+            LET $meta: MAP<ANY> = $LIB::BUNDLE.meta
+            LET $z: MAP<ANY> = MAP_SET($meta, "k", 1)
+        "#},
+    ] {
+        let err = Engine::new()
+            .run_script(&root, script)
+            .expect_err("qualified projection must stay frozen");
+        let text = flatten_chain(&err);
+        assert!(text.contains("cannot mutate CONST"), "{text}");
+    }
+    // Direct mutation of a projection is a shape error: only `$var`
+    // bindings are mutation targets, never expressions.
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxdock" AS LIB]
+                LIST_APPEND $LIB::BUNDLE.items "c"
+            "#},
+        )
+        .expect_err("projection is never a mutation target");
+    let text = flatten_chain(&err);
+    assert!(text.contains("expected $var"), "{text}");
+}
+
+#[test]
+fn const_qualified_keypath_static_miss_fails_closed() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxdock",
+        indoc! {r#"
+            CONST $LIMITS: MAP<max: INT> = {max: 10}
+            CONST $ITEMS: LIST<STRING> = ["a"]
+            CONST $VERSION: STRING = "1.2.3"
+            EXPORT CONST $LIMITS
+            EXPORT [CONST $ITEMS, CONST $VERSION]
+        "#},
+    );
+    // Closed shapes reject bad keys at static time: the `dsl.check`
+    // keys prove no runtime side effect executed. The record case uses
+    // the inline shape; named top-level `TYPE` references in the
+    // defining file are covered by `const_lib_own_named_type_for_own_const`.
+    for (script, key, message) in [
+        (
+            indoc! {r#"
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $v: INT = $LIB::LIMITS.bogus
+            "#},
+            "dsl.check.unknown_field",
+            "unknown field `bogus`",
+        ),
+        (
+            indoc! {r#"
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $s: INT = $LIB::LIMITS.bogus + 1
+            "#},
+            "dsl.check.unknown_field",
+            "unknown field `bogus`",
+        ),
+        (
+            indoc! {r#"
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $t: STRING = "{{ $LIB::LIMITS.bogus }}"
+            "#},
+            "dsl.check.unknown_field",
+            "unknown field `bogus`",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $u: STRING = "{{ STD::INT($LIB::LIMITS.bogus) }}"
+            "#},
+            "dsl.check.unknown_field",
+            "unknown field `bogus`",
+        ),
+        (
+            indoc! {r#"
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $v: STRING = $LIB::ITEMS.foo
+            "#},
+            "dsl.check.invalid_array_index",
+            "invalid array index `foo`",
+        ),
+        (
+            indoc! {r#"
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $v: STRING = $LIB::VERSION.key
+            "#},
+            "dsl.check.cannot_traverse",
+            "cannot traverse into scalar value at key `key`",
+        ),
+    ] {
+        let err = Engine::new()
+            .run_script(&root, script)
+            .expect_err("statically bad qualified key must fail");
+        assert_eq!(err.key(), key, "{script}");
+        assert!(err.to_string().contains(message), "{err}");
+    }
+}
+
+#[test]
+fn const_qualified_keypath_runtime_miss_fails_closed() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxdock",
+        indoc! {r#"
+            CONST $OPEN: MAP<INT> = {max: 10}
+            CONST $NAMES: MAP<STRING> = {a: "x"}
+            CONST $ITEMS: LIST<STRING> = ["a"]
+            CONST $NUMS: LIST<INT> = [1]
+            CONST $BUNDLE: MAP<ANY> = {items: ["a"]}
+            EXPORT CONST $OPEN
+            EXPORT [CONST $ITEMS, CONST $NUMS, CONST $BUNDLE, CONST $NAMES]
+        "#},
+    );
+    // Open shapes pass static checking and fail at runtime with the
+    // `dsl.eval` miss diagnostics, in every read position.
+    for (script, key, message) in [
+        (
+            indoc! {r#"
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $v: INT = $LIB::OPEN.bogus
+            "#},
+            "dsl.eval.key_not_found",
+            "Key 'bogus' not found in map",
+        ),
+        (
+            indoc! {r#"
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $s: INT = $LIB::OPEN.bogus + 1
+            "#},
+            "dsl.eval.key_not_found",
+            "Key 'bogus' not found in map",
+        ),
+        (
+            indoc! {r#"
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $t: STRING = "{{ $LIB::OPEN.bogus }}"
+            "#},
+            "dsl.eval.key_not_found",
+            "Key 'bogus' not found in map",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $u: STRING = "{{ STD::LEN($LIB::NAMES.bogus) }}"
+            "#},
+            "dsl.eval.key_not_found",
+            "Key 'bogus' not found in map",
+        ),
+        (
+            indoc! {r#"
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $e: STRING = $LIB::ITEMS.9
+            "#},
+            "dsl.eval.index_out_of_bounds",
+            "Index 9 out of bounds",
+        ),
+        (
+            indoc! {r#"
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $t2: STRING = "{{ $LIB::ITEMS.9 }}"
+            "#},
+            "dsl.eval.index_out_of_bounds",
+            "Index 9 out of bounds",
+        ),
+        (
+            indoc! {r#"
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $m: INT = $LIB::NUMS.5 + 1
+            "#},
+            "dsl.eval.index_out_of_bounds",
+            "Index 5 out of bounds",
+        ),
+    ] {
+        let err = Engine::new()
+            .run_script(&root, script)
+            .expect_err("runtime qualified miss must fail");
+        assert_eq!(err.key(), key, "{script}");
+        assert!(err.to_string().contains(message), "{err}");
+    }
+}
+
+#[test]
+fn const_lib_own_named_type_for_own_const() {
+    // A file's own `TYPE` serves its own top-level `CONST`: the
+    // declaration resolves in the defining unit's tables, not the
+    // importer's. Previously `collect_site` seeded the module lets
+    // under `entry`, so the lib's own `LIMITS` failed as unknown.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxdock",
+        indoc! {r#"
+            TYPE LIMITS = MAP<max: INT>
+            CONST $C: LIMITS = {max: 10}
+            EXPORT CONST $C
+            EXPORT [TYPE LIMITS]
+        "#},
+    );
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $v: INT = $LIB::C.max
+                ASSERT_EQ $v 10
+            "#},
+        )
+        .expect("lib own named type must serve its own CONST");
+    // Harvesting the same named type still serves entry declarations.
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [TYPE LIMITS FROM "lib.oxdock"]
+                CONST $D: LIMITS = {max: 5}
+                ASSERT_EQ $D.max 5
+            "#},
+        )
+        .expect("harvested named type must serve entry CONST");
+    // Private (unexported) types stay usable inside the defining
+    // file: the importer reads the value and its closed shape, but
+    // never the type name itself.
+    write_lib(
+        &root,
+        "private_type.oxdock",
+        indoc! {r#"
+            TYPE SECRET = MAP<max: INT>
+            CONST $C: SECRET = {max: 10}
+            EXPORT CONST $C
+        "#},
+    );
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT ["private_type.oxdock" AS PRIV]
+                LET $v: INT = $PRIV::C.max
+                ASSERT_EQ $v 10
+            "#},
+        )
+        .expect("private lib type must serve its own CONST through the importer");
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT ["private_type.oxdock" AS PRIV]
+                LET $v: INT = $PRIV::C.bogus
+            "#},
+        )
+        .expect_err("private closed-shape miss must fail statically");
+    assert_eq!(err.key(), "dsl.check.unknown_field");
+    assert!(err.to_string().contains("unknown field `bogus`"), "{err}");
+    // Entry-local named types serve entry CONST and LET without any
+    // import: the entry unit resolves its own tables.
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                TYPE LOCAL = MAP<max: INT>
+                CONST $D: LOCAL = {max: 5}
+                LET $L: LOCAL = {max: 5}
+                ASSERT_EQ $D.max 5
+                ASSERT_EQ $L.max 5
+            "#},
+        )
+        .expect("entry-local named type must serve entry CONST and LET");
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                TYPE LOCAL = MAP<max: INT>
+                CONST $D: LOCAL = {max: 5}
+                LET $v: INT = $D.bogus
+            "#},
+        )
+        .expect_err("entry closed-shape miss must fail statically");
+    assert_eq!(err.key(), "dsl.check.unknown_field");
+    assert!(err.to_string().contains("unknown field `bogus`"), "{err}");
+}
+
+#[test]
+fn const_qualified_keypath_nested_template_args_resolve() {
+    // Nested `$ALIAS::NAME.key` inside template call-arg literals
+    // resolves through the CONST store with the shared descend owner,
+    // mirroring `infer_template_map`/`infer_template_list`: static and
+    // runtime agree. Previously runtime delegated nested literals to
+    // the override crate (no CONST store) and failed `call_arg_invalid`,
+    // while `split_map_entry` split `::` and failed `map_entry_invalid`.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxdock",
+        indoc! {r#"
+            CONST $ITEMS: LIST<STRING> = ["a", "b"]
+            CONST $LIMITS: MAP<max: INT> = {max: 10}
+            CONST $OPEN: MAP<INT> = {max: 10}
+            EXPORT CONST $ITEMS
+            EXPORT [CONST $LIMITS]
+            EXPORT [CONST $OPEN]
+        "#},
+    );
+    let out = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $n: INT = STD::LEN([$LIB::ITEMS.0])
+                ASSERT_EQ $n 1
+                LET $m: INT = STD::LEN({k: $LIB::ITEMS.0})
+                ASSERT_EQ $m 1
+                LET $v: STRING = "{{ STD::LEN([$LIB::ITEMS.0, $LIB::ITEMS.1]) }}"
+                ASSERT_EQ $v "2"
+                LET $w: STRING = "{{ STD::LEN({first: $LIB::ITEMS.0}) }}"
+                ASSERT_EQ $w "1"
+                LET $items: LIST<STRING> = $LIB::ITEMS
+                LET $mixed: INT = STD::LEN([$items.0, $LIB::ITEMS.1])
+                ASSERT_EQ $mixed 2
+            "#},
+        )
+        .expect("nested qualified template args must resolve");
+    drop(out);
+    // Nested closed-shape misses fail statically with the exact field
+    // key, through the same traversal as top-level positions.
+    for script in [
+        indoc! {r#"
+            IMPORT [STD]
+            IMPORT ["lib.oxdock" AS LIB]
+            LET $v: STRING = "{{ STD::LEN([$LIB::LIMITS.bogus]) }}"
+        "#},
+        indoc! {r#"
+            IMPORT [STD]
+            IMPORT ["lib.oxdock" AS LIB]
+            LET $v: STRING = "{{ STD::LEN({k: $LIB::LIMITS.bogus}) }}"
+        "#},
+    ] {
+        let err = Engine::new()
+            .run_script(&root, script)
+            .expect_err("nested statically bad qualified key must fail");
+        assert_eq!(err.key(), "dsl.check.unknown_field", "{script}");
+        assert!(
+            err.to_string().contains("unknown field `bogus`"),
+            "{err}"
+        );
+    }
+    // Open-shape and index misses survive the static gate and fail
+    // at runtime inside the recursive call-arg walk, in both list
+    // and map literal positions.
+    for (script, key, message) in [
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $v: STRING = "{{ STD::LEN([$LIB::OPEN.bogus]) }}"
+            "#},
+            "dsl.eval.key_not_found",
+            "bogus",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $v: STRING = "{{ STD::LEN({k: $LIB::OPEN.bogus}) }}"
+            "#},
+            "dsl.eval.key_not_found",
+            "bogus",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $v: STRING = "{{ STD::LEN([$LIB::ITEMS.9]) }}"
+            "#},
+            "dsl.eval.index_out_of_bounds",
+            "9",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $v: STRING = "{{ STD::LEN({k: $LIB::ITEMS.9}) }}"
+            "#},
+            "dsl.eval.index_out_of_bounds",
+            "9",
+        ),
+    ] {
+        let err = Engine::new()
+            .run_script(&root, script)
+            .expect_err("nested runtime miss must fail");
+        assert_eq!(err.key(), key, "{script}");
+        assert!(err.to_string().contains(message), "{err}");
+    }
+}
+
+#[test]
+fn const_qualified_keypath_malformed_dots_fail_closed() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxdock",
+        indoc! {r#"
+            CONST $LIMITS: MAP<ANY> = {max: 10, nested: {x: 1}}
+            CONST $ITEMS: LIST<STRING> = ["a"]
+            EXPORT CONST $LIMITS
+            EXPORT [CONST $ITEMS]
+        "#},
+    );
+    // Dangling and empty key segments never parse: the error names the
+    // valid path prefix, never leaking a raw `.` downstream.
+    for (script, message) in [
+        (
+            indoc! {r#"
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $v: INT = $LIB::LIMITS.
+            "#},
+            "invalid key segment after $LIB::LIMITS",
+        ),
+        (
+            indoc! {r#"
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $v: INT = $LIB::LIMITS.nested.
+            "#},
+            "invalid key segment after $LIB::LIMITS.nested",
+        ),
+        (
+            indoc! {r#"
+                IMPORT ["lib.oxdock" AS LIB]
+                LET $v: INT = $LIB::LIMITS..x
+            "#},
+            "invalid key segment after $LIB::LIMITS",
+        ),
+    ] {
+        let err = Engine::new()
+            .run_script(&root, script)
+            .expect_err("malformed qualified dot must fail");
+        let text = flatten_chain(&err);
+        assert!(text.contains(message), "{text}");
+    }
+    // Malformed template tails fail in the static gate with the
+    // invalid-placeholder diagnostics, never as bare `$` paths.
+    for (script, key, message) in [
+        (
+            indoc! {r#"
+                IMPORT ["lib.oxdock" AS LIB]
+                ECHO "{{ $LIB::LIMITS. }}"
+            "#},
+            "dsl.check.invalid_placeholder_key",
+            "invalid placeholder key: '$LIB::LIMITS.'",
+        ),
+        (
+            indoc! {r#"
+                IMPORT ["lib.oxdock" AS LIB]
+                ECHO "{{ $LIB::LIMITS..x }}"
+            "#},
+            "dsl.check.invalid_placeholder_key",
+            "invalid placeholder key: '$LIB::LIMITS..x'",
+        ),
+        (
+            indoc! {r#"
+                IMPORT ["lib.oxdock" AS LIB]
+                ECHO "{{ $LIB::LIMITS.bad-seg }}"
+            "#},
+            "dsl.check.invalid_placeholder_key",
+            "invalid placeholder key: '$LIB::LIMITS.bad-seg'",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxdock" AS LIB]
+                ECHO "{{ STD::LEN($LIB::ITEMS.) }}"
+            "#},
+            "dsl.check.invalid_placeholder_arg",
+            "invalid placeholder call argument `$LIB::ITEMS.`",
+        ),
+        (
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxdock" AS LIB]
+                ECHO "{{ STD::LEN($LIB::ITEMS.bad-seg) }}"
+            "#},
+            "dsl.check.invalid_placeholder_arg",
+            "invalid placeholder call argument `$LIB::ITEMS.bad-seg`",
+        ),
+    ] {
+        let err = Engine::new()
+            .run_script(&root, script)
+            .expect_err("malformed template tail must fail");
+        assert_eq!(err.key(), key, "{script}");
+        assert!(err.to_string().contains(message), "{err}");
+    }
+    // Leading-digit names parse as shapes on both sides and fail
+    // closed at resolve time: no such CONST can ever be declared.
     let err = Engine::new()
         .run_script(
             &root,
             indoc! {r#"
                 IMPORT ["lib.oxdock" AS LIB]
-                LET $v: INT = $LIB::LIMITS.max
+                LET $v: INT = $LIB::0bad.a
             "#},
         )
-        .expect_err("key paths on ALIAS::NAME must fail");
-    assert!(err.to_string().contains("copy to a local"), "{err}");
+        .expect_err("leading-digit qualified name must fail");
+    assert!(err.to_string().contains("0bad"), "{err}");
+    // Trailing text after a full path fails closed in positional
+    // command-argument position too (see the `try_lone_value_expr`
+    // unit test for the exact unit coverage): dangling dots never
+    // parse, so `ECHO` surfaces the invalid-segment error instead of
+    // printing a literal.
+    for (script, message) in [
+        (
+            indoc! {r#"
+                IMPORT ["lib.oxdock" AS LIB]
+                ECHO $LIB::LIMITS.
+            "#},
+            "invalid key segment after $LIB::LIMITS",
+        ),
+        (
+            indoc! {r#"
+                IMPORT ["lib.oxdock" AS LIB]
+                ECHO $LIB::LIMITS.nested.
+            "#},
+            "invalid key segment after $LIB::LIMITS.nested",
+        ),
+    ] {
+        let err = Engine::new()
+            .run_script(&root, script)
+            .expect_err("malformed positional qualified read must fail");
+        let text = flatten_chain(&err);
+        assert!(text.contains(message), "{text}");
+    }
 }
 
 #[test]

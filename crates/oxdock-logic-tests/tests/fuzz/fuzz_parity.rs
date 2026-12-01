@@ -450,8 +450,15 @@ fn arb_leaf_expr() -> impl Strategy<Value = Expr> {
         arb_scalar_literal(),
         "[a-z][a-zA-Z0-9_]*".prop_map(|name| Expr::Var { name }),
         "[A-Z][A-Z0-9_]*".prop_map(|name| Expr::Var { name }),
-        ("[A-Z][A-Z0-9_]*", "[A-Z][A-Z0-9_]*")
-            .prop_map(|(alias, name)| Expr::ConstRef { alias, name }),
+        (
+            "[A-Z][A-Z0-9_]*",
+            "[A-Z][A-Z0-9_]*",
+            // Mixed segments: identifiers and numeric indices interleave
+            // (`$A::B.items.0`), so the generator covers what the
+            // deterministic samples pin. Empty included.
+            prop::collection::vec(prop_oneof!["[a-z][a-zA-Z0-9_]*", "[0-9]+"], 0..=3),
+        )
+            .prop_map(|(alias, name, keys)| Expr::ConstRef { alias, name, keys }),
         "[A-Z][A-Z0-9_]*".prop_map(Expr::Env),
         "[a-z][a-zA-Z0-9_]*".prop_map(|name| Expr::Inspect { name }),
         "[A-Z][A-Z0-9_]*".prop_map(|name| Expr::Inspect { name }),
@@ -2836,6 +2843,22 @@ fn sample_covered_exprs() -> Vec<Expr> {
         Expr::ConstRef {
             alias: "COVERAGE".to_string(),
             name: "COVERAGE".to_string(),
+            keys: Vec::new(),
+        },
+        Expr::ConstRef {
+            alias: "COVERAGE".to_string(),
+            name: "COVERAGE".to_string(),
+            keys: vec!["key".to_string()],
+        },
+        Expr::ConstRef {
+            alias: "COVERAGE".to_string(),
+            name: "COVERAGE".to_string(),
+            keys: vec!["0".to_string(), "1".to_string()],
+        },
+        Expr::ConstRef {
+            alias: "COVERAGE".to_string(),
+            name: "COVERAGE".to_string(),
+            keys: vec!["items".to_string(), "0".to_string()],
         },
         Expr::Env("COVERAGE".to_string()),
         Expr::KeyPath {
@@ -3054,6 +3077,58 @@ fn fuzz_expr_inventory_enforced() {
         assert!(
             std::mem::discriminant(&expr) != std::mem::discriminant(&witness),
             "generator emitted excluded expr: {expr:?}"
+        );
+    }
+}
+
+/// Deterministic `ConstRef` projection roundtrips: `Display` must
+/// reparse to an equal AST (including chained numeric indices like
+/// `$A::B.0.1`, which interact with float/dot tokenization), and the
+/// `LoadConstRef` RPN image must render with its keys intact. The
+/// generator covers these probabilistically; this pins them.
+#[test]
+fn fuzz_const_ref_projection_roundtrips() {
+    let samples = sample_covered_exprs()
+        .into_iter()
+        .filter(|e| matches!(e, Expr::ConstRef { .. }))
+        .collect::<Vec<_>>();
+    assert!(
+        samples.len() >= 3,
+        "need empty, ident-key, and numeric-key ConstRef samples"
+    );
+    for expr in &samples {
+        let Expr::ConstRef { alias, name, keys } = expr else {
+            unreachable!("filtered to ConstRef");
+        };
+        // Display renders the full path; reparsing it yields the same AST.
+        let rendered = format!("{expr}");
+        let mut expected = format!("${alias}::{name}");
+        for key in keys {
+            expected.push(oxdock_parser::KEY_PATH_SEPARATOR_CHAR);
+            expected.push_str(key);
+        }
+        assert_eq!(rendered, expected, "ConstRef display must carry keys");
+        let steps = parse_string_with_std_modules(&format!("LET $coverage: INT = {rendered}"))
+            .expect("projected ConstRef display must reparse");
+        assert_eq!(steps.len(), 1, "one LET step expected");
+        let StepKind::Bind {
+            rhs: oxdock_parser::BindRhs::Expr(parsed),
+            ..
+        } = &steps[0].kind
+        else {
+            panic!("expected Bind Expr, got {:?}", steps[0].kind);
+        };
+        assert_eq!(parsed, expr, "Display to reparse must preserve keys");
+        // The RPN image formats back to the same path spelling.
+        let rpn = Expr::CompiledMath(vec![MathOp::LoadConstRef {
+            alias: alias.clone(),
+            name: name.clone(),
+            keys: keys.clone(),
+        }]);
+        assert_eq!(
+            format!("{rpn}"),
+            expected,
+            "LoadConstRef RPN formatting must carry keys"
         );
     }
 }
