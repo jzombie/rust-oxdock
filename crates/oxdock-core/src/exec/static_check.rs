@@ -5088,7 +5088,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     TypeTag::Union(..) | TypeTag::Record(_) | TypeTag::Map | TypeTag::List,
                     _,
                 )
-            ) || matches!(actual, TypeTag::Record(f) if f.is_empty());
+            );
             if !lenient
                 || self
                     .check_arg(expected, StaticTy::Ty(actual.clone()), ctx)
