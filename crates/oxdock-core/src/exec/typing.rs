@@ -102,6 +102,17 @@ pub(crate) fn module_type_exports_map<P: ProcessManager>(
     out
 }
 
+/// Shared immutable scope for target-explicit type resolution: the
+/// resolving unit, its live alias targets, and the per-file
+/// type-export table. One param for the whole `*_with_targets`
+/// family instead of three restated at every hop, so the recursion
+/// stays under the argument-count lint without an `allow`.
+struct TargetScope<'a> {
+    unit: &'a str,
+    alias_targets: &'a AliasTargets,
+    exports: &'a HashMap<String, Vec<String>>,
+}
+
 impl<P: ProcessManager> ExecState<P> {
     /// Register a host-defined type descriptor (usually `T::descriptor()`
     /// for a `#[oxdock_type]` payload). Makes the name visible to `TYPES()`
@@ -223,24 +234,15 @@ impl<P: ProcessManager> ExecState<P> {
         name: &str,
     ) -> DiagnosticResult<TypeTag> {
         let canonical = canonicalize_spelling(name);
-        if canonical.contains('<') || canonical.contains('|') {
-            return self.resolve_spelling_with_targets(
-                unit,
-                alias_targets,
-                exports,
-                &canonical,
-                &mut Vec::new(),
-                0,
-            );
-        }
-        self.resolve_named_with_targets(
+        let scope = TargetScope {
             unit,
             alias_targets,
             exports,
-            &canonical,
-            &mut Vec::new(),
-            0,
-        )
+        };
+        if canonical.contains('<') || canonical.contains('|') {
+            return self.resolve_spelling_with_targets(&scope, &canonical, &mut Vec::new(), 0);
+        }
+        self.resolve_named_with_targets(&scope, &canonical, &mut Vec::new(), 0)
     }
 
     /// Type exports per file key for qualified verification: file
@@ -280,15 +282,16 @@ impl<P: ProcessManager> ExecState<P> {
     /// `Any` (platform-conditional static; runtime sees one branch).
     fn resolve_qualified_frozen(
         &self,
-        unit: &str,
-        alias_targets: &AliasTargets,
-        exports: &HashMap<String, Vec<String>>,
+        scope: &TargetScope<'_>,
         alias: &str,
         base: &str,
     ) -> DiagnosticResult<TypeTag> {
-        let Some(entries) = alias_targets.get(alias) else {
+        let Some(entries) = scope.alias_targets.get(alias) else {
             return Err(typing_diag::typing_unknown(
-                &format!("{unit}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}"),
+                &format!(
+                    "{}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}",
+                    scope.unit
+                ),
                 &self.type_names(),
                 &self.schema_names(),
                 &self.alias_names(),
@@ -297,7 +300,8 @@ impl<P: ProcessManager> ExecState<P> {
         let mut matches: Vec<(TypeTag, Option<oxdock_parser::GuardExpr>)> = Vec::new();
         for (file_opt, host_opt, guard) in entries {
             if let Some(fkey) = file_opt {
-                let is_exported = exports
+                let is_exported = scope
+                    .exports
                     .get(fkey)
                     .is_some_and(|v| v.iter().any(|e| e == base));
                 if !is_exported {
@@ -324,7 +328,10 @@ impl<P: ProcessManager> ExecState<P> {
         }
         if matches.is_empty() {
             return Err(typing_diag::typing_unknown(
-                &format!("{unit}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}"),
+                &format!(
+                    "{}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}",
+                    scope.unit
+                ),
                 &self.type_names(),
                 &self.schema_names(),
                 &self.alias_names(),
@@ -350,9 +357,7 @@ impl<P: ProcessManager> ExecState<P> {
     /// the legacy global alias directory.
     fn resolve_bare_frozen(
         &self,
-        unit: &str,
-        alias_targets: &AliasTargets,
-        exports: &HashMap<String, Vec<String>>,
+        scope: &TargetScope<'_>,
         name: &str,
         resolving: &mut Vec<String>,
         depth: usize,
@@ -372,7 +377,7 @@ impl<P: ProcessManager> ExecState<P> {
         if let Some(tag) = self
             .type_registry
             .units
-            .get(unit)
+            .get(scope.unit)
             .and_then(|m| m.get(name))
             .cloned()
         {
@@ -381,7 +386,7 @@ impl<P: ProcessManager> ExecState<P> {
         if let Some(tag) = self.type_registry.harvested.get(name).cloned() {
             return Ok(tag);
         }
-        if self.type_registry.units.contains_key(unit) {
+        if self.type_registry.units.contains_key(scope.unit) {
             if let Some(tag) = TypeTag::builtin(name) {
                 return Ok(tag);
             }
@@ -395,7 +400,6 @@ impl<P: ProcessManager> ExecState<P> {
             }
             // Tables built: file-private aliases stay per unit, never
             // global. Qualified handled by caller; bare misses here.
-            let _ = (alias_targets, exports);
             return Err(typing_diag::typing_unknown(
                 name,
                 &self.type_names(),
@@ -421,14 +425,7 @@ impl<P: ProcessManager> ExecState<P> {
                 return Err(typing_diag::alias_cycle(resolving));
             }
             resolving.push(name.to_string());
-            let out = self.resolve_spelling_with_targets(
-                unit,
-                alias_targets,
-                exports,
-                &target,
-                resolving,
-                depth + 1,
-            );
+            let out = self.resolve_spelling_with_targets(scope, &target, resolving, depth + 1);
             resolving.pop();
             return out;
         }
@@ -446,9 +443,7 @@ impl<P: ProcessManager> ExecState<P> {
     /// depth budget and repeats bail naming the cycle.
     fn resolve_named_with_targets(
         &self,
-        unit: &str,
-        alias_targets: &AliasTargets,
-        exports: &HashMap<String, Vec<String>>,
+        scope: &TargetScope<'_>,
         name: &str,
         resolving: &mut Vec<String>,
         depth: usize,
@@ -467,9 +462,9 @@ impl<P: ProcessManager> ExecState<P> {
             if base == HANDLE_TYPE_NAME {
                 return Err(typing_diag::typing_bare_handle());
             }
-            return self.resolve_qualified_frozen(unit, alias_targets, exports, alias, base);
+            return self.resolve_qualified_frozen(scope, alias, base);
         }
-        self.resolve_bare_frozen(unit, alias_targets, exports, name, resolving, depth)
+        self.resolve_bare_frozen(scope, name, resolving, depth)
     }
 
     /// Resolve one canonical spelling that may carry `<...>` args.
@@ -481,37 +476,21 @@ impl<P: ProcessManager> ExecState<P> {
     /// single-file path (empty registry) keeps interning.
     fn resolve_spelling_with_targets(
         &self,
-        unit: &str,
-        alias_targets: &AliasTargets,
-        exports: &HashMap<String, Vec<String>>,
+        scope: &TargetScope<'_>,
         canonical: &str,
         resolving: &mut Vec<String>,
         depth: usize,
     ) -> DiagnosticResult<TypeTag> {
         if !self.type_registry.units.is_empty() {
             let spelled = parse_spelling(canonical)?;
-            return self.build_rendered_with_targets(
-                unit,
-                alias_targets,
-                exports,
-                &spelled,
-                resolving,
-                depth,
-            );
+            return self.build_rendered_with_targets(scope, &spelled, resolving, depth);
         }
         let key = format!("{}\x1f{:016x}", canonical, self.type_env_digest);
         if let Some(hit) = lookup_rendered(&key) {
             return Ok(hit);
         }
         let spelled = parse_spelling(canonical)?;
-        let tag = self.build_rendered_with_targets(
-            unit,
-            alias_targets,
-            exports,
-            &spelled,
-            resolving,
-            depth,
-        )?;
+        let tag = self.build_rendered_with_targets(scope, &spelled, resolving, depth)?;
         Ok(intern_rendered(key, tag))
     }
 
@@ -555,9 +534,7 @@ impl<P: ProcessManager> ExecState<P> {
     /// Target-explicit rendering shared by runtime and static check.
     fn build_rendered_with_targets(
         &self,
-        unit: &str,
-        alias_targets: &AliasTargets,
-        exports: &HashMap<String, Vec<String>>,
+        scope: &TargetScope<'_>,
         spelled: &Spelled,
         resolving: &mut Vec<String>,
         depth: usize,
@@ -569,34 +546,15 @@ impl<P: ProcessManager> ExecState<P> {
             ));
         }
         match spelled {
-            Spelled::Named(name) => self.resolve_named_with_targets(
-                unit,
-                alias_targets,
-                exports,
-                name,
-                resolving,
-                depth,
-            ),
-            Spelled::Generic { name, args } => self.build_generic_with_targets(
-                unit,
-                alias_targets,
-                exports,
-                name,
-                args,
-                resolving,
-                depth,
-            ),
+            Spelled::Named(name) => self.resolve_named_with_targets(scope, name, resolving, depth),
+            Spelled::Generic { name, args } => {
+                self.build_generic_with_targets(scope, name, args, resolving, depth)
+            }
             Spelled::Union(members) => {
                 let mut resolved = Vec::with_capacity(members.len());
                 for member in members {
-                    resolved.push(self.build_rendered_with_targets(
-                        unit,
-                        alias_targets,
-                        exports,
-                        member,
-                        resolving,
-                        depth,
-                    )?);
+                    resolved
+                        .push(self.build_rendered_with_targets(scope, member, resolving, depth)?);
                 }
                 Ok(finish_union(resolved)?)
             }
@@ -607,16 +565,14 @@ impl<P: ProcessManager> ExecState<P> {
     #[allow(clippy::disallowed_methods)]
     fn build_generic_with_targets(
         &self,
-        unit: &str,
-        alias_targets: &AliasTargets,
-        exports: &HashMap<String, Vec<String>>,
+        scope: &TargetScope<'_>,
         name: &str,
         args: &[SpelledField],
         resolving: &mut Vec<String>,
         depth: usize,
     ) -> DiagnosticResult<TypeTag> {
         if name != LIST_TYPE_NAME && name != MAP_TYPE_NAME && name != HANDLE_TYPE_NAME {
-            self.resolve_named_with_targets(unit, alias_targets, exports, name, resolving, depth)?;
+            self.resolve_named_with_targets(scope, name, resolving, depth)?;
             return Err(typing_diag::typing_no_args(name));
         }
         if name == HANDLE_TYPE_NAME {
@@ -630,14 +586,7 @@ impl<P: ProcessManager> ExecState<P> {
             else {
                 return Err(typing_diag::typing_handle_arity());
             };
-            let payload = self.build_rendered_with_targets(
-                unit,
-                alias_targets,
-                exports,
-                payload,
-                resolving,
-                depth + 1,
-            )?;
+            let payload = self.build_rendered_with_targets(scope, payload, resolving, depth + 1)?;
             return Ok(TypeTag::HandleOf(std::sync::Arc::new(payload)));
         }
         if name == LIST_TYPE_NAME {
@@ -651,14 +600,7 @@ impl<P: ProcessManager> ExecState<P> {
             else {
                 return Err(typing_diag::typing_list_arity());
             };
-            let element = self.build_rendered_with_targets(
-                unit,
-                alias_targets,
-                exports,
-                element,
-                resolving,
-                depth + 1,
-            )?;
+            let element = self.build_rendered_with_targets(scope, element, resolving, depth + 1)?;
             return Ok(TypeTag::ListOf(std::sync::Arc::new(element)));
         }
         if name == MAP_TYPE_NAME
@@ -674,14 +616,7 @@ impl<P: ProcessManager> ExecState<P> {
             // `MAP<STRING>`, `MAP<ANY>`) is the unknown-key map with
             // that value type. Named `name: TYPE` fields still build
             // records below; plain `MAP` never resolves.
-            let value_tag = self.build_rendered_with_targets(
-                unit,
-                alias_targets,
-                exports,
-                inner,
-                resolving,
-                depth + 1,
-            )?;
+            let value_tag = self.build_rendered_with_targets(scope, inner, resolving, depth + 1)?;
             return Ok(TypeTag::MapOf(std::sync::Arc::new(value_tag)));
         }
         let mut fields = Vec::with_capacity(args.len());
@@ -689,14 +624,7 @@ impl<P: ProcessManager> ExecState<P> {
             let Some(field_name) = arg.name.as_ref() else {
                 return Err(typing_diag::typing_map_bare(name));
             };
-            let ty = self.build_rendered_with_targets(
-                unit,
-                alias_targets,
-                exports,
-                &arg.ty,
-                resolving,
-                depth + 1,
-            )?;
+            let ty = self.build_rendered_with_targets(scope, &arg.ty, resolving, depth + 1)?;
             let default = match &arg.default {
                 None => None,
                 Some(lit) => {
