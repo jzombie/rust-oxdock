@@ -5735,9 +5735,11 @@ ASSERT_EQ $propose false
 
 ```oxdock
 IMPORT [STD]
-# Empty positionals are omitted, so a flags only shape binds clean.
+# Empty positionals are omitted, so declare the slot
+# optional to bind a flags-only run clean.
 TYPE FLAGS = MAP<model: STRING>
-TYPE PARSED = MAP<flags: FLAGS>
+TYPE POSITIONS = LIST<STRING>
+TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
 LET $parsed: PARSED = PARSE_ARGS(["--model=x"])
 LET $flags: FLAGS = $parsed.flags
 ASSERT_EQ $flags.model "x"
@@ -5750,7 +5752,8 @@ IMPORT [STD]
 # Defaults are literals only: INT, FLOAT, BOOL,
 # and double-quoted STRING fill absent flags.
 TYPE FLAGS = MAP<retries: INT = 2, ratio: FLOAT = 2.5, verbose: BOOL = true, model: STRING = "gpt-4">
-TYPE PARSED = MAP<flags: FLAGS>
+TYPE POSITIONS = LIST<STRING>
+TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
 LET $parsed: PARSED = PARSE_ARGS([])
 LET $flags: FLAGS = $parsed.flags
 ASSERT_EQ $flags.retries 2
@@ -5767,7 +5770,8 @@ IMPORT [STD]
 # Defaults are literals: a variable in place
 # of a literal fails instead of evaluating.
 TYPE FLAGS = MAP<n: INT = $x>
-TYPE PARSED = MAP<flags: FLAGS>
+TYPE POSITIONS = LIST<STRING>
+TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
 LET $p: PARSED = PARSE_ARGS([])
 ```
 
@@ -5779,7 +5783,8 @@ LET $p: PARSED = PARSE_ARGS([])
 IMPORT [STD]
 # Absent required flags fail naming the flag.
 TYPE FLAGS = MAP<model: STRING>
-TYPE PARSED = MAP<flags: FLAGS>
+TYPE POSITIONS = LIST<STRING>
+TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
 LET $parsed: PARSED = PARSE_ARGS([])
 ```
 
@@ -5791,7 +5796,8 @@ LET $parsed: PARSED = PARSE_ARGS([])
 IMPORT [STD]
 # Undeclared flags fail instead of passing through.
 TYPE FLAGS = MAP<model: STRING>
-TYPE PARSED = MAP<flags: FLAGS>
+TYPE POSITIONS = LIST<STRING>
+TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
 LET $parsed: PARSED = PARSE_ARGS(["--model=x", "--nope=1"])
 ```
 
@@ -5804,7 +5810,8 @@ IMPORT [STD]
 # One canonical key binds both spellings; the
 # alias never appears as a separate key.
 TYPE FLAGS = MAP<h: BOOL ALIAS help>
-TYPE PARSED = MAP<flags: FLAGS>
+TYPE POSITIONS = LIST<STRING>
+TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
 LET $a: PARSED = PARSE_ARGS(["--help"])
 ASSERT_EQ $a.flags.h true
 LET $b: PARSED = PARSE_ARGS(["--h"])
@@ -5817,7 +5824,8 @@ ASSERT_EQ $b.flags.h true
 IMPORT [STD]
 # Canonical and alias together fail naming both.
 TYPE FLAGS = MAP<h: BOOL ALIAS help>
-TYPE PARSED = MAP<flags: FLAGS>
+TYPE POSITIONS = LIST<STRING>
+TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
 LET $p: PARSED = PARSE_ARGS(["--h", "--help"])
 ```
 
@@ -5829,7 +5837,8 @@ LET $p: PARSED = PARSE_ARGS(["--h", "--help"])
 IMPORT [STD]
 # Missing required flags name both spellings.
 TYPE FLAGS = MAP<h: BOOL ALIAS help>
-TYPE PARSED = MAP<flags: FLAGS>
+TYPE POSITIONS = LIST<STRING>
+TYPE PARSED = MAP<flags: FLAGS, positionals?: POSITIONS>
 LET $p: PARSED = PARSE_ARGS([])
 ```
 
