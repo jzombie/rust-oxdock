@@ -1661,9 +1661,7 @@ fn is_compatible(actual: &TypeTag, declared: &TypeTag) -> bool {
 /// subset half of [`unify`], so joins cannot drift from membership.
 fn union_covers(members: &[TypeTag], other: &TypeTag) -> bool {
     match other {
-        TypeTag::Union(_, om) => om
-            .iter()
-            .all(|m| members.iter().any(|s| tags_equal(s, m))),
+        TypeTag::Union(_, om) => om.iter().all(|m| members.iter().any(|s| tags_equal(s, m))),
         _ => members.iter().any(|s| tags_equal(s, other)),
     }
 }
@@ -5603,7 +5601,10 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         match unified_const_tag(tags, walk.holders) {
             Ok(tag) => Ok(tag),
             Err(files) => Err(check_diag::check_const_ambiguous_at(
-                &at(), alias, name, &files,
+                &at(),
+                alias,
+                name,
+                &files,
             )),
         }
     }

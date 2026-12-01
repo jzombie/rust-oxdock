@@ -12647,10 +12647,7 @@ fn disjoint_imported_same_shape_coexists() {
         ExecIo::new(),
     )
     .expect("disjoint same-shape types coexist");
-    assert_eq!(
-        bindings.get("x").and_then(|v| v.as_str()),
-        Some("probe")
-    );
+    assert_eq!(bindings.get("x").and_then(|v| v.as_str()), Some("probe"));
 }
 
 #[test]
@@ -12892,9 +12889,7 @@ fn host_harvest_cannot_lift_foreign_owned_type() {
         "empty-module GTYPE stays globally visible"
     );
     assert!(
-        state
-            .host_owned_tag_free("HOST_A", "STRING")
-            .is_some(),
+        state.host_owned_tag_free("HOST_A", "STRING").is_some(),
         "builtins resolve under any host"
     );
 }

@@ -2020,9 +2020,7 @@ pub(crate) fn resolve_const_ref<P: ProcessManager>(
     alias: &str,
     name: &str,
 ) -> DiagnosticResult<Value> {
-    use super::native::{
-        ConstWalkError, const_terminal_files, missing_const_hint,
-    };
+    use super::native::{ConstWalkError, const_terminal_files, missing_const_hint};
     let qualified = oxdock_parser::qualify(alias, name);
     let targets = active_unit_alias_targets(state);
     // One shared walk with the static tag read: holder
@@ -2041,8 +2039,7 @@ pub(crate) fn resolve_const_ref<P: ProcessManager>(
         Err(ConstWalkError::Forward(diag)) => return Err(diag),
     };
     if walk.holders.len() > 1 {
-        let files: std::collections::HashSet<String> =
-            walk.holders.into_iter().collect();
+        let files: std::collections::HashSet<String> = walk.holders.into_iter().collect();
         return Err(import_diag::import_const_ambiguous(alias, name, &files));
     }
     // Follow qualified forwards to the defining files: a re-export
