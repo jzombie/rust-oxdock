@@ -1244,10 +1244,7 @@ fn const_qualified_keypath_nested_template_args_resolve() {
             .run_script(&root, script)
             .expect_err("nested statically bad qualified key must fail");
         assert_eq!(err.key(), "dsl.check.unknown_field", "{script}");
-        assert!(
-            err.to_string().contains("unknown field `bogus`"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("unknown field `bogus`"), "{err}");
     }
     // Open-shape and index misses survive the static gate and fail
     // at runtime inside the recursive call-arg walk, in both list

@@ -1250,8 +1250,8 @@ fn resolve_template_call_arg<P: ProcessManager>(
     depth: usize,
 ) -> DiagnosticResult<Value> {
     use oxdock_parser::template::{
-        MAX_TEMPLATE_ARG_DEPTH, TemplateArg, classify_template_arg, parse_map_key,
-        split_map_entry, split_top_level,
+        MAX_TEMPLATE_ARG_DEPTH, TemplateArg, classify_template_arg, parse_map_key, split_map_entry,
+        split_top_level,
     };
     if depth > MAX_TEMPLATE_ARG_DEPTH {
         return Err(oxdock_process::diagnostics::call_arg_too_deep(
@@ -3413,10 +3413,7 @@ mod tests {
         for bad in ["{{ $LIB::LIMITS. }}", "{{ $LIB::LIMITS.bad-seg }}"] {
             let err = expand_string(bad, &env, &state).expect_err("must fail");
             assert_eq!(err.key(), "dsl.eval.template_invalid_key", "{bad}");
-            let rest = bad
-                .trim_start_matches('{')
-                .trim()
-                .trim_start_matches('$');
+            let rest = bad.trim_start_matches('{').trim().trim_start_matches('$');
             let rest = rest.trim_end_matches('}').trim();
             let expected = crate::exec::diagnostics::check_invalid_placeholder_key(rest);
             assert_eq!(err.to_string(), expected.to_string(), "{bad}");

@@ -643,7 +643,10 @@ pub fn bare_sigil_error(src: &str) -> String {
 pub fn is_key_segment_str(s: &str) -> bool {
     !s.is_empty()
         && (s.chars().all(|c| c.is_ascii_digit())
-            || (s.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            || (s
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
                 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')))
 }
 
@@ -664,10 +667,7 @@ pub fn parse_dollar_qualified(rest: &str) -> Option<(&str, &str, Vec<String>)> {
     }
     let keys = match tail {
         Some(t) => {
-            let segs: Vec<String> = t
-                .split(KEY_PATH_SEPARATOR)
-                .map(|s| s.to_string())
-                .collect();
+            let segs: Vec<String> = t.split(KEY_PATH_SEPARATOR).map(|s| s.to_string()).collect();
             if segs.iter().any(|s| !is_key_segment_str(s)) {
                 return None;
             }
@@ -938,8 +938,9 @@ fn single_colon_indices(atoms: &[Atom<'_>]) -> Vec<usize> {
             AtomKind::Close => depth = depth.saturating_sub(1),
             AtomKind::Sep(':') if depth == 0 => {
                 let prev_double = i > 0 && matches!(atoms[i - 1].kind, AtomKind::Sep(':'));
-                let next_double =
-                    atoms.get(i + 1).is_some_and(|a| matches!(a.kind, AtomKind::Sep(':')));
+                let next_double = atoms
+                    .get(i + 1)
+                    .is_some_and(|a| matches!(a.kind, AtomKind::Sep(':')));
                 if !prev_double && !next_double {
                     out.push(i);
                 }
@@ -1297,8 +1298,8 @@ mod tests {
     #[test]
     fn qualified_dot_tails_validate_every_segment() {
         use super::{
-            classify_placeholder_key, classify_template_arg, is_malformed_dollar_qualified,
-            parse_dollar_qualified, PlaceholderKey, TemplateArg,
+            PlaceholderKey, TemplateArg, classify_placeholder_key, classify_template_arg,
+            is_malformed_dollar_qualified, parse_dollar_qualified,
         };
         // Valid shapes split with intact keys, including chained numerics.
         assert_eq!(

@@ -1751,7 +1751,10 @@ mod tests {
             let expander = StreamingExpand::new(&[], &HashMap::new());
             let err = expander.expand_string(bad).expect_err("must fail");
             assert_eq!(err.key(), "proc.expand.invalid_placeholder_format", "{bad}");
-            assert!(err.to_string().contains("invalid placeholder format"), "{err}");
+            assert!(
+                err.to_string().contains("invalid placeholder format"),
+                "{err}"
+            );
         }
     }
 

@@ -3568,7 +3568,8 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         let func_exports = &file.exports.funcs;
         let file_path = file.path.as_str();
         if !self.module_lets.contains_key(module) {
-            let lets = module_lets_for_unit(steps, self.exec, super::import::unit_key(Some(module)))?;
+            let lets =
+                module_lets_for_unit(steps, self.exec, super::import::unit_key(Some(module)))?;
             self.module_lets.insert(module.to_string(), lets);
         }
         if let Some(names) = func_names {
