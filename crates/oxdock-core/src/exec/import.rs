@@ -225,6 +225,35 @@ fn workspace_fallback(fs: &dyn WorkspaceFs) -> GuardedPath {
 /// outside it. Nested imports (`top == false`) stay
 /// importer-relative. Probes through the passed filesystem so
 /// memory-backed tests answer from their own state.
+/// Single owner for top-level import candidate order: the
+/// entry-parent join first (top-level units only, when it differs
+/// from the importer dir), then the importer-dir join. Both the
+/// filesystem-backed [`resolve_top_level_with`] and the closure-keyed
+/// [`resolve_static_top_level`] walk this order and take the first
+/// hit, so static and runtime can never disagree on WHICH file a
+/// path names — only on HOW they test existence (fs probe vs closure
+/// key membership). Joins that fail to resolve contribute no
+/// candidate; callers decide the miss.
+fn top_level_candidates(
+    dir: &GuardedPath,
+    top: bool,
+    entry_parent: Option<&GuardedPath>,
+    path: &str,
+) -> Vec<GuardedPath> {
+    let mut out = Vec::new();
+    if top
+        && let Some(eparent) = entry_parent
+        && eparent != dir
+        && let Ok(candidate) = eparent.join(path)
+    {
+        out.push(candidate);
+    }
+    if let Ok(candidate) = dir.join(path) {
+        out.push(candidate);
+    }
+    out
+}
+
 fn resolve_top_level_with(
     fs: &dyn WorkspaceFs,
     dir: &GuardedPath,
@@ -233,18 +262,10 @@ fn resolve_top_level_with(
     fallback: Option<&GuardedPath>,
     path: &str,
 ) -> DiagnosticResult<GuardedPath> {
-    if top
-        && let Some(eparent) = entry_parent
-        && eparent != dir
-        && let Ok(candidate) = eparent.join(path)
-        && fs.entry_kind(&candidate).is_ok()
-    {
-        return Ok(candidate);
-    }
-    if let Ok(candidate) = dir.join(path)
-        && fs.entry_kind(&candidate).is_ok()
-    {
-        return Ok(candidate);
+    for candidate in top_level_candidates(dir, top, entry_parent, path) {
+        if fs.entry_kind(&candidate).is_ok() {
+            return Ok(candidate);
+        }
     }
     if top
         && let Some(root) = fallback
@@ -2000,26 +2021,39 @@ pub(crate) fn resolve_const_ref<P: ProcessManager>(
     name: &str,
 ) -> DiagnosticResult<Value> {
     use super::native::{
-        ConstHolders, chase_const_forward, const_holder_files, missing_const_hint,
+        ConstWalkError, const_terminal_files, missing_const_hint,
     };
     let qualified = oxdock_parser::qualify(alias, name);
     let targets = active_unit_alias_targets(state);
-    // Holder files only: exactly one live holder reads; several fail
-    // loud instead of picking.
-    let holders = match const_holder_files(state, &targets, alias, name) {
-        ConstHolders::Found(holders) => holders,
-        ConstHolders::NoAlias => {
+    // One shared walk with the static tag read: holder
+    // classification and forward chasing live in `native`, so a read
+    // accepted at runtime was classified identically at static time.
+    // Runtime targets carry no guards, so disjoint branches cannot
+    // co-exist here: several holders or terminals fail loud.
+    let walk = match const_terminal_files(state, &targets, alias, name, &qualified) {
+        Ok(walk) => walk,
+        Err(ConstWalkError::NoAlias) => {
             return Err(import_diag::import_const_no_alias(&qualified, alias));
         }
-        ConstHolders::Ambiguous { alias, base, files } => {
+        Err(ConstWalkError::HolderAmbiguous { alias, base, files }) => {
             return Err(import_diag::import_const_ambiguous(&alias, &base, &files));
         }
+        Err(ConstWalkError::Forward(diag)) => return Err(diag),
     };
-    if holders.len() > 1 {
-        let files: std::collections::HashSet<String> = holders.into_iter().collect();
+    if walk.holders.len() > 1 {
+        let files: std::collections::HashSet<String> =
+            walk.holders.into_iter().collect();
         return Err(import_diag::import_const_ambiguous(alias, name, &files));
     }
-    let Some(file) = holders.into_iter().next() else {
+    // Follow qualified forwards to the defining files: a re-export
+    // reads exactly the value a direct read would, frozen flag
+    // included (the clone below shares the frozen buffer).
+    let terminals = walk.terminals;
+    if terminals.len() > 1 {
+        let files: std::collections::HashSet<String> = terminals.into_iter().collect();
+        return Err(import_diag::import_const_ambiguous(alias, name, &files));
+    }
+    let Some(terminal) = terminals.into_iter().next() else {
         // Hint owned by `missing_const_hint`: unexported CONST or
         // private LET under the queried alias only.
         let hint = missing_const_hint(state, &targets, alias, name);
@@ -2028,22 +2062,9 @@ pub(crate) fn resolve_const_ref<P: ProcessManager>(
                 return Err(import_diag::import_const_hinted(&qualified, &hint));
             }
             None => {
-                return Err(import_diag::import_const_no_alias(&qualified, alias));
+                return Err(import_diag::import_const_unknown(&qualified));
             }
         }
-    };
-    // Follow qualified forwards to the defining files: a re-export
-    // reads exactly the value a direct read would, frozen flag
-    // included (the clone below shares the frozen buffer). Runtime
-    // targets carry no guards, so disjoint branches cannot co-exist
-    // here: several terminals fail loud like several holders.
-    let mut terminals = chase_const_forward(state, &file, name, &qualified)?;
-    if terminals.len() > 1 {
-        let files: std::collections::HashSet<String> = terminals.drain(..).collect();
-        return Err(import_diag::import_const_ambiguous(alias, name, &files));
-    }
-    let Some(terminal) = terminals.into_iter().next() else {
-        return Err(import_diag::import_const_unknown(&qualified));
     };
     let Some(record) = state.modules.get(&terminal) else {
         return Err(import_diag::import_const_unknown(&qualified));
@@ -2086,6 +2107,25 @@ pub(crate) fn record_executed_alias<P: ProcessManager>(
 /// imports (`IMPORT [STD AS S]` records `S -> host STD`). File
 /// imports pass `Some(key)` with `None` host; host imports pass
 /// `None` file with `Some(host)`.
+/// Single owner for recording one executed alias target: the
+/// `(defining file, host module, guard)` triple pushed under `alias`.
+/// Runtime imports execute after their step guard passed, so the
+/// recorded entry carries no pending guard — on the current path the
+/// import is unconditional. Static tracks pre-guard potential with
+/// the same triple shape, and both classify through the shared
+/// matcher, so the two sides cannot drift.
+fn push_alias_target(
+    targets: &mut super::native::AliasTargets,
+    alias: &str,
+    defining: Option<String>,
+    host: Option<String>,
+) {
+    targets
+        .entry(alias.to_string())
+        .or_default()
+        .push((defining, host, None));
+}
+
 pub(crate) fn record_executed_alias_full<P: ProcessManager>(
     state: &mut ExecState<P>,
     alias: &str,
@@ -2101,11 +2141,7 @@ pub(crate) fn record_executed_alias_full<P: ProcessManager>(
         .find(|frame| frame.unit == unit)
         && frame.depth == depth
     {
-        frame
-            .targets
-            .entry(alias.to_string())
-            .or_default()
-            .push((defining, host, None));
+        push_alias_target(&mut frame.targets, alias, defining, host);
         return;
     }
     if !state.scope_stack.is_empty() && !state.init_scope_depths.contains(&depth) {
@@ -2115,18 +2151,11 @@ pub(crate) fn record_executed_alias_full<P: ProcessManager>(
             .rev()
             .find(|frame| frame.depth == depth && frame.unit == unit)
         {
-            frame
-                .targets
-                .entry(alias.to_string())
-                .or_default()
-                .push((defining, host, None));
+            push_alias_target(&mut frame.targets, alias, defining, host);
             return;
         }
         let mut targets = super::native::AliasTargets::new();
-        targets
-            .entry(alias.to_string())
-            .or_default()
-            .push((defining, host, None));
+        push_alias_target(&mut targets, alias, defining, host);
         state.scope_alias_frames.push(ScopeAliasFrame {
             depth,
             unit,
@@ -2134,21 +2163,17 @@ pub(crate) fn record_executed_alias_full<P: ProcessManager>(
         });
         return;
     }
-    let targets = state
-        .executed_alias_targets
-        .entry(unit)
-        .or_default()
-        .entry(alias.to_string())
-        .or_default();
-    targets.push((defining, host, None));
+    let targets = state.executed_alias_targets.entry(unit).or_default();
+    push_alias_target(targets, alias, defining, host);
 }
 
-/// Static-phase twin of [`resolve_top_level`]: no filesystem reads.
-/// Tries the entry dir first for entry-unit imports when it differs
-/// from `dir`, matching on closure keys (recorded by `expand_load`
-/// through `resolve_top_level`); falls back to `dir.join`.
-/// Nested file units pass `is_entry=false` and resolve purely
-/// against their own directory.
+/// Closure-keyed top-level resolution over the shared candidate
+/// order ([`top_level_candidates`]): no filesystem reads. Tries the
+/// entry dir first for entry-unit imports when it differs from `dir`,
+/// matching on closure keys (recorded by `expand_load` through
+/// `resolve_top_level`); falls back to `dir.join`. Nested file units
+/// pass `is_entry=false` and resolve purely against their own
+/// directory.
 pub(crate) fn resolve_static_top_level(
     entry_parent: Option<&GuardedPath>,
     dir: &GuardedPath,
@@ -2156,20 +2181,13 @@ pub(crate) fn resolve_static_top_level(
     path: &str,
     is_entry: bool,
 ) -> Option<String> {
-    if is_entry
-        && let Some(eparent) = entry_parent
-        && eparent != dir
-        && let Ok(candidate) = eparent.join(path)
-    {
+    for candidate in top_level_candidates(dir, is_entry, entry_parent, path) {
         let key = candidate.display();
         if files.iter().any(|f| f.key == key) {
             return Some(key);
         }
     }
-    dir.join(path).ok().and_then(|resolved| {
-        let key = resolved.display();
-        files.iter().any(|f| f.key == key).then_some(key)
-    })
+    None
 }
 
 /// Top-level file-existence probe shared by host-type harvest checks:

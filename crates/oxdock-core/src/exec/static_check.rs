@@ -974,15 +974,15 @@ pub fn validate_script_closure<P: ProcessManager>(
                 exports_map.insert(file.key.clone(), file.exports.types.clone());
             }
             // Harvested bare globals: explicit bare `TYPE T` harvests
-            // resolve in their defining file's namespace, then stay
-            // visible everywhere. Two-pass: first build bare/qualified
-            // without harvests, then lift harvested tags from the
-            // defining file's bare table (or host dirs), then rebuild
-            // so locals referencing harvests resolve.
-            super::typing::build_unit_tables(exec, &raw_bare, &targets_all, &exports_map)?;
+            // resolve in their defining file's namespace on demand
+            // inside the single unit-table build below, then stay
+            // visible everywhere. No second pass: the request list is
+            // scanned first and handed to the builder, so locals
+            // referencing harvests resolve in the same pass that
+            // defines them. Every failure propagates: a broken harvest
+            // fails the closure even when unused.
+            let mut to_harvest: Vec<super::typing::HarvestRequest> = Vec::new();
             {
-                let mut to_harvest: Vec<(Option<String>, String, String)> = Vec::new();
-                // (defining file key or None for host, type name, host path)
                 let mut scan_steps = |steps: &[Step], dir: &GuardedPath, is_entry: bool| {
                     for step in steps {
                         if let StepKind::ImportFuncs {
@@ -1003,7 +1003,11 @@ pub fn validate_script_closure<P: ProcessManager>(
                                 is_entry,
                             );
                             for t in type_names {
-                                to_harvest.push((defining.clone(), t.clone(), path.clone()));
+                                to_harvest.push(super::typing::HarvestRequest {
+                                    defining: defining.clone(),
+                                    host: defining.is_none().then(|| path.clone()),
+                                    name: t.clone(),
+                                });
                             }
                         }
                     }
@@ -1012,54 +1016,14 @@ pub fn validate_script_closure<P: ProcessManager>(
                 for file in files {
                     scan_steps(&file.steps, &file.dir, false);
                 }
-                let mut made_progress = false;
-                for (defining_opt, tname, host_path) in &to_harvest {
-                    if exec.type_registry.harvested.contains_key(tname) {
-                        continue;
-                    }
-                    if let Some(fkey) = defining_opt {
-                        if let Some(tag) = exec
-                            .type_registry
-                            .units
-                            .get(fkey)
-                            .and_then(|m| m.get(tname))
-                            .cloned()
-                        {
-                            exec.type_registry.harvested.insert(tname.clone(), tag);
-                            made_progress = true;
-                        }
-                    } else {
-                        // Host harvest: only the named host module or
-                        // a builtin may contribute. Ownership lives on
-                        // the descriptor entry, so `HOST_A` never lifts
-                        // a type owned by `HOST_B`.
-                        let owned_tag = if let Some(tag) = TypeTag::builtin(tname) {
-                            Some(tag)
-                        } else if let Some(entry) = exec.types.get(tname) {
-                            if entry.module == *host_path {
-                                Some(TypeTag::Custom(entry.descriptor))
-                            } else {
-                                None
-                            }
-                        } else if let Some(entry) = exec.record_schemas.get(tname) {
-                            if entry.module == *host_path {
-                                Some(TypeTag::Record(entry.fields.clone()))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                        if let Some(tag) = owned_tag {
-                            exec.type_registry.harvested.insert(tname.clone(), tag);
-                            made_progress = true;
-                        }
-                    }
-                }
-                if made_progress {
-                    super::typing::build_unit_tables(exec, &raw_bare, &targets_all, &exports_map)?;
-                }
             }
+            super::typing::build_unit_tables(
+                exec,
+                &raw_bare,
+                &targets_all,
+                &exports_map,
+                &to_harvest,
+            )?;
             // Direct host harvests (`IMPORT [HOST AS HM]` type-only) still
             // need `HM::HOST_TYPE` entries for the importing unit: the
             // table builder already binds host-owned types per alias, so
@@ -1691,9 +1655,23 @@ fn is_compatible(actual: &TypeTag, declared: &TypeTag) -> bool {
     }
 }
 
+/// Whether `other` fits inside a union's member set: a concrete
+/// type fits when it equals some member; a union fits when every
+/// one of its members equals some member here. Single owner for the
+/// subset half of [`unify`], so joins cannot drift from membership.
+fn union_covers(members: &[TypeTag], other: &TypeTag) -> bool {
+    match other {
+        TypeTag::Union(_, om) => om
+            .iter()
+            .all(|m| members.iter().any(|s| tags_equal(s, m))),
+        _ => members.iter().any(|s| tags_equal(s, other)),
+    }
+}
+
 /// Unify two terminal types: equal stays, any `ANY` widens to `ANY`
-/// (unidirectional — `ANY` never narrows to concrete), disjoint
-/// concrete types fail naming both.
+/// (unidirectional — `ANY` never narrows to concrete), subset-union
+/// joins yield the enclosing union, same-kind containment widens to
+/// the bare word, everything else fails naming both.
 fn unify(left: TypeTag, right: TypeTag, ctx: &str) -> DiagnosticResult<TypeTag> {
     if tags_equal(&left, &right) {
         return Ok(left);
@@ -1701,12 +1679,19 @@ fn unify(left: TypeTag, right: TypeTag, ctx: &str) -> DiagnosticResult<TypeTag> 
     if matches!(left, TypeTag::Any) || matches!(right, TypeTag::Any) {
         return Ok(TypeTag::Any);
     }
-    // Unions widen on mixed joins: member-wise unification would mint
-    // precise-but-unreadable sets, while `ANY` already means "defer
-    // to runtime" everywhere else joins give up precision. Identical
-    // unions unify exactly through `tags_equal` above.
-    if matches!(left, TypeTag::Union(..)) || matches!(right, TypeTag::Union(..)) {
-        return Ok(TypeTag::Any);
+    // Subset-union joins: a member (or sub-union) joining its own
+    // union yields the enclosing union. Partially overlapping or
+    // disjoint unions fall through and fail loudly below: no `Any`
+    // degradation, so joins never silently widen.
+    if let TypeTag::Union(_, ref members) = left
+        && union_covers(members, &right)
+    {
+        return Ok(left);
+    }
+    if let TypeTag::Union(_, ref members) = right
+        && union_covers(members, &left)
+    {
+        return Ok(right);
     }
     // Same-kind containment: a shaped value IS its bare word, so mixed
     // branches widen to the general tag instead of failing. Narrowing
@@ -5527,13 +5512,17 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         })
     }
 
-    /// Resolve one `$ALIAS::NAME` read to its `CONST` tag: the static
-    /// twin of [`import::resolve_const_ref`](super::import::resolve_const_ref).
-    /// Alias matching runs through the shared classifier; only
-    /// `EXPORT`ed `CONST` bindings resolve. Unknown aliases stay
-    /// lenient without the closure (single-file probes) and fail
-    /// closed on it; a `LET` spelling with the same name names the
-    /// real error (never exportable) instead of an unknown-name miss.
+    /// Resolve one `$ALIAS::NAME` read to its `CONST` tag. Holder
+    /// classification and forward chasing live once in
+    /// [`native`](super::native) (`const_holder_files`,
+    /// `chase_const_forward`, `missing_const_hint`) over the shared
+    /// `ModuleGraphView`, so static and runtime cannot drift; this is
+    /// the static tag-read over that shared walk (runtime reads values
+    /// in `import::resolve_const_ref`). Only `EXPORT`ed `CONST`
+    /// bindings resolve. Unknown aliases stay lenient without the
+    /// closure (single-file probes) and fail closed on it; a `LET`
+    /// spelling with the same name names the real error (never
+    /// exportable) instead of an unknown-name miss.
     fn resolve_const_ref(
         &self,
         alias: &str,
@@ -5542,7 +5531,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         scope: &Scope,
     ) -> DiagnosticResult<TypeTag> {
         use super::native::{
-            ConstHolders, chase_const_forward, const_holder_files, missing_const_hint,
+            ConstWalkError, const_terminal_files, missing_const_hint, unified_const_tag,
         };
         let at = || step_pos(scope.line, scope.col, scope.idx);
         let qualified = oxdock_parser::qualify(alias, name);
@@ -5551,14 +5540,13 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             targets: &self.file_targets,
             lets: &self.module_lets,
         };
-        // Holders through the shared walk: the static twin and the
-        // runtime twin classify identically, so a read accepted here
-        // serves there. Block imports layer over the unit table here
-        // too, unwinding with their block.
+        // One shared walk (classify + chase live in `native`): block
+        // imports layer over the unit table here too, unwinding with
+        // their block.
         let effective = self.effective_alias_targets(env);
-        let files = match const_holder_files(&view, &effective, alias, name) {
-            ConstHolders::Found(files) => files,
-            ConstHolders::NoAlias => {
+        let walk = match const_terminal_files(&view, &effective, alias, name, &qualified) {
+            Ok(walk) => walk,
+            Err(ConstWalkError::NoAlias) => {
                 if self.strict_qualified {
                     return Err(check_diag::check_const_no_alias_at(
                         &at(),
@@ -5568,7 +5556,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 }
                 return Ok(TypeTag::Any);
             }
-            ConstHolders::Ambiguous { alias, base, files } => {
+            Err(ConstWalkError::HolderAmbiguous { alias, base, files }) => {
                 return Err(check_diag::check_const_ambiguous_at(
                     &at(),
                     &alias,
@@ -5576,50 +5564,47 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     &files,
                 ));
             }
+            Err(ConstWalkError::Forward(diag)) => {
+                return Err(check_diag::check_ctx_wrap(&at(), &diag));
+            }
         };
-        // Tag lookup over exporting files, following qualified
-        // forwards to the defining files first so the tag and the LET
-        // check read terminal bindings, never forwards. Disjoint
-        // terminals union like disjoint holders: same tags read, and
-        // differing tags fall back to `ANY` since only the live branch
-        // initializes.
+        // Tag read over the shared terminals: terminal bindings, never
+        // forwards. Same tags read; differing tags fail ambiguous
+        // through the shared rule, so platform branches must agree.
         let mut tags: Vec<TypeTag> = Vec::new();
-        for file in &files {
-            let terminals = chase_const_forward(&view, file, name, &qualified)
-                .map_err(|diag| check_diag::check_ctx_wrap(&at(), &diag))?;
-            for terminal in &terminals {
-                let Some(binding) = self
-                    .module_lets
-                    .get(terminal)
-                    .and_then(|lets| lets.iter().find(|entry| entry.name == name))
-                else {
-                    continue;
-                };
-                if !binding.is_const {
-                    return Err(check_diag::check_const_is_let_at(&at(), &qualified));
+        for terminal in &walk.terminals {
+            let Some(binding) = self
+                .module_lets
+                .get(terminal)
+                .and_then(|lets| lets.iter().find(|entry| entry.name == name))
+            else {
+                continue;
+            };
+            if !binding.is_const {
+                return Err(check_diag::check_const_is_let_at(&at(), &qualified));
+            }
+            tags.push(binding.tag.clone());
+        }
+        if tags.is_empty() {
+            let hint = missing_const_hint(&view, &effective, alias, name);
+            match hint {
+                Some(hint) => {
+                    return Err(check_diag::check_const_hinted_at(&at(), &qualified, &hint));
                 }
-                tags.push(binding.tag.clone());
-            }
-        }
-        if tags.len() > 1 {
-            let first = tags[0].clone();
-            if !tags.iter().all(|tag| tags_equal(&first, tag)) {
-                return Ok(TypeTag::Any);
-            }
-        }
-        match tags.into_iter().next() {
-            Some(tag) => Ok(tag),
-            None => {
-                let hint = missing_const_hint(&view, &effective, alias, name);
-                match hint {
-                    Some(hint) => Err(check_diag::check_const_hinted_at(&at(), &qualified, &hint)),
-                    None => Err(check_diag::check_const_no_alias_at(
+                None => {
+                    return Err(check_diag::check_const_no_alias_at(
                         &at(),
                         &qualified,
                         alias,
-                    )),
+                    ));
                 }
             }
+        }
+        match unified_const_tag(tags, walk.holders) {
+            Ok(tag) => Ok(tag),
+            Err(files) => Err(check_diag::check_const_ambiguous_at(
+                &at(), alias, name, &files,
+            )),
         }
     }
 
@@ -6235,6 +6220,43 @@ mod tests {
             &unify(TypeTag::Any, TypeTag::Map, "t").expect("widen"),
             &TypeTag::Any
         ));
+        assert!(unify(TypeTag::Int, TypeTag::String, "t").is_err());
+    }
+
+    #[test]
+    fn unify_keeps_enclosing_union_for_subsets() {
+        // SEV-2: a member (or sub-union) joining its own union yields
+        // the enclosing union instead of failing or degrading to Any.
+        let union = TypeTag::union(vec![TypeTag::Int, TypeTag::String]);
+        assert!(tags_equal(
+            &unify(union.clone(), TypeTag::Int, "t").expect("member into union"),
+            &union
+        ));
+        assert!(tags_equal(
+            &unify(TypeTag::String, union.clone(), "t").expect("member into union"),
+            &union
+        ));
+        let wider = TypeTag::union(vec![TypeTag::Int, TypeTag::Float, TypeTag::String]);
+        let narrower = TypeTag::union(vec![TypeTag::Int, TypeTag::String]);
+        assert!(tags_equal(
+            &unify(wider.clone(), narrower.clone(), "t").expect("sub-union"),
+            &wider
+        ));
+        assert!(tags_equal(
+            &unify(narrower.clone(), wider.clone(), "t").expect("sub-union"),
+            &wider
+        ));
+        // Identical unions unify exactly.
+        assert!(tags_equal(
+            &unify(union.clone(), union.clone(), "t").expect("same union"),
+            &union
+        ));
+        // Disjoint and partially overlapping joins still fail loudly:
+        // no silent widening, no Any degradation.
+        assert!(unify(union.clone(), TypeTag::Bool, "t").is_err());
+        assert!(unify(TypeTag::Bool, union.clone(), "t").is_err());
+        let partial = TypeTag::union(vec![TypeTag::String, TypeTag::Bool]);
+        assert!(unify(union.clone(), partial.clone(), "t").is_err());
         assert!(unify(TypeTag::Int, TypeTag::String, "t").is_err());
     }
 

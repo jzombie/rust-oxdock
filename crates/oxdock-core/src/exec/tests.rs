@@ -12654,6 +12654,252 @@ fn disjoint_imported_same_shape_coexists() {
 }
 
 #[test]
+fn harvested_bare_type_resolves_inside_type_definitions() {
+    // SEV-1: single-pass harvest roots. The entry bare-harvests `BAR`
+    // and defines `FOO = MAP<x: BAR>`; the closure builds once with
+    // the harvest resolved on demand, so the local definition sees
+    // it. The old two-pass bootstrap aborted its first pass here.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "base_harvest.oxdock",
+        indoc! {r#"
+            TYPE BAR = STRING
+            EXPORT TYPE BAR
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [[TYPE BAR FROM "base_harvest.oxdock"]]
+        TYPE FOO = MAP<x: BAR>
+        LET $f: FOO = {x: "ok"}
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("harvested bare type resolves inside local definitions");
+    assert_eq!(
+        bindings
+            .get("f")
+            .and_then(|v| v.as_map())
+            .and_then(|m| m.get("x"))
+            .and_then(|v| v.as_str()),
+        Some("ok")
+    );
+}
+
+#[test]
+fn unused_broken_type_fails_closure() {
+    // Strictness: no poison. A reachable file defining a broken type
+    // fails the closure even when nothing uses it; dead code hides
+    // nothing.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "bad_types.oxdock",
+        indoc! {r#"
+            TYPE BROKEN = NONEXISTENT
+            EXPORT TYPE BROKEN
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT ["bad_types.oxdock" AS BAD]
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("NONEXISTENT"),
+        "unused broken export must fail naming the missing name: {rendered}"
+    );
+}
+
+#[test]
+fn qualified_use_of_broken_target_fails_closed() {
+    // No skip-to-good-branch: overlapping same-alias imports where
+    // one target's export is broken fail the closure; the good
+    // branch never masks the broken one.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a_broken.oxdock",
+        indoc! {r#"
+            TYPE FOO = MAP<x: MISSING>
+            EXPORT TYPE FOO
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "b_good.oxdock",
+        indoc! {r#"
+            TYPE FOO = MAP<x: STRING>
+            EXPORT TYPE FOO
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        [bool:true] IMPORT ["a_broken.oxdock" AS LIB]
+        [bool:true] IMPORT ["b_good.oxdock" AS LIB]
+        LET $x: LIB::FOO = {x: "ok"}
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("MISSING"),
+        "broken qualified target must fail naming the missing name: {rendered}"
+    );
+}
+
+#[test]
+fn disjoint_const_differing_tags_fail_ambiguous() {
+    // CONST parity with types: disjoint guards with differing tags
+    // fail ambiguous instead of degrading to `Any`, so platform
+    // branches must agree on shape.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "mac_const.oxdock",
+        indoc! {r#"
+            CONST $N: INT = 1
+            EXPORT CONST $N
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "lin_const.oxdock",
+        indoc! {r#"
+            CONST $N: STRING = "x"
+            EXPORT CONST $N
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        [os:macos] IMPORT ["mac_const.oxdock" AS LIB]
+        [not(os:macos)] IMPORT ["lin_const.oxdock" AS LIB]
+        LET $n: INT = $LIB::N
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("ambiguous"),
+        "disjoint differing CONST tags must fail ambiguous: {rendered}"
+    );
+}
+
+#[test]
+fn disjoint_const_same_tags_coexist() {
+    // Platform-conditional CONSTs stay usable when the tags agree:
+    // disjoint guards with identical tags read on every host.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "mac_same_const.oxdock",
+        indoc! {r#"
+            CONST $N: INT = 1
+            EXPORT CONST $N
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "lin_same_const.oxdock",
+        indoc! {r#"
+            CONST $N: INT = 2
+            EXPORT CONST $N
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        [os:macos] IMPORT ["mac_same_const.oxdock" AS LIB]
+        [not(os:macos)] IMPORT ["lin_same_const.oxdock" AS LIB]
+        LET $n: INT = $LIB::N
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("disjoint same-tag CONSTs coexist");
+    assert!(bindings.get("n").and_then(|v| v.as_i64()).is_some());
+}
+
+#[test]
+fn guarded_let_member_into_union_joins() {
+    // SEV-2: joining a member with its own union across platform
+    // guards yields the enclosing union. `$v` is `INT` on one branch
+    // and `INT|STRING` on the other; the unguarded read is
+    // `INT|STRING`, so the assignment checks instead of failing to
+    // unify or degrading to `Any`.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        [os:macos] LET $v: INT = 1
+        [not(os:macos)] LET $v: INT|STRING = "a"
+        LET $w: INT|STRING = $v
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("member-into-union join checks");
+    assert!(
+        bindings.contains_key("w"),
+        "joined binding must exist on every host"
+    );
+}
+
+#[test]
+fn host_harvest_cannot_lift_foreign_owned_type() {
+    // Ownership: a bare host harvest naming `HOST_A` resolves
+    // builtins, `HOST_A`-owned types, and empty-module (global)
+    // registrations, but never a type owned by `HOST_B`.
+    // `host_owned_tag_free` is the single owner both qualified reads
+    // and harvest roots run.
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    let fields: std::sync::Arc<[oxdock_parser::Field]> =
+        std::sync::Arc::from([oxdock_parser::Field {
+            name: "x".to_string(),
+            ty: TypeTag::Int,
+            docs: "",
+            optional: false,
+            default: None,
+            alias: None,
+        }]);
+    state.record_schemas.insert(
+        "BTYPE".to_string(),
+        super::state::RecordSchemaEntry {
+            fields: fields.clone(),
+            module: "HOST_B".to_string(),
+        },
+    );
+    state.record_schemas.insert(
+        "GTYPE".to_string(),
+        super::state::RecordSchemaEntry {
+            fields: fields.clone(),
+            module: String::new(),
+        },
+    );
+    assert!(
+        state.host_owned_tag_free("HOST_A", "BTYPE").is_none(),
+        "HOST_A must never lift HOST_B-owned BTYPE"
+    );
+    assert!(
+        state.host_owned_tag_free("HOST_B", "BTYPE").is_some(),
+        "HOST_B serves its own BTYPE"
+    );
+    assert!(
+        state.host_owned_tag_free("HOST_A", "GTYPE").is_some(),
+        "empty-module GTYPE stays globally visible"
+    );
+    assert!(
+        state
+            .host_owned_tag_free("HOST_A", "STRING")
+            .is_some(),
+        "builtins resolve under any host"
+    );
+}
+
+#[test]
 fn exported_record_defaults_materialize() {
     // Exported `MAP<retries: INT = 3>` keeps its default through the
     // per-unit `TypeTag` tables (no string round-trip loss): `{}` fills

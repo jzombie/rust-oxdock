@@ -550,6 +550,86 @@ pub(super) fn chase_const_forward<S: ModuleGraphView>(
     Ok(terminals)
 }
 
+/// Neutral failure of the shared qualified-`CONST` walk. Holders stay
+/// neutral so each side maps them with its own position context
+/// (static line/col, runtime none); chase failures already carry
+/// their keyed diagnostic. Single owner for the classify-then-chase
+/// flow: static tag reads and runtime value reads both run this one
+/// walk instead of restating it.
+pub(super) enum ConstWalkError {
+    /// The alias is unknown to the resolving unit.
+    NoAlias,
+    /// Several overlapping files hold the base.
+    HolderAmbiguous {
+        alias: String,
+        base: String,
+        files: HashSet<String>,
+    },
+    /// Forward chasing failed with its keyed diagnostic.
+    Forward(Diagnostic),
+}
+
+/// Terminal and holder files of one `ALIAS::NAME` read through the
+/// shared walk. Terminals are the defining files after forwarding;
+/// holders are the alias-target files for ambiguity reports.
+pub(super) struct ConstTerminals {
+    pub holders: Vec<String>,
+    pub terminals: Vec<String>,
+}
+
+/// Shared classify-then-chase flow for one qualified-`CONST` read:
+/// holder classification through [`const_holder_files`], then
+/// [`chase_const_forward`] per holder with terminals sorted and
+/// deduped. Both the static tag read and the runtime value read run
+/// this instead of restating the branches.
+pub(super) fn const_terminal_files<S: ModuleGraphView>(
+    view: &S,
+    unit_targets: &AliasTargets,
+    alias: &str,
+    name: &str,
+    qualified: &str,
+) -> Result<ConstTerminals, ConstWalkError> {
+    let holders = match const_holder_files(view, unit_targets, alias, name) {
+        ConstHolders::Found(holders) => holders,
+        ConstHolders::NoAlias => return Err(ConstWalkError::NoAlias),
+        ConstHolders::Ambiguous { alias, base, files } => {
+            return Err(ConstWalkError::HolderAmbiguous { alias, base, files });
+        }
+    };
+    let mut terminals: Vec<String> = Vec::new();
+    for file in &holders {
+        match chase_const_forward(view, file, name, qualified) {
+            Ok(mut found) => terminals.append(&mut found),
+            Err(diag) => return Err(ConstWalkError::Forward(diag)),
+        }
+    }
+    terminals.sort();
+    terminals.dedup();
+    Ok(ConstTerminals { holders, terminals })
+}
+
+/// Shared tag rule for platform branches: same tags read, differing
+/// tags name the holder files for the caller's ambiguity diagnostic.
+/// Single owner for the "branches must agree on shape" rule so no
+/// reader degrades to `Any`.
+pub(super) fn unified_const_tag(
+    tags: Vec<TypeTag>,
+    holders: Vec<String>,
+) -> Result<TypeTag, HashSet<String>> {
+    let Some(first) = tags.first().cloned() else {
+        return Err(holders.into_iter().collect());
+    };
+    let first_render = render_structural(&first);
+    if tags
+        .iter()
+        .all(|tag| render_structural(tag) == first_render)
+    {
+        Ok(first)
+    } else {
+        Err(holders.into_iter().collect())
+    }
+}
+
 fn chase_from<S: ModuleGraphView>(
     view: &S,
     current: &str,

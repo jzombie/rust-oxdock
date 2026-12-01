@@ -254,20 +254,25 @@ impl<P: ProcessManager> ExecState<P> {
     }
 
     /// Host-owned tag for `HM::T`: builtins always, plus the named
-    /// custom or schema only when its entry module matches `host`.
+    /// custom or schema when its entry module matches `host` or is
+    /// empty. Empty module means global registration (`register_type`,
+    /// startup descriptors): globally visible, so any host alias may
+    /// serve it. A non-empty foreign module never leaks across hosts.
     /// Ownership lives on the descriptor entry, never a side map.
-    fn host_owned_tag_free(&self, host: &str, name: &str) -> Option<TypeTag> {
+    /// Single owner for host-module attribution: qualified reads and
+    /// harvest roots both run here.
+    pub(super) fn host_owned_tag_free(&self, host: &str, name: &str) -> Option<TypeTag> {
         if let Some(tag) = TypeTag::builtin(name) {
             return Some(tag);
         }
         if let Some(entry) = self.types.get(name) {
-            if entry.module == host {
+            if entry.module == host || entry.module.is_empty() {
                 return Some(TypeTag::Custom(entry.descriptor));
             }
             return None;
         }
         if let Some(entry) = self.record_schemas.get(name) {
-            if entry.module == host {
+            if entry.module == host || entry.module.is_empty() {
                 return Some(TypeTag::Record(entry.fields.clone()));
             }
             return None;
@@ -316,10 +321,10 @@ impl<P: ProcessManager> ExecState<P> {
                 {
                     matches.push((tag, guard.clone()));
                 }
-                // Missing (poisoned/unbuilt) exports simply miss here;
-                // the 0-match unknown below names the use site. No
-                // harvested fallback: an unrelated global must never
-                // satisfy a file-qualified read.
+                // Missing entries miss here; the 0-match unknown below
+                // names the use site as a hard fail. No harvested
+                // fallback: an unrelated global must never satisfy a
+                // file-qualified read.
             } else if let Some(host) = host_opt
                 && let Some(tag) = self.host_owned_tag_free(host, base)
             {
@@ -754,18 +759,30 @@ pub fn collect_type_aliases<P: ProcessManager>(
     Ok(aliases)
 }
 
+/// One bare `IMPORT [TYPE T FROM "file"]` harvest request: the
+/// defining file key and the host module name (`None` for file
+/// harvests, `Some` for host harvests; exactly one is set).
+/// Collected up front so the unit-table build resolves harvests on
+/// demand in a single pass instead of building blind and rebuilding
+/// after a lift.
+pub(crate) struct HarvestRequest {
+    pub defining: Option<String>,
+    pub host: Option<String>,
+    pub name: String,
+}
+
 /// Clean per-unit resolver: resolves a bare name in its defining
 /// unit's namespace (locals plus that unit's own qualified imports
 /// plus harvested globals plus host/builtins), never caller entries.
 /// Stores `TypeTag` directly so defaults and field aliases survive.
-/// Cycles propagate as errors; other failures poison (leave absent)
-/// so unused broken exports never break the closure while use sites
-/// still fail deterministically.
+/// Every failure propagates: broken exports fail the closure even
+/// when unused, so no dead code hides a bad shape.
 struct CleanResolver<'a, P: ProcessManager> {
     state: &'a ExecState<P>,
     raw_bare: &'a HashMap<String, HashMap<String, String>>,
     targets: &'a HashMap<String, super::native::AliasTargets>,
     exports: &'a HashMap<String, Vec<String>>,
+    harvests: HashMap<String, (Option<String>, Option<String>)>,
     bare_cache: HashMap<(String, String), TypeTag>,
     stack: Vec<(String, String)>,
     harvested: HashMap<String, TypeTag>,
@@ -791,27 +808,52 @@ impl<'a, P: ProcessManager> CleanResolver<'a, P> {
         None
     }
 
+    /// Host-owned tag for the resolver: the shared
+    /// [`ExecState::host_owned_tag_free`] rule, minus bare
+    /// `LIST`/`MAP`/`HANDLE`, which need payloads and fail with their
+    /// declaration errors instead of resolving here.
     fn host_owned_tag(&self, host: &str, name: &str) -> Option<TypeTag> {
-        if let Some(tag) = TypeTag::builtin(name) {
-            return Some(tag);
-        }
-        if let Some(entry) = self.state.types.get(name) {
-            if entry.module == host {
-                return Some(TypeTag::Custom(entry.descriptor));
-            }
-            // Owned by a different host (or startup global): never
-            // leak across hosts.
+        // Bare LIST/MAP/HANDLE need payloads: fail with the
+        // declaration error downstream instead of resolving here.
+        if name == MAP_TYPE_NAME || name == LIST_TYPE_NAME || name == HANDLE_TYPE_NAME {
             return None;
         }
-        if let Some(entry) = self.state.record_schemas.get(name) {
-            if entry.module == host {
-                return Some(TypeTag::Record(entry.fields.clone()));
-            }
-            return None;
+        self.state.host_owned_tag_free(host, name)
+    }
+
+    /// Resolve one bare harvest request in its home namespace:
+    /// file harvests resolve in the defining file (recursing through
+    /// further harvests with cycle detection). Host harvests resolve
+    /// through the shared host-ownership rule, so `HOST_A` can never
+    /// lift a type owned by `HOST_B`, while empty-module (global)
+    /// registrations stay visible everywhere. Single owner for
+    /// harvest roots: the build pre-pass and the on-demand use-site
+    /// path both run here, so eager and lazy harvests cannot drift.
+    /// Anything unresolvable fails closed.
+    fn harvest_tag(
+        &mut self,
+        defining: &Option<String>,
+        host: &Option<String>,
+        name: &str,
+    ) -> DiagnosticResult<TypeTag> {
+        if let Some(fkey) = defining {
+            return self.resolve_bare(fkey, name);
         }
-        // Not a host-owned name: fall through to builtin check already
-        // done; unknown here.
-        None
+        if let Some(host_name) = host
+            && let Some(tag) = self.host_owned_tag(host_name, name)
+        {
+            return Ok(tag);
+        }
+        // No defining file and no owning host answers: fail closed.
+        // (Unresolvable bare harvest lines with no referencing
+        // definition never reach here; the runtime import gate reports
+        // those naming the host.)
+        Err(typing_diag::typing_unknown(
+            name,
+            &self.state.type_names(),
+            &self.state.schema_names(),
+            &self.state.alias_names(),
+        ))
     }
 
     fn resolve_bare(&mut self, unit: &str, name: &str) -> DiagnosticResult<TypeTag> {
@@ -840,9 +882,22 @@ impl<'a, P: ProcessManager> CleanResolver<'a, P> {
         if let Some(tag) = self.harvested.get(name) {
             return Ok(tag.clone());
         }
+        // Bare harvests resolve on demand in the defining file's
+        // namespace (single pass: no build-then-lift-then-rebuild).
+        // Cycles thread through `self.stack` like every other alias
+        // hop; genuinely unknown names fail closed below with zero
+        // suppression.
+        if let Some((defining, host)) = self.harvests.get(name).cloned() {
+            self.stack.push((unit.to_string(), name.to_string()));
+            let out = self.harvest_tag(&defining, &host, name);
+            self.stack.pop();
+            let tag = out?;
+            self.harvested.insert(name.to_string(), tag.clone());
+            return Ok(tag);
+        }
         // Bare LIST/MAP/HANDLE need payloads: fail here with the
         // declaration error so `TYPE H = HANDLE` names the rule
-        // instead of poisoning to `unknown type`.
+        // instead of falling through to `unknown type`.
         if name == MAP_TYPE_NAME {
             return Err(typing_diag::typing_bare_map());
         }
@@ -857,9 +912,9 @@ impl<'a, P: ProcessManager> CleanResolver<'a, P> {
             // intended (they are not file-private).
             return Ok(tag);
         }
-        // Missing bare name: poison (leave absent) so unused broken
-        // exports never fail the closure; use sites fail deterministically
-        // with `unknown type`. Cycles use `alias_cycle` above and propagate.
+        // Missing bare name fails closed here; the closure propagates
+        // it even when unused, so no broken export hides. Cycles use
+        // `alias_cycle` above and propagate the same way.
         Err(typing_diag::typing_unknown(
             &format!("{unit}{MODULE_SEPARATOR}{name}"),
             &self.state.type_names(),
@@ -987,10 +1042,11 @@ impl<'a, P: ProcessManager> CleanResolver<'a, P> {
                 &self.state.alias_names(),
             ));
         };
-        // Collect every target exporting FOO with its guard: 0 matches
-        // unknown, 1 match returns, same-shape collapses, distinct
-        // shapes are ambiguous regardless of guards (no `Any` escape
-        // hatch for types).
+        // Collect every target exporting FOO: 0 matches unknown,
+        // 1 match returns, same-shape collapses, distinct shapes are
+        // ambiguous regardless of guards (no `Any` escape hatch for
+        // types). Every failure propagates: no poison, no silent
+        // skips, so broken exports fail the closure even when unused.
         // Same-shape matches collapse regardless of guards.
         let mut matches: Vec<(TypeTag, Option<oxdock_parser::GuardExpr>)> = Vec::new();
         for (file_opt, host_opt, guard) in entries {
@@ -1000,22 +1056,8 @@ impl<'a, P: ProcessManager> CleanResolver<'a, P> {
                 if !is_exported {
                     continue;
                 }
-                match self.resolve_bare(fkey, base) {
-                    Ok(tag) => {
-                        matches.push((tag, guard.clone()));
-                    }
-                    Err(e) => {
-                        // True cycles and definition errors (bad defaults,
-                        // collisions, parse failures) propagate; missing
-                        // (unknown) exports poison so other branches may
-                        // still hit and unused breakage stays silent.
-                        if is_poison(&e) {
-                            continue;
-                        } else {
-                            return Err(e);
-                        }
-                    }
-                }
+                let tag = self.resolve_bare(fkey, base)?;
+                matches.push((tag, guard.clone()));
             } else if let Some(host) = host_opt
                 && let Some(tag) = self.host_owned_tag(host, base)
             {
@@ -1046,59 +1088,64 @@ impl<'a, P: ProcessManager> CleanResolver<'a, P> {
     }
 }
 
-fn is_poison(e: &oxdock_diagnostics::Diagnostic) -> bool {
-    // Missing names poison (leave absent) so unused broken exports
-    // never fail the closure; use sites fail deterministically.
-    // All other failures (cycles, collisions, bad defaults, parse
-    // errors) propagate immediately.
-    e.key() == "dsl.typing.unknown"
-}
-
 /// Frozen per-unit type registry: each unit's bare names resolve to
 /// `TypeTag` directly in the defining file's namespace (never the
 /// importer's), preserving defaults and field aliases without string
-/// round-tripping. Built once per closure; qualified `ALIAS::NAME`
+/// round-tripping. Built once per closure in a single pass:
+/// `harvests` lets bare `IMPORT [TYPE T FROM "f"]` names resolve on
+/// demand in their defining file's namespace, so no
+/// build-then-lift-then-rebuild race. Qualified `ALIAS::NAME`
 /// resolves on demand through live `AliasTargets`, never from a
-/// precomputed table. Cycles propagate; other failures poison (leave
-/// absent) so unused broken exports never break the closure while use
-/// sites still fail deterministically.
+/// precomputed table. Every failure propagates: broken exports fail
+/// the closure even when unused, so no dead code hides a bad shape.
 pub(crate) fn build_unit_tables<P: ProcessManager>(
     state: &mut ExecState<P>,
     raw_bare: &HashMap<String, HashMap<String, String>>,
     targets: &HashMap<String, super::native::AliasTargets>,
     exports: &HashMap<String, Vec<String>>,
+    harvests: &[HarvestRequest],
 ) -> DiagnosticResult<()> {
     let mut bare_tags: HashMap<String, HashMap<String, TypeTag>> = HashMap::new();
+    let mut harvest_map: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    for req in harvests {
+        harvest_map
+            .entry(req.name.clone())
+            .or_insert((req.defining.clone(), req.host.clone()));
+    }
     let mut resolver = CleanResolver {
         state: &*state,
         raw_bare,
         targets,
         exports,
+        harvests: harvest_map,
         bare_cache: HashMap::new(),
         stack: Vec::new(),
         harvested: state.type_registry.harvested.clone(),
     };
+    // Eager file-harvest roots first: every file harvest resolves up
+    // front through the same `harvest_tag` owner the on-demand path
+    // uses, so both `TYPE` definitions referencing harvests and later
+    // use sites (`LET`, params) see them in this single pass. Nested
+    // harvests recurse with cycle detection; anything unresolvable
+    // fails the closure here even when unused. Host harvests skip
+    // this pass: the runtime import gate owns their "no such TYPE"
+    // report, and use sites resolve them globally on demand.
+    for req in harvests {
+        if req.defining.is_none() || resolver.harvested.contains_key(&req.name) {
+            continue;
+        }
+        let tag = resolver.harvest_tag(&req.defining, &req.host, &req.name)?;
+        resolver.harvested.insert(req.name.clone(), tag);
+    }
     for (unit, names) in raw_bare {
         for name in names.keys() {
-            // Poison only on missing (unknown): skip, leaving the name
-            // absent so use sites fail while unused breakage stays
-            // silent. Cycles, collisions, bad defaults, and parse
-            // failures propagate immediately with their real messages.
-            match resolver.resolve_bare(unit, name) {
-                Ok(tag) => {
-                    bare_tags
-                        .entry(unit.clone())
-                        .or_default()
-                        .insert(name.clone(), tag);
-                }
-                Err(e) => {
-                    if is_poison(&e) {
-                        continue;
-                    } else {
-                        return Err(e);
-                    }
-                }
-            }
+            // Every failure propagates: broken exports fail the closure
+            // even when unused. No poison, no silent skips.
+            let tag = resolver.resolve_bare(unit, name)?;
+            bare_tags
+                .entry(unit.clone())
+                .or_default()
+                .insert(name.clone(), tag);
         }
     }
     let harvested = std::mem::take(&mut resolver.harvested);

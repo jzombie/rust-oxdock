@@ -11,7 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 - Qualified `ALIAS::NAME` type spellings in `TYPE`, `LET`, `FOR`, and `FUNC` signatures (#341, #340, #338, #334): the parser accepts a single `::` qualified tail on an uppercase base and stores the joined spelling so per-unit resolution can split it without re-parsing. Imports of distinct types under one alias fail with the new `dsl.typing.ambiguous` diagnostic regardless of guards (no `Any` escape hatch for types; disjoint same-shape branches still collapse), distinct from `dsl.alias.cycle`.
 - Per-unit type resolution APIs (Host Rust API only, scripts are unaffected): `resolve_tag_for_unit`, `resolve_script_params_for_unit`, and `module_type_exports_map`. Function parameter types resolve in the defining unit's tables, so unimported qualified param types fail per defining file.
-- Regression coverage for colliding `BASE::ID` shapes, dry-run leakage without a call, exported defaults, homogeneous `MAP<INT>` cases, and cross-unit generic isolation (`scoped_generic_inner_never_shares_across_units`).
+- Single-pass harvest roots: bare `IMPORT [TYPE T FROM "f"]` names resolve on demand in their defining file's namespace through one shared `harvest_tag` owner, so locals referencing harvests build in the same pass that defines them. No build-then-lift-then-rebuild race.
+- Subset-union joins: `unify` returns the enclosing union when joining a member or sub-union with its own union, instead of failing or degrading to `Any`. Disjoint and partially overlapping joins still fail loudly.
+- Regression coverage for colliding `BASE::ID` shapes, dry-run leakage without a call, exported defaults, homogeneous `MAP<INT>` cases (including nested `LIST<MAP<INT>>` positions), unused broken exports failing the closure, qualified broken targets failing closed, disjoint `CONST` tag agreement, and cross-unit generic isolation (`scoped_generic_inner_never_shares_across_units`).
 
 ### Changed
 
@@ -26,7 +28,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 - `McpSession::init` populates `state.module_table` so nested module imports resolve under MCP like they do in script mode.
 - Type alias collection errors propagate during execution setup instead of being ignored.
+- `dsl.typing.ambiguous` is fail-closed on every path: distinct-type and distinct-`CONST`-tag imports fail regardless of guards, unused broken exports fail the closure (no poison suppression), and subset-union joins keep the enclosing union instead of degrading to `Any`. Bare host harvests resolve through the shared host-ownership rule, so a harvest naming one host can never lift a type owned by another (empty-module global registrations stay visible everywhere).
 - `MODULE_SEPARATOR` is the single owner for `::` rendering in placeholder diagnostics and registry listings; no hardcoded `"::"` remains on those paths.
+- Static and runtime `CONST` reads run one shared classify-then-chase walk (`const_terminal_files` with a shared tag-unification rule), and import candidate order lives once (`top_level_candidates`) for filesystem and closure-keyed resolution alike; no static twin restates the runtime branches.
 
 ## [0.47.0-alpha] - 2026-11-30
 

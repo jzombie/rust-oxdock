@@ -2986,7 +2986,19 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                 for (unit, record) in cx.state.modules.iter() {
                     exports_map.insert(unit.clone(), record.exports.types.clone());
                 }
-                super::typing::build_unit_tables(cx.state, &raw_bare, &targets_all, &exports_map)?;
+                // Direct-API lazy build: no closure harvest scan here,
+                // so bare `IMPORT [TYPE T FROM "f"]` harvests have no
+                // requests to resolve on demand. Anything referencing
+                // such a name fails closed as unknown instead of
+                // silently missing: the closure path above is the
+                // owner for harvest-aware builds.
+                super::typing::build_unit_tables(
+                    cx.state,
+                    &raw_bare,
+                    &targets_all,
+                    &exports_map,
+                    &[],
+                )?;
             }
             // Module-owned bodies execute with their module on the
             // context stack, so name resolution falls back to the
