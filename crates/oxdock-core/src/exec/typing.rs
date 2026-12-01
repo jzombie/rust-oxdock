@@ -260,17 +260,29 @@ impl TypeSnapshot {
         bare
     }
 
-    /// Every script alias name, sorted. Backs discovery listings
-    /// and unknown-type errors alongside schemas.
-    pub fn alias_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.type_aliases.keys().cloned().collect();
+    /// Unit-scoped alias names: only aliases defined in `unit` plus
+    /// bare harvests visible to `unit`. Single owner for leak-free
+    /// discovery so file-private `TYPE`s never leak across units.
+    pub fn alias_names_for_unit(&self, unit: &str) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        if let Some(map) = self.type_registry.units.get(unit) {
+            names.extend(map.keys().cloned());
+        }
+        if let Some(map) = self.type_registry.harvested.get(unit) {
+            for name in map.keys() {
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+        }
         names.sort();
         names
     }
 
-    /// The canonical target spelling of one script alias, if defined.
-    /// Backs `TYPE_DESCRIBE` so aliases introspect like named types.
-    pub fn alias_target(&self, name: &str) -> Option<String> {
+    /// Raw alias target store. Private: discovery runs through
+    /// `alias_names_for_unit`; introspection through
+    /// `ExecState::alias_target_for_unit` which gates visibility first.
+    pub(crate) fn raw_alias_target(&self, name: &str) -> Option<String> {
         self.type_aliases.get(name).cloned()
     }
 
@@ -411,9 +423,9 @@ impl TypeSnapshot {
                     "{}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}",
                     scope.unit
                 ),
-                &self.type_names(),
+                &self.type_names_for_unit(scope.unit),
                 &self.schema_names(),
-                &self.alias_names(),
+                &self.alias_names_for_unit(scope.unit),
             )
         };
         // Qualified builtins never resolve: `MOD::STRING` fails closed
@@ -526,9 +538,9 @@ impl TypeSnapshot {
         }
         Err(typing_diag::typing_unknown(
             name,
-            &self.type_names(),
+            &self.type_names_for_unit(scope.unit),
             &self.schema_names(),
-            &self.alias_names(),
+            &self.alias_names_for_unit(scope.unit),
         ))
     }
 
@@ -632,9 +644,9 @@ impl TypeSnapshot {
             if base.contains(MODULE_SEPARATOR) {
                 return Err(typing_diag::typing_unknown(
                     name,
-                    &self.type_names(),
+                    &self.type_names_for_unit(scope.unit),
                     &self.schema_names(),
-                    &self.alias_names(),
+                    &self.alias_names_for_unit(scope.unit),
                 ));
             }
             self.resolve_named_with_targets(scope, name, depth)?;
@@ -895,6 +907,7 @@ impl<'a> CleanResolver<'a> {
     /// unresolvable fails closed.
     fn harvest_tag(
         &mut self,
+        importer: &str,
         defining: &Option<String>,
         host: &Option<String>,
         name: &str,
@@ -910,9 +923,9 @@ impl<'a> CleanResolver<'a> {
             if !exported {
                 return Err(typing_diag::typing_unknown(
                     name,
-                    &self.state.type_names(),
+                    &self.state.type_names_for_unit(importer),
                     &self.state.schema_names(),
-                    &self.state.alias_names(),
+                    &self.state.alias_names_for_unit(importer),
                 ));
             }
             return self.resolve_bare(fkey, name);
@@ -928,9 +941,9 @@ impl<'a> CleanResolver<'a> {
         // those naming the host.)
         Err(typing_diag::typing_unknown(
             name,
-            &self.state.type_names(),
+            &self.state.type_names_for_unit(importer),
             &self.state.schema_names(),
-            &self.state.alias_names(),
+            &self.state.alias_names_for_unit(importer),
         ))
     }
 
@@ -971,7 +984,7 @@ impl<'a> CleanResolver<'a> {
         // import never leaks into a sibling.
         if let Some((defining, host)) = self.harvests.get(&key).cloned() {
             self.stack.push((unit.to_string(), name.to_string()));
-            let out = self.harvest_tag(&defining, &host, name);
+            let out = self.harvest_tag(unit, &defining, &host, name);
             self.stack.pop();
             let tag = out?;
             self.harvested.insert(key.clone(), tag.clone());
@@ -1003,9 +1016,9 @@ impl<'a> CleanResolver<'a> {
         // `alias_cycle` above and propagate the same way.
         Err(typing_diag::typing_unknown(
             &format!("{unit}{MODULE_SEPARATOR}{name}"),
-            &self.state.type_names(),
+            &self.state.type_names_for_unit(unit),
             &self.state.schema_names(),
-            &self.state.alias_names(),
+            &self.state.alias_names_for_unit(unit),
         ))
     }
 
@@ -1114,9 +1127,9 @@ impl<'a> CleanResolver<'a> {
                     if base.contains(MODULE_SEPARATOR) {
                         return Err(typing_diag::typing_unknown(
                             name,
-                            &self.state.type_names(),
+                            &self.state.type_names_for_unit(unit),
                             &self.state.schema_names(),
-                            &self.state.alias_names(),
+                            &self.state.alias_names_for_unit(unit),
                         ));
                     }
                     let _ = self.resolve_qualified(unit, alias, base)?;
@@ -1144,9 +1157,9 @@ impl<'a> CleanResolver<'a> {
         let unknown = || {
             typing_diag::typing_unknown(
                 &format!("{importer_unit}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}"),
-                &self.state.type_names(),
+                &self.state.type_names_for_unit(importer_unit),
                 &self.state.schema_names(),
-                &self.state.alias_names(),
+                &self.state.alias_names_for_unit(importer_unit),
             )
         };
         if TypeTag::builtin(base).is_some() {
@@ -1288,7 +1301,7 @@ pub fn build_unit_tables(
         if resolver.harvested.contains_key(&key) {
             continue;
         }
-        let tag = resolver.harvest_tag(&req.defining, &req.host, &req.name)?;
+        let tag = resolver.harvest_tag(&req.importer, &req.defining, &req.host, &req.name)?;
         resolver.harvested.insert(key, tag);
     }
     for (unit, names) in raw_bare {
@@ -1366,10 +1379,16 @@ impl TypeSnapshot {
                     }
                 }
                 if !known {
+                    // Registration check lists startup descriptors only:
+                    // file aliases never belong in the global registry view.
+                    let startup: Vec<String> = startup_descriptors()
+                        .into_iter()
+                        .map(|(name, _)| name.to_string())
+                        .collect();
                     return Err(typing_diag::typing_unregistered(
                         what,
                         descriptor.name,
-                        &self.type_names(),
+                        &startup,
                     ));
                 }
             }
@@ -1462,12 +1481,15 @@ impl TypeSnapshot {
     /// Every registered type name: startup descriptors plus script
     /// aliases. Module-owned types never list here. Scoped listings
     /// (`TYPES()`) show bare for imports.
-    pub fn type_names(&self) -> Vec<String> {
+    /// Unit-scoped type names for error listings: startup descriptors
+    /// plus only that unit's aliases. Prevents cross-file leakage in
+    /// `unknown type` diagnostics.
+    pub fn type_names_for_unit(&self, unit: &str) -> Vec<String> {
         let mut names: Vec<String> = startup_descriptors()
             .into_iter()
             .map(|(name, _)| name.to_string())
             .collect();
-        for name in self.alias_names() {
+        for name in self.alias_names_for_unit(unit) {
             if !names.contains(&name) {
                 names.push(name);
             }
@@ -1539,12 +1561,22 @@ impl<P: ProcessManager> ExecState<P> {
         self.type_env.schema_names()
     }
 
-    pub fn alias_names(&self) -> Vec<String> {
-        self.type_env.alias_names()
+    pub fn alias_names_for_unit(&self, unit: &str) -> Vec<String> {
+        self.type_env.alias_names_for_unit(unit)
     }
 
-    pub fn alias_target(&self, name: &str) -> Option<String> {
-        self.type_env.alias_target(name)
+    pub fn alias_target_for_unit(&self, unit: &str, name: &str) -> Option<String> {
+        // Only visible aliases introspect: file-private aliases from
+        // other units stay invisible even if the global map knows them.
+        if !self
+            .type_env
+            .alias_names_for_unit(unit)
+            .iter()
+            .any(|n| n == name)
+        {
+            return None;
+        }
+        self.type_env.raw_alias_target(name)
     }
 
     pub fn resolve_tag_with_targets(
@@ -1582,8 +1614,8 @@ impl<P: ProcessManager> ExecState<P> {
         self.type_env.describe_type(name)
     }
 
-    pub fn type_names(&self) -> Vec<String> {
-        self.type_env.type_names()
+    pub fn type_names_for_unit(&self, unit: &str) -> Vec<String> {
+        self.type_env.type_names_for_unit(unit)
     }
 
     /// Fail fast when any registered function declares param or return

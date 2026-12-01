@@ -525,7 +525,13 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                 // `ALIAS::TYPE` reads. Self-import gating in
                 // `imported_host_modules` keeps this from opening
                 // bare names.
-                record_executed_alias_full(cx.state, alias, None, Some(path.to_string()), Some(type_names.to_vec()));
+                record_executed_alias_full(
+                    cx.state,
+                    alias,
+                    None,
+                    Some(path.to_string()),
+                    Some(type_names.to_vec()),
+                );
             }
             // Bare harvests validate only; visibility still needs
             // IMPORT [MOD]. Recording the host would open every

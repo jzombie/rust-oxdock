@@ -3809,7 +3809,7 @@ fn types<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
             }
         }
     }
-    for name in cx.state.alias_names() {
+    for name in cx.state.type_env.alias_names_for_unit(&unit) {
         if !names.contains(&name) {
             names.push(name);
         }
@@ -3887,7 +3887,9 @@ fn type_describe<P: ProcessManager>(
     }
     // Script aliases have no descriptor but introspect the same way:
     // the entry names the alias and its canonical target spelling.
-    if let Some(target) = cx.state.alias_target(&name) {
+    // Unit-scoped: private aliases from other files stay invisible.
+    let unit = super::import::active_unit_key(cx.state);
+    if let Some(target) = cx.state.alias_target_for_unit(&unit, &name) {
         let mut map = BTreeMap::new();
         map.insert("name".to_string(), Value::string(name.clone()));
         map.insert(

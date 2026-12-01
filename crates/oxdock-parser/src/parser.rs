@@ -8633,10 +8633,7 @@ fn parse_elements(
                 // coordinates so diagnostics point at source instead of
                 // `line 0`. Markers stay scope-neutral (block unwind
                 // runs through the alias frames, not scope counts).
-                let (iline, icol) = toks
-                    .get(pos)
-                    .map(|t| (t.line, t.col))
-                    .unwrap_or((0, 0));
+                let (iline, icol) = toks.get(pos).map(|t| (t.line, t.col)).unwrap_or((0, 0));
                 for module in &modules {
                     steps.push(Step {
                         guard: None,

@@ -1952,7 +1952,7 @@ mod tests {
         let resolver = PathResolver::new(workspace_root.as_path(), workspace_root.as_path())?;
         let script = indoc! {"
             IMPORT [STD, SSH]
-            LET $m: SSH::SSH_SERVE_INFO = SSH_SERVE(\"cli-ssh-svc\", {username: \"test\", password: \"test123\"})
+            LET $m: SSH_SERVE_INFO = SSH_SERVE(\"cli-ssh-svc\", {username: \"test\", password: \"test123\"})
             SSH_CLOSE($m.server)
         "};
         resolver.write_file(&script_path, script.as_bytes())?;

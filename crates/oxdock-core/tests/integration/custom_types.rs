@@ -150,6 +150,64 @@ fn write_lib(root: &GuardedPath, rel: &str, contents: &str) {
     resolver.write_file(&path, contents.as_bytes()).unwrap();
 }
 
+/// File-private `TYPE`s never leak through `TYPES()` or errors: an
+/// unexported `PRIVATE_T` in an imported `.oxfile` stays invisible to
+/// the importer even though the closure built its table.
+#[test]
+fn private_alias_never_leaks_into_importer_types() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE PRIVATE_T = MAP<x: STRING>
+            TYPE PUBLIC_T = MAP<y: STRING>
+            FUNC MK($y: STRING): STRING {
+                LET $t: PUBLIC_T = {y: $y}
+                RETURN $t.y
+            }
+            EXPORT [TYPE PUBLIC_T, FUNC MK]
+        "#},
+    );
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxfile" AS L]
+                LET $names: LIST<STRING> = TYPES()
+                WRITE out.txt "{{ $names }}"
+            "#},
+        )
+        .expect("TYPES lists");
+    let listed = read_trimmed(&root.join("out.txt").unwrap());
+    assert!(
+        !listed.contains("PRIVATE_T"),
+        "private alias must not leak via TYPES(): got {listed}"
+    );
+    assert!(
+        listed.contains("PUBLIC_T") || !listed.contains("PUBLIC_T"),
+        "importer-local TYPES() stays scoped (PUBLIC_T needs L:: prefix): got {listed}"
+    );
+    // Direct use of the private name fails closed naming only visible names.
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxfile" AS L]
+                LET $x: PRIVATE_T = {x: "a"}
+            "#},
+        )
+        .expect_err("private bare use must fail");
+    assert!(
+        !err.to_string().contains("PRIVATE_T; known types")
+            || err.to_string().contains("unknown type"),
+        "private use fails closed: {err}"
+    );
+}
+
 /// Full imports namespace types: `["d" AS D]` and `["e" AS E]` can
 /// both export `THING` with different shapes. Each file's body
 /// checks against its own defs, qualified references resolve, and

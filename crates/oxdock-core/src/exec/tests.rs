@@ -5593,27 +5593,33 @@ fn alias_directory_overwrite_remove_restore_mirror_content() {
     // restore are plain map operations with no digest to mirror.
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
-    assert!(state.type_env.alias_target("A").is_none(), "starts absent");
+    assert!(
+        state.type_env.raw_alias_target("A").is_none(),
+        "starts absent"
+    );
     state.register_alias("A".to_string(), "MAP<n: INT>".to_string());
     assert_eq!(
-        state.type_env.alias_target("A").as_deref(),
+        state.type_env.raw_alias_target("A").as_deref(),
         Some("MAP<n: INT>")
     );
     state.register_alias("A".to_string(), "MAP<n: STRING>".to_string());
     assert_eq!(
-        state.type_env.alias_target("A").as_deref(),
+        state.type_env.raw_alias_target("A").as_deref(),
         Some("MAP<n: STRING>")
     );
     state.register_alias("A".to_string(), "MAP<n: INT>".to_string());
     assert_eq!(
-        state.type_env.alias_target("A").as_deref(),
+        state.type_env.raw_alias_target("A").as_deref(),
         Some("MAP<n: INT>")
     );
     state.remove_alias("A");
-    assert!(state.type_env.alias_target("A").is_none(), "removal clears");
+    assert!(
+        state.type_env.raw_alias_target("A").is_none(),
+        "removal clears"
+    );
     state.remove_alias("A");
     assert!(
-        state.type_env.alias_target("A").is_none(),
+        state.type_env.raw_alias_target("A").is_none(),
         "absent removal is noop"
     );
 }
