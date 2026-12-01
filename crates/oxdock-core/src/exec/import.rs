@@ -494,7 +494,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
     if oxdock_parser::is_bare_module_parts(path, alias, func_names, type_names)
         && cx.state.module_table.modules.contains_key(path)
     {
-        record_executed_alias_full(cx.state, path, None, Some(path.to_string()));
+        record_executed_alias_full(cx.state, path, None, Some(path.to_string()), None);
         return Ok(());
     }
     // Host plugin types use the same `IMPORT [TYPE X FROM MOD]` syntax as
@@ -525,7 +525,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                 // `ALIAS::TYPE` reads. Self-import gating in
                 // `imported_host_modules` keeps this from opening
                 // bare names.
-                record_executed_alias_full(cx.state, alias, None, Some(path.to_string()));
+                record_executed_alias_full(cx.state, alias, None, Some(path.to_string()), Some(type_names.to_vec()));
             }
             // Bare harvests validate only; visibility still needs
             // IMPORT [MOD]. Recording the host would open every
@@ -2178,7 +2178,7 @@ pub(crate) fn record_executed_alias<P: ProcessManager>(
     alias: &str,
     defining: Option<String>,
 ) {
-    record_executed_alias_full(state, alias, defining, None);
+    record_executed_alias_full(state, alias, defining, None, None);
 }
 
 /// Full alias record carrying the host module name for host-only
@@ -2197,6 +2197,7 @@ fn push_alias_target(
     alias: &str,
     defining: Option<String>,
     host: Option<String>,
+    allowed: Option<Vec<String>>,
 ) {
     targets
         .entry(alias.to_string())
@@ -2205,6 +2206,7 @@ fn push_alias_target(
             file: defining,
             host,
             guard: None,
+            allowed,
         });
 }
 
@@ -2213,6 +2215,7 @@ pub(crate) fn record_executed_alias_full<P: ProcessManager>(
     alias: &str,
     defining: Option<String>,
     host: Option<String>,
+    allowed: Option<Vec<String>>,
 ) {
     let unit = active_unit_key(state);
     let depth = state.scope_stack.len();
@@ -2223,7 +2226,7 @@ pub(crate) fn record_executed_alias_full<P: ProcessManager>(
         .find(|frame| frame.unit == unit)
         && frame.depth == depth
     {
-        push_alias_target(&mut frame.targets, alias, defining, host);
+        push_alias_target(&mut frame.targets, alias, defining, host, allowed.clone());
         return;
     }
     if !state.scope_stack.is_empty() && !state.init_scope_depths.contains(&depth) {
@@ -2233,11 +2236,11 @@ pub(crate) fn record_executed_alias_full<P: ProcessManager>(
             .rev()
             .find(|frame| frame.depth == depth && frame.unit == unit)
         {
-            push_alias_target(&mut frame.targets, alias, defining, host);
+            push_alias_target(&mut frame.targets, alias, defining, host, allowed.clone());
             return;
         }
         let mut targets = super::native::AliasTargets::new();
-        push_alias_target(&mut targets, alias, defining, host);
+        push_alias_target(&mut targets, alias, defining, host, allowed.clone());
         state.scope_alias_frames.push(ScopeAliasFrame {
             depth,
             unit,
@@ -2246,7 +2249,7 @@ pub(crate) fn record_executed_alias_full<P: ProcessManager>(
         return;
     }
     let targets = state.executed_alias_targets.entry(unit).or_default();
-    push_alias_target(targets, alias, defining, host);
+    push_alias_target(targets, alias, defining, host, allowed);
 }
 
 /// Closure-keyed top-level resolution over the shared candidate

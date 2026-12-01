@@ -111,6 +111,10 @@ pub struct AliasTarget {
     pub file: Option<String>,
     pub host: Option<String>,
     pub guard: Option<GuardExpr>,
+    /// Harvest allowlist for `AS T` host harvests: when `Some`, qualified
+    /// `T::X` resolves only when `X` is listed. `None` means unrestricted
+    /// (self-imports, file targets).
+    pub allowed: Option<Vec<String>>,
 }
 
 pub type AliasTargets = HashMap<String, Vec<AliasTarget>>;
@@ -6429,6 +6433,7 @@ mod tests {
                     file: Some((*file).to_string()),
                     host: None,
                     guard: None,
+                    allowed: None,
                 });
         }
         targets
@@ -6589,11 +6594,13 @@ mod tests {
                     file: Some("lin".to_string()),
                     host: None,
                     guard: Some(os_guard("linux")),
+                    allowed: None,
                 },
                 AliasTarget {
                     file: Some("mac".to_string()),
                     host: None,
                     guard: Some(os_guard("macos")),
+                    allowed: None,
                 },
             ],
         );

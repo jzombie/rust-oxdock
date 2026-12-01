@@ -174,6 +174,12 @@ impl fmt::Debug for EngineOutput {
 pub struct Engine<P: ProcessManager = DefaultProcessManager> {
     modules: Vec<HostModule<P>>,
     io: ExecIo,
+    staged_funcs: super::native::FunctionRegistry<P>,
+    staged_types: super::state::TypeSnapshot,
+    staged_states: std::collections::HashMap<
+        (String, std::any::TypeId),
+        std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    >,
 }
 
 impl<P: ProcessManager> Engine<P> {
@@ -186,6 +192,9 @@ impl<P: ProcessManager> Engine<P> {
         Self {
             modules: Vec::new(),
             io: ExecIo::new(),
+            staged_funcs: super::native::FunctionRegistry::with_builtins(),
+            staged_types: super::state::TypeSnapshot::new(),
+            staged_states: std::collections::HashMap::new(),
         }
     }
 
@@ -207,14 +216,15 @@ impl<P: ProcessManager> Engine<P> {
     /// registry re-check at run time cannot disagree.
     pub fn register_module(&mut self, module: HostModule<P>) -> &mut Self {
         super::native::check_module_name(&module.name);
-        {
-            let mut func_reg = super::native::FunctionRegistry::with_builtins();
-            let mut snapshot = super::state::TypeSnapshot::new();
-            let mut states = std::collections::HashMap::new();
-            for staged in self.modules.iter().chain(std::iter::once(&module)) {
-                super::native::apply_host_module(&mut func_reg, &mut snapshot, &mut states, staged);
-            }
-        }
+        // Incremental staging validation: apply only the new module to the
+        // persisted registries. Single owner with the runtime gatekeepers,
+        // O(1) per registration instead of rebuilding from scratch.
+        super::native::apply_host_module(
+            &mut self.staged_funcs,
+            &mut self.staged_types,
+            &mut self.staged_states,
+            &module,
+        );
         self.modules.push(module);
         self
     }
@@ -306,10 +316,7 @@ impl Engine<DefaultProcessManager> {
     /// construction, so `let mut engine = Engine::new()` needs no
     /// annotation; custom managers use `Engine::<P>::new_custom()`.
     pub fn new() -> Self {
-        Self {
-            modules: Vec::new(),
-            io: ExecIo::new(),
-        }
+        Self::new_custom()
     }
 
     /// Parse and run `script` with `root` as the workspace, with the

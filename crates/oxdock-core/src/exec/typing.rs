@@ -122,6 +122,24 @@ pub(crate) fn tags_equal(a: &TypeTag, b: &TypeTag) -> bool {
     }
 }
 
+/// Single owner for qualified-match collapse: 0 matches unknown, 1 shape
+/// returns it, distinct shapes ambiguous. Both frozen and clean resolvers
+/// run here so the bodies cannot drift.
+fn collapse_qualified_matches(
+    matches: Vec<(TypeTag, Option<oxdock_parser::GuardExpr>)>,
+    alias: &str,
+    base: &str,
+    unknown: impl FnOnce() -> oxdock_diagnostics::Diagnostic,
+) -> DiagnosticResult<TypeTag> {
+    if matches.is_empty() {
+        return Err(unknown());
+    }
+    if matches.iter().all(|(t, _)| tags_equal(t, &matches[0].0)) {
+        return Ok(matches.into_iter().next().expect("nonempty checked").0);
+    }
+    Err(typing_diag::typing_ambiguous(alias, base))
+}
+
 /// Single owner for record-schema shape equality: exact field
 /// identity (name, type, optionality, default, alias). Field types
 /// compare via [`tags_equal`] so nested customs keep descriptor
@@ -295,9 +313,6 @@ impl TypeSnapshot {
     /// harvest roots share one owner. Single owner for
     /// module-partition reads.
     pub(super) fn host_module_tag(&self, host: &str, name: &str) -> Option<TypeTag> {
-        if let Some(tag) = TypeTag::builtin(name) {
-            return Some(tag);
-        }
         let owned = self.host_modules.get(host)?;
         owned.types.get(name).map(|entry| entry.tag.clone())
     }
@@ -340,6 +355,11 @@ impl TypeSnapshot {
         alias_targets: &AliasTargets,
         name: &str,
     ) -> Option<DiagnosticResult<TypeTag>> {
+        // Builtins are global, never per-module: skip host tables so STD's
+        // startup Custom descriptors never shadow the builtin tags.
+        if TypeTag::builtin(name).is_some() {
+            return None;
+        }
         let modules = Self::imported_host_modules(alias_targets);
         if modules.is_empty() {
             return None;
@@ -347,10 +367,6 @@ impl TypeSnapshot {
         let mut matches: Vec<(String, TypeTag)> = Vec::new();
         for module in &modules {
             if let Some(tag) = self.host_module_tag(module, name) {
-                // Builtins are global, not per-module matches.
-                if TypeTag::builtin(name).is_some() {
-                    return Some(Ok(tag));
-                }
                 matches.push((module.clone(), tag));
             }
         }
@@ -406,12 +422,18 @@ impl TypeSnapshot {
         if TypeTag::builtin(base).is_some() {
             return Err(unknown());
         }
-        if let Some(entries) = scope.alias_targets.get(alias) {
+        let Some(entries) = scope.alias_targets.get(alias) else {
+            // No alias binding: unimported hosts stay invisible. Fail
+            // closed instead of falling back to a global host map.
+            return Err(unknown());
+        };
+        {
+            // File-bound aliases resolve strictly through file targets:
+            // when any file target exists, host branches never mix in.
+            let has_file = entries.iter().any(|t| t.file.is_some());
             let mut matches: Vec<(TypeTag, Option<oxdock_parser::GuardExpr>)> = Vec::new();
-            let mut saw_file = false;
             for target in entries {
                 if let Some(fkey) = &target.file {
-                    saw_file = true;
                     let is_exported = scope
                         .exports
                         .get(fkey)
@@ -432,34 +454,22 @@ impl TypeSnapshot {
                     // Exported but absent from the unit table: a broken
                     // export with no local definition. Fail closed.
                     return Err(unknown());
-                } else if let Some(host) = &target.host
-                    && let Some(tag) = self.host_owned_tag_free(host, base)
-                {
-                    matches.push((tag, target.guard.clone()));
+                } else if let Some(host) = &target.host {
+                    if has_file {
+                        continue;
+                    }
+                    if let Some(allow) = &target.allowed
+                        && !allow.iter().any(|a| a == base)
+                    {
+                        continue;
+                    }
+                    if let Some(tag) = self.host_owned_tag_free(host, base) {
+                        matches.push((tag, target.guard.clone()));
+                    }
                 }
             }
-            // File-bound aliases resolve strictly through file targets:
-            // host branches never mix into a file alias.
-            if saw_file {
-                if matches.is_empty() {
-                    return Err(unknown());
-                }
-                if matches.iter().all(|(t, _)| tags_equal(t, &matches[0].0)) {
-                    return Ok(matches.into_iter().next().expect("nonempty checked").0);
-                }
-                return Err(typing_diag::typing_ambiguous(alias, base));
-            }
-            if !matches.is_empty() {
-                if matches.iter().all(|(t, _)| tags_equal(t, &matches[0].0)) {
-                    return Ok(matches.into_iter().next().expect("nonempty checked").0);
-                }
-                return Err(typing_diag::typing_ambiguous(alias, base));
-            }
-            return Err(unknown());
+            collapse_qualified_matches(matches, alias, base, unknown)
         }
-        // No alias binding: unimported hosts stay invisible. Fail
-        // closed instead of falling back to a global host map.
-        Err(unknown())
     }
 
     /// Resolve one bare name through the frozen registry: unit table,
@@ -1147,15 +1157,12 @@ impl<'a> CleanResolver<'a> {
             // No alias binding: unimported hosts stay invisible.
             return Err(unknown());
         };
-        // Collect every target exporting FOO: file targets bind
-        // first, so a file alias never falls through to a host
-        // module of the same name. Host branches resolve only when
-        // explicitly imported under this alias.
+        // File-bound aliases resolve strictly through file targets:
+        // when any file target exists, host branches never mix in.
+        let has_file = entries.iter().any(|t| t.file.is_some());
         let mut matches: Vec<(TypeTag, Option<oxdock_parser::GuardExpr>)> = Vec::new();
-        let mut saw_file = false;
         for target in entries {
             if let Some(fkey) = &target.file {
-                saw_file = true;
                 let exported = self.exports.get(fkey);
                 let is_exported = exported.is_some_and(|v| v.iter().any(|e| e == base));
                 if !is_exported {
@@ -1163,39 +1170,26 @@ impl<'a> CleanResolver<'a> {
                 }
                 let tag = self.resolve_bare(fkey, base)?;
                 matches.push((tag, target.guard.clone()));
-            } else if let Some(host) = &target.host
-                && let Some(tag) = self.host_owned_tag(host, base)
-            {
-                matches.push((tag, target.guard.clone()));
+            } else if let Some(host) = &target.host {
+                if has_file {
+                    continue;
+                }
+                if let Some(allow) = &target.allowed
+                    && !allow.iter().any(|a| a == base)
+                {
+                    continue;
+                }
+                if let Some(tag) = self.host_owned_tag(host, base) {
+                    matches.push((tag, target.guard.clone()));
+                }
             }
-        }
-        if saw_file {
-            if matches.is_empty() {
-                return Err(unknown());
-            }
-            if matches
-                .iter()
-                .all(|(tag, _)| tags_equal(tag, &matches[0].0))
-            {
-                return Ok(matches.into_iter().next().expect("nonempty checked").0);
-            }
-            return Err(typing_diag::typing_ambiguous(alias, base));
-        }
-        if matches.is_empty() {
-            return Err(unknown());
         }
         // Same shape everywhere: one tag regardless of guards.
-        if matches
-            .iter()
-            .all(|(tag, _)| tags_equal(tag, &matches[0].0))
-        {
-            return Ok(matches.into_iter().next().expect("nonempty checked").0);
-        }
         // Distinct shapes never degrade to `Any`: no escape hatch for
         // types. Guards decide which branch runs, never what the name
         // means, so disjoint distinct shapes fail exactly like
         // overlapping ones.
-        Err(typing_diag::typing_ambiguous(alias, base))
+        collapse_qualified_matches(matches, alias, base, unknown)
     }
 }
 

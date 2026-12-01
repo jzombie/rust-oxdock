@@ -8629,6 +8629,14 @@ fn parse_elements(
                 } else {
                     pending_guard.take()
                 };
+                // Real spans: markers carry the import statement's
+                // coordinates so diagnostics point at source instead of
+                // `line 0`. Markers stay scope-neutral (block unwind
+                // runs through the alias frames, not scope counts).
+                let (iline, icol) = toks
+                    .get(pos)
+                    .map(|t| (t.line, t.col))
+                    .unwrap_or((0, 0));
                 for module in &modules {
                     steps.push(Step {
                         guard: None,
@@ -8640,8 +8648,8 @@ fn parse_elements(
                         },
                         scope_enter: 0,
                         scope_exit: 0,
-                        line: 0,
-                        col: 0,
+                        line: iline,
+                        col: icol,
                     });
                 }
                 for kind in kinds {
@@ -8650,8 +8658,8 @@ fn parse_elements(
                         kind,
                         scope_enter: 0,
                         scope_exit: 0,
-                        line: 0,
-                        col: 0,
+                        line: iline,
+                        col: icol,
                     });
                 }
                 pos += used;

@@ -11787,6 +11787,7 @@ fn missing_import_hint_names_exporter_and_spelling() {
             file: Some("shared.oxfile".to_string()),
             host: None,
             guard: None,
+            allowed: None,
         }],
     );
     let hint =
@@ -11831,6 +11832,7 @@ fn missing_import_hint_names_exporter_and_spelling() {
             file: Some("shared.oxfile".to_string()),
             host: None,
             guard: None,
+            allowed: None,
         }],
     );
     let hint =
@@ -13049,8 +13051,8 @@ fn host_harvest_cannot_lift_foreign_owned_type() {
         state
             .type_env
             .host_owned_tag_free("HOST_A", "STRING")
-            .is_some(),
-        "builtins resolve under any host"
+            .is_none(),
+        "builtins are global, never host-owned: bare STRING resolves via builtin, HOST_A::STRING fails closed"
     );
 }
 

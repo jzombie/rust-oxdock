@@ -1149,8 +1149,9 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
 /// also attaches natively via `with_span` on the reclaimed
 /// diagnostic (innermost wins: span-less only, so outer dispatch
 /// levels never clobber the inner span).
-fn step_error(step: &Step, idx: usize, mut err: Diagnostic) -> Diagnostic {
-    let mut loc = format!("step {}", idx + 1);
+fn step_error(steps: &[Step], step: &Step, idx: usize, mut err: Diagnostic) -> Diagnostic {
+    let visible = oxdock_parser::visible_step_number(steps, idx);
+    let mut loc = format!("step {visible}");
     if step.line > 0 {
         loc.push_str(&format!(", line {}", step.line));
         if step.col > 0 {
@@ -1293,7 +1294,7 @@ fn execute_steps_inner<P: ProcessManager>(args: InnerArgs<'_, P>) -> DiagnosticR
                 flow_result
             }
         })()
-        .map_err(|err| step_error(step, idx, err));
+        .map_err(|err| step_error(steps, step, idx, err));
 
         let restore_result = restore_scopes(state, step.scope_exit);
         // Keeper expiry: drop spawn-time pins whose final producer step
@@ -1856,7 +1857,7 @@ mod step_error_tests {
     fn coordinates_attach_span_and_keep_text_prefix() {
         let leaf = step_diag::eval_async_cancelled();
         assert!(leaf.span().is_none());
-        let err = step_error(&step_at(5, 3), 0, leaf);
+        let err = step_error(&[step_at(5, 3)], &step_at(5, 3), 0, leaf);
         let span = err.span().expect("coordinates attach natively");
         assert_eq!(span.line, 5);
         assert_eq!(span.col_start, Some(3));
@@ -1869,8 +1870,8 @@ mod step_error_tests {
     #[test]
     fn innermost_span_wins_on_nested_dispatch() {
         let leaf = step_diag::eval_async_cancelled();
-        let inner = step_error(&step_at(5, 3), 1, leaf);
-        let outer = step_error(&step_at(9, 1), 0, inner);
+        let inner = step_error(&[step_at(5, 3)], &step_at(5, 3), 1, leaf);
+        let outer = step_error(&[step_at(9, 1)], &step_at(9, 1), 0, inner);
         let span = outer.span().expect("span survives");
         assert_eq!((span.line, span.col_start), (5, Some(3)));
         assert!(
@@ -1882,7 +1883,7 @@ mod step_error_tests {
     #[test]
     fn unknown_position_keeps_bare_prefix_without_span() {
         let leaf = step_diag::eval_async_cancelled();
-        let err = step_error(&step_at(0, 0), 0, leaf);
+        let err = step_error(&[step_at(0, 0)], &step_at(0, 0), 0, leaf);
         assert!(err.span().is_none());
         assert_eq!(format!("{err:#}"), "step 1: ASYNC task cancelled");
     }
@@ -1892,7 +1893,7 @@ mod step_error_tests {
         // Innermost wins: a prespanned head keeps its span, the outer
         // step only prepends its text frame.
         let leaf = step_diag::eval_async_cancelled().with_span(Span::line_col(2, 4));
-        let err = step_error(&step_at(9, 1), 0, leaf);
+        let err = step_error(&[step_at(9, 1)], &step_at(9, 1), 0, leaf);
         let span = err.span().expect("span survives");
         assert_eq!((span.line, span.col_start), (2, Some(4)));
     }
@@ -1903,8 +1904,8 @@ mod step_error_tests {
         // diagnostic span-less; the outer parsed step still attaches
         // natively.
         let leaf = step_diag::eval_async_cancelled();
-        let inner = step_error(&step_at(0, 0), 1, leaf);
-        let outer = step_error(&step_at(9, 1), 0, inner);
+        let inner = step_error(&[step_at(0, 0)], &step_at(0, 0), 1, leaf);
+        let outer = step_error(&[step_at(9, 1)], &step_at(9, 1), 0, inner);
         let span = outer.span().expect("outer coordinates attach");
         assert_eq!((span.line, span.col_start), (9, Some(1)));
         assert!(
@@ -1916,7 +1917,7 @@ mod step_error_tests {
     #[test]
     fn line_without_column_attaches_line_only_span() {
         let leaf = step_diag::eval_async_cancelled();
-        let err = step_error(&step_at(7, 0), 0, leaf);
+        let err = step_error(&[step_at(7, 0)], &step_at(7, 0), 0, leaf);
         let span = err.span().expect("line-only span attaches");
         assert_eq!(span.line, 7);
         assert_eq!(span.col_start, None);

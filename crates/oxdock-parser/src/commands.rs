@@ -1306,6 +1306,22 @@ pub fn is_bare_module_parts(
     alias.is_none() && func_names.is_empty() && type_names.is_empty()
 }
 
+/// User-visible step number for `steps[idx]`: bare module markers
+/// (`IMPORT [MOD]` directives) never count, so diagnostics name the
+/// script position the user sees. Single owner so runtime and static
+/// checks cannot drift.
+pub fn visible_step_number(steps: &[Step], idx: usize) -> usize {
+    if idx >= steps.len() {
+        return idx + 1;
+    }
+    steps
+        .iter()
+        .take(idx.saturating_add(1))
+        .filter(|s| s.kind.bare_module_marker().is_none())
+        .count()
+        .max(1)
+}
+
 /// First-argument target for `ASSERT_EQ` / `ASSERT_CONTAINS`.
 ///
 /// Values (`Arg`) evaluate in memory and never touch disk. The `Stdout`

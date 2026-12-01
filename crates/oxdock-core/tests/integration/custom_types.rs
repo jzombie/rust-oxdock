@@ -1150,10 +1150,16 @@ fn bare_host_module_type_fails_closed_naming_qualified() {
         name: "TEST".to_string(),
         funcs: vec![],
         types: vec![],
-        record_schemas: vec![RecordSchema {
-            name: "EMP",
-            fields: emp_fields(),
-        }],
+        record_schemas: vec![
+            RecordSchema {
+                name: "EMP",
+                fields: emp_fields(),
+            },
+            RecordSchema {
+                name: "SECRET",
+                fields: emp_fields(),
+            },
+        ],
         states: vec![],
     });
     let err = engine
@@ -1213,6 +1219,33 @@ fn bare_host_module_type_fails_closed_naming_qualified() {
             "#},
         )
         .expect("harvest alongside module import validates");
+    // Aliased harvests filter qualified reads: T::SECRET was never
+    // harvested, so it fails closed even though TEST owns it.
+    let err = engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT [TYPE EMP FROM "TEST" AS T]
+                LET $x: T::SECRET = {name: "s"}
+            "#},
+        )
+        .expect_err("unharvested T::SECRET must fail");
+    assert!(
+        err.to_string().contains("unknown type"),
+        "allowlist fails closed: {err}"
+    );
+    engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT [TYPE EMP FROM "TEST" AS T]
+                LET $x: T::EMP = {name: "ok"}
+                WRITE ok.txt "{{ $x.name }}"
+            "#},
+        )
+        .expect("harvested T::EMP resolves");
     assert_eq!(read_trimmed(&root.join("out2.txt").unwrap()), "b::c");
 }
 

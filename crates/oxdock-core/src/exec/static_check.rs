@@ -1999,36 +1999,40 @@ fn unit_imports(
         // resolving from the walk frames instead (or nowhere).
         let live_top_level =
             depth == 0 && !matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead);
-        let import = if live_top_level && !matches!(step.kind, StepKind::FuncDef { .. }) {
-            match &step.kind {
-                StepKind::ImportFile { path, alias } => Some((path.clone(), alias.clone())),
-                StepKind::ImportFuncs {
-                    path,
-                    alias: Some(alias),
-                    ..
-                } => Some((path.clone(), alias.clone())),
-                StepKind::ImportFuncs {
-                    path,
-                    alias: None,
-                    func_names,
-                    type_names,
-                } if func_names.is_empty() && type_names.is_empty() => {
-                    // Bare module marker self-imports under its own name.
-                    Some((path.clone(), path.clone()))
+        let import: Option<(String, String, Vec<String>)> =
+            if live_top_level && !matches!(step.kind, StepKind::FuncDef { .. }) {
+                match &step.kind {
+                    StepKind::ImportFile { path, alias } => {
+                        Some((path.clone(), alias.clone(), Vec::new()))
+                    }
+                    StepKind::ImportFuncs {
+                        path,
+                        alias: Some(alias),
+                        type_names,
+                        ..
+                    } => Some((path.clone(), alias.clone(), type_names.clone())),
+                    StepKind::ImportFuncs {
+                        path,
+                        alias: None,
+                        func_names,
+                        type_names,
+                    } if func_names.is_empty() && type_names.is_empty() => {
+                        // Bare module marker self-imports under its own name.
+                        Some((path.clone(), path.clone(), Vec::new()))
+                    }
+                    StepKind::ImportFuncs {
+                        path: _,
+                        alias: None,
+                        func_names,
+                        type_names,
+                    } if func_names.is_empty() && !type_names.is_empty() => None,
+                    _ => None,
                 }
-                StepKind::ImportFuncs {
-                    path: _,
-                    alias: None,
-                    func_names,
-                    type_names,
-                } if func_names.is_empty() && !type_names.is_empty() => None,
-                _ => None,
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         depth = depth.saturating_sub(step.scope_exit);
-        let Some((path, alias)) = import else {
+        let Some((path, alias, harvest_types)) = import else {
             continue;
         };
         let unit = targets.entry(alias).or_default();
@@ -2045,10 +2049,16 @@ fn unit_imports(
         } else {
             None
         };
+        let allowed = if host.is_some() && !harvest_types.is_empty() {
+            Some(harvest_types)
+        } else {
+            None
+        };
         unit.push(super::native::AliasTarget {
             file: defining,
             host,
             guard: step.guard.clone(),
+            allowed,
         });
     }
 }
@@ -2410,6 +2420,7 @@ impl Env {
         defining: Option<String>,
         host: Option<String>,
         guard: Option<GuardExpr>,
+        allowed: Option<Vec<String>>,
     ) {
         if let Some(frame) = self.import_frames.last_mut() {
             frame
@@ -2419,6 +2430,7 @@ impl Env {
                     file: defining,
                     host,
                     guard,
+                    allowed,
                 });
         }
     }
@@ -3918,6 +3930,9 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 (Some(rule), None) | (None, Some(rule)) => Some(rule.clone()),
                 (Some(outer), Some(own)) => Some(GuardExpr::all(vec![outer.clone(), own.clone()])),
             };
+            // User-visible numbering skips bare module markers so
+            // `IMPORT [MOD]` directives never shift `step N` in errors.
+            let visible_idx = oxdock_parser::visible_step_number(steps, idx).saturating_sub(1);
             let scoped = Scope {
                 label: scope.label,
                 ret: scope.ret.clone(),
@@ -3926,7 +3941,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 site,
                 line: step.line,
                 col: step.col,
-                idx,
+                idx: visible_idx,
             };
             let scope = &scoped;
             // Positional scopes mirror execution exactly: pushed
@@ -4256,6 +4271,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         path: &str,
         guard: Option<&GuardExpr>,
         env: &mut Env,
+        allowed: Option<Vec<String>>,
     ) {
         let Some(rctx) = &self.import_ctx else {
             return;
@@ -4272,7 +4288,8 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         } else {
             None
         };
-        env.append_import_target(alias.to_string(), defining, host, guard.cloned());
+        let allowed = if host.is_some() { allowed } else { None };
+        env.append_import_target(alias.to_string(), defining, host, guard.cloned(), allowed);
     }
 
     fn walk_step(
@@ -4788,7 +4805,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 // execution order) and unwinds with the enclosing
                 // frame, instead of leaking into the unit table.
                 self.check_step_args(&step.kind, env, scope, idx, depth)?;
-                self.record_walk_import(alias, path, step.guard.as_ref(), env);
+                self.record_walk_import(alias, path, step.guard.as_ref(), env, None);
                 Ok(live)
             }
             StepKind::ImportFuncs {
@@ -4805,12 +4822,17 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 // never via walk self-record.
                 self.check_step_args(&step.kind, env, scope, idx, depth)?;
                 if let Some(alias) = alias {
-                    self.record_walk_import(alias, path, step.guard.as_ref(), env);
+                    let allowed = if type_names.is_empty() {
+                        None
+                    } else {
+                        Some(type_names.clone())
+                    };
+                    self.record_walk_import(alias, path, step.guard.as_ref(), env, allowed);
                 } else if func_names.is_empty()
                     && type_names.is_empty()
                     && self.exec.module_table.modules.contains_key(path)
                 {
-                    self.record_walk_import(path, path, step.guard.as_ref(), env);
+                    self.record_walk_import(path, path, step.guard.as_ref(), env, None);
                 }
                 Ok(live)
             }
