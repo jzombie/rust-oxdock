@@ -11917,6 +11917,50 @@ fn plain_let_extra_key_fails_statically() {
 }
 
 #[test]
+fn dry_run_validation_rejects_top_level_bad_let_without_running() {
+    // #341: top-level bad `LET` shapes fail the public dry-run wrapper
+    // directly (what `--dry-run` runs), without the live executor. The
+    // uncalled-`FUNC` tests above prove static-only rejection through
+    // `run`; this pins the outer dry-run setup path end to end alongside
+    // the closure validator, including the called-`FUNC` form.
+    let cases: Vec<(&str, &str)> = vec![
+        (
+            "TYPE SMALL = MAP<approved: BOOL>\nLET $r: SMALL = {approved: \"yes\"}",
+            "expected `BOOL`, got `STRING`",
+        ),
+        (
+            "TYPE SMALL = MAP<approved: BOOL, count: INT>\nLET $r: SMALL = {approved: true}",
+            "missing field `count`",
+        ),
+        (
+            "TYPE SMALL = MAP<approved: BOOL>\nLET $r: SMALL = {approved: true, extra: 1}",
+            "unknown field `extra`",
+        ),
+        (
+            "TYPE SMALL = MAP<approved: BOOL>\nFUNC MAIN(): VOID {\n    LET $r: SMALL = {approved: \"yes\"}\n}\nMAIN()",
+            "expected `BOOL`, got `STRING`",
+        ),
+    ];
+    for (script, expect) in cases {
+        let steps = parse_entry(script);
+        let fs = MockFs::new();
+        let err = super::validate_steps_with_fs_modules_and_entry::<MockProcessManager>(
+            Box::new(fs),
+            &steps,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .map_err(anyhow::Error::from)
+        .expect_err("top-level bad LET must fail validation");
+        assert!(
+            format!("{err:#}").contains(expect),
+            "script `{script}` must report `{expect}`, got: {err:#}"
+        );
+    }
+}
+
+#[test]
 fn plain_let_scalar_rejects_bare_containers() {
     // Bare `LIST`/`MAP` never satisfy scalar slots.
     let fs = MockFs::new();
@@ -12006,6 +12050,85 @@ fn runtime_let_qualified_type_resolves_against_defining_file() {
         bindings.get("out").and_then(|v| v.as_str()).map(str::trim),
         Some("{}"),
         "leaf TYPES::FOO resolves in leaf scope"
+    );
+}
+
+#[test]
+fn runtime_let_bare_harvest_resolves_against_defining_file() {
+    // #340 parity for non-entry bare harvests: `leaf.oxfile` harvests
+    // `FOO` bare (`IMPORT [TYPE FOO FROM "types.oxfile"]`) and binds
+    // `LET $c: FOO = {}` inside `LEAF::GO()`; the entry never imports
+    // `types.oxfile`. Runtime `LET` evaluation must run in the leaf's
+    // own module scope so the bare name resolves there.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "types.oxfile",
+        indoc! {r#"
+            IMPORT [STD]
+            WORKSPACE SYSTEM
+            EXPORT [TYPE FOO]
+            TYPE FOO = MAP<name?: STRING>
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "leaf.oxfile",
+        indoc! {r#"
+            IMPORT [STD, TYPE FOO FROM "types.oxfile"]
+            WORKSPACE SYSTEM
+            EXPORT [FUNC GO]
+            FUNC GO(): STRING {
+                LET $c: FOO = {}
+                RETURN STD::TO_JSON($c)
+            }
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "mid.oxfile",
+        indoc! {r#"
+            IMPORT [STD, "leaf.oxfile" AS LEAF]
+            WORKSPACE SYSTEM
+            EXPORT [FUNC GO]
+            FUNC GO(): STRING {
+                RETURN LEAF::GO()
+            }
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD, "mid.oxfile" AS MID]
+        WORKSPACE SYSTEM
+        LET $out: STRING = MID::GO()
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs.clone()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("bare harvest resolves in the defining file scope at runtime");
+    assert_eq!(
+        bindings.get("out").and_then(|v| v.as_str()).map(str::trim),
+        Some("{}"),
+        "leaf bare FOO resolves in leaf scope"
+    );
+    // Negative: the leaf's bare harvest must not leak into ENTRY_UNIT.
+    // Resolving bare `FOO` in the entry fails closed even though the
+    // leaf harvested it.
+    let leak_steps = parse_entry(indoc! {r#"
+        IMPORT [STD, "mid.oxfile" AS MID]
+        WORKSPACE SYSTEM
+        LET $leak: FOO = {}
+    "#});
+    let err = run_expect_err(
+        Box::new(fs),
+        &leak_steps,
+        MockProcessManager::default(),
+    );
+    assert!(
+        format!("{err:#}").to_lowercase().contains("unknown"),
+        "entry bare FOO must fail closed, got: {err:#}"
     );
 }
 
