@@ -86,9 +86,8 @@ use oxdock_parser::template::{
     PlaceholderKey, TemplateSegment, TemplateSegments, classify_placeholder_key,
 };
 use oxdock_parser::{
-    ANY_TYPE_NAME, CompareOp, ExportKind, Expr, GuardExpr, IoBinding, LIST_TYPE_NAME,
-    MAP_TYPE_NAME, MathOp, PipeTarget, Step, StepKind, TypeTag, Value, base_name, qualify,
-    render_structural, sigil_var, split_qualified,
+    CompareOp, ExportKind, Expr, GuardExpr, IoBinding, MathOp, PipeTarget, Step, StepKind, TypeTag,
+    Value, base_name, qualify, sigil_var, split_qualified,
 };
 use oxdock_process::ProcessManager;
 
@@ -983,16 +982,18 @@ pub fn validate_script_closure<P: ProcessManager>(
             // fails the closure even when unused.
             let mut to_harvest: Vec<super::typing::HarvestRequest> = Vec::new();
             {
-                let mut scan_steps = |steps: &[Step], dir: &GuardedPath, is_entry: bool| {
+                let mut scan_steps = |importer: &str,
+                                      steps: &[Step],
+                                      dir: &GuardedPath,
+                                      is_entry: bool| {
                     for step in steps {
                         if let StepKind::ImportFuncs {
                             path,
                             alias,
-                            func_names,
                             type_names,
+                            ..
                         } = &step.kind
                             && !type_names.is_empty()
-                            && func_names.is_empty()
                             && alias.is_none()
                         {
                             let defining = super::import::resolve_static_top_level(
@@ -1004,6 +1005,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                             );
                             for t in type_names {
                                 to_harvest.push(super::typing::HarvestRequest {
+                                    importer: importer.to_string(),
                                     defining: defining.clone(),
                                     host: defining.is_none().then(|| path.clone()),
                                     name: t.clone(),
@@ -1012,9 +1014,14 @@ pub fn validate_script_closure<P: ProcessManager>(
                         }
                     }
                 };
-                scan_steps(entry, &entry_base, true);
+                scan_steps(
+                    super::import::ENTRY_UNIT,
+                    entry,
+                    &entry_base,
+                    true,
+                );
                 for file in files {
-                    scan_steps(&file.steps, &file.dir, false);
+                    scan_steps(&file.key, &file.steps, &file.dir, false);
                 }
             }
             super::typing::build_unit_tables(
@@ -1599,8 +1606,8 @@ fn exact_mismatch(ctx: &str, expected: &TypeTag, actual: &TypeTag) -> Diagnostic
 }
 
 /// Map-kind tags: bare words, fixed shapes, and value shapes alike.
-/// Literals whose every element is maplike join to the unknown map
-/// shape instead of collapsing to a bare list.
+/// Literals whose every element is maplike join as a union over
+/// deduplicated shapes instead of collapsing to a bare list.
 fn is_maplike(tag: &TypeTag) -> bool {
     matches!(tag, TypeTag::Map | TypeTag::Record(_) | TypeTag::MapOf(_))
 }
@@ -1608,6 +1615,62 @@ fn is_maplike(tag: &TypeTag) -> bool {
 /// List-kind tags, mirroring [`is_maplike`] for nested lists.
 fn is_listlike(tag: &TypeTag) -> bool {
     matches!(tag, TypeTag::List | TypeTag::ListOf(_))
+}
+
+/// Recursive order-free structural equivalence: `Record` fields
+/// match order-free with recursion into field types, `ListOf` /
+/// `MapOf` / `HandleOf` recurse into payloads, `Union` members match
+/// order-free with recursion, and primitives / customs delegate to
+/// `tags_equal`. Single owner for list-literal deduplication, so
+/// key-reordered `[{a: 1, b: 2}, {b: 2, a: 1}]` collapses to one shape
+/// at any nesting depth.
+fn structural_tags_equal(left: &TypeTag, right: &TypeTag) -> bool {
+    if std::mem::discriminant(left) != std::mem::discriminant(right) {
+        return false;
+    }
+    match (left, right) {
+        (
+            TypeTag::String
+            | TypeTag::Int
+            | TypeTag::Float
+            | TypeTag::Bool
+            | TypeTag::List
+            | TypeTag::Map
+            | TypeTag::Pipe
+            | TypeTag::Handle
+            | TypeTag::Void
+            | TypeTag::Duration
+            | TypeTag::Path
+            | TypeTag::Semaphore
+            | TypeTag::Permit
+            | TypeTag::Any,
+            _,
+        ) => tags_equal(left, right),
+        (TypeTag::Custom(_), TypeTag::Custom(_)) => tags_equal(left, right),
+        (TypeTag::ListOf(a), TypeTag::ListOf(b))
+        | (TypeTag::MapOf(a), TypeTag::MapOf(b))
+        | (TypeTag::HandleOf(a), TypeTag::HandleOf(b)) => structural_tags_equal(a, b),
+        (TypeTag::Record(a_fields), TypeTag::Record(b_fields)) => {
+            if a_fields.len() != b_fields.len() {
+                return false;
+            }
+            a_fields.iter().all(|field| {
+                b_fields.iter().any(|other| {
+                    other.name == field.name
+                        && other.optional == field.optional
+                        && other.default.is_some() == field.default.is_some()
+                        && structural_tags_equal(&other.ty, &field.ty)
+                })
+            })
+        }
+        (TypeTag::Union(_, a_members), TypeTag::Union(_, b_members)) => {
+            a_members.len() == b_members.len()
+                && a_members
+                    .iter()
+                    .all(|member| b_members.iter().any(|other| structural_tags_equal(member, other)))
+        }
+        _ => false,
+    }
 }
 
 /// Top-down declared-return compatibility: recursive structural subtyping.
@@ -5049,46 +5112,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         Err(exact_mismatch(ctx, expected, &actual))
     }
 
-    /// Strict-first record field check shared by Record-vs-Record
-    /// and Record-vs-MapOf: scalar mismatches fail statically
-    /// (dry-run for uncalled bodies), unions/empties defer to
-    /// `check_arg` like ListOf/MapOf elements. Returns the original
-    /// strict error when the lenient path does not apply or fails,
-    /// never re-running the strict check.
-    fn check_record_field(
-        &mut self,
-        expected: &TypeTag,
-        actual: &TypeTag,
-        ctx: &str,
-    ) -> DiagnosticResult<()> {
-        if let Err(err) = self.check_exact(expected, actual, ctx) {
-            let lenient = matches!(
-                (expected, actual),
-                (
-                    _,
-                    TypeTag::Union(..) | TypeTag::Record(_) | TypeTag::Map | TypeTag::List,
-                ) | (
-                    TypeTag::Union(..) | TypeTag::Record(_) | TypeTag::Map | TypeTag::List,
-                    _,
-                )
-            );
-            if !lenient
-                || self
-                    .check_arg(expected, StaticTy::Ty(actual.clone()), ctx)
-                    .is_err()
-            {
-                return Err(err);
-            }
-        }
-        Ok(())
-    }
-
     /// Exact shape compatibility for same-constructor tags: element by
     /// element, field by field, with `ANY` deferring to the runtime
-    /// walk. No scalar coercion applies inside collections (the walk
-    /// checks exactly), so mismatches fail here naming the position.
-    /// Record comparison is order-free: same names with compatible
-    /// types satisfy regardless of declaration order.
+    /// walk. No scalar coercion applies inside collections, so mismatches
+    /// fail here naming the position. Record comparison is order-free.
+    /// Single owner for every nested position: top-level and collection
+    /// elements run this walker, so positions cannot drift. Union members
+    /// never nest (construction flattens), so member iteration stays flat.
+    /// Handles use one shared payload rule here and in `is_compatible`.
     fn check_exact(
         &mut self,
         expected: &TypeTag,
@@ -5101,29 +5132,42 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         if matches!(expected, TypeTag::Any) || matches!(actual, TypeTag::Any) {
             return Ok(());
         }
+        // Actual union: every arm must satisfy expected (value may
+        // hold any arm). Empty actual unions admit nothing.
+        if let TypeTag::Union(_, a_members) = actual {
+            if a_members.is_empty() {
+                return Err(exact_mismatch(ctx, expected, actual));
+            }
+            for member in a_members.iter() {
+                self.check_exact(expected, member, ctx)?;
+            }
+            return Ok(());
+        }
+        // Expected union: some arm must admit actual.
+        if let TypeTag::Union(_, e_members) = expected {
+            for member in e_members.iter() {
+                if self.check_exact(member, actual, ctx).is_ok() {
+                    return Ok(());
+                }
+            }
+            return Err(exact_mismatch(ctx, expected, actual));
+        }
         match (actual, expected) {
-            // Homogeneous element tags describe every element, so a
-            // mismatch fails every index including the first: report
-            // it indexed, mirroring the runtime walk's `[0]` path.
-            // Recursive `check_arg` (not `check_exact`) so nested
-            // empties (`{}` into `MAP<INT>`, `[{}]` into
-            // `LIST<MAP<INT>>`) and unions coerce exactly like the
-            // runtime walk instead of failing statically.
             (TypeTag::ListOf(a), TypeTag::ListOf(e)) => {
-                self.check_arg(e, StaticTy::Ty(a.as_ref().clone()), &format!("{ctx}[0]"))
+                self.check_exact(e, a.as_ref(), &format!("{ctx}[0]"))
             }
             (TypeTag::MapOf(a), TypeTag::MapOf(e)) => {
-                self.check_arg(e, StaticTy::Ty(a.as_ref().clone()), ctx)
+                self.check_exact(e, a.as_ref(), ctx)
             }
-            (TypeTag::HandleOf(a), TypeTag::HandleOf(e)) => self.check_exact(e, a, ctx),
+            (TypeTag::HandleOf(a), TypeTag::HandleOf(e)) => {
+                self.check_exact(e, a, ctx)
+            }
             (TypeTag::HandleOf(a), TypeTag::Handle) => {
                 if matches!(a.as_ref(), TypeTag::Void) {
                     return Err(exact_mismatch(ctx, expected, actual));
                 }
                 Ok(())
             }
-            // Bare satisfies only bare or ANY-payload, mirroring
-            // is_compatible so element checks cannot drift either.
             (TypeTag::Handle, TypeTag::HandleOf(e)) => {
                 if matches!(e.as_ref(), TypeTag::Any) {
                     Ok(())
@@ -5135,11 +5179,30 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 for field in e_fields.iter() {
                     match a_fields.iter().find(|found| found.name == field.name) {
                         Some(found) => {
-                            self.check_record_field(&field.ty, &found.ty, ctx)?;
+                            // An optional actual field may be absent at
+                            // runtime, so it never satisfies a required
+                            // expected field. A defaulted actual field
+                            // was filled at binding, so it satisfies.
+                            if !field.optional
+                                && field.default.is_none()
+                                && found.optional
+                                && found.default.is_none()
+                            {
+                                return Err(check_diag::check_missing_field(
+                                    ctx,
+                                    &field.name,
+                                ));
+                            }
+                            // `Field.alias` is CLI-only: values carry
+                            // the canonical key, and the runtime walk
+                            // (`check_value_at`) matches by name alone.
+                            // Matching by name here mirrors runtime.
+                            self.check_exact(
+                                &field.ty,
+                                &found.ty,
+                                &format!("{ctx}.{}", field.name),
+                            )?;
                         }
-                        // Optional or defaulted fields may be absent:
-                        // binding fills defaults before verifying, so
-                        // absence here only fails required fields.
                         None if field.optional || field.default.is_some() => {}
                         None => {
                             return Err(check_diag::check_missing_field(ctx, &field.name));
@@ -5150,62 +5213,49 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     if e_fields.iter().any(|known| known.name == field.name) {
                         continue;
                     }
-                    // Extra keys provably fail the runtime unknown-field
-                    // check whenever present, so disjoint record shapes
-                    // fail statically. Dynamic host shapes (`PARSE_ARGS`)
-                    // stay dynamically typed (bare `MAP`) at the host
-                    // boundary instead of weakening this gate.
                     return Err(check_diag::check_record_unknown_field(ctx, &field.name));
                 }
                 Ok(())
             }
             (TypeTag::Record(a_fields), TypeTag::MapOf(inner)) => {
                 for field in a_fields.iter() {
-                    self.check_record_field(inner, &field.ty, ctx)?;
+                    self.check_exact(inner, &field.ty, &format!("{ctx}.{}", field.name))?;
                 }
                 Ok(())
             }
-            // Bare `LIST`/`MAP` (unknown shape: dynamic values, host
-            // returns like `PARSE_ARGS` flags) defer to the runtime
-            // walk: empties satisfy vacuously there, and unknowns may
-            // still satisfy. Concrete mismatches (wrong member, extra
-            // key) use shaped inference and still fail above.
+            // Bare unknowns defer to the runtime walk, which owns key
+            // checks against the actual value.
             (TypeTag::Map, TypeTag::Record(_))
             | (TypeTag::Map, TypeTag::MapOf(_))
             | (TypeTag::List, TypeTag::ListOf(_)) => Ok(()),
             (TypeTag::ListOf(_), TypeTag::List)
             | (TypeTag::Record(_), TypeTag::Map)
             | (TypeTag::MapOf(_), TypeTag::Map) => Ok(()),
-            // Union sets match order-free both ways: construction
-            // deduplicates, so containment both ways is set equality.
-            (TypeTag::Union(_, a_members), TypeTag::Union(_, e_members)) => {
-                if a_members.len() == e_members.len()
-                    && a_members.iter().all(|actual| {
-                        e_members
-                            .iter()
-                            .any(|member| self.check_exact(member, actual, ctx).is_ok())
-                    })
-                {
-                    Ok(())
-                } else {
-                    Err(exact_mismatch(ctx, expected, actual))
+            // Unknown-key maps against closed records: every required
+            // field must admit the value payload, else the intersection
+            // is provably empty (no runtime map inhabits both).
+            (TypeTag::MapOf(v_ty), TypeTag::Record(e_fields)) => {
+                for field in e_fields.iter() {
+                    if field.optional || field.default.is_some() {
+                        continue;
+                    }
+                    let field_ctx = format!("{ctx}.{}", field.name);
+                    if let TypeTag::Union(_, arms) = v_ty.as_ref() {
+                        let mut admitted = false;
+                        for arm in arms.iter() {
+                            if self.check_exact(&field.ty, arm, &field_ctx).is_ok() {
+                                admitted = true;
+                                break;
+                            }
+                        }
+                        if !admitted {
+                            return Err(exact_mismatch(&field_ctx, &field.ty, v_ty));
+                        }
+                    } else {
+                        self.check_exact(&field.ty, v_ty, &field_ctx)?;
+                    }
                 }
-            }
-            // A concrete actual against a union expectation (a union
-            // actual pairs with the arm above): some member must match
-            // exactly, since no coercion applies inside collections.
-            // Total over actual shapes by construction: every word is
-            // tested against the members, so future variants behave
-            // identically without listing.
-            (_, TypeTag::Union(_, e_members)) => {
-                if e_members
-                    .iter()
-                    .any(|member| self.check_exact(member, actual, ctx).is_ok())
-                {
-                    Ok(())
-                } else {
-                    Err(exact_mismatch(ctx, expected, actual))
-                }
+                Ok(())
             }
             _ => Err(exact_mismatch(ctx, expected, actual)),
         }
@@ -5545,14 +5595,11 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         let walk = match const_terminal_files(&view, &effective, alias, name, &qualified) {
             Ok(walk) => walk,
             Err(ConstWalkError::NoAlias) => {
-                if self.strict_qualified {
-                    return Err(check_diag::check_const_no_alias_at(
-                        &at(),
-                        &qualified,
-                        alias,
-                    ));
-                }
-                return Ok(TypeTag::Any);
+                return Err(check_diag::check_const_no_alias_at(
+                    &at(),
+                    &qualified,
+                    alias,
+                ));
             }
             Err(ConstWalkError::HolderAmbiguous { alias, base, files }) => {
                 return Err(check_diag::check_const_ambiguous_at(
@@ -5839,13 +5886,15 @@ fn ordering_pair(left: StaticTy, right: StaticTy, at: Option<&str>) -> Diagnosti
 }
 
 impl<'a, P: ProcessManager> Checker<'a, P> {
-    /// Infer a list literal's shape: homogeneous non-empty lists lock
-    /// their element tag through the interned spelling (shared with
-    /// declarations, so identical shapes unify). Uniformly maplike or
-    /// listlike elements join to the unknown shape (`LIST<MAP<ANY>>`,
-    /// `LIST<LIST<ANY>>`); anything else stays bare `LIST` for the
-    /// runtime walk to decide. Never fails: shapes that cannot be
-    /// spelled fall back instead of erroring.
+    /// Infer a list literal's shape directly as tags, never via a
+    /// spelling round-trip. Homogeneous lists lock their element tag;
+    /// heterogeneous maplike or listlike elements join as a union over
+    /// deduplicated shapes (order-free structural deduplication), so
+    /// every element keeps its shape for the shape walker; lists
+    /// containing `Any` defer (`ListOf(Map)`, `ListOf(ListOf(Any))`);
+    /// anything else stays bare `LIST`. Direct construction preserves
+    /// empty records (`{}`) that have no parsable spelling, so `[{}]`
+    /// never degrades to bare `LIST`.
     fn infer_list_literal(
         &mut self,
         items: &[Expr],
@@ -5865,37 +5914,54 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             return Ok(StaticTy::Ty(TypeTag::List));
         };
         if matches!(first, TypeTag::Any) || !tags.iter().all(|tag| tags_equal(first, tag)) {
-            let join = if tags.iter().all(is_maplike) {
-                Some(format!(
-                    "{LIST_TYPE_NAME}<{MAP_TYPE_NAME}<{ANY_TYPE_NAME}>>"
-                ))
-            } else if tags.iter().all(is_listlike) {
-                Some(format!(
-                    "{LIST_TYPE_NAME}<{LIST_TYPE_NAME}<{ANY_TYPE_NAME}>>"
-                ))
-            } else {
-                None
-            };
-            let Some(spelling) = join else {
-                return Ok(StaticTy::Ty(TypeTag::List));
-            };
-            return Ok(self
-                .resolve_tag(&spelling)
-                .map(StaticTy::Ty)
-                .unwrap_or(StaticTy::Ty(TypeTag::List)));
+            if tags.iter().all(is_maplike) || tags.iter().all(is_listlike) {
+                // Preserve every element shape: deduplicate order-free
+                // (nested reordered records collapse to one), then join
+                // distinct shapes as a union. The walker admits each arm
+                // in turn, so bad elements still fail while good unions
+                // pass. `Any` elements erase to the deferring shape so
+                // unknown values keep runtime checking.
+                if tags.iter().any(|tag| matches!(tag, TypeTag::Any)) {
+                    if tags.iter().all(is_maplike) {
+                        return Ok(StaticTy::Ty(TypeTag::ListOf(std::sync::Arc::new(
+                            TypeTag::Map,
+                        ))));
+                    }
+                    return Ok(StaticTy::Ty(TypeTag::ListOf(std::sync::Arc::new(
+                        TypeTag::ListOf(std::sync::Arc::new(TypeTag::Any)),
+                    ))));
+                }
+                let mut distinct: Vec<TypeTag> = Vec::new();
+                for tag in tags.iter() {
+                    if !distinct
+                        .iter()
+                        .any(|kept| structural_tags_equal(kept, tag))
+                    {
+                        distinct.push(tag.clone());
+                    }
+                }
+                let joined = if distinct.len() == 1 {
+                    distinct.into_iter().next().expect("nonempty checked")
+                } else {
+                    TypeTag::union(distinct)
+                };
+                return Ok(StaticTy::Ty(TypeTag::ListOf(std::sync::Arc::new(
+                    joined,
+                ))));
+            }
+            return Ok(StaticTy::Ty(TypeTag::List));
         }
-        let spelling = format!("{LIST_TYPE_NAME}<{}>", render_structural(first));
-        Ok(self
-            .resolve_tag(&spelling)
-            .map(StaticTy::Ty)
-            .unwrap_or(StaticTy::Ty(TypeTag::List)))
+        Ok(StaticTy::Ty(TypeTag::ListOf(std::sync::Arc::new(
+            first.clone(),
+        ))))
     }
 
-    /// Infer a map literal's shape through its canonical spelling, so
-    /// conforming literals share the interned entry that declarations
-    /// resolve to. Source order is significant (spellings canonicalize
-    /// without reordering): matching declaration order unifies, anything
-    /// else falls back to bare shape handling downstream. Never fails.
+    /// Infer a map literal's shape directly as a record tag, never
+    /// via a spelling round-trip. Direct construction preserves
+    /// nested empty records (`{a: {}}`) that have no parsable
+    /// spelling, so outer containers never degrade to bare `MAP`.
+    /// Duplicate keys mirror runtime `BTreeMap` insert (last-wins):
+    /// every value evaluates in order, the last type wins.
     fn infer_map_literal(
         &mut self,
         entries: &[(String, Expr)],
@@ -5904,25 +5970,33 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         idx: usize,
         depth: usize,
     ) -> DiagnosticResult<StaticTy> {
-        let mut parts = Vec::with_capacity(entries.len());
-        for (key, value) in entries {
-            match self.infer_expr(value, env, scope, idx, depth + 1)? {
-                StaticTy::Ty(tag) => parts.push(format!("{key}: {}", render_structural(&tag))),
-                StaticTy::Void => return Ok(StaticTy::Ty(TypeTag::Map)),
-            }
-        }
-        if parts.is_empty() {
+        if entries.is_empty() {
             // Empty literal is a known-empty shape, not an unknown
             // map: an empty record satisfies optional-only records and
             // map payloads vacuously, while required fields still fail
             // missing. Bare `MAP` would reject every record (#340).
             return Ok(StaticTy::Ty(TypeTag::Record(Vec::new().into())));
         }
-        let spelling = format!("{MAP_TYPE_NAME}<{}>", parts.join(", "));
-        Ok(self
-            .resolve_tag(&spelling)
-            .map(StaticTy::Ty)
-            .unwrap_or(StaticTy::Ty(TypeTag::Map)))
+        let mut fields: Vec<oxdock_parser::Field> = Vec::with_capacity(entries.len());
+        for (key, value) in entries {
+            let tag = match self.infer_expr(value, env, scope, idx, depth + 1)? {
+                StaticTy::Ty(tag) => tag,
+                StaticTy::Void => return Ok(StaticTy::Ty(TypeTag::Map)),
+            };
+            if let Some(pos) = fields.iter().position(|f| f.name == *key) {
+                fields[pos].ty = tag;
+            } else {
+                fields.push(oxdock_parser::Field {
+                    name: key.clone(),
+                    ty: tag,
+                    docs: "",
+                    optional: false,
+                    default: None,
+                    alias: None,
+                });
+            }
+        }
+        Ok(StaticTy::Ty(TypeTag::Record(fields.into())))
     }
 
     /// Infer an expression's static type, running nested checks
@@ -6172,6 +6246,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
 mod tests {
     use super::*;
     use oxdock_parser::Guard;
+    use oxdock_parser::render_structural;
     use oxdock_process::MockProcessManager;
 
     fn static_bool(value: &str) -> GuardExpr {
@@ -6561,6 +6636,44 @@ mod tests {
         assert!(is_compatible(&narrow, &wide));
         assert!(!is_compatible(&wide, &narrow));
         assert!(!is_compatible(&narrow, &TypeTag::Int));
+    }
+
+    #[test]
+    fn structural_tags_equal_is_recursively_order_free() {
+        use std::sync::Arc;
+        let rec = |fields: Vec<(&str, TypeTag)>| {
+            TypeTag::Record(
+                fields
+                    .into_iter()
+                    .map(|(name, ty)| oxdock_parser::Field {
+                        name: name.to_string(),
+                        ty,
+                        docs: "",
+                        optional: false,
+                        default: None,
+                        alias: None,
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+            )
+        };
+        let inner_ab = rec(vec![("a", TypeTag::Int), ("b", TypeTag::Int)]);
+        let inner_ba = rec(vec![("b", TypeTag::Int), ("a", TypeTag::Int)]);
+        assert!(!tags_equal(&inner_ab, &inner_ba));
+        assert!(structural_tags_equal(&inner_ab, &inner_ba));
+        let outer_ab = rec(vec![("nested", inner_ab.clone())]);
+        let outer_ba = rec(vec![("nested", inner_ba.clone())]);
+        assert!(structural_tags_equal(&outer_ab, &outer_ba));
+        let list_ab = TypeTag::ListOf(Arc::new(inner_ab.clone()));
+        let list_ba = TypeTag::ListOf(Arc::new(inner_ba.clone()));
+        assert!(structural_tags_equal(&list_ab, &list_ba));
+        let map_ab = TypeTag::MapOf(Arc::new(inner_ab.clone()));
+        let map_ba = TypeTag::MapOf(Arc::new(inner_ba.clone()));
+        assert!(structural_tags_equal(&map_ab, &map_ba));
+        let union_ab = TypeTag::union(vec![TypeTag::Int, TypeTag::String]);
+        let union_ba = TypeTag::union(vec![TypeTag::String, TypeTag::Int]);
+        assert!(structural_tags_equal(&union_ab, &union_ba));
+        assert!(!structural_tags_equal(&inner_ab, &rec(vec![("a", TypeTag::Int)])));
     }
 
     #[test]

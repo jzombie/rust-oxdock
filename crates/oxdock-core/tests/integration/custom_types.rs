@@ -72,7 +72,7 @@ fn host_type_explicit_import_validates_globally() {
     let root = guard_root(&temp);
     let script = indoc! {r#"
         IMPORT [STD, TEST]
-        IMPORT [[TYPE TAG FROM "TEST"]]
+        IMPORT [TYPE TAG FROM "TEST"]
         LET $t: TAG = MAKE_TAG()
         LET $s: STRING = READ_TAG($t)
         WRITE tag.txt "{{ $s }}"
@@ -84,7 +84,7 @@ fn host_type_explicit_import_validates_globally() {
         &root,
         indoc! {r#"
             IMPORT [STD, TEST]
-            IMPORT [[TYPE NOPE FROM "TEST"]]
+            IMPORT [TYPE NOPE FROM "TEST"]
         "#},
     )
     .expect_err("unknown host TYPE must fail");

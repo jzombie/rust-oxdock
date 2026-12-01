@@ -8031,7 +8031,7 @@ fn file_import_from_bare_harvest_skips_body() {
             "#},
     );
     let steps = parse_entry(indoc! {r#"
-        IMPORT [[FOO FROM "lib.oxdock"]]
+        IMPORT [FOO FROM "lib.oxdock"]
         LET $f: STRING = FOO("ok")
     "#});
     let (_, _, bindings) = run_steps_with_manager(
@@ -8063,7 +8063,7 @@ fn file_import_from_missing_func_fails() {
                 EXPORT FOO
             "#},
     );
-    let steps = parse_entry("IMPORT [[NOPE FROM \"lib.oxdock\"]]\n");
+    let steps = parse_entry("IMPORT [NOPE FROM \"lib.oxdock\"]\n");
     let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
     // Export gate fires first in every stage (`gate_harvested_name`),
     // so a name that is neither defined nor exported reports the
@@ -8088,7 +8088,7 @@ fn file_import_from_aliased_harvest() {
             "#},
     );
     let steps = parse_entry(indoc! {r#"
-        IMPORT [[FOO FROM "lib.oxdock" AS H]]
+        IMPORT [FOO FROM "lib.oxdock" AS H]
         LET $h: STRING = H::FOO("hi")
     "#});
     let (_, _, bindings) = run_steps_with_manager(
@@ -8155,7 +8155,7 @@ fn file_import_type_harvest_registers_bare() {
         "#},
     );
     let steps = parse_entry(indoc! {r#"
-        IMPORT [[TYPE PERSON FROM "lib.oxdock"]]
+        IMPORT [TYPE PERSON FROM "lib.oxdock"]
         LET $p: PERSON = {name: "bob"}
     "#});
     let (_, _, bindings) = run_steps_with_manager(
@@ -8186,7 +8186,7 @@ fn file_import_type_harvest_registers_bare() {
         "#},
     );
     let steps = parse_entry(indoc! {r#"
-        IMPORT [[TYPE PERSON, TYPE OTHER FROM "lib.oxdock"]]
+        IMPORT [TYPE PERSON, TYPE OTHER FROM "lib.oxdock"]
         LET $o: OTHER = "x"
     "#});
     let (_, _, bindings) = run_steps_with_manager(
@@ -8211,7 +8211,7 @@ fn file_import_type_harvest_unexported_fails() {
             TYPE SECRET = STRING
         "#},
     );
-    let steps = parse_entry("IMPORT [[TYPE SECRET FROM \"lib.oxdock\"]]\n");
+    let steps = parse_entry("IMPORT [TYPE SECRET FROM \"lib.oxdock\"]\n");
     let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
     assert!(
         format!("{err:#}").contains("does not export TYPE `SECRET`"),
@@ -8366,7 +8366,7 @@ fn file_import_from_runs_nested_imports() {
     // The harvest skips the lib body but runs its nested import, so the
     // harvested function keeps its helper.
     let steps = parse_entry(indoc! {r#"
-        IMPORT [[SHOWN FROM "lib.oxdock"]]
+        IMPORT [SHOWN FROM "lib.oxdock"]
         LET $s: STRING = SHOWN("ok")
     "#});
     let (_, _, bindings) = run_steps_with_manager(
@@ -8389,7 +8389,7 @@ fn file_import_from_cycle_fails_instead_of_recursing() {
                 FUNC FA($x: STRING): STRING {
                  RETURN $x
                 }
-                IMPORT [[GB FROM "b.oxdock"]]
+                IMPORT [GB FROM "b.oxdock"]
                 EXPORT FA
             "#},
     );
@@ -8400,11 +8400,11 @@ fn file_import_from_cycle_fails_instead_of_recursing() {
                 FUNC GB($x: STRING): STRING {
                  RETURN $x
                 }
-                IMPORT [[FA FROM "a.oxdock"]]
+                IMPORT [FA FROM "a.oxdock"]
                 EXPORT GB
             "#},
     );
-    let steps = parse_entry("IMPORT [[FA FROM \"a.oxdock\"]]\n");
+    let steps = parse_entry("IMPORT [FA FROM \"a.oxdock\"]\n");
     let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
     assert!(format!("{err:#}").contains("cycle"), "{err:#}");
 }
@@ -8434,7 +8434,7 @@ fn file_import_from_nested_import_resolves_against_harvested_dir() {
             "#},
     );
     let steps = parse_entry(indoc! {r#"
-        IMPORT [[F FROM "sub/lib.oxdock"]]
+        IMPORT [F FROM "sub/lib.oxdock"]
         LET $v: STRING = F("deep")
     "#});
     let (_, _, bindings) = run_steps_with_manager(
@@ -8461,7 +8461,7 @@ fn file_import_from_leaves_no_stack_or_frame_behind() {
             "#},
     );
     let steps = parse_entry(indoc! {r#"
-        IMPORT [[F FROM "lib.oxdock"]]
+        IMPORT [F FROM "lib.oxdock"]
         IMPORT ["lib.oxdock" AS LIB]
         LET $v: STRING = LIB::F("ok")
     "#});
@@ -8889,7 +8889,7 @@ fn file_import_outside_entry_type_harvest_prefers_sibling() {
         .join("main.oxdock")
         .expect("entry path");
     let steps = parse_entry(indoc! {r#"
-        IMPORT [[TYPE PERSON FROM "lib.oxdock"]]
+        IMPORT [TYPE PERSON FROM "lib.oxdock"]
         LET $p: PERSON = {name: "bob"}
     "#});
     let (_, _, bindings) = run_steps_with_manager_with_modules_and_entry(
@@ -10246,7 +10246,7 @@ fn file_import_harvest_undefined_unexported_reports_export_gate() {
             "#},
     );
     let steps = parse_entry(indoc! {r#"
-        IMPORT [[MISSING FROM "lib.oxdock"]]
+        IMPORT [MISSING FROM "lib.oxdock"]
     "#});
     let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
     assert!(format!("{err:#}").contains("does not export"), "{err:#}");
@@ -10273,7 +10273,7 @@ fn file_import_harvest_unexported_fails_upfront() {
     );
     let steps = parse_entry(indoc! {r#"
         WRITE marker.txt side-effect
-        IMPORT [[SECRET FROM "lib.oxdock"]]
+        IMPORT [SECRET FROM "lib.oxdock"]
     "#});
     let err = run_steps_with_manager_with_modules_and_entry(
         Box::new(fs.clone()),
@@ -10496,7 +10496,7 @@ fn file_import_harvest_stateful_fails_upfront() {
     );
     let steps = parse_entry(indoc! {r#"
         WRITE marker.txt side-effect
-        IMPORT [[STATEFUL FROM "lib.oxdock"]]
+        IMPORT [STATEFUL FROM "lib.oxdock"]
     "#});
     let err = run_expect_err(Box::new(fs.clone()), &steps, MockProcessManager::default());
     assert!(
@@ -10527,7 +10527,7 @@ fn file_import_harvest_stateless_still_works() {
         "#},
     );
     let steps = parse_entry(indoc! {r#"
-        IMPORT [[PURE FROM "lib.oxdock"]]
+        IMPORT [PURE FROM "lib.oxdock"]
         LET $v: STRING = PURE("ok")
     "#});
     let (_, _, bindings) = run_steps_with_manager(
@@ -12666,7 +12666,7 @@ fn harvested_bare_type_resolves_inside_type_definitions() {
         "#},
     );
     let steps = parse_entry(indoc! {r#"
-        IMPORT [[TYPE BAR FROM "base_harvest.oxdock"]]
+        IMPORT [TYPE BAR FROM "base_harvest.oxdock"]
         TYPE FOO = MAP<x: BAR>
         LET $f: FOO = {x: "ok"}
     "#});
@@ -12999,5 +12999,646 @@ fn disjoint_optional_records_reject_unknown_field() {
     assert!(
         format!("{err:#}").contains("unknown field `foo`"),
         "{err:#}"
+    );
+}
+
+#[test]
+fn nested_empty_map_literal_preserves_shape() {
+    // `[{}]` infers `LIST<Record([])>`, never bare `LIST`, so
+    // `LIST<INT>` rejects it instead of passing silently. Direct
+    // construction preserves `{}` which has no parsable spelling.
+    for (decl, literal) in [
+        ("LIST<INT>", "[{}]"),
+        ("LIST<MAP<req: INT>>", "[{}]"),
+        ("MAP<a: MAP<req: INT>>", "{a: {}, extra: 1}"),
+    ] {
+        let fs = MockFs::new();
+        let steps = parse_entry(&format!("LET $v: {decl} = {literal}"));
+        let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("TypeMismatch")
+                || rendered.contains("missing field")
+                || rendered.contains("unknown field"),
+            "{decl} = {literal} must fail, got: {rendered}"
+        );
+    }
+}
+
+#[test]
+fn scalar_coercion_never_applies_inside_collections() {
+    // Runtime `check_value` rejects scalar coercions inside `ListOf`,
+    // `MapOf`, and `Record`; static must agree. `INT` into `FLOAT`
+    // passes at scalar positions but fails inside a list.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        LET $x: LIST<FLOAT> = [1]
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("FLOAT") && rendered.contains("INT"),
+        "INT into FLOAT inside LIST must fail naming both: {rendered}"
+    );
+    // Scalar positions still coerce: INT into FLOAT passes bare.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        LET $x: FLOAT = 1
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("scalar INT into FLOAT still coerces");
+    assert!(bindings.contains_key("x"));
+}
+
+#[test]
+fn mixed_func_type_harvest_resolves_type() {
+    // Scanner covers mixed `[FUNC F, TYPE T FROM "f"]` harvests:
+    // the type side resolves even when funcs ride along.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "base_mixed.oxdock",
+        indoc! {r#"
+            TYPE T = STRING
+            FUNC F(): STRING {
+                RETURN "hi"
+            }
+            EXPORT TYPE T
+            EXPORT F
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [FUNC F, TYPE T FROM "base_mixed.oxdock"]
+        LET $v: T = "ok"
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("mixed harvest resolves type");
+    assert_eq!(
+        bindings.get("v").and_then(|v| v.as_str()),
+        Some("ok")
+    );
+}
+
+#[test]
+fn bare_harvest_of_unexported_type_fails_closed() {
+    // Export gate: harvesting a file-private type fails instead of
+    // leaking it globally.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "private.oxdock",
+        indoc! {r#"
+            TYPE SECRET = STRING
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [TYPE SECRET FROM "private.oxdock"]
+        LET $v: SECRET = "x"
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("SECRET"),
+        "unexported harvest must fail naming it: {rendered}"
+    );
+}
+
+#[test]
+fn colliding_bare_harvests_fail_loud() {
+    // Distinct sources for one bare name fail instead of first-wins.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "h1.oxdock",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT TYPE T
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "h2.oxdock",
+        indoc! {r#"
+            TYPE T = INT
+            EXPORT TYPE T
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [TYPE T FROM "h1.oxdock"]
+        IMPORT [TYPE T FROM "h2.oxdock"]
+        LET $v: T = "x"
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("ambiguous") || rendered.contains("collides"),
+        "colliding harvests must fail loudly: {rendered}"
+    );
+}
+
+#[test]
+fn handle_with_named_field_fails_arity() {
+    // `HANDLE<x: INT>` is arity, not a shaped handle: both resolvers
+    // reject named fields.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        TYPE H = HANDLE<x: INT>
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("HANDLE"),
+        "named HANDLE field must fail naming the rule: {rendered}"
+    );
+}
+
+#[test]
+fn collection_unions_and_nested_empties_match_runtime() {
+    // Union elements, nested empty lists, empty maps in `MAP<INT>`,
+    // and heterogeneous joins behave like the runtime walk: no scalar
+    // coercion, yet `ANY`, bare unknowns, `Record` into `MapOf`, and
+    // union membership still pass.
+    for script in [
+        // Member into own union passes.
+        "LET $x: LIST<INT|STRING> = [1]",
+        // Nested empty list defers like runtime.
+        "LET $x: LIST<LIST<INT>> = [[]]",
+        "LET $x: MAP<a: LIST<INT>> = {a: []}",
+        // Empty record satisfies `MAP<INT>` vacuously.
+        "LET $x: LIST<MAP<INT>> = [{}]",
+        "LET $x: MAP<a: MAP<INT>> = {a: {}}",
+        // Heterogeneous join defers optional-only record to runtime.
+        "LET $x: LIST<MAP<a?: INT, b?: INT>> = [{a: 1}, {b: 2}]",
+    ] {
+        let fs = MockFs::new();
+        let steps = parse_entry(script);
+        let (_, _, bindings) = run_steps_with_manager(
+            Box::new(fs),
+            &steps,
+            MockProcessManager::default(),
+            ExecIo::new(),
+        )
+        .unwrap_or_else(|e| panic!("{script} must pass, got: {e:#}"));
+        assert!(bindings.contains_key("x"), "{script} must bind $x");
+    }
+    // Scalar coercion into union members still fails.
+    let fs = MockFs::new();
+    let steps = parse_entry(r#"LET $x: LIST<FLOAT|STRING> = [1]"#);
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("TypeMismatch"),
+        "INT into FLOAT|STRING must fail: {err:#}"
+    );
+}
+
+#[test]
+fn duplicate_map_literal_keys_use_last_wins() {
+    // Runtime `BTreeMap` insert overwrites in order; static infers the
+    // last type so `{a: "ok", a: 123}` fails `MAP<a: STRING>` and
+    // passes `MAP<a: INT>`.
+    for (decl, literal, ok) in [
+        ("MAP<a: STRING>", r#"{a: "ok", a: 123}"#, false),
+        ("MAP<a: INT>", r#"{a: "ok", a: 123}"#, true),
+        ("MAP<a: STRING>", r#"{a: 123, a: "ok"}"#, true),
+    ] {
+        let fs = MockFs::new();
+        let steps = parse_entry(&format!("LET $v: {decl} = {literal}"));
+        if ok {
+            run_steps_with_manager(
+                Box::new(fs),
+                &steps,
+                MockProcessManager::default(),
+                ExecIo::new(),
+            )
+            .unwrap_or_else(|e| panic!("{decl} = {literal} must pass, got: {e:#}"));
+        } else {
+            let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+            assert!(
+                format!("{err:#}").contains("TypeMismatch"),
+                "{decl} = {literal} must fail: {err:#}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bare_harvest_reexport_without_local_type_fails_closed() {
+    // Parser gates `EXPORT TYPE` on a local `TYPE`: a bare harvest
+    // without a local definition cannot be re-exported, so the
+    // attempt fails closed at parse instead of leaking.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "c_trans.oxdock",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT TYPE T
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "a_trans.oxdock",
+        indoc! {r#"
+            IMPORT [TYPE T FROM "c_trans.oxdock"]
+            EXPORT TYPE T
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT ["a_trans.oxdock" AS A]
+        LET $x: A::T = "ok"
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("EXPORT TYPE")
+            || format!("{err:#}").contains("does not match"),
+        "harvest re-export without local TYPE must fail closed: {err:#}"
+    );
+}
+
+#[test]
+fn broken_export_never_resolves_through_unrelated_harvest() {
+    // `a` broken-exports `T`; `b` harvests an unrelated `T` from `c`.
+    // `A::T` must fail closed, never resolve through `b`'s harvest.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "c_iso.oxdock",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT TYPE T
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "a_broken.oxdock",
+        indoc! {r#"
+            TYPE T = NOPE
+            EXPORT TYPE T
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "b_harvest.oxdock",
+        indoc! {r#"
+            IMPORT [TYPE T FROM "c_iso.oxdock"]
+            TYPE U = STRING
+            EXPORT TYPE U
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT ["a_broken.oxdock" AS A]
+        IMPORT ["b_harvest.oxdock" AS B]
+        LET $x: A::T = "ok"
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("unknown"),
+        "broken A::T must fail closed via typing: {err:#}"
+    );
+}
+
+#[test]
+fn cross_unit_distinct_bare_harvests_collide() {
+    // Bare harvests merge globally at runtime (like host types), so
+    // distinct sources for the same bare name collide closure-wide.
+    // Same-source private harvests in distinct units stay green.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "v1_priv.oxdock",
+        indoc! {r#"
+            TYPE HELPER = STRING
+            EXPORT TYPE HELPER
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "mod_a_priv.oxdock",
+        indoc! {r#"
+            IMPORT [TYPE HELPER FROM "v1_priv.oxdock"]
+            TYPE A = STRING
+            EXPORT TYPE A
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "mod_b_priv.oxdock",
+        indoc! {r#"
+            IMPORT [TYPE HELPER FROM "v1_priv.oxdock"]
+            TYPE B = STRING
+            EXPORT TYPE B
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT ["mod_a_priv.oxdock" AS A]
+        IMPORT ["mod_b_priv.oxdock" AS B]
+        LET $x: A::A = "ok"
+        LET $y: B::B = "ok"
+    "#});
+    run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("same-source private harvests must not collide");
+    // Distinct sources collide globally, statically and at runtime.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "v1_priv.oxdock",
+        indoc! {r#"
+            TYPE HELPER = STRING
+            EXPORT TYPE HELPER
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "v2_priv.oxdock",
+        indoc! {r#"
+            TYPE HELPER = INT
+            EXPORT TYPE HELPER
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "mod_a_priv.oxdock",
+        indoc! {r#"
+            IMPORT [TYPE HELPER FROM "v1_priv.oxdock"]
+            TYPE A = STRING
+            EXPORT TYPE A
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "mod_b_priv.oxdock",
+        indoc! {r#"
+            IMPORT [TYPE HELPER FROM "v2_priv.oxdock"]
+            TYPE B = STRING
+            EXPORT TYPE B
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT ["mod_a_priv.oxdock" AS A]
+        IMPORT ["mod_b_priv.oxdock" AS B]
+        LET $x: A::A = "ok"
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("ambiguous")
+            || format!("{err:#}").contains("collides"),
+        "distinct-source bare harvests must collide: {err:#}"
+    );
+}
+
+#[test]
+fn qualified_builtin_generics_validate_alias() {
+    // `BOGUS::LIST<INT>` never strips an undeclared alias, and a file
+    // module owning `TYPE LIST` never builds the builtin.
+    let fs = MockFs::new();
+    let steps = parse_entry(r#"LET $x: BOGUS::LIST<INT> = [1]"#);
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("unknown"),
+        "BOGUS::LIST must fail unknown: {err:#}"
+    );
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib_list.oxdock",
+        indoc! {r#"
+            TYPE LIST = STRING
+            EXPORT TYPE LIST
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT ["lib_list.oxdock" AS LIB]
+        LET $x: LIB::LIST<INT> = "ok"
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("no args")
+            || format!("{err:#}").contains("LIST"),
+        "LIB::LIST<INT> must not build builtin: {err:#}"
+    );
+    let fs = MockFs::new();
+    let steps = parse_entry(r#"LET $x: A::B::LIST<INT> = [1]"#);
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("unknown") || format!("{err:#}").contains("trailing text"),
+        "multi-separator head must fail unknown: {err:#}"
+    );
+}
+
+#[test]
+fn optional_field_never_satisfies_required_in_collections() {
+    // An optional field may be absent at runtime, so it never
+    // satisfies a required field inside collections or nested records.
+    // Values below carry the key, so only the static gate can fail:
+    // runtime alone would pass.
+    for script in [
+        r#"LET $opt: MAP<req?: INT> = {req: 1}
+LET $xs: LIST<MAP<req: INT>> = [$opt]"#,
+        r#"LET $opt: MAP<req?: INT> = {req: 1}
+LET $m: MAP<nested: MAP<req: INT>> = {nested: $opt}"#,
+    ] {
+        let fs = MockFs::new();
+        let steps = parse_entry(script);
+        let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+        assert!(
+            format!("{err:#}").contains("missing field")
+                || format!("{err:#}").contains("TypeMismatch"),
+            "optional into required must fail: {script}: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn heterogeneous_record_lists_join_structurally() {
+    // Structurally joinable record lists pass statically and at runtime:
+    // subset fields turn optional, key order never matters.
+    for script in [
+        r#"LET $x: LIST<MAP<id: INT, note?: STRING>> = [{id: 1}, {id: 2, note: "ok"}]"#,
+        r#"LET $x: LIST<MAP<a: INT, b: INT>> = [{a: 1, b: 2}, {b: 2, a: 1}]"#,
+    ] {
+        let fs = MockFs::new();
+        let steps = parse_entry(script);
+        let (_, _, bindings) = run_steps_with_manager(
+            Box::new(fs),
+            &steps,
+            MockProcessManager::default(),
+            ExecIo::new(),
+        )
+        .unwrap_or_else(|e| panic!("{script} must pass, got: {e:#}"));
+        assert!(bindings.contains_key("x"), "{script} must bind $x");
+    }
+}
+
+#[test]
+fn const_unknown_alias_fails_closed() {
+    // Unknown `$ALIAS::NAME` const reads fail on every path, never `Any`:
+    // both the closure run and the standalone single-file static check.
+    let steps = parse_entry(r#"LET $x: STRING = $NOPE::MISSING"#);
+    let fs = MockFs::new();
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("unknown")
+            || format!("{err:#}").contains("no alias")
+            || format!("{err:#}").contains("NOPE"),
+        "unknown const alias must fail closed: {err:#}"
+    );
+    let fs = MockFs::new();
+    let state = create_exec_state(fs);
+    let err = super::static_check::validate_script_types_counted(&steps, &state)
+        .map(|_| ())
+        .map_err(anyhow::Error::from)
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("unknown")
+            || format!("{err:#}").contains("no alias")
+            || format!("{err:#}").contains("NOPE"),
+        "standalone static check must fail closed: {err:#}"
+    );
+}
+
+#[test]
+fn map_value_payload_against_required_record_fields() {
+    let cases: Vec<(&str, bool)> = vec![
+        (
+            "LET $m: MAP<STRING> = {req: \"bad\"}\nLET $xs: LIST<MAP<req: INT>> = [$m]",
+            false,
+        ),
+        (
+            "FUNC F($m: MAP<STRING>): LIST<MAP<req: INT>> { RETURN [$m] }",
+            false,
+        ),
+        (
+            "LET $m: MAP<INT|STRING> = {a: 1, b: \"ok\"}\nLET $xs: LIST<MAP<a: INT, b: STRING>> = [$m]",
+            true,
+        ),
+    ];
+    for (script, ok) in cases {
+        let fs = MockFs::new();
+        let steps = parse_entry(script);
+        if ok {
+            run_steps_with_manager(
+                Box::new(fs),
+                &steps,
+                MockProcessManager::default(),
+                ExecIo::new(),
+            )
+            .unwrap_or_else(|e| panic!("{script} must pass, got: {e:#}"));
+        } else {
+            let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+            assert!(
+                format!("{err:#}").contains("TypeMismatch")
+                    || format!("{err:#}").contains("missing field")
+                    || format!("{err:#}").contains("declares"),
+                "{script} must fail: {err:#}"
+            );
+        }
+    }
+}
+
+#[test]
+fn discriminated_record_lists_target_unions() {
+    let steps = parse_entry(
+        r#"LET $xs: LIST<MAP<kind: STRING, val: INT> | MAP<kind: STRING, err: STRING>> = [{kind: "ok", val: 1}, {kind: "err", err: "boom"}]"#,
+    );
+    let fs = MockFs::new();
+    run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .unwrap_or_else(|e| panic!("discriminated list must pass, got: {e:#}"));
+    let steps = parse_entry(
+        r#"LET $xs: LIST<MAP<kind: STRING, val: INT> | MAP<kind: STRING, err: STRING>> = [{kind: "ok", val: 1}, {kind: "bad"}]"#,
+    );
+    let fs = MockFs::new();
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("TypeMismatch")
+            || format!("{err:#}").contains("missing field")
+            || format!("{err:#}").contains("unknown field"),
+        "bad discriminated element must fail: {err:#}"
+    );
+}
+
+#[test]
+fn heterogeneous_maplike_lists_keep_element_shapes() {
+    let cases: Vec<(&str, bool)> = vec![
+        (
+            "FUNC F($m: MAP<STRING>, $n: MAP<BOOL>): LIST<MAP<INT>> { RETURN [$m, $n] }",
+            false,
+        ),
+        (
+            "FUNC G($m: MAP<STRING>): LIST<MAP<req: INT>> { RETURN [{}, $m] }",
+            false,
+        ),
+        (
+            "FUNC H($dyn: MAP<ANY>): LIST<MAP<req: INT>> { RETURN [{req: \"bad\"}, $dyn] }",
+            false,
+        ),
+        (
+            "FUNC L(): LIST<LIST<BOOL>> { RETURN [[1], [\"bad\"]] }",
+            false,
+        ),
+        (
+            "LET $m: MAP<INT> = {a: 1}\nLET $n: MAP<STRING> = {b: \"ok\"}\nLET $ys: LIST<MAP<INT|STRING>> = [$m, $n]",
+            true,
+        ),
+        (
+            "LET $xs: LIST<LIST<INT|STRING>> = [[1], [\"ok\"]]",
+            true,
+        ),
+    ];
+    for (script, ok) in cases {
+        let fs = MockFs::new();
+        let steps = parse_entry(script);
+        if ok {
+            run_steps_with_manager(
+                Box::new(fs),
+                &steps,
+                MockProcessManager::default(),
+                ExecIo::new(),
+            )
+            .unwrap_or_else(|e| panic!("{script} must pass, got: {e:#}"));
+        } else {
+            let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+            assert!(
+                format!("{err:#}").contains("TypeMismatch")
+                    || format!("{err:#}").contains("missing field")
+                    || format!("{err:#}").contains("unknown field")
+                    || format!("{err:#}").contains("declares"),
+                "{script} must fail: {err:#}"
+            );
+        }
+    }
+}
+
+#[test]
+fn nested_reordered_records_deduplicate() {
+    let steps = parse_entry(
+        r#"LET $xs: LIST<MAP<nested: MAP<a: INT, b: INT>>> = [{nested: {a: 1, b: 2}}, {nested: {b: 2, a: 1}}]
+LET $bad: BOOL = $xs.0.nested.a"#,
+    );
+    let fs = MockFs::new();
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("TypeMismatch")
+            || format!("{err:#}").contains("expected"),
+        "nested reordered records must stay precise: {err:#}"
     );
 }

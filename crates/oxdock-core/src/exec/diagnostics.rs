@@ -385,6 +385,21 @@ pub fn typing_ambiguous(alias: &str, base: &str) -> Diagnostic {
     )
 }
 
+/// Colliding bare harvests across distinct sources: the same bare
+/// `NAME` is harvested from different defining files or host modules,
+/// so the closure-global bare namespace cannot pick one. Same source
+/// harvested twice stays idempotent and never reaches here.
+pub fn typing_harvest_collision(name: &str, existing: &str, target: &str) -> Diagnostic {
+    let message = format!(
+        "type `{name}` is ambiguous: bare harvest `{name}` collides: already defined from `{existing}`, new source `{target}`"
+    );
+    Diagnostic::new(
+        "dsl.typing.ambiguous",
+        message,
+        Diagnostic::make_fields(&[("name", name), ("existing", existing), ("target", target)]),
+    )
+}
+
 /// Last `n` chars of `s` on a char boundary. Error messages carry
 /// tails, never whole buffers. Single owner: the MCP call-failure
 /// template below is the only user.

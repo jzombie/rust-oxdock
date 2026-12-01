@@ -27,6 +27,10 @@ use super::diagnostics as typing_diag;
 use super::native::AliasTargets;
 use super::state::ExecState;
 
+/// Site label for declaration-position tag validation. Single owner
+/// so resolve paths never restate the string.
+const DECLARATION_SITE: &str = "declaration";
+
 /// Check an options map against its declared keys: unknown keys fail
 /// listing the known ones, so script typos fail fast instead of
 /// silently ignored. Shared by generated extractors and hand-built
@@ -320,11 +324,22 @@ impl<P: ProcessManager> ExecState<P> {
                     .cloned()
                 {
                     matches.push((tag, guard.clone()));
+                    continue;
                 }
-                // Missing entries miss here; the 0-match unknown below
-                // names the use site as a hard fail. No harvested
-                // fallback: an unrelated global must never satisfy a
-                // file-qualified read.
+                // Exported but absent from the unit table: a broken
+                // export with no local definition. The parser gates
+                // `EXPORT TYPE` on a local `TYPE`, so no re-export path
+                // exists here; fail closed instead of consulting another
+                // unit's harvests.
+                return Err(typing_diag::typing_unknown(
+                    &format!(
+                        "{}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}",
+                        scope.unit
+                    ),
+                    &self.type_names(),
+                    &self.schema_names(),
+                    &self.alias_names(),
+                ));
             } else if let Some(host) = host_opt
                 && let Some(tag) = self.host_owned_tag_free(host, base)
             {
@@ -354,9 +369,9 @@ impl<P: ProcessManager> ExecState<P> {
     }
 
     /// Resolve one bare name through the frozen registry: unit table,
-    /// harvested globals, builtins and global host types. When no table
-    /// covers the unit (direct API without a closure), falls back to
-    /// the legacy global alias directory.
+    /// that unit's harvested imports, builtins and global host types.
+    /// When no table covers the unit (direct API without a closure),
+    /// falls back to the legacy global alias directory.
     fn resolve_bare_frozen(
         &self,
         scope: &TargetScope<'_>,
@@ -385,7 +400,13 @@ impl<P: ProcessManager> ExecState<P> {
         {
             return Ok(tag);
         }
-        if let Some(tag) = self.type_registry.harvested.get(name).cloned() {
+        if let Some(tag) = self
+            .type_registry
+            .harvested
+            .get(scope.unit)
+            .and_then(|m| m.get(name))
+            .cloned()
+        {
             return Ok(tag);
         }
         if self.type_registry.units.contains_key(scope.unit) {
@@ -397,7 +418,7 @@ impl<P: ProcessManager> ExecState<P> {
             }
             if let Some(entry) = self.record_schemas.get(name) {
                 let tag = TypeTag::Record(entry.fields.clone());
-                self.check_tag_known("declaration", &tag, false)?;
+                self.check_tag_known(DECLARATION_SITE, &tag, false)?;
                 return Ok(tag);
             }
             // Tables built: file-private aliases stay per unit, never
@@ -418,7 +439,7 @@ impl<P: ProcessManager> ExecState<P> {
         }
         if let Some(entry) = self.record_schemas.get(name) {
             let tag = TypeTag::Record(entry.fields.clone());
-            self.check_tag_known("declaration", &tag, false)?;
+            self.check_tag_known(DECLARATION_SITE, &tag, false)?;
             return Ok(tag);
         }
         if let Some(target) = self.type_aliases.get(name).cloned() {
@@ -573,7 +594,29 @@ impl<P: ProcessManager> ExecState<P> {
         resolving: &mut Vec<String>,
         depth: usize,
     ) -> DiagnosticResult<TypeTag> {
-        if name != LIST_TYPE_NAME && name != MAP_TYPE_NAME && name != HANDLE_TYPE_NAME {
+        // Qualified `ALIAS::BASE` heads never build builtins and never
+        // strip `ALIAS` blindly. Multi-separator names fail unknown;
+        // `LIST`/`MAP`/`HANDLE` heads resolve to name the real problem
+        // then fail `no_args`: file-owned `BASE` is a custom type taking
+        // no args, and host aliases never own builtin constructors, so
+        // the bare `LIST<...>` spelling is the only builder. Single
+        // owner with `CleanResolver::resolve_spelled` below.
+        if let Some((_alias, base)) = name.split_once(MODULE_SEPARATOR) {
+            if base.contains(MODULE_SEPARATOR) {
+                return Err(typing_diag::typing_unknown(
+                    name,
+                    &self.type_names(),
+                    &self.schema_names(),
+                    &self.alias_names(),
+                ));
+            }
+            self.resolve_named_with_targets(scope, name, resolving, depth)?;
+            return Err(typing_diag::typing_no_args(name));
+        }
+        if name != LIST_TYPE_NAME
+            && name != MAP_TYPE_NAME
+            && name != HANDLE_TYPE_NAME
+        {
             self.resolve_named_with_targets(scope, name, resolving, depth)?;
             return Err(typing_diag::typing_no_args(name));
         }
@@ -760,12 +803,12 @@ pub fn collect_type_aliases<P: ProcessManager>(
 }
 
 /// One bare `IMPORT [TYPE T FROM "file"]` harvest request: the
-/// defining file key and the host module name (`None` for file
-/// harvests, `Some` for host harvests; exactly one is set).
-/// Collected up front so the unit-table build resolves harvests on
-/// demand in a single pass instead of building blind and rebuilding
-/// after a lift.
+/// importing unit, the defining file key and the host module name
+/// (`None` for file harvests, `Some` for host harvests; exactly one
+/// is set). Bare names collide closure-wide across units (mirroring the
+/// runtime bare-global merge) while resolution stays per importing unit.
 pub(crate) struct HarvestRequest {
+    pub importer: String,
     pub defining: Option<String>,
     pub host: Option<String>,
     pub name: String,
@@ -782,10 +825,10 @@ struct CleanResolver<'a, P: ProcessManager> {
     raw_bare: &'a HashMap<String, HashMap<String, String>>,
     targets: &'a HashMap<String, super::native::AliasTargets>,
     exports: &'a HashMap<String, Vec<String>>,
-    harvests: HashMap<String, (Option<String>, Option<String>)>,
+    harvests: HashMap<(String, String), (Option<String>, Option<String>)>,
     bare_cache: HashMap<(String, String), TypeTag>,
     stack: Vec<(String, String)>,
-    harvested: HashMap<String, TypeTag>,
+    harvested: HashMap<(String, String), TypeTag>,
 }
 
 impl<'a, P: ProcessManager> CleanResolver<'a, P> {
@@ -837,6 +880,21 @@ impl<'a, P: ProcessManager> CleanResolver<'a, P> {
         name: &str,
     ) -> DiagnosticResult<TypeTag> {
         if let Some(fkey) = defining {
+            // Export gate: a bare harvest only serves exported types,
+            // mirroring the runtime import gate. Unexported names fail
+            // closed here instead of leaking file-private aliases.
+            let exported = self
+                .exports
+                .get(fkey)
+                .is_some_and(|v| v.iter().any(|e| e == name));
+            if !exported {
+                return Err(typing_diag::typing_unknown(
+                    name,
+                    &self.state.type_names(),
+                    &self.state.schema_names(),
+                    &self.state.alias_names(),
+                ));
+            }
             return self.resolve_bare(fkey, name);
         }
         if let Some(host_name) = host
@@ -879,20 +937,21 @@ impl<'a, P: ProcessManager> CleanResolver<'a, P> {
             self.bare_cache.insert(key, tag.clone());
             return Ok(tag);
         }
-        if let Some(tag) = self.harvested.get(name) {
-            return Ok(tag.clone());
+        if let Some(tag) = self.harvested.get(&key).cloned() {
+            return Ok(tag);
         }
-        // Bare harvests resolve on demand in the defining file's
+        // Bare harvests resolve on demand in the importing unit's
         // namespace (single pass: no build-then-lift-then-rebuild).
         // Cycles thread through `self.stack` like every other alias
         // hop; genuinely unknown names fail closed below with zero
-        // suppression.
-        if let Some((defining, host)) = self.harvests.get(name).cloned() {
+        // suppression. Harvests stay per-unit, so one file's bare
+        // import never leaks into a sibling.
+        if let Some((defining, host)) = self.harvests.get(&key).cloned() {
             self.stack.push((unit.to_string(), name.to_string()));
             let out = self.harvest_tag(&defining, &host, name);
             self.stack.pop();
             let tag = out?;
-            self.harvested.insert(name.to_string(), tag.clone());
+            self.harvested.insert(key.clone(), tag.clone());
             return Ok(tag);
         }
         // Bare LIST/MAP/HANDLE need payloads: fail here with the
@@ -909,7 +968,10 @@ impl<'a, P: ProcessManager> CleanResolver<'a, P> {
         }
         if let Some(tag) = self.builtin_or_host(name) {
             // Bare host/builtins are global; collapsing across units is
-            // intended (they are not file-private).
+            // intended (they are not file-private). Every composite
+            // tag validates like the frozen path, so unknown nested
+            // customs fail here instead of slipping through.
+            self.state.check_tag_known(DECLARATION_SITE, &tag, false)?;
             return Ok(tag);
         }
         // Missing bare name fails closed here; the closure propagates
@@ -958,6 +1020,9 @@ impl<'a, P: ProcessManager> CleanResolver<'a, P> {
                     let [field] = args.as_slice() else {
                         return Err(typing_diag::typing_handle_arity());
                     };
+                    if field.name.is_some() {
+                        return Err(typing_diag::typing_handle_arity());
+                    }
                     let inner = self.resolve_spelled(unit, &field.ty, depth + 1)?;
                     return Ok(TypeTag::HandleOf(std::sync::Arc::new(inner)));
                 }
@@ -1013,7 +1078,26 @@ impl<'a, P: ProcessManager> CleanResolver<'a, P> {
                     }
                     return Ok(TypeTag::Record(std::sync::Arc::from(fields)));
                 }
-                // Any other head resolves bare to name the real problem.
+                // Any other head resolves to name the real problem.
+                // Qualified heads never strip `ALIAS` blindly and never
+                // build builtins: multi-separator names fail unknown, and
+                // `LIST`/`MAP`/`HANDLE` heads resolve to name the real
+                // problem then fail `no_args`. Host aliases never own
+                // builtin constructors, so bare `LIST<...>` is the only
+                // builder. Single owner with
+                // `ExecState::build_generic_with_targets` above.
+                if let Some((alias, base)) = name.split_once(MODULE_SEPARATOR) {
+                    if base.contains(MODULE_SEPARATOR) {
+                        return Err(typing_diag::typing_unknown(
+                            name,
+                            &self.state.type_names(),
+                            &self.state.schema_names(),
+                            &self.state.alias_names(),
+                        ));
+                    }
+                    let _ = self.resolve_qualified(unit, alias, base)?;
+                    return Err(typing_diag::typing_no_args(name));
+                }
                 let _ = self.resolve_bare(unit, name)?;
                 Err(typing_diag::typing_no_args(name))
             }
@@ -1098,6 +1182,16 @@ impl<'a, P: ProcessManager> CleanResolver<'a, P> {
 /// resolves on demand through live `AliasTargets`, never from a
 /// precomputed table. Every failure propagates: broken exports fail
 /// the closure even when unused, so no dead code hides a bad shape.
+fn describe_harvest_source(defining: &Option<String>, host: &Option<String>) -> String {
+    if let Some(defining) = defining {
+        defining.clone()
+    } else if let Some(host) = host {
+        host.clone()
+    } else {
+        String::new()
+    }
+}
+
 pub(crate) fn build_unit_tables<P: ProcessManager>(
     state: &mut ExecState<P>,
     raw_bare: &HashMap<String, HashMap<String, String>>,
@@ -1106,11 +1200,41 @@ pub(crate) fn build_unit_tables<P: ProcessManager>(
     harvests: &[HarvestRequest],
 ) -> DiagnosticResult<()> {
     let mut bare_tags: HashMap<String, HashMap<String, TypeTag>> = HashMap::new();
-    let mut harvest_map: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    // Bare namespace is global at runtime (`type_aliases` merges bare
+    // harvests globally, collision-checked). Static mirrors that: the
+    // same bare name from distinct sources collides closure-wide,
+    // even across units. Resolution stays per-unit below so qualified
+    // reads never leak through unrelated harvests.
+    let mut harvest_sources: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
     for req in harvests {
-        harvest_map
-            .entry(req.name.clone())
-            .or_insert((req.defining.clone(), req.host.clone()));
+        match harvest_sources.get(&req.name) {
+            None => {
+                harvest_sources.insert(
+                    req.name.clone(),
+                    (req.defining.clone(), req.host.clone()),
+                );
+            }
+            Some((defining, host))
+                if defining == &req.defining && host == &req.host =>
+            {
+                // Same source harvested twice: idempotent.
+            }
+            Some((defining, host)) => {
+                return Err(typing_diag::typing_harvest_collision(
+                    &req.name,
+                    &describe_harvest_source(defining, host),
+                    &describe_harvest_source(&req.defining, &req.host),
+                ));
+            }
+        }
+    }
+    let mut harvest_map: HashMap<(String, String), (Option<String>, Option<String>)> =
+        HashMap::new();
+    for req in harvests {
+        harvest_map.insert(
+            (req.importer.clone(), req.name.clone()),
+            (req.defining.clone(), req.host.clone()),
+        );
     }
     let mut resolver = CleanResolver {
         state: &*state,
@@ -1120,7 +1244,15 @@ pub(crate) fn build_unit_tables<P: ProcessManager>(
         harvests: harvest_map,
         bare_cache: HashMap::new(),
         stack: Vec::new(),
-        harvested: state.type_registry.harvested.clone(),
+        harvested: state
+            .type_registry
+            .harvested
+            .iter()
+            .flat_map(|(unit, map)| {
+                map.iter()
+                    .map(|(name, tag)| ((unit.clone(), name.clone()), tag.clone()))
+            })
+            .collect(),
     };
     // Eager file-harvest roots first: every file harvest resolves up
     // front through the same `harvest_tag` owner the on-demand path
@@ -1129,13 +1261,17 @@ pub(crate) fn build_unit_tables<P: ProcessManager>(
     // harvests recurse with cycle detection; anything unresolvable
     // fails the closure here even when unused. Host harvests skip
     // this pass: the runtime import gate owns their "no such TYPE"
-    // report, and use sites resolve them globally on demand.
+    // report, and use sites resolve them per-unit on demand.
     for req in harvests {
-        if req.defining.is_none() || resolver.harvested.contains_key(&req.name) {
+        if req.defining.is_none() {
+            continue;
+        }
+        let key = (req.importer.clone(), req.name.clone());
+        if resolver.harvested.contains_key(&key) {
             continue;
         }
         let tag = resolver.harvest_tag(&req.defining, &req.host, &req.name)?;
-        resolver.harvested.insert(req.name.clone(), tag);
+        resolver.harvested.insert(key, tag);
     }
     for (unit, names) in raw_bare {
         for name in names.keys() {
@@ -1163,9 +1299,15 @@ pub(crate) fn build_unit_tables<P: ProcessManager>(
         .or_default();
     drop(resolver);
     state.type_registry.units = bare_tags;
-    // Merge harvested cache (bare globals resolved above are already
-    // in bare_cache; expose them globally for bare fallback).
-    state.type_registry.harvested.extend(harvested);
+    // Merge per-unit harvested imports back into the registry.
+    for ((unit, name), tag) in harvested {
+        state
+            .type_registry
+            .harvested
+            .entry(unit)
+            .or_default()
+            .insert(name, tag);
+    }
     Ok(())
 }
 

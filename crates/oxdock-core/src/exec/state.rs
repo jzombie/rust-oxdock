@@ -377,9 +377,12 @@ pub(super) struct RecordSchemaEntry {
 pub(super) struct TypeRegistry {
     /// Defining unit key to bare `NAME` to resolved tag.
     pub(super) units: HashMap<String, HashMap<String, TypeTag>>,
-    /// Harvested bare globals: explicit `TYPE T` harvests resolved
-    /// in their defining file's namespace, visible in every unit.
-    pub(super) harvested: HashMap<String, TypeTag>,
+    /// Per-unit harvested bare imports: importer unit to bare `NAME`
+    /// to resolved tag. Bare names are collision-checked globally
+    /// (mirroring the runtime bare-global merge) while visibility stays
+    /// per importing unit, so qualified reads never leak through
+    /// unrelated harvests.
+    pub(super) harvested: HashMap<String, HashMap<String, TypeTag>>,
 }
 
 /// One parsed file module (#115), keyed by resolved display path: parse
