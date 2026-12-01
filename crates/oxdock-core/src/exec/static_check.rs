@@ -87,7 +87,7 @@ use oxdock_parser::template::{
 };
 use oxdock_parser::{
     CompareOp, ExportKind, Expr, GuardExpr, IoBinding, MathOp, PipeTarget, Step, StepKind, TypeTag,
-    Value, base_name, qualify, sigil_var, split_qualified,
+    VAR_SIGIL_CHAR, Value, base_name, qualify, sigil_var, split_qualified,
 };
 use oxdock_process::ProcessManager;
 
@@ -1793,7 +1793,7 @@ fn classify_guard(guard: Option<&GuardExpr>) -> GuardClass {
 /// trim it before registry calls), so lookups match declarations
 /// regardless of spelling.
 fn clean_var(name: &str) -> String {
-    name.trim_start_matches('$').to_string()
+    name.trim_start_matches(VAR_SIGIL_CHAR).to_string()
 }
 
 /// Single owner for binding reads in static checking: every `Var`,
@@ -3266,7 +3266,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
         let mut resolved = Vec::with_capacity(params.len());
         for (pname, ptype, optional) in params {
-            let clean = pname.trim_start_matches('$').to_string();
+            let clean = pname.trim_start_matches(VAR_SIGIL_CHAR).to_string();
             let tag = exec
                 .resolve_tag_with_targets(unit, alias_targets, type_exports, ptype)
                 .map_err(|err| super::diagnostics::func_param_type(func_name, err))?;

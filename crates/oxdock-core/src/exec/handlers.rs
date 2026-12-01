@@ -18,8 +18,8 @@ use oxdock_parser::constants::{
     KEYWORD_READ, KEYWORD_READ_LINE, KEYWORD_RETURN, KEYWORD_WRITE,
 };
 use oxdock_parser::{
-    Arg, Command, Expr, IoBinding, IoStream, PipeTarget, Step, StepKind, TypeTag, Value,
-    WorkspaceTarget, render_structural, sigil_var,
+    Arg, Command, Expr, IoBinding, IoStream, PipeTarget, Step, StepKind, TypeTag, VAR_SIGIL_CHAR,
+    Value, WorkspaceTarget, render_structural, sigil_var,
 };
 use oxdock_process::{
     BackgroundHandle, CommandOptions, CommandResult, CommandStderr, CommandStdin, CommandStdout,
@@ -1488,7 +1488,7 @@ pub(super) fn read_line<P: ProcessManager>(
     let CommandStdin::Stream(input_stream) = cx.stdin.clone() else {
         return Err(diag::eval_read_line_needs_stdin());
     };
-    let clean_var = var.trim_start_matches('$').to_string();
+    let clean_var = var.trim_start_matches(VAR_SIGIL_CHAR).to_string();
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -1531,7 +1531,7 @@ pub(super) fn inspect_var_map<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     var: &str,
 ) -> oxdock_diagnostics::DiagnosticResult<BTreeMap<String, Value>> {
-    let clean_var = var.trim_start_matches('$').to_string();
+    let clean_var = var.trim_start_matches(VAR_SIGIL_CHAR).to_string();
     let Some((decl_type, value)) = cx.state.get_var_typed(&clean_var) else {
         return Err(diag::eval_undefined_var(&clean_var));
     };
@@ -2515,7 +2515,7 @@ pub(crate) fn for_loop<P: ProcessManager>(
     body: &[Step],
 ) -> oxdock_diagnostics::DiagnosticResult<Flow> {
     let iterable = super::args::evaluate_expr(in_expr, cx)?;
-    let clean_val_var = val_var.trim_start_matches('$').to_string();
+    let clean_val_var = val_var.trim_start_matches(VAR_SIGIL_CHAR).to_string();
     let val_tag = cx.state.resolve_tag(&val_type)?;
 
     if let Some(items) = iterable.as_list() {
@@ -2525,7 +2525,7 @@ pub(crate) fn for_loop<P: ProcessManager>(
             // WORKSPACE mutations revert on every iteration boundary.
             cx.state.push_scope();
             if let Some(idx_name) = key_var {
-                let clean_idx = idx_name.trim_start_matches('$').to_string();
+                let clean_idx = idx_name.trim_start_matches(VAR_SIGIL_CHAR).to_string();
                 let kt = match &key_type {
                     Some(name) => cx.state.resolve_tag(name)?,
                     None => TypeTag::Int,
@@ -2570,7 +2570,7 @@ pub(crate) fn for_loop<P: ProcessManager>(
     }
     if let Some(map) = iterable.as_map() {
         let key_name = key_var.ok_or_else(diag::eval_for_needs_key_value)?;
-        let clean_key_var = key_name.trim_start_matches('$').to_string();
+        let clean_key_var = key_name.trim_start_matches(VAR_SIGIL_CHAR).to_string();
         let mut keys: Vec<_> = map.keys().cloned().collect();
         keys.sort();
 
@@ -3259,7 +3259,7 @@ pub(crate) fn assign<P: ProcessManager>(
     is_const: bool,
 ) -> DiagnosticResult<()> {
     let value = super::args::evaluate_expr(expr, cx)?;
-    let clean_var = var.trim_start_matches('$').to_string();
+    let clean_var = var.trim_start_matches(VAR_SIGIL_CHAR).to_string();
     let tag = cx.state.resolve_tag(&decl_type)?;
     cx.state.declare_binding(clean_var, tag, value, is_const)?;
     Ok(())
@@ -3277,7 +3277,7 @@ pub(crate) fn set_var_value<P: ProcessManager>(
     expr: &Expr,
 ) -> DiagnosticResult<()> {
     let value = super::args::evaluate_expr(expr, cx)?;
-    let clean_var = var.trim_start_matches('$').to_string();
+    let clean_var = var.trim_start_matches(VAR_SIGIL_CHAR).to_string();
     cx.state.mutate_var(&clean_var, value)?;
     Ok(())
 }
@@ -3351,7 +3351,7 @@ pub(crate) fn assign_capture<P: ProcessManager>(
                 })()
             };
             let value = disarm_deadline(cx, guard, deadline, result)?;
-            let clean_var = var.trim_start_matches('$').to_string();
+            let clean_var = var.trim_start_matches(VAR_SIGIL_CHAR).to_string();
             let tag = cx.state.resolve_tag(&decl_type)?;
             cx.state.declare_binding(clean_var, tag, value, is_const)?;
             return Ok(Flow::Done);
@@ -3399,7 +3399,7 @@ pub(crate) fn assign_capture<P: ProcessManager>(
                 })()
             };
             let value = disarm_deadline(cx, guard, deadline, result)?;
-            let clean_var = var.trim_start_matches('$').to_string();
+            let clean_var = var.trim_start_matches(VAR_SIGIL_CHAR).to_string();
             let tag = cx.state.resolve_tag(&decl_type)?;
             cx.state.declare_binding(clean_var, tag, value, is_const)?;
             return Ok(Flow::Done);
@@ -3444,7 +3444,7 @@ pub(crate) fn assign_capture<P: ProcessManager>(
     let text = sink
         .drain_string_strict()
         .map_err(|err| diag::eval_capture_not_utf8(kw, var, err))?;
-    let clean_var = var.trim_start_matches('$').to_string();
+    let clean_var = var.trim_start_matches(VAR_SIGIL_CHAR).to_string();
     let tag = cx.state.resolve_tag(&decl_type)?;
     cx.state
         .declare_binding(clean_var, tag, Value::string(text), is_const)?;
@@ -4165,7 +4165,7 @@ pub(super) fn prompt<P: ProcessManager>(
     // reports false without touching a fd, so under Miri this always
     // takes the non-interactive branch below (default binds, else
     // bail). The terminal-reading tail is unreachable there.
-    let clean_var = var.trim_start_matches('$').to_string();
+    let clean_var = var.trim_start_matches(VAR_SIGIL_CHAR).to_string();
     // Interactivity needs both a host TTY and an unredirected
     // stdin: a `WITH_IO [stdin=...]` pipe can never answer a
     // prompt, so PROMPT short-circuits instead of blocking on it.
@@ -5239,7 +5239,7 @@ pub(crate) fn dispatch_await_capture<P: ProcessManager>(
     if let Some(value) = return_value {
         let tag = cx.state.resolve_tag(&out_type)?;
         cx.state.declare_binding(
-            out_var.trim_start_matches('$').to_string(),
+            out_var.trim_start_matches(VAR_SIGIL_CHAR).to_string(),
             tag,
             value,
             is_const,
@@ -5251,7 +5251,7 @@ pub(crate) fn dispatch_await_capture<P: ProcessManager>(
     }
     let tag = cx.state.resolve_tag(&out_type)?;
     cx.state.declare_binding(
-        out_var.trim_start_matches('$').to_string(),
+        out_var.trim_start_matches(VAR_SIGIL_CHAR).to_string(),
         tag,
         Value::int(0),
         is_const,

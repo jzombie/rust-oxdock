@@ -16,6 +16,7 @@
 
 use oxdock_diagnostics::DiagnosticResult;
 
+use crate::constants::VAR_SIGIL_CHAR;
 use crate::diagnostics as template_diag;
 
 /// One raw segment of template text: literal bytes, or one unescaped
@@ -659,7 +660,7 @@ pub fn classify_placeholder_key(key: &str) -> PlaceholderKey<'_> {
     if key.is_empty() {
         return PlaceholderKey::Empty;
     }
-    if let Some(rest) = key.strip_prefix('$') {
+    if let Some(rest) = key.strip_prefix(VAR_SIGIL_CHAR) {
         if let Some((alias, name, keys)) = parse_dollar_qualified(rest) {
             return PlaceholderKey::DollarQualified { alias, name, keys };
         }
@@ -788,7 +789,7 @@ pub enum TemplateArg<'a> {
 /// [`split_placeholder_args`].
 pub fn classify_template_arg(src: &str) -> TemplateArg<'_> {
     let src = src.trim();
-    if let Some(rest) = src.strip_prefix('$') {
+    if let Some(rest) = src.strip_prefix(VAR_SIGIL_CHAR) {
         if let Some((alias, name, keys)) = parse_dollar_qualified(rest) {
             return TemplateArg::DollarQualified { alias, name, keys };
         }

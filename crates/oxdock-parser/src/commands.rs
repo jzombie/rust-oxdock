@@ -34,7 +34,8 @@ use crate::constants::{
     KEYWORD_REMOVE, KEYWORD_RETURN, KEYWORD_RUN, KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP,
     KEYWORD_SWITCH, KEYWORD_SYMLINK, KEYWORD_TIMEOUT, KEYWORD_TYPE, KEYWORD_UNARCHIVE,
     KEYWORD_WHILE, KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WORKSPACE, KEYWORD_WRITE,
-    WORKSPACE_CACHE, WORKSPACE_LOCAL, WORKSPACE_SNAPSHOT, WORKSPACE_SYSTEM, sigil_var,
+    WORKSPACE_CACHE, WORKSPACE_LOCAL, WORKSPACE_SNAPSHOT, WORKSPACE_SYSTEM, VAR_SIGIL_CHAR,
+    sigil_var,
 };
 use crate::diagnostics as dsl_diag;
 use crate::error::{ParseError, ParseErrorKind, ParseResult, SpanContext};
@@ -620,7 +621,7 @@ fn with_io_hint(got: &str, received: &str) -> String {
                     }
                     let valid = match binding {
                         None => true,
-                        Some(value) => value.strip_prefix('$').is_some_and(|var| {
+                        Some(value) => value.strip_prefix(VAR_SIGIL_CHAR).is_some_and(|var| {
                             !var.trim().is_empty()
                                 && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                         }),
@@ -2295,7 +2296,7 @@ declare_commands! {
                 Arg::Expr(Expr::Var { name, .. }) => name,
                 // Quoted "$var" keeps its sigil through the generic string
                 // path; templates defer untouched exactly as before.
-                Arg::String(s, _) if s.starts_with('$') || s.contains("{{") => s.trim_start_matches('$').to_string(),
+                Arg::String(s, _) if s.starts_with(VAR_SIGIL_CHAR) || s.contains("{{") => s.trim_start_matches(VAR_SIGIL_CHAR).to_string(),
                 other => {
                     let got = other.render();
                     return Err(ParseError::from_diagnostic(
@@ -2359,7 +2360,7 @@ declare_commands! {
             })?;
             let var = match var_arg {
                 Arg::Expr(Expr::Var { name, .. }) => name,
-                Arg::String(s, _) if s.starts_with('$') || s.contains("{{") => s.trim_start_matches('$').to_string(),
+                Arg::String(s, _) if s.starts_with(VAR_SIGIL_CHAR) || s.contains("{{") => s.trim_start_matches(VAR_SIGIL_CHAR).to_string(),
                 other => {
                     let got = other.render();
                     return Err(ParseError::from_diagnostic(
@@ -2981,7 +2982,7 @@ declare_commands! {
                 ))?;
             let list = match raw_list {
                 Arg::Expr(Expr::Var { name, .. }) => name,
-                Arg::String(s, _) => s.trim_start_matches('$').to_string(),
+                Arg::String(s, _) => s.trim_start_matches(VAR_SIGIL_CHAR).to_string(),
                 other => {
                     let got = other.render();
                     return Err(ParseError::from_diagnostic(

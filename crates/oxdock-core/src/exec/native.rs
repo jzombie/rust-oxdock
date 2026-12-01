@@ -9,8 +9,8 @@ use oxdock_parser::value::HandleValue;
 use oxdock_parser::{
     Field, GuardExpr, KEYWORD_CONST, KEYWORD_EXPORT, KEYWORD_FROM, KEYWORD_FUNC, KEYWORD_IMPORT,
     KEYWORD_INSPECT, KEYWORD_LET, KEYWORD_TYPE, MODULE_SEPARATOR, SCRIPT_MODULE_NAME,
-    STD_MODULE_NAME, SemaphoreState, Step, TypeTag, Value, base_name, guards_overlap, qualify,
-    render_structural, split_qualified,
+    STD_MODULE_NAME, SemaphoreState, Step, TypeTag, VAR_SIGIL_CHAR, Value, base_name,
+    guards_overlap, qualify, render_structural, split_qualified,
 };
 use oxdock_pipe::PipeHandle;
 use oxdock_process::{CommandStdin, DefaultProcessManager, ProcessManager};
@@ -1130,7 +1130,7 @@ pub fn resolve_script_params_for_unit<P: ProcessManager>(
 ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
     let mut resolved = Vec::with_capacity(params.len());
     for (pname, ptype, optional) in params {
-        let clean = pname.trim_start_matches('$').to_string();
+        let clean = pname.trim_start_matches(VAR_SIGIL_CHAR).to_string();
         let tag = state
             .resolve_tag_for_unit(unit, ptype)
             .map_err(|err| std_diag::func_param_type(func_name, err))?;
