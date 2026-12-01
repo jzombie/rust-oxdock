@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ### Added
 
-- Qualified `ALIAS::NAME` type spellings in `TYPE`, `LET`, `FOR`, and `FUNC` signatures (#341, #340, #338, #334): the parser accepts a single `::` qualified tail on an uppercase base and stores the joined spelling so per-unit resolution can split it without re-parsing. Overlapping imports of distinct types under one alias fail with the new `dsl.typing.ambiguous` diagnostic, distinct from `dsl.alias.cycle`.
+- Qualified `ALIAS::NAME` type spellings in `TYPE`, `LET`, `FOR`, and `FUNC` signatures (#341, #340, #338, #334): the parser accepts a single `::` qualified tail on an uppercase base and stores the joined spelling so per-unit resolution can split it without re-parsing. Imports of distinct types under one alias fail with the new `dsl.typing.ambiguous` diagnostic regardless of guards (no `Any` escape hatch for types; disjoint same-shape branches still collapse), distinct from `dsl.alias.cycle`.
 - Per-unit type resolution APIs (Host Rust API only, scripts are unaffected): `resolve_tag_for_unit`, `resolve_script_params_for_unit`, and `module_type_exports_map`. Function parameter types resolve in the defining unit's tables, so unimported qualified param types fail per defining file.
 - Regression coverage for colliding `BASE::ID` shapes, dry-run leakage without a call, exported defaults, homogeneous `MAP<INT>` cases, and cross-unit generic isolation (`scoped_generic_inner_never_shares_across_units`).
 

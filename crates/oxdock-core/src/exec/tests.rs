@@ -12477,8 +12477,179 @@ fn parsed_json_wrong_value_type_fails_at_runtime() {
     "#});
     let err = run_expect_err(Box::new(fs2), &steps2, MockProcessManager::default());
     assert!(
-        format!("{err:#}").contains("expected INT"),
-        "mismatched body must fail: {err:#}"
+        format!("{err:#}").contains("$.a: expected INT, got STRING"),
+        "mismatched body must fail naming the field: {err:#}"
+    );
+}
+
+#[test]
+fn parsed_json_nested_list_map_mismatch_fails_at_runtime() {
+    // Nested dynamic shape: `PARSE_JSON` into `LIST<MAP<INT>>` must
+    // report the indexed position (`$[1].a`), not the top level.
+    // Without the `MapOf` forwarding arm this fails as
+    // `expected LIST<MAP<INT>>, got LIST` with no position.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        WORKSPACE SYSTEM
+        LET $body: STRING = "[{\"a\": 1}, {\"a\": 2}]"
+        LET $ok: LIST<MAP<INT>> = PARSE_JSON($body)
+        ASSERT_EQ $ok.1.a 2
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("matching nested body binds clean");
+    assert!(
+        bindings
+            .get("ok")
+            .and_then(|v| v.as_list())
+            .is_some_and(|l| l.len() == 2),
+        "matching nested body binds clean"
+    );
+    let fs2 = MockFs::new();
+    let steps2 = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        WORKSPACE SYSTEM
+        LET $body: STRING = "[{\"a\": 1}, {\"a\": \"bad\"}]"
+        LET $bad: LIST<MAP<INT>> = PARSE_JSON($body)
+    "#});
+    let err = run_expect_err(Box::new(fs2), &steps2, MockProcessManager::default());
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("$[1].a: expected INT, got STRING"),
+        "nested mismatch must name the indexed field: {rendered}"
+    );
+}
+
+#[test]
+fn overlapping_imported_types_fail_ambiguous() {
+    // Distinct `FOO` shapes under one alias with overlapping guards
+    // fail with `dsl.typing.ambiguous`, not unknown or cycle. Both
+    // imports use `[bool:true]` so the guards overlap; same-frame
+    // guarded duplicates parse and the static gate decides overlap.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a_types.oxdock",
+        indoc! {r#"
+            TYPE FOO = MAP<name: STRING>
+            EXPORT TYPE FOO
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "b_types.oxdock",
+        indoc! {r#"
+            TYPE FOO = STRING
+            EXPORT TYPE FOO
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        [bool:true] IMPORT ["a_types.oxdock" AS LIB]
+        [bool:true] IMPORT ["b_types.oxdock" AS LIB]
+        LET $x: LIB::FOO = "probe"
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("is ambiguous: alias `LIB`"),
+        "overlapping types must fail ambiguous: {rendered}"
+    );
+    assert!(
+        rendered.contains("distinct types for `FOO`"),
+        "ambiguous must name the distinct type branch: {rendered}"
+    );
+    assert!(
+        rendered.contains("LIB::FOO"),
+        "ambiguous must name the qualified spelling: {rendered}"
+    );
+    assert!(
+        !rendered.contains("unknown type"),
+        "ambiguous must not collapse to unknown: {rendered}"
+    );
+}
+
+#[test]
+fn disjoint_imported_distinct_types_fail_ambiguous() {
+    // No escape hatch for types: disjoint guards with distinct shapes
+    // fail exactly like overlapping ones. Guards decide which branch
+    // runs, never what the name means, so `LIB::FOO` must name one
+    // shape. Same-shape disjoint branches still collapse (see below).
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "mac_types.oxdock",
+        indoc! {r#"
+            TYPE FOO = MAP<name: STRING>
+            EXPORT TYPE FOO
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "lin_types.oxdock",
+        indoc! {r#"
+            TYPE FOO = STRING
+            EXPORT TYPE FOO
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        [os:macos] IMPORT ["mac_types.oxdock" AS LIB]
+        [not(os:macos)] IMPORT ["lin_types.oxdock" AS LIB]
+        LET $x: LIB::FOO = 1
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("is ambiguous: alias `LIB`"),
+        "disjoint distinct types must fail ambiguous: {rendered}"
+    );
+    assert!(
+        rendered.contains("distinct types for `FOO`"),
+        "ambiguous must name the distinct type branch: {rendered}"
+    );
+}
+
+#[test]
+fn disjoint_imported_same_shape_coexists() {
+    // Platform-conditional types stay usable when the shapes agree:
+    // disjoint guards with identical `FOO` collapse to one tag, so
+    // the use site binds on every host.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "mac_same.oxdock",
+        indoc! {r#"
+            TYPE FOO = STRING
+            EXPORT TYPE FOO
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "lin_same.oxdock",
+        indoc! {r#"
+            TYPE FOO = STRING
+            EXPORT TYPE FOO
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        [os:macos] IMPORT ["mac_same.oxdock" AS LIB]
+        [not(os:macos)] IMPORT ["lin_same.oxdock" AS LIB]
+        LET $x: LIB::FOO = "probe"
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("disjoint same-shape types coexist");
+    assert_eq!(
+        bindings.get("x").and_then(|v| v.as_str()),
+        Some("probe")
     );
 }
 

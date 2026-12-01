@@ -277,9 +277,9 @@ impl<P: ProcessManager> ExecState<P> {
 
     /// Qualified `ALIAS::BASE` through the active `AliasTargets`:
     /// every target exporting `BASE` contributes its tag plus guard;
-    /// 0 matches unknown, 1 returns, same-shape collapses, overlapping
-    /// distinct guards are ambiguous, disjoint distinct shapes are
-    /// `Any` (platform-conditional static; runtime sees one branch).
+    /// 0 matches unknown, 1 returns, same-shape collapses, distinct
+    /// shapes are ambiguous regardless of guards: types never degrade
+    /// to `Any`, so platform-conditional branches must agree on shape.
     fn resolve_qualified_frozen(
         &self,
         scope: &TargetScope<'_>,
@@ -341,14 +341,11 @@ impl<P: ProcessManager> ExecState<P> {
         if matches.iter().all(|(t, _)| render_structural(t) == first) {
             return Ok(matches.into_iter().next().expect("nonempty checked").0);
         }
-        for i in 0..matches.len() {
-            for j in (i + 1)..matches.len() {
-                if oxdock_parser::guards_overlap(matches[i].1.as_ref(), matches[j].1.as_ref()) {
-                    return Err(typing_diag::typing_ambiguous(alias, base));
-                }
-            }
-        }
-        Ok(TypeTag::Any)
+        // Distinct shapes never degrade to `Any`: no escape hatch for
+        // types. Guards decide which branch runs, never what the name
+        // means, so disjoint distinct shapes fail exactly like
+        // overlapping ones.
+        Err(typing_diag::typing_ambiguous(alias, base))
     }
 
     /// Resolve one bare name through the frozen registry: unit table,
@@ -990,10 +987,10 @@ impl<'a, P: ProcessManager> CleanResolver<'a, P> {
                 &self.state.alias_names(),
             ));
         };
-        // Collect every target exporting FOO with its guard, then
-        // apply the shared `guards_overlap` rule: 0 matches unknown,
-        // 1 match returns, overlapping distinct matches ambiguous,
-        // disjoint distinct matches `Any` (platform-conditional).
+        // Collect every target exporting FOO with its guard: 0 matches
+        // unknown, 1 match returns, same-shape collapses, distinct
+        // shapes are ambiguous regardless of guards (no `Any` escape
+        // hatch for types).
         // Same-shape matches collapse regardless of guards.
         let mut matches: Vec<(TypeTag, Option<oxdock_parser::GuardExpr>)> = Vec::new();
         for (file_opt, host_opt, guard) in entries {
@@ -1041,16 +1038,11 @@ impl<'a, P: ProcessManager> CleanResolver<'a, P> {
         {
             return Ok(matches.into_iter().next().expect("nonempty checked").0);
         }
-        // Distinct shapes: overlapping guards are ambiguous.
-        for i in 0..matches.len() {
-            for j in (i + 1)..matches.len() {
-                if oxdock_parser::guards_overlap(matches[i].1.as_ref(), matches[j].1.as_ref()) {
-                    return Err(typing_diag::typing_ambiguous(alias, base));
-                }
-            }
-        }
-        // Disjoint distinct shapes: platform-conditional, `Any`.
-        Ok(TypeTag::Any)
+        // Distinct shapes never degrade to `Any`: no escape hatch for
+        // types. Guards decide which branch runs, never what the name
+        // means, so disjoint distinct shapes fail exactly like
+        // overlapping ones.
+        Err(typing_diag::typing_ambiguous(alias, base))
     }
 }
 
@@ -1066,11 +1058,10 @@ fn is_poison(e: &oxdock_diagnostics::Diagnostic) -> bool {
 /// `TypeTag` directly in the defining file's namespace (never the
 /// importer's), preserving defaults and field aliases without string
 /// round-tripping. Built once per closure; qualified `ALIAS::NAME`
-/// resolves on demand through live `AliasTargets` plus
-/// `guards_overlap`, never from a precomputed table. Cycles
-/// propagate; other failures poison (leave absent) so unused broken
-/// exports never break the closure while use sites still fail
-/// deterministically.
+/// resolves on demand through live `AliasTargets`, never from a
+/// precomputed table. Cycles propagate; other failures poison (leave
+/// absent) so unused broken exports never break the closure while use
+/// sites still fail deterministically.
 pub(crate) fn build_unit_tables<P: ProcessManager>(
     state: &mut ExecState<P>,
     raw_bare: &HashMap<String, HashMap<String, String>>,
