@@ -6677,6 +6677,39 @@ mod tests {
     }
 
     #[test]
+    fn bare_map_union_preserves_bad_record() {
+        // (Record, Map) union preservation directly: bare MAP cannot be
+        // declared (the declaration gate rejects it), so no script-level
+        // FUNC param can carry it; exercise check_exact with synthetic
+        // tags. A bad record sibling is never erased by the deferring
+        // Map arm, while a good record sibling still defers cleanly.
+        use oxdock_fs::MockFs;
+        use oxdock_process::MockProcessManager;
+        let fs = MockFs::new();
+        let state: ExecState<MockProcessManager> =
+            crate::exec::new_state(Box::new(fs), crate::exec::ExecIo::new()).expect("state");
+        let mut checker = Checker::new(&state);
+        let field = |name: &str, ty: TypeTag| oxdock_parser::Field {
+            name: name.to_string(),
+            ty,
+            docs: "",
+            optional: false,
+            default: None,
+            alias: None,
+        };
+        let target = TypeTag::Record(vec![field("req", TypeTag::Int)].into());
+        let bad = TypeTag::Record(vec![field("req", TypeTag::String)].into());
+        let good = TypeTag::Record(vec![field("req", TypeTag::Int)].into());
+        assert!(checker.check_exact(&target, &TypeTag::Map, "ctx").is_ok());
+        assert!(checker
+            .check_exact(&target, &TypeTag::union(vec![bad, TypeTag::Map]), "ctx")
+            .is_err());
+        assert!(checker
+            .check_exact(&target, &TypeTag::union(vec![good, TypeTag::Map]), "ctx")
+            .is_ok());
+    }
+
+    #[test]
     fn check_exact_handles_mirror_compatible() {
         // The element gate agrees with the canonical relation:
         // shaped satisfies bare unless VOID; bare satisfies only

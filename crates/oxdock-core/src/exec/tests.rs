@@ -13630,6 +13630,11 @@ fn heterogeneous_maplike_lists_keep_element_shapes() {
 
 #[test]
 fn nested_reordered_records_deduplicate() {
+    // Parser requires the LET annotation (parser.rs rejects untyped
+    // bindings), so the annotation stays; the deduplicated inferred
+    // type itself is exercised by
+    // `structural_tags_equal_is_recursively_order_free` in
+    // static_check::tests. This pins precise end-to-end projection.
     let steps = parse_entry(
         r#"LET $xs: LIST<MAP<nested: MAP<a: INT, b: INT>>> = [{nested: {a: 1, b: 2}}, {nested: {b: 2, a: 1}}]
 LET $bad: BOOL = $xs.0.nested.a"#,
@@ -13637,8 +13642,7 @@ LET $bad: BOOL = $xs.0.nested.a"#,
     let fs = MockFs::new();
     let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
     assert!(
-        format!("{err:#}").contains("TypeMismatch")
-            || format!("{err:#}").contains("expected"),
+        format!("{err:#}").contains("TypeMismatch"),
         "nested reordered records must stay precise: {err:#}"
     );
 }
