@@ -847,8 +847,8 @@ fn emit_expr(expr: &Expr, interp: &[(proc_macro2::Ident, usize)]) -> proc_macro2
                 quote! { Expr::Var { name: #s.to_string() } }
             }
         }
-        Expr::ConstRef { alias, name } => {
-            quote! { Expr::ConstRef { alias: #alias.to_string(), name: #name.to_string() } }
+        Expr::ConstRef { alias, name, keys } => {
+            quote! { Expr::ConstRef { alias: #alias.to_string(), name: #name.to_string(), keys: vec![#(#keys.to_string()),*] } }
         }
         Expr::Env(k) => {
             quote! { Expr::Env(#k.to_string()) }
@@ -976,8 +976,8 @@ fn emit_math_op(op: &oxdock_parser::ast::MathOp) -> proc_macro2::TokenStream {
         M::Load { name } => {
             quote! { oxdock_parser::ast::MathOp::Load { name: #name.to_string() } }
         }
-        M::LoadConstRef { alias, name } => {
-            quote! { oxdock_parser::ast::MathOp::LoadConstRef { alias: #alias.to_string(), name: #name.to_string() } }
+        M::LoadConstRef { alias, name, keys } => {
+            quote! { oxdock_parser::ast::MathOp::LoadConstRef { alias: #alias.to_string(), name: #name.to_string(), keys: vec![#(#keys.to_string()),*] } }
         }
         M::LoadEnv(k) => quote! { oxdock_parser::ast::MathOp::LoadEnv(#k.to_string()) },
         M::LoadKeyPath { base, keys } => {

@@ -474,8 +474,9 @@ pub(crate) fn evaluate_expr<P: ProcessManager>(
             Ok(v.clone())
         }
         Expr::Var { name } => Ok(load_var_binding(cx.state, name)?),
-        Expr::ConstRef { alias, name } => {
-            Ok(super::import::resolve_const_ref(cx.state, alias, name)?)
+        Expr::ConstRef { alias, name, keys } => {
+            let base = super::import::resolve_const_ref(cx.state, alias, name)?;
+            Ok(descend_value(base, keys)?)
         }
         Expr::Env(key) => match cx.state.get_env(key) {
             Some(v) => Ok(Value::string(v.to_string())),
@@ -1233,28 +1234,65 @@ pub fn value_to_json(value: &Value) -> DiagnosticResult<serde_json::Value> {
     Err(args_diag::std_to_json_unencodable(value.type_name()))
 }
 
-/// Placeholder call arguments naming `CONST`s, classified once by
-/// `oxdock_parser::template`. Structured shapes resolve here; every
-/// other shape returns `None` for the flat var map. Single owner for
-/// the resolution half; the syntax half lives in the parser.
-fn resolve_const_call_arg<P: ProcessManager>(
+/// One template call argument with nested `CONST` awareness: top-level
+/// and nested `$ALIAS::NAME.key` shapes resolve through the `CONST`
+/// store with the shared descend owner, while every other leaf
+/// delegates to the shared override-expansion resolver so `$var`,
+/// literals, and bare leaves behave identically. Map/list literals
+/// recurse here (not in the override crate, which has no `CONST`
+/// store), mirroring `infer_template_arg`/`infer_template_map`/
+/// `infer_template_list` so static and runtime agree on every nested
+/// shape. Depth shares `MAX_TEMPLATE_ARG_DEPTH` with both.
+fn resolve_template_call_arg<P: ProcessManager>(
     state: &ExecState<P>,
     src: &str,
-) -> DiagnosticResult<Option<Value>> {
-    use oxdock_parser::template::{TemplateArg, classify_template_arg};
+    vars: &std::collections::HashMap<String, Value>,
+    depth: usize,
+) -> DiagnosticResult<Value> {
+    use oxdock_parser::template::{
+        MAX_TEMPLATE_ARG_DEPTH, TemplateArg, classify_template_arg, parse_map_key, split_map_entry,
+        split_top_level,
+    };
+    if depth > MAX_TEMPLATE_ARG_DEPTH {
+        return Err(oxdock_process::diagnostics::call_arg_too_deep(
+            MAX_TEMPLATE_ARG_DEPTH,
+        ));
+    }
     match classify_template_arg(src) {
         TemplateArg::DollarQualified { alias, name, keys } => {
-            if keys.is_empty() {
-                super::import::resolve_const_ref(state, alias, name).map(Some)
-            } else {
-                Err(args_diag::eval_const_arg_keypath())
-            }
+            let base = super::import::resolve_const_ref(state, alias, name)?;
+            descend_value(base, &keys)
         }
-        TemplateArg::Dollar(_) => Ok(None),
+        TemplateArg::Map(inner) => {
+            let mut entries = BTreeMap::new();
+            if !inner.trim().is_empty() {
+                for entry in split_top_level(inner, ',') {
+                    let Some((key_src, value_src)) = split_map_entry(&entry) else {
+                        return Err(oxdock_process::diagnostics::map_entry_invalid(&entry));
+                    };
+                    let key = parse_map_key(&key_src)?;
+                    if entries.contains_key(&key) {
+                        return Err(oxdock_process::diagnostics::map_duplicate_key(&key));
+                    }
+                    let value = resolve_template_call_arg(state, &value_src, vars, depth + 1)?;
+                    entries.insert(key, value);
+                }
+            }
+            Ok(Value::map(entries))
+        }
+        TemplateArg::List(inner) => {
+            let mut items = Vec::new();
+            if !inner.trim().is_empty() {
+                for item in split_top_level(inner, ',') {
+                    items.push(resolve_template_call_arg(state, &item, vars, depth + 1)?);
+                }
+            }
+            Ok(Value::list(items))
+        }
         TemplateArg::ConstRef { .. } | TemplateArg::KeyPath { .. } | TemplateArg::Var(_) => {
             Err(args_diag::eval_const_arg_bare_sigil(src.trim()))
         }
-        _ => Ok(None),
+        _ => oxdock_process::resolve_placeholder_arg(src, vars),
     }
 }
 
@@ -1306,8 +1344,9 @@ fn evaluate_compiled_math<P: ProcessManager>(
             MathOp::Load { name } => {
                 stack.push(load_var_binding(cx.state, name)?);
             }
-            MathOp::LoadConstRef { alias, name } => {
-                stack.push(super::import::resolve_const_ref(cx.state, alias, name)?);
+            MathOp::LoadConstRef { alias, name, keys } => {
+                let base = super::import::resolve_const_ref(cx.state, alias, name)?;
+                stack.push(descend_value(base, keys)?);
             }
             MathOp::LoadEnv(key) => match cx.state.get_env(key) {
                 Some(v) => stack.push(Value::string(v.to_string())),
@@ -1789,18 +1828,18 @@ pub(crate) fn expand_string<P: ProcessManager>(
                     return Err(args_diag::eval_template_empty_placeholder());
                 }
                 PlaceholderKey::DollarQualified { alias, name, keys } => {
-                    if keys.is_empty() {
-                        let value = super::import::resolve_const_ref(state, alias, name)?;
-                        output.push_str(&format_value_for_string(&value)?);
-                    } else {
-                        return Err(args_diag::eval_template_keypath());
-                    }
+                    let base = super::import::resolve_const_ref(state, alias, name)?;
+                    let value = descend_value(base, &keys)?;
+                    output.push_str(&format_value_for_string(&value)?);
                 }
                 PlaceholderKey::Dollar(rest) => {
                     // {{ $var }} or {{ $var.path.0 }} : same hard
                     // resolution as expression-position key paths, so
                     // templates and code agree on every error. Bare
                     // $var never reads the environment; use {{ env:KEY }}.
+                    // Malformed `$ALIAS::NAME` shapes never land here
+                    // (see `PlaceholderKey::Invalid`): `parse_var_path`
+                    // below only ever sees bare `$` paths.
                     let Some(parts) = oxdock_parser::template::parse_var_path(rest) else {
                         return Err(args_diag::eval_template_invalid_key(rest));
                     };
@@ -1808,6 +1847,9 @@ pub(crate) fn expand_string<P: ProcessManager>(
                     let base_value = load_var_binding(state, base)?;
                     let value = descend_value(base_value, segs)?;
                     output.push_str(&format_value_for_string(&value)?);
+                }
+                PlaceholderKey::Invalid(rest) => {
+                    return Err(args_diag::eval_template_invalid_key(rest));
                 }
                 // `{{ env:KEY }}` reads the script env: absent names
                 // read empty. Undeclared names never reach here: the
@@ -1883,11 +1925,7 @@ pub(crate) fn expand_string<P: ProcessManager>(
                     let args_src = oxdock_parser::template::split_placeholder_args(call.args_raw);
                     let mut args = Vec::with_capacity(args_src.len());
                     for src in args_src {
-                        if let Some(value) = resolve_const_call_arg(state, &src)? {
-                            args.push(value);
-                        } else {
-                            args.push(oxdock_process::resolve_placeholder_arg(&src, &vars)?);
-                        }
+                        args.push(resolve_template_call_arg(state, &src, &vars, 0)?);
                     }
                     let result = match resolve(module, call.name, args) {
                         Ok(value) => value,
@@ -3359,5 +3397,26 @@ mod tests {
             &[b"aaa", b"aa"],
         );
         assert_eq!(out, "bbbbb");
+    }
+
+    #[test]
+    fn expand_string_invalid_key_matches_static_gate() {
+        // Direct runtime coverage for the `PlaceholderKey::Invalid`
+        // arm: bypasses `static_check`, so a static-gate regression
+        // cannot mask a runtime drift. Both phases share one message
+        // owner, pinned byte-for-byte here.
+        use oxdock_fs::{MockFs, WorkspaceFs};
+        let fs: Box<dyn WorkspaceFs> = Box::new(MockFs::new());
+        let state: ExecState<oxdock_process::MockProcessManager> =
+            crate::exec::new_state(fs, crate::exec::io::ExecIo::new()).expect("state");
+        let env = std::collections::HashMap::new();
+        for bad in ["{{ $LIB::LIMITS. }}", "{{ $LIB::LIMITS.bad-seg }}"] {
+            let err = expand_string(bad, &env, &state).expect_err("must fail");
+            assert_eq!(err.key(), "dsl.eval.template_invalid_key", "{bad}");
+            let rest = bad.trim_start_matches('{').trim().trim_start_matches('$');
+            let rest = rest.trim_end_matches('}').trim();
+            let expected = crate::exec::diagnostics::check_invalid_placeholder_key(rest);
+            assert_eq!(err.to_string(), expected.to_string(), "{bad}");
+        }
     }
 }

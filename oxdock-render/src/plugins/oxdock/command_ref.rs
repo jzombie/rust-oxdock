@@ -3,7 +3,7 @@ use oxdock_core::{ArgType, CommandMeta, Example, all_metadata, all_structural_me
 use oxdock_core::{FuncMeta, FuncParam, TypeDescriptor, TypeTag, builtin_function_metas};
 use oxdock_diagnostics::DiagnosticResult;
 use oxdock_markdown_plugin::markdown::escape_table_cell;
-use oxdock_parser::{MathOp, STD_MODULE_NAME};
+use oxdock_parser::{KEY_PATH_SEPARATOR_CHAR, MathOp, STD_MODULE_NAME, sigil_qualified};
 use std::collections::HashSet;
 
 use crate::diagnostics as render_diag;
@@ -58,12 +58,19 @@ fn render_math_op(op: &MathOp) -> String {
         MathOp::Load { name } => {
             format!("LoadVar(${name})")
         }
-        MathOp::LoadConstRef { alias, name } => format!("LoadConstRef(${alias}::{name})"),
+        MathOp::LoadConstRef { alias, name, keys } => {
+            let mut rendered = sigil_qualified(alias, name);
+            for key in keys {
+                rendered.push(KEY_PATH_SEPARATOR_CHAR);
+                rendered.push_str(key);
+            }
+            format!("LoadConstRef({rendered})")
+        }
         MathOp::LoadEnv(key) => format!("LoadEnv(env:{key})"),
         MathOp::LoadKeyPath { base, keys } => {
             let mut rendered = format!("${base}");
             for key in keys {
-                rendered.push('.');
+                rendered.push(KEY_PATH_SEPARATOR_CHAR);
                 rendered.push_str(key);
             }
             format!("LoadKeyPath({rendered})")

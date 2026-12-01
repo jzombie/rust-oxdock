@@ -7,7 +7,7 @@
 //! here.
 
 use oxdock_diagnostics::Diagnostic;
-use oxdock_parser::template::{bare_sigil_error, qualified_keypath_error};
+use oxdock_parser::template::bare_sigil_error;
 use oxdock_parser::{
     ANY_TYPE_NAME, BOOL_TYPE_NAME, Expr, FLOAT_TYPE_NAME, Field, HANDLE_TYPE_NAME, INT_TYPE_NAME,
     KEYWORD_APPEND, KEYWORD_APPEND_LINE, KEYWORD_ARCHIVE, KEYWORD_ASSERT_CONTAINS, KEYWORD_ASYNC,
@@ -4356,18 +4356,6 @@ pub fn eval_list_element_failed(reason: &Diagnostic) -> Diagnostic {
     )
 }
 
-/// Key path on `$ALIAS::NAME` in a placeholder call arg. Parameterless:
-/// the parser owns the wording through its template helper, so every
-/// phase agrees word for word; this constructor only adds the key.
-pub fn eval_const_arg_keypath() -> Diagnostic {
-    let message = qualified_keypath_error();
-    Diagnostic::new(
-        "dsl.eval.const_arg_keypath",
-        message,
-        Diagnostic::make_fields(&[]),
-    )
-}
-
 /// Bare word in a placeholder call arg where only `$` reads a binding.
 /// Takes the trimmed source; the parser owns the wording through its
 /// template helper, so every phase agrees word for word.
@@ -4414,10 +4402,18 @@ pub fn eval_template_empty_placeholder() -> Diagnostic {
     )
 }
 
+/// One invalid-placeholder-key message: single owner for the static
+/// [`check_invalid_placeholder_key`] and runtime
+/// [`eval_template_invalid_key`] twins, so both phases name the same
+/// shape byte-for-byte.
+fn invalid_placeholder_key_message(rest: &str) -> String {
+    format!("invalid placeholder key: '${rest}'")
+}
+
 /// Malformed `$` placeholder key. Takes the rest after `$`; `Debug`
 /// rendering is unnecessary here since the key is already displayable.
 pub fn eval_template_invalid_key(rest: &str) -> Diagnostic {
-    let message = format!("invalid placeholder key: '${rest}'");
+    let message = invalid_placeholder_key_message(rest);
     Diagnostic::new(
         "dsl.eval.template_invalid_key",
         message,
@@ -4431,18 +4427,6 @@ pub fn eval_template_empty_env() -> Diagnostic {
     Diagnostic::new(
         "dsl.eval.template_empty_env",
         "undefined environment variable: ''".to_string(),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-/// Key path on `$ALIAS::NAME` in template expansion. Parameterless:
-/// the parser owns the wording through its template helper, so every
-/// phase agrees word for word; this constructor only adds the key.
-pub fn eval_template_keypath() -> Diagnostic {
-    let message = qualified_keypath_error();
-    Diagnostic::new(
-        "dsl.eval.template_keypath",
-        message,
         Diagnostic::make_fields(&[]),
     )
 }
@@ -5621,17 +5605,6 @@ pub fn check_undeclared_env(pos: &str, label: &str, prefix: &str, name: &str) ->
     )
 }
 
-/// Static `$ALIAS::NAME` key path. Qualified reads never traverse;
-/// the template owner wording lives here so no call site restates it.
-pub fn check_placeholder_keypath() -> Diagnostic {
-    let message = oxdock_parser::template::qualified_keypath_error();
-    Diagnostic::new(
-        "dsl.check.placeholder_keypath",
-        message,
-        Diagnostic::make_fields(&[]),
-    )
-}
-
 /// Static empty placeholder variable. Parameterless: the wording is
 /// fixed.
 pub fn check_empty_placeholder_var() -> Diagnostic {
@@ -5639,6 +5612,18 @@ pub fn check_empty_placeholder_var() -> Diagnostic {
         "dsl.check.empty_placeholder_var",
         "invalid placeholder variable: empty variable reference".to_string(),
         Diagnostic::make_fields(&[]),
+    )
+}
+
+/// Static malformed placeholder key. Takes the post-`$` rest; quoting
+/// lives here. Single owner with the runtime twin
+/// [`eval_template_invalid_key`], so both phases name the same shape.
+pub fn check_invalid_placeholder_key(rest: &str) -> Diagnostic {
+    let message = invalid_placeholder_key_message(rest);
+    Diagnostic::new(
+        "dsl.check.invalid_placeholder_key",
+        message,
+        Diagnostic::make_fields(&[("key", rest)]),
     )
 }
 
@@ -6858,8 +6843,8 @@ mod tests {
             check_redeclare_const(1, "x").key(),
             check_redeclare_let(1, "x").key(),
             check_undeclared_env("step 1", "top", "env:", "K").key(),
-            check_placeholder_keypath().key(),
             check_empty_placeholder_var().key(),
+            check_invalid_placeholder_key("foo").key(),
             check_bare_sigil("$x").key(),
             check_undefined_script_var("k").key(),
             check_placeholder_unknown("A::F").key(),
@@ -7238,13 +7223,11 @@ mod tests {
             eval_list_element_failed(&reason_sample("x")).key(),
             eval_scratch_materialize_failed(&reason_sample("x")).key(),
             eval_task_cap_exceeded(64).key(),
-            eval_const_arg_keypath().key(),
             eval_const_arg_bare_sigil("foo").key(),
             eval_template_missing_key("foo", false).key(),
             eval_template_empty_placeholder().key(),
             eval_template_invalid_key("foo").key(),
             eval_template_empty_env().key(),
-            eval_template_keypath().key(),
             eval_template_bare_sigil("foo").key(),
             eval_template_placeholder_miss("unknown placeholder").key(),
             std_pipe_read_failed("TEXT_REPLACE", &reason_sample("x")).key(),
@@ -8378,10 +8361,6 @@ mod tests {
             "concurrency limit exceeded: maximum of 64 running background tasks allowed"
         );
         assert_eq!(
-            eval_const_arg_keypath().message(),
-            "key paths on $ALIAS::NAME are not supported; copy to a local with LET or CONST first"
-        );
-        assert_eq!(
             eval_const_arg_bare_sigil("foo").message(),
             "bare `foo` never reads a binding here; use `$foo`"
         );
@@ -8404,10 +8383,6 @@ mod tests {
         assert_eq!(
             eval_template_empty_env().message(),
             "undefined environment variable: ''"
-        );
-        assert_eq!(
-            eval_template_keypath().message(),
-            "key paths on $ALIAS::NAME are not supported; copy to a local with LET or CONST first"
         );
         assert_eq!(
             eval_template_bare_sigil("foo").message(),
@@ -8816,12 +8791,12 @@ mod tests {
             "step 1 in top: uses undeclared environment variable `env:K`: declare it first with ENV or INHERIT_ENV"
         );
         assert_eq!(
-            check_placeholder_keypath().message(),
-            "key paths on $ALIAS::NAME are not supported; copy to a local with LET or CONST first"
-        );
-        assert_eq!(
             check_empty_placeholder_var().message(),
             "invalid placeholder variable: empty variable reference"
+        );
+        assert_eq!(
+            check_invalid_placeholder_key("foo").message(),
+            "invalid placeholder key: '$foo'"
         );
         assert!(check_bare_sigil("$x").message().contains("`$x`"));
         assert_eq!(

@@ -3967,6 +3967,11 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 (`EXPORT CONST $NAME`, `EXPORT [CONST $A, $B]`): `LET`
                 bindings never cross the module boundary. Importers read
                 the value as `$ALIAS::NAME` (see IMPORT).
+
+                Qualified reads project like bare reads: `$ALIAS::NAME.key`,
+                numeric indices, and chains traverse the exported value in
+                every position bare key paths work. Projections stay frozen
+                like the copied value, and dangling dots fail at parse time.
             "#},
             args: &[],
             flags: &[],
@@ -7094,9 +7099,10 @@ pub(crate) fn expr_to_rpn(expr: &Expr) -> Option<Vec<MathOp>> {
     match expr {
         Expr::Literal(v) => Some(vec![MathOp::PushConst(v.clone())]),
         Expr::Var { name } => Some(vec![MathOp::Load { name: name.clone() }]),
-        Expr::ConstRef { alias, name } => Some(vec![MathOp::LoadConstRef {
+        Expr::ConstRef { alias, name, keys } => Some(vec![MathOp::LoadConstRef {
             alias: alias.clone(),
             name: name.clone(),
+            keys: keys.clone(),
         }]),
         Expr::Env(key) => Some(vec![MathOp::LoadEnv(key.clone())]),
         Expr::KeyPath { base, keys } => Some(vec![MathOp::LoadKeyPath {

@@ -585,15 +585,6 @@ pub(crate) fn harvest_touches_module<P: ProcessManager>(
 /// shared store for modules, held in the outer scope for the entry).
 /// Names resolve through the same tags execution uses; dead-guarded
 /// steps are skipped exactly like collection skips them. Each binding
-/// keeps its declaration guard so guarded top-level `LET`s enforce
-/// path coverage instead of reading as unconditional.
-fn module_lets<P: ProcessManager>(
-    steps: &[Step],
-    exec: &ExecState<P>,
-) -> DiagnosticResult<Vec<GuardedLet>> {
-    module_lets_for_unit(steps, exec, super::import::ENTRY_UNIT)
-}
-
 /// Unit-scoped top-level `LET`s: `decl_type` resolves in `unit`'s
 /// tables so a file's own `CONFIG` never leaks or hijacks.
 fn module_lets_for_unit<P: ProcessManager>(
@@ -1485,7 +1476,7 @@ pub fn validate_script_types_counted<P: ProcessManager>(
 ) -> DiagnosticResult<u64> {
     let mut checker = Checker::new(exec);
     checker.entry_env_union = file_env_union(steps);
-    checker.entry_lets = module_lets(steps, exec)?;
+    checker.entry_lets = module_lets_for_unit(steps, exec, super::import::ENTRY_UNIT)?;
     checker.collect(steps)?;
     checker.check_top_level(steps)?;
     for key in checker.func_keys() {
@@ -2924,12 +2915,10 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 // resolve like expression calls (unknown `ALIAS::TYPO`
                 // fails here, never at runtime).
                 PlaceholderKey::DollarQualified { alias, name, keys } => {
-                    if !keys.is_empty() {
-                        return Err(check_diag::check_placeholder_keypath());
-                    }
                     let expr = Expr::ConstRef {
                         alias: alias.to_string(),
                         name: name.to_string(),
+                        keys: keys.clone(),
                     };
                     let idx = scope.idx;
                     let _ = self.infer_expr(&expr, env, scope, idx, depth + 1)?;
@@ -2941,6 +2930,9 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     for var in placeholder_vars(key) {
                         self.check_template_var(&var, env, scope, depth)?;
                     }
+                }
+                PlaceholderKey::Invalid(rest) => {
+                    return Err(check_diag::check_invalid_placeholder_key(rest));
                 }
                 PlaceholderKey::ConstRef { .. }
                 | PlaceholderKey::KeyPath { .. }
@@ -3000,8 +2992,9 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             }
             TemplateVar::KeyPath { base, keys } => {
                 return Err(check_diag::check_bare_sigil(&format!(
-                    "{base}.{}",
-                    keys.join(".")
+                    "{base}{}{}",
+                    oxdock_parser::KEY_PATH_SEPARATOR,
+                    keys.join(oxdock_parser::KEY_PATH_SEPARATOR)
                 )));
             }
             TemplateVar::Var(name) => {
@@ -3173,12 +3166,10 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         }
         match classify_template_arg(src) {
             TemplateArg::DollarQualified { alias, name, keys } => {
-                if !keys.is_empty() {
-                    return Err(check_diag::check_placeholder_keypath());
-                }
                 let expr = Expr::ConstRef {
                     alias: alias.to_string(),
                     name: name.to_string(),
+                    keys: keys.clone(),
                 };
                 self.infer_expr(&expr, env, scope, scope.idx, depth + 1)
             }
@@ -3577,7 +3568,8 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         let func_exports = &file.exports.funcs;
         let file_path = file.path.as_str();
         if !self.module_lets.contains_key(module) {
-            let lets = module_lets(steps, self.exec)?;
+            let lets =
+                module_lets_for_unit(steps, self.exec, super::import::unit_key(Some(module)))?;
             self.module_lets.insert(module.to_string(), lets);
         }
         if let Some(names) = func_names {
@@ -6007,9 +5999,11 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     &prefix,
                 )?))
             }
-            Expr::ConstRef { alias, name } => {
+            Expr::ConstRef { alias, name, keys } => {
                 let tag = self.resolve_const_ref(alias, name, env, scope)?;
-                Ok(StaticTy::Ty(tag))
+                let prefix = loc(Some(&at()));
+                let traversed = traverse_static_keypath(tag, keys, &prefix)?;
+                Ok(StaticTy::Ty(traversed))
             }
             Expr::Env(name) => {
                 self.check_env_name(env, name, "env:", scope)?;
@@ -6143,9 +6137,10 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     let tag = check_var_binding_access(env, &key, scope.site.as_ref(), "")?;
                     stack.push(StaticTy::Ty(tag));
                 }
-                MathOp::LoadConstRef { alias, name } => {
+                MathOp::LoadConstRef { alias, name, keys } => {
                     let tag = self.resolve_const_ref(alias, name, env, scope)?;
-                    stack.push(StaticTy::Ty(tag));
+                    let traversed = traverse_static_keypath(tag, keys, "")?;
+                    stack.push(StaticTy::Ty(traversed));
                 }
                 MathOp::LoadEnv(name) => {
                     self.check_env_name(env, name, "env:", scope)?;
