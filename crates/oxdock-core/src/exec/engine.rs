@@ -139,7 +139,7 @@ use oxdock_parser::{Step, Value};
 use oxdock_process::{DefaultProcessManager, ProcessManager, default_process_manager};
 
 use super::io::ExecIo;
-use super::native::{HostModule, HostRegistration, std_module_table};
+use super::native::{HostModule, std_module_table};
 
 /// Output of one [`Engine`] run: the final working directory, the filesystem
 /// handle the run executed against, and the top-level script variable
@@ -236,19 +236,8 @@ impl<P: ProcessManager> Engine<P> {
     pub fn module_table(&self) -> oxdock_parser::ModuleTable {
         let mut table = std_module_table();
         for module in &self.modules {
-            let mut func_names = std::collections::HashSet::new();
-            for registration in &module.funcs {
-                let name = match registration {
-                    HostRegistration::Stateful { name, .. } => name,
-                    HostRegistration::Pure { name, .. } => name,
-                    HostRegistration::Both { name, .. } => name,
-                };
-                func_names.insert(name.clone());
-            }
-            table.modules.insert(
-                module.name.clone(),
-                Some(oxdock_parser::ModuleFuncs { func_names }),
-            );
+            let entry = super::native::module_table_funcs(module);
+            table.modules.insert(module.name.clone(), Some(entry));
         }
         table
     }

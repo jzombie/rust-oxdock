@@ -1058,7 +1058,6 @@ fn create_exec_state(fs: MockFs) -> ExecState<MockProcessManager> {
         func_floors: Vec::new(),
         harvest_map: std::collections::HashMap::new(),
         unit_top_harvests: std::collections::HashMap::new(),
-        unit_top_harvest_shapes: std::collections::HashMap::new(),
         modules: std::collections::HashMap::from([(
             super::import::ENTRY_UNIT.to_string(),
             super::state::ModuleRecord::entry_record(
@@ -5663,6 +5662,7 @@ fn alias_directory_per_unit_isolation() {
     // Per-unit raw maps isolate by construction: same bare name in
     // different units coexists, overwrite within a unit wins, and one
     // unit never observes another's map.
+    use std::collections::HashMap;
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
     let unit_a = "entry";
@@ -5674,7 +5674,10 @@ fn alias_directory_per_unit_isolation() {
             .is_none(),
         "starts absent"
     );
-    state.register_alias_for_unit(unit_a, "A".to_string(), "MAP<n: INT>".to_string());
+    state.set_raw_aliases_for_unit(
+        unit_a,
+        HashMap::from([("A".to_string(), "MAP<n: INT>".to_string())]),
+    );
     assert_eq!(
         state
             .type_env
@@ -5682,7 +5685,10 @@ fn alias_directory_per_unit_isolation() {
             .as_deref(),
         Some("MAP<n: INT>")
     );
-    state.register_alias_for_unit(unit_a, "A".to_string(), "MAP<n: STRING>".to_string());
+    state.set_raw_aliases_for_unit(
+        unit_a,
+        HashMap::from([("A".to_string(), "MAP<n: STRING>".to_string())]),
+    );
     assert_eq!(
         state
             .type_env
@@ -5698,7 +5704,10 @@ fn alias_directory_per_unit_isolation() {
             .is_none(),
         "sibling unit isolated"
     );
-    state.register_alias_for_unit(unit_b, "A".to_string(), "MAP<n: INT>".to_string());
+    state.set_raw_aliases_for_unit(
+        unit_b,
+        HashMap::from([("A".to_string(), "MAP<n: INT>".to_string())]),
+    );
     assert_eq!(
         state
             .type_env
@@ -11089,7 +11098,6 @@ fn workflow_inline_scripts_pass_static_gate() {
                 func_floors: Vec::new(),
                 harvest_map: std::collections::HashMap::new(),
                 unit_top_harvests: std::collections::HashMap::new(),
-                unit_top_harvest_shapes: std::collections::HashMap::new(),
                 modules: std::collections::HashMap::from([(
                     super::import::ENTRY_UNIT.to_string(),
                     super::state::ModuleRecord::entry_record(

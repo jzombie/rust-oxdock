@@ -1274,7 +1274,8 @@ fn bare_host_module_type_fails_closed_naming_qualified() {
         );
     }
     // Explicit host harvest validates the dependency (typo check)
-    // but grants no visibility on its own: use still needs IMPORT [TEST].
+    // and opens bare visibility lexically from its own position,
+    // even with no marker: see host_bare_harvest_is_lexical_without_marker.
     let err = engine
         .run_script(&root, "IMPORT [STD]\nIMPORT [TYPE NOPE FROM \"TEST\"]\n")
         .expect_err("unknown host TYPE harvest must fail");
@@ -1970,4 +1971,839 @@ fn same_raw_different_private_shape_harvest_collides() {
             "#},
         )
         .expect("same-shape re-harvest from another file stays idempotent");
+}
+
+/// Script alias to a custom host type introspects under the alias
+/// name: `TYPE MY_TAG = TEST::TAG` describes as `MY_TAG`, never as
+/// the host descriptor `TAG`.
+#[test]
+fn type_describe_alias_to_custom_reports_alias() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![MakeTag::registration(), ReadTag::registration()],
+        types: vec![Tag::descriptor()],
+        record_schemas: vec![],
+        states: vec![],
+    });
+    engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD, TEST]
+                TYPE MY_TAG = TEST::TAG
+                LET $info: MAP<name: STRING, summary: STRING, docs: STRING> = TYPE_DESCRIBE("MY_TAG")
+                ASSERT_EQ $info.name "MY_TAG"
+                ASSERT_CONTAINS $info.summary "TEST::TAG"
+            "#},
+        )
+        .expect("alias to custom describes under alias name");
+}
+
+/// `MAX_GENERIC_DEPTH` is exact and order-independent: a 13-hop
+/// scalar alias chain fails whether it sorts head-first (`A0`)
+/// or tail-first (`Z0`), and an 8-hop chain passes either way.
+/// Alphabetical build order must never decide the budget.
+#[test]
+fn generic_depth_parity_across_identifier_order() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    for prefix in ["A", "Z"] {
+        let mut lines = vec!["IMPORT [STD]".to_string()];
+        for n in (0..13).rev() {
+            if n == 12 {
+                lines.push(format!("TYPE {prefix}12 = INT"));
+            } else {
+                lines.push(format!("TYPE {prefix}{n} = {prefix}{}", n + 1));
+            }
+        }
+        lines.push(format!("LET $x: {prefix}0 = 1"));
+        let script = lines.join("\n") + "\n";
+        let err = Engine::new()
+            .run_script(&root, &script)
+            .expect_err("13-hop chain must fail regardless of prefix");
+        assert!(
+            err.to_string().contains("maximum generic depth"),
+            "{prefix} chain must hit depth, got: {err}"
+        );
+    }
+    for prefix in ["A", "Z"] {
+        let mut lines = vec!["IMPORT [STD]".to_string()];
+        for n in (0..8).rev() {
+            if n == 7 {
+                lines.push(format!("TYPE {prefix}7 = INT"));
+            } else {
+                lines.push(format!("TYPE {prefix}{n} = {prefix}{}", n + 1));
+            }
+        }
+        lines.push(format!("LET $x: {prefix}0 = 1"));
+        lines.push("ECHO \"ok\"".to_string());
+        let script = lines.join("\n") + "\n";
+        Engine::new()
+            .run_script(&root, &script)
+            .expect("8-hop chain must pass regardless of prefix");
+    }
+}
+
+/// Depth-8 `LIST` nesting budgets identically for inline uses,
+/// local aliases, qualified reads, harvests, and unions.
+/// `TYPE U = INT | STRING` costs nothing extra: wrapping it in
+/// 8 `LIST`s passes exactly like the inline union.
+#[test]
+fn generic_depth_parity_across_alias_harvest_qualified_union() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    fn list_nesting(inner: &str, depth: usize) -> String {
+        let mut out = inner.to_string();
+        for _ in 0..depth {
+            out = format!("LIST<{out}>");
+        }
+        out
+    }
+    let deep8 = list_nesting("INT", 8);
+    // Inline depth-8 passes.
+    Engine::new()
+        .run_script(
+            &root,
+            &format!("IMPORT [STD]\nLET $x: {deep8} = []\nECHO \"ok\"\n"),
+        )
+        .expect("inline depth-8 passes");
+    // Local alias depth-8 passes; depth-9 fails.
+    let deep9 = list_nesting("INT", 9);
+    Engine::new()
+        .run_script(
+            &root,
+            &format!("IMPORT [STD]\nTYPE T8 = {deep8}\nLET $x: T8 = []\nECHO \"ok\"\n"),
+        )
+        .expect("local depth-8 passes");
+    let err = Engine::new()
+        .run_script(
+            &root,
+            &format!("IMPORT [STD]\nTYPE T9 = {deep9}\nLET $x: T9 = []\n"),
+        )
+        .expect_err("local depth-9 must fail");
+    assert!(
+        err.to_string().contains("maximum generic depth"),
+        "depth-9 must hit depth, got: {err}"
+    );
+    // Qualified read of an exported depth-8 type passes.
+    write_lib(
+        &root,
+        "lib.oxfile",
+        &format!("TYPE T8 = {deep8}\nEXPORT [TYPE T8]\n"),
+    );
+    Engine::new()
+        .run_script(
+            &root,
+            "IMPORT [STD, \"lib.oxfile\" AS L]\nLET $x: L::T8 = []\nECHO \"ok\"\n",
+        )
+        .expect("qualified depth-8 passes");
+    // Harvest of an exported depth-8 type passes at import time.
+    Engine::new()
+        .run_script(
+            &root,
+            "IMPORT [STD]\nIMPORT [TYPE T8 FROM \"lib.oxfile\"]\nLET $x: T8 = []\nECHO \"ok\"\n",
+        )
+        .expect("harvested depth-8 passes");
+    // Union alias costs nothing extra: 8 LISTs over `U` pass.
+    Engine::new()
+        .run_script(
+            &root,
+            &format!(
+                "IMPORT [STD]\nTYPE U = INT | STRING\nTYPE W8 = {outer}\nLET $x: W8 = []\nECHO \"ok\"\n",
+                outer = list_nesting("U", 8),
+            ),
+        )
+        .expect("union alias depth-8 passes");
+}
+
+/// Multiple targets under one alias never first-win: the same alias
+/// bound to a file export on one conditional branch and to an aliased
+/// host harvest on another, with distinct shapes, fails closed as
+/// ambiguous instead of picking a branch. Distinct guards keep both
+/// imports live (neither dead nor shadowed).
+#[test]
+fn cross_branch_file_vs_host_alias_collision() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE W = MAP<k: INT>
+            EXPORT [TYPE W]
+        "#},
+    );
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![],
+        types: vec![],
+        record_schemas: vec![RecordSchema {
+            name: "W",
+            fields: std::sync::Arc::from([Field {
+                name: "k".to_string(),
+                ty: TypeTag::String,
+                docs: "",
+                optional: false,
+                default: None,
+                alias: None,
+            }]),
+        }],
+        states: vec![],
+    });
+    let err = engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD, TEST]
+                [env:OXDOCK_FILE_BRANCH] IMPORT ["lib.oxfile" AS L]
+                [env:OXDOCK_HOST_BRANCH] IMPORT [TYPE W FROM "TEST" AS L]
+                LET $x: L::W = {k: 1}
+            "#},
+        )
+        .expect_err("file-vs-host alias collision must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("ambiguous"),
+        "collision must name ambiguity, got: {err}"
+    );
+}
+
+/// Bare harvests collide across file and host sources too: the same
+/// bare name harvested from a file and from a host module with
+/// distinct shapes fails closed instead of picking one.
+#[test]
+fn file_vs_host_bare_harvest_collision() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE W = MAP<k: INT>
+            EXPORT [TYPE W]
+        "#},
+    );
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![],
+        types: vec![],
+        record_schemas: vec![RecordSchema {
+            name: "W",
+            fields: std::sync::Arc::from([Field {
+                name: "k".to_string(),
+                ty: TypeTag::String,
+                docs: "",
+                optional: false,
+                default: None,
+                alias: None,
+            }]),
+        }],
+        states: vec![],
+    });
+    let err = engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD, TEST]
+                IMPORT [TYPE W FROM "lib.oxfile"]
+                IMPORT [TYPE W FROM "TEST"]
+                ECHO "ok"
+            "#},
+        )
+        .expect_err("file-vs-host bare harvest collision must fail");
+    assert!(
+        err.to_string().contains("collides"),
+        "collision names the conflict: {err}"
+    );
+}
+
+/// Earliest-call gating for host imports: a top-level call before
+/// `IMPORT [TEST]` fails closed statically (the runtime call would
+/// read uninitialized state), even when the call site is skipped at
+/// runtime by an unset env guard. Calling after the import passes.
+#[test]
+fn call_before_host_import_fails_closed() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![],
+        types: vec![],
+        record_schemas: vec![RecordSchema {
+            name: "W",
+            fields: emp_fields(),
+        }],
+        states: vec![],
+    });
+    let err = engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                FUNC F(): STRING {
+                    LET $t: TEST::W = {name: "a"}
+                    RETURN $t.name
+                }
+                [env:OXDOCK_SCOPING_PROBE] {
+                    LET $r: STRING = F()
+                }
+                IMPORT [TEST]
+                ECHO "ok"
+            "#},
+        )
+        .expect_err("call before host import must fail statically");
+    assert!(
+        err.to_string().contains("unknown type"),
+        "gate names the unimported type: {err}"
+    );
+    engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD, TEST]
+                FUNC F(): STRING {
+                    LET $t: TEST::W = {name: "a"}
+                    RETURN $t.name
+                }
+                LET $r: STRING = F()
+                WRITE out.txt "{{ $r }}"
+            "#},
+        )
+        .expect("call after host import passes");
+    assert_eq!(read_trimmed(&root.join("out.txt").unwrap()), "a");
+}
+
+/// Earliest-call gating for file harvests at the entry: a top-level
+/// call before `IMPORT [TYPE T ...]` fails closed statically, even
+/// when skipped at runtime. The ordered form passes. (Qualified
+/// alias uses additionally gate on the module itself: `L::T` before
+/// the alias import reports the unknown module.)
+#[test]
+fn call_before_file_import_fails_closed() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE T = MAP<x: STRING>
+            EXPORT [TYPE T]
+        "#},
+    );
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                FUNC F(): STRING {
+                    LET $t: T = {x: "hi"}
+                    RETURN $t.x
+                }
+                [env:OXDOCK_SCOPING_PROBE] {
+                    LET $r: STRING = F()
+                }
+                IMPORT [TYPE T FROM "lib.oxfile"]
+                ECHO "ok"
+            "#},
+        )
+        .expect_err("call before file harvest must fail statically");
+    assert!(
+        err.to_string().contains("unknown type"),
+        "gate names the unharvested type: {err}"
+    );
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT [TYPE T FROM "lib.oxfile"]
+                FUNC F(): STRING {
+                    LET $t: T = {x: "hi"}
+                    RETURN $t.x
+                }
+                LET $r: STRING = F()
+                WRITE out.txt "{{ $r }}"
+            "#},
+        )
+        .expect("call after file harvest passes");
+    assert_eq!(read_trimmed(&root.join("out.txt").unwrap()), "hi");
+}
+
+/// Nested bodies inherit the caller's earliest truncation: a nested
+/// `FUNC` called (via its outer) before an import observes only
+/// pre-call imports, even though its definition sits after them
+/// textually. Uncalled nested bodies keep the full union (lenient
+/// dead code). Before the earliest-call patch covered nested defs,
+/// the inner body kept the full unit table and missed the gate.
+#[test]
+fn nested_call_before_import_fails_closed() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE T = MAP<x: STRING>
+            FUNC MK($x: STRING): T {
+                LET $t: T = {x: $x}
+                RETURN $t
+            }
+            EXPORT [TYPE T, FUNC MK]
+        "#},
+    );
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                FUNC OUTER(): STRING {
+                    FUNC INNER(): STRING {
+                        LET $t: L::T = L::MK("hi")
+                        RETURN $t.x
+                    }
+                    RETURN INNER()
+                }
+                [env:OXDOCK_SCOPING_PROBE] {
+                    LET $r: STRING = OUTER()
+                }
+                IMPORT ["lib.oxfile" AS L]
+                ECHO "ok"
+            "#},
+        )
+        .expect_err("nested call before import must fail statically");
+    assert!(
+        err.to_string().contains("unknown"),
+        "gate names the unimported alias: {err}"
+    );
+}
+
+/// Disjoint sibling branches reuse one bare name with distinct
+/// shapes: each `IF`/`ELSE` arm resolves its own harvest shape for
+/// bare uses, `LIST<T>`, and `FUNC` params. The frozen table holds
+/// the first shape for listings; the walk leaf serves each arm's
+/// own shape exactly like the runtime scope frames.
+#[test]
+fn disjoint_branch_harvest_shapes_resolve_per_scope() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "a.oxfile",
+        indoc! {r#"
+            TYPE T = MAP<x: STRING>
+            EXPORT [TYPE T]
+        "#},
+    );
+    write_lib(
+        &root,
+        "b.oxfile",
+        indoc! {r#"
+            TYPE T = MAP<x: INT>
+            EXPORT [TYPE T]
+        "#},
+    );
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                LET $flag: BOOL = true
+                IF $flag {
+                    IMPORT [TYPE T FROM "a.oxfile"]
+                    LET $v: T = {x: "hi"}
+                    LET $l: LIST<T> = [{x: "yo"}]
+                    WRITE out.txt "{{ $v.x }}"
+                } ELSE {
+                    IMPORT [TYPE T FROM "b.oxfile"]
+                    LET $v: T = {x: 1}
+                    LET $l: LIST<T> = [{x: 2}]
+                    WRITE out.txt "other"
+                }
+            "#},
+        )
+        .expect("disjoint branches resolve per scope");
+    assert_eq!(read_trimmed(&root.join("out.txt").unwrap()), "hi");
+}
+
+/// Same-block distinct harvests fail closed: two bare harvests of
+/// one name with different shapes in the same block collide like
+/// the runtime scope frame does, instead of first-wins silently
+/// picking one.
+#[test]
+fn same_block_harvest_collision_fails_closed() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "a.oxfile",
+        indoc! {r#"
+            TYPE T = MAP<x: STRING>
+            EXPORT [TYPE T]
+        "#},
+    );
+    write_lib(
+        &root,
+        "b.oxfile",
+        indoc! {r#"
+            TYPE T = MAP<x: INT>
+            EXPORT [TYPE T]
+        "#},
+    );
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                LET $flag: BOOL = true
+                IF $flag {
+                    IMPORT [TYPE T FROM "a.oxfile"]
+                    IMPORT [TYPE T FROM "b.oxfile"]
+                    ECHO "ok"
+                }
+            "#},
+        )
+        .expect_err("same-block distinct harvests must collide");
+    assert!(
+        err.to_string().contains("collides") || err.to_string().contains("ambiguous"),
+        "collision names the conflict: {err}"
+    );
+}
+
+/// Cross-unit isolation: a file cannot observe the entry's private
+/// `FUNC`s, and an entry call before its module import fails at the
+/// call site (the callee body itself keeps the file's full union
+/// because init always runs before any external call lands).
+/// Full union for external calls is sound, not a gap: init order
+/// guarantees the whole file ran.
+#[test]
+fn cross_unit_isolation_holds() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            FUNC F(): STRING {
+                RETURN "lib"
+            }
+            EXPORT [F]
+        "#},
+    );
+    // File cannot see entry's private func.
+    write_lib(
+        &root,
+        "caller.oxfile",
+        indoc! {r#"
+            FUNC G(): STRING {
+                RETURN F()
+            }
+            EXPORT [G]
+        "#},
+    );
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                FUNC F(): STRING {
+                    RETURN "entry"
+                }
+                IMPORT ["caller.oxfile" AS C]
+                LET $r: STRING = C::G()
+            "#},
+        )
+        .expect_err("file calling entry func must fail");
+    assert!(
+        err.to_string().contains("unknown"),
+        "isolation names the unknown callee: {err}"
+    );
+    // Entry calling before import fails at the call site.
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                LET $r: STRING = L::F()
+                IMPORT ["lib.oxfile" AS L]
+            "#},
+        )
+        .expect_err("entry call before import must fail");
+    assert!(
+        err.to_string().contains("unknown"),
+        "gate names the unimported alias: {err}"
+    );
+}
+
+/// Full-file imports register views after init: an `.oxfile` declaring
+/// `IMPORT [STD, TEST]` and exporting `FUNC ECHO_TAG($t: TEST::TAG)`
+/// plus `FUNC USE_HARVEST($x: T)` (with `T` from another file)
+/// resolves both signatures when imported via `AS L`. Before the
+/// post-init registration fix, phase-one resolved views before
+/// `ensure_module_init` ran, so both signatures failed unknown.
+#[test]
+fn imported_file_with_host_and_harvest_signatures_resolves() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "types.oxfile",
+        indoc! {r#"
+            TYPE T = MAP<x: STRING>
+            EXPORT [TYPE T]
+        "#},
+    );
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            IMPORT [STD, TEST]
+            IMPORT [TYPE T FROM "types.oxfile"]
+            FUNC ECHO_TAG($t: TEST::TAG): TEST::TAG {
+                RETURN $t
+            }
+            FUNC USE_HARVEST($x: T): T {
+                RETURN $x
+            }
+            EXPORT [FUNC ECHO_TAG, FUNC USE_HARVEST]
+        "#},
+    );
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![MakeTag::registration(), ReadTag::registration()],
+        types: vec![Tag::descriptor()],
+        record_schemas: vec![],
+        states: vec![],
+    });
+    engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD, TEST]
+                IMPORT ["lib.oxfile" AS L]
+                LET $t: TEST::TAG = MAKE_TAG()
+                LET $echo: TEST::TAG = L::ECHO_TAG($t)
+                LET $v: MAP<x: STRING> = L::USE_HARVEST({x: "hi"})
+                LET $s: STRING = $v.x
+                WRITE out.txt "{{ $s }}:{{ READ_TAG($echo) }}"
+            "#},
+        )
+        .expect("lib with host and harvest signatures resolves");
+    assert_eq!(read_trimmed(&root.join("out.txt").unwrap()), "hi:demo");
+}
+
+/// Function-local harvests never poison the unit table: a `FUNC LOCAL`
+/// body harvesting `T` from `a.oxfile` placed above a top-level harvest
+/// of `T` from `b.oxfile` (distinct shapes) keeps both scopes precise.
+/// The frozen table holds only the top-level shape; the local shape
+/// resolves through live frames. Before the `top_level == false`
+/// exclusion, the local seeded first and the top-level collided.
+#[test]
+fn function_local_harvest_never_poisons_unit_table() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "a.oxfile",
+        indoc! {r#"
+            TYPE T = MAP<x: INT>
+            EXPORT [TYPE T]
+        "#},
+    );
+    write_lib(
+        &root,
+        "b.oxfile",
+        indoc! {r#"
+            TYPE T = MAP<y: STRING>
+            EXPORT [TYPE T]
+        "#},
+    );
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                FUNC LOCAL(): STRING {
+                    IMPORT [TYPE T FROM "a.oxfile"]
+                    LET $v: T = {x: 1}
+                    RETURN "local-ok"
+                }
+                LET $r: STRING = LOCAL()
+                IMPORT [TYPE T FROM "b.oxfile"]
+                LET $v: T = {y: "hi"}
+                WRITE out.txt "{{ $v.y }}:{{ $r }}"
+            "#},
+        )
+        .expect("local and top-level harvests coexist");
+    assert_eq!(read_trimmed(&root.join("out.txt").unwrap()), "hi:local-ok");
+}
+
+/// Nested bare-harvest inheritance: calling `OUTER()` before
+/// `IMPORT [TYPE T ...]` gates `INNER()` too. The inner body inherits
+/// the outer's truncated seed instead of resetting to the full union,
+/// so it fails closed exactly like the runtime call floor does.
+#[test]
+fn nested_bare_harvest_call_before_import_fails_closed() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE T = MAP<x: STRING>
+            EXPORT [TYPE T]
+        "#},
+    );
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                FUNC OUTER(): STRING {
+                    FUNC INNER(): STRING {
+                        LET $t: T = {x: "hi"}
+                        RETURN $t.x
+                    }
+                    RETURN INNER()
+                }
+                [env:OXDOCK_SCOPING_PROBE] {
+                    LET $r: STRING = OUTER()
+                }
+                IMPORT [TYPE T FROM "lib.oxfile"]
+                ECHO "ok"
+            "#},
+        )
+        .expect_err("nested bare harvest before import must fail");
+    assert!(
+        err.to_string().contains("unknown"),
+        "gate names the unharvested type: {err}"
+    );
+}
+
+/// `--dry-run` validation with plugin (host) types: the shared
+/// closure validator accepts qualified and bare host types after
+/// `IMPORT [STD, TEST]`, and the dry-run listing expands without
+/// executing. Unknown names fail closed the same way.
+#[test]
+fn dry_run_validation_with_host_types() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    fn tag_module() -> HostModule<MockProcessManager> {
+        HostModule {
+            name: "TEST".to_string(),
+            funcs: vec![MakeTag::registration(), ReadTag::registration()],
+            types: vec![Tag::descriptor()],
+            record_schemas: vec![],
+            states: vec![],
+        }
+    }
+    let mut table = oxdock_core::std_module_table();
+    table.modules.insert("TEST".to_string(), None);
+    let script = indoc! {r#"
+        IMPORT [STD, TEST]
+        LET $t: TEST::TAG = MAKE_TAG()
+        LET $u: TAG = MAKE_TAG()
+        LET $s: STRING = READ_TAG($t)
+    "#};
+    let steps =
+        oxdock_core::parse_script_with_modules(script, table.clone()).expect("parses with TEST");
+    let fs: Box<dyn WorkspaceFs> =
+        Box::new(PathResolver::new(root.as_path(), root.as_path()).unwrap());
+    oxdock_core::validate_steps_with_fs_modules_and_entry(fs, &steps, vec![tag_module()], None)
+        .expect("dry-run validation accepts host types");
+    let resolver = PathResolver::new(root.as_path(), root.as_path()).unwrap();
+    let listing = oxdock_core::dry_run_closure(&steps, "<stdin>", &root, &resolver, &table)
+        .expect("dry-run listing expands");
+    assert_eq!(listing.len(), 3, "listing previews every step: {listing:?}");
+    let bad = oxdock_core::parse_script_with_modules(
+        "IMPORT [STD, TEST]\nLET $x: NOPE = MAKE_TAG()\n",
+        table,
+    )
+    .expect("parses");
+    let fs: Box<dyn WorkspaceFs> =
+        Box::new(PathResolver::new(root.as_path(), root.as_path()).unwrap());
+    let err =
+        oxdock_core::validate_steps_with_fs_modules_and_entry(fs, &bad, vec![tag_module()], None)
+            .expect_err("unknown host type fails dry-run validation");
+    assert!(
+        err.to_string().contains("unknown type"),
+        "gate names the type: {err}"
+    );
+}
+
+/// Earliest-call gating inside `.oxfile` init: a top-level call
+/// before the file's own `IMPORT [TYPE T ...]` fails closed
+/// statically (init runs lexically, so the runtime call would read
+/// uninitialized state). The ordered file passes end to end.
+#[test]
+fn file_init_call_before_harvest_fails_closed() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "types.oxfile",
+        indoc! {r#"
+            TYPE T = MAP<x: STRING>
+            EXPORT [TYPE T]
+        "#},
+    );
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            FUNC F(): STRING {
+                LET $t: T = {x: "a"}
+                RETURN $t.x
+            }
+            [env:OXDOCK_SCOPING_PROBE] {
+                LET $r: STRING = F()
+            }
+            IMPORT [TYPE T FROM "types.oxfile"]
+            EXPORT [F]
+        "#},
+    );
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxfile" AS L]
+                LET $r: STRING = L::F()
+            "#},
+        )
+        .expect_err("in-file call before harvest must fail statically");
+    assert!(
+        err.to_string().contains("unknown type"),
+        "gate names the unharvested type: {err}"
+    );
+    write_lib(
+        &root,
+        "ordered.oxfile",
+        indoc! {r#"
+            IMPORT [TYPE T FROM "types.oxfile"]
+            FUNC F(): STRING {
+                LET $t: T = {x: "a"}
+                RETURN $t.x
+            }
+            EXPORT [F]
+        "#},
+    );
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["ordered.oxfile" AS O]
+                LET $r: STRING = O::F()
+                WRITE out.txt "{{ $r }}"
+            "#},
+        )
+        .expect("ordered file passes");
+    assert_eq!(read_trimmed(&root.join("out.txt").unwrap()), "a");
 }

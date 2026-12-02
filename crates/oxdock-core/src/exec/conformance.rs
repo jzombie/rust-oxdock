@@ -378,7 +378,6 @@ fn mock_state<P: ProcessManager>() -> ExecState<P> {
         func_floors: Vec::new(),
         harvest_map: std::collections::HashMap::new(),
         unit_top_harvests: std::collections::HashMap::new(),
-        unit_top_harvest_shapes: std::collections::HashMap::new(),
         modules: HashMap::from([(
             super::import::ENTRY_UNIT.to_string(),
             super::state::ModuleRecord::entry_record(HashMap::new(), fs.root().clone()),

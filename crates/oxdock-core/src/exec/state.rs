@@ -273,12 +273,6 @@ pub struct ExecState<P: ProcessManager> {
     /// entries here. Locals stay in `type_env.raw_aliases`, so the
     /// two stores can never skew or pollute each other.
     pub(super) unit_top_harvests: HashMap<String, HashMap<HarvestKey, HarvestEntry>>,
-    /// Executed unit-top bare-harvest shapes: (importer unit, harvest
-    /// key) to the resolved tag in the defining file's namespace.
-    /// Kept in lockstep with `unit_top_harvests` for collision
-    /// checks that still key by tuple; new code prefers
-    /// `unit_top_harvests`.
-    pub(super) unit_top_harvest_shapes: HashMap<(String, HarvestKey), TypeTag>,
     /// Parse-time module table (#115): imported files parse with the same
     /// table as the entry script.
     pub(super) module_table: oxdock_parser::ModuleTable,
@@ -335,7 +329,7 @@ pub(super) struct ScopeAliasFrame {
 /// `ALIAS::NAME` for the `AS ALIAS` form. Never a raw target
 /// spelling: keys name the binding, targets name the source.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, Default)]
-pub(super) struct HarvestKey(pub(super) String);
+pub struct HarvestKey(pub(crate) String);
 
 /// Unresolved harvest target spelling: the canonical source text
 /// (`LIST<INNER>`, `MOD::T`) as collected from the defining file.
@@ -343,7 +337,13 @@ pub(super) struct HarvestKey(pub(super) String);
 /// `TypeRegistry`, so same-spelling/different-shape private types
 /// still collide.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct RawTarget(pub(super) String);
+pub(crate) struct RawTarget(pub(crate) String);
+
+/// Scoped bare-harvest bindings: importer-local bare name to live
+/// entry (raw spelling plus defining-namespace shape). Snapshot
+/// leaf resolution and runtime visibility builders share this one
+/// alias, so a second copy of the map shape cannot drift.
+pub type HarvestBindings = HashMap<String, HarvestEntry>;
 
 /// One executed bare harvest: its source spelling plus the shape
 /// resolved in the defining file's namespace (`None` for builtins
@@ -356,10 +356,10 @@ pub(super) struct RawTarget(pub(super) String);
 /// harvest or local alias (script alias), even when the raw target
 /// text coincides (`TEST::EMP` as a file re-export spelling).
 #[derive(Clone, Debug)]
-pub(super) struct HarvestEntry {
-    pub(super) raw: RawTarget,
-    pub(super) shape: Option<TypeTag>,
-    pub(super) from_host: bool,
+pub struct HarvestEntry {
+    pub(crate) raw: RawTarget,
+    pub(crate) shape: Option<TypeTag>,
+    pub(crate) from_host: bool,
 }
 
 /// One live block's bare-harvest names: the scope-stack depth at
@@ -1056,7 +1056,6 @@ impl<P: ProcessManager> ExecState<P> {
         // async children spawned inside callees.
         let type_env = self.type_env.clone();
         let mut unit_top_harvests = self.unit_top_harvests.clone();
-        let mut unit_top_harvest_shapes = self.unit_top_harvest_shapes.clone();
         for frame in &self.scope_harvest_frames {
             let mut live_floor = 0;
             for call in self.call_alias_frames.iter().rev() {
@@ -1071,18 +1070,6 @@ impl<P: ProcessManager> ExecState<P> {
             let unit_map = unit_top_harvests.entry(frame.unit.clone()).or_default();
             for (key, entry) in &frame.entries {
                 unit_map.entry(key.clone()).or_insert_with(|| entry.clone());
-            }
-            // Flatten live scope shapes into the child's unit-top
-            // shape table alongside the entries above, so
-            // same-spelling/different-shape checks survive `fork`.
-            // First-wins like entries: the child observes what the
-            // parent saw at spawn.
-            for (key, entry) in frame.entries.iter() {
-                if let Some(tag) = entry.shape.clone() {
-                    unit_top_harvest_shapes
-                        .entry((frame.unit.clone(), key.clone()))
-                        .or_insert(tag);
-                }
             }
         }
         Self {
@@ -1128,7 +1115,6 @@ impl<P: ProcessManager> ExecState<P> {
             func_floors: self.func_floors.clone(),
             harvest_map: self.harvest_map.clone(),
             unit_top_harvests,
-            unit_top_harvest_shapes,
             module_table: self.module_table.clone(),
             type_env,
             module_states: self.module_states.clone(),
