@@ -1123,17 +1123,26 @@ pub fn optional_zero_value(tag: &TypeTag) -> DiagnosticResult<Value> {
 /// resolution, declaration checks, and optional zero-value validation.
 /// All definition paths (direct, static check, file import) funnel
 /// here, so a required-after-optional or zero-less optional fails
-/// identically everywhere instead of drifting by call site.
+/// identically everywhere instead of drifting by call site. Runs at
+/// execution position, so bare harvests gate on execution order
+/// exactly like [`ExecState::resolve_tag`]: a signature above its
+/// `IMPORT` fails closed here the way the static walk fails it.
 pub fn resolve_script_params<P: ProcessManager>(
     state: &ExecState<P>,
     func_name: &str,
     params: &[(String, String, bool)],
 ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
-    resolve_script_params_for_unit(
-        state,
-        &super::import::active_unit_key(state),
+    let unit = super::import::active_unit_key(state);
+    let alias_targets = super::import::unit_alias_targets(state, &unit);
+    let type_exports = ExecState::<P>::module_type_exports(state);
+    let visible = super::import::harvest_visible_for_unit(state, &unit);
+    state.type_env.resolve_script_params_visible(
+        &unit,
+        &alias_targets,
+        &type_exports,
         func_name,
         params,
+        Some(&visible),
     )
 }
 
@@ -1143,7 +1152,9 @@ pub fn resolve_script_params<P: ProcessManager>(
 /// explicit targets, so arity and zero-value gates cannot drift.
 /// LSP calls this directly with effective targets for hover/completion.
 /// ProcessManager-free query on a closure snapshot; `ExecState`
-/// wrappers delegate here so logic lives once.
+/// wrappers delegate here so logic lives once. Bare harvests stay
+/// unrestricted here; order-sensitive paths run through
+/// `resolve_script_params_visible` instead.
 impl TypeSnapshot {
     pub fn resolve_script_params(
         &self,
@@ -1153,11 +1164,40 @@ impl TypeSnapshot {
         func_name: &str,
         params: &[(String, String, bool)],
     ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
+        self.resolve_script_params_visible(
+            unit,
+            alias_targets,
+            type_exports,
+            func_name,
+            params,
+            None,
+        )
+    }
+
+    /// Order-sensitive param resolution: `harvest_visible` names the
+    /// bare file-harvest names visible at this position (`None` keeps
+    /// every harvest visible). The gate itself lives in
+    /// `resolve_bare_frozen`; this entry point only threads it.
+    pub fn resolve_script_params_visible(
+        &self,
+        unit: &str,
+        alias_targets: &AliasTargets,
+        type_exports: &HashMap<String, Vec<String>>,
+        func_name: &str,
+        params: &[(String, String, bool)],
+        harvest_visible: Option<&HashSet<String>>,
+    ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
         let mut resolved = Vec::with_capacity(params.len());
         for (pname, ptype, optional) in params {
             let clean = strip_sigil(pname).to_string();
             let tag = self
-                .resolve_tag_with_targets(unit, alias_targets, type_exports, ptype)
+                .resolve_tag_with_targets_visible(
+                    unit,
+                    alias_targets,
+                    type_exports,
+                    ptype,
+                    harvest_visible,
+                )
                 .map_err(|err| std_diag::func_param_type(func_name, err))?;
             self.check_declaration_tag(&format!("function `{func_name}` param `${clean}`"), &tag)?;
             if *optional {
@@ -1179,9 +1219,36 @@ pub fn resolve_script_params_with_targets<P: ProcessManager>(
     func_name: &str,
     params: &[(String, String, bool)],
 ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
-    state
-        .type_env
-        .resolve_script_params(unit, alias_targets, type_exports, func_name, params)
+    state.type_env.resolve_script_params(
+        unit,
+        alias_targets,
+        type_exports,
+        func_name,
+        params,
+    )
+}
+
+/// Order-sensitive param resolution for walk-time signatures: the
+/// static top-level walk passes its accumulated walk-order set, so a
+/// `FUNC` declared before its harvest import fails closed. Import
+/// and call time keep the unrestricted form above.
+pub fn resolve_script_params_with_targets_visible<P: ProcessManager>(
+    state: &ExecState<P>,
+    unit: &str,
+    alias_targets: &AliasTargets,
+    type_exports: &HashMap<String, Vec<String>>,
+    func_name: &str,
+    params: &[(String, String, bool)],
+    harvest_visible: Option<&HashSet<String>>,
+) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
+    state.type_env.resolve_script_params_visible(
+        unit,
+        alias_targets,
+        type_exports,
+        func_name,
+        params,
+        harvest_visible,
+    )
 }
 
 /// Unit-scoped param resolution: `ptype` resolves in `unit`'s tables,
@@ -3787,9 +3854,11 @@ fn describe<P: ProcessManager>(
     "###
 )]
 fn types<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
-    // Scoped to the calling unit: startup plus bare names for imported
-    // host modules only, so unimported modules never leak. No
-    // `MODULE::` prefixes here: bare is the norm after import.
+    // Scoped to the calling unit: startup plus unambiguous bare host
+    // names plus local aliases plus currently visible bare harvests.
+    // Ambiguous cross-module names are suppressed (bare use would
+    // fail), and `ALIAS::TYPE` keys never list. Single owner with
+    // `resolve_tag` for visibility: listed names resolve.
     use oxdock_parser::startup_descriptors;
     let unit = super::import::active_unit_key(cx.state);
     let targets = super::import::unit_alias_targets(cx.state, &unit);
@@ -3803,7 +3872,13 @@ fn types<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
             let mut bare: Vec<&String> = owned.types.keys().collect();
             bare.sort();
             for name in bare {
-                if !names.contains(name) {
+                if names.contains(name) {
+                    continue;
+                }
+                // Only list bare host names that resolve unambiguously
+                // from this unit; conflicting EMP-style duplicates stay
+                // qualified-only.
+                if cx.state.resolve_tag(name).is_ok() {
                     names.push((*name).clone());
                 }
             }
@@ -3811,6 +3886,21 @@ fn types<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
     }
     for name in cx.state.type_env.alias_names_for_unit(&unit) {
         if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    for name in super::import::harvest_visible_for_unit(cx.state, &unit) {
+        if name.contains("::") || names.contains(&name) {
+            continue;
+        }
+        // Visible harvests list only when they resolve (unit-top or
+        // live scope); hidden caller frames never leak via TYPES().
+        if cx.state.resolve_tag(&name).is_ok() && !cx
+            .state
+            .type_env
+            .alias_names_for_unit(&unit)
+            .contains(&name)
+        {
             names.push(name);
         }
     }
@@ -3864,6 +3954,25 @@ fn type_describe<P: ProcessManager>(
     // back to the gated startup entries. Aliases are checked after
     // (they introspect under their own name).
     if let Ok(tag) = cx.state.resolve_tag(&name) {
+        // Record schemas have no static descriptor: describe from the
+        // resolved shape so every name TYPES() lists also describes.
+        // Script aliases resolving to a record shape still introspect
+        // as aliases (canonical target spelling), so skip this branch
+        // when an alias target exists and let the alias path below own
+        // it.
+        if let TypeTag::Record(_) = &tag {
+            let unit = super::import::active_unit_key(cx.state);
+            if cx.state.alias_target_for_unit(&unit, &name).is_none() {
+                let mut map = BTreeMap::new();
+                map.insert("name".to_string(), Value::string(name.clone()));
+                map.insert(
+                    "summary".to_string(),
+                    Value::string(format!("record schema {}", render_structural(&tag))),
+                );
+                map.insert("docs".to_string(), Value::string(String::new()));
+                return Ok(Value::map(map));
+            }
+        }
         let descriptor = match tag {
             TypeTag::Custom(descriptor) => Some(descriptor),
             _ => cx.state.describe_type(&name),

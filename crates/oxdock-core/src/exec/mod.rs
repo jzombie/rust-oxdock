@@ -436,9 +436,11 @@ pub(crate) fn new_state<P: ProcessManager>(
         executed_alias_targets: std::collections::HashMap::new(),
         call_alias_frames: Vec::new(),
         scope_alias_frames: Vec::new(),
+        scope_harvest_frames: Vec::new(),
         init_scope_depths: Vec::new(),
         func_floors: Vec::new(),
         harvest_map: std::collections::HashMap::new(),
+        unit_top_harvest_shapes: std::collections::HashMap::new(),
         modules: std::collections::HashMap::from([(
             self::import::ENTRY_UNIT.to_string(),
             self::state::ModuleRecord::entry_record(entry_seed_envs, entry_cwd),

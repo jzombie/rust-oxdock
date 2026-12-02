@@ -598,6 +598,74 @@ fn symlink_errors_report_underlying_cause() {
 }
 
 #[test]
+fn scoped_bare_harvest_unwinds_on_pop() {
+    // Runtime mirror of the static harvest frames: a bare harvest
+    // recorded inside a lexical scope is visible there (unit-top
+    // raws plus live scope frames), then unwound by the same
+    // `pop_scope` retain that reaps alias frames. Unit-top records
+    // persist across the pop.
+    use super::import::{HarvestImport, harvest_visible_for_unit, insert_imported_type_for_unit};
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    let unit = "entry";
+    assert!(
+        !harvest_visible_for_unit(&state, unit).contains("BAR"),
+        "starts invisible"
+    );
+    // Unit-top record persists.
+    insert_imported_type_for_unit(
+        &mut state,
+        &HarvestImport {
+            importer_unit: unit,
+            name: "TOP",
+            target: "MAP<x: STRING>",
+            alias: None,
+            path: "lib.oxfile",
+            defining: None,
+            host: None,
+        },
+    )
+    .expect("unit-top harvest records");
+    // Scoped record inside a pushed scope.
+    state.push_scope();
+    insert_imported_type_for_unit(
+        &mut state,
+        &HarvestImport {
+            importer_unit: unit,
+            name: "BAR",
+            target: "MAP<x: STRING>",
+            alias: None,
+            path: "lib.oxfile",
+            defining: None,
+            host: None,
+        },
+    )
+    .expect("scoped harvest records");
+    let visible = harvest_visible_for_unit(&state, unit);
+    assert!(visible.contains("BAR"), "scoped harvest visible inside");
+    assert!(visible.contains("TOP"), "unit-top harvest visible inside");
+    state.pop_scope().expect("pop unwinds");
+    let visible = harvest_visible_for_unit(&state, unit);
+    assert!(
+        !visible.contains("BAR"),
+        "scoped harvest unwinds with its block"
+    );
+    assert!(
+        visible.contains("TOP"),
+        "unit-top harvest survives the pop"
+    );
+    // The unit-top raw map never held the scoped name: only the
+    // frame did, so nothing leaks into later introspection.
+    assert!(
+        state
+            .type_env
+            .raw_alias_target_for_unit(unit, "BAR")
+            .is_none(),
+        "scoped harvest never touches unit-top raws"
+    );
+}
+
+#[test]
 fn guarded_run_waits_for_env_to_be_set() {
     let root = GuardedPath::new_root_from_str(".").unwrap();
     let guard = Guard::Attr {
@@ -988,9 +1056,11 @@ fn create_exec_state(fs: MockFs) -> ExecState<MockProcessManager> {
         executed_alias_targets: std::collections::HashMap::new(),
         call_alias_frames: Vec::new(),
         scope_alias_frames: Vec::new(),
+        scope_harvest_frames: Vec::new(),
         init_scope_depths: Vec::new(),
         func_floors: Vec::new(),
         harvest_map: std::collections::HashMap::new(),
+        unit_top_harvest_shapes: std::collections::HashMap::new(),
         modules: std::collections::HashMap::from([(
             super::import::ENTRY_UNIT.to_string(),
             super::state::ModuleRecord::entry_record(
@@ -11016,9 +11086,11 @@ fn workflow_inline_scripts_pass_static_gate() {
                 executed_alias_targets: std::collections::HashMap::new(),
                 call_alias_frames: Vec::new(),
                 scope_alias_frames: Vec::new(),
+                scope_harvest_frames: Vec::new(),
                 init_scope_depths: Vec::new(),
                 func_floors: Vec::new(),
                 harvest_map: std::collections::HashMap::new(),
+        unit_top_harvest_shapes: std::collections::HashMap::new(),
                 modules: std::collections::HashMap::from([(
                     super::import::ENTRY_UNIT.to_string(),
                     super::state::ModuleRecord::entry_record(
@@ -13493,9 +13565,10 @@ fn broken_export_never_resolves_through_unrelated_harvest() {
 
 #[test]
 fn cross_unit_distinct_bare_harvests_collide() {
-    // Bare harvests merge globally at runtime (like host types), so
-    // distinct sources for the same bare name collide closure-wide.
-    // Same-source private harvests in distinct units stay green.
+    // Bare harvests isolate per unit at runtime, so distinct sources
+    // for the same bare name in different files stay green when only
+    // qualified reads observe them. Same-source private harvests in
+    // distinct units stay green.
     let fs = MockFs::new();
     seed_lib(
         &fs,
@@ -13577,11 +13650,16 @@ fn cross_unit_distinct_bare_harvests_collide() {
         IMPORT ["mod_b_priv.oxdock" AS B]
         LET $x: A::A = "ok"
     "#});
-    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
-    assert!(
-        format!("{err:#}").contains("ambiguous") || format!("{err:#}").contains("collides"),
-        "distinct-source bare harvests must collide: {err:#}"
-    );
+    // Per-unit isolation: private harvests in distinct units never
+    // collide closure-wide; qualified reads resolve in defining
+    // namespaces. Only same-unit top-level duplicates collide.
+    run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("isolated distinct-source harvests must not collide");
 }
 
 #[test]

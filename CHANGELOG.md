@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 ### Removed
 
 - [breaking] Host Rust API only, scripts are unaffected: the standalone `Engine::register_type` escape hatch is deleted. Register shared types through `HostModule.types`.
+- [breaking] Host Rust API only: `Engine::set_remote_runner` and `ExecIo::set_remote_runner` are removed (no remote-runner registration method remains; construct `ExecIo` directly). `HostTypeEntry`, `RecordSchemaEntry`, six `ExecState`/`TypeSnapshot` helpers, `oxdock_parser::{intern_rendered, lookup_rendered}`, `oxdock_process::{expand_command_env, expand_script_env, parse_placeholder_call}`, `McpServerConfig::types`, `WatchConfig::types`, the `types` parameter on `McpSession::init`, and the `types` parameter on five `oxdock_core::run_steps_*` / `validate_steps_*` functions are removed. See rustdoc for the current signatures.
 
 ### Changed
 

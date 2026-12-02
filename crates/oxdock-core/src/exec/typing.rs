@@ -210,10 +210,16 @@ pub(crate) fn module_type_exports_map<P: ProcessManager>(
 /// type-export table. One param for the whole `*_with_targets`
 /// family instead of three restated at every hop, so the recursion
 /// stays under the argument-count lint without an `allow`.
+/// `harvest_visible` gates bare file-harvest names: `None` leaves
+/// every harvested name visible (build phase, body checking, LSP,
+/// import-time validation), while `Some` restricts to the names
+/// harvested so far in execution/walk order, so a use before its
+/// `IMPORT` fails closed exactly like an unimported name.
 struct TargetScope<'a> {
     unit: &'a str,
     alias_targets: &'a AliasTargets,
     exports: &'a HashMap<String, Vec<String>>,
+    harvest_visible: Option<&'a HashSet<String>>,
 }
 
 impl TypeSnapshot {
@@ -260,29 +266,26 @@ impl TypeSnapshot {
         bare
     }
 
-    /// Unit-scoped alias names: only aliases defined in `unit` plus
-    /// bare harvests visible to `unit`. Single owner for leak-free
-    /// discovery so file-private `TYPE`s never leak across units.
-    /// Unions raw spellings, resolved units, and harvested imports:
-    /// raw covers pre-build introspection, resolved covers the
-    /// frozen tables.
+    /// Unit-scoped alias names: only local aliases defined in `unit`.
+    /// Harvested bare names are position-sensitive and live in scope
+    /// frames, so they never appear here; callers union this with
+    /// `harvest_visible_for_unit` for the live view. Qualified
+    /// `ALIAS::TYPE` keys are excluded: `TYPES()` lists bare names.
     pub fn alias_names_for_unit(&self, unit: &str) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         if let Some(map) = self.raw_aliases.get(unit) {
-            names.extend(map.keys().cloned());
+            names.extend(
+                map.keys()
+                    .filter(|k| !k.contains(MODULE_SEPARATOR))
+                    .cloned(),
+            );
         }
         if let Some(map) = self.type_registry.units.get(unit) {
             for name in map.keys() {
-                if !names.contains(name) {
-                    names.push(name.clone());
+                if name.contains(MODULE_SEPARATOR) || names.contains(name) {
+                    continue;
                 }
-            }
-        }
-        if let Some(map) = self.type_registry.harvested.get(unit) {
-            for name in map.keys() {
-                if !names.contains(name) {
-                    names.push(name.clone());
-                }
+                names.push(name.clone());
             }
         }
         names.sort();
@@ -311,6 +314,9 @@ impl TypeSnapshot {
     /// `effective_alias_targets` (unit-top plus walk frames). Single
     /// owner for the bare/qualified split so the twins cannot drift.
     /// Pure query over a closure snapshot for LSP hover and completion.
+    /// Bare file harvests stay unrestricted here (build phase, LSP,
+    /// import-time validation); order-sensitive paths run through
+    /// [`TypeSnapshot::resolve_tag_with_targets_visible`] instead.
     pub fn resolve_tag_with_targets(
         &self,
         unit: &str,
@@ -318,11 +324,28 @@ impl TypeSnapshot {
         exports: &HashMap<String, Vec<String>>,
         name: &str,
     ) -> DiagnosticResult<TypeTag> {
+        self.resolve_tag_with_targets_visible(unit, alias_targets, exports, name, None)
+    }
+
+    /// Order-sensitive resolution: `harvest_visible` names the bare
+    /// file-harvest names visible at this execution/walk position
+    /// (`None` keeps every harvest visible). The visibility rule
+    /// itself lives in `resolve_bare_frozen`, so both layers share
+    /// one owner; this entry point only threads the position.
+    pub fn resolve_tag_with_targets_visible(
+        &self,
+        unit: &str,
+        alias_targets: &AliasTargets,
+        exports: &HashMap<String, Vec<String>>,
+        name: &str,
+        harvest_visible: Option<&HashSet<String>>,
+    ) -> DiagnosticResult<TypeTag> {
         let canonical = canonicalize_spelling(name);
         let scope = TargetScope {
             unit,
             alias_targets,
             exports,
+            harvest_visible,
         };
         if canonical.contains('<') || canonical.contains('|') {
             return self.resolve_spelling_with_targets(&scope, &canonical, 0);
@@ -499,6 +522,11 @@ impl TypeSnapshot {
     /// shapes need an import and file aliases live per unit, so a
     /// unit without a table fails closed exactly like one with it.
     /// Direct-API callers build tables like every other path.
+    /// Harvested names additionally gate on `harvest_visible`: when
+    /// the scope restricts visibility, a harvest not yet imported at
+    /// this position falls through to unknown instead of resolving
+    /// from the whole-file table. Single owner for the gate, so
+    /// static walk order and runtime execution order cannot disagree.
     fn resolve_bare_frozen(
         &self,
         scope: &TargetScope<'_>,
@@ -518,13 +546,24 @@ impl TypeSnapshot {
         {
             return Ok(tag);
         }
-        if let Some(tag) = self
+        // Lexical harvests: locals above resolve position-free (forward
+        // references are unit-wide, like `TYPE` aliases), but a bare
+        // harvest only answers once its `IMPORT` has been seen. A
+        // restricted scope missing the name skips the hit and falls
+        // through: host-marker and builtin branches below still
+        // apply, and anything else reaches the same unknown error as
+        // an unimported name.
+        let harvest_hit = self
             .type_registry
             .harvested
             .get(scope.unit)
             .and_then(|m| m.get(name))
-            .cloned()
-        {
+            .cloned();
+        let harvest_hit = match (harvest_hit, scope.harvest_visible) {
+            (Some(_), Some(visible)) if !visible.contains(name) => None,
+            (hit, _) => hit,
+        };
+        if let Some(tag) = harvest_hit {
             return Ok(tag);
         }
         if let Some(outcome) = self.bare_across_imports(scope.alias_targets, name) {
@@ -597,14 +636,19 @@ impl TypeSnapshot {
             .insert(name, target);
     }
 
-    /// Replace a unit's whole raw alias map (closure build sets each
-    /// unit once from `collect_type_aliases`).
+    /// Replace a unit's local alias definitions while preserving
+    /// executed harvests: locals come from `collect_type_aliases`,
+    /// harvests from `register_alias_for_unit`; a blind replace
+    /// would erase host/file harvests recorded earlier.
     pub(super) fn set_raw_aliases_for_unit(
         &mut self,
         unit: &str,
         next: HashMap<String, String>,
     ) {
-        self.raw_aliases.insert(unit.to_string(), next);
+        let map = self.raw_aliases.entry(unit.to_string()).or_default();
+        for (k, v) in next {
+            map.insert(k, v);
+        }
     }
 
     /// Target-explicit rendering: runs the shared walker with the
@@ -667,10 +711,14 @@ fn resolve_leaf_shared<L: SpelledLookup>(
         return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
     }
     if let Some((alias, base)) = name.split_once(MODULE_SEPARATOR) {
-        check_bare_payload(base)?;
+        // Builtins never qualify: `S::PIPE` and `TEST::LIST` fail as
+        // unknown before payload or generic-head checks, so the error
+        // names the qualified spelling instead of claiming a bare
+        // payload is missing.
         if TypeTag::builtin(base).is_some() {
             return lookup.unknown(unit, name);
         }
+        check_bare_payload(base)?;
         if base.contains(MODULE_SEPARATOR) {
             return lookup.unknown(unit, name);
         }
@@ -723,6 +771,13 @@ fn build_generic_shared<L: SpelledLookup>(
 ) -> DiagnosticResult<TypeTag> {
     if let Some((_alias, base)) = name.split_once(MODULE_SEPARATOR) {
         if base.contains(MODULE_SEPARATOR) {
+            return lookup.unknown(unit, name);
+        }
+        // Qualified generic heads (`TEST::LIST<INT>`) never build:
+        // fail as unknown qualified constructors instead of claiming
+        // a bare payload is missing. Single owner with the builtin
+        // rejection in `resolve_leaf_shared`.
+        if base == LIST_TYPE_NAME || base == MAP_TYPE_NAME || base == HANDLE_TYPE_NAME {
             return lookup.unknown(unit, name);
         }
         resolve_leaf_shared(lookup, unit, name, depth)?;
@@ -941,13 +996,19 @@ pub fn collect_type_aliases(
 /// One bare `IMPORT [TYPE T FROM "file"]` harvest request: the
 /// importing unit, the defining file key and the host module name
 /// (`None` for file harvests, `Some` for host harvests; exactly one
-/// is set). Bare names collide closure-wide across units (mirroring the
-/// runtime bare-global merge) while resolution stays per importing unit.
+/// is set). Bare names collide per importing unit at top level
+/// (mirroring the runtime per-unit check) while resolution stays per
+/// importing unit.
+/// `top_level` marks harvests at the unit's top level (outside any
+/// `FUNC` body or block): function bodies seed leniently from exactly
+/// these, so one function's local harvest never leaks into a sibling
+/// body, mirroring the per-function import overlays.
 pub struct HarvestRequest {
     pub importer: String,
     pub defining: Option<String>,
     pub host: Option<String>,
     pub name: String,
+    pub top_level: bool,
 }
 
 /// Clean per-unit resolver: resolves a bare name in its defining
@@ -1108,8 +1169,17 @@ impl<'a> CleanResolver<'a> {
         // Cycles thread through `self.stack` like every other alias
         // hop; genuinely unknown names fail closed below with zero
         // suppression. Harvests stay per-unit, so one file's bare
-        // import never leaks into a sibling.
-        if let Some((defining, host)) = self.harvests.get(&key).cloned() {
+        // import never leaks into a sibling. Builtins bypass here
+        // exactly like the frozen table: an explicitly harvested
+        // `PIPE` still resolves to the builtin tag (never STD's
+        // `Custom` descriptor), so `LIST<PIPE>` inside an alias and
+        // a bare `PIPE` use agree. The write-time skips (build
+        // seeding, runtime recording) keep builtin names out of the
+        // stores; this guard covers the on-demand path they cannot
+        // reach. All three query the one predicate owner.
+        if TypeTag::builtin(name).is_none()
+            && let Some((defining, host)) = self.harvests.get(&key).cloned()
+        {
             self.stack.push((unit.to_string(), name.to_string()));
             let out = self.harvest_tag(unit, &defining, &host, name);
             self.stack.pop();
@@ -1236,28 +1306,15 @@ pub fn build_unit_tables(
     harvests: &[HarvestRequest],
 ) -> DiagnosticResult<()> {
     let mut bare_tags: HashMap<String, HashMap<String, TypeTag>> = HashMap::new();
-    // Bare harvests collide closure-wide (same name from distinct
-    // sources fails), mirroring the per-unit collision check at
-    // runtime. Resolution stays per-unit below so qualified reads
-    // never leak through unrelated harvests.
-    let mut harvest_sources: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
-    for req in harvests {
-        match harvest_sources.get(&req.name) {
-            None => {
-                harvest_sources.insert(req.name.clone(), (req.defining.clone(), req.host.clone()));
-            }
-            Some((defining, host)) if defining == &req.defining && host == &req.host => {
-                // Same source harvested twice: idempotent.
-            }
-            Some((defining, host)) => {
-                return Err(typing_diag::typing_harvest_collision(
-                    &req.name,
-                    &describe_harvest_source(defining, host),
-                    &describe_harvest_source(&req.defining, &req.host),
-                ));
-            }
-        }
-    }
+    // Bare harvests collide per importing unit when shapes differ,
+    // mirroring the runtime unit-top shape check. Different units
+    // isolate by construction, and function/block-local harvests
+    // (top_level=false) never collide here: runtime scopes those to
+    // live frames, so disjoint sibling scopes reuse bare names
+    // freely. Same-shape different-source harvests stay idempotent
+    // via the single shape owner (`tags_equal`).
+    let mut harvest_sources: HashMap<(String, String), (Option<String>, Option<String>)> =
+        HashMap::new();
     let mut harvest_map: HashMap<(String, String), (Option<String>, Option<String>)> =
         HashMap::new();
     for req in harvests {
@@ -1289,18 +1346,77 @@ pub fn build_unit_tables(
     // uses, so both `TYPE` definitions referencing harvests and later
     // use sites (`LET`, params) see them in this single pass. Nested
     // harvests recurse with cycle detection; anything unresolvable
-    // fails the closure here even when unused. Host harvests skip
-    // this pass: the runtime import gate owns their "no such TYPE"
-    // report, and use sites resolve them per-unit on demand.
+    // fails the closure here even when unused. Host harvests seed
+    // here too when the host owns the name, so a marker-less
+    // `IMPORT [TYPE T FROM "MOD"]` opens `T` like a file harvest
+    // does; unknown names skip this pass (the runtime import gate
+    // owns their "no such TYPE" report), and use sites resolve the
+    // seeded ones per-unit on demand.
     for req in harvests {
         if req.defining.is_none() {
+            // Builtins bypass host tables everywhere (a bare `PIPE`
+            // is the builtin tag, never STD's `Custom` descriptor),
+            // so builtin harvests seed nothing here and resolve
+            // through the builtin branch exactly as unharvested
+            // names do. Other host-owned names seed when owned.
+            if let Some(host) = &req.host
+                && TypeTag::builtin(&req.name).is_none()
+                && let Some(tag) = resolver.host_owned_tag(host, &req.name)
+            {
+                let key = (req.importer.clone(), req.name.clone());
+                if let Some(existing) = resolver.harvested.get(&key).cloned() {
+                    // Top-level shapes decide: same shape stays
+                    // idempotent, distinct shapes collide. Local
+                    // (non-top) harvests never collide here.
+                    if req.top_level
+                        && harvest_sources.contains_key(&key)
+                        && !tags_equal(&existing, &tag)
+                    {
+                        let (defining, host_prev) = harvest_sources
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or((None, None));
+                        return Err(typing_diag::typing_harvest_collision(
+                            &req.name,
+                            &describe_harvest_source(&defining, &host_prev),
+                            &describe_harvest_source(&req.defining, &req.host),
+                        ));
+                    }
+                    continue;
+                }
+                if req.top_level {
+                    harvest_sources.insert(
+                        key.clone(),
+                        (req.defining.clone(), req.host.clone()),
+                    );
+                }
+                resolver.harvested.insert(key, tag);
+            }
             continue;
         }
         let key = (req.importer.clone(), req.name.clone());
-        if resolver.harvested.contains_key(&key) {
+        // Resolve the candidate first so same-spelling/different-shape
+        // private types compare by shape, never by raw string.
+        let tag = resolver.harvest_tag(&req.importer, &req.defining, &req.host, &req.name)?;
+        if let Some(existing) = resolver.harvested.get(&key).cloned() {
+            if req.top_level
+                && harvest_sources.contains_key(&key)
+                && !tags_equal(&existing, &tag)
+            {
+                let (defining, host_prev) =
+                    harvest_sources.get(&key).cloned().unwrap_or((None, None));
+                return Err(typing_diag::typing_harvest_collision(
+                    &req.name,
+                    &describe_harvest_source(&defining, &host_prev),
+                    &describe_harvest_source(&req.defining, &req.host),
+                ));
+            }
+            // Same shape (or local): idempotent, first wins.
             continue;
         }
-        let tag = resolver.harvest_tag(&req.importer, &req.defining, &req.host, &req.name)?;
+        if req.top_level {
+            harvest_sources.insert(key.clone(), (req.defining.clone(), req.host.clone()));
+        }
         resolver.harvested.insert(key, tag);
     }
     for (unit, names) in raw_bare {
@@ -1509,8 +1625,10 @@ impl TypeSnapshot {
 
     /// Single owner for host-type harvest validation: ownership only,
     /// never caller-scope `resolve_tag`. Returns the owned tag when
-    /// `module` owns `name`, `None` otherwise (builtins included: they
-    /// are global, not harvestable from arbitrary modules).
+    /// `module` owns `name`, `None` otherwise. STD seeds builtin
+    /// descriptors, so bare `PIPE` harvests validate and then resolve
+    /// to the builtin tag (never the `Custom` descriptor) via the
+    /// bypass guards; qualified `S::PIPE` still fails at use.
     pub(super) fn host_harvest_tag(&self, module: &str, name: &str) -> Option<TypeTag> {
         self.qualified_host_tag(&qualify(module, name))
     }
@@ -1533,13 +1651,22 @@ impl<P: ProcessManager> ExecState<P> {
     /// Impure wrapper around the pure snapshot query: derives
     /// targets from import state, then delegates to
     /// `TypeSnapshot::resolve_tag_with_targets` so LSP and runtime
-    /// share one owner.
+    /// share one owner. Bare file harvests gate on execution order:
+    /// only harvests whose `IMPORT` has run (unit-top raws plus live
+    /// scope frames) resolve, so a use before its import fails closed
+    /// exactly like the static walk's lexical base.
     pub fn resolve_tag(&self, name: &str) -> DiagnosticResult<TypeTag> {
         let unit = super::import::active_unit_key(self);
         let alias_targets = super::import::unit_alias_targets(self, &unit);
         let exports = Self::module_type_exports(self);
-        self.type_env
-            .resolve_tag_with_targets(&unit, &alias_targets, &exports, name)
+        let visible = super::import::harvest_visible_for_unit(self, &unit);
+        self.type_env.resolve_tag_with_targets_visible(
+            &unit,
+            &alias_targets,
+            &exports,
+            name,
+            Some(&visible),
+        )
     }
 
     /// Unit-scoped resolution for checkers holding only `&ExecState`.
@@ -1565,17 +1692,50 @@ impl<P: ProcessManager> ExecState<P> {
     }
 
     pub fn alias_target_for_unit(&self, unit: &str, name: &str) -> Option<String> {
-        // Only visible aliases introspect: file-private aliases from
-        // other units stay invisible by construction.
-        if !self
+        // Qualified `ALIAS::TYPE` reads resolve from the unit-top map
+        // directly (never listed in TYPES(), but introspectable where
+        // `LET` succeeds): check live scope frames first, then raws.
+        if name.contains(MODULE_SEPARATOR) {
+            let live_floor = super::import::call_frame_targets_and_floor(self, unit).1;
+            let lookup = super::state::HarvestKey(name.to_string());
+            for frame in self.scope_harvest_frames.iter().rev() {
+                if frame.unit == unit
+                    && frame.depth >= live_floor
+                    && let Some(entry) = frame.entries.get(&lookup)
+                {
+                    return Some(entry.raw.0.clone());
+                }
+            }
+            return self.type_env.raw_alias_target_for_unit(unit, name);
+        }
+        // Bare names introspect when visible: local aliases plus live
+        // harvests (unit-top or scope at/above the call floor).
+        // Unimported, unwound, or hidden caller frames stay invisible.
+        if self
             .type_env
             .alias_names_for_unit(unit)
             .iter()
             .any(|n| n == name)
+            && let Some(target) = self.type_env.raw_alias_target_for_unit(unit, name)
         {
-            return None;
+            return Some(target);
         }
-        self.type_env.raw_alias_target_for_unit(unit, name)
+        if super::import::harvest_visible_for_unit(self, unit).contains(name) {
+            if let Some(target) = self.type_env.raw_alias_target_for_unit(unit, name) {
+                return Some(target);
+            }
+            let live_floor = super::import::call_frame_targets_and_floor(self, unit).1;
+            let lookup = super::state::HarvestKey(name.to_string());
+            for frame in self.scope_harvest_frames.iter().rev() {
+                if frame.unit == unit
+                    && frame.depth >= live_floor
+                    && let Some(entry) = frame.entries.get(&lookup)
+                {
+                    return Some(entry.raw.0.clone());
+                }
+            }
+        }
+        None
     }
 
     pub fn resolve_tag_with_targets(
@@ -1587,6 +1747,28 @@ impl<P: ProcessManager> ExecState<P> {
     ) -> DiagnosticResult<TypeTag> {
         self.type_env
             .resolve_tag_with_targets(unit, alias_targets, exports, name)
+    }
+
+    /// Order-sensitive target-explicit resolution: `harvest_visible`
+    /// names the bare file-harvest names visible at this position
+    /// (`None` keeps every harvest visible). The static top-level
+    /// walk passes its accumulated walk-order set; every other path
+    /// keeps the unrestricted query above.
+    pub fn resolve_tag_with_targets_visible(
+        &self,
+        unit: &str,
+        alias_targets: &AliasTargets,
+        exports: &HashMap<String, Vec<String>>,
+        name: &str,
+        harvest_visible: Option<&HashSet<String>>,
+    ) -> DiagnosticResult<TypeTag> {
+        self.type_env.resolve_tag_with_targets_visible(
+            unit,
+            alias_targets,
+            exports,
+            name,
+            harvest_visible,
+        )
     }
 
     pub(super) fn register_alias_for_unit(&mut self, unit: &str, name: String, target: String) {

@@ -44,7 +44,8 @@ pub use command::{
     Stream,
 };
 pub use commands::{
-    all_metadata, all_structural_metadata, is_bare_module_parts, lower_command, visible_step_number,
+    all_metadata, all_structural_metadata, is_bare_module_parts, is_bare_type_harvest_parts,
+    lower_command, visible_step_number,
 };
 pub use constants::*;
 pub use error::{ParseError, ParseErrorKind, ParseResult, SpanContext};

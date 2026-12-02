@@ -228,6 +228,19 @@ pub struct ExecState<P: ProcessManager> {
     /// map (the child manages its own scopes). Function bodies keep
     /// using [`ExecState::call_alias_frames`], checked first.
     pub(super) scope_alias_frames: Vec<ScopeAliasFrame>,
+    /// Block-scoped bare harvests, innermost last: the same scope
+    /// shape as [`ExecState::scope_alias_frames`] but carrying
+    /// harvested bare `TYPE` name-to-target spellings (no alias:
+    /// bare names need none). An `IMPORT [TYPE T FROM ...]` executed
+    /// inside a block records here instead of the unit-top raw map,
+    /// so the harvest unwinds with its block exactly like alias
+    /// imports do. `pop_scope` reaps entries deeper than the surviving
+    /// stack; `fork` flattens live spellings into the child's
+    /// unit-top raws.
+    /// Single owner for the harvest scope-frame shape; the record
+    /// routing lives with `record_executed_alias_full` so the two
+    /// can never disagree on scope versus unit-top.
+    pub(super) scope_harvest_frames: Vec<ScopeHarvestFrame>,
     /// Active function-call import frames: one entry per live
     /// [`call_func_value`](super::handlers::call_func_value) invocation,
     /// holding that invocation's own local imports. The innermost frame
@@ -254,6 +267,14 @@ pub struct ExecState<P: ProcessManager> {
     /// to defining file key. Harvests persist through this map past
     /// init pops, never through scope frames.
     pub(super) harvest_map: HashMap<(String, String), String>,
+    /// Executed unit-top bare-harvest shapes: (importer unit, harvest
+    /// key) to the resolved tag in the defining file's namespace.
+    /// Raw spellings live in `type_env.raw_aliases`; this map holds
+    /// the shape alongside so same-spelling/different-shape harvests
+    /// (`LIST<INNER>` with private incompatible `INNER`s) collide
+    /// instead of passing as idempotent. Single owner is the harvest
+    /// record path; `fork` flattens live scope shapes here.
+    pub(super) unit_top_harvest_shapes: HashMap<(String, HarvestKey), TypeTag>,
     /// Parse-time module table (#115): imported files parse with the same
     /// table as the entry script.
     pub(super) module_table: oxdock_parser::ModuleTable,
@@ -297,12 +318,51 @@ pub(super) struct ScopeSnapshot {
 /// One live block's imports: the scope-stack depth at creation plus
 /// the importing unit's alias targets. Single owner for the
 /// scope-frame shape; `record_executed_alias` writes it,
-/// `unit_alias_targets` merges it, `pop_scope` reaps it.
+/// `unit_alias_frames` merges it, `pop_scope` reaps it.
 #[derive(Clone, Default)]
 pub(super) struct ScopeAliasFrame {
     pub(super) depth: usize,
     pub(super) unit: String,
     pub(super) targets: super::native::AliasTargets,
+}
+
+/// Bare-harvest key: the importer-local name a harvested `TYPE`
+/// is visible under. Bare `NAME` for `IMPORT [TYPE T FROM ...]`,
+/// `ALIAS::NAME` for the `AS ALIAS` form. Never a raw target
+/// spelling: keys name the binding, targets name the source.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, Default)]
+pub(super) struct HarvestKey(pub(super) String);
+
+/// Unresolved harvest target spelling: the canonical source text
+/// (`LIST<INNER>`, `MOD::T`) as collected from the defining file.
+/// Never resolved: resolution lives in `HarvestEntry::shape` and
+/// `TypeRegistry`, so same-spelling/different-shape private types
+/// still collide.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RawTarget(pub(super) String);
+
+/// One executed bare harvest: its source spelling plus the shape
+/// resolved in the defining file's namespace (`None` for builtins
+/// and lazy-path unknowns, which fall back to raw comparison).
+/// Single entry keeps spelling and shape in lockstep, so forks and
+/// collision checks cannot skew them.
+#[derive(Clone, Debug)]
+pub(super) struct HarvestEntry {
+    pub(super) raw: RawTarget,
+    pub(super) shape: Option<TypeTag>,
+}
+
+/// One live block's bare-harvest names: the scope-stack depth at
+/// creation plus the importing unit's harvested bare `TYPE`
+/// entries. Same lifecycle as [`ScopeAliasFrame`] (written by the
+/// harvest record path, merged by harvest visibility, reaped by
+/// `pop_scope`, flattened into the child's unit-top raws by
+/// `fork`), but keyed bare: harvests need no alias.
+#[derive(Clone, Default)]
+pub(super) struct ScopeHarvestFrame {
+    pub(super) depth: usize,
+    pub(super) unit: String,
+    pub(super) entries: HashMap<HarvestKey, HarvestEntry>,
 }
 
 /// One live function call's imports: the importing unit, the
@@ -980,6 +1040,41 @@ impl<P: ProcessManager> ExecState<P> {
                     .extend(targets.iter().cloned());
             }
         }
+        // Scoped harvests flatten per callee visibility: only frames
+        // at or above the live call floor for their unit survive,
+        // so hidden caller block-local harvests never leak into
+        // async children spawned inside callees.
+        let mut type_env = self.type_env.clone();
+        let mut unit_top_harvest_shapes = self.unit_top_harvest_shapes.clone();
+        for frame in &self.scope_harvest_frames {
+            let mut live_floor = 0;
+            for call in self.call_alias_frames.iter().rev() {
+                if call.unit == frame.unit && call.depth <= self.scope_stack.len() {
+                    live_floor = call.depth;
+                    break;
+                }
+            }
+            if frame.depth < live_floor {
+                continue;
+            }
+            let raws = type_env.raw_aliases.entry(frame.unit.clone()).or_default();
+            for (key, entry) in &frame.entries {
+                raws.entry(key.0.clone())
+                    .or_insert_with(|| entry.raw.0.clone());
+            }
+            // Flatten live scope shapes into the child's unit-top
+            // shape table alongside the raw spellings above, so
+            // same-spelling/different-shape checks survive `fork`.
+            // First-wins like raws: the child observes what the
+            // parent saw at spawn.
+            for (key, entry) in frame.entries.iter() {
+                if let Some(tag) = entry.shape.clone() {
+                    unit_top_harvest_shapes
+                        .entry((frame.unit.clone(), key.clone()))
+                        .or_insert(tag);
+                }
+            }
+        }
         Self {
             fs: self.fs.clone_box(),
             cargo_scratch: self.cargo_scratch.clone(),
@@ -1018,11 +1113,13 @@ impl<P: ProcessManager> ExecState<P> {
             executed_alias_targets,
             call_alias_frames: self.call_alias_frames.clone(),
             scope_alias_frames: Vec::new(),
+            scope_harvest_frames: Vec::new(),
             init_scope_depths: Vec::new(),
             func_floors: self.func_floors.clone(),
             harvest_map: self.harvest_map.clone(),
+            unit_top_harvest_shapes,
             module_table: self.module_table.clone(),
-            type_env: self.type_env.clone(),
+            type_env,
             module_states: self.module_states.clone(),
             call_depth: self.call_depth,
             init_inherit_stack: self.init_inherit_stack.clone(),
@@ -1169,6 +1266,7 @@ impl<P: ProcessManager> ExecState<P> {
         self.pop_var_scope();
         let depth = self.scope_stack.len();
         self.scope_alias_frames.retain(|frame| frame.depth <= depth);
+        self.scope_harvest_frames.retain(|frame| frame.depth <= depth);
         Ok(())
     }
     pub(super) fn declare_var(

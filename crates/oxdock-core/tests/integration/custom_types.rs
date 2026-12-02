@@ -187,7 +187,7 @@ fn private_alias_never_leaks_into_importer_types() {
         "private alias must not leak via TYPES(): got {listed}"
     );
     assert!(
-        listed.contains("PUBLIC_T") || !listed.contains("PUBLIC_T"),
+        !listed.contains("PUBLIC_T") && !listed.contains("L::PUBLIC_T"),
         "importer-local TYPES() stays scoped (PUBLIC_T needs L:: prefix): got {listed}"
     );
     // Direct use of the private name fails closed naming only visible names.
@@ -1609,4 +1609,348 @@ fn bare_module_marker_is_block_scoped_for_types() {
         rendered.contains("unknown function") || rendered.contains("unknown type"),
         "unwound block import fails closed (func and type unwind together): {rendered}"
     );
+}
+
+/// Lexical order for bare `TYPE` harvests: the harvest opens its
+/// name for the rest of the unit only. A use before the `IMPORT`
+/// fails closed statically, exactly like runtime execution order
+/// (which records on execution); the ordered form passes in both
+/// layers. Locals stay order-free (forward references are
+/// unit-wide); only harvested names gate on position.
+#[test]
+fn bare_type_use_before_import_fails_lexically() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE BAR = MAP<x: STRING>
+            EXPORT [TYPE BAR]
+        "#},
+    );
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                LET $t: BAR = {x: "a"}
+                IMPORT [TYPE BAR FROM "lib.oxfile"]
+            "#},
+        )
+        .expect_err("use before bare harvest must fail");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("unknown type") && rendered.contains("BAR"),
+        "use-before-harvest fails closed naming the type: {rendered}"
+    );
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT [TYPE BAR FROM "lib.oxfile"]
+                LET $t: BAR = {x: "a"}
+                ASSERT_EQ $t.x "a"
+            "#},
+        )
+        .expect("ordered bare harvest passes");
+}
+
+/// Block pop parity for bare harvests: an `IMPORT [TYPE ...]`
+/// inside a block opens the name for the rest of that block only.
+/// Past the closing brace the static walk has unwound its frame;
+/// the runtime unwinds its scope frame on the same `pop_scope`
+/// that reaps alias imports, so both layers fail closed.
+#[test]
+fn bare_type_harvest_is_block_scoped() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE BAR = MAP<x: STRING>
+            EXPORT [TYPE BAR]
+        "#},
+    );
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                LET $go: BOOL = true
+                IF $go {
+                    IMPORT [TYPE BAR FROM "lib.oxfile"]
+                    LET $t: BAR = {x: "a"}
+                    ASSERT_EQ $t.x "a"
+                }
+            "#},
+        )
+        .expect("block harvest opens bare BAR inside");
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                LET $go: BOOL = true
+                IF $go {
+                    IMPORT [TYPE BAR FROM "lib.oxfile"]
+                }
+                LET $t: BAR = {x: "a"}
+            "#},
+        )
+        .expect_err("block harvest must not leak past its block");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("unknown type") && rendered.contains("BAR"),
+        "unwound bare BAR fails closed: {rendered}"
+    );
+}
+
+/// Function-local bare harvests isolate like function-local alias
+/// imports: the harvesting body resolves its name, the unit top
+/// level does not, and a sibling body using only the unit's
+/// top-level harvests is unaffected. The runtime records the
+/// harvest into its call-scope frame (unwound on return) while the
+/// static walk accumulates it into the body's own env frame, so
+/// neither leaks past the call.
+#[test]
+fn function_local_bare_harvest_isolates() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE BAR = MAP<x: STRING>
+            EXPORT [TYPE BAR]
+        "#},
+    );
+    write_lib(
+        &root,
+        "other.oxfile",
+        indoc! {r#"
+            TYPE BAZ = MAP<y: STRING>
+            EXPORT [TYPE BAZ]
+        "#},
+    );
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT [TYPE BAZ FROM "other.oxfile"]
+                FUNC USE_IT(): STRING {
+                    IMPORT [TYPE BAR FROM "lib.oxfile"]
+                    LET $t: BAR = {x: "a"}
+                    RETURN $t.x
+                }
+                FUNC USE_TOP(): STRING {
+                    LET $u: BAZ = {y: "b"}
+                    RETURN $u.y
+                }
+                LET $a: STRING = USE_IT()
+                LET $b: STRING = USE_TOP()
+                ASSERT_EQ $a "a"
+                ASSERT_EQ $b "b"
+            "#},
+        )
+        .expect("function-local harvest resolves in its own body");
+    // The unit top level never sees the function-local harvest, in
+    // either layer: the walk's top env never visits the body import,
+    // and the runtime reaps the call-scope frame on return.
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                FUNC USE_IT(): STRING {
+                    IMPORT [TYPE BAR FROM "lib.oxfile"]
+                    LET $t: BAR = {x: "a"}
+                    RETURN $t.x
+                }
+                LET $a: STRING = USE_IT()
+                LET $t: BAR = {x: "late"}
+            "#},
+        )
+        .expect_err("function-local harvest must not leak to top level");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("unknown type") && rendered.contains("BAR"),
+        "leaked function-local harvest fails closed: {rendered}"
+    );
+    // A sibling body never sees another function's local harvest:
+    // bodies seed from top-level harvests only.
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                FUNC USE_IT(): STRING {
+                    IMPORT [TYPE BAR FROM "lib.oxfile"]
+                    LET $t: BAR = {x: "a"}
+                    RETURN $t.x
+                }
+                FUNC SNEAK(): STRING {
+                    LET $t: BAR = {x: "sneak"}
+                    RETURN $t.x
+                }
+                LET $a: STRING = USE_IT()
+                LET $b: STRING = SNEAK()
+            "#},
+        )
+        .expect_err("sibling body must not see another function harvest");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("unknown type") && rendered.contains("BAR"),
+        "sibling harvest leak fails closed: {rendered}"
+    );
+}
+
+/// Host harvests never shadow builtins through aliases either: a
+/// `TYPE FOO = LIST<PIPE>` in a file that harvests `PIPE` resolves
+/// the element to the builtin tag, exactly like a bare `PIPE` use.
+/// The on-demand build path (which write-time filtering cannot
+/// reach) falls through to the builtin branch instead of serving
+/// STD's `Custom` descriptor, so both spellings agree; a mismatch
+/// would fail the pipe round-trip below.
+#[test]
+fn host_harvest_never_shadows_builtin_through_alias() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            IMPORT [TYPE PIPE FROM "STD"]
+            TYPE FOO = LIST<PIPE>
+            EXPORT [TYPE FOO]
+        "#},
+    );
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD, [TYPE PIPE FROM STD]]
+                IMPORT ["lib.oxfile" AS L]
+                LET $p: PIPE
+                LET $fs: L::FOO = [$p]
+                LET $r: PIPE = $fs.0
+                WITH_IO [stdout=$r] ECHO hello
+                WITH_IO [stdin=$r] READ_LINE $line
+                ASSERT_EQ $line "hello"
+            "#},
+        )
+        .expect("builtin harvest resolves to the builtin tag everywhere");
+}
+
+/// Lexical order for host bare harvests without a marker: the
+/// explicit `IMPORT [TYPE TAG FROM "TEST"]` opens `TAG` from its
+/// own position on, even with no `IMPORT [TEST]` marker in scope.
+/// A use before the line fails closed; the ordered form passes.
+/// (With a marker present, the marker path already opens the name
+/// globally, so this test omits it to isolate the harvest gate.
+/// Signatures carry the probe: calling `MAKE_TAG` with no marker
+/// would fail on the unimported function before reaching the type.)
+#[test]
+fn host_bare_harvest_is_lexical_without_marker() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let err = run_with_tag_hosts(
+        &root,
+        indoc! {r#"
+            IMPORT [STD]
+            FUNC NEEDS_IT($t: TAG): STRING {
+                RETURN "x"
+            }
+            IMPORT [TYPE TAG FROM "TEST"]
+        "#},
+    )
+    .expect_err("use before host harvest must fail");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("unknown type") && rendered.contains("TAG"),
+        "use-before-harvest fails closed naming the type: {rendered}"
+    );
+    run_with_tag_hosts(
+        &root,
+        indoc! {r#"
+            IMPORT [STD]
+            IMPORT [TYPE TAG FROM "TEST"]
+            FUNC NEEDS_IT($t: TAG): STRING {
+                RETURN "x"
+            }
+        "#},
+    )
+    .expect("ordered host harvest passes without marker");
+}
+
+/// Same raw spelling with different private shapes collides: both
+/// files spell `WRAP` as `LIST<INNER>`, so the raw targets match
+/// byte-for-byte, but each `INNER` is file-private with an
+/// incompatible shape. Raw-only dedupe would call the second
+/// import idempotent and silently pick the first shape; the
+/// defining-namespace shape table (`tags_equal` on the resolved
+/// `LIST<INNER>`) must fail closed naming both files. The
+/// same-shape twin (identical `INNER`) stays idempotent.
+#[test]
+fn same_raw_different_private_shape_harvest_collides() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "d.oxfile",
+        indoc! {r#"
+            TYPE INNER = MAP<x: STRING>
+            TYPE WRAP = LIST<INNER>
+            EXPORT [TYPE WRAP]
+        "#},
+    );
+    write_lib(
+        &root,
+        "e.oxfile",
+        indoc! {r#"
+            TYPE INNER = MAP<y: STRING>
+            TYPE WRAP = LIST<INNER>
+            EXPORT [TYPE WRAP]
+        "#},
+    );
+    write_lib(
+        &root,
+        "f.oxfile",
+        indoc! {r#"
+            TYPE INNER = MAP<x: STRING>
+            TYPE WRAP = LIST<INNER>
+            EXPORT [TYPE WRAP]
+        "#},
+    );
+    // Same spelling, different private shapes: must collide.
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT [TYPE WRAP FROM "d.oxfile"]
+                IMPORT [TYPE WRAP FROM "e.oxfile"]
+                ECHO "ok"
+            "#},
+        )
+        .expect_err("same-raw different-shape harvest must collide");
+    assert!(
+        err.to_string().contains("collides"),
+        "shape collision names the conflict: {err}"
+    );
+    // Same spelling, same shape from a different file: idempotent.
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT [TYPE WRAP FROM "d.oxfile"]
+                IMPORT [TYPE WRAP FROM "f.oxfile"]
+                ECHO "ok"
+            "#},
+        )
+        .expect("same-shape re-harvest from another file stays idempotent");
 }

@@ -1306,6 +1306,16 @@ pub fn is_bare_module_parts(
     alias.is_none() && func_names.is_empty() && type_names.is_empty()
 }
 
+/// Parts-level owner for unaliased `TYPE` harvests (`IMPORT [TYPE T
+/// FROM ...]`, mixed func+type harvests included): true when the
+/// harvest binds bare names into the importing unit. The static
+/// harvest scan and the walk's lexical accumulation both run here
+/// instead of restating the shape, so collection and visibility
+/// cannot disagree on what counts.
+pub fn is_bare_type_harvest_parts(alias: Option<&str>, type_names: &[String]) -> bool {
+    alias.is_none() && !type_names.is_empty()
+}
+
 /// User-visible step number for `steps[idx]`: bare module markers
 /// (`IMPORT [MOD]` directives) never count, so diagnostics name the
 /// script position the user sees. Single owner so runtime and static

@@ -11,18 +11,21 @@
 //! the same file under the same alias in the same frame loads once
 //! (diamond-safe).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::diagnostics as import_diag;
 use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{GuardedPath, WorkspaceFs};
 use oxdock_parser::{
     ExportKind, Exports, KEYWORD_BREAK, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_FUNC,
-    KEYWORD_TYPE, MODULE_SEPARATOR, ModuleTable, Step, StepKind, Value, qualify,
+    KEYWORD_TYPE, MODULE_SEPARATOR, ModuleTable, Step, StepKind, TypeTag, Value, qualify,
 };
 use oxdock_process::ProcessManager;
 
-use super::state::{ExecState, RawFuncDef, ScopeAliasFrame};
+use super::state::{
+    ExecState, HarvestEntry, HarvestKey, RawFuncDef, RawTarget, ScopeAliasFrame,
+    ScopeHarvestFrame,
+};
 use super::steps::{Flow, StepCtx, execute_steps};
 
 /// Import-only read exemption (#310.1): the entry tree stays readable
@@ -121,18 +124,26 @@ fn dry_run_walk(
     cache: &mut HashMap<String, Vec<Step>>,
     out: &mut Vec<DryRunStep>,
 ) -> DiagnosticResult<()> {
+    let mut pending_enter: usize = 0;
     for step in steps {
         // Bare module markers are directives, never file imports: no
         // listing entry, no file load. Single owner
-        // (`bare_module_marker`) decides what counts.
-        if let Some(module) = step.kind.bare_module_marker()
-            && table.modules.contains_key(module)
-        {
+        // (`bare_module_marker`) decides what counts. Opaque markers
+        // (unknown hosts for custom tables) skip the same way, never
+        // falling through to a filesystem load. Scope enters ride
+        // forward to the next emitted step so guarded blocks starting
+        // with a marker stay balanced.
+        if step.kind.bare_module_marker().is_some() {
+            pending_enter += step.scope_enter;
+            pending_enter = pending_enter.saturating_sub(step.scope_exit);
             continue;
         }
+        let mut emitted = step.clone();
+        emitted.scope_enter += pending_enter;
+        pending_enter = 0;
         out.push(DryRunStep {
             file: file.to_string(),
-            step: step.clone(),
+            step: emitted,
         });
         if let StepKind::ImportFile { path, .. } = &step.kind {
             let (key, body, nested_dir) = dry_run_load(fs, dir, path, table, stack, cache)?;
@@ -321,10 +332,8 @@ fn dry_run_walk_top_imports(
 ) -> DiagnosticResult<()> {
     for step in steps {
         // Markers are directives: no listing entry. Single owner
-        // (`bare_module_marker`) decides.
-        if let Some(module) = step.kind.bare_module_marker()
-            && table.modules.contains_key(module)
-        {
+        // (`bare_module_marker`) decides; opaque markers skip too.
+        if step.kind.bare_module_marker().is_some() {
             continue;
         }
         match &step.kind {
@@ -338,10 +347,8 @@ fn dry_run_walk_top_imports(
         }
     }
     for step in steps {
-        // Markers record no file. Single owner decides.
-        if let Some(module) = step.kind.bare_module_marker()
-            && table.modules.contains_key(module)
-        {
+        // Markers record no file. Single owner decides; opaque skip too.
+        if step.kind.bare_module_marker().is_some() {
             continue;
         }
         if let StepKind::ImportFile { path, .. } = &step.kind {
@@ -490,11 +497,12 @@ pub(crate) fn import_funcs<P: ProcessManager>(
 ) -> DiagnosticResult<()> {
     // Bare module marker: records `MOD -> host MOD` under the importing
     // unit so host-type resolution gates on scope. Single owner
-    // (`is_bare_module_parts`) decides what counts.
-    if oxdock_parser::is_bare_module_parts(path, alias, func_names, type_names)
-        && cx.state.module_table.modules.contains_key(path)
-    {
-        record_executed_alias_full(cx.state, path, None, Some(path.to_string()), None);
+    // (`is_bare_module_parts`) decides what counts. Opaque markers
+    // (unknown hosts for custom tables) are no-ops, never file loads.
+    if oxdock_parser::is_bare_module_parts(path, alias, func_names, type_names) {
+        if cx.state.module_table.modules.contains_key(path) {
+            record_executed_alias_full(cx.state, path, None, Some(path.to_string()), None);
+        }
         return Ok(());
     }
     // Host plugin types use the same `IMPORT [TYPE X FROM MOD]` syntax as
@@ -532,10 +540,35 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                     Some(path.to_string()),
                     Some(type_names.to_vec()),
                 );
+            } else {
+                // Bare harvests persist per name with a qualified
+                // spelling target (`MOD::T`): the harvest documents
+                // the dependency and opens exactly the named bare
+                // types in execution order, mirroring file harvests.
+                // Builtins persist nothing: a bare `PIPE` is the
+                // builtin tag everywhere, never STD's `Custom`
+                // descriptor, so recording would only shadow it.
+                // The marker path (`IMPORT [MOD]`) still resolves
+                // every module type globally; this record only gates
+                // the harvested names lexically.
+                let importer = active_unit_key(cx.state);
+                for name in type_names {
+                    if TypeTag::builtin(name).is_some() {
+                        continue;
+                    }
+                    let target = qualify(path, name);
+                    let import = HarvestImport {
+                        importer_unit: &importer,
+                        name,
+                        target: &target,
+                        alias: None,
+                        path,
+                        defining: None,
+                        host: Some(path),
+                    };
+                    insert_imported_type_for_unit(cx.state, &import)?;
+                }
             }
-            // Bare harvests validate only; visibility still needs
-            // IMPORT [MOD]. Recording the host would open every
-            // unharvested type as bare, so record nothing here.
             return Ok(());
         }
     }
@@ -561,6 +594,13 @@ pub(crate) fn import_funcs<P: ProcessManager>(
     let outcome: DiagnosticResult<()> = (|| {
         let aliases = super::typing::collect_type_aliases(&steps, &cx.state.type_env)?;
         cx.state.set_raw_aliases_for_unit(&key, aliases.clone());
+        // The harvested file's own TYPE harvests satisfy its own
+        // signatures and bodies: persist them under the defining
+        // file exactly like the full-import path does, so harvested
+        // `FUNC`s resolve their file's declared dependencies no
+        // matter which import form loaded the file. Single owner
+        // (`resolve_own_type_harvests`) shared with `import_file`.
+        resolve_own_type_harvests(cx, &steps, &resolved)?;
         // Proven once, trusted thereafter: files the static closure
         // pass validated (full nested-import knowledge, same cached
         // body) skip the single-file re-proof, which would only
@@ -577,6 +617,42 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                 .map_err(|e| import_diag::import_failed_validation(path, e))?
         {
             return Err(import_diag::import_stateful_harvest(path, &offender));
+        }
+        // Nested imports run before signature resolution with the
+        // harvested file on the context stack, so unit attribution
+        // matches the static pass and `unit_alias_targets(&key)` is
+        // populated when `resolve_script_params` runs. Harvested
+        // FUNCs referencing host/file types via nested imports
+        // resolve instead of failing unknown.
+        cx.state.module_stack.push(Some(key.clone()));
+        let mut nested_cause: Option<oxdock_diagnostics::Diagnostic> = None;
+        for step in &steps {
+            match &step.kind {
+                StepKind::ImportFile { path, alias } => {
+                    if let Err(e) = import_file(cx, path, alias) {
+                        nested_cause = Some(e);
+                        break;
+                    }
+                }
+                StepKind::ImportFuncs {
+                    path,
+                    alias,
+                    func_names,
+                    type_names: nested_types,
+                } => {
+                    if let Err(e) =
+                        import_funcs(cx, path, alias.as_deref(), func_names, nested_types)
+                    {
+                        nested_cause = Some(e);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let _ = cx.state.module_stack.pop();
+        if let Some(e) = nested_cause {
+            return Err(e);
         }
         for name in func_names {
             // Harvest validity lives in `gate_harvested_name` (single
@@ -663,48 +739,17 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                 let Some(target) = file_aliases.get(name) else {
                     return Err(import_diag::import_unknown_type(path, name, None));
                 };
-                insert_imported_type_for_unit(
-                    cx.state,
-                    &importer_unit,
+                let import = HarvestImport {
+                    importer_unit: &importer_unit,
                     name,
                     target,
                     alias,
                     path,
-                )?;
+                    defining: Some(&key),
+                    host: None,
+                };
+                insert_imported_type_for_unit(cx.state, &import)?;
             }
-        }
-        // Nested imports run per their own form with the harvested
-        // file on the context stack, so unit attribution matches the
-        // static pass.
-        cx.state.module_stack.push(Some(key.clone()));
-        let mut nested_cause: Option<oxdock_diagnostics::Diagnostic> = None;
-        for step in &steps {
-            match &step.kind {
-                StepKind::ImportFile { path, alias } => {
-                    if let Err(e) = import_file(cx, path, alias) {
-                        nested_cause = Some(e);
-                        break;
-                    }
-                }
-                StepKind::ImportFuncs {
-                    path,
-                    alias,
-                    func_names,
-                    type_names: nested_types,
-                } => {
-                    if let Err(e) =
-                        import_funcs(cx, path, alias.as_deref(), func_names, nested_types)
-                    {
-                        nested_cause = Some(e);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let _ = cx.state.module_stack.pop();
-        if let Some(e) = nested_cause {
-            return Err(e);
         }
         // Jail setup for harvested FUNCs (#322): the file body never
         // ran on this path, so a module top-level `WORKSPACE` or
@@ -741,31 +786,316 @@ pub(crate) fn import_funcs<P: ProcessManager>(
 /// mirroring func views, so no file ever leaks bare names into its
 /// importer. Same target re-imports are idempotent, differing targets
 /// fail naming both files.
-pub(crate) fn insert_imported_type_for_unit<P: ProcessManager>(
-    state: &mut ExecState<P>,
-    importer_unit: &str,
-    name: &str,
-    target: &str,
-    alias: Option<&str>,
-    path: &str,
+/// Collision-checked unit-top persistence for one harvested or
+/// exported type: same target re-imports idempotently, differing
+/// targets fail naming both files. Single owner for the unit-top
+/// write, so scoped routing and file-own persistence share it.
+/// Shape-aware: same raw spelling with different resolved shapes
+/// (`LIST<INNER>` with private incompatible `INNER`s) collides via
+/// the single shape owner (`tags_equal`), never passes as
+/// idempotent. `new_tag` is the resolved shape in the defining
+/// file's namespace (or host table); `None` when unavailable
+/// (builtin or lazy path) falls back to raw comparison.
+/// One bare-harvest write: everything the collision check and the
+/// unit-top persist need, bundled so the arity stays small. `key`
+/// is the importer-local binding (`NAME` or `ALIAS::NAME`);
+/// `target` the source spelling; `defining`/`host` locate the
+/// defining-namespace shape; `path`/`name` render collisions.
+pub(crate) struct HarvestRecord<'a> {
+    pub(crate) importer_unit: &'a str,
+    pub(crate) key: &'a str,
+    pub(crate) target: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) path: &'a str,
+    pub(crate) defining: Option<&'a str>,
+    pub(crate) host: Option<&'a str>,
+}
+
+/// One bare-harvest import before key resolution: `alias` still
+/// unresolved (`None` for bare, `Some` for `AS ALIAS`). Lowers to
+/// [`HarvestRecord`] via [`HarvestImport::record`].
+pub(crate) struct HarvestImport<'a> {
+    pub(crate) importer_unit: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) target: &'a str,
+    pub(crate) alias: Option<&'a str>,
+    pub(crate) path: &'a str,
+    pub(crate) defining: Option<&'a str>,
+    pub(crate) host: Option<&'a str>,
+}
+
+impl<'a> HarvestImport<'a> {
+    pub(crate) fn record(&self, key: &'a str) -> HarvestRecord<'a> {
+        HarvestRecord {
+            importer_unit: self.importer_unit,
+            key,
+            target: self.target,
+            name: self.name,
+            path: self.path,
+            defining: self.defining,
+            host: self.host,
+        }
+    }
+}
+
+fn harvest_shape_collision<P: ProcessManager>(
+    state: &ExecState<P>,
+    record: &HarvestRecord<'_>,
+    existing_raw: &str,
+    new_tag: Option<&TypeTag>,
 ) -> DiagnosticResult<()> {
-    let key = match alias {
-        Some(alias) => qualify(alias, name),
-        None => name.to_string(),
-    };
-    let existing = state
-        .type_env
-        .raw_alias_target_for_unit(importer_unit, &key);
-    if let Some(existing) = existing {
-        if existing != target {
+    let HarvestRecord {
+        importer_unit,
+        key,
+        target: new_raw,
+        name,
+        path,
+        ..
+    } = record;
+    if existing_raw == *new_raw {
+        // Same spelling: shapes decide. Different private shapes
+        // must collide; identical shapes (or unknown shapes) stay
+        // idempotent.
+        if let (Some(existing_tag), Some(new)) = (
+            state.unit_top_harvest_shapes.get(&(
+                importer_unit.to_string(),
+                HarvestKey(key.to_string()),
+            )),
+            new_tag,
+        ) {
+            if super::typing::tags_equal(existing_tag, new) {
+                return Ok(());
+            }
             return Err(import_diag::import_type_collision(
-                path, name, &existing, target,
+                path,
+                name,
+                existing_raw,
+                new_raw,
             ));
         }
-    } else {
-        state.register_alias_for_unit(importer_unit, key, target.to_string());
+        // No shape on file: same raw stays idempotent (best-effort
+        // fallback for builtins and lazy paths).
+        return Ok(());
+    }
+    // Different spellings: same shape stays idempotent via the
+    // single shape owner; unresolvable spellings fall back to the
+    // raw collision. Shapes come from the executed table first
+    // (defining-namespace resolution), never re-resolved in the
+    // importer where private names would misresolve.
+    if let (Some(existing_tag), Some(new)) = (
+        state.unit_top_harvest_shapes.get(&(
+            importer_unit.to_string(),
+            HarvestKey(key.to_string()),
+        )),
+        new_tag,
+    ) {
+        if super::typing::tags_equal(existing_tag, new) {
+            return Ok(());
+        }
+        return Err(import_diag::import_type_collision(
+            path, name, existing_raw, new_raw,
+        ));
+    }
+    if !(state
+        .resolve_tag_for_unit(importer_unit, existing_raw)
+        .ok()
+        .zip(state.resolve_tag_for_unit(importer_unit, new_raw).ok())
+        .is_some_and(|(a, b)| super::typing::tags_equal(&a, &b)))
+    {
+        return Err(import_diag::import_type_collision(
+            path, name, existing_raw, new_raw,
+        ));
     }
     Ok(())
+}
+
+/// Resolved harvest shape in the defining namespace: file harvests
+/// read `type_registry.units[defining][name]` (already resolved in
+/// the defining file's scope, so private `INNER`s compare
+/// correctly); host harvests read the host table. Builtins and
+/// unknown names yield `None` (callers fall back to raw). Single
+/// owner for defining-namespace shape fetches, so unit-top and
+/// scoped paths cannot drift.
+fn harvest_new_tag<P: ProcessManager>(
+    state: &ExecState<P>,
+    defining: Option<&str>,
+    host: Option<&str>,
+    name: &str,
+) -> Option<TypeTag> {
+    if TypeTag::builtin(name).is_some() {
+        return None;
+    }
+    if let Some(host) = host {
+        return state.type_env.host_module_tag(host, name);
+    }
+    if let Some(defining) = defining {
+        if let Some(tag) = state
+            .type_env
+            .type_registry
+            .units
+            .get(defining)
+            .and_then(|m| m.get(name))
+            .cloned()
+        {
+            return Some(tag);
+        }
+        // Lazy path (units not yet built): resolve in the defining
+        // unit's namespace via live targets; still defining-scoped,
+        // never the importer.
+        return state.resolve_tag_for_unit(defining, name).ok();
+    }
+    None
+}
+fn insert_imported_type_unit_top<P: ProcessManager>(
+    state: &mut ExecState<P>,
+    record: &HarvestRecord<'_>,
+) -> DiagnosticResult<()> {
+    let new_tag = harvest_new_tag(state, record.defining, record.host, record.name);
+    let existing = state
+        .type_env
+        .raw_alias_target_for_unit(record.importer_unit, record.key);
+    if let Some(existing) = existing {
+        harvest_shape_collision(state, record, &existing, new_tag.as_ref())?;
+        // First-wins shapes: keep the original tag so later
+        // same-shape re-imports stay idempotent.
+        if let Some(tag) = new_tag {
+            state
+                .unit_top_harvest_shapes
+                .entry((
+                    record.importer_unit.to_string(),
+                    HarvestKey(record.key.to_string()),
+                ))
+                .or_insert(tag);
+        }
+    } else {
+        state.register_alias_for_unit(
+            record.importer_unit,
+            record.key.to_string(),
+            record.target.to_string(),
+        );
+        if let Some(tag) = new_tag {
+            state.unit_top_harvest_shapes.insert(
+                (
+                    record.importer_unit.to_string(),
+                    HarvestKey(record.key.to_string()),
+                ),
+                tag,
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn insert_imported_type_for_unit<P: ProcessManager>(
+    state: &mut ExecState<P>,
+    import: &HarvestImport<'_>,
+) -> DiagnosticResult<()> {
+    let key = match import.alias {
+        Some(alias) => qualify(alias, import.name),
+        None => import.name.to_string(),
+    };
+    let new_tag = harvest_new_tag(state, import.defining, import.host, import.name);
+    // Scope routing mirrors `record_executed_alias_full` minus the
+    // call-frame layer: an import executed inside a block (or a
+    // function body) records into the innermost scope harvest frame
+    // for its unit and depth, unwinding on scope exit, while entry
+    // and module-init top levels persist in the unit-top raw map.
+    // Harvest visibility needs no callee floor: every live scope
+    // frame is an ancestor of the read, matching the static walk's
+    // block overlays, so one rule covers aliases and harvests alike
+    // on scope versus unit-top.
+    let depth = state.scope_stack.len();
+    if !state.scope_stack.is_empty() && !state.init_scope_depths.contains(&depth) {
+        if let Some(existing) = state
+            .type_env
+            .raw_alias_target_for_unit(import.importer_unit, &key)
+        {
+            harvest_shape_collision(
+                state,
+                &import.record(&key),
+                &existing,
+                new_tag.as_ref(),
+            )?;
+            return Ok(());
+        }
+        // Caller block frames below the live call floor stay hidden
+        // from this callee: only scan frames at or above the floor
+        // so a hidden caller harvest neither shadows nor collides.
+        // Same-shape spellings stay idempotent via the shared owner.
+        let live_floor = call_frame_targets_and_floor(state, import.importer_unit).1;
+        let lookup_key = HarvestKey(key.clone());
+        for frame in &state.scope_harvest_frames {
+            if frame.unit == import.importer_unit
+                && frame.depth >= live_floor
+                && let Some(existing) = frame.entries.get(&lookup_key)
+            {
+                let existing_raw = existing.raw.0.as_str();
+                match (&existing.shape, new_tag.as_ref()) {
+                    (Some(a), Some(b)) => {
+                        if !super::typing::tags_equal(a, b) {
+                            return Err(import_diag::import_type_collision(
+                                import.path,
+                                import.name,
+                                existing_raw,
+                                import.target,
+                            ));
+                        }
+                    }
+                    _ => {
+                        if existing_raw != import.target
+                            && !(state
+                                .resolve_tag_for_unit(import.importer_unit, existing_raw)
+                                .ok()
+                                .zip(
+                                    state
+                                        .resolve_tag_for_unit(import.importer_unit, import.target)
+                                        .ok(),
+                                )
+                                .is_some_and(|(a, b)| super::typing::tags_equal(&a, &b)))
+                        {
+                            return Err(import_diag::import_type_collision(
+                                import.path,
+                                import.name,
+                                existing_raw,
+                                import.target,
+                            ));
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
+        if let Some(frame) = state
+            .scope_harvest_frames
+            .iter_mut()
+            .rev()
+            .find(|frame| frame.depth == depth && frame.unit == import.importer_unit)
+        {
+            frame.entries.insert(
+                HarvestKey(key.clone()),
+                HarvestEntry {
+                    raw: RawTarget(import.target.to_string()),
+                    shape: new_tag,
+                },
+            );
+        } else {
+            let mut entries = HashMap::new();
+            entries.insert(
+                HarvestKey(key.clone()),
+                HarvestEntry {
+                    raw: RawTarget(import.target.to_string()),
+                    shape: new_tag,
+                },
+            );
+            state.scope_harvest_frames.push(ScopeHarvestFrame {
+                depth,
+                unit: import.importer_unit.to_string(),
+                entries,
+            });
+        }
+        return Ok(());
+    }
+    insert_imported_type_unit_top(state, &import.record(&key))
 }
 
 pub(crate) fn insert_imported_type<P: ProcessManager>(
@@ -774,9 +1104,20 @@ pub(crate) fn insert_imported_type<P: ProcessManager>(
     target: &str,
     alias: Option<&str>,
     path: &str,
+    defining: Option<&str>,
+    host: Option<&str>,
 ) -> DiagnosticResult<()> {
     let importer = active_unit_key(state);
-    insert_imported_type_for_unit(state, &importer, name, target, alias, path)
+    let import = HarvestImport {
+        importer_unit: &importer,
+        name,
+        target,
+        alias,
+        path,
+        defining,
+        host,
+    };
+    insert_imported_type_for_unit(state, &import)
 }
 /// Execute `IMPORT ["<path>" AS <ALIAS>]`: initialize the module on
 /// first import (executing its body once and draining its top-level
@@ -829,6 +1170,27 @@ fn resolve_own_type_harvests_inner<P: ProcessManager>(
         else {
             continue;
         };
+        // A file's own bare module markers (`IMPORT [MOD]`) are its
+        // permanent host deps too: record `MOD -> host MOD` unit-top
+        // for the defining file so harvested FUNCs resolve host types
+        // at call time. Opaque markers are no-ops. Single owner
+        // (`is_bare_module_parts`) for the shape.
+        if oxdock_parser::is_bare_module_parts(
+            harvest_path,
+            harvest_alias.as_deref(),
+            harvest_funcs,
+            harvest_types,
+        ) {
+            if cx.state.module_table.modules.contains_key(harvest_path) {
+                let targets = cx
+                    .state
+                    .executed_alias_targets
+                    .entry(owner_unit.to_string())
+                    .or_default();
+                push_alias_target(targets, harvest_path, None, Some(harvest_path.clone()), None);
+            }
+            continue;
+        }
         if harvest_types.is_empty() {
             continue;
         }
@@ -853,6 +1215,42 @@ fn resolve_own_type_harvests_inner<P: ProcessManager>(
                         None,
                     ));
                 }
+                // A file's own host harvests are its permanent
+                // dependencies too: aliased harvests record the alias
+                // unit-top for the defining file; bare (non-builtin)
+                // names persist unit-top so harvested FUNCs resolve at
+                // call time. Builtins persist nothing.
+                if let Some(alias) = harvest_alias {
+                    let targets = cx
+                        .state
+                        .executed_alias_targets
+                        .entry(owner_unit.to_string())
+                        .or_default();
+                    push_alias_target(
+                        targets,
+                        alias,
+                        None,
+                        Some(harvest_path.clone()),
+                        Some(harvest_types.clone()),
+                    );
+                    continue;
+                }
+                for name in harvest_types {
+                    if TypeTag::builtin(name).is_some() {
+                        continue;
+                    }
+                    let target = qualify(harvest_path, name);
+                    let record = HarvestRecord {
+                        importer_unit: owner_unit,
+                        key: name,
+                        target: &target,
+                        name,
+                        path: harvest_path,
+                        defining: None,
+                        host: Some(harvest_path),
+                    };
+                    insert_imported_type_unit_top(cx.state, &record)?;
+                }
                 continue;
             }
         }
@@ -873,14 +1271,29 @@ fn resolve_own_type_harvests_inner<P: ProcessManager>(
             let Some(target) = file_aliases.get(name) else {
                 return Err(import_diag::import_unknown_type(harvest_path, name, None));
             };
-            insert_imported_type_for_unit(
-                cx.state,
-                owner_unit,
-                name,
+            // A file's own harvests are its permanent dependencies:
+            // they persist unit-top for the defining file no matter
+            // which scope triggered the import, so later calls serve
+            // from them after the importer's blocks unwind. The
+            // importer's own harvests (in `import_funcs`) scope
+            // instead, unwinding with their block. Defining-namespace
+            // shapes ride alongside so same-spelling/different-shape
+            // private types collide.
+            let defining_key = harvested.resolved.display();
+            let key = match harvest_alias.as_deref() {
+                Some(alias) => qualify(alias, name),
+                None => name.to_string(),
+            };
+            let record = HarvestRecord {
+                importer_unit: owner_unit,
+                key: &key,
                 target,
-                harvest_alias.as_deref(),
-                harvest_path,
-            )?;
+                name,
+                path: harvest_path,
+                defining: Some(&defining_key),
+                host: None,
+            };
+            insert_imported_type_unit_top(cx.state, &record)?;
         }
     }
     Ok(())
@@ -1194,7 +1607,15 @@ pub(crate) fn import_file<P: ProcessManager>(
                 if !type_exported.contains(name.as_str()) {
                     continue;
                 }
-                insert_imported_type(cx.state, name, target, Some(alias), path)?;
+                insert_imported_type(
+                    cx.state,
+                    name,
+                    target,
+                    Some(alias),
+                    path,
+                    Some(&key),
+                    None,
+                )?;
             }
         }
         // Initialized modules skip execution: every alias shares the
@@ -1312,14 +1733,14 @@ fn expand_walk<P: ProcessManager>(
                 type_names,
             } => {
                 // Bare module markers record no file: they only seed
-                // host-type scope. Single owner decides.
+                // host-type scope. Single owner decides. Opaque markers
+                // (unknown hosts) are no-ops too, never file loads.
                 if oxdock_parser::is_bare_module_parts(
                     path,
                     alias.as_deref(),
                     func_names,
                     type_names,
-                ) && state.module_table.modules.contains_key(path)
-                {
+                ) {
                     expand_walk_kind(state, &step.kind, dir, stack, files)?;
                     continue;
                 }
@@ -1958,6 +2379,77 @@ pub(crate) fn active_unit_key<P: ProcessManager>(state: &ExecState<P>) -> String
 /// imports never leak into a same-unit callee. Single owner behind
 /// [`active_unit_alias_targets`], so forward-chasing reads the same
 /// tables the direct read does.
+/// Innermost call-frame targets plus the live floor for one unit:
+/// the call frame at or below the current scope depth wins (live:
+/// it merges and bounds scope frames to its own invocation), while
+/// a deeper frame from a forked child only lends inherited
+/// visibility without bounding. Returns the merged targets and the
+/// floor; scope-frame merges everywhere filter on the floor, so
+/// alias and harvest visibility share one owner for callee
+/// isolation and can never disagree on what a callee sees.
+pub(crate) fn call_frame_targets_and_floor<P: ProcessManager>(
+    state: &ExecState<P>,
+    unit: &str,
+) -> (super::native::AliasTargets, usize) {
+    let mut out: super::native::AliasTargets = HashMap::new();
+    let mut floor = 0;
+    let mut inherited: Option<&super::native::AliasTargets> = None;
+    for frame in state.call_alias_frames.iter().rev() {
+        if frame.unit == unit {
+            if frame.depth <= state.scope_stack.len() {
+                for (alias, targets) in &frame.targets {
+                    out.entry(alias.clone())
+                        .or_default()
+                        .extend(targets.iter().cloned());
+                }
+                floor = frame.depth;
+                inherited = None;
+                break;
+            }
+            inherited.get_or_insert(&frame.targets);
+        }
+    }
+    if let Some(targets) = inherited {
+        for (alias, alias_targets) in targets {
+            out.entry(alias.clone())
+                .or_default()
+                .extend(alias_targets.iter().cloned());
+        }
+    }
+    (out, floor)
+}
+
+/// Bare-harvest names visible to one unit right now: executed
+/// unit-top harvests (unit-top raw keys) plus live scope harvest
+/// frames for the unit at or above the innermost live call depth.
+/// The floor mirrors `unit_alias_targets` shifted by one: alias
+/// frames strictly above the call depth stay visible, while a
+/// harvest frame AT the call depth is the body's own top level and
+/// stays visible too (`>=` instead of `>`). Caller-block frames
+/// below the floor stay hidden, so a callee never observes a
+/// caller's block-local harvests, exactly like qualified imports.
+/// With no live call frame every frame is visible. Single owner for
+/// the runtime visible set; the gate itself lives in
+/// `resolve_bare_frozen`.
+pub(crate) fn harvest_visible_for_unit<P: ProcessManager>(
+    state: &ExecState<P>,
+    unit: &str,
+) -> HashSet<String> {
+    let mut out: HashSet<String> = state
+        .type_env
+        .raw_aliases
+        .get(unit)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    let live_floor = call_frame_targets_and_floor(state, unit).1;
+    for frame in &state.scope_harvest_frames {
+        if frame.unit == unit && frame.depth >= live_floor {
+            out.extend(frame.entries.keys().map(|k| k.0.clone()));
+        }
+    }
+    out
+}
+
 pub(crate) fn unit_alias_targets<P: ProcessManager>(
     state: &ExecState<P>,
     unit: &str,
@@ -1973,33 +2465,12 @@ pub(crate) fn unit_alias_targets<P: ProcessManager>(
     // stale frame still merges its targets (inherited visibility),
     // but carries no floor: only a live frame bounds the scope
     // frames to its own invocation.
-    let live_floor = {
-        let mut floor = 0;
-        let mut inherited: Option<&super::native::AliasTargets> = None;
-        for frame in state.call_alias_frames.iter().rev() {
-            if frame.unit == unit {
-                if frame.depth <= state.scope_stack.len() {
-                    for (alias, targets) in &frame.targets {
-                        out.entry(alias.clone())
-                            .or_default()
-                            .extend(targets.iter().cloned());
-                    }
-                    floor = frame.depth;
-                    inherited = None;
-                    break;
-                }
-                inherited.get_or_insert(&frame.targets);
-            }
-        }
-        if let Some(targets) = inherited {
-            for (alias, alias_targets) in targets {
-                out.entry(alias.clone())
-                    .or_default()
-                    .extend(alias_targets.iter().cloned());
-            }
-        }
-        floor
-    };
+    let (call_targets, live_floor) = call_frame_targets_and_floor(state, unit);
+    for (alias, targets) in &call_targets {
+        out.entry(alias.clone())
+            .or_default()
+            .extend(targets.iter().cloned());
+    }
     for frame in state
         .scope_alias_frames
         .iter()
