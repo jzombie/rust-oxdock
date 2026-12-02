@@ -1714,27 +1714,37 @@ impl<P: ProcessManager> ExecState<P> {
         self.type_env.alias_names_for_unit(unit)
     }
 
+    /// Single owner for visible harvest-entry lookup: live scope frames
+    /// (newest first, at/above the call floor), then unit-top harvests.
+    /// Every reader projects from the returned entry instead of
+    /// restating the walk, so frame order cannot drift between them.
+    pub(super) fn harvest_entry_for_unit(
+        &self,
+        unit: &str,
+        name: &str,
+    ) -> Option<&super::state::HarvestEntry> {
+        let lookup = super::state::HarvestKey(name.to_string());
+        let live_floor = super::import::call_frame_targets_and_floor(self, unit).1;
+        for frame in self.scope_harvest_frames.iter().rev() {
+            if frame.unit == unit
+                && frame.depth >= live_floor
+                && let Some(entry) = frame.entries.get(&lookup)
+            {
+                return Some(entry);
+            }
+        }
+        self.unit_top_harvests
+            .get(unit)
+            .and_then(|m| m.get(&lookup))
+    }
+
     pub fn alias_target_for_unit(&self, unit: &str, name: &str) -> Option<String> {
         // Qualified `ALIAS::TYPE` reads resolve from the unit-top map
         // directly (never listed in TYPES(), but introspectable where
         // `LET` succeeds): check live scope frames first, then
         // unit-top harvests, then locals.
         if name.contains(MODULE_SEPARATOR) {
-            let live_floor = super::import::call_frame_targets_and_floor(self, unit).1;
-            let lookup = super::state::HarvestKey(name.to_string());
-            for frame in self.scope_harvest_frames.iter().rev() {
-                if frame.unit == unit
-                    && frame.depth >= live_floor
-                    && let Some(entry) = frame.entries.get(&lookup)
-                {
-                    return Some(entry.raw.0.clone());
-                }
-            }
-            if let Some(entry) = self
-                .unit_top_harvests
-                .get(unit)
-                .and_then(|m| m.get(&lookup))
-            {
+            if let Some(entry) = self.harvest_entry_for_unit(unit, name) {
                 return Some(entry.raw.0.clone());
             }
             return self.type_env.raw_alias_target_for_unit(unit, name);
@@ -1751,24 +1761,11 @@ impl<P: ProcessManager> ExecState<P> {
         {
             return Some(target);
         }
-        if super::import::harvest_visible_for_unit(self, unit).contains(name) {
-            if let Some(entry) = self
-                .unit_top_harvests
-                .get(unit)
-                .and_then(|m| m.get(&super::state::HarvestKey(name.to_string())))
-            {
-                return Some(entry.raw.0.clone());
-            }
-            let live_floor = super::import::call_frame_targets_and_floor(self, unit).1;
-            let lookup = super::state::HarvestKey(name.to_string());
-            for frame in self.scope_harvest_frames.iter().rev() {
-                if frame.unit == unit
-                    && frame.depth >= live_floor
-                    && let Some(entry) = frame.entries.get(&lookup)
-                {
-                    return Some(entry.raw.0.clone());
-                }
-            }
+        // Entry existence is visibility: the owner already unions live
+        // frames with unit-top harvests, so no separate visible-set
+        // check is needed here.
+        if let Some(entry) = self.harvest_entry_for_unit(unit, name) {
+            return Some(entry.raw.0.clone());
         }
         None
     }
@@ -1780,24 +1777,8 @@ impl<P: ProcessManager> ExecState<P> {
     /// while file harvests and local aliases report as script
     /// aliases even when raw spellings coincide.
     pub fn is_host_harvest_for_unit(&self, unit: &str, name: &str) -> bool {
-        let lookup = super::state::HarvestKey(name.to_string());
-        let live_floor = super::import::call_frame_targets_and_floor(self, unit).1;
-        for frame in self.scope_harvest_frames.iter().rev() {
-            if frame.unit == unit
-                && frame.depth >= live_floor
-                && let Some(entry) = frame.entries.get(&lookup)
-            {
-                return entry.from_host;
-            }
-        }
-        if let Some(entry) = self
-            .unit_top_harvests
-            .get(unit)
-            .and_then(|m| m.get(&lookup))
-        {
-            return entry.from_host;
-        }
-        false
+        self.harvest_entry_for_unit(unit, name)
+            .is_some_and(|entry| entry.from_host)
     }
 
     /// Defining-namespace shape of the visible harvest entry for
@@ -1807,20 +1788,7 @@ impl<P: ProcessManager> ExecState<P> {
     /// Returns a cloned shape so resolution never depends on the
     /// frozen table being rebuilt.
     pub(crate) fn harvest_shape_for_unit(&self, unit: &str, name: &str) -> Option<TypeTag> {
-        let lookup = super::state::HarvestKey(name.to_string());
-        let live_floor = super::import::call_frame_targets_and_floor(self, unit).1;
-        for frame in self.scope_harvest_frames.iter().rev() {
-            if frame.unit == unit
-                && frame.depth >= live_floor
-                && let Some(entry) = frame.entries.get(&lookup)
-                && let Some(shape) = entry.shape.clone()
-            {
-                return Some(shape);
-            }
-        }
-        self.unit_top_harvests
-            .get(unit)
-            .and_then(|m| m.get(&lookup))
+        self.harvest_entry_for_unit(unit, name)
             .and_then(|entry| entry.shape.clone())
     }
 
