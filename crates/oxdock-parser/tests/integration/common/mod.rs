@@ -29,12 +29,23 @@ pub fn parse_with_math(
     script: &str,
     lower: impl Fn(&str, Vec<Arg>) -> ParseResult<StepKind>,
 ) -> ParseResult<Vec<Step>> {
-    oxdock_parser::parse_script_with_modules(
+    let steps = oxdock_parser::parse_script_with_modules(
         &indoc::formatdoc! {r#"
             IMPORT [MATH]
             {script}"#},
         lower,
         HashSet::new(),
         math_table(),
-    )
+    )?;
+    Ok(strip_self_import_markers(steps))
+}
+
+/// Drop modules-only self-import markers (`IMPORT [MOD]` records
+/// `MOD -> host MOD` for import-scoped type gating): shape tests
+/// assert on meaningful steps, never the import directive itself.
+pub fn strip_self_import_markers(steps: Vec<Step>) -> Vec<Step> {
+    steps
+        .into_iter()
+        .filter(|s| s.kind.bare_module_marker().is_none())
+        .collect()
 }

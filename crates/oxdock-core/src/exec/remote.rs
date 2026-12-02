@@ -3,7 +3,7 @@
 //! Core owns the keyword, the scope discipline, and the interception
 //! plumbing. Core never spawns `ssh`, never frames `muxio`, and never
 //! packs tarballs: a [`RemoteRunner`] performs the transport, registered
-//! through [`ExecIo::set_remote_runner`](super::ExecIo::set_remote_runner)
+//! per target through [`ExecIo::set_remote_runner_for_target`](super::ExecIo::set_remote_runner_for_target)
 //! (the NET plugin registers its SSH session at CLI startup; tests stage
 //! a mock). Without a runner every `REMOTE` step bails with an actionable
 //! error naming the missing feature.

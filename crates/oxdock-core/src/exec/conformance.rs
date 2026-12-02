@@ -287,21 +287,14 @@ fn run_example<P: ProcessManager + Clone + Send + 'static>(
                 .map_err(|err| format!("fs setup: {err:#}"))?;
             resolver.set_workspace_root(fs_root.clone());
             let fs: Box<dyn WorkspaceFs> = Box::new(resolver);
-            crate::run_steps_with_manager_with_modules(
-                fs,
-                &steps,
-                process,
-                ExecIo::new(),
-                modules,
-                Vec::new(),
-            )
-            .map(|_| ())
-            // Chain rendering rides the anyhow carrier: the bare
-            // `Diagnostic` Display holds the message plus span only,
-            // while doc needles (e.g. `PARSE_ARGS` reasons) live in
-            // the source chain the snapshot renderer folds in for
-            // users. Wrapping restores the exact pre-flip text.
-            .map_err(|err| format!("{:#}", anyhow::Error::from(err)))
+            crate::run_steps_with_manager_with_modules(fs, &steps, process, ExecIo::new(), modules)
+                .map(|_| ())
+                // Chain rendering rides the anyhow carrier: the bare
+                // `Diagnostic` Display holds the message plus span only,
+                // while doc needles (e.g. `PARSE_ARGS` reasons) live in
+                // the source chain the snapshot renderer folds in for
+                // users. Wrapping restores the exact pre-flip text.
+                .map_err(|err| format!("{:#}", anyhow::Error::from(err)))
         })();
         let _ = done_tx.send(outcome);
     });
@@ -380,9 +373,11 @@ fn mock_state<P: ProcessManager>() -> ExecState<P> {
         executed_alias_targets: std::collections::HashMap::new(),
         call_alias_frames: Vec::new(),
         scope_alias_frames: Vec::new(),
+        scope_harvest_frames: Vec::new(),
         init_scope_depths: Vec::new(),
         func_floors: Vec::new(),
         harvest_map: std::collections::HashMap::new(),
+        unit_top_harvests: std::collections::HashMap::new(),
         modules: HashMap::from([(
             super::import::ENTRY_UNIT.to_string(),
             super::state::ModuleRecord::entry_record(HashMap::new(), fs.root().clone()),

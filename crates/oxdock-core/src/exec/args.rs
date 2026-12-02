@@ -1302,26 +1302,20 @@ fn resolve_template_call_arg<P: ProcessManager>(
 /// rendering empty. Callers fetch the base through
 /// [`load_var_binding`], the single read owner.
 fn descend_value(current: Value, keys: &[String]) -> DiagnosticResult<Value> {
-    let mut current = current;
-    for key in keys {
-        if let Some(map) = current.as_map() {
-            current = map
-                .get(key)
-                .cloned()
-                .ok_or_else(|| args_diag::eval_key_not_found(key))?;
-        } else if let Some(list) = current.as_list() {
-            let idx: usize = key
-                .parse()
-                .map_err(|_| args_diag::eval_invalid_array_index(key))?;
-            current = list
-                .get(idx)
-                .cloned()
-                .ok_or_else(|| args_diag::eval_index_out_of_bounds(idx))?;
-        } else {
-            return Err(args_diag::eval_traverse_scalar(key));
-        }
-    }
-    Ok(current)
+    // One shared walk behind every key-path read: the parser-owned
+    // traversal does the stepping, this maps its shapes to eval
+    // diagnostics so messages stay byte-identical.
+    use oxdock_parser::value::TraverseError;
+    Value::traverse_key_path(&current, keys)
+        .cloned()
+        .map_err(|err| match err {
+            TraverseError::MissingKey { key } => args_diag::eval_key_not_found(&key),
+            TraverseError::BadIndex { segment } => args_diag::eval_invalid_array_index(&segment),
+            TraverseError::IndexOutOfBounds { index, .. } => {
+                args_diag::eval_index_out_of_bounds(index)
+            }
+            TraverseError::OnPrimitive { segment } => args_diag::eval_traverse_scalar(&segment),
+        })
 }
 
 /// Execute flat `CompiledMath` RPN with a local stack loop. All pops are

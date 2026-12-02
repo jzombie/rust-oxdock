@@ -168,7 +168,6 @@ impl InstallRun {
             self.manager.clone(),
             self.io.clone(),
             Vec::new(),
-            Vec::new(),
         )?;
         Ok(())
     }
@@ -484,17 +483,10 @@ fn missing_asset_fails_naming_the_file() -> Result<()> {
     io.insert_inherit_env("GITHUB_ENV", "");
     let fs: Box<dyn oxdock_fs::WorkspaceFs> =
         Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
-    let err = run_steps_with_manager_with_modules(
-        fs,
-        &steps,
-        manager.clone(),
-        io,
-        Vec::new(),
-        Vec::new(),
-    )
-    .map(|_| ())
-    .map_err(anyhow::Error::from)
-    .expect_err("missing asset must fail");
+    let err = run_steps_with_manager_with_modules(fs, &steps, manager.clone(), io, Vec::new())
+        .map(|_| ())
+        .map_err(anyhow::Error::from)
+        .expect_err("missing asset must fail");
     let rendered = format!("{err:#}");
     assert!(
         rendered.contains("absent.tar.gz"),

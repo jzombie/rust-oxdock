@@ -234,7 +234,6 @@ mod tests {
             manager.clone(),
             io,
             Vec::new(),
-            Vec::new(),
         )
         .expect("probe script runs");
 

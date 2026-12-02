@@ -136,7 +136,8 @@ fn parser_load_toml_in_let() {
         IMPORT [STD]
         LET $d: MAP<ANY> = LOAD_TOML("x.toml")"#})
     .unwrap();
-    assert_eq!(steps.len(), 1);
+    // One self-import marker plus the LET.
+    assert_eq!(steps.len(), 2);
 }
 
 #[test]
@@ -145,7 +146,8 @@ fn parser_load_json_in_let() {
         IMPORT [STD]
         LET $d: MAP<ANY> = LOAD_JSON("x.json")"#})
     .unwrap();
-    assert_eq!(steps.len(), 1);
+    // One self-import marker plus the LET.
+    assert_eq!(steps.len(), 2);
 }
 
 // ============================================================================

@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use oxdock_diagnostics::DiagnosticResult;
 
-use crate::contract::CommandContext;
 use crate::diagnostics as expand_diag;
 
 /// Maximum bytes to buffer while scanning for closing delimiter.
@@ -487,23 +486,6 @@ fn lookup(
     Err(expand_diag::invalid_placeholder_format(key))
 }
 
-/// Split a `MODULE::FUNC(args)` placeholder body for call resolution
-/// outside the streaming expander. Returns `None` when the body is not
-/// call shaped, so plain keys keep their own handling. Single grammar
-/// behind every phase: classifies through the shared
-/// `oxdock_parser::template::classify_placeholder_key`, so runtime
-/// dispatch and parse-time qualification can never disagree on what
-/// counts as one call.
-pub fn parse_placeholder_call(key: &str) -> Option<(String, String, Vec<String>)> {
-    use oxdock_parser::template::{PlaceholderKey, classify_placeholder_key};
-    let PlaceholderKey::Call(call) = classify_placeholder_key(key.trim()) else {
-        return None;
-    };
-    let module = call.module?.to_string();
-    let args = oxdock_parser::template::split_placeholder_args(call.args_raw);
-    Some((module, call.name.to_string(), args))
-}
-
 /// Maximum nesting for map and list literals in placeholder call
 /// args: the parser's shared argument depth budget.
 const MAX_LITERAL_DEPTH: usize = oxdock_parser::template::MAX_TEMPLATE_ARG_DEPTH;
@@ -623,47 +605,48 @@ fn resolve_call_list(
 }
 
 /// Resolve a dotted path against vars, cloning the value for the caller.
-/// Mirrors `resolve_key_path_strict` but returns the value instead of
-/// its string form so calls receive typed arguments.
+/// Call-arg guards (empty roots, nested-call shapes) stay here; the
+/// walk itself runs through the shared [`oxdock_parser::Value::traverse_key_path`]
+/// owner, with errors mapped to call-arg diagnostics.
 fn resolve_value_path(
     parts: &[String],
     vars: &HashMap<String, oxdock_parser::Value>,
 ) -> DiagnosticResult<oxdock_parser::Value> {
+    use oxdock_parser::value::TraverseError;
     if parts.is_empty() || parts[0].is_empty() {
         return Err(expand_diag::call_arg_empty_var());
     }
     let root_key = parts[0].as_str();
-    let mut current = vars
+    let root = vars
         .get(root_key)
-        .ok_or_else(|| expand_diag::undefined_script_var(root_key, None))?
-        .clone();
+        .ok_or_else(|| expand_diag::undefined_script_var(root_key, None))?;
     for segment in &parts[1..] {
         if segment.contains('(') || segment.contains(')') {
             return Err(expand_diag::call_arg_nested_calls());
         }
-        if let Some(map) = current.as_map() {
-            current = map
-                .get(segment)
-                .ok_or_else(|| expand_diag::key_path_missing_property(root_key, segment))?
-                .clone();
-        } else if let Some(list) = current.as_list() {
-            let idx: usize = segment
-                .parse()
-                .map_err(|_| expand_diag::key_path_bad_index(root_key, segment))?;
-            current = list
-                .get(idx)
-                .ok_or_else(|| {
-                    expand_diag::key_path_index_out_of_bounds(root_key, idx, list.len())
-                })?
-                .clone();
-        } else {
-            return Err(expand_diag::key_path_on_primitive(root_key, segment));
-        }
     }
-    Ok(current)
+    oxdock_parser::Value::traverse_key_path(root, &parts[1..])
+        .cloned()
+        .map_err(|err| match err {
+            TraverseError::MissingKey { key } => {
+                expand_diag::key_path_missing_property(root_key, &key)
+            }
+            TraverseError::BadIndex { segment } => {
+                expand_diag::key_path_bad_index(root_key, &segment)
+            }
+            TraverseError::IndexOutOfBounds { index, len } => {
+                expand_diag::key_path_index_out_of_bounds(root_key, index, len)
+            }
+            TraverseError::OnPrimitive { segment } => {
+                expand_diag::key_path_on_primitive(root_key, &segment)
+            }
+        })
 }
 
-/// Resolve nested key-paths against the vars map.
+/// Resolve nested key-paths against the vars map, formatting the
+/// reached value as inline text. The walk runs through the shared
+/// [`oxdock_parser::Value::traverse_key_path`] owner; only the root
+/// lookup and the final formatting stay here.
 ///
 /// Fails explicitly on missing object keys, out-of-bounds array indices,
 /// or type mismatches (e.g. trying to access a property on a primitive).
@@ -671,29 +654,27 @@ fn resolve_key_path_strict(
     parts: &[String],
     vars: &HashMap<String, oxdock_parser::Value>,
 ) -> DiagnosticResult<String> {
+    use oxdock_parser::value::TraverseError;
     let root_key = parts[0].as_str();
-    let mut current = vars
+    let root = vars
         .get(root_key)
         .ok_or_else(|| expand_diag::undefined_script_var(root_key, None))?;
-
-    for segment in &parts[1..] {
-        if let Some(map) = current.as_map() {
-            current = map
-                .get(segment)
-                .ok_or_else(|| expand_diag::key_path_missing_property(root_key, segment))?;
-        } else if let Some(list) = current.as_list() {
-            let idx: usize = segment
-                .parse()
-                .map_err(|_| expand_diag::key_path_bad_index(root_key, segment))?;
-            current = list.get(idx).ok_or_else(|| {
-                expand_diag::key_path_index_out_of_bounds(root_key, idx, list.len())
-            })?;
-        } else {
-            return Err(expand_diag::key_path_on_primitive(root_key, segment));
-        }
-    }
-
-    format_value_for_string(current)
+    let reached =
+        oxdock_parser::Value::traverse_key_path(root, &parts[1..]).map_err(|err| match err {
+            TraverseError::MissingKey { key } => {
+                expand_diag::key_path_missing_property(root_key, &key)
+            }
+            TraverseError::BadIndex { segment } => {
+                expand_diag::key_path_bad_index(root_key, &segment)
+            }
+            TraverseError::IndexOutOfBounds { index, len } => {
+                expand_diag::key_path_index_out_of_bounds(root_key, index, len)
+            }
+            TraverseError::OnPrimitive { segment } => {
+                expand_diag::key_path_on_primitive(root_key, &segment)
+            }
+        })?;
+    format_value_for_string(reached)
 }
 
 /// Format a Value as a string for inline interpolation.
@@ -753,83 +734,6 @@ pub fn format_value_for_string(val: &oxdock_parser::Value) -> DiagnosticResult<S
         return Ok(format!("task#{}", id));
     }
     Ok(format!("{}", val))
-}
-
-// Legacy functions for backward compatibility
-
-pub(crate) fn expand_with_lookup<F>(input: &str, mut lookup_fn: F) -> String
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '{' {
-            if let Some(&'{') = chars.peek() {
-                chars.next(); // consume second '{'
-                let mut content = String::new();
-                let mut closed = false;
-                // Look ahead for closing }}
-                let mut inner_chars = chars.clone();
-                while let Some(ch) = inner_chars.next() {
-                    if ch == '}'
-                        && let Some(&'}') = inner_chars.peek()
-                    {
-                        closed = true;
-                        break;
-                    }
-                    content.push(ch);
-                }
-
-                if closed {
-                    // Advance main iterator past content and closing braces.
-                    // Count chars, not bytes: content may contain multi-byte
-                    // UTF-8 (e.g. non-ASCII placeholder names).
-                    for _ in 0..content.chars().count() {
-                        chars.next();
-                    }
-                    chars.next(); // first }
-                    chars.next(); // second }
-
-                    let key = content.trim();
-                    if !key.is_empty() {
-                        out.push_str(&lookup_fn(key).unwrap_or_default());
-                    }
-                } else {
-                    out.push('{');
-                    out.push('{');
-                }
-            } else {
-                out.push('{');
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-pub fn expand_script_env(input: &str, script_envs: &HashMap<String, String>) -> String {
-    expand_with_lookup(input, |name| {
-        if let Some(key) = name.strip_prefix("env:") {
-            script_envs
-                .get(key)
-                .cloned()
-                .or_else(|| std::env::var(key).ok())
-        } else {
-            None
-        }
-    })
-}
-
-pub fn expand_command_env(input: &str, ctx: &CommandContext) -> String {
-    expand_with_lookup(input, |name| {
-        if let Some(key) = name.strip_prefix("env:") {
-            ctx.envs().get(key).cloned()
-        } else {
-            None
-        }
-    })
 }
 
 #[cfg(test)]

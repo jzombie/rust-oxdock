@@ -9,7 +9,7 @@ use std::io::IsTerminal;
 
 use oxdock_diagnostics::DiagnosticResult;
 
-use crate::{Options, ScriptSource, cli_host_modules_with, cli_host_types, errors, read_script};
+use crate::{Options, ScriptSource, cli_host_modules_with, errors, read_script};
 
 /// Serve `EXPORT`ed FUNCs as MCP tools over stdio. Reads the script file,
 /// binds endpoint sockets up front (fail fast), initializes the session
@@ -36,14 +36,11 @@ pub fn serve_mcp(opts: Options, workspace_root: oxdock_fs::GuardedPath) -> Diagn
         crate::check_no_net_remotes(&opts.remotes)?;
         cli_host_modules_with(None)
     };
-    let types = cli_host_types();
-
     let handler = oxdock_mcp::init_handler(oxdock_mcp::McpServerConfig {
         workspace_root,
         script_path,
         script,
         modules,
-        types,
         watch: true,
     })?;
     oxdock_mcp::serve_stdio_blocking(handler)

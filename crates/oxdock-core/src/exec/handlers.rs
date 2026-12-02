@@ -2998,7 +2998,11 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                 // requests to resolve on demand. Anything referencing
                 // such a name fails closed as unknown instead of
                 // silently missing: the closure path above is the
-                // owner for harvest-aware builds.
+                // owner for harvest-aware builds. Preserve runtime
+                // `harvested` across the rebuild: with zero local
+                // `TYPE` declarations the fresh tables would otherwise
+                // wipe the executed harvests the call needs.
+                let saved_harvested = cx.state.type_env.type_registry.harvested.clone();
                 super::typing::build_unit_tables(
                     &mut cx.state.type_env,
                     &raw_bare,
@@ -3006,6 +3010,18 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                     &exports_map,
                     &[],
                 )?;
+                for (unit, map) in saved_harvested {
+                    cx.state
+                        .type_env
+                        .type_registry
+                        .harvested
+                        .entry(unit)
+                        .or_default()
+                        .extend(map);
+                }
+                for (unit, map) in &raw_bare {
+                    cx.state.set_raw_aliases_for_unit(unit, map.clone());
+                }
             }
             // Module-owned bodies execute with their module on the
             // context stack, so name resolution falls back to the

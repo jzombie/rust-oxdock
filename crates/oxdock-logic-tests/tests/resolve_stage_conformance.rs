@@ -283,7 +283,6 @@ impl StageRun {
             self.manager.clone(),
             self.io.clone(),
             Vec::new(),
-            Vec::new(),
         )?;
         Ok(())
     }

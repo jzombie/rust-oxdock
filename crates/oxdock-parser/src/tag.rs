@@ -8,8 +8,7 @@
 
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use crate::diagnostics as dsl_diag;
 use crate::{
@@ -858,43 +857,6 @@ fn parse_spelled_literal(text: &str) -> Result<(SpelledDefault, &str), Diagnosti
     }
 }
 
-/// Process-global intern table for rendered tags: one shared
-/// `&'static TypeTag` per distinct canonical spelling. The lock is
-/// held only for lookup/insert; leaf resolution happens outside it
-/// in the caller.
-static RENDERD_TAGS: OnceLock<Mutex<HashMap<String, TypeTag>>> = OnceLock::new();
-
-fn rendered_table() -> &'static Mutex<HashMap<String, TypeTag>> {
-    RENDERD_TAGS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Look up an already-interned spelling. Resolution checks this
-/// before building, so identical spellings share one `Arc` payload
-/// family (pointer identity holds across clones).
-pub fn lookup_rendered(canonical: &str) -> Option<TypeTag> {
-    rendered_table()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(canonical)
-        .cloned()
-}
-
-/// Intern one rendered tag under its canonical spelling: a raced
-/// build stores once (the loser drops its duplicate, still bounded
-/// by distinct spellings per process). The table owns every entry
-/// (reachable, freed with the process like any cache): clones share
-/// payloads through `Arc`, so identity holds without leaks.
-pub fn intern_rendered(canonical: String, tag: TypeTag) -> TypeTag {
-    let mut table = rendered_table()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(hit) = table.get(&canonical) {
-        return hit.clone();
-    }
-    table.insert(canonical, tag.clone());
-    tag
-}
-
 /// Check a value against a tag, failing naming the expected shape and
 /// the offending path. Records reject missing AND extra fields: a
 /// schema is a lock, not a hint. Fields with defaults count as
@@ -1455,25 +1417,6 @@ mod tests {
         assert!(!err.message().contains('>'), "{err}");
         assert!(!err.message().contains("x: INT"), "{err}");
         assert!(!err.message().contains('\u{1f}'), "{err}");
-    }
-
-    #[test]
-    fn identical_spellings_share_one_interned_payload() {
-        let first = intern_rendered(
-            "LIST<MAP>".to_string(),
-            TypeTag::ListOf(Arc::new(TypeTag::Map)),
-        );
-        let second = intern_rendered(
-            "LIST<MAP>".to_string(),
-            TypeTag::ListOf(Arc::new(TypeTag::Map)),
-        );
-        let (TypeTag::ListOf(a), TypeTag::ListOf(b)) = (first, second) else {
-            panic!("rendered tags keep their shape");
-        };
-        assert!(
-            Arc::ptr_eq(&a, &b),
-            "same canonical spelling shares one payload"
-        );
     }
 
     #[test]

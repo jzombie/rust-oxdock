@@ -31,8 +31,7 @@ pub use env_policy::{
     seed_differs, seed_transport, seeded_env_names,
 };
 pub use expand::{
-    PlaceholderCall, StreamingExpand, expand_command_env, expand_script_env,
-    format_value_for_string, parse_placeholder_call, resolve_placeholder_arg,
+    PlaceholderCall, StreamingExpand, format_value_for_string, resolve_placeholder_arg,
 };
 pub use oxdock_sys_test_utils::TestEnvGuard;
 pub use pump::{CancelGuard, CancelHub, PUMP_CHUNK, read_pump_chunk, run_guarded};

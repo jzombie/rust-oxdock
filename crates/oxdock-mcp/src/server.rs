@@ -85,8 +85,6 @@ pub struct WatchConfig {
     pub workspace_root: GuardedPath,
     /// Host modules re-registered on every reload.
     pub modules: Vec<oxdock_core::HostModule<oxdock_process::DefaultProcessManager>>,
-    /// Host types re-registered on every reload.
-    pub types: Vec<&'static oxdock_core::TypeDescriptor>,
     /// Poll interval in milliseconds.
     pub poll_ms: u64,
 }
@@ -189,13 +187,11 @@ impl OxDockHandler {
         &self,
         script_text: &str,
         modules: Vec<oxdock_core::HostModule<oxdock_process::DefaultProcessManager>>,
-        types: Vec<&'static oxdock_core::TypeDescriptor>,
         workspace_root: &GuardedPath,
     ) -> DiagnosticResult<()> {
         let outcome = match Self::build_inner(
             script_text,
             modules,
-            types,
             workspace_root,
             self.script_path.as_ref(),
         ) {
@@ -303,12 +299,7 @@ impl OxDockHandler {
                     continue;
                 }
                 last = Some(text.clone());
-                match handler.reload(
-                    &text,
-                    watch.modules.clone(),
-                    watch.types.clone(),
-                    &watch.workspace_root,
-                ) {
+                match handler.reload(&text, watch.modules.clone(), &watch.workspace_root) {
                     Ok(()) => {
                         eprintln!(
                             "mcp reload: serving {} tool(s) from {}",
@@ -841,7 +832,6 @@ impl OxDockHandler {
     pub(crate) fn build_inner(
         script_text: &str,
         modules: Vec<oxdock_core::HostModule<oxdock_process::DefaultProcessManager>>,
-        types: Vec<&'static oxdock_core::TypeDescriptor>,
         workspace_root: &GuardedPath,
         script_path: Option<&GuardedPath>,
     ) -> DiagnosticResult<BuiltInner> {
@@ -868,7 +858,6 @@ impl OxDockHandler {
             fs,
             oxdock_process::default_process_manager(),
             modules,
-            types,
             &parsed,
             script_path.cloned(),
         )?;
@@ -1074,18 +1063,11 @@ mod tests {
         let watch = WatchConfig {
             workspace_root: base.clone(),
             modules: Vec::new(),
-            types: Vec::new(),
             poll_ms: 100,
         };
         let session_text = "FUNC F(): STRING { RETURN \"x\" }\nEXPORT F\n";
-        let built = OxDockHandler::build_inner(
-            session_text,
-            Vec::new(),
-            Vec::new(),
-            &base,
-            Some(&script_path),
-        )
-        .expect("build");
+        let built = OxDockHandler::build_inner(session_text, Vec::new(), &base, Some(&script_path))
+            .expect("build");
         let handler = OxDockHandler::from_built(built, session_text)
             .expect("handler")
             .with_watch(script_path.clone(), watch);

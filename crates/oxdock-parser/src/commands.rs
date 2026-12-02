@@ -1271,6 +1271,65 @@ impl StepKind {
         self.walk_exprs(&mut |expr| expr.walk(f));
         self.walk_child_kinds(&mut |kind| kind.walk_step_exprs(f));
     }
+
+    /// Bare host-module import marker (`IMPORT [MOD]` lowers to
+    /// `ImportFuncs { path: MOD, alias: None, no names }`): a scope
+    /// directive, never a file load. Single owner for the sentinel
+    /// shape so parser emission and every core consumer (expansion,
+    /// dry-run, static, runtime) cannot disagree on what counts.
+    /// Returns the module name when `self` is a marker.
+    pub fn bare_module_marker(&self) -> Option<&str> {
+        match self {
+            StepKind::ImportFuncs {
+                path,
+                alias,
+                func_names,
+                type_names,
+            } if is_bare_module_parts(path, alias.as_deref(), func_names, type_names) => {
+                Some(path.as_str())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Parts-level owner for [`StepKind::bare_module_marker`]: true when
+/// `(path, alias, func_names, type_names)` is a bare module marker.
+/// Callers holding components (runtime `import_funcs`, expansion)
+/// run here instead of restating the emptiness check.
+pub fn is_bare_module_parts(
+    _path: &str,
+    alias: Option<&str>,
+    func_names: &[String],
+    type_names: &[String],
+) -> bool {
+    alias.is_none() && func_names.is_empty() && type_names.is_empty()
+}
+
+/// Parts-level owner for unaliased `TYPE` harvests (`IMPORT [TYPE T
+/// FROM ...]`, mixed func+type harvests included): true when the
+/// harvest binds bare names into the importing unit. The static
+/// harvest scan and the walk's lexical accumulation both run here
+/// instead of restating the shape, so collection and visibility
+/// cannot disagree on what counts.
+pub fn is_bare_type_harvest_parts(alias: Option<&str>, type_names: &[String]) -> bool {
+    alias.is_none() && !type_names.is_empty()
+}
+
+/// User-visible step number for `steps[idx]`: bare module markers
+/// (`IMPORT [MOD]` directives) never count, so diagnostics name the
+/// script position the user sees. Single owner so runtime and static
+/// checks cannot drift.
+pub fn visible_step_number(steps: &[Step], idx: usize) -> usize {
+    if idx >= steps.len() {
+        return idx + 1;
+    }
+    steps
+        .iter()
+        .take(idx.saturating_add(1))
+        .filter(|s| s.kind.bare_module_marker().is_none())
+        .count()
+        .max(1)
 }
 
 /// First-argument target for `ASSERT_EQ` / `ASSERT_CONTAINS`.
@@ -6151,6 +6210,13 @@ impl fmt::Display for StepKind {
                 func_names,
                 type_names,
             } => {
+                // Modules-only self-import markers round-trip as the
+                // directive that produced them (`IMPORT [MOD]`), never
+                // the harvest shape (which needs at least one name).
+                if alias.is_none() && func_names.is_empty() && type_names.is_empty() {
+                    write!(f, "{KEYWORD_IMPORT} [{path}]")?;
+                    return Ok(());
+                }
                 let mut parts: Vec<String> = Vec::new();
                 for t in type_names {
                     parts.push(format!("{KEYWORD_TYPE} {t}"));

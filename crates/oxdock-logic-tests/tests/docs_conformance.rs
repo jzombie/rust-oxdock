@@ -452,7 +452,6 @@ fn execute_plugin_block(block: &FencedBlock, name: &str) -> Result<()> {
             oxdock_process::default_process_manager(),
             io,
             modules,
-            Vec::new(),
         );
         let _ = done_tx.send(execution.map(|_| ()).map_err(|err| format!("{err:#}")));
     });

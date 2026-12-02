@@ -8617,22 +8617,46 @@ fn parse_elements(
                         kind: None,
                     });
                 }
-                // Modules-only statements stay zero-step directives: the
-                // guard leaks to the next element (probed). Anything with
-                // file or harvest entries consumes it.
+                // Module imports record a self-import marker per module
+                // (`IMPORT [TEST]` records `TEST -> host TEST`) so both
+                // bare and qualified host-type resolution can gate on
+                // the importing unit's scope. Markers carry no guard so
+                // a modules-only statement stays a directive: the guard
+                // still leaks to the next element (probed). Anything
+                // with file or harvest entries consumes it.
                 let guard = if kinds.is_empty() {
                     None
                 } else {
                     pending_guard.take()
                 };
+                // Real spans: markers carry the import statement's
+                // coordinates so diagnostics point at source instead of
+                // `line 0`. Markers stay scope-neutral (block unwind
+                // runs through the alias frames, not scope counts).
+                let (iline, icol) = toks.get(pos).map(|t| (t.line, t.col)).unwrap_or((0, 0));
+                for module in &modules {
+                    steps.push(Step {
+                        guard: None,
+                        kind: StepKind::ImportFuncs {
+                            path: module.clone(),
+                            alias: None,
+                            func_names: vec![],
+                            type_names: vec![],
+                        },
+                        scope_enter: 0,
+                        scope_exit: 0,
+                        line: iline,
+                        col: icol,
+                    });
+                }
                 for kind in kinds {
                     steps.push(Step {
                         guard: guard.clone(),
                         kind,
                         scope_enter: 0,
                         scope_exit: 0,
-                        line: 0,
-                        col: 0,
+                        line: iline,
+                        col: icol,
                     });
                 }
                 pos += used;
@@ -10649,7 +10673,13 @@ mod tests {
             test_lower_mock::lower(name, args)
         }
         fn echo_text(steps: &[crate::Step]) -> String {
-            match steps {
+            // Modules-only imports record self-import markers ahead of
+            // the meaningful steps: skip them, like every shape test.
+            let meaningful: Vec<&crate::Step> = steps
+                .iter()
+                .filter(|s| s.kind.bare_module_marker().is_none())
+                .collect();
+            match meaningful.as_slice() {
                 [s] => match &s.kind {
                     StepKind::Echo(Arg::String(text, _)) => text.clone(),
                     other => panic!("expected ECHO string, got {other:?}"),
@@ -10764,7 +10794,14 @@ mod tests {
             test_lower_mock::lower(name, args)
         }
         fn parse(text: &str, table: ModuleTable) -> ParseResult<Vec<crate::Step>> {
-            crate::parse_script_with_modules(text, lower_fn, HashSet::new(), table)
+            // Modules-only imports record self-import markers ahead of
+            // the meaningful steps: strip them like every shape test.
+            Ok(
+                crate::parse_script_with_modules(text, lower_fn, HashSet::new(), table)?
+                    .into_iter()
+                    .filter(|s| s.kind.bare_module_marker().is_none())
+                    .collect(),
+            )
         }
         // LET string literal qualifies.
         let steps = parse(

@@ -61,8 +61,8 @@ pub use self::native::{
     std_module_table,
 };
 pub use self::state::{
-    ExecState, HostTypeEntry, MAX_RUNNING_TASKS, RecordSchemaEntry, TypeRegistry, TypeSnapshot,
-    const_mutation_error,
+    ExecState, HarvestBindings, HarvestEntry, MAX_RUNNING_TASKS, RegisteredType, TypeRegistry,
+    TypeSnapshot, const_mutation_error,
 };
 pub use self::static_check::check_exact_tags;
 pub use self::steps::StepCtx;
@@ -216,10 +216,10 @@ pub fn run_steps_with_lazy_snapshot(
     steps: &[Step],
     io: ExecIo,
 ) -> DiagnosticResult<LazyRunOutput> {
-    run_steps_with_lazy_snapshot_and_modules(build_context, steps, io, Vec::new(), Vec::new())
+    run_steps_with_lazy_snapshot_and_modules(build_context, steps, io, Vec::new())
 }
 
-/// Same as [`run_steps_with_lazy_snapshot`], plus host modules and types
+/// Same as [`run_steps_with_lazy_snapshot`], plus host modules
 /// (see [`run_steps_with_manager_with_modules`]). Lets binary hosts that
 /// run on the lazy snapshot path expose plugin surface without changing
 /// CLI semantics.
@@ -228,16 +228,8 @@ pub fn run_steps_with_lazy_snapshot_and_modules(
     steps: &[Step],
     io: ExecIo,
     modules: Vec<HostModule<DefaultProcessManager>>,
-    types: Vec<&'static TypeDescriptor>,
 ) -> DiagnosticResult<LazyRunOutput> {
-    run_steps_with_lazy_snapshot_and_modules_and_entry(
-        build_context,
-        steps,
-        io,
-        modules,
-        types,
-        None,
-    )
+    run_steps_with_lazy_snapshot_and_modules_and_entry(build_context, steps, io, modules, None)
 }
 
 /// Same as [`run_steps_with_lazy_snapshot_and_modules`], plus the entry
@@ -248,7 +240,6 @@ pub fn run_steps_with_lazy_snapshot_and_modules_and_entry(
     steps: &[Step],
     io: ExecIo,
     modules: Vec<HostModule<DefaultProcessManager>>,
-    types: Vec<&'static TypeDescriptor>,
     entry_file: Option<GuardedPath>,
 ) -> DiagnosticResult<LazyRunOutput> {
     let mut resolver = PathResolver::new_lazy(build_context.clone())?;
@@ -261,7 +252,6 @@ pub fn run_steps_with_lazy_snapshot_and_modules_and_entry(
         default_process_manager(),
         io,
         modules,
-        types,
         entry_file,
     ) {
         Ok((final_cwd, fs, bindings)) => Ok(LazyRunOutput {
@@ -343,13 +333,13 @@ pub fn run_steps_with_manager<P: ProcessManager>(
     process: P,
     io: ExecIo,
 ) -> DiagnosticResult<(GuardedPath, Box<dyn WorkspaceFs>, BTreeMap<String, Value>)> {
-    run_steps_with_manager_with_modules(fs, steps, process, io, Vec::new(), Vec::new())
+    run_steps_with_manager_with_modules(fs, steps, process, io, Vec::new())
 }
 
-/// Same as [`run_steps_with_manager`], plus host modules and types. Each
+/// Same as [`run_steps_with_manager`], plus host modules. Each
 /// module's functions become callable as `MODULE::NAME` with full step
-/// context; each type descriptor becomes visible to `TYPES()` and valid for
-/// `LET $x: NAME` declarations carrying same-named opaque payloads.
+/// context; each module's types become visible to `TYPES()` after
+/// `IMPORT [MODULE]` and valid for bare `LET $x: NAME` declarations.
 /// Authors should derive entries with `#[oxdock_func]` / `#[oxdock_type]`
 /// (see `oxdock-func-macro`) and group them into [`HostModule`] instead of
 /// hand-writing metadata and glue.
@@ -360,28 +350,24 @@ pub fn run_steps_with_manager_with_modules<P: ProcessManager>(
     process: P,
     io: ExecIo,
     modules: Vec<HostModule<P>>,
-    types: Vec<&'static self::typing::TypeDescriptor>,
 ) -> DiagnosticResult<(GuardedPath, Box<dyn WorkspaceFs>, BTreeMap<String, Value>)> {
-    run_steps_with_manager_with_modules_and_entry(fs, steps, process, io, modules, types, None)
+    run_steps_with_manager_with_modules_and_entry(fs, steps, process, io, modules, None)
 }
 
 /// Same as [`run_steps_with_manager_with_modules`], plus the entry script
 /// file (#115): top-level relative `IMPORT` paths resolve against its
 /// parent directory. `None` resolves imports against the workspace root.
 #[allow(clippy::type_complexity)]
-#[allow(clippy::too_many_arguments)]
 pub fn run_steps_with_manager_with_modules_and_entry<P: ProcessManager>(
     fs: Box<dyn WorkspaceFs>,
     steps: &[Step],
     process: P,
     io: ExecIo,
     modules: Vec<HostModule<P>>,
-    types: Vec<&'static self::typing::TypeDescriptor>,
     entry_file: Option<GuardedPath>,
 ) -> DiagnosticResult<(GuardedPath, Box<dyn WorkspaceFs>, BTreeMap<String, Value>)> {
     let mut state = new_state(fs, io)?;
     state.entry_file = entry_file;
-    state.module_table = build_module_table(&modules);
     for module in &modules {
         // Pre-run checks first: unmapped services fail here, before the
         // first step executes and with zero side effects.
@@ -389,9 +375,6 @@ pub fn run_steps_with_manager_with_modules_and_entry<P: ProcessManager>(
     }
     for module in modules {
         state.register_module(module);
-    }
-    for descriptor in types {
-        state.register_type(descriptor);
     }
     finish_run(state, process, steps)
 }
@@ -453,9 +436,11 @@ pub(crate) fn new_state<P: ProcessManager>(
         executed_alias_targets: std::collections::HashMap::new(),
         call_alias_frames: Vec::new(),
         scope_alias_frames: Vec::new(),
+        scope_harvest_frames: Vec::new(),
         init_scope_depths: Vec::new(),
         func_floors: Vec::new(),
         harvest_map: std::collections::HashMap::new(),
+        unit_top_harvests: std::collections::HashMap::new(),
         modules: std::collections::HashMap::from([(
             self::import::ENTRY_UNIT.to_string(),
             self::state::ModuleRecord::entry_record(entry_seed_envs, entry_cwd),
@@ -479,32 +464,6 @@ pub(crate) fn new_state<P: ProcessManager>(
     Ok(state)
 }
 
-/// Parse-time module table for `state`: stock `STD` builtins plus every
-/// staged host module, mirroring [`Engine::module_table`]. Imported files
-/// (#115) parse with this table so their `IMPORT [STD]` and qualified
-/// calls resolve exactly like the entry script's.
-fn build_module_table<P: ProcessManager>(
-    modules: &[self::native::HostModule<P>],
-) -> oxdock_parser::ModuleTable {
-    let mut table = self::native::std_module_table();
-    for module in modules {
-        let mut func_names = std::collections::HashSet::new();
-        for registration in &module.funcs {
-            let name = match registration {
-                self::native::HostRegistration::Stateful { name, .. } => name,
-                self::native::HostRegistration::Pure { name, .. } => name,
-                self::native::HostRegistration::Both { name, .. } => name,
-            };
-            func_names.insert(name.clone());
-        }
-        table.modules.insert(
-            module.name.clone(),
-            Some(oxdock_parser::ModuleFuncs { func_names }),
-        );
-    }
-    table
-}
-
 /// Shared validation-only entry: builds no snapshot output, runs no
 /// steps. Dry-run calls this before printing the closure so it fails
 /// where execution and `--mcp` would on script errors. Service
@@ -515,17 +474,12 @@ pub fn validate_steps_with_fs_modules_and_entry<P: ProcessManager>(
     fs: Box<dyn WorkspaceFs>,
     steps: &[Step],
     modules: Vec<HostModule<P>>,
-    types: Vec<&'static TypeDescriptor>,
     entry_file: Option<GuardedPath>,
 ) -> DiagnosticResult<()> {
     let mut state = new_state(fs, ExecIo::new())?;
     state.entry_file = entry_file;
-    state.module_table = build_module_table(&modules);
     for module in modules {
         state.register_module(module);
-    }
-    for descriptor in types {
-        state.register_type(descriptor);
     }
     validate_closure_for_run(&mut state, steps).map(|_| ())
 }
@@ -542,7 +496,7 @@ pub fn validate_closure_for_run<P: ProcessManager>(
     steps: &[Step],
 ) -> DiagnosticResult<Vec<String>> {
     let aliases = self::typing::collect_type_aliases(steps, &state.type_env)?;
-    state.restore_aliases(aliases);
+    state.set_raw_aliases_for_unit(self::import::ENTRY_UNIT, aliases);
     state.validate_function_type_tags()?;
     // Entry Frame-1 file scope (#322): index the entry top-level
     // `FUNC`s once. Every execution path (Engine, MCP, dry run)
@@ -561,10 +515,10 @@ pub fn validate_closure_for_run<P: ProcessManager>(
         .or_default();
     entry_record.steps = steps.to_vec();
     entry_record.top_funcs = top_funcs;
-    let saved_aliases = state.type_env.type_aliases.clone();
+    // Per-unit raw maps isolate by construction: closure expansion and
+    // validation record under their own units, no save/restore.
     let closure = self::import::expand_import_closure(state, steps)?;
     static_check::validate_script_closure(steps, &closure, state)?;
-    state.restore_aliases(saved_aliases);
     let mut exported = Vec::new();
     for file in &closure {
         exported.extend(file.exports.types.iter().cloned());
