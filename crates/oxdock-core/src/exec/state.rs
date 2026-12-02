@@ -1277,7 +1277,8 @@ impl<P: ProcessManager> ExecState<P> {
         self.pop_var_scope();
         let depth = self.scope_stack.len();
         self.scope_alias_frames.retain(|frame| frame.depth <= depth);
-        self.scope_harvest_frames.retain(|frame| frame.depth <= depth);
+        self.scope_harvest_frames
+            .retain(|frame| frame.depth <= depth);
         Ok(())
     }
     pub(super) fn declare_var(

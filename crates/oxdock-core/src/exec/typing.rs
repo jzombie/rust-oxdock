@@ -640,11 +640,7 @@ impl TypeSnapshot {
     /// Replace a unit's local alias definitions. Locals only:
     /// harvested bare imports live in `ExecState::unit_top_harvests`,
     /// never here, so a blind replace cannot erase harvests.
-    pub(super) fn set_raw_aliases_for_unit(
-        &mut self,
-        unit: &str,
-        next: HashMap<String, String>,
-    ) {
+    pub(super) fn set_raw_aliases_for_unit(&mut self, unit: &str, next: HashMap<String, String>) {
         self.raw_aliases.insert(unit.to_string(), next);
     }
 
@@ -741,9 +737,7 @@ fn resolve_spelled_shared<L: SpelledLookup>(
     }
     match spelled {
         Spelled::Named(name) => resolve_leaf_shared(lookup, unit, name, depth),
-        Spelled::Generic { name, args } => {
-            build_generic_shared(lookup, unit, name, args, depth)
-        }
+        Spelled::Generic { name, args } => build_generic_shared(lookup, unit, name, args, depth),
         Spelled::Union(members) => {
             let mut out = Vec::with_capacity(members.len());
             for member in members {
@@ -785,11 +779,13 @@ fn build_generic_shared<L: SpelledLookup>(
         return Err(typing_diag::typing_no_args(name));
     }
     if name == HANDLE_TYPE_NAME {
-        let [SpelledField {
-            name: None,
-            ty: payload,
-            ..
-        }] = args
+        let [
+            SpelledField {
+                name: None,
+                ty: payload,
+                ..
+            },
+        ] = args
         else {
             return Err(typing_diag::typing_handle_arity());
         };
@@ -797,22 +793,26 @@ fn build_generic_shared<L: SpelledLookup>(
         return Ok(TypeTag::HandleOf(std::sync::Arc::new(payload)));
     }
     if name == LIST_TYPE_NAME {
-        let [SpelledField {
-            name: None,
-            ty: element,
-            ..
-        }] = args
+        let [
+            SpelledField {
+                name: None,
+                ty: element,
+                ..
+            },
+        ] = args
         else {
             return Err(typing_diag::typing_list_arity());
         };
         let element = resolve_spelled_shared(lookup, unit, element, depth + 1)?;
         return Ok(TypeTag::ListOf(std::sync::Arc::new(element)));
     }
-    if let [SpelledField {
-        name: None,
-        ty: inner,
-        ..
-    }] = args
+    if let [
+        SpelledField {
+            name: None,
+            ty: inner,
+            ..
+        },
+    ] = args
     {
         let value_tag = resolve_spelled_shared(lookup, unit, inner, depth + 1)?;
         return Ok(TypeTag::MapOf(std::sync::Arc::new(value_tag)));
@@ -1387,10 +1387,8 @@ pub fn build_unit_tables(
                     // Same shape stays idempotent, distinct shapes
                     // collide. Only top-level requests reach here.
                     if !tags_equal(&existing, &tag) {
-                        let (defining, host_prev) = harvest_sources
-                            .get(&key)
-                            .cloned()
-                            .unwrap_or((None, None));
+                        let (defining, host_prev) =
+                            harvest_sources.get(&key).cloned().unwrap_or((None, None));
                         return Err(typing_diag::typing_harvest_collision(
                             &req.name,
                             &describe_harvest_source(&defining, &host_prev),
@@ -1399,10 +1397,7 @@ pub fn build_unit_tables(
                     }
                     continue;
                 }
-                harvest_sources.insert(
-                    key.clone(),
-                    (req.defining.clone(), req.host.clone()),
-                );
+                harvest_sources.insert(key.clone(), (req.defining.clone(), req.host.clone()));
                 resolver.harvested.insert(key, tag);
             }
             continue;

@@ -650,10 +650,7 @@ fn scoped_bare_harvest_unwinds_on_pop() {
         !visible.contains("BAR"),
         "scoped harvest unwinds with its block"
     );
-    assert!(
-        visible.contains("TOP"),
-        "unit-top harvest survives the pop"
-    );
+    assert!(visible.contains("TOP"), "unit-top harvest survives the pop");
     // The unit-top raw map never held the scoped name: only the
     // frame did, so nothing leaks into later introspection.
     assert!(
@@ -11091,8 +11088,8 @@ fn workflow_inline_scripts_pass_static_gate() {
                 init_scope_depths: Vec::new(),
                 func_floors: Vec::new(),
                 harvest_map: std::collections::HashMap::new(),
-        unit_top_harvests: std::collections::HashMap::new(),
-        unit_top_harvest_shapes: std::collections::HashMap::new(),
+                unit_top_harvests: std::collections::HashMap::new(),
+                unit_top_harvest_shapes: std::collections::HashMap::new(),
                 modules: std::collections::HashMap::from([(
                     super::import::ENTRY_UNIT.to_string(),
                     super::state::ModuleRecord::entry_record(

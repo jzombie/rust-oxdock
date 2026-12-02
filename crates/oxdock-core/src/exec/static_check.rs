@@ -720,8 +720,7 @@ fn with_scope_aliases<P: ProcessManager, R>(
     aliases: &[(String, String)],
     f: impl FnOnce(&mut ExecState<P>) -> DiagnosticResult<R>,
 ) -> DiagnosticResult<R> {
-    let map: std::collections::HashMap<String, String> =
-        aliases.iter().cloned().collect();
+    let map: std::collections::HashMap<String, String> = aliases.iter().cloned().collect();
     exec.set_raw_aliases_for_unit(unit, map);
     f(&mut *exec)
 }
@@ -4192,9 +4191,9 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         // call floor), and block-local harvests never seed functions.
         let unit = super::import::unit_key(info.module.as_deref());
         if info.module.is_none() {
-            if let Some(scoped) = self
-                .entry_harvest_scopes
-                .get(&(info.name.clone(), info.line, info.col))
+            if let Some(scoped) =
+                self.entry_harvest_scopes
+                    .get(&(info.name.clone(), info.line, info.col))
             {
                 let owned = scoped.clone();
                 env.seed_full_harvests(&owned);
@@ -5417,8 +5416,12 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         for binding in bindings {
             if let Some(PipeTarget::Var { name }) = &binding.pipe {
                 let key = clean_var(name);
-                let tag =
-                    check_var_binding_access(env, &key, scope.site.as_ref(), &step_prefix(scope.idx))?;
+                let tag = check_var_binding_access(
+                    env,
+                    &key,
+                    scope.site.as_ref(),
+                    &step_prefix(scope.idx),
+                )?;
                 if !tags_equal(&tag, &TypeTag::Pipe) {
                     return Err(check_diag::check_pipe_mismatch(scope.idx + 1, tag.name()));
                 }

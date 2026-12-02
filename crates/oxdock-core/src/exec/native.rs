@@ -31,9 +31,7 @@ use super::typing::TypeDescriptor;
 /// describe as schemas.
 fn is_schema_identifier(name: &str) -> bool {
     fn is_ident(s: &str) -> bool {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     }
     match name.split_once(MODULE_SEPARATOR) {
         Some((alias, base)) => {
@@ -1239,13 +1237,9 @@ pub fn resolve_script_params_with_targets<P: ProcessManager>(
     func_name: &str,
     params: &[(String, String, bool)],
 ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
-    state.type_env.resolve_script_params(
-        unit,
-        alias_targets,
-        type_exports,
-        func_name,
-        params,
-    )
+    state
+        .type_env
+        .resolve_script_params(unit, alias_targets, type_exports, func_name, params)
 }
 
 /// Order-sensitive param resolution for walk-time signatures: the
@@ -3909,10 +3903,9 @@ fn types<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
             names.push(name);
         }
     }
-    let mut harvested: Vec<String> =
-        super::import::harvest_visible_for_unit(cx.state, &unit)
-            .into_iter()
-            .collect();
+    let mut harvested: Vec<String> = super::import::harvest_visible_for_unit(cx.state, &unit)
+        .into_iter()
+        .collect();
     harvested.sort();
     for name in harvested {
         if name.contains("::") || names.contains(&name) {
@@ -4005,11 +3998,7 @@ fn type_describe<P: ProcessManager>(
                 || (cx.state.alias_target_for_unit(&unit, &name).is_some()
                     && !cx.state.is_host_harvest_for_unit(&unit, &name));
             if !is_script_alias {
-                let bare = name
-                    .rsplit("::")
-                    .next()
-                    .unwrap_or(&name)
-                    .to_string();
+                let bare = name.rsplit("::").next().unwrap_or(&name).to_string();
                 let mut map = BTreeMap::new();
                 map.insert("name".to_string(), Value::string(bare));
                 map.insert(

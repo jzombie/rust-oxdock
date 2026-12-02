@@ -23,8 +23,7 @@ use oxdock_parser::{
 use oxdock_process::ProcessManager;
 
 use super::state::{
-    ExecState, HarvestEntry, HarvestKey, RawFuncDef, RawTarget, ScopeAliasFrame,
-    ScopeHarvestFrame,
+    ExecState, HarvestEntry, HarvestKey, RawFuncDef, RawTarget, ScopeAliasFrame, ScopeHarvestFrame,
 };
 use super::steps::{Flow, StepCtx, execute_steps};
 
@@ -882,10 +881,9 @@ fn harvest_shape_collision<P: ProcessManager>(
         // must collide; identical shapes (or unknown shapes) stay
         // idempotent.
         if let (Some(existing_tag), Some(new)) = (
-            state.unit_top_harvest_shapes.get(&(
-                importer_unit.to_string(),
-                HarvestKey(key.to_string()),
-            )),
+            state
+                .unit_top_harvest_shapes
+                .get(&(importer_unit.to_string(), HarvestKey(key.to_string()))),
             new_tag,
         ) {
             if super::typing::tags_equal(existing_tag, new) {
@@ -908,17 +906,19 @@ fn harvest_shape_collision<P: ProcessManager>(
     // (defining-namespace resolution), never re-resolved in the
     // importer where private names would misresolve.
     if let (Some(existing_tag), Some(new)) = (
-        state.unit_top_harvest_shapes.get(&(
-            importer_unit.to_string(),
-            HarvestKey(key.to_string()),
-        )),
+        state
+            .unit_top_harvest_shapes
+            .get(&(importer_unit.to_string(), HarvestKey(key.to_string()))),
         new_tag,
     ) {
         if super::typing::tags_equal(existing_tag, new) {
             return Ok(());
         }
         return Err(import_diag::import_type_collision(
-            path, name, existing_raw, new_raw,
+            path,
+            name,
+            existing_raw,
+            new_raw,
         ));
     }
     if !(state
@@ -928,7 +928,10 @@ fn harvest_shape_collision<P: ProcessManager>(
         .is_some_and(|(a, b)| super::typing::tags_equal(&a, &b)))
     {
         return Err(import_diag::import_type_collision(
-            path, name, existing_raw, new_raw,
+            path,
+            name,
+            existing_raw,
+            new_raw,
         ));
     }
     Ok(())
@@ -1004,10 +1007,9 @@ fn insert_imported_type_unit_top<P: ProcessManager>(
             .or_default()
             .insert(key.clone(), entry);
         if let Some(tag) = new_tag {
-            state.unit_top_harvest_shapes.insert(
-                (record.importer_unit.to_string(), key),
-                tag,
-            );
+            state
+                .unit_top_harvest_shapes
+                .insert((record.importer_unit.to_string(), key), tag);
         }
     }
     Ok(())
@@ -1042,12 +1044,7 @@ pub(crate) fn insert_imported_type_for_unit<P: ProcessManager>(
             .and_then(|m| m.get(&HarvestKey(key.clone())))
         {
             let existing = existing_entry.raw.0.clone();
-            harvest_shape_collision(
-                state,
-                &import.record(&key),
-                &existing,
-                new_tag.as_ref(),
-            )?;
+            harvest_shape_collision(state, &import.record(&key), &existing, new_tag.as_ref())?;
             return Ok(());
         }
         // Caller block frames below the live call floor stay hidden
@@ -1221,7 +1218,13 @@ fn resolve_own_type_harvests_inner<P: ProcessManager>(
                     .executed_alias_targets
                     .entry(owner_unit.to_string())
                     .or_default();
-                push_alias_target(targets, harvest_path, None, Some(harvest_path.clone()), None);
+                push_alias_target(
+                    targets,
+                    harvest_path,
+                    None,
+                    Some(harvest_path.clone()),
+                    None,
+                );
             }
             continue;
         }
@@ -1641,15 +1644,7 @@ pub(crate) fn import_file<P: ProcessManager>(
                 if !type_exported.contains(name.as_str()) {
                     continue;
                 }
-                insert_imported_type(
-                    cx.state,
-                    name,
-                    target,
-                    Some(alias),
-                    path,
-                    Some(&key),
-                    None,
-                )?;
+                insert_imported_type(cx.state, name, target, Some(alias), path, Some(&key), None)?;
             }
         }
         // Initialized modules skip execution: every alias shares the
