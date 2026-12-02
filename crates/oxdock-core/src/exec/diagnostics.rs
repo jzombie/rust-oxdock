@@ -648,11 +648,7 @@ pub fn import_unknown_type(path: &str, name: &str, reason: Option<Diagnostic>) -
 
 /// IMPORT body failing validation. Takes the underlying failure
 /// verbatim: it already names the check and the cause, so no wrapper
-/// is added. By value: `validate_import_body_types` and
-/// `harvest_touches_module` only emit the static `check.*` /
-/// `typing_*` families, which carry zero `with_source`, so rendering
-/// the bare `Diagnostic` matches the retired anyhow-chain bytes
-/// exactly.
+/// is added.
 pub fn import_failed_validation(path: &str, reason: Diagnostic) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_IMPORT} `{path}` failed validation: {reason_text}");
@@ -1146,6 +1142,16 @@ pub fn func_arg_expects_custom(func: &str, param: &str, expected: &str, got: &st
             (FIELD_EXPECTED, expected),
             (FIELD_GOT, got),
         ]),
+    )
+}
+
+/// Call reached execution without closure type tables for its unit.
+pub fn eval_closure_missing(unit: &str) -> Diagnostic {
+    let message = format!("unit `{unit}` has no type tables; the run bypassed closure compilation");
+    Diagnostic::new(
+        "dsl.eval.closure_missing",
+        message,
+        Diagnostic::make_fields(&[("unit", unit)]),
     )
 }
 

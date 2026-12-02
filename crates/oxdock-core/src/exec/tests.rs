@@ -1065,7 +1065,6 @@ fn create_exec_state(fs: MockFs) -> ExecState<MockProcessManager> {
                 fs.root().clone(),
             ),
         )]),
-        validated_modules: std::collections::HashSet::new(),
         module_stack: Vec::new(),
         module_table: super::native::std_module_table(),
         type_env: super::state::TypeSnapshot::new(),
@@ -1107,6 +1106,7 @@ fn try_build_test_tables(
 fn run_with_mock_fs(steps: &[Step]) -> (GuardedPath, HashMap<String, Vec<u8>>) {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, steps).expect("closure compiles");
     let mut proc = MockProcessManager::default();
     execute_steps(
         &mut state,
@@ -4410,6 +4410,7 @@ fn run_mock_steps(
     for (key, value) in env {
         state_envs.insert(key, value);
     }
+    super::closure::compile_closure(&mut state, steps).expect("closure compiles");
     let mut proc = MockProcessManager::default();
     execute_steps(
         &mut state,
@@ -4674,18 +4675,18 @@ fn eof_drain_loop_reads_to_end_without_sentinel() {
 
 #[test]
 fn eof_rejects_non_pipe() {
-    // A non-pipe argument bails at the boundary extractor naming the
-    // expected type, mirroring the other typed builtins. (The static
-    // pass rejects it even earlier; see `static_pipe_param_*`.)
     let steps = crate::parse_script(indoc! {r#"
         IMPORT [STD]
         LET $bad: BOOL = EOF("nope")
     "#})
     .expect("parse ok");
-    let err = run_mock_steps(&steps, vec![]).expect_err("non-pipe EOF must fail");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    let err =
+        super::closure::compile_closure(&mut state, &steps).expect_err("non-pipe EOF must fail");
     assert!(
-        format!("{err:#}").contains("must be a PIPE"),
-        "boundary must name PIPE: {err:#}"
+        format!("{err:#}").contains("PIPE"),
+        "static check must name PIPE: {err:#}"
     );
 }
 
@@ -8597,6 +8598,7 @@ fn file_import_from_leaves_no_stack_or_frame_behind() {
         LET $v: STRING = LIB::F("ok")
     "#});
     let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
     let mut proc = MockProcessManager::default();
     execute_steps(
         &mut state,
@@ -11105,7 +11107,6 @@ fn workflow_inline_scripts_pass_static_gate() {
                         root.clone(),
                     ),
                 )]),
-                validated_modules: std::collections::HashSet::new(),
                 module_stack: Vec::new(),
                 module_table: super::native::std_module_table(),
                 type_env: super::state::TypeSnapshot::new(),

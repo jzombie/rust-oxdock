@@ -18,7 +18,7 @@ use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{GuardedPath, WorkspaceFs};
 use oxdock_parser::{
     ExportKind, Exports, KEYWORD_BREAK, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_FUNC,
-    KEYWORD_TYPE, MODULE_SEPARATOR, ModuleTable, Step, StepKind, TypeTag, Value, qualify,
+    KEYWORD_TYPE, MODULE_SEPARATOR, Step, StepKind, TypeTag, Value, qualify,
 };
 use oxdock_process::ProcessManager;
 
@@ -33,7 +33,10 @@ use super::steps::{Flow, StepCtx, execute_steps};
 /// CWD). Each resolved path stays guard-checked under its own root;
 /// general file ops keep workspace containment. Single owner for the
 /// fallback so expansion, execution, and dry-run previews agree.
-fn read_import_bytes(fs: &dyn WorkspaceFs, resolved: &GuardedPath) -> DiagnosticResult<Vec<u8>> {
+pub(super) fn read_import_bytes(
+    fs: &dyn WorkspaceFs,
+    resolved: &GuardedPath,
+) -> DiagnosticResult<Vec<u8>> {
     match fs.read_file(resolved) {
         Ok(bytes) => Ok(bytes),
         Err(first) => {
@@ -68,187 +71,12 @@ fn read_import_bytes(fs: &dyn WorkspaceFs, resolved: &GuardedPath) -> Diagnostic
     }
 }
 
-/// One previewed step for `--dry-run` (#115, #82): the owning file plus
-/// the step itself (line/col ride on the step).
-#[derive(Debug, Clone)]
-pub struct DryRunStep {
-    /// Owning file display path (`<stdin>` for inline runs).
-    pub file: String,
-    /// The step, with its parsed line/col intact.
-    pub step: Step,
-}
-
-/// Expand the transitive import closure without executing anything
-/// (#115 preview, #82 auditor input): every step of the entry script and
-/// of every transitively imported file, pre-order, with `IMPORT` steps
-/// included at their position. No handlers run, no processes spawn, no
-/// FS writes happen. Cycles and depth overflow fail like execution; parse
-/// errors name their file.
 /// Maximum nesting depth for file imports. Cycle detection counts exact
 /// repetition; this caps deep-but-acyclic chains the way call depth does
 /// for functions.
 pub(super) const MAX_IMPORT_DEPTH: usize = 32;
 
-pub fn dry_run_closure(
-    steps: &[Step],
-    entry_label: &str,
-    base: &GuardedPath,
-    fs: &dyn WorkspaceFs,
-    table: &ModuleTable,
-) -> DiagnosticResult<Vec<DryRunStep>> {
-    let mut out = Vec::new();
-    let mut stack: Vec<String> = Vec::new();
-    let mut cache: HashMap<String, Vec<Step>> = HashMap::new();
-    dry_run_walk(
-        steps,
-        entry_label,
-        base,
-        fs,
-        table,
-        &mut stack,
-        &mut cache,
-        &mut out,
-    )?;
-    Ok(out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dry_run_walk(
-    steps: &[Step],
-    file: &str,
-    dir: &GuardedPath,
-    fs: &dyn WorkspaceFs,
-    table: &ModuleTable,
-    stack: &mut Vec<String>,
-    cache: &mut HashMap<String, Vec<Step>>,
-    out: &mut Vec<DryRunStep>,
-) -> DiagnosticResult<()> {
-    let mut pending_enter: usize = 0;
-    let mut last_own: Option<usize> = None;
-    for step in steps {
-        // Bare module markers are directives, never file imports: no
-        // listing entry, no file load. Single owner
-        // (`bare_module_marker`) decides what counts. Opaque markers
-        // (unknown hosts for custom tables) skip the same way, never
-        // falling through to a filesystem load. Scope enters ride
-        // forward to the next emitted step so guarded blocks starting
-        // with a marker stay balanced.
-        if step.kind.bare_module_marker().is_some() {
-            pending_enter += step.scope_enter;
-            if step.scope_exit > pending_enter {
-                // Trailing exit exceeds the pending enters (a block
-                // ending with a bare marker): carry the excess onto
-                // the last emitted step from this file only, never
-                // onto steps expanded from a nested `ImportFile`.
-                let excess = step.scope_exit - pending_enter;
-                pending_enter = 0;
-                if let Some(idx) = last_own
-                    && out.get(idx).is_some_and(|s| s.file == file)
-                {
-                    out[idx].step.scope_exit += excess;
-                }
-            } else {
-                pending_enter -= step.scope_exit;
-            }
-            continue;
-        }
-        let mut emitted = step.clone();
-        emitted.scope_enter += pending_enter;
-        pending_enter = 0;
-        out.push(DryRunStep {
-            file: file.to_string(),
-            step: emitted,
-        });
-        last_own = Some(out.len() - 1);
-        if let StepKind::ImportFile { path, .. } = &step.kind {
-            let (key, body, nested_dir) = dry_run_load(fs, dir, path, table, stack, cache)?;
-            stack.push(key.clone());
-            dry_run_walk(&body, &key, &nested_dir, fs, table, stack, cache, out)?;
-            stack.pop();
-        }
-        if let StepKind::ImportFuncs {
-            path,
-            func_names,
-            type_names,
-            ..
-        } = &step.kind
-            && step.kind.bare_module_marker().is_none()
-        {
-            // Harvests never execute the file body: only its nested
-            // imports load, mirroring execution. Host type-only imports
-            // have no file; skip the load when the path is a known host
-            // module and the file is missing.
-            let load_result = dry_run_load(fs, dir, path, table, stack, cache);
-            match load_result {
-                Ok((key, body, nested_dir)) => {
-                    stack.push(key.clone());
-                    dry_run_walk_top_imports(
-                        &body,
-                        &key,
-                        &nested_dir,
-                        fs,
-                        table,
-                        stack,
-                        cache,
-                        out,
-                    )?;
-                    stack.pop();
-                }
-                Err(e) => {
-                    let is_host_type_only = func_names.is_empty()
-                        && !type_names.is_empty()
-                        && table.modules.contains_key(path);
-                    if !is_host_type_only {
-                        return Err(e);
-                    }
-                    // Host type harvest: no file body to preview.
-                }
-            }
-        }
-        dry_run_walk_kind(&step.kind, file, dir, fs, table, stack, cache, out)?;
-    }
-    Ok(())
-}
-
-/// Resolve, cycle-check, and parse one preview target, keyed for the
-/// per-run cache. Shared by full and harvest imports. Returns the
-/// display key, the parsed body, and the file's parent directory.
-#[allow(clippy::too_many_arguments)]
-fn dry_run_load(
-    fs: &dyn WorkspaceFs,
-    dir: &GuardedPath,
-    path: &str,
-    table: &ModuleTable,
-    stack: &[String],
-    cache: &mut HashMap<String, Vec<Step>>,
-) -> DiagnosticResult<(String, Vec<Step>, GuardedPath)> {
-    // Same workspace-side join as execution: imported files live in the
-    // source tree, never the snapshot. Top-level staged scripts (entry
-    // outside the workspace) fall back to the workspace root like
-    // validation and execution, so the preview lists what the run loads.
-    let resolved = dry_run_resolve(fs, dir, path, stack.is_empty())?;
-    let key = resolved.display();
-    if stack.iter().any(|p| p == &key) {
-        let mut chain = stack.to_vec();
-        chain.push(key);
-        return Err(import_diag::import_cycle(&chain));
-    }
-    if stack.len() >= MAX_IMPORT_DEPTH {
-        return Err(import_diag::import_depth_limit(MAX_IMPORT_DEPTH, path));
-    }
-    let nested_dir = resolved.parent().unwrap_or_else(|| dir.clone());
-    if let Some(cached) = cache.get(&key) {
-        return Ok((key, cached.clone(), nested_dir));
-    }
-    let parsed = read_and_parse_import(fs, &resolved, path, table)?;
-    cache.insert(key.clone(), parsed.clone());
-    Ok((key, parsed, nested_dir))
-}
-
-/// Workspace root with build-context fallback: the shared default
-/// directory behind [`import_base`] and dry-run previews. Single
-/// owner for the fallback rule; every other spelling is a call here.
-fn workspace_fallback(fs: &dyn WorkspaceFs) -> GuardedPath {
+pub(super) fn workspace_fallback(fs: &dyn WorkspaceFs) -> GuardedPath {
     fs.workspace_root()
         .cloned()
         .unwrap_or_else(|| fs.build_context().clone())
@@ -289,7 +117,7 @@ fn top_level_candidates(
     out
 }
 
-fn resolve_top_level_with(
+pub(super) fn resolve_top_level_with(
     fs: &dyn WorkspaceFs,
     dir: &GuardedPath,
     top: bool,
@@ -317,134 +145,6 @@ fn resolve_top_level_with(
     }
     dir.join(path)
         .map_err(|e| import_diag::import_cannot_resolve(path, &e))
-}
-
-/// Preview-phase entry point: no entry handle here, so the workspace
-/// root is the fallback directly. Nested imports stay
-/// importer-relative.
-fn dry_run_resolve(
-    fs: &dyn WorkspaceFs,
-    dir: &GuardedPath,
-    path: &str,
-    is_top: bool,
-) -> DiagnosticResult<GuardedPath> {
-    let fallback = workspace_fallback(fs);
-    resolve_top_level_with(fs, dir, is_top, None, is_top.then_some(&fallback), path)
-}
-
-/// Preview a harvest target: only its top-level nested imports load,
-/// mirroring [`import_funcs`].
-#[allow(clippy::too_many_arguments)]
-fn dry_run_walk_top_imports(
-    steps: &[Step],
-    file: &str,
-    dir: &GuardedPath,
-    fs: &dyn WorkspaceFs,
-    table: &ModuleTable,
-    stack: &mut Vec<String>,
-    cache: &mut HashMap<String, Vec<Step>>,
-    out: &mut Vec<DryRunStep>,
-) -> DiagnosticResult<()> {
-    for step in steps {
-        // Markers are directives: no listing entry. Single owner
-        // (`bare_module_marker`) decides; opaque markers skip too.
-        if step.kind.bare_module_marker().is_some() {
-            continue;
-        }
-        match &step.kind {
-            StepKind::ImportFile { .. } | StepKind::ImportFuncs { .. } => {
-                out.push(DryRunStep {
-                    file: file.to_string(),
-                    step: step.clone(),
-                });
-            }
-            _ => {}
-        }
-    }
-    for step in steps {
-        // Markers record no file. Single owner decides; opaque skip too.
-        if step.kind.bare_module_marker().is_some() {
-            continue;
-        }
-        if let StepKind::ImportFile { path, .. } = &step.kind {
-            let (key, body, nested_dir) = dry_run_load(fs, dir, path, table, stack, cache)?;
-            stack.push(key.clone());
-            dry_run_walk(&body, &key, &nested_dir, fs, table, stack, cache, out)?;
-            stack.pop();
-        }
-        if let StepKind::ImportFuncs {
-            path,
-            func_names,
-            type_names,
-            ..
-        } = &step.kind
-            && step.kind.bare_module_marker().is_none()
-        {
-            match dry_run_load(fs, dir, path, table, stack, cache) {
-                Ok((key, body, nested_dir)) => {
-                    stack.push(key.clone());
-                    dry_run_walk_top_imports(
-                        &body,
-                        &key,
-                        &nested_dir,
-                        fs,
-                        table,
-                        stack,
-                        cache,
-                        out,
-                    )?;
-                    stack.pop();
-                }
-                Err(e) => {
-                    let is_host_type_only = func_names.is_empty()
-                        && !type_names.is_empty()
-                        && table.modules.contains_key(path);
-                    if !is_host_type_only {
-                        return Err(e);
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Recurse into a step's nested bodies so the preview names every step,
-/// not just top-level ones. Bodies never introduce imports by themselves;
-/// `ImportFile` is handled by the caller.
-#[allow(clippy::too_many_arguments)]
-fn dry_run_walk_kind(
-    kind: &StepKind,
-    file: &str,
-    dir: &GuardedPath,
-    fs: &dyn WorkspaceFs,
-    table: &ModuleTable,
-    stack: &mut Vec<String>,
-    cache: &mut HashMap<String, Vec<Step>>,
-    out: &mut Vec<DryRunStep>,
-) -> DiagnosticResult<()> {
-    for body in child_bodies(kind) {
-        dry_run_walk(body, file, dir, fs, table, stack, cache, out)?;
-    }
-    Ok(())
-}
-
-/// Resolve, read, and parse one import target for preview: same loader
-/// rules as execution, minus validation and registration.
-fn read_and_parse_import(
-    fs: &dyn WorkspaceFs,
-    resolved: &GuardedPath,
-    path: &str,
-    table: &ModuleTable,
-) -> DiagnosticResult<Vec<Step>> {
-    let bytes =
-        read_import_bytes(fs, resolved).map_err(|e| import_diag::import_cannot_read(path, &e))?;
-    let text = std::str::from_utf8(&bytes).map_err(|e| import_diag::import_bad_utf8(path, &e))?;
-    let table = table.clone();
-    let mut reserved = super::native::builtin_function_names();
-    reserved.extend(table.reserved_base_names());
-    oxdock_parser::parse_script_with_modules(text, crate::lower_command, reserved, table)
-        .map_err(|e| import_diag::import_parse_failed(path, &e))
 }
 
 /// Execute `IMPORT [[F, G FROM "<path>" (AS <ALIAS>)?]]`: load the
@@ -609,14 +309,6 @@ pub(crate) fn import_funcs<P: ProcessManager>(
     let outcome: DiagnosticResult<()> = (|| {
         let aliases = super::typing::collect_type_aliases(&steps, &cx.state.type_env)?;
         cx.state.set_raw_aliases_for_unit(&key, aliases.clone());
-        // Proven once, trusted thereafter: files the static closure
-        // pass validated (full nested-import knowledge, same cached
-        // body) skip the single-file re-proof, which would only
-        // false-positive on nested calls. Unseen files still validate.
-        if !cx.state.validated_modules.contains(&key) {
-            super::static_check::validate_import_body_types(&steps, cx.state, &key)
-                .map_err(|e| import_diag::import_failed_validation(path, e))?;
-        }
         // Stateful harvests are rejected: the file body never runs, so
         // there is no initialized state for them to observe. Import the
         // file to share its module instead.
@@ -1642,17 +1334,6 @@ pub(crate) fn import_file<P: ProcessManager>(
     // attach and bodies re-check.
     let aliases = super::typing::collect_type_aliases(&steps, &cx.state.type_env)?;
     cx.state.set_raw_aliases_for_unit(&key, aliases.clone());
-    // Entry parity: statically validate the imported body before its
-    // first step runs. Nested imports validate when their own IMPORT
-    // steps execute.
-    // Proven once, trusted thereafter: files the static closure
-    // pass validated (full nested-import knowledge, same cached
-    // body) skip the single-file re-proof, which would only
-    // false-positive on nested calls. Unseen files still validate.
-    if !cx.state.validated_modules.contains(&key) {
-        super::static_check::validate_import_body_types(&steps, cx.state, &key)
-            .map_err(|e| import_diag::import_failed_validation(path, e))?;
-    }
     // Initialized modules skip execution: every alias shares the
     // first init's state and `RETURN`. Nothing pushed below, so the
     // outer unwinds stay balanced.
@@ -1762,7 +1443,7 @@ pub(crate) fn import_file<P: ProcessManager>(
 /// Func and type harvests track separately so `IMPORT [TYPE T, FUNC F
 /// FROM "f"]` gates each kind against its own export list.
 #[derive(Debug, Clone)]
-pub(super) struct ClosureSite {
+pub struct ClosureSite {
     pub alias: Option<String>,
     pub func_names: Option<Vec<String>>,
     pub type_names: Option<Vec<String>>,
@@ -1775,7 +1456,7 @@ pub(super) struct ClosureSite {
 /// `dir` is the directory nested harvests resolve against (the file's
 /// own directory, so per-file validation needs no filesystem).
 #[derive(Debug, Clone)]
-pub(super) struct ClosureFile {
+pub struct ClosureFile {
     pub key: String,
     pub path: String,
     pub dir: GuardedPath,

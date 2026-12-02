@@ -2961,9 +2961,6 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
             // wipe, or restore here: function-local and block-local
             // `IMPORT`s work for types exactly like `FUNC` calls.
             let owner_unit = super::import::unit_key(module_key.as_deref()).to_string();
-            // Scope resolution to the callee unit. Tables were built
-            // during the static closure; direct-API runs without a
-            // closure build them lazily here from live modules.
             if !cx
                 .state
                 .type_env
@@ -2971,57 +2968,7 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                 .units
                 .contains_key(&owner_unit)
             {
-                let mut raw_bare: HashMap<String, HashMap<String, String>> = HashMap::new();
-                for (unit, record) in cx.state.modules.iter() {
-                    // `ENTRY_UNIT` record holds entry steps when present.
-                    let aliases =
-                        super::typing::collect_type_aliases(&record.steps, &cx.state.type_env)?;
-                    raw_bare.insert(unit.clone(), aliases);
-                }
-                let mut targets_all: HashMap<String, super::native::AliasTargets> = HashMap::new();
-                for unit in raw_bare.keys() {
-                    targets_all.insert(
-                        unit.clone(),
-                        super::import::unit_alias_targets(cx.state, unit),
-                    );
-                }
-                targets_all.insert(
-                    owner_unit.clone(),
-                    super::import::unit_alias_targets(cx.state, &owner_unit),
-                );
-                let mut exports_map: HashMap<String, Vec<String>> = HashMap::new();
-                for (unit, record) in cx.state.modules.iter() {
-                    exports_map.insert(unit.clone(), record.exports.types.clone());
-                }
-                // Direct-API lazy build: no closure harvest scan here,
-                // so bare `IMPORT [TYPE T FROM "f"]` harvests have no
-                // requests to resolve on demand. Anything referencing
-                // such a name fails closed as unknown instead of
-                // silently missing: the closure path above is the
-                // owner for harvest-aware builds. Preserve runtime
-                // `harvested` across the rebuild: with zero local
-                // `TYPE` declarations the fresh tables would otherwise
-                // wipe the executed harvests the call needs.
-                let saved_harvested = cx.state.type_env.type_registry.harvested.clone();
-                super::typing::build_unit_tables(
-                    &mut cx.state.type_env,
-                    &raw_bare,
-                    &targets_all,
-                    &exports_map,
-                    &[],
-                )?;
-                for (unit, map) in saved_harvested {
-                    cx.state
-                        .type_env
-                        .type_registry
-                        .harvested
-                        .entry(unit)
-                        .or_default()
-                        .extend(map);
-                }
-                for (unit, map) in &raw_bare {
-                    cx.state.set_raw_aliases_for_unit(unit, map.clone());
-                }
+                return Err(diag::eval_closure_missing(&owner_unit));
             }
             // Module-owned bodies execute with their module on the
             // context stack, so name resolution falls back to the

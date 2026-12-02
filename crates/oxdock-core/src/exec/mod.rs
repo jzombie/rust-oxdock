@@ -1,5 +1,6 @@
 mod args;
 mod capture;
+pub(crate) mod closure;
 #[cfg(any(test, feature = "test-harness"))]
 pub mod conformance;
 pub mod diagnostics;
@@ -28,6 +29,10 @@ pub use self::remote::{
 pub use self::args::{
     json_to_value, json_to_value_typed, strip_json_comments, value_to_json, value_to_json_typed,
 };
+pub use self::closure::{
+    ClosureGraph, DryRunStep, HostModId, ImportDirective, ImportSiteId, LoweredStep, UnitId,
+    dry_run_closure,
+};
 #[cfg(any(test, feature = "test-harness"))]
 pub use self::conformance::assert_module_returns_conformance;
 pub use self::engine::{Engine, EngineOutput};
@@ -46,7 +51,6 @@ pub(crate) use self::handlers::{
     dispatch_while_loop, dispatch_with_io, dispatch_with_io_block, dispatch_workdir,
     dispatch_workspace, dispatch_write,
 };
-pub use self::import::{DryRunStep, dry_run_closure};
 pub use self::io::ExecIo;
 pub use self::io::PipeStream;
 pub use self::io::PushManifestSink;
@@ -445,7 +449,6 @@ pub(crate) fn new_state<P: ProcessManager>(
             self::import::ENTRY_UNIT.to_string(),
             self::state::ModuleRecord::entry_record(entry_seed_envs, entry_cwd),
         )]),
-        validated_modules: std::collections::HashSet::new(),
         module_stack: Vec::new(),
         module_table: self::native::std_module_table(),
         type_env: self::state::TypeSnapshot::new(),
@@ -515,15 +518,8 @@ pub fn validate_closure_for_run<P: ProcessManager>(
         .or_default();
     entry_record.steps = steps.to_vec();
     entry_record.top_funcs = top_funcs;
-    // Per-unit raw maps isolate by construction: closure expansion and
-    // validation record under their own units, no save/restore.
-    let closure = self::import::expand_import_closure(state, steps)?;
-    static_check::validate_script_closure(steps, &closure, state)?;
-    let mut exported = Vec::new();
-    for file in &closure {
-        exported.extend(file.exports.types.iter().cloned());
-    }
-    Ok(exported)
+    let graph = self::closure::compile_closure(state, steps)?;
+    Ok(graph.exports)
 }
 
 #[allow(clippy::type_complexity)]

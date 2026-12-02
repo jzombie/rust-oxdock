@@ -171,15 +171,26 @@ union narrowing and missing-return detection across untaken arms.
 
 ## 6. Execution sequence (subtractive PRs)
 
-- PR 1 — Mandatory `compile_closure` + `ImportDirective` IR + `Block`
-  trees. Delete `validate_import_body_types`, `validated_modules`,
-  lazy rebuilds, `dry_run_walk*`.
-- PR 2 — `ScopeGraph` + compile-time `TypeTag` lowering + dominance
+- [x] PR 1 (gateway + lazy-path deletions) — `closure.rs` with `UnitId` /
+  `HostModId` / `ImportDirective` IR + `LoweredStep::Block` trees +
+  `compile_closure` wired through `validate_closure_for_run`; deleted
+  `validate_import_body_types`, `validated_modules`, lazy
+  `build_unit_tables` rebuild in `execute_call_entry` (fail-closed
+  `dsl.eval.closure_missing`); nested units probe with `is_entry = false`;
+  shared test helpers and affected tests run through `compile_closure`.
+  Dry-run host-vs-file classification routes through
+  `ImportDirective::lower` (single owner).
+- [ ] PR 1 (deferred to BoundProgram) — Delete `dry_run_walk` /
+  `dry_run_walk_top_imports` (now single-owned in `closure.rs`); dry-run
+  walks `BoundProgram`. Replace `expand_walk*`, `unit_imports`,
+  `scan_harvest_steps` with `ClosureBuilder`; `ClosureGraph.directives`
+  becomes the sole resolver and is consumed instead of dropped.
+- [ ] PR 2 — `ScopeGraph` + compile-time `TypeTag` lowering + dominance
   rule + return proof. Replace `CleanResolver` + `FrozenLookup` +
   alias/harvest maps with `ScopeGraph` + `BitSet<ImportSiteId>`.
-- PR 3 — `FuncSymId`, `VarSlotId`, explicit `CoercionOp`. Delete
+- [ ] PR 3 — `FuncSymId`, `VarSlotId`, explicit `CoercionOp`. Delete
   string registry cloning and `harvest_map`.
-- PR 4 — `BoundTemplate` unification. Lower placeholders in
+- [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 
 ## 7. Acceptance

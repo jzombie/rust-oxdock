@@ -582,38 +582,6 @@ impl super::native::ModuleGraphView for CheckerConstView<'_> {
     }
 }
 
-/// Run the static pass over an imported file's body (#115). The
-/// imported top level is function-like: `RETURN` is the value channel
-/// back to the importer (allowed here, unlike entry scripts), and
-/// falling off the end yields `""` instead of failing. Nested `FUNC`
-/// bodies are fully checked like entry functions. `module` names the
-/// file's module record: top-level `LET`s seed the module environment
-/// that module-owned functions resolve against, mirroring the runtime
-/// store drain on first initialization.
-pub fn validate_import_body_types<P: ProcessManager>(
-    steps: &[Step],
-    exec: &ExecState<P>,
-    module: &str,
-) -> DiagnosticResult<()> {
-    let mut checker = Checker::new(exec);
-    checker.active_unit = super::import::unit_key(Some(module)).to_string();
-    checker.module_lets.insert(
-        module.to_string(),
-        module_lets_for_unit(steps, exec, super::import::unit_key(Some(module)))?
-            .into_iter()
-            .collect(),
-    );
-    checker
-        .module_env_unions
-        .insert(module.to_string(), file_env_union(steps));
-    checker.collect_owned(steps, Some(module))?;
-    checker.check_import_body("import", steps, Some(module))?;
-    for key in checker.func_keys() {
-        checker.func_return(&key, 0)?;
-    }
-    Ok(())
-}
-
 /// Probe whether harvesting `names` from a module body would observe
 /// module state (#115): returns the first state-touching name, if any.
 /// The file body never executes on harvest, so a stateful harvest has
@@ -1688,19 +1656,6 @@ pub fn validate_script_closure<P: ProcessManager>(
         }
         Ok(())
     })();
-    // Per-unit raw maps isolate by construction: no global restore.
-    if outcome.is_ok() {
-        // Proven once, trusted thereafter: every file in the closure
-        // passed with full nested-import knowledge, and the registry
-        // cache pins the same parsed bodies for execution. Runtime
-        // re-validation would only false-positive on nested calls, so
-        // imports skip the single-file re-proof for these keys.
-        // Unseen files (direct API use, no static pass) still
-        // validate at import time.
-        for file in files {
-            exec.validated_modules.insert(file.key.clone());
-        }
-    }
     outcome
 }
 
@@ -3319,6 +3274,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         }
     }
 
+    #[cfg(test)]
     fn func_keys(&self) -> Vec<String> {
         self.funcs.keys().cloned().collect()
     }

@@ -382,7 +382,6 @@ fn mock_state<P: ProcessManager>() -> ExecState<P> {
             super::import::ENTRY_UNIT.to_string(),
             super::state::ModuleRecord::entry_record(HashMap::new(), fs.root().clone()),
         )]),
-        validated_modules: HashSet::new(),
         module_stack: Vec::new(),
         module_table: super::native::std_module_table(),
         type_env: super::state::TypeSnapshot::new(),
