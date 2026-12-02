@@ -1,0 +1,207 @@
+# Exterminator Plan — compile-once BoundProgram (single architecture)
+
+Goal: `static_check` becomes a mandatory lowering compiler.
+`Raw &[Step] -> ClosureGraph -> BoundProgram`. Runtime executes only `BoundProgram`.
+No parallel implementations. No compat shims. Fail closed with keyed diagnostics.
+
+## 0. Non-goals
+
+No new syntax. No transitional fallbacks.
+
+## 1. Seam audit (why the current code is dual-language)
+
+| Subsystem | Static representation | Runtime representation |
+|---|---|---|
+| Lexical scope and call floors | `Env` frames + `BodyScopes` + harvest scope maps + `func_harvest_stack` in `oxdock_core::exec::static_check` | `ExecState` `var_scopes` / `const_scopes` / `scope_stack` / alias and harvest frames / `func_floors` / `executed_alias_targets` / `unit_top_harvests` in `oxdock_core::exec::state` and `oxdock_core::exec::import` |
+| Import graph and file walking | `expand_import_closure` / `expand_walk` + `unit_imports` + `scan_harvest_steps` + `merge_harvests_in` | `dry_run_walk` + `import_file` + `import_funcs` + `resolve_own_type_harvests` |
+| Type resolution | `CleanResolver` + `TypeRegistry::harvested` in `oxdock_core::exec::typing` | `FrozenLookup` + `TargetScope` + `HarvestBindings` + lazy `execute_call_entry` rebuild in `oxdock_core::exec::handlers` |
+| Callable and constant resolution | `Checker::funcs`, `home_funcs`, `Env::func_frames`, `module_const_exports` | `FunctionRegistry`, `ModuleRecord::top_funcs`, `ExecState::harvest_map`, `const_scopes` |
+| Expression and template typing vs eval | `Checker::infer_expr`, RPN checker, placeholder checker | `oxdock_core::exec::args` evaluator + `oxdock_process::expand::StreamingExpand` |
+
+## 2. Target: BoundProgram IR
+
+```text
+Raw Source / &[Step]
+        |
+        v
+Phase 1: Module and Import Loader — ClosureBuilder
+- Resolves all file/host paths once, single file-before-host rule
+- Evaluates static platform guards, prunes dead branches
+- Folds flat scope markers into Block trees + ImportDirective nodes
+- Produces immutable ClosureGraph
+        |
+        v
+Phase 2: Symbol, Scope and Type Binder — type_binder
+- Single ScopeArena, resolves every spelling once
+- Every Var/Const -> SlotId, Func -> SymId, Type -> TypeTag
+- Emits BoundProgram (zero unresolved names)
+        |
+        +--> Dry-Run Printer (walks BoundProgram)
+        +--> MCP Tool Schema Builder (reads BoundProgram exports)
+        v
+Phase 3: Pure Operational Executor
+- Indexes by SlotId / SymId / UnitId
+- Zero string type resolution, zero lazy rebuilds
+```
+
+`execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is
+deleted. All entry points go through `compile_closure` before the
+internal `execute_bound_program(&BoundProgram)` executor. Public Rust
+entry points that accept `&[Step]` (`Engine::run_steps`,
+`run_steps_with_manager*`, `run_steps_with_lazy_snapshot*`,
+`oxdock-embed`) are kept as wrappers: they run `compile_closure` first,
+then call the bound executor. `McpSession::init` compiles once; tool
+calls use `execute_bound_func(&BoundProgram, FuncSymId, &[Value])`
+directly — no synthetic `StepKind::Call` AST nodes and no
+`execute_single_step_with_generation` over raw steps. `REMOTE`
+`BoundStep::RemoteBlock` retains both the bound local body (bound
+transfer `VarAddr` values) and the serializable `Arc<[Step]>` transport
+payload required by `RemoteRunner`.
+
+## 3. Phase 1: closure builder (`closure.rs`)
+
+Replace `expand_walk`, `expand_walk_top`, `dry_run_walk`,
+`dry_run_walk_top_imports`, `unit_imports`, `scan_harvest_steps` with one
+`ClosureBuilder`.
+
+- Assign dense `UnitId` (`ENTRY = 0`) and `HostModId`.
+- Lower `IMPORT` once into:
+  - `ImportDirective::HostModule`
+  - `ImportDirective::HostTypes`
+  - `ImportDirective::FileFull`
+  - `ImportDirective::FileHarvest`
+- Single file-before-host check here. Downstream never probes filesystem or
+  `module_table` to guess file-vs-host.
+- Fold parser flat `scope_enter` / `scope_exit` markers into
+  `LoweredStep::Block { guard, body }` here. After this point zero files
+  outside `closure.rs` read scope markers. This fixes dry-run
+  `HostModule` scope-balancing by construction.
+- Delete `validate_import_body_types` and `ExecState::validated_modules`.
+  Every file compiles in the full graph before step 0. No isolated
+  single-file validation.
+- Delete lazy `build_unit_tables` rebuild in `execute_call_entry`.
+  Unit tables are immutable Phase 2 products.
+- Delete `dry_run_walk` and `dry_run_walk_top_imports`. Dry-run walks
+  `BoundProgram`.
+
+## 4. Phase 2: scope graph and type binder (`type_binder.rs`)
+
+Delete `FrozenLookup`, `TypeRegistry::harvested`,
+`ExecState::unit_top_harvests`, `ScopeHarvestFrame`, `BodyScopes`,
+harvest scope maps, and alias frame twins.
+
+- One `ScopeGraph` per unit. Every block (`{ ... }`, `IF` arm, `FOR`,
+  `WHILE`, `TIMEOUT`, `FAIL`, `REMOTE`, `ASYNC`, `FUNC` body) gets `ScopeId`
+  with a parent pointer. `FUNC` bodies parent to `unit_root_scope`:
+  call-floor isolation is structural, not `live_floor` arithmetic.
+- Bind every `LET` / param / return / `TYPE` spelling once against
+  `(UnitId, ScopeId, StepPos)` into canonical `TypeTag`. `BoundBind` and
+  `BoundFuncDef` store the tag. Runtime never parses type strings;
+  `resolve_script_params` reads bound params.
+- Single structural equality: `oxdock_core::exec::typing::tags_equal`.
+  Delete `structural_tags_equal` and `unified_const_tag` twins.
+- Single host-type owner: `TypeSnapshot::host_owned_tag_free` and
+  `TypeSnapshot::bare_across_imports`. Delete wrapper copies.
+- Single alias matcher: `oxdock_core::exec::native::classify_alias_call`
+  runs once at compile time. Runtime never formats `SCRIPT::` / `ALIAS::`
+  strings for lookup.
+- Platform guards prune in Phase 1. Environment guards assign `GuardBit`
+  in `BoundUnit`. Runtime keeps only `BitSet<ImportSiteId>` per unit.
+  `STD::TYPES()` / `STD::TYPE_DESCRIBE()` and `STD::FUNCS()` /
+  `STD::DESCRIBE()` query the same `ScopeGraph` filtered by executed
+  imports: visible type symbols plus visible function symbols
+  (`HostFuncId` / `FuncSymId`, `ALIAS::FUNC` and harvested bindings gated
+  by `BitSet<ImportSiteId>`). No runtime alias/harvest map mutation, no
+  string `FunctionRegistry` view cloning for introspection.
+
+### Dominance and call-graph rule (normative)
+
+`FUNC` body parent is `unit_root_scope`. Visibility is call-site
+dominance, never definition-site walk order:
+
+- Called during own unit top-level init: compute the unit `CallGraph`
+  earliest top-level call index. The body observes only unit-top
+  `ImportSiteId` values and `Const` / `Let` slots dominating that call.
+- Not called during own unit init (exported `.oxfile` library funcs,
+  `EXPORT`ed MCP tools, helpers reachable only from those exports):
+  the body observes the post-init unit-top scope, because external and
+  MCP callers run only after unit init completes.
+- Single-file validation is deleted, so no probe leniency exists.
+
+### Return-path verification
+
+`FuncDef` signatures declare param and return `TypeTag` values resolved
+once during signature binding. `type_binder` checks each body once for
+exhaustive return coverage (`!falls_through` for non-`VOID`) and
+synthesizes `HandleOf<T>` payload tags on `BoundStep::Async` so `Await`
+checks against the bound tag. This replaces `Checker::inferred` with an
+explicit `BoundFuncSig` + return proof, preserving `VOID` / `ANY` /
+union narrowing and missing-return detection across untaken arms.
+
+## 5. Phase 3: callables, slots, coercion, templates
+
+- `BoundCall` carries `CallTarget::Host`, `CallTarget::Script(FuncSymId)`,
+  or `CallTarget::GuardedOverloads`. Delete string `FunctionRegistry`
+  view cloning and `harvest_map`. `STD::FUNCS()` / `STD::DESCRIBE()` read
+  the same `ScopeGraph` + `BitSet<ImportSiteId>` function visibility.
+- Variable addressing splits in two. `VarAddr::Unit { unit: UnitId, slot: SlotId }`
+  addresses unit-top `LET` / `CONST` slots (fixed per unit). `VarAddr::Local
+  { frame_offset: u16, slot: SlotId }` addresses call-frame locals relative
+  to the active frame base pointer `fp`; `ASYNC` `fork()` clones live frames
+  above `fp`. Each `BoundUnit` stores `slot_names: Vec<String>` to materialize
+  `EngineOutput.bindings: BTreeMap<String, Value>` (and `EXPAND` variable maps)
+  at boundaries with zero string lookups during step execution.
+- One coercion kernel in `oxdock_core::exec::typing::coercion`:
+  `can_coerce` at compile time emits `BoundExpr::Coerce(CoercionOp)`,
+  runtime runs `apply_coercion`. Runtime never guesses coercion.
+- Compile inline `{{ ... }}` into
+  `BoundTemplatePart::{Lit, Env, Expr(BoundExpr)}` during binding.
+  `oxdock-process` inline expansion becomes a byte writer fed pre-evaluated
+  values.
+- `EXPAND <src> <dst>` (external `.tmpl` files read from `WorkspaceFs` at
+  runtime, including files written by earlier steps) is not pre-compiled.
+  `BoundStep::Expand` carries the call-site `ScopeViewId` (plus override map).
+  At runtime `StreamingExpand` calls back into `oxdock-core` with each
+  `TemplateSegment::Placeholder`: parse via `oxdock-parser`, bind with the
+  same Phase 2 expression binder against `ScopeViewId`, evaluate the resulting
+  `BoundExpr`. One binder, one evaluator; external-file expansion keeps working.
+- Guard fixes: delete `oxdock_core::exec::remote::statically_false_guard`,
+  call `oxdock_parser::guard_satisfiable`. Add a parser-owned `GuardExpr`
+  visitor for env-name collection instead of hand-matching in static.
+
+## 6. Execution sequence (subtractive PRs)
+
+- PR 1 — Mandatory `compile_closure` + `ImportDirective` IR + `Block`
+  trees. Delete `validate_import_body_types`, `validated_modules`,
+  lazy rebuilds, `dry_run_walk*`.
+- PR 2 — `ScopeGraph` + compile-time `TypeTag` lowering + dominance
+  rule + return proof. Replace `CleanResolver` + `FrozenLookup` +
+  alias/harvest maps with `ScopeGraph` + `BitSet<ImportSiteId>`.
+- PR 3 — `FuncSymId`, `VarSlotId`, explicit `CoercionOp`. Delete
+  string registry cloning and `harvest_map`.
+- PR 4 — `BoundTemplate` unification. Lower placeholders in
+  `oxdock-core`; shrink `oxdock-process` to a pure writer.
+
+## 7. Acceptance
+
+- `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is
+  deleted; public `&[Step]` Rust wrappers compile via `compile_closure`
+  before calling `execute_bound_program`. `McpSession` tool calls go through
+  `execute_bound_func`; `BoundStep::RemoteBlock` keeps its transport payload.
+- `grep -rn "scope_enter\\|scope_exit" crates/oxdock-core/src/exec`
+  hits only `closure.rs`.
+- `grep -rn "resolve_tag\\|parse_spelling" crates/oxdock-core/src/exec`
+  hits only `type_binder.rs` / `typing.rs`. Zero hits in `handlers.rs`,
+  `steps.rs`, `import.rs`, `args.rs`.
+- `ExecState` has no `AliasTargets`, `HarvestEntry`, alias/harvest
+  frames, or `validated_modules`. Dynamic `[env:...]` tracking for
+  `TYPES()` / `TYPE_DESCRIBE()` / `FUNCS()` / `DESCRIBE()` uses
+  `BitSet<ImportSiteId>` over the `ScopeGraph`.
+- `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo fmt --check`, `cargo test --workspace --tests` green.
+
+## 8. Review rule
+
+Sign-off certifies this diff: single lowering path, symbol-path
+references (no line numbers), acceptance greps run, differential
+static/runtime resolution tests green.
