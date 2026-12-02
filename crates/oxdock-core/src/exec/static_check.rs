@@ -138,6 +138,13 @@ struct FuncInfo {
     /// functions in different blocks of one unit.
     line: usize,
     col: usize,
+    /// Definition-site visible bare harvests: the walk-order set at
+    /// the `FUNC` definition. Bodies seed from this, not the
+    /// whole-file top set, so a call before the harvest fails
+    /// statically exactly like the runtime execution-order gate.
+    /// `None` keeps collection whole-file leniency; the walk fills
+    /// it in per definition.
+    harvest_seed: Option<std::collections::HashSet<String>>,
 }
 
 /// One top-level binding with its guard and constness. Guards ride along
@@ -349,6 +356,13 @@ struct Checker<'a, P: ProcessManager> {
     /// dead code, single-file probes) fall back to the full
     /// `entry_lets` union.
     entry_let_scopes: HashMap<(String, usize, usize), Vec<GuardedLet>>,
+    /// Per-entry-function top-level harvest view: unit-top harvest
+    /// names executed before the function's earliest reachable call
+    /// site, keyed by (name, line, col) like `body_scopes`. Missing
+    /// entries (uncalled, single-file probes) fall back to the full
+    /// `top_harvests` union. Module functions keep the full union:
+    /// their whole file runs before any call can land.
+    entry_harvest_scopes: HashMap<(String, usize, usize), HashSet<String>>,
     /// The entry's top-level `ENV` / `INHERIT_ENV` union, plus one per
     /// module key. Function bodies seed from the union covering their
     /// file: a module function sees its own file's prelude
@@ -712,21 +726,23 @@ fn with_scope_aliases<P: ProcessManager, R>(
     f(&mut *exec)
 }
 
-/// Merge one `IMPORT [TYPE ...]` harvest into the global directory:
-/// resolve the path against the importing file's directory through
-/// the closure (no filesystem; expansion already loaded everything),
-/// EXPORT-gate each name, collision-checked loud like the runtime.
-/// Harvests are explicit global requests, so they merge globally;
-/// file-local defs never do. Host-module harvests validate as
-/// module-owned (`MOD::X`) or globals and record nothing.
+/// Validate one `IMPORT [TYPE ...]` harvest: resolve the path against
+/// the importing file's directory through the closure (no filesystem;
+/// expansion already loaded everything) and EXPORT-gate each name.
+/// Collision checking lives in `build_unit_tables` (top-level only);
+/// persistence belongs to execution, so this records nothing and
+/// leaves runtime harvest state empty for `execute_steps`.
 fn merge_harvest<P: ProcessManager>(
-    exec: &mut ExecState<P>,
+    exec: &ExecState<P>,
     files: &[ClosureFile],
     importer_unit: &str,
     path: &str,
-    alias: Option<&str>,
+    _alias: Option<&str>,
     type_names: &[String],
 ) -> DiagnosticResult<()> {
+    // Aliased builtin harvests stay permitted as dead aliases
+    // (`S::PIPE` fails at use, never at import): disjoint-branch
+    // tests rely on the alias existing with no file targets.
     // Entry-first resolution shared with expansion: `resolve_static_top_level`
     // probes the entry dir before `dir` for entry-unit imports, so an
     // outside-workspace entry finds its sibling lib instead of aborting
@@ -764,9 +780,12 @@ fn merge_harvest<P: ProcessManager>(
     let aliases = super::typing::collect_type_aliases(&file.steps, &exec.type_env)?;
     for name in type_names {
         // Harvest validity lives in `super::import::gate_harvested_name`
-        // (single owner, shared with the runtime): gate first, persist
-        // after. The fetch below cannot miss (gated), but keeps loud
-        // failure instead of restating the scan.
+        // (single owner, shared with the runtime): gate only here.
+        // Persistence belongs to execution (`insert_imported_type_*`)
+        // and the unit-table build (`build_unit_tables` collision
+        // check), so validation never pre-populates runtime harvest
+        // state that would leak unexecuted or function-local names
+        // into `TYPES()` or sibling scopes.
         super::import::gate_harvested_name(
             ExportKind::Type,
             &file.steps,
@@ -774,19 +793,9 @@ fn merge_harvest<P: ProcessManager>(
             name,
             path,
         )?;
-        let Some(target) = aliases.get(name) else {
+        if !aliases.contains_key(name) {
             return Err(check_diag::import_unknown_type(path, name, None));
-        };
-        let import = super::import::HarvestImport {
-            importer_unit,
-            name,
-            target,
-            alias,
-            path,
-            defining: Some(&key),
-            host: None,
-        };
-        super::import::insert_imported_type_for_unit(exec, &import)?;
+        }
     }
     Ok(())
 }
@@ -838,13 +847,13 @@ fn collect_func_harvest_edges<P: ProcessManager>(
     Ok(())
 }
 
-/// Merge every `IMPORT [TYPE ...]` harvest in `steps` (including
+/// Validate every `IMPORT [TYPE ...]` harvest in `steps` (including
 /// nested bodies: validation is conservative, like expansion).
 /// The importer unit selects entry-first closure-key resolution for
 /// the entry unit; file units resolve purely against their own
 /// directory (see `merge_harvest`).
 fn merge_harvests_in<P: ProcessManager>(
-    exec: &mut ExecState<P>,
+    exec: &ExecState<P>,
     files: &[ClosureFile],
     importer_unit: &str,
     steps: &[Step],
@@ -1304,6 +1313,7 @@ pub fn validate_script_closure<P: ProcessManager>(
             &entry_targets,
             &type_exports_for_scopes,
         )?;
+        let entry_harvest_scopes = entry_harvest_scopes(entry, &all_funcs, &top_harvests);
         // Infer every collected function under its owner's scope
         // FIRST, into one shared memo, so call sites reuse
         // owner-checked signatures instead of inferring in whatever
@@ -1369,6 +1379,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &owner_targets,
                     &body_scopes,
                     &entry_let_scopes,
+                    &entry_harvest_scopes,
                     &file_targets,
                     import_ctx,
                     &top_harvests,
@@ -1442,6 +1453,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &owner_targets,
                     &body_scopes,
                     &entry_let_scopes,
+                    &entry_harvest_scopes,
                     &file_targets,
                     import_ctx,
                     &top_harvests,
@@ -1476,6 +1488,7 @@ pub fn validate_script_closure<P: ProcessManager>(
             alias_targets: &super::native::AliasTargets,
             body_scopes: &BodyScopes,
             entry_let_scopes: &HashMap<(String, usize, usize), Vec<GuardedLet>>,
+            entry_harvest_scopes: &HashMap<(String, usize, usize), HashSet<String>>,
             file_targets: &HashMap<String, super::native::AliasTargets>,
             import_ctx: Option<ImportResolveCtx<'a>>,
             top_harvests: &HashMap<String, HashSet<String>>,
@@ -1497,6 +1510,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                 .collect();
             checker.entry_lets = entry_lets.to_vec();
             checker.entry_let_scopes = entry_let_scopes.clone();
+            checker.entry_harvest_scopes = entry_harvest_scopes.clone();
             checker.inferred = inferred.clone();
             checker.strict_qualified = true;
             checker.alias_targets = alias_targets.clone();
@@ -1530,6 +1544,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                 &empty_targets,
                 &body_scopes,
                 &entry_let_scopes,
+                &entry_harvest_scopes,
                 &file_targets,
                 Some(ImportResolveCtx {
                     files,
@@ -1563,6 +1578,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &empty_targets,
                     &body_scopes,
                     &entry_let_scopes,
+                    &entry_harvest_scopes,
                     &file_targets,
                     Some(ImportResolveCtx {
                         files,
@@ -2434,7 +2450,134 @@ fn entry_let_scopes<P: ProcessManager>(
     }
     Ok(out)
 }
-/// Per-function import overlay: the enclosing unit's top-level imports.
+/// Per-entry-function top-level harvest view: unit-top harvest names
+/// executed before the function's earliest reachable call site. Entry
+/// scripts run top level sequentially, so a call before a harvest
+/// reads uninitialized state at runtime; the static gate must fail it
+/// instead of seeding the full union. Uncalled functions keep no
+/// entry (callers fall back to the full union): dead code stays
+/// lenient like the single-file probes. Block-local harvests never
+/// land here: only depth-zero top-level harvests seed functions, so
+/// a block-defined `FUNC` can never observe an enclosing `IF` block
+/// harvest that its runtime call floor would hide.
+fn entry_harvest_scopes(
+    entry: &[Step],
+    all_funcs: &HashMap<String, FuncInfo>,
+    top_harvests: &HashMap<String, HashSet<String>>,
+) -> HashMap<(String, usize, usize), HashSet<String>> {
+    // Ordered top-level harvests: (name, step idx) in textual order.
+    let mut ordered: Vec<(String, usize)> = Vec::new();
+    {
+        let mut depth: usize = 0;
+        for (idx, step) in entry.iter().enumerate() {
+            depth = depth.saturating_add(step.scope_enter);
+            let live_top =
+                depth == 0 && !matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead);
+            if live_top
+                && !matches!(step.kind, StepKind::FuncDef { .. })
+                && let StepKind::ImportFuncs {
+                    type_names, alias, ..
+                } = &step.kind
+                && oxdock_parser::is_bare_type_harvest_parts(alias.as_deref(), type_names)
+            {
+                for t in type_names {
+                    if !ordered.iter().any(|(n, _)| n == t) {
+                        ordered.push((t.clone(), idx));
+                    }
+                }
+            }
+            depth = depth.saturating_sub(step.scope_exit);
+        }
+    }
+    if ordered.is_empty() {
+        return HashMap::new();
+    }
+    // Direct top-level mentions per bare name (definitions excluded).
+    // Dead-guarded steps never execute, so their calls must not pin
+    // `earliest` before a later harvest.
+    let mut top_direct: HashMap<String, usize> = HashMap::new();
+    for (idx, step) in entry.iter().enumerate() {
+        if matches!(step.kind, StepKind::FuncDef { .. }) {
+            continue;
+        }
+        if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
+            continue;
+        }
+        let mut names = Vec::new();
+        step_call_names(&step.kind, false, &mut names);
+        for name in names {
+            top_direct
+                .entry(name)
+                .and_modify(|at| *at = (*at).min(idx))
+                .or_insert(idx);
+        }
+    }
+    let mut funcs: Vec<(String, usize, usize)> = Vec::new();
+    let mut callees: HashMap<(String, usize, usize), Vec<String>> = HashMap::new();
+    for info in all_funcs.values() {
+        if info.module.is_some() {
+            continue;
+        }
+        let key = (info.name.clone(), info.line, info.col);
+        if callees.contains_key(&key) {
+            continue;
+        }
+        let mut names = Vec::new();
+        for step in &info.body {
+            step_call_names(&step.kind, true, &mut names);
+        }
+        funcs.push(key.clone());
+        callees.insert(key, names);
+    }
+    let mut earliest: HashMap<(String, usize, usize), usize> = HashMap::new();
+    for key in &funcs {
+        earliest.insert(
+            key.clone(),
+            top_direct.get(&key.0).copied().unwrap_or(usize::MAX),
+        );
+    }
+    for _ in 0..funcs.len() {
+        let mut changed = false;
+        for caller in &funcs {
+            let at = earliest[caller];
+            if at == usize::MAX {
+                continue;
+            }
+            for callee_name in callees[caller].clone() {
+                for callee in funcs.iter().filter(|key| key.0 == callee_name) {
+                    if earliest[callee] > at {
+                        earliest.insert(callee.clone(), at);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let unit_top: HashSet<String> = top_harvests
+        .get(super::import::ENTRY_UNIT)
+        .cloned()
+        .unwrap_or_default();
+    let mut out = HashMap::new();
+    for key in &funcs {
+        let Some(&at) = earliest.get(key) else {
+            continue;
+        };
+        if at == usize::MAX {
+            continue;
+        }
+        let scoped: HashSet<String> = ordered
+            .iter()
+            .filter(|(_, hidx)| *hidx < at)
+            .map(|(n, _)| n.clone())
+            .filter(|n| unit_top.contains(n))
+            .collect();
+        out.insert(key.clone(), scoped);
+    }
+    out
+}
 /// The walk appends the body's own imports to its lexical frame when
 /// the body is checked (block-nested imports land in deeper frames),
 /// so function-local imports resolve inside their function without
@@ -2901,6 +3044,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             harvested: HashMap::new(),
             top_harvests: HashMap::new(),
             entry_let_scopes: HashMap::new(),
+            entry_harvest_scopes: HashMap::new(),
             alias_targets: HashMap::new(),
             import_ctx: None,
             module_const_exports: HashMap::new(),
@@ -3520,6 +3664,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             name: name.to_string(),
             line,
             col,
+            harvest_seed: None,
         })
     }
 
@@ -4035,14 +4180,36 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         // restoring the unit sets afterward on every path. Type
         // resolution also scopes to the owning unit so unimported
         // qualified names fail per body, never via caller globals.
-        // Bare harvests seed leniently from the unit's top-level
-        // harvests only: bodies run at call time, when top-level
-        // `IMPORT`s have executed, but one function's local harvest
-        // never leaks into a sibling body (mirroring the runtime
-        // call floor). The body's own harvests accumulate in walk
-        // order on top of this seed.
+        // Bare harvests seed from call-site visibility: entry
+        // functions observe only unit-top harvests executed before
+        // their earliest reachable call (mirroring runtime execution
+        // order, like `entry_let_scopes`); uncalled bodies and
+        // single-file probes keep the full union (dead code stays
+        // lenient). Module functions keep their file's full union:
+        // the whole file runs before any call can land. The body's
+        // own harvests accumulate in walk order on top of this seed.
+        // Sibling-local harvests never leak (mirroring the runtime
+        // call floor), and block-local harvests never seed functions.
         let unit = super::import::unit_key(info.module.as_deref());
-        if let Some(top) = self.top_harvests.get(unit) {
+        if info.module.is_none() {
+            if let Some(scoped) = self
+                .entry_harvest_scopes
+                .get(&(info.name.clone(), info.line, info.col))
+            {
+                let owned = scoped.clone();
+                env.seed_full_harvests(&owned);
+            } else if let Some(seed) = info.harvest_seed.as_ref() {
+                // Walk-built seed (definition-site unit-top only) for
+                // paths without an earliest-call entry; collection
+                // infos without a seed fall through to the full union
+                // below.
+                let owned = seed.clone();
+                env.seed_full_harvests(&owned);
+            } else if let Some(top) = self.top_harvests.get(unit) {
+                let owned = top.clone();
+                env.seed_full_harvests(&owned);
+            }
+        } else if let Some(top) = self.top_harvests.get(unit) {
             let owned = top.clone();
             env.seed_full_harvests(&owned);
         }
@@ -4703,6 +4870,29 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 self.exec
                     .check_return_tag(&format!("function `{name}` returns"), &declared)
                     .map_err(|err| check_diag::check_func_tag(name, err))?;
+                // Definition-site harvest seed: walk-order visible set
+                // intersected with unit-top harvests. Every `FUNC`
+                // body runs above its own call floor at runtime and
+                // can only ever observe unit-top harvests, never an
+                // enclosing `IF`/guard/function block frame. Top-level
+                // `FUNC`s seed `None` so uncalled and MCP-exported
+                // entry functions fall through to the full unit-top
+                // union (or their earliest-call scope); only nested
+                // or block-scoped definitions carry a seed.
+                let unit_key = self.active_unit.clone();
+                let def_seed = match self.top_harvests.get(&unit_key) {
+                    Some(top) => visible
+                        .intersection(top)
+                        .cloned()
+                        .collect::<std::collections::HashSet<String>>(),
+                    None => std::collections::HashSet::new(),
+                };
+                let harvest_seed =
+                    if env.harvest_frames.len() == 1 && matches!(scope.ret, RetCtx::Top) {
+                        None
+                    } else {
+                        Some(def_seed)
+                    };
                 let info = FuncInfo {
                     params: resolved,
                     declared,
@@ -4712,6 +4902,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     name: name.clone(),
                     line: step.line,
                     col: step.col,
+                    harvest_seed,
                 };
                 // Register before validating the body: later steps in
                 // this walk resolve the nested def (mirroring runtime
@@ -5221,7 +5412,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         env: &Env,
         bindings: &[IoBinding],
         scope: &Scope,
-        idx: usize,
+        _idx: usize,
     ) -> DiagnosticResult<()> {
         for binding in bindings {
             if let Some(PipeTarget::Var { name }) = &binding.pipe {
@@ -5229,7 +5420,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 let tag =
                     check_var_binding_access(env, &key, scope.site.as_ref(), &step_prefix(scope.idx))?;
                 if !tags_equal(&tag, &TypeTag::Pipe) {
-                    return Err(check_diag::check_pipe_mismatch(idx + 1, tag.name()));
+                    return Err(check_diag::check_pipe_mismatch(scope.idx + 1, tag.name()));
                 }
             }
         }

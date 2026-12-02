@@ -26,6 +26,26 @@ use super::state::{ExecState, TypeSnapshot};
 use super::steps::StepCtx;
 use super::typing::TypeDescriptor;
 
+/// Identifier-only schema names (`NAME` or `ALIAS::NAME`): inline
+/// structural spellings (`MAP<x: INT>`, unions, generics) never
+/// describe as schemas.
+fn is_schema_identifier(name: &str) -> bool {
+    fn is_ident(s: &str) -> bool {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+    match name.split_once(MODULE_SEPARATOR) {
+        Some((alias, base)) => {
+            !alias.contains(MODULE_SEPARATOR)
+                && !base.contains(MODULE_SEPARATOR)
+                && is_ident(alias)
+                && is_ident(base)
+        }
+        None => is_ident(name),
+    }
+}
+
 /// Origin of a callable in the unified function registry. `Script` is an
 /// interpreted `FUNC` body; `HostCtx` and `HostPure` are compiled Rust
 /// functions (the `#[oxdock_func]` host export macro). Builtins and
@@ -3889,17 +3909,23 @@ fn types<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
             names.push(name);
         }
     }
-    for name in super::import::harvest_visible_for_unit(cx.state, &unit) {
+    let mut harvested: Vec<String> =
+        super::import::harvest_visible_for_unit(cx.state, &unit)
+            .into_iter()
+            .collect();
+    harvested.sort();
+    for name in harvested {
         if name.contains("::") || names.contains(&name) {
             continue;
         }
         // Visible harvests list only when they resolve (unit-top or
         // live scope); hidden caller frames never leak via TYPES().
-        if cx.state.resolve_tag(&name).is_ok() && !cx
-            .state
-            .type_env
-            .alias_names_for_unit(&unit)
-            .contains(&name)
+        if cx.state.resolve_tag(&name).is_ok()
+            && !cx
+                .state
+                .type_env
+                .alias_names_for_unit(&unit)
+                .contains(&name)
         {
             names.push(name);
         }
@@ -3956,15 +3982,36 @@ fn type_describe<P: ProcessManager>(
     if let Ok(tag) = cx.state.resolve_tag(&name) {
         // Record schemas have no static descriptor: describe from the
         // resolved shape so every name TYPES() lists also describes.
-        // Script aliases resolving to a record shape still introspect
-        // as aliases (canonical target spelling), so skip this branch
-        // when an alias target exists and let the alias path below own
-        // it.
-        if let TypeTag::Record(_) = &tag {
+        // Only identifier spellings (`NAME` or `ALIAS::NAME`) qualify:
+        // inline structural spellings (`MAP<x: INT>`) never describe
+        // as schemas. Script aliases resolving to a record shape still
+        // introspect as aliases (canonical target spelling), so skip
+        // this branch when the name is a script alias and let the
+        // alias path below own it. Bare-harvested host `RecordSchema`s
+        // (`IMPORT [TYPE EMP FROM "TEST"]` storing `TEST::EMP`) report
+        // `record schema` exactly like `IMPORT [TEST]` does: only a
+        // local alias or a file-harvest target counts as an alias.
+        // Display uses the bare schema name, so a qualified
+        // `TEST::EMP` reports `EMP`.
+        if let TypeTag::Record(_) = &tag
+            && is_schema_identifier(&name)
+        {
             let unit = super::import::active_unit_key(cx.state);
-            if cx.state.alias_target_for_unit(&unit, &name).is_none() {
+            let is_script_alias = cx
+                .state
+                .type_env
+                .alias_names_for_unit(&unit)
+                .contains(&name)
+                || (cx.state.alias_target_for_unit(&unit, &name).is_some()
+                    && !cx.state.is_host_harvest_for_unit(&unit, &name));
+            if !is_script_alias {
+                let bare = name
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(&name)
+                    .to_string();
                 let mut map = BTreeMap::new();
-                map.insert("name".to_string(), Value::string(name.clone()));
+                map.insert("name".to_string(), Value::string(bare));
                 map.insert(
                     "summary".to_string(),
                     Value::string(format!("record schema {}", render_structural(&tag))),

@@ -267,13 +267,17 @@ pub struct ExecState<P: ProcessManager> {
     /// to defining file key. Harvests persist through this map past
     /// init pops, never through scope frames.
     pub(super) harvest_map: HashMap<(String, String), String>,
+    /// Executed unit-top bare harvests: importer unit to harvest key
+    /// to entry (raw spelling plus defining-namespace shape). Single
+    /// owner is the harvest record path; `fork` flattens live scope
+    /// entries here. Locals stay in `type_env.raw_aliases`, so the
+    /// two stores can never skew or pollute each other.
+    pub(super) unit_top_harvests: HashMap<String, HashMap<HarvestKey, HarvestEntry>>,
     /// Executed unit-top bare-harvest shapes: (importer unit, harvest
     /// key) to the resolved tag in the defining file's namespace.
-    /// Raw spellings live in `type_env.raw_aliases`; this map holds
-    /// the shape alongside so same-spelling/different-shape harvests
-    /// (`LIST<INNER>` with private incompatible `INNER`s) collide
-    /// instead of passing as idempotent. Single owner is the harvest
-    /// record path; `fork` flattens live scope shapes here.
+    /// Kept in lockstep with `unit_top_harvests` for collision
+    /// checks that still key by tuple; new code prefers
+    /// `unit_top_harvests`.
     pub(super) unit_top_harvest_shapes: HashMap<(String, HarvestKey), TypeTag>,
     /// Parse-time module table (#115): imported files parse with the same
     /// table as the entry script.
@@ -345,11 +349,17 @@ pub(super) struct RawTarget(pub(super) String);
 /// resolved in the defining file's namespace (`None` for builtins
 /// and lazy-path unknowns, which fall back to raw comparison).
 /// Single entry keeps spelling and shape in lockstep, so forks and
-/// collision checks cannot skew them.
+/// collision checks cannot skew them. `from_host` records whether
+/// the harvest came from a host module (`IMPORT [TYPE T FROM "MOD"]`
+/// with no defining file): `TYPE_DESCRIBE` uses it to tell a
+/// bare-harvested host `RecordSchema` (record schema) from a file
+/// harvest or local alias (script alias), even when the raw target
+/// text coincides (`TEST::EMP` as a file re-export spelling).
 #[derive(Clone, Debug)]
 pub(super) struct HarvestEntry {
     pub(super) raw: RawTarget,
     pub(super) shape: Option<TypeTag>,
+    pub(super) from_host: bool,
 }
 
 /// One live block's bare-harvest names: the scope-stack depth at
@@ -1044,7 +1054,8 @@ impl<P: ProcessManager> ExecState<P> {
         // at or above the live call floor for their unit survive,
         // so hidden caller block-local harvests never leak into
         // async children spawned inside callees.
-        let mut type_env = self.type_env.clone();
+        let type_env = self.type_env.clone();
+        let mut unit_top_harvests = self.unit_top_harvests.clone();
         let mut unit_top_harvest_shapes = self.unit_top_harvest_shapes.clone();
         for frame in &self.scope_harvest_frames {
             let mut live_floor = 0;
@@ -1057,15 +1068,14 @@ impl<P: ProcessManager> ExecState<P> {
             if frame.depth < live_floor {
                 continue;
             }
-            let raws = type_env.raw_aliases.entry(frame.unit.clone()).or_default();
+            let unit_map = unit_top_harvests.entry(frame.unit.clone()).or_default();
             for (key, entry) in &frame.entries {
-                raws.entry(key.0.clone())
-                    .or_insert_with(|| entry.raw.0.clone());
+                unit_map.entry(key.clone()).or_insert_with(|| entry.clone());
             }
             // Flatten live scope shapes into the child's unit-top
-            // shape table alongside the raw spellings above, so
+            // shape table alongside the entries above, so
             // same-spelling/different-shape checks survive `fork`.
-            // First-wins like raws: the child observes what the
+            // First-wins like entries: the child observes what the
             // parent saw at spawn.
             for (key, entry) in frame.entries.iter() {
                 if let Some(tag) = entry.shape.clone() {
@@ -1117,6 +1127,7 @@ impl<P: ProcessManager> ExecState<P> {
             init_scope_depths: Vec::new(),
             func_floors: self.func_floors.clone(),
             harvest_map: self.harvest_map.clone(),
+            unit_top_harvests,
             unit_top_harvest_shapes,
             module_table: self.module_table.clone(),
             type_env,

@@ -1060,6 +1060,7 @@ fn create_exec_state(fs: MockFs) -> ExecState<MockProcessManager> {
         init_scope_depths: Vec::new(),
         func_floors: Vec::new(),
         harvest_map: std::collections::HashMap::new(),
+        unit_top_harvests: std::collections::HashMap::new(),
         unit_top_harvest_shapes: std::collections::HashMap::new(),
         modules: std::collections::HashMap::from([(
             super::import::ENTRY_UNIT.to_string(),
@@ -11090,6 +11091,7 @@ fn workflow_inline_scripts_pass_static_gate() {
                 init_scope_depths: Vec::new(),
                 func_floors: Vec::new(),
                 harvest_map: std::collections::HashMap::new(),
+        unit_top_harvests: std::collections::HashMap::new(),
         unit_top_harvest_shapes: std::collections::HashMap::new(),
                 modules: std::collections::HashMap::from([(
                     super::import::ENTRY_UNIT.to_string(),

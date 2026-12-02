@@ -941,6 +941,23 @@ fn host_record_schema_resolves_qualified_and_bare() {
         "b::a::c",
         "single import serves both spellings"
     );
+    // Both bare and qualified introspect as record schemas.
+    engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD, TEST]
+                LET $a: MAP<name: STRING, summary: STRING, docs: STRING> = TYPE_DESCRIBE("EMP")
+                LET $b: MAP<name: STRING, summary: STRING, docs: STRING> = TYPE_DESCRIBE("TEST::EMP")
+                WRITE out2.txt "{{ $a.name }}::{{ $b.name }}"
+            "#},
+        )
+        .expect("bare and qualified record schemas describe");
+    assert_eq!(
+        read_trimmed(&root.join("out2.txt").unwrap()),
+        "EMP::EMP",
+        "TYPE_DESCRIBE serves both spellings"
+    );
     // Without the module import both spellings fail closed.
     for spelling in ["EMP", "TEST::EMP"] {
         let err = engine

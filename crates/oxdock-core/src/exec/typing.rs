@@ -629,6 +629,7 @@ impl TypeSnapshot {
     /// Record one alias binding under its defining unit.
     /// Per-unit only: imports never touch another unit's map, so
     /// no save/restore is needed for isolation.
+    #[allow(dead_code)]
     pub(super) fn register_alias_for_unit(&mut self, unit: &str, name: String, target: String) {
         self.raw_aliases
             .entry(unit.to_string())
@@ -636,19 +637,15 @@ impl TypeSnapshot {
             .insert(name, target);
     }
 
-    /// Replace a unit's local alias definitions while preserving
-    /// executed harvests: locals come from `collect_type_aliases`,
-    /// harvests from `register_alias_for_unit`; a blind replace
-    /// would erase host/file harvests recorded earlier.
+    /// Replace a unit's local alias definitions. Locals only:
+    /// harvested bare imports live in `ExecState::unit_top_harvests`,
+    /// never here, so a blind replace cannot erase harvests.
     pub(super) fn set_raw_aliases_for_unit(
         &mut self,
         unit: &str,
         next: HashMap<String, String>,
     ) {
-        let map = self.raw_aliases.entry(unit.to_string()).or_default();
-        for (k, v) in next {
-            map.insert(k, v);
-        }
+        self.raw_aliases.insert(unit.to_string(), next);
     }
 
     /// Target-explicit rendering: runs the shared walker with the
@@ -1017,12 +1014,13 @@ pub struct HarvestRequest {
 /// Stores `TypeTag` directly so defaults and field aliases survive.
 /// Every failure propagates: broken exports fail the closure even
 /// when unused, so no dead code hides a bad shape.
+type HarvestOrigin = (Option<String>, Option<String>, bool);
 struct CleanResolver<'a> {
     state: &'a TypeSnapshot,
     raw_bare: &'a HashMap<String, HashMap<String, String>>,
     targets: &'a HashMap<String, super::native::AliasTargets>,
     exports: &'a HashMap<String, Vec<String>>,
-    harvests: HashMap<(String, String), (Option<String>, Option<String>)>,
+    harvests: HashMap<(String, String), HarvestOrigin>,
     bare_cache: HashMap<(String, String), TypeTag>,
     stack: Vec<(String, String)>,
     harvested: HashMap<(String, String), TypeTag>,
@@ -1162,7 +1160,14 @@ impl<'a> CleanResolver<'a> {
             return Ok(tag);
         }
         if let Some(tag) = self.harvested.get(&key).cloned() {
-            return Ok(tag);
+            // Alias building resolves only through top-level harvests:
+            // a cached local (function/block) harvest must not let a
+            // unit-wide `TYPE SNEAKY = BAR` leak it. Direct local uses
+            // resolve later via the frozen table gated by
+            // `harvest_visible`, never through this builder.
+            if self.harvests.contains_key(&key) {
+                return Ok(tag);
+            }
         }
         // Bare harvests resolve on demand in the importing unit's
         // namespace (single pass: no build-then-lift-then-rebuild).
@@ -1178,7 +1183,7 @@ impl<'a> CleanResolver<'a> {
         // stores; this guard covers the on-demand path they cannot
         // reach. All three query the one predicate owner.
         if TypeTag::builtin(name).is_none()
-            && let Some((defining, host)) = self.harvests.get(&key).cloned()
+            && let Some((defining, host, true)) = self.harvests.get(&key).cloned()
         {
             self.stack.push((unit.to_string(), name.to_string()));
             let out = self.harvest_tag(unit, &defining, &host, name);
@@ -1315,12 +1320,19 @@ pub fn build_unit_tables(
     // via the single shape owner (`tags_equal`).
     let mut harvest_sources: HashMap<(String, String), (Option<String>, Option<String>)> =
         HashMap::new();
-    let mut harvest_map: HashMap<(String, String), (Option<String>, Option<String>)> =
-        HashMap::new();
+    let mut harvest_map: HashMap<(String, String), HarvestOrigin> = HashMap::new();
     for req in harvests {
+        // On-demand map keeps top-level harvests only, so unit-wide
+        // `TYPE` aliases can never resolve through function- or
+        // block-local bare harvests. Walk-order `visible_harvests`
+        // gating resolves local names in their defining namespace
+        // at use sites instead.
+        if !req.top_level {
+            continue;
+        }
         harvest_map.insert(
             (req.importer.clone(), req.name.clone()),
-            (req.defining.clone(), req.host.clone()),
+            (req.defining.clone(), req.host.clone(), req.top_level),
         );
     }
     let mut resolver = CleanResolver {
@@ -1353,6 +1365,13 @@ pub fn build_unit_tables(
     // owns their "no such TYPE" report), and use sites resolve the
     // seeded ones per-unit on demand.
     for req in harvests {
+        // Fail closed on any same-name different-shape harvest in one
+        // unit (top-level or function/block-local): first-wins would
+        // silently hijack the second scope's type, so distinct shapes
+        // collide loudly instead. Same-shape different-source stays
+        // idempotent. Local scopes still resolve in walk/scope frames
+        // at use sites; the unit table holds the first shape for
+        // frozen lookups gated by `harvest_visible`.
         if req.defining.is_none() {
             // Builtins bypass host tables everywhere (a bare `PIPE`
             // is the builtin tag, never STD's `Custom` descriptor),
@@ -1365,13 +1384,9 @@ pub fn build_unit_tables(
             {
                 let key = (req.importer.clone(), req.name.clone());
                 if let Some(existing) = resolver.harvested.get(&key).cloned() {
-                    // Top-level shapes decide: same shape stays
-                    // idempotent, distinct shapes collide. Local
-                    // (non-top) harvests never collide here.
-                    if req.top_level
-                        && harvest_sources.contains_key(&key)
-                        && !tags_equal(&existing, &tag)
-                    {
+                    // Same shape stays idempotent, distinct shapes
+                    // collide. Only top-level requests reach here.
+                    if !tags_equal(&existing, &tag) {
                         let (defining, host_prev) = harvest_sources
                             .get(&key)
                             .cloned()
@@ -1384,12 +1399,10 @@ pub fn build_unit_tables(
                     }
                     continue;
                 }
-                if req.top_level {
-                    harvest_sources.insert(
-                        key.clone(),
-                        (req.defining.clone(), req.host.clone()),
-                    );
-                }
+                harvest_sources.insert(
+                    key.clone(),
+                    (req.defining.clone(), req.host.clone()),
+                );
                 resolver.harvested.insert(key, tag);
             }
             continue;
@@ -1399,10 +1412,7 @@ pub fn build_unit_tables(
         // private types compare by shape, never by raw string.
         let tag = resolver.harvest_tag(&req.importer, &req.defining, &req.host, &req.name)?;
         if let Some(existing) = resolver.harvested.get(&key).cloned() {
-            if req.top_level
-                && harvest_sources.contains_key(&key)
-                && !tags_equal(&existing, &tag)
-            {
+            if !tags_equal(&existing, &tag) {
                 let (defining, host_prev) =
                     harvest_sources.get(&key).cloned().unwrap_or((None, None));
                 return Err(typing_diag::typing_harvest_collision(
@@ -1411,15 +1421,18 @@ pub fn build_unit_tables(
                     &describe_harvest_source(&req.defining, &req.host),
                 ));
             }
-            // Same shape (or local): idempotent, first wins.
+            // Same shape: idempotent, first wins.
             continue;
         }
-        if req.top_level {
-            harvest_sources.insert(key.clone(), (req.defining.clone(), req.host.clone()));
-        }
+        harvest_sources.insert(key.clone(), (req.defining.clone(), req.host.clone()));
         resolver.harvested.insert(key, tag);
     }
     for (unit, names) in raw_bare {
+        // Every validated unit seeds an entry even with zero local
+        // `TYPE` declarations: the lazy `execute_call_entry` rebuild
+        // keys off `units` presence, and a missing entry would wipe
+        // `harvested` on first call.
+        bare_tags.entry(unit.clone()).or_default();
         // Sorted for deterministic builds: HashMap order is random
         // per process and the first failure wins, so chain heads
         // (`A0`) resolve before their tails and depth budgets trip
@@ -1660,13 +1673,28 @@ impl<P: ProcessManager> ExecState<P> {
         let alias_targets = super::import::unit_alias_targets(self, &unit);
         let exports = Self::module_type_exports(self);
         let visible = super::import::harvest_visible_for_unit(self, &unit);
-        self.type_env.resolve_tag_with_targets_visible(
+        match self.type_env.resolve_tag_with_targets_visible(
             &unit,
             &alias_targets,
             &exports,
             name,
             Some(&visible),
-        )
+        ) {
+            Ok(tag) => Ok(tag),
+            Err(err) => {
+                // Runtime safety net: a lazy `execute_call_entry`
+                // rebuild with zero local `TYPE`s can leave the frozen
+                // `harvested` table behind the executed harvests. The
+                // executed stores carry the defining-namespace shape,
+                // so serve it when the name is visibly harvested.
+                if visible.contains(name)
+                    && let Some(tag) = self.harvest_shape_for_unit(&unit, name)
+                {
+                    return Ok(tag);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Unit-scoped resolution for checkers holding only `&ExecState`.
@@ -1694,7 +1722,8 @@ impl<P: ProcessManager> ExecState<P> {
     pub fn alias_target_for_unit(&self, unit: &str, name: &str) -> Option<String> {
         // Qualified `ALIAS::TYPE` reads resolve from the unit-top map
         // directly (never listed in TYPES(), but introspectable where
-        // `LET` succeeds): check live scope frames first, then raws.
+        // `LET` succeeds): check live scope frames first, then
+        // unit-top harvests, then locals.
         if name.contains(MODULE_SEPARATOR) {
             let live_floor = super::import::call_frame_targets_and_floor(self, unit).1;
             let lookup = super::state::HarvestKey(name.to_string());
@@ -1705,6 +1734,13 @@ impl<P: ProcessManager> ExecState<P> {
                 {
                     return Some(entry.raw.0.clone());
                 }
+            }
+            if let Some(entry) = self
+                .unit_top_harvests
+                .get(unit)
+                .and_then(|m| m.get(&lookup))
+            {
+                return Some(entry.raw.0.clone());
             }
             return self.type_env.raw_alias_target_for_unit(unit, name);
         }
@@ -1721,8 +1757,12 @@ impl<P: ProcessManager> ExecState<P> {
             return Some(target);
         }
         if super::import::harvest_visible_for_unit(self, unit).contains(name) {
-            if let Some(target) = self.type_env.raw_alias_target_for_unit(unit, name) {
-                return Some(target);
+            if let Some(entry) = self
+                .unit_top_harvests
+                .get(unit)
+                .and_then(|m| m.get(&super::state::HarvestKey(name.to_string())))
+            {
+                return Some(entry.raw.0.clone());
             }
             let live_floor = super::import::call_frame_targets_and_floor(self, unit).1;
             let lookup = super::state::HarvestKey(name.to_string());
@@ -1736,6 +1776,57 @@ impl<P: ProcessManager> ExecState<P> {
             }
         }
         None
+    }
+
+    /// Whether the visible harvest entry for `(unit, name)` came from
+    /// a host module. Checks live scope frames (at/above the call
+    /// floor) first, then unit-top harvests: a bare-harvested host
+    /// `RecordSchema` reports as record schema in `TYPE_DESCRIBE`,
+    /// while file harvests and local aliases report as script
+    /// aliases even when raw spellings coincide.
+    pub fn is_host_harvest_for_unit(&self, unit: &str, name: &str) -> bool {
+        let lookup = super::state::HarvestKey(name.to_string());
+        let live_floor = super::import::call_frame_targets_and_floor(self, unit).1;
+        for frame in self.scope_harvest_frames.iter().rev() {
+            if frame.unit == unit
+                && frame.depth >= live_floor
+                && let Some(entry) = frame.entries.get(&lookup)
+            {
+                return entry.from_host;
+            }
+        }
+        if let Some(entry) = self
+            .unit_top_harvests
+            .get(unit)
+            .and_then(|m| m.get(&lookup))
+        {
+            return entry.from_host;
+        }
+        false
+    }
+
+    /// Defining-namespace shape of the visible harvest entry for
+    /// `(unit, name)`, if any. Runtime fallback when the frozen
+    /// `harvested` table lags the executed harvests: scope frames
+    /// (at/above the call floor) first, then unit-top harvests.
+    /// Returns a cloned shape so resolution never depends on the
+    /// frozen table being rebuilt.
+    pub(crate) fn harvest_shape_for_unit(&self, unit: &str, name: &str) -> Option<TypeTag> {
+        let lookup = super::state::HarvestKey(name.to_string());
+        let live_floor = super::import::call_frame_targets_and_floor(self, unit).1;
+        for frame in self.scope_harvest_frames.iter().rev() {
+            if frame.unit == unit
+                && frame.depth >= live_floor
+                && let Some(entry) = frame.entries.get(&lookup)
+                && let Some(shape) = entry.shape.clone()
+            {
+                return Some(shape);
+            }
+        }
+        self.unit_top_harvests
+            .get(unit)
+            .and_then(|m| m.get(&lookup))
+            .and_then(|entry| entry.shape.clone())
     }
 
     pub fn resolve_tag_with_targets(
@@ -1771,6 +1862,7 @@ impl<P: ProcessManager> ExecState<P> {
         )
     }
 
+    #[allow(dead_code)]
     pub(super) fn register_alias_for_unit(&mut self, unit: &str, name: String, target: String) {
         self.type_env.register_alias_for_unit(unit, name, target);
     }
