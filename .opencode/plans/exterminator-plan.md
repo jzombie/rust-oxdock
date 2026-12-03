@@ -230,7 +230,7 @@ union narrowing and missing-return detection across untaken arms.
   bind `STRING`, `VOID` positions fail via the same
   `check_declaration_tag` gate the walk uses); each bind links its
   lockstep root `SlotId` with sigil-stripped names, failing closed
-  (`dsl.eval.closure_missing`) on scope/slot misalignment.
+  (`dsl.eval.closure_missing`) on scope/slot misalignment. Targets collapsed: validate returns ClosureTargets; compile reuses them, no recompute. Return proofs landed: FuncReturnProof in return_proofs with effective_return payload unwrap, proof_kind dispatch (no clone), WithIoBlock arm, diverging EXIT/FAIL accepted.
   Known gaps (deferred): imports inside structured arms (`IF` / `FOR` /
   `WHILE` via `child_bodies`) stay out of `directives`; same-named
   block-local `FUNC` definitions share one name-keyed entry.

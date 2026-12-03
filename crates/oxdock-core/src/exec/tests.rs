@@ -8656,6 +8656,41 @@ fn closure_bind_tag_gate_names_stripped_var_once() {
 }
 
 #[test]
+fn closure_proves_func_returns_and_reuses_validated_targets() {
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        FUNC GREET($who: STRING): STRING {
+            RETURN $who
+        }
+        FUNC NO_RET(): STRING {
+            LET $x: STRING = "dropped"
+        }
+    "#});
+    let mut state = create_exec_state(fs);
+    let err =
+        super::closure::compile_closure(&mut state, &steps).expect_err("missing return fails");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("NO_RET"), "names the falling function: {msg}");
+
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        FUNC GREET($who: STRING): STRING {
+            RETURN $who
+        }
+    "#});
+    let mut state = create_exec_state(fs);
+    let graph = super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let entry = super::closure::UnitId::ENTRY;
+    let proofs = &graph.return_proofs[&entry];
+    assert_eq!(proofs.len(), 1);
+    assert!(proofs[0].has_return);
+    assert!(!proofs[0].falls_through);
+    assert_eq!(proofs[0].sym, graph.func_sigs[&entry][0].sym);
+}
+
+#[test]
 fn file_import_from_leaves_no_stack_or_frame_behind() {
     let fs = MockFs::new();
     seed_lib(

@@ -924,11 +924,16 @@ fn merge_harvests_in<P: ProcessManager>(
 /// explicit global requests (collision-checked loud); a bare `IMPORT`
 /// of a file exposes its exports only as `ALIAS::NAME`.
 ///
+pub struct ClosureTargets {
+    pub targets_all: HashMap<String, super::native::AliasTargets>,
+    pub type_exports: HashMap<String, Vec<String>>,
+}
+
 pub fn validate_script_closure<P: ProcessManager>(
     entry: &[Step],
     files: &[super::import::ClosureFile],
     exec: &mut ExecState<P>,
-) -> DiagnosticResult<()> {
+) -> DiagnosticResult<ClosureTargets> {
     for file in files {
         let mut local = std::collections::HashSet::new();
         for step in &file.steps {
@@ -946,7 +951,7 @@ pub fn validate_script_closure<P: ProcessManager>(
     // and files resolves through the closure, EXPORT-gated,
     // collision-checked loud. Harvests land under their importer unit;
     // file-local defs stay per-file, so same-named types coexist.
-    let outcome: DiagnosticResult<()> = (|| {
+    let outcome: DiagnosticResult<ClosureTargets> = (|| {
         merge_harvests_in(exec, files, super::import::ENTRY_UNIT, entry)?;
         for file in files {
             merge_harvests_in(exec, files, &file.key, &file.steps)?;
@@ -1654,7 +1659,16 @@ pub fn validate_script_closure<P: ProcessManager>(
                 .check_import_body(&file.key, &file.steps, Some(&file.key))
             })?;
         }
-        Ok(())
+        let mut targets_all = file_targets;
+        targets_all.insert(super::import::ENTRY_UNIT.to_string(), entry_targets);
+        let type_exports: HashMap<String, Vec<String>> = files
+            .iter()
+            .map(|f| (f.key.clone(), f.exports.types.clone()))
+            .collect();
+        Ok(ClosureTargets {
+            targets_all,
+            type_exports,
+        })
     })();
     outcome
 }
@@ -2172,7 +2186,7 @@ fn file_env_union(steps: &[Step]) -> HashSet<String> {
 /// unit; file units pass `None`. Single owner for the closure's
 /// per-unit import view; dead steps register nowhere. The target
 /// map's key set is the alias set: no parallel `HashSet` is kept.
-pub(crate) fn unit_imports(
+fn unit_imports(
     steps: &[Step],
     dir: &GuardedPath,
     files: &[ClosureFile],

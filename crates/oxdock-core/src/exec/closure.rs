@@ -291,6 +291,7 @@ pub struct ClosureGraph {
     pub visible: HashMap<UnitId, HashMap<String, std::collections::HashSet<ImportSiteId>>>,
     pub func_sigs: HashMap<UnitId, Vec<super::type_binder::BoundFuncSig>>,
     pub binds: HashMap<UnitId, Vec<super::type_binder::BoundBind>>,
+    pub return_proofs: HashMap<UnitId, Vec<super::type_binder::FuncReturnProof>>,
 }
 
 impl ClosureGraph {
@@ -327,7 +328,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
     steps: &[Step],
 ) -> DiagnosticResult<ClosureGraph> {
     let files = super::import::expand_import_closure(state, steps)?;
-    super::static_check::validate_script_closure(steps, &files, state)?;
+    let resolved = super::static_check::validate_script_closure(steps, &files, state)?;
     let mut exports = Vec::new();
     for file in &files {
         exports.extend(file.exports.types.iter().cloned());
@@ -386,39 +387,11 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
             super::type_binder::build_visible_imports(lowered, &unit_calls, &unit_directives),
         );
     }
-    let mut func_sigs = HashMap::new();
+    let mut func_sigs: HashMap<UnitId, Vec<super::type_binder::BoundFuncSig>> = HashMap::new();
     let mut binds = HashMap::new();
-    let entry_base = super::import::import_base(state);
-    let entry_parent = state.entry_file.as_ref().and_then(|entry| entry.parent());
-    let mut targets_all: HashMap<String, super::native::AliasTargets> = HashMap::new();
-    {
-        let mut entry_targets = HashMap::new();
-        super::static_check::unit_imports(
-            steps,
-            &entry_base,
-            &files,
-            entry_parent.as_ref(),
-            &mut entry_targets,
-            &table,
-        );
-        targets_all.insert(super::import::ENTRY_UNIT.to_string(), entry_targets);
-        for file in &files {
-            let mut targets = HashMap::new();
-            super::static_check::unit_imports(
-                &file.steps,
-                &file.dir,
-                &files,
-                None,
-                &mut targets,
-                &table,
-            );
-            targets_all.insert(file.key.clone(), targets);
-        }
-    }
-    let type_exports: HashMap<String, Vec<String>> = files
-        .iter()
-        .map(|file| (file.key.clone(), file.exports.types.clone()))
-        .collect();
+    let mut return_proofs = HashMap::new();
+    let targets_all = resolved.targets_all;
+    let type_exports = resolved.type_exports;
     let mut ordered: Vec<UnitId> = blocks.keys().copied().collect();
     ordered.sort_by_key(|unit| unit.0);
     for unit in ordered {
@@ -469,6 +442,10 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                 resolve_bind_tag(state, key, targets, &type_exports, var, spelling)
             })?,
         );
+        return_proofs.insert(
+            unit,
+            super::type_binder::prove_unit_func_returns(lowered, &func_sigs[&unit], unit_scopes)?,
+        );
     }
     Ok(ClosureGraph {
         files,
@@ -481,6 +458,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         visible,
         func_sigs,
         binds,
+        return_proofs,
     })
 }
 

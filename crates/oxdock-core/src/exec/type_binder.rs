@@ -341,6 +341,249 @@ pub fn bind_unit_binds(
     Ok(out)
 }
 
+#[derive(Debug, Clone)]
+pub struct FuncReturnProof {
+    pub sym: FuncSymId,
+    pub effective_return: TypeTag,
+    pub has_return: bool,
+    pub falls_through: bool,
+}
+
+pub fn async_payload_tag(tag: &TypeTag) -> Option<TypeTag> {
+    match tag {
+        TypeTag::Handle => Some(TypeTag::Any),
+        TypeTag::HandleOf(inner) => Some((**inner).clone()),
+        _ => None,
+    }
+}
+
+pub fn prove_unit_func_returns(
+    lowered: &[LoweredStep],
+    sigs: &[BoundFuncSig],
+    scopes: &ScopeGraph,
+) -> DiagnosticResult<Vec<FuncReturnProof>> {
+    let mut bodies: HashMap<ScopeId, &[oxdock_parser::Step]> = HashMap::new();
+    for node in lowered {
+        let LoweredStep::Leaf(step) = node else {
+            continue;
+        };
+        if !step_live(step) {
+            continue;
+        }
+        let StepKind::FuncDef { name, body, .. } = &step.kind else {
+            continue;
+        };
+        if let Some(scope) = func_scope_id(scopes, name, step.line, step.col) {
+            bodies.insert(scope, body.as_slice());
+        }
+    }
+    let mut out = Vec::with_capacity(sigs.len());
+    for sig in sigs {
+        let Some(body) = bodies.get(&sig.scope).copied() else {
+            return Err(oxdock_diagnostics::Diagnostic::new(
+                "dsl.eval.closure_missing",
+                format!("unit has no body for function `{}`", sig.name),
+                oxdock_diagnostics::Diagnostic::make_fields(&[("function", sig.name.as_str())]),
+            ));
+        };
+        let effective_return = if sig.is_async {
+            async_payload_tag(&sig.return_tag).ok_or_else(|| {
+                super::diagnostics::check_async_decl_not_handle(&sig.name, &sig.return_tag)
+            })?
+        } else {
+            sig.return_tag.clone()
+        };
+        let proof = proof_body(body);
+        let is_void = matches!(effective_return, TypeTag::Void);
+        if proof.has_return && proof.falls_through && !is_void {
+            return Err(super::diagnostics::check_func_fallthrough(
+                &sig.name,
+                &effective_return,
+            ));
+        }
+        if !proof.has_return {
+            if is_void || !proof.falls_through {
+                out.push(FuncReturnProof {
+                    sym: sig.sym,
+                    effective_return,
+                    has_return: false,
+                    falls_through: proof.falls_through,
+                });
+                continue;
+            }
+            return Err(super::diagnostics::check_func_no_return(
+                &sig.name,
+                &effective_return,
+            ));
+        }
+        if proof.bare_return && !is_void {
+            return Err(super::diagnostics::check_func_bare_return(
+                &sig.name,
+                &effective_return,
+            ));
+        }
+        out.push(FuncReturnProof {
+            sym: sig.sym,
+            effective_return,
+            has_return: true,
+            falls_through: proof.falls_through,
+        });
+    }
+    Ok(out)
+}
+
+struct ProofOut {
+    has_return: bool,
+    bare_return: bool,
+    falls_through: bool,
+}
+
+fn proof_body(steps: &[oxdock_parser::Step]) -> ProofOut {
+    let mut out = ProofOut {
+        has_return: false,
+        bare_return: false,
+        falls_through: true,
+    };
+    for step in steps {
+        if !step_live(step) {
+            continue;
+        }
+        if proof_guard_conditional(step.guard.as_ref()) {
+            let inner = proof_kind(&step.kind);
+            out.has_return |= inner.has_return;
+            out.bare_return |= inner.bare_return;
+            continue;
+        }
+        let inner = proof_kind(&step.kind);
+        out.has_return |= inner.has_return;
+        out.bare_return |= inner.bare_return;
+        if !inner.falls_through {
+            out.falls_through = false;
+            return out;
+        }
+    }
+    out
+}
+
+fn proof_guard_conditional(guard: Option<&oxdock_parser::GuardExpr>) -> bool {
+    match guard {
+        None => false,
+        Some(expr) => oxdock_parser::guard_satisfiable(expr) && !oxdock_parser::guard_valid(expr),
+    }
+}
+
+fn proof_kind(kind: &StepKind) -> ProofOut {
+    let live = |falls_through: bool| ProofOut {
+        has_return: false,
+        bare_return: false,
+        falls_through,
+    };
+    match kind {
+        StepKind::Return { is_bare, .. } => ProofOut {
+            has_return: true,
+            bare_return: *is_bare,
+            falls_through: false,
+        },
+        StepKind::Exit(_) => live(false),
+        StepKind::Break | StepKind::Continue => live(true),
+        StepKind::If {
+            then_body,
+            else_ifs,
+            else_body,
+            ..
+        } => {
+            let mut out = live(true);
+            let mut arms_terminal = true;
+            let mut arms: Vec<&[oxdock_parser::Step]> = vec![then_body.as_slice()];
+            for (_, arm) in else_ifs {
+                arms.push(arm.as_slice());
+            }
+            for arm in arms {
+                let arm_out = proof_body(arm);
+                out.has_return |= arm_out.has_return;
+                out.bare_return |= arm_out.bare_return;
+                arms_terminal &= !arm_out.falls_through;
+            }
+            match else_body {
+                Some(arm) => {
+                    let arm_out = proof_body(arm);
+                    out.has_return |= arm_out.has_return;
+                    out.bare_return |= arm_out.bare_return;
+                    arms_terminal &= !arm_out.falls_through;
+                }
+                None => arms_terminal = false,
+            }
+            out.falls_through = !arms_terminal;
+            out
+        }
+        StepKind::Switch {
+            cases,
+            default_body,
+            ..
+        } => {
+            let mut out = live(true);
+            let mut arms_terminal = true;
+            for (_, arm) in cases {
+                let arm_out = proof_body(arm);
+                out.has_return |= arm_out.has_return;
+                out.bare_return |= arm_out.bare_return;
+                arms_terminal &= !arm_out.falls_through;
+            }
+            match default_body {
+                Some(arm) => {
+                    let arm_out = proof_body(arm);
+                    out.has_return |= arm_out.has_return;
+                    out.bare_return |= arm_out.bare_return;
+                    arms_terminal &= !arm_out.falls_through;
+                }
+                None => arms_terminal = false,
+            }
+            out.falls_through = !arms_terminal;
+            out
+        }
+        StepKind::For { body, .. } | StepKind::While { body, .. } => {
+            let body_out = proof_body(body);
+            ProofOut {
+                has_return: body_out.has_return,
+                bare_return: body_out.bare_return,
+                falls_through: true,
+            }
+        }
+        StepKind::Timeout { body, .. } | StepKind::Isolated { body, .. } => {
+            let inner = proof_body(body);
+            ProofOut {
+                has_return: inner.has_return,
+                bare_return: inner.bare_return,
+                falls_through: inner.falls_through,
+            }
+        }
+        // Scope-marker leaf: a parsed `WITH_IO [..] { .. }` block is
+        // consumed into an io scope, so block contents (if any) ride
+        // as siblings in the linear walk, never as children here.
+        StepKind::WithIoBlock { .. } => live(true),
+        StepKind::Fail { body, .. } => {
+            let inner = proof_body(body);
+            ProofOut {
+                has_return: inner.has_return,
+                bare_return: inner.bare_return,
+                falls_through: false,
+            }
+        }
+        StepKind::WithIo { cmd, .. } => proof_kind(cmd),
+        StepKind::RemoteBlock { .. } | StepKind::AsyncBlock { .. } => live(true),
+        StepKind::FuncDef { .. } => live(true),
+        _ => {
+            let mut out = live(true);
+            for child in super::import::child_bodies(kind) {
+                let inner = proof_body(child);
+                out.has_return |= inner.has_return;
+                out.bare_return |= inner.bare_return;
+            }
+            out
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CallGraph {
     pub earliest: HashMap<String, usize>,
@@ -1106,6 +1349,272 @@ mod tests {
         let scopes = build_scope_graph(UnitId::ENTRY, &[bind("$a", false)]);
         let err = bind_unit_binds(&lowered, &scopes, &mut stub_tag).expect_err("slot must align");
         assert_eq!(err.key(), "dsl.eval.closure_missing");
+    }
+
+    fn raw_step(kind: StepKind) -> oxdock_parser::Step {
+        oxdock_parser::Step {
+            guard: None,
+            kind,
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 0,
+            col: 0,
+        }
+    }
+
+    fn ret_step() -> oxdock_parser::Step {
+        raw_step(StepKind::Return {
+            expr: Box::new(oxdock_parser::Expr::Literal(oxdock_parser::Value::string(
+                "ok".to_string(),
+            ))),
+            is_bare: false,
+        })
+    }
+
+    fn bare_ret_step() -> oxdock_parser::Step {
+        raw_step(StepKind::Return {
+            expr: Box::new(oxdock_parser::Expr::Literal(oxdock_parser::Value::string(
+                "".to_string(),
+            ))),
+            is_bare: true,
+        })
+    }
+
+    fn func_leaf(
+        name: &str,
+        return_type: &str,
+        is_async: bool,
+        body: Vec<oxdock_parser::Step>,
+    ) -> LoweredStep {
+        LoweredStep::Leaf(Box::new(oxdock_parser::Step {
+            guard: None,
+            kind: StepKind::FuncDef {
+                name: name.to_string(),
+                params: Vec::new(),
+                return_type: return_type.to_string(),
+                is_async,
+                body,
+                docs: None,
+            },
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 0,
+            col: 0,
+        }))
+    }
+
+    fn sigs_for(lowered: &[LoweredStep], scopes: &ScopeGraph) -> Vec<BoundFuncSig> {
+        bind_unit_func_sigs(
+            lowered,
+            scopes,
+            &mut stub_params,
+            &mut |_, spelling| match spelling {
+                "VOID" => Ok(TypeTag::Void),
+                "HANDLE" => Ok(TypeTag::Handle),
+                "HANDLE<VOID>" => Ok(TypeTag::HandleOf(std::sync::Arc::new(TypeTag::Void))),
+                s if s.starts_with("HANDLE<") => {
+                    Ok(TypeTag::HandleOf(std::sync::Arc::new(TypeTag::String)))
+                }
+                _ => Ok(TypeTag::String),
+            },
+        )
+        .expect("sigs resolve")
+    }
+
+    #[test]
+    fn return_proofs_cover_void_and_value_paths() {
+        let lowered = vec![
+            func_leaf("VOID_OK", "VOID", false, Vec::new()),
+            func_leaf("VAL_OK", "STRING", false, vec![ret_step()]),
+        ];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let sigs = sigs_for(&lowered, &scopes);
+        let proofs = prove_unit_func_returns(&lowered, &sigs, &scopes).expect("proofs hold");
+        assert_eq!(proofs.len(), 2);
+        assert!(!proofs[0].has_return);
+        assert!(proofs[1].has_return);
+        assert!(!proofs[1].falls_through);
+    }
+
+    #[test]
+    fn return_proofs_reject_missing_and_fallthrough_and_bare() {
+        let missing = vec![func_leaf("MISSING", "STRING", false, Vec::new())];
+        let scopes = build_scope_graph(UnitId::ENTRY, &missing);
+        let sigs = sigs_for(&missing, &scopes);
+        assert!(prove_unit_func_returns(&missing, &sigs, &scopes).is_err());
+
+        let fallthrough = vec![func_leaf(
+            "FALL",
+            "STRING",
+            false,
+            vec![raw_step(StepKind::If {
+                cond: Box::new(oxdock_parser::Expr::Literal(oxdock_parser::Value::bool(
+                    true,
+                ))),
+                then_body: vec![ret_step()],
+                else_ifs: Vec::new(),
+                else_body: None,
+            })],
+        )];
+        let scopes = build_scope_graph(UnitId::ENTRY, &fallthrough);
+        let sigs = sigs_for(&fallthrough, &scopes);
+        assert!(prove_unit_func_returns(&fallthrough, &sigs, &scopes).is_err());
+
+        let bare = vec![func_leaf("BARE", "STRING", false, vec![bare_ret_step()])];
+        let scopes = build_scope_graph(UnitId::ENTRY, &bare);
+        let sigs = sigs_for(&bare, &scopes);
+        assert!(prove_unit_func_returns(&bare, &sigs, &scopes).is_err());
+    }
+
+    #[test]
+    fn return_proofs_gate_async_handle_shape() {
+        let bad_async = vec![func_leaf("BAD_ASYNC", "STRING", true, vec![ret_step()])];
+        let scopes = build_scope_graph(UnitId::ENTRY, &bad_async);
+        let sigs = sigs_for(&bad_async, &scopes);
+        assert!(prove_unit_func_returns(&bad_async, &sigs, &scopes).is_err());
+
+        let good_async = vec![func_leaf(
+            "GOOD_ASYNC",
+            "HANDLE<STRING>",
+            true,
+            vec![ret_step()],
+        )];
+        let scopes = build_scope_graph(UnitId::ENTRY, &good_async);
+        let sigs = sigs_for(&good_async, &scopes);
+        let proofs = prove_unit_func_returns(&good_async, &sigs, &scopes).expect("handle holds");
+        assert_eq!(proofs.len(), 1);
+        assert!(async_payload_tag(&sigs[0].return_tag).is_some());
+    }
+
+    #[test]
+    fn return_proofs_branch_coverage_needs_all_arms() {
+        let both_arms = vec![func_leaf(
+            "BOTH",
+            "STRING",
+            false,
+            vec![raw_step(StepKind::If {
+                cond: Box::new(oxdock_parser::Expr::Literal(oxdock_parser::Value::bool(
+                    true,
+                ))),
+                then_body: vec![ret_step()],
+                else_ifs: Vec::new(),
+                else_body: Some(vec![ret_step()]),
+            })],
+        )];
+        let scopes = build_scope_graph(UnitId::ENTRY, &both_arms);
+        let sigs = sigs_for(&both_arms, &scopes);
+        let proofs = prove_unit_func_returns(&both_arms, &sigs, &scopes).expect("both arms end");
+        assert!(!proofs[0].falls_through);
+    }
+
+    #[test]
+    fn return_proofs_accept_async_void_payloads() {
+        let empty = vec![func_leaf("BG_EMPTY", "HANDLE<VOID>", true, Vec::new())];
+        let scopes = build_scope_graph(UnitId::ENTRY, &empty);
+        let sigs = sigs_for(&empty, &scopes);
+        let proofs = prove_unit_func_returns(&empty, &sigs, &scopes).expect("void payload holds");
+        assert_eq!(proofs.len(), 1);
+        assert!(!proofs[0].has_return);
+        assert!(super::super::typing::tags_equal(
+            &proofs[0].effective_return,
+            &TypeTag::Void
+        ));
+
+        let bare = vec![func_leaf(
+            "BG_BARE",
+            "HANDLE<VOID>",
+            true,
+            vec![bare_ret_step()],
+        )];
+        let scopes = build_scope_graph(UnitId::ENTRY, &bare);
+        let sigs = sigs_for(&bare, &scopes);
+        prove_unit_func_returns(&bare, &sigs, &scopes).expect("bare void return holds");
+    }
+
+    #[test]
+    fn return_proofs_accept_diverging_exit_and_fail() {
+        let exit = vec![func_leaf(
+            "ABORT",
+            "STRING",
+            false,
+            vec![raw_step(StepKind::Exit(oxdock_parser::Arg::String(
+                "1".to_string(),
+                false,
+            )))],
+        )];
+        let scopes = build_scope_graph(UnitId::ENTRY, &exit);
+        let sigs = sigs_for(&exit, &scopes);
+        let proofs = prove_unit_func_returns(&exit, &sigs, &scopes).expect("exit diverges");
+        assert!(!proofs[0].has_return);
+        assert!(!proofs[0].falls_through);
+
+        let fail = vec![func_leaf(
+            "DIE",
+            "STRING",
+            false,
+            vec![raw_step(StepKind::Fail {
+                code: None,
+                message: None,
+                body: Vec::new(),
+            })],
+        )];
+        let scopes = build_scope_graph(UnitId::ENTRY, &fail);
+        let sigs = sigs_for(&fail, &scopes);
+        let proofs = prove_unit_func_returns(&fail, &sigs, &scopes).expect("fail diverges");
+        assert!(!proofs[0].falls_through);
+    }
+
+    #[test]
+    fn return_proofs_see_through_with_io_forms() {
+        let single = vec![func_leaf(
+            "PIPED",
+            "STRING",
+            false,
+            vec![raw_step(StepKind::WithIo {
+                bindings: Vec::new(),
+                cmd: Box::new(StepKind::Return {
+                    expr: Box::new(oxdock_parser::Expr::Literal(oxdock_parser::Value::string(
+                        "ok".to_string(),
+                    ))),
+                    is_bare: false,
+                }),
+            })],
+        )];
+        let scopes = build_scope_graph(UnitId::ENTRY, &single);
+        let sigs = sigs_for(&single, &scopes);
+        let proofs = prove_unit_func_returns(&single, &sigs, &scopes).expect("with-io holds");
+        assert!(proofs[0].has_return);
+        assert!(!proofs[0].falls_through);
+
+        let marker = oxdock_parser::Step {
+            guard: None,
+            kind: StepKind::WithIoBlock {
+                bindings: Vec::new(),
+            },
+            scope_enter: 1,
+            scope_exit: 0,
+            line: 0,
+            col: 0,
+        };
+        let tail = oxdock_parser::Step {
+            guard: None,
+            kind: StepKind::Return {
+                expr: Box::new(oxdock_parser::Expr::Literal(oxdock_parser::Value::string(
+                    "ok".to_string(),
+                ))),
+                is_bare: false,
+            },
+            scope_enter: 0,
+            scope_exit: 1,
+            line: 0,
+            col: 0,
+        };
+        let block = vec![func_leaf("BLOCKED", "STRING", false, vec![marker, tail])];
+        let scopes = build_scope_graph(UnitId::ENTRY, &block);
+        let sigs = sigs_for(&block, &scopes);
+        let proofs = prove_unit_func_returns(&block, &sigs, &scopes).expect("block holds");
+        assert!(proofs[0].has_return);
+        assert!(!proofs[0].falls_through);
     }
 
     #[test]
