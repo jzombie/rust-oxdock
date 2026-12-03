@@ -3054,3 +3054,235 @@ fn file_init_call_before_harvest_fails_closed() {
         .expect("ordered file passes");
     assert_eq!(read_trimmed(&root.join("out.txt").unwrap()), "a");
 }
+/// `TYPE_DESCRIBE` site gating: `SCRIPT::` reads the unit-local
+/// alias, compound spellings gate each leaf, bare harvests never
+/// open qualifiers, and func-only aliases expose no types.
+#[test]
+fn type_describe_script_qualifier_passes() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                TYPE LOCAL_T = MAP<x: STRING>
+                LET $info: MAP<ANY> = TYPE_DESCRIBE("SCRIPT::LOCAL_T")
+                WRITE out.txt "{{ $info.name }}"
+                LET $compound: MAP<ANY> = TYPE_DESCRIBE("LIST<SCRIPT::LOCAL_T>")
+                WRITE compound.txt "{{ $compound.name }}"
+            "#},
+        )
+        .expect("SCRIPT:: local describes");
+    assert_eq!(read_trimmed(&root.join("out.txt").unwrap()), "LOCAL_T");
+    assert_eq!(
+        read_trimmed(&root.join("compound.txt").unwrap()),
+        "LIST<SCRIPT::LOCAL_T>"
+    );
+    for bad in ["SCRIPT::STRING", "SCRIPT::NOPE"] {
+        let script = format!(
+            "IMPORT [STD]\nTYPE LOCAL_T = MAP<x: STRING>\nLET $info: MAP<ANY> = TYPE_DESCRIBE(\"{bad}\")\n"
+        );
+        let err = Engine::new()
+            .run_script(&root, &script)
+            .expect_err(&format!("{bad} must fail closed"));
+        assert!(
+            diagnostic_chain_contains(&err, "unknown type"),
+            "{bad} fails closed: {err:#}"
+        );
+    }
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                TYPE LOCAL_T = MAP<x: STRING>
+                LET $info: MAP<ANY> = TYPE_DESCRIBE("SCRIPT::NOPE")
+            "#},
+        )
+        .expect_err("SCRIPT::NOPE must fail closed");
+    assert!(
+        diagnostic_chain_contains(&err, "SCRIPT::NOPE"),
+        "diagnostic preserves qualifier: {err:#}"
+    );
+}
+
+#[test]
+fn type_describe_script_qualifier_rejects_bare_harvest() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE PUBLIC_T = MAP<x: STRING>
+            FUNC MK($x: STRING): STRING {
+                RETURN $x
+            }
+            EXPORT [TYPE PUBLIC_T, FUNC MK]
+        "#},
+    );
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT [TYPE PUBLIC_T FROM "lib.oxfile"]
+                LET $info: MAP<ANY> = TYPE_DESCRIBE("SCRIPT::PUBLIC_T")
+            "#},
+        )
+        .expect_err("SCRIPT:: over bare harvest must fail closed");
+    assert!(
+        diagnostic_chain_contains(&err, "unknown type"),
+        "SCRIPT::PUBLIC_T fails closed: {err:#}"
+    );
+}
+
+#[test]
+fn type_describe_myscript_alias_survives_script_strip() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE PUBLIC_T = MAP<x: STRING>
+            FUNC MK($x: STRING): STRING {
+                RETURN $x
+            }
+            EXPORT [TYPE PUBLIC_T, FUNC MK]
+        "#},
+    );
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxfile" AS MYSCRIPT]
+                LET $info: MAP<ANY> = TYPE_DESCRIBE("MYSCRIPT::PUBLIC_T")
+                WRITE out.txt "{{ $info.name }}"
+                LET $compound: MAP<ANY> = TYPE_DESCRIBE("LIST<MYSCRIPT::PUBLIC_T>")
+                WRITE compound.txt "{{ $compound.name }}"
+            "#},
+        )
+        .expect("MYSCRIPT alias describes");
+    assert!(
+        read_trimmed(&root.join("out.txt").unwrap()).contains("PUBLIC_T"),
+        "MYSCRIPT qualifier describes"
+    );
+    assert_eq!(
+        read_trimmed(&root.join("compound.txt").unwrap()),
+        "LIST<MYSCRIPT::PUBLIC_T>"
+    );
+}
+
+#[test]
+fn type_describe_compound_leaf_gates_on_executed_import() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE PUBLIC_T = MAP<x: STRING>
+            FUNC MK($x: STRING): STRING {
+                RETURN $x
+            }
+            EXPORT [TYPE PUBLIC_T, FUNC MK]
+        "#},
+    );
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxfile" AS L]
+                LET $info: MAP<ANY> = TYPE_DESCRIBE("LIST<L::PUBLIC_T>")
+                WRITE out.txt "{{ $info.name }}"
+            "#},
+        )
+        .expect("executed compound describes");
+    assert_eq!(
+        read_trimmed(&root.join("out.txt").unwrap()),
+        "LIST<L::PUBLIC_T>"
+    );
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                ENV OXDOCK_SKIP = ""
+                [env:OXDOCK_SKIP] IMPORT ["lib.oxfile" AS L]
+                LET $info: MAP<ANY> = TYPE_DESCRIBE("LIST<L::PUBLIC_T>")
+            "#},
+        )
+        .expect_err("skipped compound must fail");
+    assert!(
+        diagnostic_chain_contains(&err, "unknown type"),
+        "skipped leaf fails closed: {err:#}"
+    );
+}
+
+#[test]
+fn type_describe_bare_harvest_never_opens_qualifier() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let engine = engine_with_two_host_types();
+    engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT [TYPE T1 FROM "TEST"]
+                LET $ok: MAP<ANY> = TYPE_DESCRIBE("T1")
+                WRITE out.txt "{{ $ok.name }}"
+            "#},
+        )
+        .expect("bare harvest describes");
+    assert_eq!(read_trimmed(&root.join("out.txt").unwrap()), "T1");
+    for bad in ["TEST::T1", "TEST::T2"] {
+        let err = engine
+            .run_script(
+                &root,
+                &format!(
+                    "IMPORT [STD]\nIMPORT [TYPE T1 FROM \"TEST\"]\nLET $bad: MAP<ANY> = TYPE_DESCRIBE(\"{bad}\")\n"
+                ),
+            )
+            .expect_err("unimported module qualifier must fail");
+        assert!(
+            diagnostic_chain_contains(&err, "unknown type"),
+            "{bad} fails closed: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn type_describe_func_only_alias_exposes_no_types() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE PUBLIC_T = MAP<x: STRING>
+            FUNC MK($x: STRING): STRING {
+                RETURN $x
+            }
+            EXPORT [TYPE PUBLIC_T, FUNC MK]
+        "#},
+    );
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT [FUNC MK FROM "lib.oxfile" AS L]
+                LET $bad: MAP<ANY> = TYPE_DESCRIBE("L::PUBLIC_T")
+            "#},
+        )
+        .expect_err("func-only alias exposes no types");
+    assert!(
+        diagnostic_chain_contains(&err, "unknown type"),
+        "allowlist gates the base: {err:#}"
+    );
+}

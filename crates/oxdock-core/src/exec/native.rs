@@ -4008,6 +4008,252 @@ fn script_alias_docs(name: &str, target: &str) -> String {
     )
 }
 
+/// Whether a qualified `(alias, base)` has an executed import site
+/// for the unit: the same `ScopeGraph` view `TYPES()` filters
+/// through, so `TYPE_DESCRIBE("ALIAS::T")` never resolves through an
+/// unexecuted import. Harvest directives expose only their listed
+/// `types`; bare harvests expose no qualifier.
+fn alias_executed_through_sites(
+    directives: &[super::closure::SitedDirective],
+    executed: &super::closure::ImportSiteSet,
+    alias: &str,
+    base: &str,
+) -> bool {
+    use super::closure::ImportDirective;
+    for sited in directives {
+        if !executed.contains(&sited.site) {
+            continue;
+        }
+        let provides = match &sited.directive {
+            ImportDirective::HostModule { host, .. } => host == alias,
+            ImportDirective::HostTypes {
+                alias: bind, types, ..
+            } => bind.as_deref() == Some(alias) && types.iter().any(|t| t == base),
+            ImportDirective::FileFull { alias: bind, .. } => bind == alias,
+            ImportDirective::FileHarvest {
+                alias: bind, types, ..
+            } => bind.as_deref() == Some(alias) && types.iter().any(|t| t == base),
+        };
+        if provides {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a bare harvested name has an executed site: aliased
+/// harvests expose no bare name.
+fn bare_harvest_executed_through_sites(
+    directives: &[super::closure::SitedDirective],
+    executed: &super::closure::ImportSiteSet,
+    base: &str,
+) -> bool {
+    use super::closure::ImportDirective;
+    for sited in directives {
+        if !executed.contains(&sited.site) {
+            continue;
+        }
+        match &sited.directive {
+            ImportDirective::HostTypes {
+                alias: None, types, ..
+            }
+            | ImportDirective::FileHarvest {
+                alias: None, types, ..
+            } if types.iter().any(|t| t == base) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// One-pass visibility check over a spelling: every qualified
+/// and bare leaf gates against executed sites, so compounds and
+/// unions fail closed when any leaf was skipped.
+struct SpelledGate<'a, P: ProcessManager> {
+    state: &'a ExecState<P>,
+    unit: &'a str,
+    directives: &'a [super::closure::SitedDirective],
+    executed: &'a super::closure::ImportSiteSet,
+    cached: Option<Vec<String>>,
+    name: &'a str,
+}
+
+impl<P: ProcessManager> SpelledGate<'_, P> {
+    fn visible(&mut self) -> &[String] {
+        self.cached
+            .get_or_insert_with(|| {
+                super::type_binder::visible_host_types_through_sites(
+                    self.directives,
+                    self.executed,
+                    &self.state.type_env,
+                )
+            })
+            .as_slice()
+    }
+
+    fn check_qualified(&self, alias: &str, base: &str) -> DiagnosticResult<()> {
+        if alias == SCRIPT_MODULE_NAME {
+            if self
+                .state
+                .type_env
+                .raw_alias_target_for_unit(self.unit, base)
+                .is_none()
+            {
+                return Err(std_diag::std_unknown_type(self.name));
+            }
+            return Ok(());
+        }
+        if !alias_executed_through_sites(self.directives, self.executed, alias, base) {
+            return Err(std_diag::std_unknown_type(self.name));
+        }
+        Ok(())
+    }
+
+    fn check_bare(&mut self, base: &str) -> DiagnosticResult<()> {
+        if oxdock_parser::TypeTag::builtin(base).is_some() {
+            return Ok(());
+        }
+        if oxdock_parser::startup_descriptors()
+            .iter()
+            .any(|(known, _)| *known == base)
+        {
+            return Ok(());
+        }
+        if self.state.alias_target_for_unit(self.unit, base).is_some() {
+            return Ok(());
+        }
+        if self.visible().iter().any(|known| known == base) {
+            return Ok(());
+        }
+        if bare_harvest_executed_through_sites(self.directives, self.executed, base) {
+            return Ok(());
+        }
+        Err(std_diag::std_unknown_type(self.name))
+    }
+
+    fn walk(&mut self, spelled: &oxdock_parser::Spelled) -> DiagnosticResult<()> {
+        use oxdock_parser::Spelled;
+        match spelled {
+            Spelled::Named(leaf) => {
+                if let Some((alias, base)) = split_qualified(leaf) {
+                    self.check_qualified(alias, base)
+                } else {
+                    self.check_bare(leaf)
+                }
+            }
+            Spelled::Generic { name: head, args } => {
+                if let Some((alias, base)) = split_qualified(head) {
+                    self.check_qualified(alias, base)?;
+                } else if head != oxdock_parser::LIST_TYPE_NAME
+                    && head != oxdock_parser::MAP_TYPE_NAME
+                    && head != oxdock_parser::HANDLE_TYPE_NAME
+                {
+                    self.check_bare(head)?;
+                }
+                for arg in args {
+                    self.walk(&arg.ty)?;
+                }
+                Ok(())
+            }
+            Spelled::Union(members) => {
+                for member in members {
+                    self.walk(member)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn check_spelled_visible<P: ProcessManager>(
+    state: &ExecState<P>,
+    unit: &str,
+    directives: &[super::closure::SitedDirective],
+    executed: &super::closure::ImportSiteSet,
+    spelled: &oxdock_parser::Spelled,
+    name: &str,
+) -> DiagnosticResult<()> {
+    SpelledGate {
+        state,
+        unit,
+        directives,
+        executed,
+        cached: None,
+        name,
+    }
+    .walk(spelled)
+}
+
+/// Resolve spelling with `SCRIPT::BASE` qualifiers stripped on
+/// the parsed tree: only a qualifier that splits to exactly
+/// `SCRIPT` and names a unit-local alias is removed, so
+/// `MYSCRIPT::T` never corrupts and `SCRIPT::STRING` never leaks.
+fn render_resolve_target<P: ProcessManager>(
+    state: &ExecState<P>,
+    unit: &str,
+    spelled: &oxdock_parser::Spelled,
+) -> String {
+    use oxdock_parser::Spelled;
+    match spelled {
+        Spelled::Named(leaf) => match split_qualified(leaf) {
+            Some((alias, base))
+                if alias == SCRIPT_MODULE_NAME
+                    && state
+                        .type_env
+                        .raw_alias_target_for_unit(unit, base)
+                        .is_some() =>
+            {
+                base.to_string()
+            }
+            _ => leaf.clone(),
+        },
+        Spelled::Generic { name: head, args } => {
+            let head = match split_qualified(head) {
+                Some((alias, base))
+                    if alias == SCRIPT_MODULE_NAME
+                        && state
+                            .type_env
+                            .raw_alias_target_for_unit(unit, base)
+                            .is_some() =>
+                {
+                    base.to_string()
+                }
+                _ => head.clone(),
+            };
+            let rendered: Vec<String> = args
+                .iter()
+                .map(|field| match &field.name {
+                    Some(field_name) => format!(
+                        "{}{}: {}{}{}",
+                        field_name,
+                        if field.optional { "?" } else { "" },
+                        render_resolve_target(state, unit, &field.ty),
+                        field
+                            .alias
+                            .as_ref()
+                            .map(|a| format!(" {} {a}", oxdock_parser::tag::ALIAS_KEYWORD))
+                            .unwrap_or_default(),
+                        field
+                            .default
+                            .as_ref()
+                            .map(|d| format!(" = {}", d.render()))
+                            .unwrap_or_default(),
+                    ),
+                    None => render_resolve_target(state, unit, &field.ty),
+                })
+                .collect();
+            format!("{head}<{}>", rendered.join(", "))
+        }
+        Spelled::Union(members) => members
+            .iter()
+            .map(|m| render_resolve_target(state, unit, m))
+            .collect::<Vec<_>>()
+            .join("|"),
+    }
+}
+
 /// Describe one type by name.
 ///
 /// Returns a MAP with name, summary, and docs. Errors on unknown type.
@@ -4053,8 +4299,34 @@ fn type_describe<P: ProcessManager>(
     // describe from their own descriptor, so bare `TAG` after
     // `IMPORT [TEST]` works with no `TEST::` prefix; builtins fall
     // back to the gated startup entries. Aliases are checked after
-    // (they introspect under their own name).
-    if let Ok(tag) = cx.state.resolve_tag(&name) {
+    // (they introspect under their own name). `SCRIPT::BASE`
+    // normalizes to the unit-local alias: script types never need a
+    // qualifier to resolve.
+    let unit = super::import::active_unit_key(cx.state);
+    let trimmed = name.trim().to_string();
+    let name = match split_qualified(trimmed.as_str()) {
+        Some((alias, base))
+            if alias == SCRIPT_MODULE_NAME
+                && is_schema_identifier(trimmed.as_str())
+                && cx
+                    .state
+                    .type_env
+                    .raw_alias_target_for_unit(&unit, base)
+                    .is_some() =>
+        {
+            base.to_string()
+        }
+        _ => trimmed,
+    };
+    let canonical = oxdock_parser::canonicalize_spelling(&name);
+    let spelled =
+        oxdock_parser::parse_spelling(&canonical).map_err(|_| std_diag::std_unknown_type(&name))?;
+    let resolve_target = render_resolve_target(cx.state, &unit, &spelled);
+    if let Some(directives) = cx.state.closure_directives.get(&unit) {
+        let executed = super::import::executed_import_sites_for_unit(cx.state, &unit);
+        check_spelled_visible(cx.state, &unit, directives, &executed, &spelled, &name)?;
+    }
+    if let Ok(tag) = cx.state.resolve_tag(&resolve_target) {
         // Record schemas have no static descriptor: describe from the
         // resolved shape so every name TYPES() lists also describes.
         // Only identifier spellings (`NAME` or `ALIAS::NAME`) qualify:
@@ -4104,6 +4376,15 @@ fn type_describe<P: ProcessManager>(
                     docs: descriptor.docs.to_string(),
                 }));
             }
+        }
+        // Compound spellings describe structurally once the site
+        // gate allows them: the resolved tag renders canonically.
+        if !is_schema_identifier(&name) {
+            return Ok(type_describe_map(TypeDescribeParts {
+                name: name.clone(),
+                summary: render_structural(&tag),
+                docs: String::new(),
+            }));
         }
     }
     // Script aliases have no descriptor but introspect the same way:

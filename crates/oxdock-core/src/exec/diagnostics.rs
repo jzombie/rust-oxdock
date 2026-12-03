@@ -68,6 +68,22 @@ pub(super) const KEY_EVAL_EXIT_REQUESTED: &str = "dsl.eval.exit_requested";
 /// this, never literals, so a key rename is one edit.
 pub(super) const KEY_STD_PUMP_DOWNSTREAM_CLOSED: &str = "dsl.std.pump_downstream_closed";
 
+/// Stable key for closure-table divergence. Single spelling for
+/// every `eval_closure_missing_*` ctor and test assertion.
+pub(super) const KEY_EVAL_CLOSURE_MISSING: &str = "dsl.eval.closure_missing";
+
+/// Stable key for `ASYNC` cancellation. Single spelling for the
+/// ctor and test assertions.
+pub(super) const KEY_EVAL_ASYNC_CANCELLED: &str = "dsl.eval.async_cancelled";
+
+/// Stable key for `ASYNC` thread panic. Single spelling for the
+/// ctor and test assertions.
+pub(super) const KEY_EVAL_ASYNC_THREAD_PANICKED: &str = "dsl.eval.async_thread_panicked";
+
+/// Stable key for invalid template keys. Single spelling for the
+/// ctor and test assertions.
+pub(super) const KEY_EVAL_TEMPLATE_INVALID_KEY: &str = "dsl.eval.template_invalid_key";
+
 /// Full-chain text for inlining wrappers. Single owner for the
 /// `{anyhow:#}`-equivalent flattening, single-owned in
 /// `oxdock-diagnostics` (see `flatten_chain` there). Re-exported here
@@ -1149,9 +1165,54 @@ pub fn func_arg_expects_custom(func: &str, param: &str, expected: &str, got: &st
 pub fn eval_closure_missing(unit: &str) -> Diagnostic {
     let message = format!("unit `{unit}` has no type tables; the run bypassed closure compilation");
     Diagnostic::new(
-        "dsl.eval.closure_missing",
+        KEY_EVAL_CLOSURE_MISSING,
         message,
         Diagnostic::make_fields(&[("unit", unit)]),
+    )
+}
+
+/// Scope table truncated during binding.
+pub fn eval_closure_missing_scope_truncated() -> Diagnostic {
+    Diagnostic::new(
+        KEY_EVAL_CLOSURE_MISSING,
+        "unit scope table truncated".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+/// Scope order diverged during binding.
+pub fn eval_closure_missing_scope_diverged() -> Diagnostic {
+    Diagnostic::new(
+        KEY_EVAL_CLOSURE_MISSING,
+        "unit scope order diverged".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+/// Binding has no slot in its scope.
+pub fn eval_closure_missing_slot(name: &str) -> Diagnostic {
+    Diagnostic::new(
+        KEY_EVAL_CLOSURE_MISSING,
+        format!("unit has no slot for binding `${name}`"),
+        Diagnostic::make_fields(&[("binding", name)]),
+    )
+}
+
+/// Unit has no scope for a function.
+pub fn eval_closure_missing_func_scope(func: &str) -> Diagnostic {
+    Diagnostic::new(
+        KEY_EVAL_CLOSURE_MISSING,
+        format!("unit has no scope for function `{func}`"),
+        Diagnostic::make_fields(&[("function", func)]),
+    )
+}
+
+/// Unit has no body for a function signature.
+pub fn eval_closure_missing_func_body(func: &str) -> Diagnostic {
+    Diagnostic::new(
+        KEY_EVAL_CLOSURE_MISSING,
+        format!("unit has no body for function `{func}`"),
+        Diagnostic::make_fields(&[("function", func)]),
     )
 }
 
@@ -2027,7 +2088,7 @@ pub fn eval_pipe_handle_mismatch(actual: &str, value: &super::Value) -> Diagnost
 /// names the surface; no operand varies.
 pub fn eval_async_cancelled() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.async_cancelled",
+        KEY_EVAL_ASYNC_CANCELLED,
         format!("{KEYWORD_ASYNC} task cancelled"),
         Diagnostic::make_fields(&[]),
     )
@@ -2039,7 +2100,7 @@ pub fn eval_async_cancelled() -> Diagnostic {
 /// makes the thread boundary machine readable. No source rides along.
 pub fn eval_async_thread_panicked(detail: &str) -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.async_thread_panicked",
+        KEY_EVAL_ASYNC_THREAD_PANICKED,
         detail.to_string(),
         Diagnostic::make_fields(&[(FIELD_DETAIL, detail)]),
     )
@@ -4421,7 +4482,7 @@ fn invalid_placeholder_key_message(rest: &str) -> String {
 pub fn eval_template_invalid_key(rest: &str) -> Diagnostic {
     let message = invalid_placeholder_key_message(rest);
     Diagnostic::new(
-        "dsl.eval.template_invalid_key",
+        KEY_EVAL_TEMPLATE_INVALID_KEY,
         message,
         Diagnostic::make_fields(&[("key", rest)]),
     )

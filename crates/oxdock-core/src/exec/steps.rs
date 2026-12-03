@@ -1749,7 +1749,7 @@ mod thread_handle_tests {
         });
         let mut handle = bare_handle(Some(join));
         let diag = handle.wait().expect_err("panic must surface");
-        assert_eq!(diag.key(), "dsl.eval.async_thread_panicked");
+        assert_eq!(diag.key(), step_diag::KEY_EVAL_ASYNC_THREAD_PANICKED);
         assert!(diag.message().contains("boom-payload"));
     }
 
@@ -1761,7 +1761,7 @@ mod thread_handle_tests {
         });
         let mut handle = bare_handle(Some(join));
         let diag = handle.wait().expect_err("wrapped failure must surface");
-        assert_eq!(diag.key(), "dsl.eval.async_cancelled");
+        assert_eq!(diag.key(), step_diag::KEY_EVAL_ASYNC_CANCELLED);
         assert_eq!(
             diag.contexts(),
             &["step 1".to_string(), "step 2".to_string()],
@@ -1777,7 +1777,7 @@ mod thread_handle_tests {
         handle.thread_exit_code = Some(7);
         let diag = handle.reemit_error();
         assert_eq!(exit_code_of_diag(&diag), Some(7));
-        assert_eq!(diag.key(), "dsl.eval.async_cancelled");
+        assert_eq!(diag.key(), step_diag::KEY_EVAL_ASYNC_CANCELLED);
     }
 
     #[test]
@@ -1796,7 +1796,7 @@ mod thread_handle_tests {
         let diag = handle.reemit_error();
         let err = anyhow::Error::new(diag.clone());
         assert_eq!(exit_code_of_diag(&diag), Some(7));
-        assert_eq!(diag.key(), "dsl.eval.async_cancelled");
+        assert_eq!(diag.key(), step_diag::KEY_EVAL_ASYNC_CANCELLED);
         let io = err
             .chain()
             .find_map(|cause| cause.downcast_ref::<std::io::Error>())
@@ -1819,7 +1819,7 @@ mod thread_handle_tests {
         let mut handle = bare_handle(Some(join));
         let diag = handle.wait().expect_err("exit request must surface");
         assert_eq!(exit_code_of_diag(&diag), Some(7));
-        assert_eq!(diag.key(), "dsl.eval.exit_requested");
+        assert_eq!(diag.key(), step_diag::KEY_EVAL_EXIT_REQUESTED);
         assert_eq!(diag.fields().get("code"), Some(&"7".to_string()));
         assert_eq!(format!("{diag:#}"), "step 2: EXIT requested with code 7");
     }
@@ -1832,7 +1832,7 @@ mod thread_handle_tests {
         handle.thread_exit_code = Some(7);
         let diag = handle.reemit_error();
         assert_eq!(exit_code_of_diag(&diag), Some(7));
-        assert_eq!(diag.key(), "dsl.eval.exit_requested");
+        assert_eq!(diag.key(), step_diag::KEY_EVAL_EXIT_REQUESTED);
         assert_eq!(diag.fields().get("code"), Some(&"7".to_string()));
     }
 }

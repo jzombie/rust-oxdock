@@ -12191,7 +12191,7 @@ fn snapshot_outer_preserves_keyed_exit_and_text() {
     let snapshot = "filesystem snapshot: never materialized (no snapshot directory was created)";
     let out = error_with_snapshot(diag, snapshot.to_string());
     assert_eq!(exit::exit_code_of_diag(&out), Some(3));
-    assert_eq!(out.key(), "dsl.eval.exit_requested");
+    assert_eq!(out.key(), diagnostics::KEY_EVAL_EXIT_REQUESTED);
     assert_eq!(out.snapshot(), Some(snapshot));
     let span = out.span().expect("span survives on the head");
     assert_eq!((span.line, span.col_start), (9, Some(1)));

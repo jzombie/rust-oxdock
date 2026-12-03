@@ -263,11 +263,7 @@ fn collect_sigs_top(
         let params = resolve_params(name, params)?;
         let return_tag = resolve_return(name, return_type)?;
         let Some(scope) = func_scope_id(scopes, name, step.line, step.col) else {
-            return Err(oxdock_diagnostics::Diagnostic::new(
-                "dsl.eval.closure_missing",
-                format!("unit has no scope for function `{name}`"),
-                oxdock_diagnostics::Diagnostic::make_fields(&[("function", name)]),
-            ));
+            return Err(super::diagnostics::eval_closure_missing_func_scope(name));
         };
         out.push(BoundFuncSig {
             sym: FuncSymId(out.len() as u32),
@@ -504,16 +500,6 @@ pub struct BoundProgramData {
     pub refs: Vec<BoundVarRef>,
 }
 
-/// `dsl.eval.closure_missing` for slot-linkage failures: every
-/// scope-divergence fails closed with a keyed diagnostic.
-fn closure_missing_slot(name: &str) -> oxdock_diagnostics::Diagnostic {
-    oxdock_diagnostics::Diagnostic::new(
-        "dsl.eval.closure_missing",
-        format!("unit has no slot for binding `${name}`"),
-        oxdock_diagnostics::Diagnostic::make_fields(&[("binding", name)]),
-    )
-}
-
 struct BindState<'a> {
     scopes: &'a ScopeGraph,
     calls: &'a CallGraph,
@@ -533,19 +519,13 @@ impl<'a> BindState<'a> {
     fn consume(&mut self, parent: ScopeId) -> DiagnosticResult<ScopeId> {
         let idx = self.order_next;
         self.order_next += 1;
-        let node = self.scopes.scopes.get(idx).ok_or_else(|| {
-            oxdock_diagnostics::Diagnostic::new(
-                "dsl.eval.closure_missing",
-                "unit scope table truncated".to_string(),
-                oxdock_diagnostics::Diagnostic::make_fields(&[]),
-            )
-        })?;
+        let node = self
+            .scopes
+            .scopes
+            .get(idx)
+            .ok_or_else(super::diagnostics::eval_closure_missing_scope_truncated)?;
         if node.parent != Some(parent) {
-            return Err(oxdock_diagnostics::Diagnostic::new(
-                "dsl.eval.closure_missing",
-                "unit scope order diverged".to_string(),
-                oxdock_diagnostics::Diagnostic::make_fields(&[]),
-            ));
+            return Err(super::diagnostics::eval_closure_missing_scope_diverged());
         }
         Ok(ScopeId(idx as u32))
     }
@@ -558,20 +538,20 @@ impl<'a> BindState<'a> {
             .scopes
             .scopes
             .get(scope.0 as usize)
-            .ok_or_else(|| closure_missing_slot(name))?;
+            .ok_or_else(|| super::diagnostics::eval_closure_missing_slot(name))?;
         let slot = *node
             .slots
             .get(*pos)
-            .ok_or_else(|| closure_missing_slot(name))?;
+            .ok_or_else(|| super::diagnostics::eval_closure_missing_slot(name))?;
         *pos += 1;
         let binding = self
             .scopes
             .slots
             .slots
             .get(slot.0 as usize)
-            .ok_or_else(|| closure_missing_slot(name))?;
+            .ok_or_else(|| super::diagnostics::eval_closure_missing_slot(name))?;
         if binding.name != name || binding.scope != scope {
-            return Err(closure_missing_slot(name));
+            return Err(super::diagnostics::eval_closure_missing_slot(name));
         }
         Ok(slot)
     }
@@ -722,7 +702,7 @@ pub fn bind_program(
     let root_node = scopes
         .scopes
         .get(scopes.root.0 as usize)
-        .ok_or_else(|| closure_missing_slot(""))?;
+        .ok_or_else(super::diagnostics::eval_closure_missing_scope_truncated)?;
     let mut root_full: Vec<(String, SlotId, usize)> = Vec::new();
     for (slot, seq) in root_node.slots.iter().zip(seqs.iter()) {
         let name = scopes
@@ -807,11 +787,7 @@ fn collect_root_decl_seq(
         .map(|node| node.slots.len())
         .unwrap_or(usize::MAX);
     if seqs.len() != root_len {
-        return Err(oxdock_diagnostics::Diagnostic::new(
-            "dsl.eval.closure_missing",
-            "unit scope order diverged".to_string(),
-            oxdock_diagnostics::Diagnostic::make_fields(&[]),
-        ));
+        return Err(super::diagnostics::eval_closure_missing_scope_diverged());
     }
     Ok(seqs)
 }
@@ -1001,7 +977,7 @@ fn walk_program_leaf(
         let slot = state.link(current, stripped)?;
         match state.env.last_mut() {
             Some(frame) if frame.0 == current => frame.1.push((stripped.to_string(), slot)),
-            _ => return Err(closure_missing_slot(stripped)),
+            _ => return Err(super::diagnostics::eval_closure_missing_slot(stripped)),
         }
         state.binds.push(BoundBind {
             slot,
@@ -1164,7 +1140,7 @@ fn record_walk_import(
     };
     let entry = frame_entry_for_directive(&directive, step.guard.as_ref(), state.ctx)?;
     let Some(frame) = state.imports.last_mut() else {
-        return Err(closure_missing_slot(""));
+        return Err(super::diagnostics::eval_closure_missing_scope_diverged());
     };
     for (alias, targets) in entry.targets {
         frame.targets.entry(alias).or_default().extend(targets);
@@ -1273,10 +1249,8 @@ pub fn prove_unit_func_returns(
     let mut out = Vec::with_capacity(sigs.len());
     for sig in sigs {
         let Some(body) = bodies.get(&sig.scope).copied() else {
-            return Err(oxdock_diagnostics::Diagnostic::new(
-                "dsl.eval.closure_missing",
-                format!("unit has no body for function `{}`", sig.name),
-                oxdock_diagnostics::Diagnostic::make_fields(&[("function", sig.name.as_str())]),
+            return Err(super::diagnostics::eval_closure_missing_func_body(
+                &sig.name,
             ));
         };
         let effective_return = if sig.is_async {
@@ -2138,12 +2112,13 @@ mod tests {
 
     #[test]
     fn func_sigs_propagate_resolver_errors() {
+        const FAILING_KEY: &str = "dsl.test.failing";
         let lowered = vec![funcdef("F", Vec::new(), Vec::new())];
         let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
         let mut failing = |_name: &str, _spelling: &str| {
             stub_return("unreachable", "unreachable").and_then(|_| {
                 Err(oxdock_diagnostics::Diagnostic::new(
-                    "dsl.test.failing",
+                    FAILING_KEY,
                     "failing".to_string(),
                     oxdock_diagnostics::Diagnostic::make_fields(&[]),
                 ))
@@ -2517,7 +2492,10 @@ mod tests {
         let lowered = vec![bind("$a", false), bind("$b", false)];
         let scopes = build_scope_graph(UnitId::ENTRY, &[bind("$a", false)]);
         let err = bind_program_stub(&lowered, &scopes).expect_err("slot must align");
-        assert_eq!(err.key(), "dsl.eval.closure_missing");
+        assert_eq!(
+            err.key(),
+            super::super::diagnostics::KEY_EVAL_CLOSURE_MISSING
+        );
     }
 
     #[test]

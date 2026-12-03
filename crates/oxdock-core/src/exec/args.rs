@@ -3406,7 +3406,11 @@ mod tests {
         let env = std::collections::HashMap::new();
         for bad in ["{{ $LIB::LIMITS. }}", "{{ $LIB::LIMITS.bad-seg }}"] {
             let err = expand_string(bad, &env, &state).expect_err("must fail");
-            assert_eq!(err.key(), "dsl.eval.template_invalid_key", "{bad}");
+            assert_eq!(
+                err.key(),
+                crate::exec::diagnostics::KEY_EVAL_TEMPLATE_INVALID_KEY,
+                "{bad}"
+            );
             let rest = bad.trim_start_matches('{').trim().trim_start_matches('$');
             let rest = rest.trim_end_matches('}').trim();
             let expected = crate::exec::diagnostics::check_invalid_placeholder_key(rest);
