@@ -257,6 +257,19 @@ union narrowing and missing-return detection across untaken arms.
 - `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo fmt --check`, `cargo test --workspace --tests` green.
 
+## 7b. Diagnostic magic-string cleanup (deferred)
+
+Audit found 619 unique `dsl.*` keys with 90 raw `Diagnostic::new`
+call sites outside `diagnostics.rs`, plus literal `err.key()`
+assertions. `type_binder.rs` builds 9 distinct messages under one
+`dsl.eval.closure_missing` key instead of routing through
+`diagnostics.rs`; `exit.rs` tests hand-roll `dsl.eval.async_cancelled`.
+Rule: every key lives once as a `KEY_*` const beside its
+`diagnostics.rs` constructor; production code calls the constructor,
+never `Diagnostic::new` with a literal; tests assert via the const
+or the constructor. Land after PR 2 cuts, before PR 3 registry
+deletion, so the binder error paths have stable owners.
+
 ## 8. Review rule
 
 Sign-off certifies this diff: single lowering path, symbol-path
