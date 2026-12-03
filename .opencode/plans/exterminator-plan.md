@@ -224,6 +224,13 @@ union narrowing and missing-return detection across untaken arms.
   (no root fallback); units iterate sorted with borrowed scopes and
   targets; `custom_types` pins the unit-top control plus all three
   nested shapes end to end.
+  Binds landed: `BoundBind` bound per unit-top `LET` / `CONST` /
+  `READLINE` / `PROMPT` in `ClosureGraph.binds`, resolved through the
+  same closure-derived targets + file type exports (readline/prompt
+  bind `STRING`, `VOID` positions fail via the same
+  `check_declaration_tag` gate the walk uses); each bind links its
+  lockstep root `SlotId` with sigil-stripped names, failing closed
+  (`dsl.eval.closure_missing`) on scope/slot misalignment.
   Known gaps (deferred): imports inside structured arms (`IF` / `FOR` /
   `WHILE` via `child_bodies`) stay out of `directives`; same-named
   block-local `FUNC` definitions share one name-keyed entry.

@@ -8580,6 +8580,82 @@ fn file_import_from_nested_import_resolves_against_harvested_dir() {
 }
 
 #[test]
+fn closure_binds_unit_top_lets_consts_and_readline() {
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        CONST $C: STRING = "k"
+        LET $n: INT = 1
+        READ_LINE $line
+    "#});
+    let mut state = create_exec_state(fs);
+    let graph = super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let entry = super::closure::UnitId::ENTRY;
+    let binds = &graph.binds[&entry];
+    assert_eq!(binds.len(), 3);
+    assert_eq!(binds[0].name, "C");
+    assert!(binds[0].is_const);
+    assert!(super::typing::tags_equal(
+        &binds[0].tag,
+        &oxdock_parser::TypeTag::String
+    ));
+    assert_eq!(binds[1].name, "n");
+    assert!(!binds[1].is_const);
+    assert!(super::typing::tags_equal(
+        &binds[1].tag,
+        &oxdock_parser::TypeTag::Int
+    ));
+    assert_eq!(binds[2].name, "line");
+    assert!(!binds[2].is_const);
+    assert!(super::typing::tags_equal(
+        &binds[2].tag,
+        &oxdock_parser::TypeTag::String
+    ));
+    let scopes = &graph.scopes[&entry];
+    let root_slots = &scopes.scopes[scopes.root.0 as usize].slots;
+    assert_eq!(binds.len(), root_slots.len());
+    for (bind, slot) in binds.iter().zip(root_slots.iter()) {
+        assert_eq!(bind.scope, scopes.root);
+        assert_eq!(bind.slot, *slot);
+    }
+}
+
+#[test]
+fn closure_bind_void_failure_keeps_single_sigil() {
+    let fs = MockFs::new();
+    let steps = parse_entry("IMPORT [STD]\nLET $a: VOID = \"x\"\n");
+    let mut state = create_exec_state(fs);
+    let err =
+        super::closure::compile_closure(&mut state, &steps).expect_err("VOID LET must fail closed");
+    let msg = format!("{err:#}");
+    assert!(!msg.contains("$$"), "single sigil only: {msg}");
+}
+
+#[test]
+fn closure_bind_tag_gate_names_stripped_var_once() {
+    // The bind-layer gate itself, minus validation: `bind_unit_binds`
+    // strips sigils before resolving, so the production callback
+    // receives `"a"` and formats `"binding `$a` declares"` exactly
+    // once. A raw `"$a"` here would render `"binding `$$a`"`.
+    let fs = MockFs::new();
+    let state = create_exec_state(fs);
+    let targets = std::collections::HashMap::new();
+    let exports = std::collections::HashMap::new();
+    let err = super::closure::resolve_bind_tag(
+        &state,
+        super::import::ENTRY_UNIT,
+        &targets,
+        &exports,
+        "a",
+        "VOID",
+    )
+    .expect_err("VOID must fail the declaration gate");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("$a"), "names the binding: {msg}");
+    assert!(!msg.contains("$$"), "single sigil only: {msg}");
+}
+
+#[test]
 fn file_import_from_leaves_no_stack_or_frame_behind() {
     let fs = MockFs::new();
     seed_lib(

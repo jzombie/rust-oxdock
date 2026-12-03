@@ -146,14 +146,8 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
         }
         return;
     }
-    match &step.kind {
-        StepKind::Bind { var, is_const, .. } => {
-            declare(graph, current, var.clone(), *is_const);
-        }
-        StepKind::ReadLine { var } | StepKind::Prompt { var, .. } => {
-            declare(graph, current, var.clone(), false);
-        }
-        _ => {}
+    if let Some((var, _, is_const)) = step_decl_binding(&step.kind) {
+        declare(graph, current, var.to_string(), is_const);
     }
     for child_body in super::import::child_bodies(&step.kind) {
         if child_body.is_empty() {
@@ -162,6 +156,27 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
         let child = push_scope(graph, graph.unit, Some(current), ScopeKind::Block);
         let lowered_body = super::closure::lower_blocks(child_body);
         walk_lowered(graph, root, &lowered_body, child);
+    }
+}
+
+/// One classifier for every variable-binding step (`LET` / `CONST`
+/// with its declared spelling, `READ_LINE` / `PROMPT` with none):
+/// single owner shared by the scope walk (slot declaration) and the
+/// bind pass (tag resolution), so the two can never disagree on
+/// which step kinds declare. Returns the raw parser variable name,
+/// the declared type spelling when one exists, and constness.
+fn step_decl_binding(kind: &StepKind) -> Option<(&str, Option<&str>, bool)> {
+    match kind {
+        StepKind::Bind {
+            var,
+            decl_type,
+            is_const,
+            ..
+        } => Some((var.as_str(), Some(decl_type.as_str()), *is_const)),
+        StepKind::ReadLine { var } | StepKind::Prompt { var, .. } => {
+            Some((var.as_str(), None, false))
+        }
+        _ => None,
     }
 }
 
@@ -261,6 +276,69 @@ fn collect_sigs_top(
         });
     }
     Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct BoundBind {
+    pub slot: SlotId,
+    pub name: String,
+    pub tag: TypeTag,
+    pub scope: ScopeId,
+    pub is_const: bool,
+}
+
+pub fn bind_unit_binds(
+    lowered: &[LoweredStep],
+    scopes: &ScopeGraph,
+    resolve: &mut impl FnMut(&str, &str) -> DiagnosticResult<TypeTag>,
+) -> DiagnosticResult<Vec<BoundBind>> {
+    let root_slots: &[SlotId] = scopes
+        .scopes
+        .get(scopes.root.0 as usize)
+        .map(|node| node.slots.as_slice())
+        .unwrap_or(&[]);
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    for node in lowered {
+        let LoweredStep::Leaf(step) = node else {
+            continue;
+        };
+        if !step_live(step) {
+            continue;
+        }
+        let Some((var, spelling, is_const)) = step_decl_binding(&step.kind) else {
+            continue;
+        };
+        let stripped = oxdock_parser::strip_sigil(var);
+        let tag = match spelling {
+            Some(spelling) => resolve(stripped, spelling)?,
+            None => TypeTag::String,
+        };
+        let aligned = root_slots.get(cursor).copied().is_some_and(|slot| {
+            scopes
+                .slots
+                .slots
+                .get(slot.0 as usize)
+                .is_some_and(|binding| binding.name == stripped)
+        });
+        if !aligned {
+            return Err(oxdock_diagnostics::Diagnostic::new(
+                "dsl.eval.closure_missing",
+                format!("unit has no slot for binding `${stripped}`"),
+                oxdock_diagnostics::Diagnostic::make_fields(&[("binding", stripped)]),
+            ));
+        }
+        let slot = root_slots[cursor];
+        cursor += 1;
+        out.push(BoundBind {
+            slot,
+            name: stripped.to_string(),
+            tag,
+            scope: scopes.root,
+            is_const,
+        });
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -936,6 +1014,98 @@ mod tests {
             })
         };
         assert!(bind_unit_func_sigs(&lowered, &scopes, &mut stub_params, &mut failing).is_err());
+    }
+
+    fn stub_tag(_var: &str, _spelling: &str) -> oxdock_diagnostics::DiagnosticResult<TypeTag> {
+        Ok(TypeTag::String)
+    }
+
+    fn readline(var: &str) -> LoweredStep {
+        leaf(StepKind::ReadLine {
+            var: var.to_string(),
+        })
+    }
+
+    #[test]
+    fn binds_resolve_tags_and_link_slots() {
+        let lowered = vec![bind("$a", true), bind("$b", false), readline("$c")];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let binds = bind_unit_binds(&lowered, &scopes, &mut stub_tag).expect("stubs resolve");
+        assert_eq!(binds.len(), 3);
+        assert_eq!(binds[0].name, "a");
+        assert_eq!(binds[1].name, "b");
+        assert_eq!(binds[2].name, "c");
+        assert!(binds[0].is_const);
+        assert!(!binds[1].is_const);
+        assert!(!binds[2].is_const);
+        for bind in &binds {
+            assert_eq!(bind.scope, scopes.root);
+            assert!(super::super::typing::tags_equal(
+                &bind.tag,
+                &TypeTag::String
+            ));
+        }
+        assert_eq!(binds[0].slot, SlotId(0));
+        assert_eq!(binds[1].slot, SlotId(1));
+        assert_eq!(binds[2].slot, SlotId(2));
+        assert_eq!(scopes.slots.slots[1].name, "b");
+    }
+
+    #[test]
+    fn binds_skip_dead_and_block_local() {
+        let lowered = vec![
+            bind("$top", false),
+            guarded_leaf(
+                StepKind::Bind {
+                    var: "$dead".to_string(),
+                    decl_type: "STRING".to_string(),
+                    is_const: false,
+                    rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Var {
+                        name: "$other".to_string(),
+                    }),
+                },
+                dead_guard(),
+            ),
+            LoweredStep::Block {
+                guard: None,
+                body: vec![bind("$inner", false)],
+                line: 0,
+                col: 0,
+            },
+        ];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let binds = bind_unit_binds(&lowered, &scopes, &mut stub_tag).expect("stubs resolve");
+        assert_eq!(binds.len(), 1);
+        assert_eq!(binds[0].name, "top");
+        assert_eq!(binds[0].slot, SlotId(0));
+    }
+
+    #[test]
+    fn binds_propagate_resolver_errors() {
+        let lowered = vec![bind("$a", false)];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let mut failing = |var: &str, _spelling: &str| {
+            assert!(
+                !var.starts_with('$'),
+                "resolver sees sigil-stripped names, got `{var}`"
+            );
+            stub_tag("unreachable", "unreachable").and_then(|_| {
+                Err(oxdock_diagnostics::Diagnostic::new(
+                    "dsl.test.failing",
+                    "failing".to_string(),
+                    oxdock_diagnostics::Diagnostic::make_fields(&[]),
+                ))
+            })
+        };
+        assert!(bind_unit_binds(&lowered, &scopes, &mut failing).is_err());
+    }
+
+    #[test]
+    fn binds_fail_closed_on_scope_mismatch() {
+        let lowered = vec![bind("$a", false), bind("$b", false)];
+        let scopes = build_scope_graph(UnitId::ENTRY, &[bind("$a", false)]);
+        let err = bind_unit_binds(&lowered, &scopes, &mut stub_tag).expect_err("slot must align");
+        assert_eq!(err.key(), "dsl.eval.closure_missing");
     }
 
     #[test]

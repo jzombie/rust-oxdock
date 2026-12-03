@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use oxdock_diagnostics::{DiagnosticResult, Span};
 use oxdock_fs::{GuardedPath, WorkspaceFs};
-use oxdock_parser::{GuardExpr, ModuleTable, Step, StepKind};
+use oxdock_parser::{GuardExpr, ModuleTable, Step, StepKind, TypeTag};
 
 use super::diagnostics as import_diag;
 
@@ -290,6 +290,7 @@ pub struct ClosureGraph {
     pub calls: HashMap<UnitId, super::type_binder::CallGraph>,
     pub visible: HashMap<UnitId, HashMap<String, std::collections::HashSet<ImportSiteId>>>,
     pub func_sigs: HashMap<UnitId, Vec<super::type_binder::BoundFuncSig>>,
+    pub binds: HashMap<UnitId, Vec<super::type_binder::BoundBind>>,
 }
 
 impl ClosureGraph {
@@ -300,6 +301,25 @@ impl ClosureGraph {
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
+}
+
+pub(crate) fn resolve_bind_tag<P: oxdock_process::ProcessManager>(
+    state: &super::state::ExecState<P>,
+    key: &str,
+    targets: &super::native::AliasTargets,
+    type_exports: &HashMap<String, Vec<String>>,
+    var: &str,
+    spelling: &str,
+) -> DiagnosticResult<TypeTag> {
+    state
+        .resolve_tag_with_targets(key, targets, type_exports, spelling)
+        .map_err(|err| super::diagnostics::check_var_tag(var, err))
+        .and_then(|tag| {
+            state
+                .check_declaration_tag(&format!("binding `${var}` declares"), &tag)
+                .map_err(|err| super::diagnostics::check_var_tag(var, err))?;
+            Ok(tag)
+        })
 }
 
 pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
@@ -367,6 +387,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         );
     }
     let mut func_sigs = HashMap::new();
+    let mut binds = HashMap::new();
     let entry_base = super::import::import_base(state);
     let entry_parent = state.entry_file.as_ref().and_then(|entry| entry.parent());
     let mut targets_all: HashMap<String, super::native::AliasTargets> = HashMap::new();
@@ -442,6 +463,12 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                 },
             )?,
         );
+        binds.insert(
+            unit,
+            super::type_binder::bind_unit_binds(lowered, unit_scopes, &mut |var, spelling| {
+                resolve_bind_tag(state, key, targets, &type_exports, var, spelling)
+            })?,
+        );
     }
     Ok(ClosureGraph {
         files,
@@ -453,6 +480,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         calls,
         visible,
         func_sigs,
+        binds,
     })
 }
 
