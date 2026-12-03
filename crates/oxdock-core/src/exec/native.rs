@@ -3887,29 +3887,45 @@ fn types<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
     // Scoped to the calling unit: startup plus unambiguous bare host
     // names plus local aliases plus currently visible bare harvests.
     // Ambiguous cross-module names are suppressed (bare use would
-    // fail), and `ALIAS::TYPE` keys never list. Single owner with
-    // `resolve_tag` for visibility: listed names resolve.
+    // fail), and `ALIAS::TYPE` keys never list. Host names resolve
+    // through the unit's executed `ImportSiteSet` over its
+    // `SitedDirective`s; listed names resolve by construction.
     use oxdock_parser::startup_descriptors;
     let unit = super::import::active_unit_key(cx.state);
-    let targets = super::import::unit_alias_targets(cx.state, &unit);
-    let imported = super::state::TypeSnapshot::imported_host_modules(&targets);
     let mut names: Vec<String> = startup_descriptors()
         .into_iter()
         .map(|(name, _)| name.to_string())
         .collect();
-    for module in &imported {
-        if let Some(owned) = cx.state.type_env.host_modules.get(module) {
-            let mut bare: Vec<&String> = owned.types.keys().collect();
-            bare.sort();
-            for name in bare {
-                if names.contains(name) {
-                    continue;
-                }
-                // Only list bare host names that resolve unambiguously
-                // from this unit; conflicting EMP-style duplicates stay
-                // qualified-only.
-                if cx.state.resolve_tag(name).is_ok() {
-                    names.push((*name).clone());
+    if let Some(directives) = cx.state.closure_directives.get(&unit) {
+        let executed = super::import::executed_import_sites_for_unit(cx.state, &unit);
+        for name in super::type_binder::visible_host_types_through_sites(
+            directives,
+            &executed,
+            &cx.state.type_env,
+        ) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    } else {
+        // No closure ran (direct execution paths in tests): fall back
+        // to the live-target view so introspection keeps working.
+        let targets = super::import::unit_alias_targets(cx.state, &unit);
+        let imported = super::state::TypeSnapshot::imported_host_modules(&targets);
+        for module in &imported {
+            if let Some(owned) = cx.state.type_env.host_modules.get(module) {
+                let mut bare: Vec<&String> = owned.types.keys().collect();
+                bare.sort();
+                for name in bare {
+                    if names.contains(name) {
+                        continue;
+                    }
+                    // Only list bare host names that resolve unambiguously
+                    // from this unit; conflicting EMP-style duplicates stay
+                    // qualified-only.
+                    if cx.state.resolve_tag(name).is_ok() {
+                        names.push((*name).clone());
+                    }
                 }
             }
         }

@@ -19,6 +19,75 @@ pub struct HostModId(pub u16);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ImportSiteId(pub u32);
 
+/// Bit set over a unit's `ImportSiteId` values: one bit per site
+/// index. Single owner for executed-import tracking (`TYPES()` /
+/// `TYPE_DESCRIBE()` / `FUNCS()` / `DESCRIBE()` filter the same
+/// `ScopeGraph` through these bits). Dense, no hash lookups at
+/// runtime.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportSiteSet {
+    bits: Vec<u64>,
+}
+
+impl ImportSiteSet {
+    pub fn new() -> Self {
+        Self { bits: Vec::new() }
+    }
+
+    pub fn insert(&mut self, site: ImportSiteId) {
+        let idx = site.0 as usize;
+        let word = idx / 64;
+        if self.bits.len() <= word {
+            self.bits.resize(word + 1, 0);
+        }
+        self.bits[word] |= 1u64 << (idx % 64);
+    }
+
+    pub fn contains(&self, site: &ImportSiteId) -> bool {
+        let idx = site.0 as usize;
+        let word = idx / 64;
+        self.bits
+            .get(word)
+            .is_some_and(|w| (w & (1u64 << (idx % 64))) != 0)
+    }
+
+    pub fn len(&self) -> usize {
+        self.bits.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = ImportSiteId> + '_ {
+        self.bits.iter().enumerate().flat_map(|(word, bits)| {
+            (0..64).filter_map(move |bit| {
+                ((bits >> bit) & 1 == 1).then_some(ImportSiteId((word * 64 + bit) as u32))
+            })
+        })
+    }
+}
+
+impl FromIterator<ImportSiteId> for ImportSiteSet {
+    fn from_iter<I: IntoIterator<Item = ImportSiteId>>(iter: I) -> Self {
+        let mut set = Self::new();
+        for site in iter {
+            set.insert(site);
+        }
+        set
+    }
+}
+
+impl<'a> FromIterator<&'a ImportSiteId> for ImportSiteSet {
+    fn from_iter<I: IntoIterator<Item = &'a ImportSiteId>>(iter: I) -> Self {
+        let mut set = Self::new();
+        for site in iter {
+            set.insert(*site);
+        }
+        set
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportDirective {
     HostModule {
@@ -110,12 +179,96 @@ impl ImportDirective {
     }
 }
 
+/// Structural key for one runtime import: mirrors
+/// `ImportDirective::lower` field for field (spans excluded), so
+/// execution maps an executed `IMPORT` step back to its
+/// compile-time `ImportSiteId`. Call sites construct the variant
+/// matching the branch taken, so no probe is restated at record
+/// time. Single owner for the lowering mirror.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ImportSiteKey {
+    HostModule {
+        host: String,
+    },
+    HostTypes {
+        host: String,
+        alias: Option<String>,
+        types: Vec<String>,
+    },
+    FileFull {
+        path: String,
+        alias: String,
+    },
+    FileHarvest {
+        path: String,
+        alias: Option<String>,
+        funcs: Vec<String>,
+        types: Vec<String>,
+    },
+}
+
+fn site_key_matches(directive: &ImportDirective, key: &ImportSiteKey) -> bool {
+    match (directive, key) {
+        (ImportDirective::HostModule { host, .. }, ImportSiteKey::HostModule { host: h }) => {
+            host == h
+        }
+        (
+            ImportDirective::HostTypes {
+                host, alias, types, ..
+            },
+            ImportSiteKey::HostTypes {
+                host: h,
+                alias: a,
+                types: t,
+            },
+        ) => host == h && alias == a && types == t,
+        (
+            ImportDirective::FileFull { path, alias, .. },
+            ImportSiteKey::FileFull { path: p, alias: a },
+        ) => path == p && alias == a,
+        (
+            ImportDirective::FileHarvest {
+                path,
+                alias,
+                funcs,
+                types,
+                ..
+            },
+            ImportSiteKey::FileHarvest {
+                path: p,
+                alias: a,
+                funcs: f,
+                types: t,
+            },
+        ) => path == p && alias == a && funcs == f && types == t,
+        _ => false,
+    }
+}
+
+/// First site in `directives` whose directive structurally matches
+/// `key` and whose `is_unit_top` matches `unit_top`. First-wins is
+/// observationally sufficient: duplicate imports expose identical
+/// names, and the executed-set container (unit-top vs live frame)
+/// carries the scoping, never the site identity.
+pub(crate) fn find_import_site(
+    directives: &[SitedDirective],
+    key: &ImportSiteKey,
+    unit_top: bool,
+) -> Option<ImportSiteId> {
+    directives
+        .iter()
+        .filter(|sited| sited.is_unit_top == unit_top)
+        .find(|sited| site_key_matches(&sited.directive, key))
+        .map(|sited| sited.site)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SitedDirective {
     pub unit: UnitId,
     pub site: ImportSiteId,
     pub step_idx: usize,
     pub is_unit_top: bool,
+    pub guard: Option<GuardExpr>,
     pub directive: ImportDirective,
 }
 
@@ -123,7 +276,12 @@ pub fn lower_imports(
     lowered: &[LoweredStep],
     table: &ModuleTable,
     mut probe_file: impl FnMut(&str) -> bool,
-) -> Vec<(ImportDirective, usize, bool)> {
+) -> Vec<(
+    ImportDirective,
+    usize,
+    bool,
+    Option<oxdock_parser::GuardExpr>,
+)> {
     let mut out = Vec::new();
     let mut idx = 0usize;
     collect_imports(lowered, table, &mut probe_file, &mut idx, false, &mut out);
@@ -136,7 +294,12 @@ fn collect_imports(
     probe_file: &mut impl FnMut(&str) -> bool,
     idx: &mut usize,
     in_block: bool,
-    out: &mut Vec<(ImportDirective, usize, bool)>,
+    out: &mut Vec<(
+        ImportDirective,
+        usize,
+        bool,
+        Option<oxdock_parser::GuardExpr>,
+    )>,
 ) {
     for node in lowered {
         match node {
@@ -152,15 +315,45 @@ fn collect_imports(
             LoweredStep::Leaf(step) => {
                 let at = *idx;
                 *idx += 1;
-                if matches!(step.kind, StepKind::FuncDef { .. }) {
-                    continue;
-                }
                 if step
                     .guard
                     .as_ref()
                     .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
                 {
                     continue;
+                }
+                // Function bodies and structured arms (`IF` / `FOR` /
+                // `WHILE` / `SWITCH` / ...) hold live imports too: they
+                // execute when the body runs, so the closure tracks
+                // them as non-unit-top sites. A throwaway counter keeps
+                // the unit-top leaf sequence aligned with the call
+                // graph; non-unit-top sites never compare step
+                // indices (visibility filters them out).
+                if let StepKind::FuncDef { body, .. } = &step.kind {
+                    let mut nested = 0usize;
+                    collect_imports(
+                        &lower_blocks(body),
+                        table,
+                        probe_file,
+                        &mut nested,
+                        true,
+                        out,
+                    );
+                    continue;
+                }
+                for child_body in super::import::child_bodies(&step.kind) {
+                    if child_body.is_empty() {
+                        continue;
+                    }
+                    let mut nested = 0usize;
+                    collect_imports(
+                        &lower_blocks(child_body),
+                        table,
+                        probe_file,
+                        &mut nested,
+                        true,
+                        out,
+                    );
                 }
                 let is_import = matches!(
                     step.kind,
@@ -181,7 +374,7 @@ fn collect_imports(
                 if let Some(directive) =
                     ImportDirective::lower(&step.kind, step.span(), file_exists, modules_contains)
                 {
-                    out.push((directive, at, !in_block));
+                    out.push((directive, at, !in_block, step.guard.clone()));
                 }
             }
         }
@@ -190,18 +383,26 @@ fn collect_imports(
 
 pub(crate) fn with_sites(
     unit: UnitId,
-    directives: Vec<(ImportDirective, usize, bool)>,
+    directives: Vec<(
+        ImportDirective,
+        usize,
+        bool,
+        Option<oxdock_parser::GuardExpr>,
+    )>,
 ) -> Vec<SitedDirective> {
     directives
         .into_iter()
         .enumerate()
-        .map(|(idx, (directive, step_idx, is_unit_top))| SitedDirective {
-            unit,
-            site: ImportSiteId(idx as u32),
-            step_idx,
-            is_unit_top,
-            directive,
-        })
+        .map(
+            |(idx, (directive, step_idx, is_unit_top, guard))| SitedDirective {
+                unit,
+                site: ImportSiteId(idx as u32),
+                step_idx,
+                is_unit_top,
+                guard,
+                directive,
+            },
+        )
         .collect()
 }
 
@@ -288,9 +489,10 @@ pub struct ClosureGraph {
     pub blocks: HashMap<UnitId, Vec<LoweredStep>>,
     pub scopes: HashMap<UnitId, super::type_binder::ScopeGraph>,
     pub calls: HashMap<UnitId, super::type_binder::CallGraph>,
-    pub visible: HashMap<UnitId, HashMap<String, std::collections::HashSet<ImportSiteId>>>,
+    pub visible: HashMap<UnitId, HashMap<String, ImportSiteSet>>,
     pub func_sigs: HashMap<UnitId, Vec<super::type_binder::BoundFuncSig>>,
     pub binds: HashMap<UnitId, Vec<super::type_binder::BoundBind>>,
+    pub bound_exprs: HashMap<UnitId, Vec<super::type_binder::BoundVarRef>>,
     pub return_proofs: HashMap<UnitId, Vec<super::type_binder::FuncReturnProof>>,
 }
 
@@ -304,23 +506,51 @@ impl ClosureGraph {
     }
 }
 
-pub(crate) fn resolve_bind_tag<P: oxdock_process::ProcessManager>(
-    state: &super::state::ExecState<P>,
+/// Tag gate for variable declarations: resolve the spelling, then
+/// run the declaration-position gate. Snapshot-pure (no live
+/// execution state), so the compile-once binder and direct tests
+/// share it. Single owner for the `binding $var declares` wrap.
+pub(crate) fn resolve_bind_tag(
+    snapshot: &super::state::TypeSnapshot,
     key: &str,
     targets: &super::native::AliasTargets,
     type_exports: &HashMap<String, Vec<String>>,
     var: &str,
     spelling: &str,
 ) -> DiagnosticResult<TypeTag> {
-    state
+    snapshot
         .resolve_tag_with_targets(key, targets, type_exports, spelling)
         .map_err(|err| super::diagnostics::check_var_tag(var, err))
         .and_then(|tag| {
-            state
+            snapshot
                 .check_declaration_tag(&format!("binding `${var}` declares"), &tag)
                 .map_err(|err| super::diagnostics::check_var_tag(var, err))?;
             Ok(tag)
         })
+}
+
+/// File-existence probes for one unit's every `IMPORT` path:
+/// precomputed once so the binder lowers imports without I/O.
+/// Stack and dir mirror the `lower_imports` probe at each unit.
+fn probe_import_paths<P: oxdock_process::ProcessManager>(
+    state: &super::state::ExecState<P>,
+    dir: &GuardedPath,
+    stack: &[GuardedPath],
+    directives: &[SitedDirective],
+) -> HashMap<String, bool> {
+    let mut out = HashMap::new();
+    for sited in directives {
+        let path =
+            match &sited.directive {
+                ImportDirective::HostModule { host, .. }
+                | ImportDirective::HostTypes { host, .. } => host.clone(),
+                ImportDirective::FileFull { path, .. }
+                | ImportDirective::FileHarvest { path, .. } => path.clone(),
+            };
+        out.entry(path.clone())
+            .or_insert_with(|| super::import::top_level_file_exists(state, dir, stack, &path));
+    }
+    out
 }
 
 pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
@@ -372,6 +602,21 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         );
     }
     let host_mods = assign_host_mods(&directives);
+    {
+        let mut by_key: HashMap<String, Vec<SitedDirective>> = HashMap::new();
+        for (unit, sited) in &directives {
+            let key = if *unit == UnitId::ENTRY {
+                super::import::ENTRY_UNIT.to_string()
+            } else {
+                files
+                    .get(unit.0 as usize - 1)
+                    .map(|f| f.key.clone())
+                    .unwrap_or_else(|| super::import::ENTRY_UNIT.to_string())
+            };
+            by_key.insert(key, sited.clone());
+        }
+        state.closure_directives = by_key;
+    }
     let mut scopes = HashMap::new();
     let mut calls = HashMap::new();
     for (unit, lowered) in &blocks {
@@ -380,33 +625,59 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
     }
     let mut visible = HashMap::new();
     for (unit, lowered) in &blocks {
-        let unit_calls = calls.get(unit).cloned().unwrap_or_default();
-        let unit_directives = directives.get(unit).cloned().unwrap_or_default();
+        let empty_calls = super::type_binder::CallGraph::default();
+        let unit_calls = calls.get(unit).unwrap_or(&empty_calls);
+        let empty: Vec<SitedDirective> = Vec::new();
+        let unit_directives = directives.get(unit).unwrap_or(&empty);
         visible.insert(
             *unit,
-            super::type_binder::build_visible_imports(lowered, &unit_calls, &unit_directives),
+            super::type_binder::build_visible_imports(lowered, unit_calls, unit_directives),
         );
     }
     let mut func_sigs: HashMap<UnitId, Vec<super::type_binder::BoundFuncSig>> = HashMap::new();
     let mut binds = HashMap::new();
+    let mut bound_exprs = HashMap::new();
     let mut return_proofs = HashMap::new();
     let targets_all = resolved.targets_all;
     let type_exports = resolved.type_exports;
+    let entry_parent = state.entry_file.as_ref().and_then(|entry| entry.parent());
+    let table = &state.module_table;
+    let snapshot = &state.type_env;
     let mut ordered: Vec<UnitId> = blocks.keys().copied().collect();
     ordered.sort_by_key(|unit| unit.0);
     for unit in ordered {
         let lowered = &blocks[&unit];
-        let key: &str = if unit == UnitId::ENTRY {
-            super::import::ENTRY_UNIT
-        } else {
-            files
-                .get(unit.0 as usize - 1)
-                .map(|file| file.key.as_str())
-                .unwrap_or(super::import::ENTRY_UNIT)
-        };
+        let (key, dir, is_entry, probe_stack): (&str, GuardedPath, bool, Vec<GuardedPath>) =
+            if unit == UnitId::ENTRY {
+                (super::import::ENTRY_UNIT, base.clone(), true, Vec::new())
+            } else {
+                let file = files
+                    .get(unit.0 as usize - 1)
+                    .unwrap_or_else(|| panic!("closure unit without file"));
+                let stack = vec![file.dir.clone()];
+                (file.key.as_str(), file.dir.clone(), false, stack)
+            };
         let unit_scopes = &scopes[&unit];
+        let empty_calls = super::type_binder::CallGraph::default();
+        let unit_calls = calls.get(&unit).unwrap_or(&empty_calls);
         let empty_targets: super::native::AliasTargets = HashMap::new();
         let targets = targets_all.get(key).unwrap_or(&empty_targets);
+        let empty_directives: Vec<SitedDirective> = Vec::new();
+        let unit_directives = directives.get(&unit).unwrap_or(&empty_directives);
+        let file_exists = probe_import_paths(state, &dir, &probe_stack, unit_directives);
+        let bind_ctx = super::type_binder::BindImportCtx {
+            unit_key: key,
+            unit_targets: targets,
+            all_targets: &targets_all,
+            type_exports: &type_exports,
+            snapshot,
+            files: &files,
+            dir: dir.clone(),
+            entry_parent: entry_parent.clone(),
+            is_entry,
+            table,
+            file_exists,
+        };
         func_sigs.insert(
             unit,
             super::type_binder::bind_unit_func_sigs(
@@ -436,12 +707,18 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                 },
             )?,
         );
-        binds.insert(
-            unit,
-            super::type_binder::bind_unit_binds(lowered, unit_scopes, &mut |var, spelling| {
-                resolve_bind_tag(state, key, targets, &type_exports, var, spelling)
-            })?,
-        );
+        // One lexical pass per unit: binds, refs, and import
+        // frames share the scope cursor and env, so they can never
+        // disagree.
+        let program = super::type_binder::bind_program(
+            lowered,
+            unit_scopes,
+            unit_calls,
+            unit_directives,
+            &bind_ctx,
+        )?;
+        binds.insert(unit, program.binds);
+        bound_exprs.insert(unit, program.refs);
         return_proofs.insert(
             unit,
             super::type_binder::prove_unit_func_returns(lowered, &func_sigs[&unit], unit_scopes)?,
@@ -458,6 +735,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         visible,
         func_sigs,
         binds,
+        bound_exprs,
         return_proofs,
     })
 }
@@ -707,6 +985,21 @@ mod tests {
             line: 0,
             col: 0,
         }
+    }
+
+    #[test]
+    fn site_set_tracks_bits_without_hash() {
+        let mut set = ImportSiteSet::new();
+        assert!(set.is_empty());
+        set.insert(ImportSiteId(0));
+        set.insert(ImportSiteId(65));
+        assert!(set.contains(&ImportSiteId(0)));
+        assert!(set.contains(&ImportSiteId(65)));
+        assert!(!set.contains(&ImportSiteId(1)));
+        assert_eq!(set.len(), 2);
+        let round: Vec<ImportSiteId> = set.iter().collect();
+        assert!(round.contains(&ImportSiteId(0)));
+        assert!(round.contains(&ImportSiteId(65)));
     }
 
     #[test]

@@ -3024,6 +3024,7 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                     unit: unit_key,
                     depth: call_depth,
                     targets: HashMap::new(),
+                    sites: super::closure::ImportSiteSet::new(),
                 });
                 // Frame floor for the nested walk (#322): scope frames
                 // at or above this index belong to the current call;

@@ -210,6 +210,26 @@ pub struct ExecState<P: ProcessManager> {
     /// record an explicit host branch, and module bodies resolve
     /// against their own file's imports, never the importer's.
     pub(super) executed_alias_targets: HashMap<String, super::native::AliasTargets>,
+    /// Executed unit-top import sites per unit: the `ImportSiteId`
+    /// bits for imports that actually ran at unit top level.
+    /// Function-local imports land on the innermost
+    /// [`ExecState::call_alias_frames`] entry instead, and block
+    /// imports on [`ExecState::scope_site_frames`], so neither leaks
+    /// past its boundary. Read by joining all three stores (mirroring
+    /// `unit_alias_targets`); written beside every alias record.
+    pub(super) executed_import_sites: HashMap<String, super::closure::ImportSiteSet>,
+    /// Live block-level executed import sites, innermost last:
+    /// parallel to [`ExecState::scope_alias_frames`] (same depth and
+    /// unit tagging, same `pop_scope` reaping and `fork` flattening)
+    /// but carrying only site bits for `ScopeGraph` filtering.
+    pub(super) scope_site_frames: Vec<ScopeSiteFrame>,
+    /// Compile-once import directives per unit key (`"entry"` for the
+    /// entry script, file keys for modules): the same `SitedDirective`
+    /// list the `ClosureGraph` visibility sets derive from.
+    /// `TYPES()` / `TYPE_DESCRIBE()` filter these through an
+    /// `ImportSiteSet` of executed imports, so introspection reads the
+    /// `ScopeGraph` view instead of mutating alias/harvest maps.
+    pub(super) closure_directives: HashMap<String, Vec<super::closure::SitedDirective>>,
     /// Block-scoped import frames, innermost last: one entry per
     /// live lexical scope that executed an `IMPORT`, tagged with the
     /// scope-stack depth at creation and the importing unit. Reads
@@ -317,6 +337,20 @@ pub(super) struct ScopeAliasFrame {
     pub(super) targets: super::native::AliasTargets,
 }
 
+/// One live block's executed imports: the scope-stack depth at
+/// creation plus the importing unit's executed `ImportSiteId` set.
+/// Parallel lifecycle to [`ScopeAliasFrame`] (written by the site
+/// record path, merged by site visibility, reaped by `pop_scope`,
+/// flattened into the child's unit-top set by `fork`), but carrying
+/// only site bits: introspection filters `ScopeGraph` directives
+/// through these, never alias maps.
+#[derive(Clone, Default)]
+pub(super) struct ScopeSiteFrame {
+    pub(super) depth: usize,
+    pub(super) unit: String,
+    pub(super) sites: super::closure::ImportSiteSet,
+}
+
 /// Bare-harvest key: the importer-local name a harvested `TYPE`
 /// is visible under. Bare `NAME` for `IMPORT [TYPE T FROM ...]`,
 /// `ALIAS::NAME` for the `AS ALIAS` form. Never a raw target
@@ -384,6 +418,7 @@ pub(super) struct CallAliasFrame {
     pub(super) unit: String,
     pub(super) depth: usize,
     pub(super) targets: super::native::AliasTargets,
+    pub(super) sites: super::closure::ImportSiteSet,
 }
 
 /// Unified host type entry: custom descriptor or record shape as one
@@ -1026,6 +1061,11 @@ impl<P: ProcessManager> ExecState<P> {
     /// - Block imports flattened into the cloned unit-top map (the live
     ///   frames stay with the parent's scopes, so the child observes
     ///   what the parent saw at spawn without inheriting unwindable frames)
+    /// - Block import sites flattened into the cloned unit-top site set
+    ///   with the same callee floor as harvests, so hidden caller
+    ///   block-local imports never leak into async children (mirrors
+    ///   the harvest flatten below; alias targets flatten unfiltered
+    ///   as before)
     /// - Shared assert_windows, assert_windows_stderr, exact_stdout (Arc clones)
     /// - Cloned io configuration
     /// - Independent cancel_token, active_process (child manages its own)
@@ -1041,6 +1081,28 @@ impl<P: ProcessManager> ExecState<P> {
                     .entry(alias.clone())
                     .or_default()
                     .extend(targets.iter().cloned());
+            }
+        }
+        // Block import sites flatten with the harvest callee floor
+        // (not the unfiltered alias flatten above): only frames at or
+        // above the live call floor for their unit survive, so hidden
+        // caller block-local imports never leak into async children
+        // spawned inside callees.
+        let mut executed_import_sites = self.executed_import_sites.clone();
+        for frame in &self.scope_site_frames {
+            let mut live_floor = 0;
+            for call in self.call_alias_frames.iter().rev() {
+                if call.unit == frame.unit && call.depth <= self.scope_stack.len() {
+                    live_floor = call.depth;
+                    break;
+                }
+            }
+            if frame.depth < live_floor {
+                continue;
+            }
+            let set = executed_import_sites.entry(frame.unit.clone()).or_default();
+            for site in frame.sites.iter() {
+                set.insert(site);
             }
         }
         // Scoped harvests flatten per callee visibility: only frames
@@ -1100,8 +1162,11 @@ impl<P: ProcessManager> ExecState<P> {
             modules: self.modules.clone(),
             module_stack: self.module_stack.clone(),
             executed_alias_targets,
+            executed_import_sites,
+            closure_directives: self.closure_directives.clone(),
             call_alias_frames: self.call_alias_frames.clone(),
             scope_alias_frames: Vec::new(),
+            scope_site_frames: Vec::new(),
             scope_harvest_frames: Vec::new(),
             init_scope_depths: Vec::new(),
             func_floors: self.func_floors.clone(),
@@ -1255,6 +1320,7 @@ impl<P: ProcessManager> ExecState<P> {
         self.pop_var_scope();
         let depth = self.scope_stack.len();
         self.scope_alias_frames.retain(|frame| frame.depth <= depth);
+        self.scope_site_frames.retain(|frame| frame.depth <= depth);
         self.scope_harvest_frames
             .retain(|frame| frame.depth <= depth);
         Ok(())

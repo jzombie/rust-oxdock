@@ -131,17 +131,20 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
         walk_lowered(graph, root, &lowered_body, func_scope);
         return;
     }
-    if let StepKind::For { key_var, var, .. } = &step.kind {
-        for child_body in super::import::child_bodies(&step.kind) {
-            if child_body.is_empty() {
-                continue;
-            }
-            let child = push_scope(graph, graph.unit, Some(current), ScopeKind::Block);
-            if let Some(key) = key_var {
-                declare(graph, child, key.clone(), false);
-            }
-            declare(graph, child, var.clone(), false);
-            let lowered_body = super::closure::lower_blocks(child_body);
+    if let StepKind::For {
+        key_var, var, body, ..
+    } = &step.kind
+    {
+        // Loop headers always declare their variables, even with an
+        // empty body: the scope and slots exist independently of
+        // whether the body uses them.
+        let child = push_scope(graph, graph.unit, Some(current), ScopeKind::Block);
+        if let Some(key) = key_var {
+            declare(graph, child, key.clone(), false);
+        }
+        declare(graph, child, var.clone(), false);
+        if !body.is_empty() {
+            let lowered_body = super::closure::lower_blocks(body);
             walk_lowered(graph, root, &lowered_body, child);
         }
         return;
@@ -287,58 +290,948 @@ pub struct BoundBind {
     pub is_const: bool,
 }
 
-pub fn bind_unit_binds(
-    lowered: &[LoweredStep],
-    scopes: &ScopeGraph,
-    resolve: &mut impl FnMut(&str, &str) -> DiagnosticResult<TypeTag>,
-) -> DiagnosticResult<Vec<BoundBind>> {
-    let root_slots: &[SlotId] = scopes
-        .scopes
-        .get(scopes.root.0 as usize)
-        .map(|node| node.slots.as_slice())
-        .unwrap_or(&[]);
-    let mut out = Vec::new();
-    let mut cursor = 0usize;
-    for node in lowered {
-        let LoweredStep::Leaf(step) = node else {
-            continue;
-        };
-        if !step_live(step) {
-            continue;
+/// Lexical import frame: alias targets plus bare-harvest shapes
+/// contributed by `IMPORT` steps in one scope. Frames stack exactly
+/// like lexical scopes; resolution searches innermost-first, so a
+/// nested import shadows (never merges with) a sibling scope's,
+/// while same-path duplicates append and stay ambiguity-checked
+/// like the runtime and static layers.
+#[derive(Debug, Clone, Default)]
+struct ImportFrame {
+    targets: super::native::AliasTargets,
+    entries: super::state::HarvestBindings,
+}
+
+/// Compile-time import context for the binder: everything needed to
+/// lower an `IMPORT` step into its frame entry without executing.
+/// All plain data; no `ExecState` borrow, so binding stays a pure
+/// function of the closure.
+pub struct BindImportCtx<'a> {
+    pub unit_key: &'a str,
+    pub unit_targets: &'a super::native::AliasTargets,
+    pub all_targets: &'a HashMap<String, super::native::AliasTargets>,
+    pub type_exports: &'a HashMap<String, Vec<String>>,
+    pub snapshot: &'a super::state::TypeSnapshot,
+    pub files: &'a [super::import::ClosureFile],
+    pub dir: oxdock_fs::GuardedPath,
+    pub entry_parent: Option<oxdock_fs::GuardedPath>,
+    pub is_entry: bool,
+    pub table: &'a oxdock_parser::ModuleTable,
+    pub file_exists: HashMap<String, bool>,
+}
+
+/// Lower one import directive into its frame contribution: alias
+/// targets for full and aliased harvests, bare names plus
+/// defining-namespace shapes for bare harvests. Single owner for
+/// directive-to-frame lowering, shared by func-entry seeding and
+/// walk-time recording, so the two can never disagree. `guard`
+/// carries the step's import guard onto every emitted alias target,
+/// mirroring the static walk and runtime stores. Same-frame bare
+/// harvests with distinct shapes fail closed (like the static
+/// `append_harvest` and runtime `collide_harvest`); disjoint
+/// sibling frames never meet, so they reuse names freely.
+fn frame_entry_for_directive(
+    directive: &super::closure::ImportDirective,
+    guard: Option<&oxdock_parser::GuardExpr>,
+    ctx: &BindImportCtx<'_>,
+) -> DiagnosticResult<ImportFrame> {
+    use super::closure::ImportDirective;
+    let mut frame = ImportFrame::default();
+    match directive {
+        ImportDirective::HostModule { host, .. } => {
+            frame
+                .targets
+                .entry(host.clone())
+                .or_default()
+                .push(super::native::AliasTarget {
+                    file: None,
+                    host: Some(host.clone()),
+                    guard: guard.cloned(),
+                    allowed: None,
+                });
         }
-        let Some((var, spelling, is_const)) = step_decl_binding(&step.kind) else {
-            continue;
-        };
-        let stripped = oxdock_parser::strip_sigil(var);
-        let tag = match spelling {
-            Some(spelling) => resolve(stripped, spelling)?,
-            None => TypeTag::String,
-        };
-        let aligned = root_slots.get(cursor).copied().is_some_and(|slot| {
-            scopes
-                .slots
-                .slots
-                .get(slot.0 as usize)
-                .is_some_and(|binding| binding.name == stripped)
-        });
-        if !aligned {
+        ImportDirective::HostTypes {
+            host, alias, types, ..
+        } => {
+            if let Some(alias) = alias {
+                frame
+                    .targets
+                    .entry(alias.clone())
+                    .or_default()
+                    .push(super::native::AliasTarget {
+                        file: None,
+                        host: Some(host.clone()),
+                        guard: guard.cloned(),
+                        allowed: Some(types.clone()),
+                    });
+            } else {
+                for name in types {
+                    if oxdock_parser::TypeTag::builtin(name).is_some() {
+                        continue;
+                    }
+                    let Some(tag) = ctx.snapshot.host_owned_tag_free(host, name) else {
+                        return Err(super::diagnostics::import_unknown_type(host, name, None));
+                    };
+                    insert_frame_entry(
+                        &mut frame,
+                        name.clone(),
+                        super::state::HarvestEntry {
+                            raw: super::state::RawTarget(name.clone()),
+                            shape: Some(tag),
+                            from_host: true,
+                        },
+                        host,
+                    )?;
+                }
+            }
+        }
+        ImportDirective::FileFull { path, alias, .. } => {
+            if let Some(key) = super::import::resolve_static_top_level(
+                ctx.entry_parent.as_ref(),
+                &ctx.dir,
+                ctx.files,
+                path,
+                ctx.is_entry,
+            ) {
+                frame
+                    .targets
+                    .entry(alias.clone())
+                    .or_default()
+                    .push(super::native::AliasTarget {
+                        file: Some(key),
+                        host: None,
+                        guard: guard.cloned(),
+                        allowed: None,
+                    });
+            }
+        }
+        ImportDirective::FileHarvest {
+            path, alias, types, ..
+        } => {
+            let Some(key) = super::import::resolve_static_top_level(
+                ctx.entry_parent.as_ref(),
+                &ctx.dir,
+                ctx.files,
+                path,
+                ctx.is_entry,
+            ) else {
+                return Ok(frame);
+            };
+            if let Some(alias) = alias {
+                frame
+                    .targets
+                    .entry(alias.clone())
+                    .or_default()
+                    .push(super::native::AliasTarget {
+                        file: Some(key.clone()),
+                        host: None,
+                        guard: guard.cloned(),
+                        allowed: Some(types.clone()),
+                    });
+            } else {
+                let empty: super::native::AliasTargets = HashMap::new();
+                let defining_targets = ctx.all_targets.get(&key).unwrap_or(&empty);
+                for name in types {
+                    let tag = ctx.snapshot.resolve_tag_with_targets(
+                        &key,
+                        defining_targets,
+                        ctx.type_exports,
+                        name,
+                    )?;
+                    insert_frame_entry(
+                        &mut frame,
+                        name.clone(),
+                        super::state::HarvestEntry {
+                            raw: super::state::RawTarget(name.clone()),
+                            shape: Some(tag),
+                            from_host: false,
+                        },
+                        path,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(frame)
+}
+
+/// Insert one bare-harvest entry into a frame: same name with an
+/// identical shape (or unknown) stays idempotent; distinct shapes
+/// in one frame fail closed, mirroring the static walk and the
+/// runtime collision owner. Sibling frames never share storage,
+/// so disjoint branches reuse names freely.
+fn insert_frame_entry(
+    frame: &mut ImportFrame,
+    name: String,
+    entry: super::state::HarvestEntry,
+    source: &str,
+) -> DiagnosticResult<()> {
+    if let Some(existing) = frame.entries.get(&name) {
+        match (&existing.shape, &entry.shape) {
+            (Some(prev), Some(next)) if !super::typing::tags_equal(prev, next) => {
+                return Err(super::diagnostics::typing_harvest_collision(
+                    &name,
+                    "previous import in same block",
+                    source,
+                ));
+            }
+            _ => return Ok(()),
+        }
+    }
+    frame.entries.insert(name, entry);
+    Ok(())
+}
+
+/// One bound variable reference: source name plus the resolved
+/// `SlotId`. `None` slot means unresolvable in the walked lexical
+/// scope (use-before-declaration or unknown name): kept for
+/// diagnostics, never executed.
+#[derive(Debug, Clone)]
+pub struct BoundVarRef {
+    pub name: String,
+    pub slot: Option<SlotId>,
+    pub scope: ScopeId,
+}
+
+/// One bound program fragment per unit: every variable binding with
+/// its tag plus every variable read with its slot. Produced by one
+/// lexical pass so sibling scopes, shadowing, and
+/// use-before-declaration can never disagree between binds and
+/// refs.
+#[derive(Debug, Default)]
+pub struct BoundProgramData {
+    pub binds: Vec<BoundBind>,
+    pub refs: Vec<BoundVarRef>,
+}
+
+/// `dsl.eval.closure_missing` for slot-linkage failures: every
+/// scope-divergence fails closed with a keyed diagnostic.
+fn closure_missing_slot(name: &str) -> oxdock_diagnostics::Diagnostic {
+    oxdock_diagnostics::Diagnostic::new(
+        "dsl.eval.closure_missing",
+        format!("unit has no slot for binding `${name}`"),
+        oxdock_diagnostics::Diagnostic::make_fields(&[("binding", name)]),
+    )
+}
+
+struct BindState<'a> {
+    scopes: &'a ScopeGraph,
+    calls: &'a CallGraph,
+    ctx: &'a BindImportCtx<'a>,
+    directives: &'a [SitedDirective],
+    order_next: usize,
+    env: Vec<(ScopeId, Vec<(String, SlotId)>)>,
+    imports: Vec<ImportFrame>,
+    func_depth: usize,
+    binds: Vec<BoundBind>,
+    refs: Vec<BoundVarRef>,
+    cursor: HashMap<ScopeId, usize>,
+    root_full: Vec<(String, SlotId, usize)>,
+}
+
+impl<'a> BindState<'a> {
+    fn consume(&mut self, parent: ScopeId) -> DiagnosticResult<ScopeId> {
+        let idx = self.order_next;
+        self.order_next += 1;
+        let node = self.scopes.scopes.get(idx).ok_or_else(|| {
+            oxdock_diagnostics::Diagnostic::new(
+                "dsl.eval.closure_missing",
+                "unit scope table truncated".to_string(),
+                oxdock_diagnostics::Diagnostic::make_fields(&[]),
+            )
+        })?;
+        if node.parent != Some(parent) {
             return Err(oxdock_diagnostics::Diagnostic::new(
                 "dsl.eval.closure_missing",
-                format!("unit has no slot for binding `${stripped}`"),
-                oxdock_diagnostics::Diagnostic::make_fields(&[("binding", stripped)]),
+                "unit scope order diverged".to_string(),
+                oxdock_diagnostics::Diagnostic::make_fields(&[]),
             ));
         }
-        let slot = root_slots[cursor];
-        cursor += 1;
-        out.push(BoundBind {
+        Ok(ScopeId(idx as u32))
+    }
+
+    /// O(1) slot linkage: declarations walk in creation order, so
+    /// the next slot of the scope must name this binding.
+    fn link(&mut self, scope: ScopeId, name: &str) -> DiagnosticResult<SlotId> {
+        let pos = self.cursor.entry(scope).or_insert(0);
+        let node = self
+            .scopes
+            .scopes
+            .get(scope.0 as usize)
+            .ok_or_else(|| closure_missing_slot(name))?;
+        let slot = *node
+            .slots
+            .get(*pos)
+            .ok_or_else(|| closure_missing_slot(name))?;
+        *pos += 1;
+        let binding = self
+            .scopes
+            .slots
+            .slots
+            .get(slot.0 as usize)
+            .ok_or_else(|| closure_missing_slot(name))?;
+        if binding.name != name || binding.scope != scope {
+            return Err(closure_missing_slot(name));
+        }
+        Ok(slot)
+    }
+
+    fn resolve_ref(&self, name: &str) -> Option<SlotId> {
+        let stripped = oxdock_parser::strip_sigil(name);
+        for (_, bindings) in self.env.iter().rev() {
+            for (declared, slot) in bindings.iter().rev() {
+                if declared == stripped {
+                    return Some(*slot);
+                }
+            }
+        }
+        None
+    }
+
+    fn push_ref(&mut self, scope: ScopeId, name: String) {
+        let slot = self.resolve_ref(&name);
+        self.refs.push(BoundVarRef {
+            name: oxdock_parser::strip_sigil(&name).to_string(),
+            slot,
+            scope,
+        });
+    }
+
+    /// Lexical reads of one step: immediate expressions via the
+    /// parser-owned exhaustive walker (new carriers fail
+    /// compilation there), string-carried names invisible to it,
+    /// plus boxed sub-commands the main walk never visits as
+    /// leaves.
+    fn bind_step_refs(&mut self, kind: &StepKind, scope: ScopeId) {
+        let mut names: Vec<String> = Vec::new();
+        collect_kind_refs(kind, &mut names);
+        for name in names {
+            self.push_ref(scope, name);
+        }
+    }
+}
+
+/// Every variable reference carried by one step kind: immediate
+/// expressions, string-carried names (`SET` targets, task vars,
+/// `REMOTE` vars, list names, pipe bindings, `Await` payloads),
+/// and boxed sub-commands the leaf walk never visits.
+fn collect_kind_refs(kind: &StepKind, out: &mut Vec<String>) {
+    kind.walk_exprs(&mut |expr| collect_expr_names(expr, out));
+    match kind {
+        StepKind::Set { var, .. } => out.push(var.clone()),
+        StepKind::Await { var } | StepKind::Cancel { var } => out.push(var.clone()),
+        StepKind::RemoteBlock { vars, .. } => out.extend(vars.iter().cloned()),
+        StepKind::ListAppend { list, .. } => out.push(list.clone()),
+        StepKind::WithIo { bindings, .. } | StepKind::WithIoBlock { bindings } => {
+            for binding in bindings {
+                if let Some(oxdock_parser::PipeTarget::Var { name }) = &binding.pipe {
+                    out.push(name.clone());
+                }
+            }
+        }
+        StepKind::Bind {
+            rhs: oxdock_parser::BindRhs::Await { task_var },
+            ..
+        } => out.push(task_var.clone()),
+        _ => {}
+    }
+    match kind {
+        StepKind::WithIo { cmd, .. } => collect_kind_refs(cmd, out),
+        StepKind::Bind {
+            rhs: oxdock_parser::BindRhs::Capture(cmd),
+            ..
+        } => collect_kind_refs(cmd, out),
+        _ => {}
+    }
+}
+
+fn collect_expr_names(expr: &oxdock_parser::Expr, out: &mut Vec<String>) {
+    match expr {
+        oxdock_parser::Expr::Var { name } => out.push(name.clone()),
+        oxdock_parser::Expr::KeyPath { base, .. } => out.push(base.clone()),
+        oxdock_parser::Expr::List(items) => {
+            for item in items {
+                collect_expr_names(item, out);
+            }
+        }
+        oxdock_parser::Expr::Map(pairs) => {
+            for (_, value) in pairs {
+                collect_expr_names(value, out);
+            }
+        }
+        oxdock_parser::Expr::Call { args, .. } => {
+            for arg in args {
+                collect_expr_names(arg, out);
+            }
+        }
+        oxdock_parser::Expr::Compare { left, right, .. }
+        | oxdock_parser::Expr::Arithmetic { left, right, .. } => {
+            collect_expr_names(left, out);
+            collect_expr_names(right, out);
+        }
+        oxdock_parser::Expr::CompiledMath(ops) => {
+            for op in ops {
+                match op {
+                    oxdock_parser::MathOp::Load { name } => out.push(name.clone()),
+                    oxdock_parser::MathOp::LoadKeyPath { base, .. } => out.push(base.clone()),
+                    oxdock_parser::MathOp::Inspect { name } => out.push(name.clone()),
+                    _ => {}
+                }
+            }
+        }
+        oxdock_parser::Expr::Not(inner) => collect_expr_names(inner, out),
+        oxdock_parser::Expr::Logical { left, right, .. } => {
+            collect_expr_names(left, out);
+            collect_expr_names(right, out);
+        }
+        // Inline blocks carry their own lexical scope via the main
+        // `child_bodies` walk: collecting their inner reads here
+        // would emit duplicates in the outer scope (and resolve
+        // block-locals before declaration), so the main walk owns
+        // them exclusively.
+        oxdock_parser::Expr::Block(_) => {}
+        // Qualified const reads resolve through alias targets, never
+        // lexical slots; env reads and literals name no binding.
+        oxdock_parser::Expr::ConstRef { .. }
+        | oxdock_parser::Expr::Env(_)
+        | oxdock_parser::Expr::Literal(_)
+        | oxdock_parser::Expr::FreshPipe
+        | oxdock_parser::Expr::UnsignedIntBoundary(_) => {}
+        oxdock_parser::Expr::Inspect { name } => out.push(name.clone()),
+    }
+}
+
+/// Bind every declaration and expression read in one lexical pass:
+/// scope creation order drives a lockstep cursor (every divergence
+/// fails closed), the env stack resolves reads against declarations
+/// already walked (RHS and `ASYNC` bodies bind before the LHS
+/// inserts, siblings never leak), import frames shadow per scope,
+/// and `FUNC` bodies see the dominance-filtered unit root
+/// (pre-call declarations for init-called funcs, post-init scope
+/// otherwise). Tags resolve lexically (`None` visible set serves
+/// frame entries first, then unit-wide tables); `VOID`, syntax,
+/// and unknown types fail closed on both paths, never `Any`.
+pub fn bind_program(
+    lowered: &[LoweredStep],
+    scopes: &ScopeGraph,
+    calls: &CallGraph,
+    directives: &[SitedDirective],
+    ctx: &BindImportCtx<'_>,
+) -> DiagnosticResult<BoundProgramData> {
+    let seqs = collect_root_decl_seq(lowered, scopes)?;
+    let root_node = scopes
+        .scopes
+        .get(scopes.root.0 as usize)
+        .ok_or_else(|| closure_missing_slot(""))?;
+    let mut root_full: Vec<(String, SlotId, usize)> = Vec::new();
+    for (slot, seq) in root_node.slots.iter().zip(seqs.iter()) {
+        let name = scopes
+            .slots
+            .slots
+            .get(slot.0 as usize)
+            .map(|binding| binding.name.clone())
+            .unwrap_or_default();
+        root_full.push((name, *slot, *seq));
+    }
+    let mut state = BindState {
+        scopes,
+        calls,
+        ctx,
+        directives,
+        order_next: 1,
+        env: vec![(scopes.root, Vec::new())],
+        imports: vec![ImportFrame::default()],
+        func_depth: 0,
+        binds: Vec::new(),
+        refs: Vec::new(),
+        cursor: HashMap::new(),
+        root_full,
+    };
+    walk_program_lowered(lowered, &mut state, scopes.root)?;
+    Ok(BoundProgramData {
+        binds: state.binds,
+        refs: state.refs,
+    })
+}
+
+/// Unit-top leaf positions for dominance: every unit-top leaf
+/// (live or dead, `FUNC` or plain) advances the counter exactly
+/// like `CallGraph::collect_top_direct`, so root declaration
+/// sequences compare directly against `earliest` call indices.
+/// Block interiors recurse inline; `FUNC` bodies and structured
+/// arms never count (their leaves are not unit-top calls).
+fn collect_root_decl_seq(
+    lowered: &[LoweredStep],
+    scopes: &ScopeGraph,
+) -> DiagnosticResult<Vec<usize>> {
+    let mut seqs: Vec<usize> = Vec::new();
+    let mut idx = 0usize;
+    fn walk(
+        lowered: &[LoweredStep],
+        is_top: bool,
+        at_root: bool,
+        idx: &mut usize,
+        seqs: &mut Vec<usize>,
+    ) {
+        for node in lowered {
+            match node {
+                LoweredStep::Block { body, guard, .. } => {
+                    if guard
+                        .as_ref()
+                        .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                    {
+                        continue;
+                    }
+                    // Blocks keep the unit-top leaf counter but leave
+                    // the unit-root scope: their declarations bind in
+                    // the block scope, never the root.
+                    walk(body, is_top, false, idx, seqs);
+                }
+                LoweredStep::Leaf(step) => {
+                    if !is_top {
+                        continue;
+                    }
+                    let at = *idx;
+                    *idx += 1;
+                    if at_root && step_live(step) && step_decl_binding(&step.kind).is_some() {
+                        seqs.push(at);
+                    }
+                }
+            }
+        }
+    }
+    walk(lowered, true, true, &mut idx, &mut seqs);
+    let root_len = scopes
+        .scopes
+        .get(scopes.root.0 as usize)
+        .map(|node| node.slots.len())
+        .unwrap_or(usize::MAX);
+    if seqs.len() != root_len {
+        return Err(oxdock_diagnostics::Diagnostic::new(
+            "dsl.eval.closure_missing",
+            "unit scope order diverged".to_string(),
+            oxdock_diagnostics::Diagnostic::make_fields(&[]),
+        ));
+    }
+    Ok(seqs)
+}
+
+fn walk_program_lowered(
+    lowered: &[LoweredStep],
+    state: &mut BindState<'_>,
+    current: ScopeId,
+) -> DiagnosticResult<()> {
+    for node in lowered {
+        match node {
+            LoweredStep::Block { body, guard, .. } => {
+                if guard
+                    .as_ref()
+                    .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                {
+                    continue;
+                }
+                let child = state.consume(current)?;
+                state.env.push((child, Vec::new()));
+                state.imports.push(ImportFrame::default());
+                walk_program_lowered(body, state, child)?;
+                state.env.pop();
+                state.imports.pop();
+            }
+            LoweredStep::Leaf(step) => {
+                walk_program_leaf(step, state, current)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn walk_program_leaf(
+    step: &oxdock_parser::Step,
+    state: &mut BindState<'_>,
+    current: ScopeId,
+) -> DiagnosticResult<()> {
+    if !step_live(step) {
+        return Ok(());
+    }
+    let root = state.scopes.root;
+    if let StepKind::FuncDef {
+        name, params, body, ..
+    } = &step.kind
+    {
+        let func_scope = state.consume(root)?;
+        let mut param_frame: Vec<(String, SlotId)> = Vec::with_capacity(params.len());
+        for (param, _, _) in params {
+            let stripped = oxdock_parser::strip_sigil(param);
+            let slot = state.link(func_scope, stripped)?;
+            param_frame.push((stripped.to_string(), slot));
+        }
+        let override_root: Vec<(String, SlotId)> = if let Some(&at) = state.calls.earliest.get(name)
+        {
+            state
+                .root_full
+                .iter()
+                .filter(|(_, _, seq)| *seq < at)
+                .map(|(name, slot, _)| (name.clone(), *slot))
+                .collect()
+        } else {
+            state
+                .root_full
+                .iter()
+                .map(|(name, slot, _)| (name.clone(), *slot))
+                .collect()
+        };
+        let mut seed = ImportFrame::default();
+        for sited in state
+            .directives
+            .iter()
+            .filter(|sited| sited.is_unit_top)
+            .filter(|sited| {
+                state
+                    .calls
+                    .earliest
+                    .get(name)
+                    .is_none_or(|at| sited.step_idx < *at)
+            })
+        {
+            let entry =
+                frame_entry_for_directive(&sited.directive, sited.guard.as_ref(), state.ctx)?;
+            let source: &str = match &sited.directive {
+                super::closure::ImportDirective::HostModule { host, .. }
+                | super::closure::ImportDirective::HostTypes { host, .. } => host.as_str(),
+                super::closure::ImportDirective::FileFull { path, .. }
+                | super::closure::ImportDirective::FileHarvest { path, .. } => path.as_str(),
+            };
+            for (alias, targets) in entry.targets {
+                seed.targets.entry(alias).or_default().extend(targets);
+            }
+            for (bare, entry) in entry.entries {
+                insert_frame_entry(&mut seed, bare, entry, source)?;
+            }
+        }
+        let saved_env = std::mem::take(&mut state.env);
+        let saved_imports = std::mem::take(&mut state.imports);
+        state.env = vec![(root, override_root), (func_scope, param_frame)];
+        state.imports = vec![seed];
+        state.func_depth += 1;
+        let lowered_body = super::closure::lower_blocks(body);
+        let outcome = walk_program_lowered(&lowered_body, state, func_scope);
+        state.func_depth -= 1;
+        state.env = saved_env;
+        state.imports = saved_imports;
+        outcome?;
+        return Ok(());
+    }
+    // Reads bind against declarations already walked: RHS before LHS,
+    // loop conditions before loop vars, `ASYNC` bodies before the
+    // LHS inserts, siblings never leak.
+    state.bind_step_refs(&step.kind, current);
+    if let StepKind::For {
+        key_var,
+        key_type,
+        var,
+        var_type,
+        body,
+        ..
+    } = &step.kind
+    {
+        // Loop headers always bind, even with an empty body: the
+        // child scope, slots, and key/value tags exist regardless.
+        let child = state.consume(current)?;
+        let scoped = child != root;
+        let mut frame: Vec<(String, SlotId)> = Vec::new();
+        if let Some(key) = key_var {
+            let stripped = oxdock_parser::strip_sigil(key);
+            // Untyped keys iterate positionally: no declared tag.
+            let tag = match key_type {
+                Some(spelling) => resolve_nested(state, scoped, stripped, spelling)?,
+                None => TypeTag::Any,
+            };
+            let slot = state.link(child, stripped)?;
+            frame.push((stripped.to_string(), slot));
+            state.binds.push(BoundBind {
+                slot,
+                name: stripped.to_string(),
+                tag,
+                scope: child,
+                is_const: false,
+            });
+        }
+        let stripped = oxdock_parser::strip_sigil(var);
+        let tag = resolve_nested(state, scoped, stripped, var_type)?;
+        let slot = state.link(child, stripped)?;
+        frame.push((stripped.to_string(), slot));
+        state.binds.push(BoundBind {
             slot,
             name: stripped.to_string(),
             tag,
-            scope: scopes.root,
+            scope: child,
+            is_const: false,
+        });
+        if !body.is_empty() {
+            state.env.push((child, frame));
+            state.imports.push(ImportFrame::default());
+            let lowered_body = super::closure::lower_blocks(body);
+            walk_program_lowered(&lowered_body, state, child)?;
+            state.env.pop();
+            state.imports.pop();
+        }
+        return Ok(());
+    }
+    if let Some((var, spelling, is_const)) = step_decl_binding(&step.kind) {
+        // `ASYNC` / capture / inline-block bodies bind before the LHS
+        // inserts, so an `ASYNC` body never sees its own handle.
+        for child_body in super::import::child_bodies(&step.kind) {
+            if child_body.is_empty() {
+                continue;
+            }
+            let child = state.consume(current)?;
+            state.env.push((child, Vec::new()));
+            state.imports.push(ImportFrame::default());
+            let lowered_body = super::closure::lower_blocks(child_body);
+            walk_program_lowered(&lowered_body, state, child)?;
+            state.env.pop();
+            state.imports.pop();
+        }
+        let stripped = oxdock_parser::strip_sigil(var);
+        let scoped = current != root;
+        let tag = match spelling {
+            Some(spelling) => resolve_nested(state, scoped, stripped, spelling)?,
+            None => TypeTag::String,
+        };
+        let slot = state.link(current, stripped)?;
+        match state.env.last_mut() {
+            Some(frame) if frame.0 == current => frame.1.push((stripped.to_string(), slot)),
+            _ => return Err(closure_missing_slot(stripped)),
+        }
+        state.binds.push(BoundBind {
+            slot,
+            name: stripped.to_string(),
+            tag,
+            scope: current,
             is_const,
         });
+        return Ok(());
     }
-    Ok(out)
+    // Live imports record into the active scope frame as the walk
+    // encounters them; unit-top imports already live in the unit
+    // targets, so the root frame stays empty.
+    if current != root {
+        record_walk_import(step, state)?;
+    }
+    for child_body in super::import::child_bodies(&step.kind) {
+        if child_body.is_empty() {
+            continue;
+        }
+        let child = state.consume(current)?;
+        state.env.push((child, Vec::new()));
+        state.imports.push(ImportFrame::default());
+        let lowered_body = super::closure::lower_blocks(child_body);
+        walk_program_lowered(&lowered_body, state, child)?;
+        state.env.pop();
+        state.imports.pop();
+    }
+    Ok(())
+}
+
+/// Tag for one declaration: frame imports innermost-first over
+/// the unit base, failing closed. Inside functions there is no
+/// unit-top fallback and no unfiltered harvests: the seed frame is
+/// the whole dominance-filtered unit-top view, so post-call imports
+/// stay invisible. Outside functions, a miss falls back to the
+/// strict unit-top resolve so unit-wide names keep working.
+fn resolve_nested(
+    state: &BindState<'_>,
+    scoped: bool,
+    var: &str,
+    spelling: &str,
+) -> DiagnosticResult<TypeTag> {
+    let ctx = state.ctx;
+    if !scoped {
+        return super::closure::resolve_bind_tag(
+            ctx.snapshot,
+            ctx.unit_key,
+            ctx.unit_targets,
+            ctx.type_exports,
+            var,
+            spelling,
+        );
+    }
+    if state.func_depth > 0 {
+        let mut effective = super::native::AliasTargets::new();
+        for frame in &state.imports {
+            for (alias, targets) in &frame.targets {
+                effective
+                    .entry(alias.clone())
+                    .or_default()
+                    .extend(targets.iter().cloned());
+            }
+        }
+        let mut entries = super::state::HarvestBindings::new();
+        for frame in &state.imports {
+            for (name, entry) in &frame.entries {
+                entries.insert(name.clone(), entry.clone());
+            }
+        }
+        let visible: HashSet<String> = entries.keys().cloned().collect();
+        return ctx
+            .snapshot
+            .resolve_tag_with_targets_visible(
+                ctx.unit_key,
+                &effective,
+                ctx.type_exports,
+                spelling,
+                Some(&visible),
+                Some(&entries),
+            )
+            .map_err(|err| super::diagnostics::check_var_tag(var, err))
+            .and_then(|tag| {
+                ctx.snapshot
+                    .check_declaration_tag(&format!("binding `${var}` declares"), &tag)
+                    .map_err(|err| super::diagnostics::check_var_tag(var, err))?;
+                Ok(tag)
+            });
+    }
+    let mut effective = ctx.unit_targets.clone();
+    for frame in &state.imports {
+        for (alias, targets) in &frame.targets {
+            effective
+                .entry(alias.clone())
+                .or_default()
+                .extend(targets.iter().cloned());
+        }
+    }
+    let mut entries = super::state::HarvestBindings::new();
+    for frame in &state.imports {
+        for (name, entry) in &frame.entries {
+            entries.insert(name.clone(), entry.clone());
+        }
+    }
+    let snapshot = ctx.snapshot;
+    match snapshot.resolve_tag_with_targets_visible(
+        ctx.unit_key,
+        &effective,
+        ctx.type_exports,
+        spelling,
+        None,
+        Some(&entries),
+    ) {
+        Ok(tag) => snapshot
+            .check_declaration_tag(&format!("binding `${var}` declares"), &tag)
+            .map_err(|err| super::diagnostics::check_var_tag(var, err))
+            .map(|()| tag),
+        Err(scoped_err) => Err(super::diagnostics::check_var_tag(var, scoped_err)),
+    }
+}
+
+/// Record one live `IMPORT` step into the active scope frame.
+/// Unit-top imports already live in the unit targets, so the root
+/// frame stays empty and no duplicate targets can collide.
+fn record_walk_import(
+    step: &oxdock_parser::Step,
+    state: &mut BindState<'_>,
+) -> DiagnosticResult<()> {
+    let directive = match &step.kind {
+        StepKind::ImportFile { path, alias } => Some(super::closure::ImportDirective::FileFull {
+            path: path.clone(),
+            alias: alias.clone(),
+            span: step.span(),
+        }),
+        StepKind::ImportFuncs { path, .. } => {
+            let file_exists = state
+                .ctx
+                .file_exists
+                .get(path.as_str())
+                .copied()
+                .unwrap_or(false);
+            let modules_contains = state.ctx.table.modules.contains_key(path.as_str());
+            super::closure::ImportDirective::lower(
+                &step.kind,
+                step.span(),
+                file_exists,
+                modules_contains,
+            )
+        }
+        _ => None,
+    };
+    let Some(directive) = directive else {
+        return Ok(());
+    };
+    let source: &str = match &directive {
+        super::closure::ImportDirective::HostModule { host, .. }
+        | super::closure::ImportDirective::HostTypes { host, .. } => host.as_str(),
+        super::closure::ImportDirective::FileFull { path, .. }
+        | super::closure::ImportDirective::FileHarvest { path, .. } => path.as_str(),
+    };
+    let entry = frame_entry_for_directive(&directive, step.guard.as_ref(), state.ctx)?;
+    let Some(frame) = state.imports.last_mut() else {
+        return Err(closure_missing_slot(""));
+    };
+    for (alias, targets) in entry.targets {
+        frame.targets.entry(alias).or_default().extend(targets);
+    }
+    for (name, entry) in entry.entries {
+        insert_frame_entry(frame, name, entry, source)?;
+    }
+    Ok(())
+}
+
+/// Type names visible through an executed `ImportSiteSet`: host
+/// modules and bare host-type harvests whose directive bit is set.
+/// Aliased harvests (`AS T`) expose no bare name: they resolve only
+/// as `ALIAS::TYPE`. Same-shape host names collapse (one tag);
+/// distinct shapes stay qualified-only. Callers union this with
+/// unit-local aliases.
+pub fn visible_host_types_through_sites(
+    directives: &[SitedDirective],
+    executed: &super::closure::ImportSiteSet,
+    snapshot: &super::state::TypeSnapshot,
+) -> Vec<String> {
+    use std::collections::BTreeSet;
+    let mut bare: BTreeSet<String> = BTreeSet::new();
+    let mut module_names: HashMap<String, Vec<(String, TypeTag)>> = HashMap::new();
+    for sited in directives {
+        if !executed.contains(&sited.site) {
+            continue;
+        }
+        match &sited.directive {
+            super::closure::ImportDirective::HostModule { host, .. } => {
+                if let Some(owned) = snapshot.host_modules.get(host) {
+                    for (name, entry) in &owned.types {
+                        module_names
+                            .entry(name.clone())
+                            .or_default()
+                            .push((host.clone(), entry.tag.clone()));
+                    }
+                }
+            }
+            super::closure::ImportDirective::HostTypes {
+                host, alias, types, ..
+            } => {
+                // Aliased harvests never open bare names.
+                if alias.is_some() {
+                    continue;
+                }
+                if let Some(owned) = snapshot.host_modules.get(host) {
+                    for ty in types {
+                        if owned.types.contains_key(ty) {
+                            bare.insert(ty.clone());
+                        }
+                    }
+                }
+            }
+            super::closure::ImportDirective::FileFull { .. }
+            | super::closure::ImportDirective::FileHarvest { .. } => {}
+        }
+    }
+    for (name, holders) in &module_names {
+        if holders
+            .iter()
+            .all(|(_, tag)| super::typing::tags_equal(tag, &holders[0].1))
+        {
+            bare.insert(name.clone());
+        }
+    }
+    bare.into_iter().collect()
 }
 
 #[derive(Debug, Clone)]
@@ -593,7 +1486,7 @@ pub fn visible_imports_for_func(
     func: &str,
     calls: &CallGraph,
     unit_directives: &[SitedDirective],
-) -> HashSet<super::closure::ImportSiteId> {
+) -> super::closure::ImportSiteSet {
     let unit_top = unit_directives.iter().filter(|sited| sited.is_unit_top);
     let Some(&at) = calls.earliest.get(func) else {
         return unit_top.map(|sited| sited.site).collect();
@@ -608,7 +1501,7 @@ pub fn build_visible_imports(
     lowered: &[LoweredStep],
     calls: &CallGraph,
     unit_directives: &[SitedDirective],
-) -> HashMap<String, HashSet<super::closure::ImportSiteId>> {
+) -> HashMap<String, super::closure::ImportSiteSet> {
     let mut names: HashSet<String> = calls.earliest.keys().cloned().collect();
     collect_defined_funcs(lowered, &mut names);
     names
@@ -1259,8 +2152,50 @@ mod tests {
         assert!(bind_unit_func_sigs(&lowered, &scopes, &mut stub_params, &mut failing).is_err());
     }
 
-    fn stub_tag(_var: &str, _spelling: &str) -> oxdock_diagnostics::DiagnosticResult<TypeTag> {
-        Ok(TypeTag::String)
+    fn bind_program_stub(
+        lowered: &[LoweredStep],
+        scopes: &ScopeGraph,
+    ) -> DiagnosticResult<BoundProgramData> {
+        use oxdock_fs::WorkspaceFs as _;
+        let snapshot = super::super::state::TypeSnapshot::new();
+        let targets = super::super::native::AliasTargets::new();
+        let all_targets: HashMap<String, super::super::native::AliasTargets> = HashMap::new();
+        let type_exports: HashMap<String, Vec<String>> = HashMap::new();
+        let table = oxdock_parser::ModuleTable::default();
+        let fs = oxdock_fs::MockFs::new();
+        let ctx = BindImportCtx {
+            unit_key: super::super::import::ENTRY_UNIT,
+            unit_targets: &targets,
+            all_targets: &all_targets,
+            type_exports: &type_exports,
+            snapshot: &snapshot,
+            files: &[],
+            dir: fs.root().clone(),
+            entry_parent: None,
+            is_entry: true,
+            table: &table,
+            file_exists: HashMap::new(),
+        };
+        bind_program(lowered, scopes, &CallGraph::default(), &[], &ctx)
+    }
+
+    fn bind_rhs(var: &str, rhs: &str, is_const: bool) -> LoweredStep {
+        leaf(StepKind::Bind {
+            var: var.to_string(),
+            decl_type: "STRING".to_string(),
+            is_const,
+            rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Var {
+                name: rhs.to_string(),
+            }),
+        })
+    }
+
+    fn echo_var(name: &str) -> LoweredStep {
+        leaf(StepKind::Echo(oxdock_parser::Arg::Expr(
+            oxdock_parser::Expr::Var {
+                name: name.to_string(),
+            },
+        )))
     }
 
     fn readline(var: &str) -> LoweredStep {
@@ -1273,29 +2208,29 @@ mod tests {
     fn binds_resolve_tags_and_link_slots() {
         let lowered = vec![bind("$a", true), bind("$b", false), readline("$c")];
         let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
-        let binds = bind_unit_binds(&lowered, &scopes, &mut stub_tag).expect("stubs resolve");
-        assert_eq!(binds.len(), 3);
-        assert_eq!(binds[0].name, "a");
-        assert_eq!(binds[1].name, "b");
-        assert_eq!(binds[2].name, "c");
-        assert!(binds[0].is_const);
-        assert!(!binds[1].is_const);
-        assert!(!binds[2].is_const);
-        for bind in &binds {
+        let program = bind_program_stub(&lowered, &scopes).expect("stubs resolve");
+        assert_eq!(program.binds.len(), 3);
+        assert_eq!(program.binds[0].name, "a");
+        assert_eq!(program.binds[1].name, "b");
+        assert_eq!(program.binds[2].name, "c");
+        assert!(program.binds[0].is_const);
+        assert!(!program.binds[1].is_const);
+        assert!(!program.binds[2].is_const);
+        for bind in &program.binds {
             assert_eq!(bind.scope, scopes.root);
             assert!(super::super::typing::tags_equal(
                 &bind.tag,
                 &TypeTag::String
             ));
         }
-        assert_eq!(binds[0].slot, SlotId(0));
-        assert_eq!(binds[1].slot, SlotId(1));
-        assert_eq!(binds[2].slot, SlotId(2));
+        assert_eq!(program.binds[0].slot, SlotId(0));
+        assert_eq!(program.binds[1].slot, SlotId(1));
+        assert_eq!(program.binds[2].slot, SlotId(2));
         assert_eq!(scopes.slots.slots[1].name, "b");
     }
 
     #[test]
-    fn binds_skip_dead_and_block_local() {
+    fn binds_include_block_local_and_skip_dead() {
         let lowered = vec![
             bind("$top", false),
             guarded_leaf(
@@ -1317,38 +2252,470 @@ mod tests {
             },
         ];
         let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
-        let binds = bind_unit_binds(&lowered, &scopes, &mut stub_tag).expect("stubs resolve");
-        assert_eq!(binds.len(), 1);
-        assert_eq!(binds[0].name, "top");
-        assert_eq!(binds[0].slot, SlotId(0));
+        let program = bind_program_stub(&lowered, &scopes).expect("stubs resolve");
+        assert_eq!(program.binds.len(), 2);
+        assert_eq!(program.binds[0].name, "top");
+        assert_eq!(program.binds[0].slot, SlotId(0));
+        assert_eq!(program.binds[1].name, "inner");
+        assert_ne!(program.binds[1].scope, scopes.root);
+        assert_eq!(program.binds[1].slot, SlotId(1));
+    }
+
+    #[test]
+    fn empty_for_body_still_binds_loop_vars() {
+        // Loop headers declare their variables even with an empty
+        // body: the scope, slots, and key/value validation exist
+        // regardless of whether the body uses them.
+        let lowered = vec![leaf(StepKind::For {
+            key_var: None,
+            key_type: None,
+            var: "$x".to_string(),
+            var_type: "STRING".to_string(),
+            in_expr: oxdock_parser::Expr::Var {
+                name: "$items".to_string(),
+            },
+            body: Vec::new(),
+        })];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        assert_eq!(scopes.scopes.len(), 2);
+        let program = bind_program_stub(&lowered, &scopes).expect("empty loop binds");
+        assert_eq!(program.binds.len(), 1);
+        assert_eq!(program.binds[0].name, "x");
+        assert_ne!(program.binds[0].scope, scopes.root);
+
+        // Invalid loop-var types fail closed on empty bodies too.
+        let bad = vec![leaf(StepKind::For {
+            key_var: None,
+            key_type: None,
+            var: "$x".to_string(),
+            var_type: "NOPE".to_string(),
+            in_expr: oxdock_parser::Expr::Var {
+                name: "$items".to_string(),
+            },
+            body: Vec::new(),
+        })];
+        let scopes = build_scope_graph(UnitId::ENTRY, &bad);
+        assert!(bind_program_stub(&bad, &scopes).is_err());
+    }
+
+    #[test]
+    fn frame_entry_preserves_guard_and_rejects_distinct_harvests() {
+        // Guard fidelity without union semantics: the step guard
+        // reaches every emitted alias target, while same-frame bare
+        // harvests with distinct shapes fail closed (fail-closed on
+        // every path per `dsl.typing.ambiguous`, never `STRING|INT`).
+        use super::super::closure::ImportDirective;
+        use oxdock_parser::{Guard, GuardExpr, Ns};
+        let guard = GuardExpr::Predicate(Guard::Attr {
+            ns: Ns::Env,
+            key: Some("A".to_string()),
+            val: None,
+        });
+        let snapshot = super::super::state::TypeSnapshot::new();
+        let targets = super::super::native::AliasTargets::new();
+        let all_targets: HashMap<String, super::super::native::AliasTargets> = HashMap::new();
+        let type_exports: HashMap<String, Vec<String>> = HashMap::new();
+        let table = oxdock_parser::ModuleTable::default();
+        let fs = oxdock_fs::MockFs::new();
+        {
+            use oxdock_fs::WorkspaceFs as _;
+            let ctx = BindImportCtx {
+                unit_key: super::super::import::ENTRY_UNIT,
+                unit_targets: &targets,
+                all_targets: &all_targets,
+                type_exports: &type_exports,
+                snapshot: &snapshot,
+                files: &[],
+                dir: fs.root().clone(),
+                entry_parent: None,
+                is_entry: true,
+                table: &table,
+                file_exists: HashMap::new(),
+            };
+            let directive = ImportDirective::HostModule {
+                host: "STD".to_string(),
+                span: oxdock_diagnostics::Span::default(),
+            };
+            let frame = frame_entry_for_directive(&directive, Some(&guard), &ctx).expect("lowers");
+            assert_eq!(frame.targets["STD"][0].guard, Some(guard.clone()));
+            let unguarded = frame_entry_for_directive(&directive, None, &ctx).expect("lowers");
+            assert_eq!(unguarded.targets["STD"][0].guard, None);
+        }
+        // Distinct same-frame harvests collide even when guarded.
+        let mut frame = ImportFrame::default();
+        insert_frame_entry(
+            &mut frame,
+            "T".to_string(),
+            super::super::state::HarvestEntry {
+                raw: super::super::state::RawTarget("T".to_string()),
+                shape: Some(TypeTag::String),
+                from_host: true,
+            },
+            "a",
+        )
+        .expect("first harvest inserts");
+        assert!(
+            insert_frame_entry(
+                &mut frame,
+                "T".to_string(),
+                super::super::state::HarvestEntry {
+                    raw: super::super::state::RawTarget("T".to_string()),
+                    shape: Some(TypeTag::Int),
+                    from_host: true,
+                },
+                "b",
+            )
+            .is_err(),
+            "distinct same-frame harvests fail closed"
+        );
+    }
+
+    #[test]
+    fn init_called_func_body_ignores_post_call_unit_targets() {
+        // Binder-level dominance: the seed (imports before the
+        // earliest call) is the whole unit-top view inside a
+        // function body. `HM` is a valid unit-top alias imported
+        // after `F`'s only call, so `F`'s body must fail closed
+        // even though `ctx.unit_targets` names it. Cloning the
+        // unfiltered unit targets into the body would bind `HM::TAG`
+        // and miss the dominance violation entirely.
+        use super::super::closure::{ImportDirective, ImportSiteId, SitedDirective};
+        use super::super::native::{AliasTarget, AliasTargets};
+        let lowered = vec![
+            leaf(StepKind::Call {
+                name: "F".to_string(),
+                args: Vec::new(),
+            }),
+            func_leaf(
+                "F",
+                "STRING",
+                false,
+                vec![
+                    raw_step(StepKind::Bind {
+                        var: "$x".to_string(),
+                        decl_type: "HM::TAG".to_string(),
+                        is_const: false,
+                        rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Var {
+                            name: "$other".to_string(),
+                        }),
+                    }),
+                    ret_step(),
+                ],
+            ),
+        ];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let calls = build_call_graph(&lowered);
+        assert_eq!(calls.earliest.get("F"), Some(&0));
+        let directives = vec![SitedDirective {
+            unit: UnitId::ENTRY,
+            site: ImportSiteId(0),
+            step_idx: 1,
+            is_unit_top: true,
+            guard: None,
+            directive: ImportDirective::HostTypes {
+                host: "TEST".to_string(),
+                alias: Some("HM".to_string()),
+                types: vec!["TAG".to_string()],
+                span: oxdock_diagnostics::Span::default(),
+            },
+        }];
+        let mut targets: AliasTargets = HashMap::new();
+        targets.insert(
+            "HM".to_string(),
+            vec![AliasTarget {
+                file: None,
+                host: Some("TEST".to_string()),
+                guard: None,
+                allowed: Some(vec!["TAG".to_string()]),
+            }],
+        );
+        let all_targets: HashMap<String, AliasTargets> = HashMap::new();
+        let type_exports: HashMap<String, Vec<String>> = HashMap::new();
+        let mut snapshot = super::super::state::TypeSnapshot::new();
+        snapshot.insert_host_type("TEST", "TAG", TypeTag::String);
+        let table = oxdock_parser::ModuleTable::default();
+        let fs = oxdock_fs::MockFs::new();
+        {
+            use oxdock_fs::WorkspaceFs as _;
+            let ctx = BindImportCtx {
+                unit_key: super::super::import::ENTRY_UNIT,
+                unit_targets: &targets,
+                all_targets: &all_targets,
+                type_exports: &type_exports,
+                snapshot: &snapshot,
+                files: &[],
+                dir: fs.root().clone(),
+                entry_parent: None,
+                is_entry: true,
+                table: &table,
+                file_exists: HashMap::new(),
+            };
+            let err = bind_program(&lowered, &scopes, &calls, &directives, &ctx)
+                .expect_err("post-call alias must stay invisible in init-called body");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("HM"), "names the late alias, got: {msg}");
+        }
     }
 
     #[test]
     fn binds_propagate_resolver_errors() {
-        let lowered = vec![bind("$a", false)];
+        // Unknown spellings fail closed through the real snapshot
+        // path (no injected resolver): the declaration gate names
+        // the stripped binding.
+        let lowered = vec![leaf(StepKind::Bind {
+            var: "$a".to_string(),
+            decl_type: "NOPE".to_string(),
+            is_const: false,
+            rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Var {
+                name: "$other".to_string(),
+            }),
+        })];
         let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
-        let mut failing = |var: &str, _spelling: &str| {
-            assert!(
-                !var.starts_with('$'),
-                "resolver sees sigil-stripped names, got `{var}`"
-            );
-            stub_tag("unreachable", "unreachable").and_then(|_| {
-                Err(oxdock_diagnostics::Diagnostic::new(
-                    "dsl.test.failing",
-                    "failing".to_string(),
-                    oxdock_diagnostics::Diagnostic::make_fields(&[]),
-                ))
-            })
-        };
-        assert!(bind_unit_binds(&lowered, &scopes, &mut failing).is_err());
+        let err = bind_program_stub(&lowered, &scopes).expect_err("unknown type fails");
+        let msg = format!("{err:#}");
+        assert!(msg.contains('a'), "names the binding: {msg}");
+        assert!(!msg.contains("$$"), "single sigil only: {msg}");
+    }
+
+    #[test]
+    fn binds_reject_nested_void_and_unknown() {
+        let bad_void = vec![LoweredStep::Block {
+            guard: None,
+            body: vec![leaf(StepKind::Bind {
+                var: "$x".to_string(),
+                decl_type: "VOID".to_string(),
+                is_const: false,
+                rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Var {
+                    name: "$other".to_string(),
+                }),
+            })],
+            line: 0,
+            col: 0,
+        }];
+        let scopes = build_scope_graph(UnitId::ENTRY, &bad_void);
+        assert!(bind_program_stub(&bad_void, &scopes).is_err());
+
+        let bad_unknown = vec![LoweredStep::Block {
+            guard: None,
+            body: vec![leaf(StepKind::Bind {
+                var: "$x".to_string(),
+                decl_type: "NOPE".to_string(),
+                is_const: false,
+                rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Var {
+                    name: "$other".to_string(),
+                }),
+            })],
+            line: 0,
+            col: 0,
+        }];
+        let scopes = build_scope_graph(UnitId::ENTRY, &bad_unknown);
+        assert!(bind_program_stub(&bad_unknown, &scopes).is_err());
     }
 
     #[test]
     fn binds_fail_closed_on_scope_mismatch() {
         let lowered = vec![bind("$a", false), bind("$b", false)];
         let scopes = build_scope_graph(UnitId::ENTRY, &[bind("$a", false)]);
-        let err = bind_unit_binds(&lowered, &scopes, &mut stub_tag).expect_err("slot must align");
+        let err = bind_program_stub(&lowered, &scopes).expect_err("slot must align");
         assert_eq!(err.key(), "dsl.eval.closure_missing");
+    }
+
+    #[test]
+    fn shadow_use_before_declaration_resolves_lexically() {
+        let lowered = vec![
+            bind_rhs("$x", "$other", false),
+            LoweredStep::Block {
+                guard: None,
+                body: vec![
+                    bind_rhs("$y", "$x", false),
+                    // Self-read binds before the LHS declares: this
+                    // must see the outer `$x`, never its own slot.
+                    bind_rhs("$x", "$x", false),
+                    echo_var("$x"),
+                ],
+                line: 0,
+                col: 0,
+            },
+        ];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let program = bind_program_stub(&lowered, &scopes).expect("binds hold");
+        let outer = SlotId(0);
+        let inner = SlotId(2);
+        assert_eq!(program.binds[0].slot, outer);
+        assert_eq!(program.binds[2].slot, inner);
+        let x_slots: Vec<Option<SlotId>> = program
+            .refs
+            .iter()
+            .filter(|r| r.name == "x")
+            .map(|r| r.slot)
+            .collect();
+        // Walk order: `LET $y` RHS, self-read RHS, trailing `ECHO`.
+        // `$other` reads resolve to no slot (never declared).
+        assert_eq!(x_slots, vec![Some(outer), Some(outer), Some(inner)]);
+    }
+
+    #[test]
+    fn func_params_shadow_globals_in_body() {
+        fn ret_var(name: &str) -> oxdock_parser::Step {
+            raw_step(StepKind::Return {
+                expr: Box::new(oxdock_parser::Expr::Var {
+                    name: name.to_string(),
+                }),
+                is_bare: false,
+            })
+        }
+        fn func_with_body(name: &str, params: Vec<(String, String, bool)>) -> LoweredStep {
+            leaf(StepKind::FuncDef {
+                name: name.to_string(),
+                params,
+                return_type: "STRING".to_string(),
+                is_async: false,
+                body: vec![ret_var("$p")],
+                docs: None,
+            })
+        }
+        let lowered = vec![
+            bind_rhs("$p", "$other", false),
+            func_with_body("F", vec![("$p".to_string(), "STRING".to_string(), false)]),
+            func_with_body("G", Vec::new()),
+        ];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let program = bind_program_stub(&lowered, &scopes).expect("binds hold");
+        let f_scope = func_scope_id(&scopes, "F", 0, 0).expect("F scope");
+        let param_slot = scopes
+            .slots
+            .slots
+            .iter()
+            .position(|b| b.name == "p" && b.scope == f_scope)
+            .map(|i| SlotId(i as u32))
+            .expect("param slot");
+        assert_ne!(param_slot, SlotId(0));
+        let p_refs: Vec<&BoundVarRef> = program.refs.iter().filter(|r| r.name == "p").collect();
+        // `LET $p` reads `$other`; `F`'s `RETURN $p` must hit the
+        // parameter slot (not the global), while param-less `G`
+        // falls back to the global.
+        assert_eq!(p_refs.len(), 2);
+        let f_ref = p_refs
+            .iter()
+            .find(|r| r.scope == f_scope)
+            .expect("F-body read");
+        assert_eq!(f_ref.slot, Some(param_slot));
+        let g_ref = p_refs
+            .iter()
+            .find(|r| r.scope != f_scope)
+            .expect("G-body read");
+        assert_eq!(g_ref.slot, Some(SlotId(0)));
+    }
+
+    #[test]
+    fn await_payload_reads_bind_to_task_var() {
+        let lowered = vec![leaf(StepKind::Bind {
+            var: "$h".to_string(),
+            decl_type: "STRING".to_string(),
+            is_const: false,
+            rhs: oxdock_parser::BindRhs::Await {
+                task_var: "$t".to_string(),
+            },
+        })];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let program = bind_program_stub(&lowered, &scopes).expect("binds hold");
+        assert_eq!(program.binds.len(), 1);
+        assert_eq!(program.binds[0].name, "h");
+        let task_refs: Vec<&BoundVarRef> = program.refs.iter().filter(|r| r.name == "t").collect();
+        assert_eq!(task_refs.len(), 1, "Await payload read binds once");
+        assert_eq!(task_refs[0].scope, scopes.root);
+    }
+
+    #[test]
+    fn block_rhs_reads_bind_before_lhs_inserts() {
+        let lowered = vec![
+            bind_rhs("$h", "$other", false),
+            leaf(StepKind::Bind {
+                var: "$h".to_string(),
+                decl_type: "STRING".to_string(),
+                is_const: false,
+                rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Block(vec![
+                    raw_step(StepKind::Echo(oxdock_parser::Arg::Expr(
+                        oxdock_parser::Expr::Var {
+                            name: "$h".to_string(),
+                        },
+                    ))),
+                    raw_step(StepKind::Bind {
+                        var: "$tmp".to_string(),
+                        decl_type: "STRING".to_string(),
+                        is_const: false,
+                        rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Literal(
+                            oxdock_parser::Value::string("a".to_string()),
+                        )),
+                    }),
+                    raw_step(StepKind::Echo(oxdock_parser::Arg::Expr(
+                        oxdock_parser::Expr::Var {
+                            name: "$tmp".to_string(),
+                        },
+                    ))),
+                ])),
+            }),
+        ];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let program = bind_program_stub(&lowered, &scopes).expect("binds hold");
+        let h_refs: Vec<&BoundVarRef> = program.refs.iter().filter(|r| r.name == "h").collect();
+        assert_eq!(h_refs.len(), 1, "block body reads the enclosing `$h` once");
+        assert_eq!(
+            h_refs[0].slot,
+            Some(SlotId(0)),
+            "RHS and inline block see the outer `$h`, never the uninitialized LHS"
+        );
+        assert_ne!(
+            h_refs[0].scope, scopes.root,
+            "block reads bind in the block child scope"
+        );
+        let tmp_refs: Vec<&BoundVarRef> = program.refs.iter().filter(|r| r.name == "tmp").collect();
+        assert_eq!(tmp_refs.len(), 1, "block-local read binds once");
+        let tmp_slot = program
+            .binds
+            .iter()
+            .find(|b| b.name == "tmp")
+            .expect("block-local `$tmp` binds")
+            .slot;
+        assert_eq!(tmp_refs[0].slot, Some(tmp_slot));
+        assert_eq!(tmp_refs[0].scope, h_refs[0].scope);
+    }
+
+    #[test]
+    fn if_else_arms_bind_distinct_scopes() {
+        let cond = Box::new(oxdock_parser::Expr::Var {
+            name: "$cond".to_string(),
+        });
+        let lowered = vec![leaf(StepKind::If {
+            cond,
+            then_body: vec![raw_step(StepKind::Bind {
+                var: "$a".to_string(),
+                decl_type: "STRING".to_string(),
+                is_const: false,
+                rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Var {
+                    name: "$other".to_string(),
+                }),
+            })],
+            else_ifs: Vec::new(),
+            else_body: Some(vec![raw_step(StepKind::Bind {
+                var: "$b".to_string(),
+                decl_type: "STRING".to_string(),
+                is_const: false,
+                rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Var {
+                    name: "$other".to_string(),
+                }),
+            })]),
+        })];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        assert_eq!(scopes.scopes.len(), 3);
+        let program = bind_program_stub(&lowered, &scopes).expect("binds hold");
+        assert_eq!(program.binds.len(), 2);
+        let (a, b) = (&program.binds[0], &program.binds[1]);
+        assert_eq!((a.name.as_str(), b.name.as_str()), ("a", "b"));
+        assert_ne!(a.scope, b.scope);
+        assert_ne!(a.scope, scopes.root);
+        assert_ne!(b.scope, scopes.root);
+        assert_ne!(a.slot, b.slot);
     }
 
     fn raw_step(kind: StepKind) -> oxdock_parser::Step {
@@ -1716,6 +3083,179 @@ mod tests {
         assert!(visible.contains(&ImportSiteId(0)));
         assert!(!visible.contains(&ImportSiteId(1)));
         let uncalled = visible_imports_for_func("NEVER", &calls, &directives);
-        assert_eq!(uncalled, HashSet::from([ImportSiteId(0)]));
+        assert_eq!(uncalled.len(), 1);
+        assert!(uncalled.contains(&ImportSiteId(0)));
+    }
+
+    #[test]
+    fn all_binds_cover_nested_scopes_with_slots() {
+        let inner = oxdock_parser::Step {
+            guard: None,
+            kind: StepKind::Bind {
+                var: "$inner".to_string(),
+                decl_type: "STRING".to_string(),
+                is_const: false,
+                rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Var {
+                    name: "$top".to_string(),
+                }),
+            },
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 0,
+            col: 0,
+        };
+        let lowered = vec![
+            bind("$top", false),
+            LoweredStep::Block {
+                guard: None,
+                body: vec![leaf(StepKind::Bind {
+                    var: "$blocked".to_string(),
+                    decl_type: "STRING".to_string(),
+                    is_const: false,
+                    rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Var {
+                        name: "$top".to_string(),
+                    }),
+                })],
+                line: 0,
+                col: 0,
+            },
+            leaf(StepKind::FuncDef {
+                name: "F".to_string(),
+                params: vec![("$p".to_string(), "STRING".to_string(), false)],
+                return_type: "VOID".to_string(),
+                is_async: false,
+                body: vec![inner],
+                docs: None,
+            }),
+        ];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let program = bind_program_stub(&lowered, &scopes).expect("binds hold");
+        assert_eq!(program.binds.len(), 3);
+        assert!(
+            program
+                .binds
+                .iter()
+                .any(|b| b.name == "top" && b.scope == scopes.root)
+        );
+        assert!(
+            program
+                .binds
+                .iter()
+                .any(|b| b.name == "blocked" && b.scope != scopes.root)
+        );
+        assert!(program.binds.iter().any(|b| b.name == "inner"));
+        assert!(
+            program
+                .refs
+                .iter()
+                .any(|r| r.name == "top" && r.slot.is_some())
+        );
+    }
+
+    #[test]
+    fn host_types_visible_through_executed_sites() {
+        use super::super::closure::{ImportDirective, ImportSiteId, ImportSiteSet, SitedDirective};
+        use super::super::state::TypeSnapshot;
+        let snapshot = TypeSnapshot::new();
+        let directives = vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::HostModule {
+                    host: "STD".to_string(),
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 1,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::HostModule {
+                    host: "MISSING".to_string(),
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+        ];
+        let mut executed = ImportSiteSet::new();
+        executed.insert(ImportSiteId(0));
+        let names = visible_host_types_through_sites(&directives, &executed, &snapshot);
+        assert!(!names.is_empty());
+        assert!(names.contains(&"STRING".to_string()));
+    }
+
+    #[test]
+    fn host_types_gate_aliased_and_ambiguous() {
+        use super::super::closure::{ImportDirective, ImportSiteId, ImportSiteSet, SitedDirective};
+        use super::super::state::TypeSnapshot;
+        let mut snapshot = TypeSnapshot::new();
+        snapshot.insert_host_type("MOD_A", "TAG", TypeTag::Record(std::sync::Arc::from([])));
+        snapshot.insert_host_type(
+            "MOD_B",
+            "TAG",
+            TypeTag::Record(std::sync::Arc::from([oxdock_parser::Field {
+                name: "x".to_string(),
+                ty: TypeTag::String,
+                docs: "",
+                optional: false,
+                default: None,
+                alias: None,
+            }])),
+        );
+        let directives = vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::HostModule {
+                    host: "MOD_A".to_string(),
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 1,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::HostModule {
+                    host: "MOD_B".to_string(),
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(2),
+                step_idx: 2,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::HostTypes {
+                    host: "MOD_A".to_string(),
+                    alias: Some("T".to_string()),
+                    types: vec!["TAG".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+        ];
+        // Ambiguous bare `TAG` across modules stays qualified-only;
+        // aliased harvests never leak bare names.
+        let mut executed = ImportSiteSet::new();
+        executed.insert(ImportSiteId(0));
+        executed.insert(ImportSiteId(1));
+        executed.insert(ImportSiteId(2));
+        let names = visible_host_types_through_sites(&directives, &executed, &snapshot);
+        assert!(!names.contains(&"TAG".to_string()));
+        // Same-shape duplicates collapse to one bare name.
+        let mut snapshot = TypeSnapshot::new();
+        snapshot.insert_host_type("MOD_A", "TAG", TypeTag::Record(std::sync::Arc::from([])));
+        snapshot.insert_host_type("MOD_B", "TAG", TypeTag::Record(std::sync::Arc::from([])));
+        let names = visible_host_types_through_sites(&directives, &executed, &snapshot);
+        assert!(names.contains(&"TAG".to_string()));
     }
 }

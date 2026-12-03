@@ -247,11 +247,52 @@ pub(crate) fn module_type_exports_map<P: ProcessManager>(
 /// `MAP<k: T>`, unions, and `FUNC` params resolve on direct
 /// execution and lazy-rebuild paths exactly like bare uses do.
 struct TargetScope<'a> {
+    snapshot: &'a TypeSnapshot,
     unit: &'a str,
     alias_targets: &'a AliasTargets,
     exports: &'a HashMap<String, Vec<String>>,
     harvest_visible: Option<&'a HashSet<String>>,
     harvest_entries: Option<&'a super::state::HarvestBindings>,
+}
+
+impl SpelledLookup for TargetScope<'_> {
+    fn resolve_bare_leaf(
+        &mut self,
+        unit: &str,
+        name: &str,
+        depth: usize,
+    ) -> DiagnosticResult<TypeTag> {
+        let _ = unit;
+        self.snapshot.resolve_bare_frozen(self, name, depth)
+    }
+
+    fn resolve_qualified_leaf(
+        &mut self,
+        importer_unit: &str,
+        alias: &str,
+        base: &str,
+        depth: usize,
+    ) -> DiagnosticResult<TypeTag> {
+        let _ = importer_unit;
+        if depth > MAX_GENERIC_DEPTH {
+            return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, base));
+        }
+        let tag = self.snapshot.resolve_qualified_frozen(self, alias, base)?;
+        if depth.saturating_add(tag_nesting_depth(&tag)) > MAX_GENERIC_DEPTH {
+            return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, base));
+        }
+        Ok(tag)
+    }
+
+    fn unknown(&self, unit: &str, spelling: &str) -> DiagnosticResult<TypeTag> {
+        let _ = unit;
+        Err(self.snapshot.unknown_type_diag(
+            self.unit,
+            spelling,
+            Some(self.alias_targets),
+            self.harvest_visible,
+        ))
+    }
 }
 
 impl TypeSnapshot {
@@ -466,7 +507,8 @@ impl TypeSnapshot {
         harvest_entries: Option<&super::state::HarvestBindings>,
     ) -> DiagnosticResult<TypeTag> {
         let canonical = canonicalize_spelling(name);
-        let scope = TargetScope {
+        let mut scope = TargetScope {
+            snapshot: self,
             unit,
             alias_targets,
             exports,
@@ -474,9 +516,10 @@ impl TypeSnapshot {
             harvest_entries,
         };
         if canonical.contains('<') || canonical.contains('|') {
-            return self.resolve_spelling_with_targets(&scope, &canonical, 0);
+            let spelled = parse_spelling(&canonical)?;
+            return resolve_spelled_shared(&mut scope, unit, &spelled, 0);
         }
-        self.resolve_named_with_targets(&scope, &canonical, 0)
+        resolve_leaf_shared(&mut scope, unit, &canonical, 0)
     }
 
     /// Partitioned module-owned tag for `HOST` + bare `NAME`:
@@ -747,62 +790,11 @@ impl TypeSnapshot {
         ))
     }
 
-    /// Resolve one bare or qualified leaf through the frozen tables.
-    /// Alias targets loop back through the spelling path, so
-    /// `LIST<PERSON>` combines; each alias hop costs 1 of the shared
-    /// depth budget and repeats bail naming the cycle. Thin leaf
-    /// owner behind the shared walker: split and checks live in
-    /// `resolve_leaf_shared`, fetches live in the frozen tables.
-    fn resolve_named_with_targets(
-        &self,
-        scope: &TargetScope<'_>,
-        name: &str,
-        depth: usize,
-    ) -> DiagnosticResult<TypeTag> {
-        let mut lookup = FrozenLookup {
-            snapshot: self,
-            scope,
-        };
-        resolve_leaf_shared(&mut lookup, scope.unit, name, depth)
-    }
-
-    /// Resolve one canonical spelling that may carry `<...>` args.
-    /// One scoped path for every unit: parse the spelling, then build
-    /// a fresh tag per call. No process-global intern table: a cache
-    /// keyed on spelling alone would let one unit's `LIST<INNER>`
-    /// poison another unit (or another function-local `IMPORT` frame)
-    /// sharing the spelling. Runs the shared walker.
-    fn resolve_spelling_with_targets(
-        &self,
-        scope: &TargetScope<'_>,
-        canonical: &str,
-        depth: usize,
-    ) -> DiagnosticResult<TypeTag> {
-        let spelled = parse_spelling(canonical)?;
-        self.build_rendered_with_targets(scope, &spelled, depth)
-    }
-
     /// Replace a unit's local alias definitions. Locals only:
     /// harvested bare imports live in `ExecState::unit_top_harvests`,
     /// never here, so a blind replace cannot erase harvests.
     pub(super) fn set_raw_aliases_for_unit(&mut self, unit: &str, next: HashMap<String, String>) {
         self.raw_aliases.insert(unit.to_string(), next);
-    }
-
-    /// Target-explicit rendering: runs the shared walker with the
-    /// frozen leaf adapter. Single owner for shape logic; tables
-    /// differ only in leaf fetches.
-    fn build_rendered_with_targets(
-        &self,
-        scope: &TargetScope<'_>,
-        spelled: &Spelled,
-        depth: usize,
-    ) -> DiagnosticResult<TypeTag> {
-        let mut lookup = FrozenLookup {
-            snapshot: self,
-            scope,
-        };
-        resolve_spelled_shared(&mut lookup, scope.unit, spelled, depth)
     }
 }
 
@@ -811,8 +803,8 @@ impl TypeSnapshot {
 /// multi-separator rejection, generic heads (`LIST`/`MAP`/`HANDLE`
 /// build, anything else names then fails `no_args`), unions, and
 /// depth gating. `CleanResolver` (build-time, raw spellings plus
-/// on-demand harvests) and the frozen registry (run-time, prebuilt
-/// tags) differ only in leaf fetches, never in shape logic.
+/// on-demand harvests) and `TargetScope` (run-time, prebuilt tags)
+/// differ only in leaf fetches, never in shape logic.
 pub(crate) trait SpelledLookup {
     /// Bare `NAME` leaf (no `::`, no `<...>`): table, harvest, host,
     /// or builtin. Alias targets may recurse into the shared walker.
@@ -1009,56 +1001,8 @@ fn build_generic_shared<L: SpelledLookup>(
     Ok(TypeTag::Record(std::sync::Arc::from(fields)))
 }
 
-/// Frozen leaf adapter: `TypeSnapshot` plus one unit's live targets
-/// and exports behind the shared walker. Bare and qualified leaves
-/// read the prebuilt tables; generics and unions run shared.
-struct FrozenLookup<'a> {
-    snapshot: &'a TypeSnapshot,
-    scope: &'a TargetScope<'a>,
-}
-
-impl SpelledLookup for FrozenLookup<'_> {
-    fn resolve_bare_leaf(
-        &mut self,
-        unit: &str,
-        name: &str,
-        depth: usize,
-    ) -> DiagnosticResult<TypeTag> {
-        let _ = unit;
-        self.snapshot.resolve_bare_frozen(self.scope, name, depth)
-    }
-
-    fn resolve_qualified_leaf(
-        &mut self,
-        importer_unit: &str,
-        alias: &str,
-        base: &str,
-        depth: usize,
-    ) -> DiagnosticResult<TypeTag> {
-        let _ = importer_unit;
-        if depth > MAX_GENERIC_DEPTH {
-            return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, base));
-        }
-        let tag = self
-            .snapshot
-            .resolve_qualified_frozen(self.scope, alias, base)?;
-        if depth.saturating_add(tag_nesting_depth(&tag)) > MAX_GENERIC_DEPTH {
-            return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, base));
-        }
-        Ok(tag)
-    }
-
-    fn unknown(&self, unit: &str, spelling: &str) -> DiagnosticResult<TypeTag> {
-        let _ = unit;
-        Err(self.snapshot.unknown_type_diag(
-            self.scope.unit,
-            spelling,
-            Some(self.scope.alias_targets),
-            self.scope.harvest_visible,
-        ))
-    }
-}
-
+/// `TargetScope` is the frozen leaf adapter: `TypeSnapshot` plus
+/// one unit's live targets and exports behind the shared walker.
 /// Normalize resolved union members into one tag: flatten nested
 /// unions, absorb on `ANY`, deduplicate, collapse lone survivors.
 /// Members keep written order while every comparison stays

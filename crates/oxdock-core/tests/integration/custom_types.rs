@@ -74,6 +74,41 @@ fn run_with_tag_hosts(root: &GuardedPath, script: &str) -> Result<(), anyhow::Er
     Ok(engine.run_script(root, script).map(|_| ())?)
 }
 
+/// Two sibling host-owned label types for import-scope tests: same
+/// registration shape as `TAG`, distinct names so `TYPES()` can list
+/// one without the other.
+#[oxdock_type(name = "T1")]
+#[derive(Debug, Clone, PartialEq)]
+struct H1(String);
+
+impl fmt::Display for H1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "h1:{}", self.0)
+    }
+}
+
+#[oxdock_type(name = "T2")]
+#[derive(Debug, Clone, PartialEq)]
+struct H2(String);
+
+impl fmt::Display for H2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "h2:{}", self.0)
+    }
+}
+
+fn engine_with_two_host_types() -> Engine<oxdock_process::DefaultProcessManager> {
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![],
+        types: vec![H1::descriptor(), H2::descriptor()],
+        record_schemas: vec![],
+        states: vec![],
+    });
+    engine
+}
+
 /// Explicit `IMPORT [TYPE TAG FROM "TEST"]` documents the host
 /// dependency the same way script harvests do: the import validates the
 /// type resolves globally and records no file. Bare `LET $t: TAG` keeps
@@ -102,6 +137,95 @@ fn host_type_explicit_import_validates_globally() {
     )
     .expect_err("unknown host TYPE must fail");
     assert!(err.to_string().contains("has no such TYPE `NOPE`"), "{err}");
+}
+
+/// `TYPES()` lists exactly the executed harvest subset: an
+/// env-skipped `IMPORT [TYPE T1, TYPE T2 FROM "TEST"]` followed by
+/// `IMPORT [TYPE T1 FROM "TEST"]` lists `T1` without leaking `T2`.
+/// Subset site matching would light the skipped site and expose
+/// the unimported name.
+#[test]
+fn types_lists_only_executed_subset_harvest() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    engine_with_two_host_types()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                ENV OXDOCK_SKIP = ""
+                [env:OXDOCK_SKIP] IMPORT [TYPE T1, TYPE T2 FROM "TEST"]
+                IMPORT [TYPE T1 FROM "TEST"]
+                LET $names: LIST<STRING> = TYPES()
+                WRITE names.txt "{{ $names }}"
+            "#},
+        )
+        .expect("TYPES runs");
+    let listed = read_trimmed(&root.join("names.txt").unwrap());
+    assert!(listed.contains("T1"), "executed harvest listed: {listed}");
+    assert!(
+        !listed.contains("T2"),
+        "unexecuted harvest stays hidden: {listed}"
+    );
+}
+
+/// `TYPES()` hides function-local harvests from same-unit callees
+/// and after return: `CALLER()` importing `TYPE TAG FROM TEST` (at
+/// its top level and inside a block) sees `TAG`, while `CALLEE()`
+/// and the top level after both calls do not.
+#[test]
+fn types_hide_function_local_harvests() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    run_with_tag_hosts(
+        &root,
+        indoc! {r#"
+            IMPORT [STD]
+            FUNC CALLER(): STRING {
+                IMPORT [TYPE TAG FROM TEST]
+                LET $names: LIST<STRING> = TYPES()
+                ASSERT_CONTAINS $names "TAG"
+                RETURN "ok"
+            }
+            FUNC CALLER_BLOCK(): STRING {
+                LET $go: BOOL = true
+                IF $go {
+                    IMPORT [TYPE TAG FROM TEST]
+                    LET $names: LIST<STRING> = TYPES()
+                    ASSERT_CONTAINS $names "TAG"
+                }
+                RETURN "ok"
+            }
+            FUNC CALLER_EARLY(): STRING {
+                [bool:true] {
+                    IMPORT [TYPE TAG FROM TEST]
+                    LET $names: LIST<STRING> = TYPES()
+                    ASSERT_CONTAINS $names "TAG"
+                    RETURN "ok"
+                }
+                RETURN "unreached"
+            }
+            FUNC CALLEE(): STRING {
+                LET $names: LIST<STRING> = TYPES()
+                WRITE callee.txt "{{ $names }}"
+                RETURN "ok"
+            }
+            LET $a: STRING = CALLER()
+            LET $b: STRING = CALLER_BLOCK()
+            LET $e: STRING = CALLER_EARLY()
+            LET $c: STRING = CALLEE()
+            LET $names: LIST<STRING> = TYPES()
+            WRITE top.txt "{{ $names }}"
+        "#},
+    )
+    .expect("function-local harvests stay scoped");
+    let callee = read_trimmed(&root.join("callee.txt").unwrap());
+    assert!(
+        !callee.contains("TAG"),
+        "callee hides CALLER harvest: {callee}"
+    );
+    let top = read_trimmed(&root.join("top.txt").unwrap());
+    assert!(!top.contains("TAG"), "top hides returned harvest: {top}");
 }
 
 fn guard_root(temp: &GuardedTempDir) -> GuardedPath {

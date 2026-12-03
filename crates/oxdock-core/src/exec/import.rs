@@ -24,6 +24,7 @@ use oxdock_process::ProcessManager;
 
 use super::state::{
     ExecState, HarvestEntry, HarvestKey, RawFuncDef, RawTarget, ScopeAliasFrame, ScopeHarvestFrame,
+    ScopeSiteFrame,
 };
 use super::steps::{Flow, StepCtx, execute_steps};
 
@@ -216,7 +217,17 @@ pub(crate) fn import_funcs<P: ProcessManager>(
     // (unknown hosts for custom tables) are no-ops, never file loads.
     if oxdock_parser::is_bare_module_parts(path, alias, func_names, type_names) {
         if cx.state.module_table.modules.contains_key(path) {
-            record_executed_alias_full(cx.state, path, None, Some(path.to_string()), None);
+            let site_key = super::closure::ImportSiteKey::HostModule {
+                host: path.to_string(),
+            };
+            record_executed_alias_full(
+                cx.state,
+                path,
+                None,
+                Some(path.to_string()),
+                None,
+                Some(site_key),
+            );
         }
         return Ok(());
     }
@@ -248,12 +259,18 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                 // `ALIAS::TYPE` reads. Self-import gating in
                 // `imported_host_modules` keeps this from opening
                 // bare names.
+                let site_key = super::closure::ImportSiteKey::HostTypes {
+                    host: path.to_string(),
+                    alias: Some(alias.to_string()),
+                    types: type_names.to_vec(),
+                };
                 record_executed_alias_full(
                     cx.state,
                     alias,
                     None,
                     Some(path.to_string()),
                     Some(type_names.to_vec()),
+                    Some(site_key),
                 );
             } else {
                 // Bare harvests persist per name with a qualified
@@ -283,6 +300,14 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                     };
                     insert_imported_type_for_unit(cx.state, &import)?;
                 }
+                // Exact-step site bit for import-scoped introspection
+                // (the per-name harvest entries above carry no site).
+                let site_key = super::closure::ImportSiteKey::HostTypes {
+                    host: path.to_string(),
+                    alias: None,
+                    types: type_names.to_vec(),
+                };
+                record_executed_import_site(cx.state, &importer, Some(site_key));
             }
             return Ok(());
         }
@@ -297,7 +322,31 @@ pub(crate) fn import_funcs<P: ProcessManager>(
         // Record under the importing unit for the runtime placeholder
         // gate (see `import_file`): zero-function harvests leave no
         // registry keys, so only this record keeps the alias known.
-        record_executed_alias(cx.state, alias, Some(key.clone()));
+        let site_key = super::closure::ImportSiteKey::FileHarvest {
+            path: path.to_string(),
+            alias: Some(alias.to_string()),
+            funcs: func_names.to_vec(),
+            types: type_names.to_vec(),
+        };
+        record_executed_alias_full(
+            cx.state,
+            alias,
+            Some(key.clone()),
+            None,
+            None,
+            Some(site_key),
+        );
+    } else {
+        // Bare harvests record no alias; the executed site bit still
+        // tracks the step for import-scoped introspection.
+        let site_key = super::closure::ImportSiteKey::FileHarvest {
+            path: path.to_string(),
+            alias: None,
+            funcs: func_names.to_vec(),
+            types: type_names.to_vec(),
+        };
+        let unit = active_unit_key(cx.state);
+        record_executed_import_site(cx.state, &unit, Some(site_key));
     }
     // Join the import stack like a full import: nested loads need this
     // file on the chain for cycle/depth detection and for
@@ -740,6 +789,8 @@ pub(crate) fn insert_imported_type_for_unit<P: ProcessManager>(
     // frame is an ancestor of the read, matching the static walk's
     // block overlays, so one rule covers aliases and harvests alike
     // on scope versus unit-top.
+    // (Executed-site bits ride the unified 3-way helper at the
+    // `IMPORT` step, not here: one site per step, never per name.)
     let depth = state.scope_stack.len();
     if !state.scope_stack.is_empty() && !state.init_scope_depths.contains(&depth) {
         // Unit-top harvests (not locals) collide here: same key in
@@ -1321,7 +1372,18 @@ pub(crate) fn import_file<P: ProcessManager>(
     // Record under the importing unit for the runtime placeholder gate:
     // zero-function imports leave no registry keys, so only this record
     // keeps the alias known (mirrors static `imported_aliases`).
-    record_executed_alias(cx.state, alias, Some(key.clone()));
+    let site_key = super::closure::ImportSiteKey::FileFull {
+        path: path.to_string(),
+        alias: alias.to_string(),
+    };
+    record_executed_alias_full(
+        cx.state,
+        alias,
+        Some(key.clone()),
+        None,
+        None,
+        Some(site_key),
+    );
     // Per-unit raw aliases isolate by construction: the file's defs live
     // under its own key, exports persist under the importer, so no
     // save/restore crosses the boundary.
@@ -2163,44 +2225,102 @@ pub(crate) fn active_unit_key<P: ProcessManager>(state: &ExecState<P>) -> String
 /// imports never leak into a same-unit callee. Single owner behind
 /// [`active_unit_alias_targets`], so forward-chasing reads the same
 /// tables the direct read does.
-/// Innermost call-frame targets plus the live floor for one unit:
-/// the call frame at or below the current scope depth wins (live:
-/// it merges and bounds scope frames to its own invocation), while
-/// a deeper frame from a forked child only lends inherited
-/// visibility without bounding. Returns the merged targets and the
-/// floor; scope-frame merges everywhere filter on the floor, so
-/// alias and harvest visibility share one owner for callee
-/// isolation and can never disagree on what a callee sees.
-pub(crate) fn call_frame_targets_and_floor<P: ProcessManager>(
+/// Innermost call-frame view for one unit: the call frame at or
+/// below the current scope depth wins (live: it merges and bounds
+/// scope frames to its own invocation), while a deeper frame from a
+/// forked child only lends inherited visibility without bounding.
+/// Returns the merged alias targets, the merged executed site bits,
+/// and the live floor. Single owner for the floor rule, so alias
+/// targets, harvest visibility, and site visibility can never
+/// disagree on what a callee sees.
+fn call_frame_view<P: ProcessManager>(
     state: &ExecState<P>,
     unit: &str,
-) -> (super::native::AliasTargets, usize) {
-    let mut out: super::native::AliasTargets = HashMap::new();
+) -> (
+    super::native::AliasTargets,
+    super::closure::ImportSiteSet,
+    usize,
+) {
+    let mut out_targets: super::native::AliasTargets = HashMap::new();
+    let mut out_sites = super::closure::ImportSiteSet::new();
     let mut floor = 0;
-    let mut inherited: Option<&super::native::AliasTargets> = None;
+    let mut inherited_targets: Option<&super::native::AliasTargets> = None;
+    let mut inherited_sites: Option<&super::closure::ImportSiteSet> = None;
     for frame in state.call_alias_frames.iter().rev() {
         if frame.unit == unit {
             if frame.depth <= state.scope_stack.len() {
                 for (alias, targets) in &frame.targets {
-                    out.entry(alias.clone())
+                    out_targets
+                        .entry(alias.clone())
                         .or_default()
                         .extend(targets.iter().cloned());
                 }
+                for site in frame.sites.iter() {
+                    out_sites.insert(site);
+                }
                 floor = frame.depth;
-                inherited = None;
+                inherited_targets = None;
+                inherited_sites = None;
                 break;
             }
-            inherited.get_or_insert(&frame.targets);
+            inherited_targets.get_or_insert(&frame.targets);
+            inherited_sites.get_or_insert(&frame.sites);
         }
     }
-    if let Some(targets) = inherited {
+    if let Some(targets) = inherited_targets {
         for (alias, alias_targets) in targets {
-            out.entry(alias.clone())
+            out_targets
+                .entry(alias.clone())
                 .or_default()
                 .extend(alias_targets.iter().cloned());
         }
     }
-    (out, floor)
+    if let Some(sites) = inherited_sites {
+        for site in sites.iter() {
+            out_sites.insert(site);
+        }
+    }
+    (out_targets, out_sites, floor)
+}
+
+/// Innermost call-frame targets plus the live floor for one unit:
+/// thin view over [`call_frame_view`], so the floor rule stays
+/// single-owned.
+pub(crate) fn call_frame_targets_and_floor<P: ProcessManager>(
+    state: &ExecState<P>,
+    unit: &str,
+) -> (super::native::AliasTargets, usize) {
+    let (targets, _, floor) = call_frame_view(state, unit);
+    (targets, floor)
+}
+
+/// Executed import sites visible to one unit right now: unit-top
+/// executed bits, plus the innermost live call frame's bits, plus
+/// live block-level site frames at or above the call floor.
+/// Mirrors `unit_alias_targets` merging (scope frames bounded by the
+/// same floor), so site-filtered introspection agrees with name
+/// resolution on what the unit sees.
+pub(crate) fn executed_import_sites_for_unit<P: ProcessManager>(
+    state: &ExecState<P>,
+    unit: &str,
+) -> super::closure::ImportSiteSet {
+    let mut out = state
+        .executed_import_sites
+        .get(unit)
+        .cloned()
+        .unwrap_or_default();
+    let (_, call_sites, live_floor) = call_frame_view(state, unit);
+    for site in call_sites.iter() {
+        out.insert(site);
+    }
+    for frame in &state.scope_site_frames {
+        if frame.unit == unit && frame.depth >= live_floor {
+            for site in frame.sites.iter() {
+                out.insert(site);
+            }
+        }
+    }
+    out
 }
 
 /// Bare-harvest names visible to one unit right now: executed
@@ -2402,12 +2522,144 @@ pub(crate) fn resolve_const_ref<P: ProcessManager>(
 /// A module init's own top level and the entry top level land on the
 /// unit-top map. Runtime imports execute unconditionally once taken,
 /// so they record no guard.
-pub(crate) fn record_executed_alias<P: ProcessManager>(
+/// `site_key` carries the structural import key for executed-site
+/// tracking (`None` only where no directive exists): the site bit
+/// follows the exact same branch as the alias target, so the two
+/// stores can never disagree on scope versus unit-top.
+pub(crate) fn record_executed_alias_full<P: ProcessManager>(
     state: &mut ExecState<P>,
     alias: &str,
     defining: Option<String>,
+    host: Option<String>,
+    allowed: Option<Vec<String>>,
+    site_key: Option<super::closure::ImportSiteKey>,
 ) {
-    record_executed_alias_full(state, alias, defining, None, None);
+    let unit = active_unit_key(state);
+    match import_route(state, &unit) {
+        ImportRoute::Call(idx) => {
+            push_alias_target(
+                &mut state.call_alias_frames[idx].targets,
+                alias,
+                defining,
+                host,
+                allowed,
+            );
+            record_executed_import_site(state, &unit, site_key);
+        }
+        ImportRoute::Scope => {
+            let depth = state.scope_stack.len();
+            if let Some(frame) = state
+                .scope_alias_frames
+                .iter_mut()
+                .rev()
+                .find(|frame| frame.depth == depth && frame.unit == unit)
+            {
+                push_alias_target(&mut frame.targets, alias, defining, host, allowed.clone());
+            } else {
+                let mut targets = super::native::AliasTargets::new();
+                push_alias_target(&mut targets, alias, defining, host, allowed.clone());
+                state.scope_alias_frames.push(ScopeAliasFrame {
+                    depth,
+                    unit: unit.clone(),
+                    targets,
+                });
+            }
+            record_executed_import_site(state, &unit, site_key);
+        }
+        ImportRoute::UnitTop => {
+            let targets = state
+                .executed_alias_targets
+                .entry(unit.clone())
+                .or_default();
+            push_alias_target(targets, alias, defining, host, allowed);
+            record_executed_import_site(state, &unit, site_key);
+        }
+    }
+}
+
+/// One routing decision for an executed import: the innermost live
+/// call frame for the unit at entry depth, else the live block
+/// scope, else the unit-top map. Single owner for the 3-way rule;
+/// alias targets and site bits both route through it.
+enum ImportRoute {
+    Call(usize),
+    Scope,
+    UnitTop,
+}
+
+fn import_route<P: ProcessManager>(state: &ExecState<P>, unit: &str) -> ImportRoute {
+    let depth = state.scope_stack.len();
+    if let Some(idx) = state
+        .call_alias_frames
+        .iter()
+        .rposition(|frame| frame.unit == unit && frame.depth == depth)
+    {
+        return ImportRoute::Call(idx);
+    }
+    if !state.scope_stack.is_empty() && !state.init_scope_depths.contains(&depth) {
+        return ImportRoute::Scope;
+    }
+    ImportRoute::UnitTop
+}
+
+/// Record one executed import site under the unit's 3-way routing:
+/// call frame at entry depth, live scope frame, or unit-top set.
+/// The site lookup uses the routing's own scope flag, so lookup
+/// and store can never disagree. Exact structural key only (subset
+/// matching would light sibling directives); callers pass the full
+/// step key.
+pub(crate) fn record_executed_import_site<P: ProcessManager>(
+    state: &mut ExecState<P>,
+    unit: &str,
+    site_key: Option<super::closure::ImportSiteKey>,
+) {
+    let Some(key) = site_key.as_ref() else {
+        return;
+    };
+    let route = import_route(state, unit);
+    let unit_top = matches!(route, ImportRoute::UnitTop);
+    // Borrow the directive list before mutating frame stores: the
+    // lookup only reads, and cloning per executed IMPORT would
+    // allocate on the hot path.
+    let site = {
+        let empty: Vec<super::closure::SitedDirective> = Vec::new();
+        let directives = state.closure_directives.get(unit).unwrap_or(&empty);
+        super::closure::find_import_site(directives, key, unit_top)
+    };
+    let Some(site) = site else {
+        return;
+    };
+    match route {
+        ImportRoute::Call(idx) => {
+            state.call_alias_frames[idx].sites.insert(site);
+        }
+        ImportRoute::Scope => {
+            let depth = state.scope_stack.len();
+            if let Some(frame) = state
+                .scope_site_frames
+                .iter_mut()
+                .rev()
+                .find(|frame| frame.depth == depth && frame.unit == unit)
+            {
+                frame.sites.insert(site);
+            } else {
+                let mut sites = super::closure::ImportSiteSet::new();
+                sites.insert(site);
+                state.scope_site_frames.push(ScopeSiteFrame {
+                    depth,
+                    unit: unit.to_string(),
+                    sites,
+                });
+            }
+        }
+        ImportRoute::UnitTop => {
+            state
+                .executed_import_sites
+                .entry(unit.to_string())
+                .or_default()
+                .insert(site);
+        }
+    }
 }
 
 /// Full alias record carrying the host module name for host-only
@@ -2437,48 +2689,6 @@ fn push_alias_target(
             guard: None,
             allowed,
         });
-}
-
-pub(crate) fn record_executed_alias_full<P: ProcessManager>(
-    state: &mut ExecState<P>,
-    alias: &str,
-    defining: Option<String>,
-    host: Option<String>,
-    allowed: Option<Vec<String>>,
-) {
-    let unit = active_unit_key(state);
-    let depth = state.scope_stack.len();
-    if let Some(frame) = state
-        .call_alias_frames
-        .iter_mut()
-        .rev()
-        .find(|frame| frame.unit == unit)
-        && frame.depth == depth
-    {
-        push_alias_target(&mut frame.targets, alias, defining, host, allowed.clone());
-        return;
-    }
-    if !state.scope_stack.is_empty() && !state.init_scope_depths.contains(&depth) {
-        if let Some(frame) = state
-            .scope_alias_frames
-            .iter_mut()
-            .rev()
-            .find(|frame| frame.depth == depth && frame.unit == unit)
-        {
-            push_alias_target(&mut frame.targets, alias, defining, host, allowed.clone());
-            return;
-        }
-        let mut targets = super::native::AliasTargets::new();
-        push_alias_target(&mut targets, alias, defining, host, allowed.clone());
-        state.scope_alias_frames.push(ScopeAliasFrame {
-            depth,
-            unit,
-            targets,
-        });
-        return;
-    }
-    let targets = state.executed_alias_targets.entry(unit).or_default();
-    push_alias_target(targets, alias, defining, host, allowed);
 }
 
 /// Closure-keyed top-level resolution over the shared candidate

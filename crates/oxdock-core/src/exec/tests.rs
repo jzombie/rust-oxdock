@@ -1051,9 +1051,12 @@ fn create_exec_state(fs: MockFs) -> ExecState<MockProcessManager> {
         entry_file: None,
         import_stack: Vec::new(),
         executed_alias_targets: std::collections::HashMap::new(),
+        closure_directives: std::collections::HashMap::new(),
+        executed_import_sites: std::collections::HashMap::new(),
         call_alias_frames: Vec::new(),
         scope_alias_frames: Vec::new(),
         scope_harvest_frames: Vec::new(),
+        scope_site_frames: Vec::new(),
         init_scope_depths: Vec::new(),
         func_floors: Vec::new(),
         harvest_map: std::collections::HashMap::new(),
@@ -8633,16 +8636,16 @@ fn closure_bind_void_failure_keeps_single_sigil() {
 
 #[test]
 fn closure_bind_tag_gate_names_stripped_var_once() {
-    // The bind-layer gate itself, minus validation: `bind_unit_binds`
-    // strips sigils before resolving, so the production callback
-    // receives `"a"` and formats `"binding `$a` declares"` exactly
-    // once. A raw `"$a"` here would render `"binding `$$a`"`.
+    // The bind-layer gate itself, minus validation: the binder strips
+    // sigils before resolving, so the production callback receives
+    // `"a"` and formats `"binding `$a` declares"` exactly once. A raw
+    // `"$a"` here would render `"binding `$$a`"`.
     let fs = MockFs::new();
     let state = create_exec_state(fs);
     let targets = std::collections::HashMap::new();
     let exports = std::collections::HashMap::new();
     let err = super::closure::resolve_bind_tag(
-        &state,
+        &state.type_env,
         super::import::ENTRY_UNIT,
         &targets,
         &exports,
@@ -8688,6 +8691,114 @@ fn closure_proves_func_returns_and_reuses_validated_targets() {
     assert!(proofs[0].has_return);
     assert!(!proofs[0].falls_through);
     assert_eq!(proofs[0].sym, graph.func_sigs[&entry][0].sym);
+}
+
+#[test]
+fn closure_binds_disjoint_sibling_harvests_per_scope() {
+    // Disjoint sibling blocks harvesting the same bare name with
+    // distinct shapes: each arm's `BoundBind` carries its own
+    // defining file's shape (unit-wide first-wins would stamp the
+    // wrong tag on the second arm; a merged alias map would fail
+    // the qualified arm as ambiguous).
+    for aliased in [false, true] {
+        let fs = MockFs::new();
+        seed_lib(
+            &fs,
+            "a.oxfile",
+            indoc! {r#"
+                TYPE T = STRING
+                EXPORT [TYPE T]
+            "#},
+        );
+        seed_lib(
+            &fs,
+            "b.oxfile",
+            indoc! {r#"
+                TYPE T = INT
+                EXPORT [TYPE T]
+            "#},
+        );
+        let (import_a, import_b, use_a, use_b) = if !aliased {
+            (
+                "IMPORT [TYPE T FROM \"a.oxfile\"]".to_string(),
+                "IMPORT [TYPE T FROM \"b.oxfile\"]".to_string(),
+                "LET $x: T = \"s\"".to_string(),
+                "LET $y: T = 1".to_string(),
+            )
+        } else {
+            (
+                "IMPORT [\"a.oxfile\" AS L]".to_string(),
+                "IMPORT [\"b.oxfile\" AS L]".to_string(),
+                "LET $x: L::T = \"s\"".to_string(),
+                "LET $y: L::T = 1".to_string(),
+            )
+        };
+        let steps = parse_entry(&format!(
+            "IMPORT [STD]\nLET $flag: BOOL = true\nIF $flag {{\n    {import_a}\n    {use_a}\n}} ELSE {{\n    {import_b}\n    {use_b}\n}}\n"
+        ));
+        let mut state = create_exec_state(fs);
+        let graph =
+            super::closure::compile_closure(&mut state, &steps).expect("sibling scopes bind");
+        let entry = super::closure::UnitId::ENTRY;
+        let binds = &graph.binds[&entry];
+        let tag_of = |name: &str| {
+            binds
+                .iter()
+                .find(|b| b.name == name)
+                .unwrap_or_else(|| panic!("bind {name} present"))
+                .tag
+                .clone()
+        };
+        assert!(
+            super::typing::tags_equal(&tag_of("x"), &TypeTag::String),
+            "then-arm harvest resolves in a.oxfile (aliased: {aliased})"
+        );
+        assert!(
+            super::typing::tags_equal(&tag_of("y"), &TypeTag::Int),
+            "else-arm harvest resolves in b.oxfile (aliased: {aliased})"
+        );
+    }
+}
+
+#[test]
+fn closure_init_called_func_cannot_see_post_call_imports() {
+    // Call-site dominance end to end: `F` runs before the late
+    // import, so its body cannot see the late alias or bare harvest.
+    // Here the failure surfaces in the static walk (checking the
+    // early call's return type re-checks the body before the late
+    // import is recorded). The companion unit test in `type_binder`
+    // pins the binder layer directly, where the dominance-filtered
+    // seed is the gate for bodies checked after their imports.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "late.oxfile",
+        indoc! {r#"
+                TYPE T = STRING
+                EXPORT [TYPE T]
+            "#},
+    );
+    // Positive control: calling after the import binds fine.
+    let steps = parse_entry(
+        "IMPORT [STD]\nIMPORT [\"late.oxfile\" AS L]\nFUNC F(): STRING {\n    LET $x: L::T = \"s\"\n    RETURN $x\n}\nLET $r: STRING = F()\n",
+    );
+    let mut state = create_exec_state(fs.clone());
+    if let Err(err) = super::closure::compile_closure(&mut state, &steps) {
+        panic!("positive control must bind, got: {err:#}");
+    }
+    for (import_line, body_decl) in [
+        ("IMPORT [\"late.oxfile\" AS L]", "LET $x: L::T = \"s\""),
+        ("IMPORT [TYPE T FROM \"late.oxfile\"]", "LET $x: T = \"s\""),
+    ] {
+        let steps = parse_entry(&format!(
+            "IMPORT [STD]\nLET $r: STRING = F()\n{import_line}\nFUNC F(): STRING {{\n    {body_decl}\n    RETURN $x\n}}\n"
+        ));
+        let mut state = create_exec_state(fs.clone());
+        let err = super::closure::compile_closure(&mut state, &steps)
+            .expect_err("post-call import must stay invisible in init-called body");
+        let msg = format!("{err:#}");
+        assert!(msg.contains('T'), "names the late type, got: {msg}");
+    }
 }
 
 #[test]
@@ -11204,9 +11315,12 @@ fn workflow_inline_scripts_pass_static_gate() {
                 entry_file: None,
                 import_stack: Vec::new(),
                 executed_alias_targets: std::collections::HashMap::new(),
+                closure_directives: std::collections::HashMap::new(),
+                executed_import_sites: std::collections::HashMap::new(),
                 call_alias_frames: Vec::new(),
                 scope_alias_frames: Vec::new(),
                 scope_harvest_frames: Vec::new(),
+                scope_site_frames: Vec::new(),
                 init_scope_depths: Vec::new(),
                 func_floors: Vec::new(),
                 harvest_map: std::collections::HashMap::new(),
