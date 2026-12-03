@@ -4121,7 +4121,12 @@ impl<P: ProcessManager> SpelledGate<'_, P> {
         {
             return Ok(());
         }
-        if self.state.alias_target_for_unit(self.unit, base).is_some() {
+        if self
+            .state
+            .type_env
+            .raw_alias_target_for_unit(self.unit, base)
+            .is_some()
+        {
             return Ok(());
         }
         if self.visible().iter().any(|known| known == base) {
