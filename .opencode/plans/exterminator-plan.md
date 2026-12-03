@@ -192,7 +192,26 @@ union narrowing and missing-return detection across untaken arms.
   (`UnitRoot` / `Block` / `FuncBody`, `FUNC` parents to unit root via
   `lower_blocks` + `child_bodies`) and `CallGraph` earliest-call map
   reusing `step_call_names` / `push_entry_call_name` (bare `Call` heads
-  included); `ClosureGraph` carries per-unit `scopes` + `calls`.
+  included, dead guards skipped, transitive fixpoint); `ClosureGraph`
+  carries per-unit `scopes` + `calls`.
+  Dominance landed: `ImportDirective` lowering walks `LoweredStep` DFS
+  with per-leaf `step_idx` (dead guards pruned, `FUNC` bodies excluded
+  from unit-top imports); `SitedDirective` carries
+  `(unit, site, step_idx, is_unit_top)`; `visible_imports_for_func`
+  grants only unit-top pre-call imports to init-called funcs and only
+  unit-top post-init imports to uncalled/exported funcs (braced-block
+  imports never leak into `FUNC` bodies); `ClosureGraph.directives` is
+  per-unit (`HashMap<UnitId, Vec<SitedDirective>>`, `ImportSiteId`
+  indexes its own unit); `collect_top_direct` / `collect_defined_funcs`
+  traverse `child_bodies` for nested `FUNC` definitions and skip dead
+  `Block` guards in lockstep with import lowering.
+  Callee collection is one liveness-gated owner (`step_live`,
+  `record_funcdef_callees` + `collect_step_slice_callees` over `&[Step]`,
+  no throwaway `lower_blocks` clones); dead-guarded body calls never
+  propagate into `CallGraph.earliest`.
+  Known gaps (deferred): imports inside structured arms (`IF` / `FOR` /
+  `WHILE` via `child_bodies`) stay out of `directives`; same-named
+  block-local `FUNC` definitions share one name-keyed entry.
 - [ ] PR 3 — `FuncSymId`, `VarSlotId`, explicit `CoercionOp`. Delete
   string registry cloning and `harvest_map`.
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in

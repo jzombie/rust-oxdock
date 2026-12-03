@@ -110,58 +110,112 @@ impl ImportDirective {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SitedDirective {
+    pub unit: UnitId,
+    pub site: ImportSiteId,
+    pub step_idx: usize,
+    pub is_unit_top: bool,
+    pub directive: ImportDirective,
+}
+
 pub fn lower_imports(
-    steps: &[Step],
+    lowered: &[LoweredStep],
     table: &ModuleTable,
     mut probe_file: impl FnMut(&str) -> bool,
-) -> Vec<ImportDirective> {
+) -> Vec<(ImportDirective, usize, bool)> {
     let mut out = Vec::new();
-    for step in steps {
-        let is_import = matches!(
-            step.kind,
-            StepKind::ImportFile { .. } | StepKind::ImportFuncs { .. }
-        );
-        if !is_import {
-            continue;
-        }
-        let (file_exists, modules_contains) = match &step.kind {
-            StepKind::ImportFile { path, .. } => (probe_file(path), false),
-            StepKind::ImportFuncs { path, .. } => {
-                let exists = probe_file(path);
-                let known = table.modules.contains_key(path);
-                (exists, known)
-            }
-            _ => (false, false),
-        };
-        if let Some(directive) =
-            ImportDirective::lower(&step.kind, step.span(), file_exists, modules_contains)
-        {
-            out.push(directive);
-        }
-    }
+    let mut idx = 0usize;
+    collect_imports(lowered, table, &mut probe_file, &mut idx, false, &mut out);
     out
 }
 
-fn with_sites(
+fn collect_imports(
+    lowered: &[LoweredStep],
+    table: &ModuleTable,
+    probe_file: &mut impl FnMut(&str) -> bool,
+    idx: &mut usize,
+    in_block: bool,
+    out: &mut Vec<(ImportDirective, usize, bool)>,
+) {
+    for node in lowered {
+        match node {
+            LoweredStep::Block { body, guard, .. } => {
+                if guard
+                    .as_ref()
+                    .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                {
+                    continue;
+                }
+                collect_imports(body, table, probe_file, idx, true, out);
+            }
+            LoweredStep::Leaf(step) => {
+                let at = *idx;
+                *idx += 1;
+                if matches!(step.kind, StepKind::FuncDef { .. }) {
+                    continue;
+                }
+                if step
+                    .guard
+                    .as_ref()
+                    .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                {
+                    continue;
+                }
+                let is_import = matches!(
+                    step.kind,
+                    StepKind::ImportFile { .. } | StepKind::ImportFuncs { .. }
+                );
+                if !is_import {
+                    continue;
+                }
+                let (file_exists, modules_contains) = match &step.kind {
+                    StepKind::ImportFile { path, .. } => (probe_file(path), false),
+                    StepKind::ImportFuncs { path, .. } => {
+                        let exists = probe_file(path);
+                        let known = table.modules.contains_key(path);
+                        (exists, known)
+                    }
+                    _ => (false, false),
+                };
+                if let Some(directive) =
+                    ImportDirective::lower(&step.kind, step.span(), file_exists, modules_contains)
+                {
+                    out.push((directive, at, !in_block));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn with_sites(
     unit: UnitId,
-    directives: Vec<ImportDirective>,
-) -> Vec<(UnitId, ImportSiteId, ImportDirective)> {
+    directives: Vec<(ImportDirective, usize, bool)>,
+) -> Vec<SitedDirective> {
     directives
         .into_iter()
         .enumerate()
-        .map(|(idx, d)| (unit, ImportSiteId(idx as u32), d))
+        .map(|(idx, (directive, step_idx, is_unit_top))| SitedDirective {
+            unit,
+            site: ImportSiteId(idx as u32),
+            step_idx,
+            is_unit_top,
+            directive,
+        })
         .collect()
 }
 
-fn assign_host_mods(
-    directives: &[(UnitId, ImportSiteId, ImportDirective)],
-) -> Vec<(String, HostModId)> {
+fn assign_host_mods(directives: &HashMap<UnitId, Vec<SitedDirective>>) -> Vec<(String, HostModId)> {
+    let mut units: Vec<UnitId> = directives.keys().copied().collect();
+    units.sort_by_key(|unit| unit.0);
     let mut hosts: Vec<(String, HostModId)> = Vec::new();
-    for (_, _, d) in directives {
-        if let Some(name) = d.host()
-            && !hosts.iter().any(|(h, _)| h == name)
-        {
-            hosts.push((name.to_string(), HostModId(hosts.len() as u16)));
+    for unit in units {
+        for sited in &directives[&unit] {
+            if let Some(name) = sited.directive.host()
+                && !hosts.iter().any(|(h, _)| h == name)
+            {
+                hosts.push((name.to_string(), HostModId(hosts.len() as u16)));
+            }
         }
     }
     hosts
@@ -229,11 +283,12 @@ pub fn lower_blocks(steps: &[Step]) -> Vec<LoweredStep> {
 pub struct ClosureGraph {
     pub files: Vec<super::import::ClosureFile>,
     pub exports: Vec<String>,
-    pub directives: Vec<(UnitId, ImportSiteId, ImportDirective)>,
+    pub directives: HashMap<UnitId, Vec<SitedDirective>>,
     pub host_mods: Vec<(String, HostModId)>,
     pub blocks: HashMap<UnitId, Vec<LoweredStep>>,
     pub scopes: HashMap<UnitId, super::type_binder::ScopeGraph>,
     pub calls: HashMap<UnitId, super::type_binder::CallGraph>,
+    pub visible: HashMap<UnitId, HashMap<String, std::collections::HashSet<ImportSiteId>>>,
 }
 
 impl ClosureGraph {
@@ -258,23 +313,6 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
     }
     let table = state.module_table.clone();
     let base = super::import::import_base(state);
-    let mut directives = with_sites(
-        UnitId::ENTRY,
-        lower_imports(steps, &table, |path| {
-            super::import::top_level_file_exists(state, &base, &[], path)
-        }),
-    );
-    for (idx, file) in files.iter().enumerate() {
-        let unit = UnitId((idx as u32).saturating_add(1));
-        let dir = file.dir.clone();
-        directives.extend(with_sites(
-            unit,
-            lower_imports(&file.steps, &table, |path| {
-                super::import::top_level_file_exists(state, &dir, std::slice::from_ref(&dir), path)
-            }),
-        ));
-    }
-    let host_mods = assign_host_mods(&directives);
     let mut blocks = HashMap::new();
     blocks.insert(UnitId::ENTRY, lower_blocks(steps));
     for (idx, file) in files.iter().enumerate() {
@@ -283,11 +321,49 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
             lower_blocks(&file.steps),
         );
     }
+    let mut directives: HashMap<UnitId, Vec<SitedDirective>> = HashMap::new();
+    directives.insert(
+        UnitId::ENTRY,
+        with_sites(
+            UnitId::ENTRY,
+            lower_imports(&blocks[&UnitId::ENTRY], &table, |path| {
+                super::import::top_level_file_exists(state, &base, &[], path)
+            }),
+        ),
+    );
+    for (idx, file) in files.iter().enumerate() {
+        let unit = UnitId((idx as u32).saturating_add(1));
+        let dir = file.dir.clone();
+        directives.insert(
+            unit,
+            with_sites(
+                unit,
+                lower_imports(&blocks[&unit], &table, |path| {
+                    super::import::top_level_file_exists(
+                        state,
+                        &dir,
+                        std::slice::from_ref(&dir),
+                        path,
+                    )
+                }),
+            ),
+        );
+    }
+    let host_mods = assign_host_mods(&directives);
     let mut scopes = HashMap::new();
     let mut calls = HashMap::new();
     for (unit, lowered) in &blocks {
         scopes.insert(*unit, super::type_binder::build_scope_graph(*unit, lowered));
         calls.insert(*unit, super::type_binder::build_call_graph(lowered));
+    }
+    let mut visible = HashMap::new();
+    for (unit, lowered) in &blocks {
+        let unit_calls = calls.get(unit).cloned().unwrap_or_default();
+        let unit_directives = directives.get(unit).cloned().unwrap_or_default();
+        visible.insert(
+            *unit,
+            super::type_binder::build_visible_imports(lowered, &unit_calls, &unit_directives),
+        );
     }
     Ok(ClosureGraph {
         files,
@@ -297,6 +373,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         blocks,
         scopes,
         calls,
+        visible,
     })
 }
 
@@ -662,11 +739,17 @@ mod tests {
                 0,
             ),
         ];
-        let directives = with_sites(UnitId::ENTRY, lower_imports(&steps, &table, |_| false));
-        assert_eq!(directives.len(), 2);
-        assert_eq!(directives[0].1, ImportSiteId(0));
-        assert_eq!(directives[1].1, ImportSiteId(1));
-        let hosts = assign_host_mods(&directives);
+        let lowered = lower_blocks(&steps);
+        let sited = with_sites(UnitId::ENTRY, lower_imports(&lowered, &table, |_| false));
+        assert_eq!(sited.len(), 2);
+        assert_eq!(sited[0].site, ImportSiteId(0));
+        assert_eq!(sited[1].site, ImportSiteId(1));
+        assert_eq!(sited[0].step_idx, 0);
+        assert_eq!(sited[1].step_idx, 1);
+        assert!(sited[0].is_unit_top && sited[1].is_unit_top);
+        let mut per_unit = HashMap::new();
+        per_unit.insert(UnitId::ENTRY, sited);
+        let hosts = assign_host_mods(&per_unit);
         assert_eq!(hosts.len(), 1);
         assert_eq!(hosts[0], ("STD".to_string(), HostModId(0)));
     }
