@@ -225,13 +225,15 @@ pub fn lower_blocks(steps: &[Step]) -> Vec<LoweredStep> {
     stack.pop().unwrap_or_default()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ClosureGraph {
     pub files: Vec<super::import::ClosureFile>,
     pub exports: Vec<String>,
     pub directives: Vec<(UnitId, ImportSiteId, ImportDirective)>,
     pub host_mods: Vec<(String, HostModId)>,
     pub blocks: HashMap<UnitId, Vec<LoweredStep>>,
+    pub scopes: HashMap<UnitId, super::type_binder::ScopeGraph>,
+    pub calls: HashMap<UnitId, super::type_binder::CallGraph>,
 }
 
 impl ClosureGraph {
@@ -281,12 +283,20 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
             lower_blocks(&file.steps),
         );
     }
+    let mut scopes = HashMap::new();
+    let mut calls = HashMap::new();
+    for (unit, lowered) in &blocks {
+        scopes.insert(*unit, super::type_binder::build_scope_graph(*unit, lowered));
+        calls.insert(*unit, super::type_binder::build_call_graph(lowered));
+    }
     Ok(ClosureGraph {
         files,
         exports,
         directives,
         host_mods,
         blocks,
+        scopes,
+        calls,
     })
 }
 

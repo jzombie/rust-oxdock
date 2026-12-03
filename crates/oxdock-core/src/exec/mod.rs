@@ -19,6 +19,7 @@ mod static_check;
 mod steps;
 #[cfg(test)]
 mod tests;
+pub(crate) mod type_binder;
 mod typing;
 
 pub use self::remote::{

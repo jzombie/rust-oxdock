@@ -2285,7 +2285,7 @@ fn unit_imports(
 /// whose bodies run at call time, not at their step). Single owner
 /// for the entry call graph behind earliest-call seeding: a new call
 /// position arrives here, not in a second walker.
-fn step_call_names(kind: &StepKind, enter_funcdefs: bool, out: &mut Vec<String>) {
+pub(crate) fn step_call_names(kind: &StepKind, enter_funcdefs: bool, out: &mut Vec<String>) {
     if !enter_funcdefs && matches!(kind, StepKind::FuncDef { .. }) {
         return;
     }
@@ -2368,7 +2368,7 @@ fn expr_call_names(expr: &Expr, enter_funcdefs: bool, out: &mut Vec<String>) {
 
 /// One call spelling snapped to entry-namespace names: bare heads and
 /// `SCRIPT::` heads; file aliases and hosts belong to other units.
-fn push_entry_call_name(name: &str, out: &mut Vec<String>) {
+pub(crate) fn push_entry_call_name(name: &str, out: &mut Vec<String>) {
     if let Some((module, base)) = split_qualified(name) {
         if module == oxdock_parser::SCRIPT_MODULE_NAME {
             out.push(base.to_string());

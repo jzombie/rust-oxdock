@@ -188,6 +188,11 @@ union narrowing and missing-return detection across untaken arms.
 - [ ] PR 2 — `ScopeGraph` + compile-time `TypeTag` lowering + dominance
   rule + return proof. Replace `CleanResolver` + `FrozenLookup` +
   alias/harvest maps with `ScopeGraph` + `BitSet<ImportSiteId>`.
+  Foundation landed: `type_binder.rs` with `ScopeId` / `ScopeGraph`
+  (`UnitRoot` / `Block` / `FuncBody`, `FUNC` parents to unit root via
+  `lower_blocks` + `child_bodies`) and `CallGraph` earliest-call map
+  reusing `step_call_names` / `push_entry_call_name` (bare `Call` heads
+  included); `ClosureGraph` carries per-unit `scopes` + `calls`.
 - [ ] PR 3 — `FuncSymId`, `VarSlotId`, explicit `CoercionOp`. Delete
   string registry cloning and `harvest_map`.
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
