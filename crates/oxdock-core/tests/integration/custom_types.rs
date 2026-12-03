@@ -973,6 +973,129 @@ fn host_record_schema_resolves_qualified_and_bare() {
     }
 }
 
+/// Block-local and nested `FUNC` signatures stay validation-gated:
+/// closure signature binding covers unit-top `FUNC`s only, so a
+/// `FUNC` declared inside an `IF` block or an outer `FUNC` body
+/// resolves its parameter and return types through the same unit-top
+/// tables the collection uses. A block- or function-local `IMPORT`
+/// is invisible to those signatures: each shape fails closed with
+/// the validation `unknown type` error, and none may surface
+/// `dsl.eval.closure_missing` from signature binding. A unit-top
+/// signature over a unit-top import keeps passing as the control.
+#[test]
+fn nested_and_block_local_func_sigs_stay_validation_gated() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE PUBLIC_T = MAP<y: STRING>
+            TYPE BAR = MAP<y: STRING>
+            FUNC MK($y: STRING): MAP<y: STRING> {
+                RETURN {y: $y}
+            }
+            EXPORT [TYPE PUBLIC_T, TYPE BAR, FUNC MK]
+        "#},
+    );
+    // Control: unit-top signature over a unit-top import binds and runs.
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxfile" AS L]
+                FUNC F($x: L::PUBLIC_T): L::PUBLIC_T {
+                    RETURN $x
+                }
+                LET $v: L::PUBLIC_T = F({y: "a"})
+                WRITE out.txt "{{ $v.y }}"
+            "#},
+        )
+        .expect("unit-top signature over unit-top import runs");
+    assert_eq!(read_trimmed(&root.join("out.txt").unwrap()), "a");
+    // (a) `IF`-nested signature over a block-local file alias.
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IF true {
+                    IMPORT ["lib.oxfile" AS L]
+                    FUNC F($x: L::PUBLIC_T): L::PUBLIC_T {
+                        RETURN $x
+                    }
+                }
+            "#},
+        )
+        .expect_err("block-local alias must fail the nested signature");
+    assert!(
+        diagnostic_chain_contains(&err, "unknown type"),
+        "nested signature fails closed naming the type: {err}"
+    );
+    assert!(
+        !diagnostic_chain_contains(&err, "closure_missing"),
+        "signature binding must not claim a missing scope: {err}"
+    );
+    // (b) function-nested signature over a function-local host import.
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![MakeTag::registration(), ReadTag::registration()],
+        types: vec![Tag::descriptor()],
+        record_schemas: vec![],
+        states: vec![],
+    });
+    let err = engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                FUNC OUTER(): STRING {
+                    IMPORT [TEST]
+                    FUNC INNER($t: TEST::TAG): STRING {
+                        RETURN READ_TAG($t)
+                    }
+                    RETURN INNER(MAKE_TAG())
+                }
+                LET $v: STRING = OUTER()
+                WRITE out2.txt "{{ $v }}"
+            "#},
+        )
+        .expect_err("function-local import must fail the nested signature");
+    assert!(
+        diagnostic_chain_contains(&err, "unknown type"),
+        "nested signature fails closed naming the type: {err}"
+    );
+    assert!(
+        !diagnostic_chain_contains(&err, "closure_missing"),
+        "signature binding must not claim a missing scope: {err}"
+    );
+    // (c) `IF`-nested signature over a block-local `TYPE` harvest.
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IF true {
+                    IMPORT [TYPE BAR FROM "lib.oxfile"]
+                    FUNC F($x: BAR): BAR {
+                        RETURN $x
+                    }
+                }
+            "#},
+        )
+        .expect_err("block-local harvest must fail the nested signature");
+    assert!(
+        diagnostic_chain_contains(&err, "unknown type"),
+        "nested signature fails closed naming the type: {err}"
+    );
+    assert!(
+        !diagnostic_chain_contains(&err, "closure_missing"),
+        "signature binding must not claim a missing scope: {err}"
+    );
+}
+
 /// Two host modules sharing one bare schema name stay isolated:
 /// each qualified spelling keeps its own shape when imported, bare
 /// resolves with exactly one importer and fails ambiguous with two.

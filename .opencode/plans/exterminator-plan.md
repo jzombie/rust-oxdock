@@ -206,9 +206,24 @@ union narrowing and missing-return detection across untaken arms.
   traverse `child_bodies` for nested `FUNC` definitions and skip dead
   `Block` guards in lockstep with import lowering.
   Callee collection is one liveness-gated owner (`step_live`,
-  `record_funcdef_callees` + `collect_step_slice_callees` over `&[Step]`,
+  `record_funcdef_callees` + `collect_body_calls` /
+  `collect_nested_funcdefs` over `&[Step]`,
   no throwaway `lower_blocks` clones); dead-guarded body calls never
   propagate into `CallGraph.earliest`.
+  Slots landed: `SlotId` / `SlotTable` on `ScopeGraph`, assigned during
+  the scope walk (`LET` / `CONST` / `READLINE` / `PROMPT` in the
+  enclosing scope, `FUNC` params in the func scope, `FOR` vars in the
+  body scope, dead leaves declare nothing, names sigil-stripped).
+  Signatures landed: `FuncSymId` / `BoundFuncSig` bound per unit-top
+  `FUNC` in `ClosureGraph.func_sigs`, resolved through the same
+  closure-derived `unit_imports` targets + file type exports the
+  static collection uses (never runtime-executed imports); return
+  tags pass the same `check_return_tag` gate. Nested and block-local
+  `FUNC`s skip binding (walk-time effective resolution owns them);
+  `ScopeKind::FuncBody` keys `(name, line, col)` with exact lookup
+  (no root fallback); units iterate sorted with borrowed scopes and
+  targets; `custom_types` pins the unit-top control plus all three
+  nested shapes end to end.
   Known gaps (deferred): imports inside structured arms (`IF` / `FOR` /
   `WHILE` via `child_bodies`) stay out of `directives`; same-named
   block-local `FUNC` definitions share one name-keyed entry.

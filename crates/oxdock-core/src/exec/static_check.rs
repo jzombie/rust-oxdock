@@ -2172,7 +2172,7 @@ fn file_env_union(steps: &[Step]) -> HashSet<String> {
 /// unit; file units pass `None`. Single owner for the closure's
 /// per-unit import view; dead steps register nowhere. The target
 /// map's key set is the alias set: no parallel `HashSet` is kept.
-fn unit_imports(
+pub(crate) fn unit_imports(
     steps: &[Step],
     dir: &GuardedPath,
     files: &[ClosureFile],

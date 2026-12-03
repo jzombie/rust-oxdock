@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
+use oxdock_diagnostics::DiagnosticResult;
+use oxdock_parser::{StepKind, TypeTag};
+
 use super::closure::{LoweredStep, SitedDirective, UnitId};
-use oxdock_parser::StepKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScopeId(pub u32);
@@ -10,7 +12,26 @@ pub struct ScopeId(pub u32);
 pub enum ScopeKind {
     UnitRoot,
     Block,
-    FuncBody { name: String },
+    FuncBody {
+        name: String,
+        line: usize,
+        col: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SlotId(pub u32);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotBinding {
+    pub name: String,
+    pub scope: ScopeId,
+    pub is_const: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SlotTable {
+    pub slots: Vec<SlotBinding>,
 }
 
 #[derive(Debug, Clone)]
@@ -18,6 +39,7 @@ pub struct ScopeNode {
     pub unit: UnitId,
     pub parent: Option<ScopeId>,
     pub kind: ScopeKind,
+    pub slots: Vec<SlotId>,
 }
 
 #[derive(Debug, Clone)]
@@ -25,6 +47,7 @@ pub struct ScopeGraph {
     pub unit: UnitId,
     pub scopes: Vec<ScopeNode>,
     pub root: ScopeId,
+    pub slots: SlotTable,
 }
 
 impl ScopeGraph {
@@ -44,14 +67,37 @@ fn push_scope(
     kind: ScopeKind,
 ) -> ScopeId {
     let id = ScopeId(graph.scopes.len() as u32);
-    graph.scopes.push(ScopeNode { unit, parent, kind });
+    graph.scopes.push(ScopeNode {
+        unit,
+        parent,
+        kind,
+        slots: Vec::new(),
+    });
     id
+}
+
+fn declare(graph: &mut ScopeGraph, scope: ScopeId, name: String, is_const: bool) {
+    let id = SlotId(graph.slots.slots.len() as u32);
+    graph.slots.slots.push(SlotBinding {
+        name: oxdock_parser::strip_sigil(&name).to_string(),
+        scope,
+        is_const,
+    });
+    if let Some(node) = graph.scopes.get_mut(scope.0 as usize) {
+        node.slots.push(id);
+    }
 }
 
 fn walk_lowered(graph: &mut ScopeGraph, root: ScopeId, lowered: &[LoweredStep], current: ScopeId) {
     for node in lowered {
         match node {
-            LoweredStep::Block { body, .. } => {
+            LoweredStep::Block { body, guard, .. } => {
+                if guard
+                    .as_ref()
+                    .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                {
+                    continue;
+                }
                 let child = push_scope(graph, graph.unit, Some(current), ScopeKind::Block);
                 walk_lowered(graph, root, body, child);
             }
@@ -61,16 +107,53 @@ fn walk_lowered(graph: &mut ScopeGraph, root: ScopeId, lowered: &[LoweredStep], 
 }
 
 fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, current: ScopeId) {
-    if let StepKind::FuncDef { name, body, .. } = &step.kind {
+    if !step_live(step) {
+        return;
+    }
+    if let StepKind::FuncDef {
+        name, params, body, ..
+    } = &step.kind
+    {
         let func_scope = push_scope(
             graph,
             graph.unit,
             Some(root),
-            ScopeKind::FuncBody { name: name.clone() },
+            ScopeKind::FuncBody {
+                name: name.clone(),
+                line: step.line,
+                col: step.col,
+            },
         );
+        for (param, _, _) in params {
+            declare(graph, func_scope, param.clone(), false);
+        }
         let lowered_body = super::closure::lower_blocks(body);
         walk_lowered(graph, root, &lowered_body, func_scope);
         return;
+    }
+    if let StepKind::For { key_var, var, .. } = &step.kind {
+        for child_body in super::import::child_bodies(&step.kind) {
+            if child_body.is_empty() {
+                continue;
+            }
+            let child = push_scope(graph, graph.unit, Some(current), ScopeKind::Block);
+            if let Some(key) = key_var {
+                declare(graph, child, key.clone(), false);
+            }
+            declare(graph, child, var.clone(), false);
+            let lowered_body = super::closure::lower_blocks(child_body);
+            walk_lowered(graph, root, &lowered_body, child);
+        }
+        return;
+    }
+    match &step.kind {
+        StepKind::Bind { var, is_const, .. } => {
+            declare(graph, current, var.clone(), *is_const);
+        }
+        StepKind::ReadLine { var } | StepKind::Prompt { var, .. } => {
+            declare(graph, current, var.clone(), false);
+        }
+        _ => {}
     }
     for child_body in super::import::child_bodies(&step.kind) {
         if child_body.is_empty() {
@@ -87,11 +170,97 @@ pub fn build_scope_graph(unit: UnitId, lowered: &[LoweredStep]) -> ScopeGraph {
         unit,
         scopes: Vec::new(),
         root: ScopeId(0),
+        slots: SlotTable::default(),
     };
     let root = push_scope(&mut graph, unit, None, ScopeKind::UnitRoot);
     graph.root = root;
     walk_lowered(&mut graph, root, lowered, root);
     graph
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FuncSymId(pub u32);
+
+#[derive(Debug, Clone)]
+pub struct BoundFuncSig {
+    pub sym: FuncSymId,
+    pub name: String,
+    pub params: Vec<(String, TypeTag, bool)>,
+    pub return_tag: TypeTag,
+    pub scope: ScopeId,
+    pub is_async: bool,
+}
+
+pub fn func_scope_id(scopes: &ScopeGraph, name: &str, line: usize, col: usize) -> Option<ScopeId> {
+    scopes
+        .scopes
+        .iter()
+        .position(
+            |node| matches!(&node.kind, ScopeKind::FuncBody { name: candidate, line: l, col: c } if candidate == name && *l == line && *c == col),
+        )
+        .map(|idx| ScopeId(idx as u32))
+}
+
+pub fn bind_unit_func_sigs(
+    lowered: &[LoweredStep],
+    scopes: &ScopeGraph,
+    resolve_params: &mut impl FnMut(
+        &str,
+        &[(String, String, bool)],
+    ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>>,
+    resolve_return: &mut impl FnMut(&str, &str) -> DiagnosticResult<TypeTag>,
+) -> DiagnosticResult<Vec<BoundFuncSig>> {
+    let mut out = Vec::new();
+    collect_sigs_top(lowered, scopes, resolve_params, resolve_return, &mut out)?;
+    Ok(out)
+}
+
+fn collect_sigs_top(
+    lowered: &[LoweredStep],
+    scopes: &ScopeGraph,
+    resolve_params: &mut impl FnMut(
+        &str,
+        &[(String, String, bool)],
+    ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>>,
+    resolve_return: &mut impl FnMut(&str, &str) -> DiagnosticResult<TypeTag>,
+    out: &mut Vec<BoundFuncSig>,
+) -> DiagnosticResult<()> {
+    for node in lowered {
+        let LoweredStep::Leaf(step) = node else {
+            continue;
+        };
+        if !step_live(step) {
+            continue;
+        }
+        let StepKind::FuncDef {
+            name,
+            params,
+            return_type,
+            is_async,
+            ..
+        } = &step.kind
+        else {
+            continue;
+        };
+        let params = resolve_params(name, params)?;
+        let return_tag = resolve_return(name, return_type)?;
+        let Some(scope) = func_scope_id(scopes, name, step.line, step.col) else {
+            return Err(oxdock_diagnostics::Diagnostic::new(
+                "dsl.eval.closure_missing",
+                format!("unit has no scope for function `{name}`"),
+                oxdock_diagnostics::Diagnostic::make_fields(&[("function", name)]),
+            ));
+        };
+        out.push(BoundFuncSig {
+            sym: FuncSymId(out.len() as u32),
+            name: name.clone(),
+            params,
+            return_tag,
+            scope,
+            is_async: *is_async,
+        });
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -359,6 +528,96 @@ mod tests {
         assert_eq!(graph.parent(ScopeId(1)), Some(graph.root));
     }
 
+    fn bind(var: &str, is_const: bool) -> LoweredStep {
+        leaf(StepKind::Bind {
+            var: var.to_string(),
+            decl_type: "STRING".to_string(),
+            is_const,
+            rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Var {
+                name: "$other".to_string(),
+            }),
+        })
+    }
+
+    #[test]
+    fn slots_cover_let_params_and_loop_vars() {
+        let lowered = vec![
+            bind("$a", true),
+            leaf(StepKind::FuncDef {
+                name: "F".to_string(),
+                params: vec![("$p".to_string(), "STRING".to_string(), false)],
+                return_type: "VOID".to_string(),
+                is_async: false,
+                body: vec![oxdock_parser::Step {
+                    guard: None,
+                    kind: StepKind::Bind {
+                        var: "$b".to_string(),
+                        decl_type: "STRING".to_string(),
+                        is_const: false,
+                        rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Var {
+                            name: "$p".to_string(),
+                        }),
+                    },
+                    scope_enter: 0,
+                    scope_exit: 0,
+                    line: 0,
+                    col: 0,
+                }],
+                docs: None,
+            }),
+            leaf(StepKind::For {
+                key_var: None,
+                key_type: None,
+                var: "$x".to_string(),
+                var_type: "STRING".to_string(),
+                in_expr: oxdock_parser::Expr::Var {
+                    name: "$items".to_string(),
+                },
+                body: vec![oxdock_parser::Step {
+                    guard: None,
+                    kind: StepKind::Break,
+                    scope_enter: 0,
+                    scope_exit: 0,
+                    line: 0,
+                    col: 0,
+                }],
+            }),
+        ];
+        let graph = build_scope_graph(UnitId::ENTRY, &lowered);
+        let names: Vec<&str> = graph
+            .slots
+            .slots
+            .iter()
+            .map(|slot| slot.name.as_str())
+            .collect();
+        assert_eq!(names, ["a", "p", "b", "x"]);
+        assert!(graph.slots.slots[0].is_const);
+        assert!(!graph.slots.slots[1].is_const);
+        assert_eq!(graph.scopes.len(), 3);
+        assert_eq!(graph.scopes[0].slots, vec![SlotId(0)]);
+        assert_eq!(graph.scopes[1].slots, vec![SlotId(1), SlotId(2)]);
+        assert_eq!(graph.scopes[2].slots, vec![SlotId(3)]);
+        assert_eq!(graph.slots.slots[3].scope, ScopeId(2));
+    }
+
+    #[test]
+    fn dead_guarded_bind_declares_no_slot() {
+        let lowered = vec![guarded_leaf(
+            StepKind::Bind {
+                var: "$a".to_string(),
+                decl_type: "STRING".to_string(),
+                is_const: false,
+                rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Var {
+                    name: "$other".to_string(),
+                }),
+            },
+            dead_guard(),
+        )];
+        let graph = build_scope_graph(UnitId::ENTRY, &lowered);
+        assert!(graph.slots.slots.is_empty());
+        assert_eq!(graph.scopes.len(), 1);
+    }
+
     #[test]
     fn earliest_call_skips_funcdef_bodies() {
         let call = leaf(StepKind::Call {
@@ -472,6 +731,211 @@ mod tests {
         let graph = build_call_graph(&[top, outer]);
         assert_eq!(graph.earliest.get("OUTER"), Some(&0));
         assert!(!graph.earliest.contains_key("WIN_HELPER"));
+    }
+
+    fn funcdef(
+        name: &str,
+        params: Vec<(String, String, bool)>,
+        body: Vec<oxdock_parser::Step>,
+    ) -> LoweredStep {
+        leaf(StepKind::FuncDef {
+            name: name.to_string(),
+            params,
+            return_type: "STRING".to_string(),
+            is_async: false,
+            body,
+            docs: None,
+        })
+    }
+
+    fn stub_params(
+        _name: &str,
+        params: &[(String, String, bool)],
+    ) -> oxdock_diagnostics::DiagnosticResult<Vec<(String, TypeTag, bool)>> {
+        Ok(params
+            .iter()
+            .map(|(name, _, optional)| {
+                (
+                    oxdock_parser::strip_sigil(name).to_string(),
+                    TypeTag::String,
+                    *optional,
+                )
+            })
+            .collect())
+    }
+
+    fn stub_return(_name: &str, _spelling: &str) -> oxdock_diagnostics::DiagnosticResult<TypeTag> {
+        Ok(TypeTag::String)
+    }
+
+    #[test]
+    fn func_sigs_bind_params_return_and_scope() {
+        let lowered = vec![
+            funcdef(
+                "F",
+                vec![("$p".to_string(), "STRING".to_string(), false)],
+                Vec::new(),
+            ),
+            funcdef("G", Vec::new(), Vec::new()),
+        ];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let sigs = bind_unit_func_sigs(&lowered, &scopes, &mut stub_params, &mut stub_return)
+            .expect("stubs resolve");
+        assert_eq!(sigs.len(), 2);
+        assert_eq!(sigs[0].sym, FuncSymId(0));
+        assert_eq!(sigs[1].sym, FuncSymId(1));
+        assert_eq!(sigs[0].params.len(), 1);
+        assert_eq!(sigs[0].params[0].0, "p");
+        assert!(super::super::typing::tags_equal(
+            &sigs[0].return_tag,
+            &TypeTag::String
+        ));
+        assert_eq!(
+            sigs[0].scope,
+            func_scope_id(&scopes, "F", 0, 0).expect("func scope")
+        );
+        assert_eq!(
+            sigs[1].scope,
+            func_scope_id(&scopes, "G", 0, 0).expect("func scope")
+        );
+        assert_ne!(sigs[0].scope, sigs[1].scope);
+    }
+
+    #[test]
+    fn func_sigs_skip_dead_nested_and_block_local() {
+        let lowered = vec![
+            LoweredStep::Leaf(Box::new(oxdock_parser::Step {
+                guard: Some(dead_guard()),
+                kind: StepKind::FuncDef {
+                    name: "DEAD".to_string(),
+                    params: Vec::new(),
+                    return_type: "STRING".to_string(),
+                    is_async: false,
+                    body: Vec::new(),
+                    docs: None,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 0,
+                col: 0,
+            })),
+            leaf(StepKind::If {
+                cond: Box::new(oxdock_parser::Expr::Var {
+                    name: "$flag".to_string(),
+                }),
+                then_body: vec![oxdock_parser::Step {
+                    guard: None,
+                    kind: StepKind::FuncDef {
+                        name: "NESTED".to_string(),
+                        params: Vec::new(),
+                        return_type: "STRING".to_string(),
+                        is_async: false,
+                        body: Vec::new(),
+                        docs: None,
+                    },
+                    scope_enter: 0,
+                    scope_exit: 0,
+                    line: 0,
+                    col: 0,
+                }],
+                else_ifs: Vec::new(),
+                else_body: None,
+            }),
+            LoweredStep::Block {
+                guard: None,
+                body: vec![funcdef("BLOCKED", Vec::new(), Vec::new())],
+                line: 0,
+                col: 0,
+            },
+        ];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let sigs = bind_unit_func_sigs(&lowered, &scopes, &mut stub_params, &mut stub_return)
+            .expect("stubs resolve");
+        assert!(sigs.is_empty());
+    }
+
+    #[test]
+    fn dead_func_body_declares_no_scopes_or_slots() {
+        let inner = oxdock_parser::Step {
+            guard: None,
+            kind: StepKind::Bind {
+                var: "$inner".to_string(),
+                decl_type: "STRING".to_string(),
+                is_const: false,
+                rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Var {
+                    name: "$other".to_string(),
+                }),
+            },
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 0,
+            col: 0,
+        };
+        let lowered = vec![LoweredStep::Leaf(Box::new(oxdock_parser::Step {
+            guard: Some(dead_guard()),
+            kind: StepKind::FuncDef {
+                name: "DEAD".to_string(),
+                params: vec![("$p".to_string(), "STRING".to_string(), false)],
+                return_type: "STRING".to_string(),
+                is_async: false,
+                body: vec![inner],
+                docs: None,
+            },
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 0,
+            col: 0,
+        }))];
+        let graph = build_scope_graph(UnitId::ENTRY, &lowered);
+        assert_eq!(graph.scopes.len(), 1);
+        assert!(graph.slots.slots.is_empty());
+    }
+
+    #[test]
+    fn sibling_same_name_funcs_bind_distinct_scopes() {
+        fn funcdef_at(name: &str, line: usize, col: usize) -> LoweredStep {
+            LoweredStep::Leaf(Box::new(oxdock_parser::Step {
+                guard: None,
+                kind: StepKind::FuncDef {
+                    name: name.to_string(),
+                    params: Vec::new(),
+                    return_type: "STRING".to_string(),
+                    is_async: false,
+                    body: Vec::new(),
+                    docs: None,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line,
+                col,
+            }))
+        }
+        let lowered = vec![funcdef_at("F", 1, 1), funcdef_at("F", 2, 5)];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let first = func_scope_id(&scopes, "F", 1, 1).expect("first scope");
+        let second = func_scope_id(&scopes, "F", 2, 5).expect("second scope");
+        assert_ne!(first, second);
+        let sigs = bind_unit_func_sigs(&lowered, &scopes, &mut stub_params, &mut stub_return)
+            .expect("stubs resolve");
+        assert_eq!(sigs.len(), 2);
+        assert_eq!(sigs[0].scope, first);
+        assert_eq!(sigs[1].scope, second);
+    }
+
+    #[test]
+    fn func_sigs_propagate_resolver_errors() {
+        let lowered = vec![funcdef("F", Vec::new(), Vec::new())];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let mut failing = |_name: &str, _spelling: &str| {
+            stub_return("unreachable", "unreachable").and_then(|_| {
+                Err(oxdock_diagnostics::Diagnostic::new(
+                    "dsl.test.failing",
+                    "failing".to_string(),
+                    oxdock_diagnostics::Diagnostic::make_fields(&[]),
+                ))
+            })
+        };
+        assert!(bind_unit_func_sigs(&lowered, &scopes, &mut stub_params, &mut failing).is_err());
     }
 
     #[test]

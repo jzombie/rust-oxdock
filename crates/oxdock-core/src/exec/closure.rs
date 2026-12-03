@@ -289,6 +289,7 @@ pub struct ClosureGraph {
     pub scopes: HashMap<UnitId, super::type_binder::ScopeGraph>,
     pub calls: HashMap<UnitId, super::type_binder::CallGraph>,
     pub visible: HashMap<UnitId, HashMap<String, std::collections::HashSet<ImportSiteId>>>,
+    pub func_sigs: HashMap<UnitId, Vec<super::type_binder::BoundFuncSig>>,
 }
 
 impl ClosureGraph {
@@ -365,6 +366,83 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
             super::type_binder::build_visible_imports(lowered, &unit_calls, &unit_directives),
         );
     }
+    let mut func_sigs = HashMap::new();
+    let entry_base = super::import::import_base(state);
+    let entry_parent = state.entry_file.as_ref().and_then(|entry| entry.parent());
+    let mut targets_all: HashMap<String, super::native::AliasTargets> = HashMap::new();
+    {
+        let mut entry_targets = HashMap::new();
+        super::static_check::unit_imports(
+            steps,
+            &entry_base,
+            &files,
+            entry_parent.as_ref(),
+            &mut entry_targets,
+            &table,
+        );
+        targets_all.insert(super::import::ENTRY_UNIT.to_string(), entry_targets);
+        for file in &files {
+            let mut targets = HashMap::new();
+            super::static_check::unit_imports(
+                &file.steps,
+                &file.dir,
+                &files,
+                None,
+                &mut targets,
+                &table,
+            );
+            targets_all.insert(file.key.clone(), targets);
+        }
+    }
+    let type_exports: HashMap<String, Vec<String>> = files
+        .iter()
+        .map(|file| (file.key.clone(), file.exports.types.clone()))
+        .collect();
+    let mut ordered: Vec<UnitId> = blocks.keys().copied().collect();
+    ordered.sort_by_key(|unit| unit.0);
+    for unit in ordered {
+        let lowered = &blocks[&unit];
+        let key: &str = if unit == UnitId::ENTRY {
+            super::import::ENTRY_UNIT
+        } else {
+            files
+                .get(unit.0 as usize - 1)
+                .map(|file| file.key.as_str())
+                .unwrap_or(super::import::ENTRY_UNIT)
+        };
+        let unit_scopes = &scopes[&unit];
+        let empty_targets: super::native::AliasTargets = HashMap::new();
+        let targets = targets_all.get(key).unwrap_or(&empty_targets);
+        func_sigs.insert(
+            unit,
+            super::type_binder::bind_unit_func_sigs(
+                lowered,
+                unit_scopes,
+                &mut |name, params| {
+                    super::native::resolve_script_params_with_targets_visible(
+                        state,
+                        key,
+                        targets,
+                        &type_exports,
+                        name,
+                        params,
+                        None,
+                    )
+                },
+                &mut |name, spelling| {
+                    state
+                        .resolve_tag_with_targets(key, targets, &type_exports, spelling)
+                        .map_err(|err| super::diagnostics::check_func_tag(name, err))
+                        .and_then(|tag| {
+                            state
+                                .check_return_tag(&format!("function `{name}` returns"), &tag)
+                                .map_err(|err| super::diagnostics::check_func_tag(name, err))?;
+                            Ok(tag)
+                        })
+                },
+            )?,
+        );
+    }
     Ok(ClosureGraph {
         files,
         exports,
@@ -374,6 +452,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         scopes,
         calls,
         visible,
+        func_sigs,
     })
 }
 
