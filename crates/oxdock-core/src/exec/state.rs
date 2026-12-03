@@ -223,13 +223,16 @@ pub struct ExecState<P: ProcessManager> {
     /// unit tagging, same `pop_scope` reaping and `fork` flattening)
     /// but carrying only site bits for `ScopeGraph` filtering.
     pub(super) scope_site_frames: Vec<ScopeSiteFrame>,
-    /// Compile-once import directives per unit key (`"entry"` for the
-    /// entry script, file keys for modules): the same `SitedDirective`
-    /// list the `ClosureGraph` visibility sets derive from.
-    /// `TYPES()` / `TYPE_DESCRIBE()` filter these through an
-    /// `ImportSiteSet` of executed imports, so introspection reads the
-    /// `ScopeGraph` view instead of mutating alias/harvest maps.
-    pub(super) closure_directives: HashMap<String, Vec<super::closure::SitedDirective>>,
+    /// Compile-once bound program per unit key (`"entry"` for the
+    /// entry script, file keys for modules): directives for
+    /// `ScopeGraph` filtering plus bound declarations, signatures,
+    /// return proofs, and scope graphs retained from `ClosureGraph`
+    /// instead of dropped, so runtime reads bound tags without
+    /// re-parsing. One struct (never parallel maps) so retention
+    /// cannot drift between introspection and execution.
+    /// Immutable after `compile_closure`: shared via `Arc` so
+    /// `fork()` clones cheaply.
+    pub(super) closure: Arc<RetainedClosure>,
     /// Block-scoped import frames, innermost last: one entry per
     /// live lexical scope that executed an `IMPORT`, tagged with the
     /// scope-stack depth at creation and the importing unit. Reads
@@ -318,6 +321,89 @@ pub struct ExecState<P: ProcessManager> {
     /// in [`ExecIo`] when staged.
     pub(super) push_manifest: Vec<(String, String)>,
     pub(super) _marker: PhantomData<P>,
+}
+
+/// Compile-once bound program retained per unit key for runtime
+/// reads: directives plus bound declarations, signatures, return
+/// proofs, and scope graphs. Single owner for retention so `fork`,
+/// init, and `compile_closure` cannot drift between parallel maps.
+#[derive(Clone, Default)]
+pub(super) struct RetainedClosure {
+    pub(super) directives: HashMap<String, Vec<super::closure::SitedDirective>>,
+    pub(super) scopes: HashMap<String, super::type_binder::ScopeGraph>,
+    pub(super) binds: HashMap<String, Vec<super::type_binder::BoundBind>>,
+    pub(super) func_sigs: HashMap<String, Vec<super::type_binder::BoundFuncSig>>,
+    pub(super) return_proofs: HashMap<String, Vec<super::type_binder::FuncReturnProof>>,
+}
+
+impl RetainedClosure {
+    /// Unit-top cache gate: every unit-top directive must be
+    /// unconditional and executed with the same target. Skipped
+    /// `[env:...]` imports, runtime guard narrowing, and pre-import
+    /// definitions all miss, so callers fall back to runtime
+    /// resolution and fail closed there.
+    pub(super) fn unit_top_cache_ready(
+        &self,
+        unit: &str,
+        executed_sites: &HashMap<String, super::closure::ImportSiteSet>,
+    ) -> bool {
+        let Some(directives) = self.directives.get(unit) else {
+            return false;
+        };
+        let executed = executed_sites.get(unit);
+        directives
+            .iter()
+            .filter(|sited| sited.is_unit_top)
+            .all(|sited| {
+                sited.guard.as_ref().is_none_or(oxdock_parser::guard_valid)
+                    && directives.iter().any(|done| {
+                        done.is_unit_top
+                            && executed.is_some_and(|set| set.contains(&done.site))
+                            && done.directive.same_target(&sited.directive)
+                    })
+            })
+    }
+
+    /// Unit-top `LET`/`CONST` tag by exact AST coordinates. Scope,
+    /// name, line, and col must all match, so guarded same-name
+    /// siblings never collide.
+    pub(super) fn unit_top_bind_tag(
+        &self,
+        unit: &str,
+        name: &str,
+        line: usize,
+        col: usize,
+    ) -> Option<&TypeTag> {
+        let root = self.scopes.get(unit)?.root;
+        self.binds
+            .get(unit)?
+            .iter()
+            .find(|b| b.scope == root && b.name == name && b.line == line && b.col == col)
+            .map(|b| &b.tag)
+    }
+
+    /// Unit-top function signature by exact AST coordinates.
+    /// Same-name overloads and shadowed nested `L::T` functions
+    /// never alias; misses fall back to walk-time resolution.
+    pub(super) fn func_sig(
+        &self,
+        unit: &str,
+        name: &str,
+        line: usize,
+        col: usize,
+    ) -> Option<&super::type_binder::BoundFuncSig> {
+        self.func_sigs
+            .get(unit)?
+            .iter()
+            .find(|s| s.name == name && s.line == line && s.col == col)
+    }
+
+    /// Presence of the return proof for a bound signature.
+    pub(super) fn has_return_proof(&self, unit: &str, sym: super::type_binder::FuncSymId) -> bool {
+        self.return_proofs
+            .get(unit)
+            .is_some_and(|proofs| proofs.iter().any(|p| p.sym == sym))
+    }
 }
 
 pub(super) struct ScopeSnapshot {
@@ -579,6 +665,8 @@ pub(super) struct RawFuncDef {
     pub(super) body: Vec<Step>,
     pub(super) guard: Option<GuardExpr>,
     pub(super) jail: Option<(WorkspaceSelection, GuardedPath)>,
+    pub(super) line: usize,
+    pub(super) col: usize,
 }
 
 /// Initialized module state (#115): the shared globals every alias of
@@ -1163,7 +1251,7 @@ impl<P: ProcessManager> ExecState<P> {
             module_stack: self.module_stack.clone(),
             executed_alias_targets,
             executed_import_sites,
-            closure_directives: self.closure_directives.clone(),
+            closure: Arc::clone(&self.closure),
             call_alias_frames: self.call_alias_frames.clone(),
             scope_alias_frames: Vec::new(),
             scope_site_frames: Vec::new(),

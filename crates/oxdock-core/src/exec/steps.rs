@@ -823,6 +823,8 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
     out_pipe: Option<Arc<PipeInner>>,
     stdin_pipe: Option<Arc<PipeInner>>,
     tty: Option<TtyRequest>,
+    line: usize,
+    col: usize,
 ) -> DiagnosticResult<Flow> {
     let mut cx = StepCtx {
         state,
@@ -859,7 +861,7 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
             rhs: oxdock_parser::BindRhs::Capture(_),
             ..
         } => {
-            return dispatch_flow_step(cmd, &mut cx, generation, idx);
+            return dispatch_flow_step(cmd, &mut cx, generation, idx, line, col);
         }
         _ => {}
     }
@@ -1089,7 +1091,7 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
             decl_type,
             is_const,
             rhs: oxdock_parser::BindRhs::Expr(expr),
-        } => handlers::assign(&mut cx, var, decl_type.clone(), expr, *is_const),
+        } => handlers::assign(&mut cx, var, decl_type.clone(), expr, *is_const, line, col),
         StepKind::Bind {
             var,
             decl_type,
@@ -1263,7 +1265,9 @@ fn execute_steps_inner<P: ProcessManager>(args: InnerArgs<'_, P>) -> DiagnosticR
                             stdin_pipe: stdin_pipe.clone(),
                             tty: None,
                         };
-                        dispatch_flow_step(&step.kind, &mut cx, generation, idx)
+                        dispatch_flow_step(
+                            &step.kind, &mut cx, generation, idx, step.line, step.col,
+                        )
                     }
                     _ => {
                         let flow = execute_single_step_with_generation(
@@ -1279,6 +1283,8 @@ fn execute_steps_inner<P: ProcessManager>(args: InnerArgs<'_, P>) -> DiagnosticR
                             out_pipe.clone(),
                             stdin_pipe.clone(),
                             None,
+                            step.line,
+                            step.col,
                         )?;
                         if matches!(
                             &step.kind,
@@ -1638,6 +1644,8 @@ fn dispatch_flow_step<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     generation: usize,
     idx: usize,
+    line: usize,
+    col: usize,
 ) -> DiagnosticResult<Flow> {
     match cmd {
         StepKind::FuncDef {
@@ -1648,7 +1656,7 @@ fn dispatch_flow_step<P: ProcessManager>(
             body,
             ..
         } => {
-            handlers::define_func(cx, name, params, return_type, *is_async, body)?;
+            handlers::define_func(cx, name, params, return_type, *is_async, body, line, col)?;
             Ok(Flow::Done)
         }
         StepKind::Call { name, args } => {

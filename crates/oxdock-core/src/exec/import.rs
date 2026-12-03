@@ -2074,6 +2074,8 @@ pub(super) fn collect_top_funcs(steps: &[Step]) -> HashMap<String, Vec<RawFuncDe
                 body: body.clone(),
                 guard: step.guard.clone(),
                 jail: None,
+                line: step.line,
+                col: step.col,
             });
         }
     }
@@ -2623,7 +2625,7 @@ pub(crate) fn record_executed_import_site<P: ProcessManager>(
     // allocate on the hot path.
     let site = {
         let empty: Vec<super::closure::SitedDirective> = Vec::new();
-        let directives = state.closure_directives.get(unit).unwrap_or(&empty);
+        let directives = state.closure.directives.get(unit).unwrap_or(&empty);
         super::closure::find_import_site(directives, key, unit_top)
     };
     let Some(site) = site else {

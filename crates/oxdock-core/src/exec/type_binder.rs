@@ -207,6 +207,8 @@ pub struct BoundFuncSig {
     pub return_tag: TypeTag,
     pub scope: ScopeId,
     pub is_async: bool,
+    pub line: usize,
+    pub col: usize,
 }
 
 pub fn func_scope_id(scopes: &ScopeGraph, name: &str, line: usize, col: usize) -> Option<ScopeId> {
@@ -260,7 +262,7 @@ fn collect_sigs_top(
         else {
             continue;
         };
-        let params = resolve_params(name, params)?;
+        let resolved = resolve_params(name, params)?;
         let return_tag = resolve_return(name, return_type)?;
         let Some(scope) = func_scope_id(scopes, name, step.line, step.col) else {
             return Err(super::diagnostics::eval_closure_missing_func_scope(name));
@@ -268,10 +270,12 @@ fn collect_sigs_top(
         out.push(BoundFuncSig {
             sym: FuncSymId(out.len() as u32),
             name: name.clone(),
-            params,
+            params: resolved,
             return_tag,
             scope,
             is_async: *is_async,
+            line: step.line,
+            col: step.col,
         });
     }
     Ok(())
@@ -284,6 +288,8 @@ pub struct BoundBind {
     pub tag: TypeTag,
     pub scope: ScopeId,
     pub is_const: bool,
+    pub line: usize,
+    pub col: usize,
 }
 
 /// Lexical import frame: alias targets plus bare-harvest shapes
@@ -930,6 +936,8 @@ fn walk_program_leaf(
                 tag,
                 scope: child,
                 is_const: false,
+                line: step.line,
+                col: step.col,
             });
         }
         let stripped = oxdock_parser::strip_sigil(var);
@@ -942,6 +950,8 @@ fn walk_program_leaf(
             tag,
             scope: child,
             is_const: false,
+            line: step.line,
+            col: step.col,
         });
         if !body.is_empty() {
             state.env.push((child, frame));
@@ -985,6 +995,8 @@ fn walk_program_leaf(
             tag,
             scope: current,
             is_const,
+            line: step.line,
+            col: step.col,
         });
         return Ok(());
     }

@@ -169,6 +169,22 @@ union narrowing and missing-return detection across untaken arms.
   call `oxdock_parser::guard_satisfiable`. Add a parser-owned `GuardExpr`
   visitor for env-name collection instead of hand-matching in static.
 
+## 5b. ExecState consolidation (frozen retention vs live tracking)
+
+- Compile-once maps keyed by unit (`directives`, `scopes`, `binds`,
+  `func_sigs`, `return_proofs`) collapse into one immutable struct
+  (`RetainedClosure`) with one init, one `Arc` `fork` clone, and one
+  atomic `compile_closure` publish. This is the pattern for frozen
+  retention only.
+- Live execution tracking stays separate with its own owners:
+  executed sites (`executed_import_sites` + `scope_site_frames`),
+  alias targets (`executed_alias_targets` + `scope_alias_frames` +
+  `call_alias_frames`), harvests (`harvest_map` + `unit_top_harvests`
+  + `scope_harvest_frames`), and call floors (`func_floors`,
+  `call_depth`). These mutate per step, reaped on `pop_scope` and
+  flattened on `fork` with call-floor rules. Never merge `Arc`-shared
+  immutable retention with per-step mutable tracking in one struct.
+
 ## 6. Execution sequence (subtractive PRs)
 
 - [x] PR 1 (gateway + lazy-path deletions) — `closure.rs` with `UnitId` /

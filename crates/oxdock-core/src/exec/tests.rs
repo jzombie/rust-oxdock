@@ -1051,7 +1051,7 @@ fn create_exec_state(fs: MockFs) -> ExecState<MockProcessManager> {
         entry_file: None,
         import_stack: Vec::new(),
         executed_alias_targets: std::collections::HashMap::new(),
-        closure_directives: std::collections::HashMap::new(),
+        closure: std::sync::Arc::default(),
         executed_import_sites: std::collections::HashMap::new(),
         call_alias_frames: Vec::new(),
         scope_alias_frames: Vec::new(),
@@ -8624,6 +8624,302 @@ fn closure_binds_unit_top_lets_consts_and_readline() {
 }
 
 #[test]
+fn retained_closure_populates_and_fork_shares() {
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        TYPE T = MAP<x: STRING>
+        FUNC F($x: STRING): STRING {
+            RETURN $x
+        }
+        LET $v: STRING = "hi"
+    "#});
+    let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let unit = super::import::ENTRY_UNIT;
+    assert!(state.closure.directives.contains_key(unit));
+    assert!(state.closure.scopes.contains_key(unit));
+    assert!(!state.closure.binds[unit].is_empty());
+    assert!(!state.closure.func_sigs[unit].is_empty());
+    assert!(!state.closure.return_proofs[unit].is_empty());
+    let v_bind = state.closure.binds[unit]
+        .iter()
+        .find(|b| b.name == "v")
+        .expect("v bound");
+    let (v_line, v_col) = (v_bind.line, v_bind.col);
+    let tag = state
+        .closure
+        .unit_top_bind_tag(unit, "v", v_line, v_col)
+        .expect("unit-top bind retained");
+    assert!(super::typing::tags_equal(
+        tag,
+        &oxdock_parser::TypeTag::String
+    ));
+    let f_sig = state.closure.func_sigs[unit]
+        .iter()
+        .find(|s| s.name == "F")
+        .expect("F sig bound");
+    let (f_line, f_col) = (f_sig.line, f_sig.col);
+    let (f_sym, f_name) = (f_sig.sym, f_sig.name.clone());
+    let sig = state
+        .closure
+        .func_sig(unit, "F", f_line, f_col)
+        .expect("func sig retained");
+    assert_eq!(sig.name, "F");
+    assert_eq!(sig.name, f_name);
+    assert!(state.closure.has_return_proof(unit, f_sym));
+    assert!(state.closure.has_return_proof(unit, sig.sym));
+    // Exact identity: wrong coordinates miss.
+    assert!(state.closure.func_sig(unit, "F", 0, 0).is_none());
+    let forked = state.fork();
+    assert!(Arc::ptr_eq(&state.closure, &forked.closure));
+}
+
+#[test]
+fn retained_closure_failed_compile_keeps_prior_arc() {
+    let fs = MockFs::new();
+    let good = parse_entry("IMPORT [STD]\nLET $v: STRING = \"hi\"\n");
+    let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &good).expect("good compiles");
+    let before = Arc::clone(&state.closure);
+    let bad = parse_entry("IMPORT [STD]\nLET $a: VOID = \"x\"\n");
+    let _ = super::closure::compile_closure(&mut state, &bad).expect_err("bad fails");
+    assert!(Arc::ptr_eq(&before, &state.closure));
+}
+
+#[test]
+fn retained_closure_nested_func_shadow_falls_back() {
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        FUNC OUTER(): STRING {
+            FUNC F($x: INT): INT {
+                RETURN $x
+            }
+            LET $r: INT = F(1)
+            RETURN "outer"
+        }
+        FUNC F($x: STRING): STRING {
+            RETURN $x
+        }
+    "#});
+    let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let unit = super::import::ENTRY_UNIT;
+    // Unit-top sig matches at its own coordinates.
+    let top = state.closure.func_sigs[unit]
+        .iter()
+        .find(|s| s.name == "F")
+        .expect("unit-top F sig");
+    let (top_line, top_col) = (top.line, top.col);
+    assert!(
+        state
+            .closure
+            .func_sig(unit, "F", top_line, top_col)
+            .is_some()
+    );
+    // Zero coordinates never match a parsed definition.
+    assert!(state.closure.func_sig(unit, "F", 0, 0).is_none());
+}
+
+#[test]
+fn retained_closure_sibling_block_shadowing_needs_scopes() {
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        LET $c: STRING = "1"
+        LET $v: STRING = "top"
+        IF $c == "1" {
+            LET $x: STRING = "a"
+        } ELSE {
+            LET $x: INT = 1
+        }
+    "#});
+    let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let unit = super::import::ENTRY_UNIT;
+    // Unit-top $v resolves at its own coordinates; block-local $x
+    // never masquerades as unit-top at any coordinates.
+    let v_bind = state.closure.binds[unit]
+        .iter()
+        .find(|b| b.name == "v")
+        .expect("v bound");
+    assert!(
+        state
+            .closure
+            .unit_top_bind_tag(unit, "v", v_bind.line, v_bind.col)
+            .is_some()
+    );
+    assert!(state.closure.unit_top_bind_tag(unit, "v", 0, 0).is_none());
+    assert!(state.closure.unit_top_bind_tag(unit, "x", 0, 0).is_none());
+    let root = state.closure.scopes[unit].root;
+    let xs: Vec<_> = state.closure.binds[unit]
+        .iter()
+        .filter(|b| b.name == "x")
+        .collect();
+    assert_eq!(xs.len(), 2);
+    assert!(xs.iter().all(|b| b.scope != root));
+}
+
+#[test]
+fn retained_closure_skipped_import_let_fails_closed() {
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE PUBLIC_T = MAP<y: STRING>
+            EXPORT [TYPE PUBLIC_T]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        ENV SKIP = ""
+        ENV RUN = "1"
+        [env:SKIP] IMPORT ["lib.oxfile" AS L]
+        [env:RUN] LET $v: L::PUBLIC_T = {y: "a"}
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("unknown type"),
+        "skipped import must fail closed: {rendered}"
+    );
+}
+
+#[test]
+fn retained_closure_narrowed_union_set_fails_closed() {
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "b.oxfile",
+        indoc! {r#"
+            TYPE T = INT
+            EXPORT [TYPE T]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        ENV USE_A = "1"
+        ENV USE_B = ""
+        [env:USE_A] IMPORT ["a.oxfile" AS L]
+        [env:USE_B] IMPORT ["b.oxfile" AS L]
+        [env:USE_A] LET $x: L::T = "hi"
+        [env:USE_A] $x = 42
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("ambiguous") || rendered.contains("unknown type"),
+        "narrowed guard must fail closed, never admit the union shape: {rendered}"
+    );
+}
+
+#[test]
+fn retained_closure_guarded_same_name_lets_bind_in_order() {
+    // Same-name `LET`s with disjoint types execute in sibling scopes
+    // without colliding: each binds its own shape, and the outer
+    // observers see their own branch's value.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        LET $go: BOOL = true
+        LET $out: STRING = "init"
+        LET $n: INT = 0
+        IF $go {
+            LET $x: STRING = "ok"
+            $out = $x
+        }
+        IF $go {
+            LET $x: INT = 7
+            $n = $x
+        }
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("sibling same-name LETs bind");
+    assert_eq!(bindings.get("out").and_then(|v| v.as_str()), Some("ok"));
+    assert_eq!(bindings.get("n").and_then(|v| v.as_i64()), Some(7));
+}
+
+#[test]
+fn retained_closure_skipped_import_func_fails_closed() {
+    // `define_func` gates on unconditional executed unit-top imports
+    // exactly like `assign`: a unit-top `FUNC` referencing a skipped
+    // `[env:...]` import fails closed instead of stamping the stale
+    // compile-time tag.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        ENV SKIP = ""
+        ENV RUN = "1"
+        [env:SKIP] IMPORT ["lib.oxfile" AS L]
+        [env:RUN] FUNC F($x: L::T): L::T {
+            RETURN $x
+        }
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("unknown type"),
+        "skipped import must fail func definition closed: {rendered}"
+    );
+}
+
+#[test]
+fn retained_closure_unconditional_imports_serve_exact_tags() {
+    // Positive control: unconditional executed imports keep the
+    // retained path exact for both `LET` and `FUNC` site reuse.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        IMPORT ["lib.oxfile" AS L]
+        FUNC F($x: L::T): L::T {
+            RETURN $x
+        }
+        LET $v: L::T = "hi"
+        LET $w: STRING = F($v)
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("unconditional imports serve exact tags");
+    assert_eq!(bindings.get("v").and_then(|v| v.as_str()), Some("hi"));
+    assert_eq!(bindings.get("w").and_then(|v| v.as_str()), Some("hi"));
+}
+
+#[test]
 fn closure_bind_void_failure_keeps_single_sigil() {
     let fs = MockFs::new();
     let steps = parse_entry("IMPORT [STD]\nLET $a: VOID = \"x\"\n");
@@ -11315,7 +11611,7 @@ fn workflow_inline_scripts_pass_static_gate() {
                 entry_file: None,
                 import_stack: Vec::new(),
                 executed_alias_targets: std::collections::HashMap::new(),
-                closure_directives: std::collections::HashMap::new(),
+                closure: std::sync::Arc::default(),
                 executed_import_sites: std::collections::HashMap::new(),
                 call_alias_frames: Vec::new(),
                 scope_alias_frames: Vec::new(),

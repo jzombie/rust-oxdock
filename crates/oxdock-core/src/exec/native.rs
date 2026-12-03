@@ -3896,7 +3896,7 @@ fn types<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
         .into_iter()
         .map(|(name, _)| name.to_string())
         .collect();
-    if let Some(directives) = cx.state.closure_directives.get(&unit) {
+    if let Some(directives) = cx.state.closure.directives.get(&unit) {
         let executed = super::import::executed_import_sites_for_unit(cx.state, &unit);
         for name in super::type_binder::visible_host_types_through_sites(
             directives,
@@ -4327,7 +4327,7 @@ fn type_describe<P: ProcessManager>(
     let spelled =
         oxdock_parser::parse_spelling(&canonical).map_err(|_| std_diag::std_unknown_type(&name))?;
     let resolve_target = render_resolve_target(cx.state, &unit, &spelled);
-    if let Some(directives) = cx.state.closure_directives.get(&unit) {
+    if let Some(directives) = cx.state.closure.directives.get(&unit) {
         let executed = super::import::executed_import_sites_for_unit(cx.state, &unit);
         check_spelled_visible(cx.state, &unit, directives, &executed, &spelled, &name)?;
     }

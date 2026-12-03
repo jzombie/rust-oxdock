@@ -2206,6 +2206,8 @@ pub(crate) fn with_io<P: ProcessManager>(
         out_pipe,
         stdin_pipe,
         tty,
+        0,
+        0,
     )
 }
 
@@ -2629,6 +2631,7 @@ pub(crate) fn for_loop<P: ProcessManager>(
 /// Copy-on-write into a fresh registry Arc so `fork()` sharers keep the
 /// old view, while `push_scope`/`pop_scope` snapshots revert nested
 /// definitions on block exit.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn define_func<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     name: &str,
@@ -2636,17 +2639,34 @@ pub(crate) fn define_func<P: ProcessManager>(
     return_type: &str,
     is_async: bool,
     body: &[Step],
+    line: usize,
+    col: usize,
 ) -> DiagnosticResult<()> {
-    // Resolve param and return type names where the directory lives, so the
-    // registry only ever holds tags. Unknown names fail here naming
-    // the function and every known type and schema. Resolution scopes
-    // to the defining file's unit (owner on the module stack), never
-    // the importer's active unit, so `CONFIG` in lib resolves in lib.
+    // Resolution scopes to the defining file's unit (owner on the
+    // module stack), never the importer's active unit. Exact
+    // `(line, col)` coordinates select the bound signature; the
+    // unit-top cache gate enforces unconditional executed imports.
     let owner_unit = super::import::unit_key(cx.state.current_module().as_deref()).to_string();
-    let resolved = super::resolve_script_params_for_unit(cx.state, &owner_unit, name, params)?;
-    let return_tag = cx.state.resolve_tag_for_unit(&owner_unit, return_type)?;
-    cx.state
-        .check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
+    let cache_hit = cx
+        .state
+        .closure
+        .unit_top_cache_ready(&owner_unit, &cx.state.executed_import_sites)
+        && cx
+            .state
+            .closure
+            .func_sig(&owner_unit, name, line, col)
+            .is_some_and(|sig| cx.state.closure.has_return_proof(&owner_unit, sig.sym));
+    let (resolved, return_tag) = match cx.state.closure.func_sig(&owner_unit, name, line, col) {
+        Some(sig) if cache_hit => (sig.params.clone(), sig.return_tag.clone()),
+        _ => {
+            let resolved =
+                super::resolve_script_params_for_unit(cx.state, &owner_unit, name, params)?;
+            let return_tag = cx.state.resolve_tag_for_unit(&owner_unit, return_type)?;
+            cx.state
+                .check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
+            (resolved, return_tag)
+        }
+    };
     // Runtime counterpart of the parse-time scope validation; the single
     // registry owns the reserved, duplicate, and shadowing rules. The
     // owner is the innermost module on the stack (lexically enclosing
@@ -2719,11 +2739,31 @@ fn build_script_entry<P: ProcessManager>(
     raw: &RawFuncDef,
     module: Option<String>,
 ) -> oxdock_diagnostics::DiagnosticResult<super::native::FuncEntry<P>> {
-    let resolved_params = super::native::resolve_script_params(state, name, &raw.params)?;
-    let return_tag = state
-        .resolve_tag(&raw.return_spelling)
-        .map_err(|err| diag::eval_call_return_tag_failed(name, err))?;
-    state.check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
+    // Unit-top frame hits reuse compile-once signatures and proofs;
+    // forward refs and skipped harvests fall back to spelling resolve.
+    // Exact `(line, col)` coordinates prevent shadowed `L::T`
+    // functions from aliasing; the cache gate enforces unconditional
+    // executed imports.
+    let unit = super::import::unit_key(module.as_deref()).to_string();
+    let cache_hit = state
+        .closure
+        .unit_top_cache_ready(&unit, &state.executed_import_sites)
+        && state
+            .closure
+            .func_sig(&unit, name, raw.line, raw.col)
+            .is_some_and(|sig| state.closure.has_return_proof(&unit, sig.sym));
+    let (resolved_params, return_tag) = match state.closure.func_sig(&unit, name, raw.line, raw.col)
+    {
+        Some(sig) if cache_hit => (sig.params.clone(), sig.return_tag.clone()),
+        _ => {
+            let resolved_params = super::native::resolve_script_params(state, name, &raw.params)?;
+            let return_tag = state
+                .resolve_tag(&raw.return_spelling)
+                .map_err(|err| diag::eval_call_return_tag_failed(name, err))?;
+            state.check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
+            (resolved_params, return_tag)
+        }
+    };
     Ok(super::native::FuncEntry {
         meta: super::native::FuncMeta {
             name: name.to_string(),
@@ -3228,10 +3268,34 @@ pub(crate) fn assign<P: ProcessManager>(
     decl_type: String,
     expr: &Expr,
     is_const: bool,
+    line: usize,
+    col: usize,
 ) -> DiagnosticResult<()> {
     let value = super::args::evaluate_expr(expr, cx)?;
     let clean_var = strip_sigil(var).to_string();
-    let tag = cx.state.resolve_tag(&decl_type)?;
+    // Exact `(line, col)` coordinates select the bound tag; the
+    // unit-top cache gate enforces unconditional executed imports.
+    // Misses fall back to spelling resolve and fail closed there.
+    let unit = super::import::active_unit_key(cx.state);
+    let cache_hit = cx
+        .state
+        .closure
+        .unit_top_cache_ready(&unit, &cx.state.executed_import_sites)
+        && cx
+            .state
+            .closure
+            .unit_top_bind_tag(&unit, &clean_var, line, col)
+            .is_some();
+    let tag = if cache_hit {
+        let unit = super::import::active_unit_key(cx.state);
+        cx.state
+            .closure
+            .unit_top_bind_tag(&unit, &clean_var, line, col)
+            .cloned()
+            .map_or_else(|| cx.state.resolve_tag(&decl_type), Ok)?
+    } else {
+        cx.state.resolve_tag(&decl_type)?
+    };
     cx.state.declare_binding(clean_var, tag, value, is_const)?;
     Ok(())
 }
@@ -3396,6 +3460,8 @@ pub(crate) fn assign_capture<P: ProcessManager>(
         // A `WITH_IO [tty]` capture re-resolves its own request when the
         // inner step runs through `with_io`; ambient carriage stays empty.
         cx.tty,
+        0,
+        0,
     )?;
     match flow {
         Flow::Done => {}
@@ -4697,7 +4763,7 @@ pub(crate) fn dispatch_func_def<P: ProcessManager>(
     else {
         unreachable!()
     };
-    define_func(cx, name, params, return_type, *is_async, body)
+    define_func(cx, name, params, return_type, *is_async, body, 0, 0)
 }
 
 pub(crate) fn dispatch_import_file<P: ProcessManager>(
@@ -5302,7 +5368,7 @@ pub(crate) fn dispatch_bind_step<P: ProcessManager>(
     };
     use oxdock_parser::BindRhs;
     match rhs {
-        BindRhs::Expr(expr) => assign(cx, var, decl_type.clone(), expr, *is_const),
+        BindRhs::Expr(expr) => assign(cx, var, decl_type.clone(), expr, *is_const, 0, 0),
         BindRhs::Capture(cmd) => Ok(top_level_flow(assign_capture(
             cx,
             super::steps::allocate_assert_generation(),

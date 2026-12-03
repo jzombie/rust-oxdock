@@ -439,7 +439,7 @@ pub(crate) fn new_state<P: ProcessManager>(
         entry_file: None,
         import_stack: Vec::new(),
         executed_alias_targets: std::collections::HashMap::new(),
-        closure_directives: std::collections::HashMap::new(),
+        closure: std::sync::Arc::default(),
         executed_import_sites: std::collections::HashMap::new(),
         call_alias_frames: Vec::new(),
         scope_alias_frames: Vec::new(),

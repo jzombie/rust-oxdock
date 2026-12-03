@@ -177,6 +177,53 @@ impl ImportDirective {
             ImportDirective::FileFull { .. } | ImportDirective::FileHarvest { .. } => None,
         }
     }
+
+    /// Span-ignoring structural equality: same variant with equal
+    /// fields, so runtime executed directives match compile-time
+    /// unit-top entries without span noise. Single owner for the
+    /// comparison; `unit_top_cache_ready` is the only caller.
+    pub(crate) fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                ImportDirective::HostModule { host, .. },
+                ImportDirective::HostModule { host: h, .. },
+            ) => host == h,
+            (
+                ImportDirective::HostTypes {
+                    host, alias, types, ..
+                },
+                ImportDirective::HostTypes {
+                    host: h,
+                    alias: a,
+                    types: t,
+                    ..
+                },
+            ) => host == h && alias == a && types == t,
+            (
+                ImportDirective::FileFull { path, alias, .. },
+                ImportDirective::FileFull {
+                    path: p, alias: a, ..
+                },
+            ) => path == p && alias == a,
+            (
+                ImportDirective::FileHarvest {
+                    path,
+                    alias,
+                    funcs,
+                    types,
+                    ..
+                },
+                ImportDirective::FileHarvest {
+                    path: p,
+                    alias: a,
+                    funcs: f,
+                    types: t,
+                    ..
+                },
+            ) => path == p && alias == a && funcs == f && types == t,
+            _ => false,
+        }
+    }
 }
 
 /// Structural key for one runtime import: mirrors
@@ -602,20 +649,20 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         );
     }
     let host_mods = assign_host_mods(&directives);
-    {
-        let mut by_key: HashMap<String, Vec<SitedDirective>> = HashMap::new();
-        for (unit, sited) in &directives {
-            let key = if *unit == UnitId::ENTRY {
-                super::import::ENTRY_UNIT.to_string()
-            } else {
-                files
-                    .get(unit.0 as usize - 1)
-                    .map(|f| f.key.clone())
-                    .unwrap_or_else(|| super::import::ENTRY_UNIT.to_string())
-            };
-            by_key.insert(key, sited.clone());
+    /// Single owner for `UnitId` retention keys: entry maps to the
+    /// entry sentinel, file units map to their file key. Fails closed
+    /// with a keyed diagnostic on out-of-bounds units.
+    fn retention_key(
+        unit: &UnitId,
+        files: &[super::import::ClosureFile],
+    ) -> DiagnosticResult<String> {
+        if *unit == UnitId::ENTRY {
+            return Ok(super::import::ENTRY_UNIT.to_string());
         }
-        state.closure_directives = by_key;
+        files
+            .get(unit.0 as usize - 1)
+            .map(|f| f.key.clone())
+            .ok_or_else(|| super::diagnostics::eval_closure_missing(&format!("unit {}", unit.0)))
     }
     let mut scopes = HashMap::new();
     let mut calls = HashMap::new();
@@ -723,6 +770,40 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
             unit,
             super::type_binder::prove_unit_func_returns(lowered, &func_sigs[&unit], unit_scopes)?,
         );
+    }
+    // Atomic retention: all fallible passes succeeded, so publish
+    // the bound program once. Failed compilations leave the prior
+    // `Arc` untouched instead of tearing half-mutated maps.
+    // `ClosureGraph` still owns the `UnitId`-keyed tables until the
+    // bound executor retires it; retention clones the vectors once.
+    {
+        let mut retained = super::state::RetainedClosure::default();
+        for (unit, list) in &directives {
+            retained
+                .directives
+                .insert(retention_key(unit, &files)?, list.clone());
+        }
+        for (unit, graph) in &scopes {
+            retained
+                .scopes
+                .insert(retention_key(unit, &files)?, graph.clone());
+        }
+        for (unit, list) in &binds {
+            retained
+                .binds
+                .insert(retention_key(unit, &files)?, list.clone());
+        }
+        for (unit, list) in &func_sigs {
+            retained
+                .func_sigs
+                .insert(retention_key(unit, &files)?, list.clone());
+        }
+        for (unit, list) in &return_proofs {
+            retained
+                .return_proofs
+                .insert(retention_key(unit, &files)?, list.clone());
+        }
+        state.closure = std::sync::Arc::new(retained);
     }
     Ok(ClosureGraph {
         files,
