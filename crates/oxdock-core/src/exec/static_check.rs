@@ -1176,10 +1176,12 @@ pub fn validate_script_closure<P: ProcessManager>(
             }
             super::typing::build_unit_tables(
                 &mut exec.type_env,
-                &raw_bare,
-                &targets_all,
-                &exports_map,
-                &to_harvest,
+                &super::typing::BuildUnitTablesInput {
+                    raw_bare: &raw_bare,
+                    targets: &targets_all,
+                    exports: &exports_map,
+                    harvests: &to_harvest,
+                },
             )?;
             // Persist per-unit raws for introspection (`TYPE_DESCRIBE`):
             // resolved tables drive resolution, raws drive target text.

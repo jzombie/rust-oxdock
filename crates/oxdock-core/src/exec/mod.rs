@@ -72,11 +72,11 @@ pub use self::state::{
 pub use self::static_check::check_exact_tags;
 pub use self::steps::StepCtx;
 pub use self::typing::{
-    Field, HarvestRequest, LIST_TAG, MAP_TAG, OxDockType, TypeDescriptor, TypeTag, Value,
-    ValuePayload, build_unit_tables, check_options, check_value, check_value_at, clone_boxed,
-    clone_copy, clone_shared, collect_type_aliases, drop_boxed, drop_noop, drop_shared, eq_boxed,
-    eq_inline, eq_shared, fmt_boxed, fmt_inline, fmt_shared, load_inline, startup_descriptors,
-    store_inline, type_anchor, unshare_boxed, unshare_inline, unshare_shared,
+    BuildUnitTablesInput, Field, HarvestRequest, LIST_TAG, MAP_TAG, OxDockType, TypeDescriptor,
+    TypeTag, Value, ValuePayload, build_unit_tables, check_options, check_value, check_value_at,
+    clone_boxed, clone_copy, clone_shared, collect_type_aliases, drop_boxed, drop_noop,
+    drop_shared, eq_boxed, eq_inline, eq_shared, fmt_boxed, fmt_inline, fmt_shared, load_inline,
+    startup_descriptors, store_inline, type_anchor, unshare_boxed, unshare_inline, unshare_shared,
 };
 
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult};

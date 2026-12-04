@@ -1095,10 +1095,12 @@ fn try_build_test_tables(
     let raw = HashMap::from([(super::import::ENTRY_UNIT.to_string(), aliases)]);
     super::typing::build_unit_tables(
         &mut state.type_env,
-        &raw,
-        &HashMap::new(),
-        &HashMap::new(),
-        &[],
+        &super::typing::BuildUnitTablesInput {
+            raw_bare: &raw,
+            targets: &HashMap::new(),
+            exports: &HashMap::new(),
+            harvests: &[],
+        },
     )?;
     for (unit, map) in &raw {
         state.set_raw_aliases_for_unit(unit, map.clone());

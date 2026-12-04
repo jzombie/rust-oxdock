@@ -1126,6 +1126,7 @@ pub fn collect_type_aliases(
 /// `FUNC` body or block): function bodies seed leniently from exactly
 /// these, so one function's local harvest never leaks into a sibling
 /// body, mirroring the per-function import overlays.
+#[derive(Debug, Clone)]
 pub struct HarvestRequest {
     pub importer: String,
     pub defining: Option<String>,
@@ -1479,15 +1480,29 @@ fn describe_harvest_source(defining: &Option<String>, host: &Option<String>) -> 
     }
 }
 
+/// Input bundle for `build_unit_tables`: raw alias spellings plus
+/// the import graph they resolve against. One struct so future
+/// call sites (coords, directives) never grow positional args.
+#[derive(Debug, Clone, Copy)]
+pub struct BuildUnitTablesInput<'a> {
+    pub raw_bare: &'a HashMap<String, HashMap<String, String>>,
+    pub targets: &'a HashMap<String, super::native::AliasTargets>,
+    pub exports: &'a HashMap<String, Vec<String>>,
+    pub harvests: &'a [HarvestRequest],
+}
+
 /// Build per-unit bare tables directly on a snapshot so LSP can
 /// construct type environments without an `ExecState`.
 pub fn build_unit_tables(
     type_env: &mut TypeSnapshot,
-    raw_bare: &HashMap<String, HashMap<String, String>>,
-    targets: &HashMap<String, super::native::AliasTargets>,
-    exports: &HashMap<String, Vec<String>>,
-    harvests: &[HarvestRequest],
+    input: &BuildUnitTablesInput<'_>,
 ) -> DiagnosticResult<()> {
+    let BuildUnitTablesInput {
+        raw_bare,
+        targets,
+        exports,
+        harvests,
+    } = *input;
     let mut bare_tags: HashMap<String, HashMap<String, TypeTag>> = HashMap::new();
     // Bare harvests collide per importing unit when shapes differ,
     // mirroring the runtime unit-top shape check. Different units
