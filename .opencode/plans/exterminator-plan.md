@@ -273,7 +273,6 @@ union narrowing and missing-return detection across untaken arms.
   `cargo fmt --check`, `cargo test --workspace --tests` green.
 
 ## 7b. Diagnostic magic-string cleanup (deferred)
-
 Audit found 619 unique `dsl.*` keys with 90 raw `Diagnostic::new`
 call sites outside `diagnostics.rs`, plus literal `err.key()`
 assertions. `type_binder.rs` builds 9 distinct messages under one
@@ -284,6 +283,14 @@ Rule: every key lives once as a `KEY_*` const beside its
 never `Diagnostic::new` with a literal; tests assert via the const
 or the constructor. Land after PR 2 cuts, before PR 3 registry
 deletion, so the binder error paths have stable owners.
+
+## 7c. RetainedTypeHarvest origin enum (deferred)
+
+`RetainedTypeHarvest` in `crates/oxdock-core/src/exec/state.rs` stores
+`defining: Option<String>` + `host: Option<String>`, allowing the
+unrepresentable `(None, None)` and `(Some, Some)` states. Replace with a
+single enum (`File(String)` | `Host(String)`) on a future cleanup. Kept
+as two options to stay subtractive and green in the current diff.
 
 ## 8. Review rule
 
