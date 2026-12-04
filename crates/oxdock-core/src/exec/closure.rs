@@ -881,7 +881,6 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                             path,
                             is_entry,
                         );
-                        let host = defining.is_none().then(|| path.clone());
                         if !funcs.is_empty()
                             && let Some(defining_key) = defining.clone()
                         {
@@ -901,14 +900,13 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                                 if TypeTag::builtin(name).is_some() {
                                     continue;
                                 }
-                                let origin = match (defining.clone(), host.clone()) {
-                                    (Some(file), _) => {
-                                        super::state::TypeHarvestOrigin::File { file }
+                                let origin = match &defining {
+                                    Some(file) => {
+                                        super::state::TypeHarvestOrigin::File { file: file.clone() }
                                     }
-                                    (None, Some(host)) => {
-                                        super::state::TypeHarvestOrigin::Host { host }
+                                    None => {
+                                        super::state::TypeHarvestOrigin::Host { host: path.clone() }
                                     }
-                                    (None, None) => continue,
                                 };
                                 edges.push(super::state::RetainedTypeHarvest {
                                     site: sited.site,
