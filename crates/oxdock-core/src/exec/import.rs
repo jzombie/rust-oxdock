@@ -1260,12 +1260,26 @@ pub(crate) fn expand_import_closure<P: ProcessManager>(
 /// Walk steps collecting import sites. Full imports recurse into the
 /// whole body (conditional nested imports included); harvests recurse
 /// into top-level nested imports only, mirroring [`import_funcs`].
-fn expand_walk<P: ProcessManager>(
+/// One walker serves both modes (`expand_walk` runs it `Full`,
+/// harvest bodies run `TopOnly`): the file-vs-host-vs-bare
+/// classification lives here once instead of restated per mode.
+/// Conditional bodies join the closure only on the `Full` path;
+/// import steps carry no child bodies (`child_bodies` is empty for
+/// them), so the trailing walk is a proven no-op for import leaves
+/// on either path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpandMode {
+    Full,
+    TopOnly,
+}
+
+fn expand_walk_mode<P: ProcessManager>(
     state: &mut ExecState<P>,
     steps: &[Step],
     dir: &GuardedPath,
     stack: &mut Vec<GuardedPath>,
     files: &mut Vec<ClosureFile>,
+    mode: ExpandMode,
 ) -> DiagnosticResult<()> {
     for step in steps {
         match &step.kind {
@@ -1282,7 +1296,14 @@ fn expand_walk<P: ProcessManager>(
                     },
                 );
                 stack.push(target.resolved);
-                expand_walk(state, &target.body, &target.nested, stack, files)?;
+                expand_walk_mode(
+                    state,
+                    &target.body,
+                    &target.nested,
+                    stack,
+                    files,
+                    ExpandMode::Full,
+                )?;
                 stack.pop();
             }
             StepKind::ImportFuncs {
@@ -1300,7 +1321,6 @@ fn expand_walk<P: ProcessManager>(
                     func_names,
                     type_names,
                 ) {
-                    expand_walk_kind(state, &step.kind, dir, stack, files)?;
                     continue;
                 }
                 // Host plugin types share the harvest syntax: a type-only
@@ -1323,9 +1343,6 @@ fn expand_walk<P: ProcessManager>(
                         {
                             return Err(import_diag::import_unknown_type(path, &missing, None));
                         }
-                        // No file body to recurse into; still walk nested
-                        // bodies of the step itself (none for imports).
-                        expand_walk_kind(state, &step.kind, dir, stack, files)?;
                         continue;
                     }
                 }
@@ -1341,97 +1358,33 @@ fn expand_walk<P: ProcessManager>(
                     },
                 );
                 stack.push(target.resolved);
-                expand_walk_top(state, &target.body, &target.nested, stack, files)?;
+                expand_walk_mode(
+                    state,
+                    &target.body,
+                    &target.nested,
+                    stack,
+                    files,
+                    ExpandMode::TopOnly,
+                )?;
                 stack.pop();
             }
             _ => {}
         }
-        expand_walk_kind(state, &step.kind, dir, stack, files)?;
+        if mode == ExpandMode::Full {
+            expand_walk_kind(state, &step.kind, dir, stack, files)?;
+        }
     }
     Ok(())
 }
 
-/// Mirror of [`import_funcs`]' nested handling: only top-level nested
-/// imports load. Conditional bodies are skipped here exactly as they
-/// are at runtime.
-fn expand_walk_top<P: ProcessManager>(
+fn expand_walk<P: ProcessManager>(
     state: &mut ExecState<P>,
     steps: &[Step],
     dir: &GuardedPath,
     stack: &mut Vec<GuardedPath>,
     files: &mut Vec<ClosureFile>,
 ) -> DiagnosticResult<()> {
-    for step in steps {
-        match &step.kind {
-            StepKind::ImportFile { path, alias } => {
-                let target = expand_load(state, dir, stack, path)?;
-                record_site(
-                    files,
-                    &target,
-                    path.clone(),
-                    ClosureSite {
-                        alias: Some(alias.clone()),
-                        func_names: None,
-                        type_names: None,
-                    },
-                );
-                stack.push(target.resolved);
-                expand_walk(state, &target.body, &target.nested, stack, files)?;
-                stack.pop();
-            }
-            StepKind::ImportFuncs {
-                path,
-                alias,
-                func_names,
-                type_names,
-            } => {
-                // Bare module markers record no file (see `expand_walk`).
-                // Single owner decides. Opaque markers (unknown hosts)
-                // skip the same way, never falling through to a load.
-                if oxdock_parser::is_bare_module_parts(
-                    path,
-                    alias.as_deref(),
-                    func_names,
-                    type_names,
-                ) {
-                    continue;
-                }
-                // Host type-only harvests record no file (same entry-first
-                // probe as `expand_walk` above).
-                {
-                    let file_exists = top_level_file_exists(state, dir, stack, path);
-                    if is_host_type_harvest_site(
-                        file_exists,
-                        state.module_table.modules.contains_key(path),
-                        func_names,
-                        type_names,
-                    ) {
-                        if let Some(missing) = state.type_env.missing_host_harvest(path, type_names)
-                        {
-                            return Err(import_diag::import_unknown_type(path, &missing, None));
-                        }
-                        continue;
-                    }
-                }
-                let target = expand_load(state, dir, stack, path)?;
-                record_site(
-                    files,
-                    &target,
-                    path.clone(),
-                    ClosureSite {
-                        alias: alias.clone(),
-                        func_names: Some(func_names.clone()),
-                        type_names: Some(type_names.clone()),
-                    },
-                );
-                stack.push(target.resolved);
-                expand_walk_top(state, &target.body, &target.nested, stack, files)?;
-                stack.pop();
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+    expand_walk_mode(state, steps, dir, stack, files, ExpandMode::Full)
 }
 
 /// Recurse into a step's nested bodies so conditional imports join the

@@ -206,7 +206,7 @@ union narrowing and missing-return detection across untaken arms.
   the walker borrows unit slices, never clones. Remaining: replace
   `expand_walk*`, `unit_imports`, `scan_harvest_steps` with
   `ClosureBuilder`; `ClosureGraph.directives` becomes the sole
-  resolver and is consumed instead of dropped.
+  resolver and is consumed instead of dropped. Slice 1 landed (uncommitted): the expand_walk and expand_walk_top twins collapsed into one mode-parameterized walker (ExpandMode Full and TopOnly, expand_walk_top deleted); the file-vs-host-vs-bare classification lives once and conditional bodies join only on the Full path. Pin: expansion_full_walks_conditional_bodies_harvest_stays_top_level (production path via expand_import_closure, verified to fail with modes conflated).
 - [ ] PR 2 — `ScopeGraph` + compile-time `TypeTag` lowering + dominance
   rule + return proof. Replace `CleanResolver` + `FrozenLookup` +
   alias/harvest maps with `ScopeGraph` + `BitSet<ImportSiteId>`.

@@ -9040,6 +9040,88 @@ fn file_import_from_runs_nested_imports() {
 }
 
 #[test]
+fn expansion_full_walks_conditional_bodies_harvest_stays_top_level() {
+    // One expansion walker serves both modes: the entry (`Full`)
+    // collects conditional-body file imports (validation is
+    // conservative), while a harvested file (`TopOnly`) contributes
+    // top-level nested imports only, mirroring `import_funcs`.
+    // Bare markers record no file on either path.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "top.oxdock",
+        indoc! {r#"
+                FUNC T(): STRING {
+                 RETURN "t"
+                }
+                EXPORT T
+            "#},
+    );
+    seed_lib(
+        &fs,
+        "entrycond.oxdock",
+        indoc! {r#"
+                FUNC E(): STRING {
+                 RETURN "e"
+                }
+                EXPORT E
+            "#},
+    );
+    seed_lib(
+        &fs,
+        "midcond.oxdock",
+        indoc! {r#"
+                FUNC MC(): STRING {
+                 RETURN "mc"
+                }
+                EXPORT MC
+            "#},
+    );
+    seed_lib(
+        &fs,
+        "mid.oxdock",
+        indoc! {r#"
+                IMPORT ["top.oxdock" AS T]
+                LET $flag: BOOL = true
+                IF $flag {
+                    IMPORT ["midcond.oxdock" AS MC]
+                }
+                FUNC M(): STRING {
+                 RETURN "m"
+                }
+                EXPORT M
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        IMPORT [M FROM "mid.oxdock"]
+        LET $flag: BOOL = true
+        IF $flag {
+            IMPORT ["entrycond.oxdock" AS E]
+        }
+    "#});
+    let mut state = create_exec_state(fs);
+    let files = super::import::expand_import_closure(&mut state, &steps).expect("expansion walks");
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    assert!(
+        paths.contains(&"top.oxdock"),
+        "harvest contributes top-level nested imports, got: {paths:?}"
+    );
+    assert!(
+        paths.contains(&"entrycond.oxdock"),
+        "full mode walks conditional bodies, got: {paths:?}"
+    );
+    assert!(
+        !paths.contains(&"midcond.oxdock"),
+        "harvest skips conditional bodies, got: {paths:?}"
+    );
+    assert!(
+        !paths.contains(&"STD"),
+        "bare markers record no file, got: {paths:?}"
+    );
+}
+
+#[test]
 fn file_import_from_cycle_fails_instead_of_recursing() {
     let fs = MockFs::new();
     seed_lib(
