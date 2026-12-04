@@ -517,7 +517,7 @@ pub fn validate_closure_for_run<P: ProcessManager>(
         .modules
         .entry(self::import::ENTRY_UNIT.to_string())
         .or_default();
-    entry_record.steps = steps.to_vec();
+    entry_record.steps = Arc::from(steps);
     entry_record.top_funcs = top_funcs;
     let graph = self::closure::compile_closure(state, steps)?;
     Ok(graph.exports)

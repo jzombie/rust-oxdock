@@ -1063,7 +1063,7 @@ pub fn validate_script_closure<P: ProcessManager>(
 ) -> DiagnosticResult<ClosureTargets> {
     for file in files {
         let mut local = std::collections::HashSet::new();
-        for step in &file.steps {
+        for step in file.steps.iter() {
             if let StepKind::TypeAlias { name, .. } = &step.kind {
                 local.insert(name.clone());
             }
@@ -4213,7 +4213,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// and runtime definition order; statically-dead steps never
     /// index, like collection.
     fn collect_home(&mut self, file: &super::import::ClosureFile) -> DiagnosticResult<()> {
-        for step in &file.steps {
+        for step in file.steps.iter() {
             if let StepKind::FuncDef {
                 name,
                 params,
@@ -4353,7 +4353,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// read the global alias map.
     fn collect_site(&mut self, site: &ClosureSite, file: &ClosureFile) -> DiagnosticResult<()> {
         let module = file.key.as_str();
-        let steps = file.steps.as_slice();
+        let steps = file.steps.as_ref();
         let alias = site.alias.as_deref();
         let func_names = site.func_names.as_deref();
         let type_names = site.type_names.as_deref();

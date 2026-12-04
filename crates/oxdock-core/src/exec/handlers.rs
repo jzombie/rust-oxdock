@@ -2784,7 +2784,7 @@ fn build_script_entry<P: ProcessManager>(
         }
     };
     Ok(super::native::FuncEntry {
-        meta: super::native::FuncMeta {
+        meta: Arc::new(super::native::FuncMeta {
             name: name.to_string(),
             module: module.clone().unwrap_or_default(),
             kind: super::native::FuncKind::Script,
@@ -2806,7 +2806,7 @@ fn build_script_entry<P: ProcessManager>(
             summary: "DSL-defined function.",
             docs: "Defined via FUNC in script.",
             examples: &[],
-        },
+        }),
         body: FuncBody::Script(super::native::SharedFuncDef::new(
             super::native::FuncDefData {
                 params: resolved_params,

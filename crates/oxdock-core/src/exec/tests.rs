@@ -4567,6 +4567,10 @@ fn aliased_file_imports_share_top_funcs_body_arc() {
         def.ptr_eq(again_def),
         "get() must share the FuncDefData Arc"
     );
+    assert!(
+        Arc::ptr_eq(&entry.meta, &again.meta),
+        "get() must share the FuncMeta Arc"
+    );
     let forked = state.fork();
     let fork_entry = forked.functions.get(&canonical).expect("registered");
     let super::native::FuncBody::Script(fork_def) = &fork_entry.body else {
@@ -4575,6 +4579,78 @@ fn aliased_file_imports_share_top_funcs_body_arc() {
     assert!(
         def.ptr_eq(fork_def),
         "fork() must share the FuncDefData Arc"
+    );
+    assert!(
+        Arc::ptr_eq(&entry.meta, &fork_entry.meta),
+        "fork() must share the FuncMeta Arc"
+    );
+    assert!(
+        state.functions.shares_entries_with(&forked.functions),
+        "fork() must share the entries map Arc"
+    );
+}
+
+#[test]
+fn cached_imports_share_module_steps_arc() {
+    // PR 3 slice 3: the file body allocates once at load; a cached
+    // re-import clones the `Arc`, never the step vector. Drives the
+    // production loader twice (miss then hit) and pins pointer
+    // identity across both loads and the registry record.
+    let lib =
+        "IMPORT [STD]\nEXPORT [FUNC DOUBLE]\nFUNC DOUBLE($x: INT): INT {\n    RETURN $x * 2\n}\n";
+    let fs = MockFs::new();
+    // Phase 1: materialize the lib (closure compile resolves imports
+    // statically, so the file must exist before loading).
+    // `MockFs::clone` shares the underlying files, so phase 2
+    // observes this write.
+    {
+        let write = Step {
+            guard: None,
+            kind: StepKind::Write {
+                path: oxdock_parser::Arg::String("lib.oxdock".to_string(), true),
+                contents: Some(oxdock_parser::Arg::String(lib.to_string(), true)),
+            },
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 0,
+            col: 0,
+        };
+        let steps = vec![write];
+        let mut state = create_exec_state(fs.clone());
+        super::closure::compile_closure(&mut state, &steps).expect("write compiles");
+        let mut proc = MockProcessManager::default();
+        execute_steps(
+            &mut state,
+            &mut proc,
+            &steps,
+            CommandStdin::Null,
+            false,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .expect("lib materializes");
+    }
+    // Phase 2: load twice through the production loader; the second
+    // load is the cache-hit path.
+    let mut state = create_exec_state(fs.clone());
+    let first = super::import::load_import(&mut state, "lib.oxdock").expect("first load");
+    let second = super::import::load_import(&mut state, "lib.oxdock").expect("cached load");
+    assert!(
+        Arc::ptr_eq(&first.steps, &second.steps),
+        "cache-hit load must share the steps Arc, never re-clone"
+    );
+    let lib_key = state
+        .modules
+        .keys()
+        .find(|k| k.as_str() != super::import::ENTRY_UNIT)
+        .cloned()
+        .expect("lib module recorded");
+    assert!(
+        Arc::ptr_eq(&first.steps, &state.modules[&lib_key].steps),
+        "loader must share the registry record's steps Arc"
     );
 }
 

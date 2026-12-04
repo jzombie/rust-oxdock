@@ -1390,17 +1390,20 @@ impl<P: ProcessManager> Clone for FuncBody<P> {
 
 /// One entry in the unified function registry: introspectable metadata
 /// (mandatory for every entry, backing the pre-evaluation arity gate)
-/// plus the executable body.
+/// plus the executable body. `meta` is `Arc`-shared: per-dispatch `get`
+/// bumps the pointer instead of cloning name/module strings plus the
+/// param vector.
 pub(super) struct FuncEntry<P: ProcessManager> {
-    pub(super) meta: FuncMeta,
+    pub(super) meta: Arc<FuncMeta>,
     pub(super) body: FuncBody<P>,
 }
 
-// Manual `Clone` (a derive would demand `P: Clone`).
+// Manual `Clone` (a derive would demand `P: Clone`): entries share
+// their metadata and bodies through the `Arc`s.
 impl<P: ProcessManager> Clone for FuncEntry<P> {
     fn clone(&self) -> Self {
         Self {
-            meta: self.meta.clone(),
+            meta: Arc::clone(&self.meta),
             body: self.body.clone(),
         }
     }
@@ -1527,7 +1530,12 @@ impl PlaceholderClasses {
 }
 
 pub struct FunctionRegistry<P: ProcessManager> {
-    entries: HashMap<String, FuncEntry<P>>,
+    /// Shared entry map: `fork` (every `ASYNC` spawn) clones the `Arc`
+    /// instead of the map keys, while definitions detach through
+    /// `entries_mut` copy-on-write. Sealed before fan-out, so the
+    /// strong count is one on the write path and `make_mut` mutates
+    /// in place.
+    entries: Arc<HashMap<String, FuncEntry<P>>>,
     scopes: Vec<ScopeFrame<P>>,
     pure_shared: Arc<PureTable>,
     /// Script `#` doc comments keyed by qualified `SCRIPT::NAME`.
@@ -1539,7 +1547,7 @@ pub struct FunctionRegistry<P: ProcessManager> {
 impl<P: ProcessManager> FunctionRegistry<P> {
     pub(super) fn with_builtins() -> Self {
         let mut reg = Self {
-            entries: HashMap::new(),
+            entries: Arc::new(HashMap::new()),
             pure_shared: Arc::new(HashMap::new()),
             script_docs: HashMap::new(),
             scopes: vec![ScopeFrame {
@@ -1828,8 +1836,30 @@ impl<P: ProcessManager> FunctionRegistry<P> {
     }
 
     fn insert_native(&mut self, name: String, meta: FuncMeta, body: FuncBody<P>) {
-        self.entries.insert(name, FuncEntry { meta, body });
+        self.entries_mut().insert(
+            name,
+            FuncEntry {
+                meta: Arc::new(meta),
+                body,
+            },
+        );
         self.rebuild_pure_shared();
+    }
+
+    /// Copy-on-write mutation gate for the shared entry map. Single
+    /// owner: every write path (native insert, script definitions,
+    /// jail seals, scope pops) routes here, so a shared fork detaches
+    /// with a full map clone instead of disturbing the parent, while
+    /// uniquely-owned registries mutate in place.
+    fn entries_mut(&mut self) -> &mut HashMap<String, FuncEntry<P>> {
+        Arc::make_mut(&mut self.entries)
+    }
+
+    /// Pointer identity of the shared entry map. Test seam proving
+    /// `fork` shares the allocation and mutation detaches.
+    #[cfg(test)]
+    pub(super) fn shares_entries_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.entries, &other.entries)
     }
 
     /// Rebuild the shared pure table. Runs only on native insertion:
@@ -1839,7 +1869,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
     /// `{{ }}` placeholder expansion resolves.
     fn rebuild_pure_shared(&mut self) {
         let mut table: PureTable = HashMap::new();
-        for (name, entry) in &self.entries {
+        for (name, entry) in self.entries.iter() {
             let func = match &entry.body {
                 FuncBody::Pure(func) => func,
                 FuncBody::Both { pure, .. } => pure,
@@ -1959,10 +1989,10 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             return Err(std_diag::func_duplicate_in_scope(name));
         }
         check_script_param_tags(name, params)?;
-        let old = self.entries.insert(
+        let old = self.entries_mut().insert(
             qualified.clone(),
             FuncEntry {
-                meta: FuncMeta {
+                meta: Arc::new(FuncMeta {
                     name: qualified.clone(),
                     module: SCRIPT_MODULE_NAME.to_string(),
                     kind: FuncKind::Script,
@@ -1988,7 +2018,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                     summary: "DSL-defined function.",
                     docs: "Defined via FUNC in script.",
                     examples: &[],
-                },
+                }),
                 body: FuncBody::Script(SharedFuncDef::new(FuncDefData {
                     params: params.to_vec(),
                     return_type,
@@ -2055,10 +2085,10 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             return Err(std_diag::func_duplicate_in_scope(name));
         }
         check_script_param_tags(name, params)?;
-        let old = self.entries.insert(
+        let old = self.entries_mut().insert(
             qualified.clone(),
             FuncEntry {
-                meta: FuncMeta {
+                meta: Arc::new(FuncMeta {
                     name: qualified.clone(),
                     module: defining.to_string(),
                     kind: FuncKind::Script,
@@ -2082,7 +2112,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                     summary: "DSL-defined function.",
                     docs: "Defined via FUNC in an imported script.",
                     examples: &[],
-                },
+                }),
                 body: FuncBody::Script(SharedFuncDef::new(FuncDefData {
                     params: params.to_vec(),
                     return_type,
@@ -2119,7 +2149,22 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         canonical: &str,
         jail: (WorkspaceSelection, GuardedPath),
     ) {
-        if let Some(entry) = self.entries.get_mut(canonical)
+        // Read-only pre-check first: sealing an already-sealed entry
+        // (cached re-imports repeat this call) or a missing/non-script
+        // key is a no-op that must never detach a fork-shared map via
+        // `entries_mut`. Only a present, unsealed script entry pays
+        // for copy-on-write.
+        let needs_seal = matches!(
+            self.entries.get(canonical),
+            Some(FuncEntry {
+                body: FuncBody::Script(def),
+                ..
+            }) if def.def_jail.is_none()
+        );
+        if !needs_seal {
+            return;
+        }
+        if let Some(entry) = self.entries_mut().get_mut(canonical)
             && let FuncBody::Script(def) = &mut entry.body
         {
             def.seal_jail(jail);
@@ -2142,10 +2187,10 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             return;
         };
         for name in frame.defined {
-            self.entries.remove(&name);
+            self.entries_mut().remove(&name);
         }
         for (name, old) in frame.shadowed {
-            self.entries.insert(name, old);
+            self.entries_mut().insert(name, old);
         }
     }
 
@@ -2180,15 +2225,15 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         self.entries_metas()
     }
 
-    fn meta(&self, name: &str) -> Option<FuncMeta> {
-        self.entries.get(name).map(|entry| entry.meta.clone())
+    fn meta(&self, name: &str) -> Option<Arc<FuncMeta>> {
+        self.entries.get(name).map(|entry| Arc::clone(&entry.meta))
     }
 
     fn native_metas(&self) -> Vec<FuncMeta> {
         let mut out: Vec<FuncMeta> = Vec::new();
         for entry in self.entries.values() {
             if !matches!(entry.body, FuncBody::Script(_)) {
-                out.push(entry.meta.clone());
+                out.push((*entry.meta).clone());
             }
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2203,7 +2248,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         let mut out: Vec<FuncMeta> = Vec::new();
         for entry in self.entries.values() {
             if matches!(entry.body, FuncBody::Pure(_) | FuncBody::Both { .. }) {
-                out.push(entry.meta.clone());
+                out.push((*entry.meta).clone());
             }
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2216,7 +2261,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         let mut out: Vec<FuncMeta> = self
             .entries
             .values()
-            .map(|entry| entry.meta.clone())
+            .map(|entry| (*entry.meta).clone())
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
@@ -2258,7 +2303,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                 .resolve_file_call_key(unit_targets, &qualified)?
                 .unwrap_or_else(|| qualified.clone());
             if let Some(entry) = self.entries.get(&lookup) {
-                let mut meta = entry.meta.clone();
+                let mut meta = (*entry.meta).clone();
                 if lookup != qualified {
                     meta.name = name.clone();
                 }
@@ -2274,7 +2319,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
 impl<P: ProcessManager> Clone for FunctionRegistry<P> {
     fn clone(&self) -> Self {
         Self {
-            entries: self.entries.clone(),
+            entries: Arc::clone(&self.entries),
             scopes: self.scopes.clone(),
             pure_shared: Arc::clone(&self.pure_shared),
             script_docs: self.script_docs.clone(),
@@ -7259,6 +7304,10 @@ mod tests {
             Arc::ptr_eq(&a.body, &body),
             "registry must keep the registered body Arc"
         );
+        assert!(
+            Arc::ptr_eq(&first.meta, &second.meta),
+            "get() must share the FuncMeta Arc"
+        );
     }
 
     #[test]
@@ -7280,6 +7329,80 @@ mod tests {
             GuardedPath::new_root_from_str(".").expect("test root"),
         ));
         assert_eq!(def.def_jail, Some(first), "second seal is a no-op");
+    }
+
+    #[test]
+    fn fork_shares_entries_and_mutation_detaches() {
+        // `fork` (every `ASYNC` spawn) shares the entry map
+        // allocation instead of cloning keys; a definition inside the
+        // fork detaches copy-on-write, leaving the parent intact.
+        let body = test_script_body();
+        let mut reg = FunctionRegistry::<DefaultProcessManager>::with_builtins();
+        reg.define_script(
+            "A",
+            &[],
+            TypeTag::Void,
+            "VOID",
+            false,
+            Arc::clone(&body),
+            None,
+            None,
+        )
+        .expect("define test func");
+        reg.define_script(
+            "SEALED",
+            &[],
+            TypeTag::Void,
+            "VOID",
+            false,
+            Arc::clone(&body),
+            None,
+            Some((
+                WorkspaceSelection::Snapshot,
+                GuardedPath::new_root_from_str(".").expect("test root"),
+            )),
+        )
+        .expect("define sealed test func");
+        let mut forked = reg.clone();
+        assert!(
+            reg.shares_entries_with(&forked),
+            "fork must share the entries map Arc"
+        );
+        // No-op seals while shared must not detach: missing keys and
+        // already-sealed entries pay no copy-on-write.
+        let jail = (
+            WorkspaceSelection::Snapshot,
+            GuardedPath::new_root_from_str(".").expect("test root"),
+        );
+        forked.seal_canonical_jail("NOPE::MISSING", jail.clone());
+        assert!(
+            reg.shares_entries_with(&forked),
+            "missing-key seal must not detach the shared map"
+        );
+        forked.seal_canonical_jail("SCRIPT::SEALED", jail);
+        assert!(
+            reg.shares_entries_with(&forked),
+            "already-sealed entry must not detach the shared map"
+        );
+        forked
+            .define_script("B", &[], TypeTag::Void, "VOID", false, body, None, None)
+            .expect("define fork func");
+        assert!(
+            !reg.shares_entries_with(&forked),
+            "fork mutation must detach copy-on-write"
+        );
+        assert!(
+            reg.get("SCRIPT::B").is_none(),
+            "parent must not observe the fork's definition"
+        );
+        assert!(
+            forked.get("SCRIPT::B").is_some(),
+            "fork keeps its own definition"
+        );
+        assert!(
+            forked.get("SCRIPT::A").is_some(),
+            "fork keeps the shared definitions"
+        );
     }
 
     #[test]

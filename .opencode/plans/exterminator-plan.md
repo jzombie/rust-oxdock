@@ -260,11 +260,28 @@ union narrowing and missing-return detection across untaken arms.
   single `seal_jail` mutation path via `Arc::make_mut` before
   alias/harvest fan-out. Per-call dispatch (`get` / `get_scoped`) and
   `fork` bump the `Arc` instead of deep-cloning `Vec<Step>`.
-  Deferred to later PR 3 slices: per-dispatch `FuncMeta` clones (name /
-  module strings, `Vec<FuncParam>`) still copy on every `get`; `fork`
-  still clones the entries map keys + metas (bodies are cheap now);
-  `ModuleRecord.steps` keeps owned `Vec<Step>` alongside the
-  `top_funcs` Arcs (duplicate storage until `BoundProgram` owns steps).
+  Slice 2 landed (uncommitted): per-dispatch `FuncMeta` shares too.
+  `FuncEntry.meta` is `Arc<FuncMeta>`; `get` / `get_scoped` / `fork`
+  bump the pointer instead of cloning name/module strings plus the
+  param vector. Cold listing paths (`all_metas`, `pure_metas`,
+  `native_metas`, `entries_metas`, `exported_metas`) still mint owned
+  `FuncMeta` from the `Arc`. Pointer-identity tests extended:
+  `registry_get_shares_script_def_by_pointer` and
+  `aliased_file_imports_share_top_funcs_body_arc` assert
+  `Arc::ptr_eq` on `meta` across `get` and `fork`.
+  Deferred to later PR 3 slices: per-func `top_funcs` bodies
+  stay separate smaller `Arc`s cut at load (duplicate storage until
+  `BoundProgram` owns steps).
+  Slice 3 landed: module file bodies reference-share too.
+  `ModuleRecord.steps`, `LoadedFile.steps`, `ExpandedImport.body`,
+  and `ClosureFile.steps` are `Arc<[Step]>` (allocated once in
+  `load_file`, `Arc::clone` on cache hits, into the closure walk, and
+  across `record_site` diamonds); `entry_record.steps` wraps the
+  entry slice once. All `&[Step]` readers borrow through deref or
+  `.as_ref()`; only `for`-loops and one `as_slice` needed mechanical
+  touch-ups. `load_import` / `LoadedFile.steps` are `pub(super)` so
+  the test suite drives the production loader. Pointer-identity test:
+  `cached_imports_share_module_steps_arc` (miss vs hit vs record).
   Slice 1b (AMEND): the `top_funcs`-to-registry boundary shares for
   real. `import_funcs` sources `CollectedFuncDef.body` from the
   defining module's `top_funcs` (steps-scan fallback); `import_file`
@@ -276,6 +293,20 @@ union narrowing and missing-return detection across untaken arms.
   `registry_get_shares_script_def_by_pointer`,
   `seal_jail_mutates_in_place_when_uniquely_owned`,
   `seal_jail_copies_on_write_when_shared` (with body-Arc preservation).
+  Slice 4 landed: the registry entry map shares too.
+  `FunctionRegistry.entries` is `Arc<HashMap<..>>`; `fork` (every
+  `ASYNC` spawn) clones the pointer instead of the map keys, while
+  all five write paths (native insert, both script definitions, jail
+  seals, scope pops) route through the single `entries_mut`
+  copy-on-write gate (`Arc::make_mut`: in-place when uniquely owned,
+  detaching clone when a fork shares). Reads ride deref, plus one
+  `&map` to `.iter()` touch-up. `seal_canonical_jail` pre-checks
+  immutably so no-op seals (missing keys, already-sealed entries)
+  never detach a fork-shared map. `#[cfg(test)] shares_entries_with`
+  seam pins it: `fork_shares_entries_and_mutation_detaches`
+  (share, no-op seals preserve sharing, detach on fork-local define,
+  parent isolation) and the engine
+  `aliased_file_imports_share_top_funcs_body_arc` fork assert.
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 

@@ -305,13 +305,13 @@ pub(crate) fn import_funcs<P: ProcessManager>(
     // importer-relative resolution.
     cx.state.import_stack.push(resolved.clone());
     let outcome: DiagnosticResult<()> = (|| {
-        let aliases = super::typing::collect_type_aliases(&steps, &cx.state.type_env)?;
+        let aliases = super::typing::collect_type_aliases(steps.as_ref(), &cx.state.type_env)?;
         cx.state.set_raw_aliases_for_unit(&key, aliases.clone());
         // Stateful harvests are rejected: the file body never runs, so
         // there is no initialized state for them to observe. Import the
         // file to share its module instead.
         if let Some(offender) =
-            super::static_check::harvest_touches_module(cx.state, &key, &steps, func_names)
+            super::static_check::harvest_touches_module(cx.state, &key, steps.as_ref(), func_names)
                 .map_err(|e| import_diag::import_failed_validation(path, e))?
         {
             return Err(import_diag::import_stateful_harvest(path, &offender));
@@ -340,7 +340,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
         let saved_init_depths = std::mem::take(&mut cx.state.init_scope_depths);
         let mut nested_cause: Option<oxdock_diagnostics::Diagnostic> = None;
         let mut depth: usize = 0;
-        for step in &steps {
+        for step in steps.iter() {
             depth = depth.saturating_add(step.scope_enter);
             if depth == 0 && pre_pass_live(cx, step) {
                 match &step.kind {
@@ -382,7 +382,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
             // Harvest validity lives in `gate_harvested_name` (single
             // owner): unexported means private, undefined means no such
             // function. Both fail here, before anything registers.
-            gate_harvested_name(ExportKind::Func, &steps, &exports, name, path)?;
+            gate_harvested_name(ExportKind::Func, steps.as_ref(), &exports, name, path)?;
             // Share the defining file's `top_funcs` body (allocated once
             // at load): harvesting clones the `Arc`, never the steps.
             // Falls back to a fresh `Arc` when the frame is absent.
@@ -470,7 +470,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                 // Same single owner as funcs above: gate first. The
                 // alias fetch below cannot miss (gated), but keeps loud
                 // failure instead of restating the scan.
-                gate_harvested_name(ExportKind::Type, &steps, &exports, name, path)?;
+                gate_harvested_name(ExportKind::Type, steps.as_ref(), &exports, name, path)?;
                 if !aliases.contains_key(name) {
                     return Err(import_diag::import_unknown_type(path, name, None));
                 }
@@ -759,14 +759,15 @@ fn record_own_harvest_import<P: ProcessManager>(
         }
     }
     let harvested = load_import(cx.state, harvest_path)?;
-    let file_aliases = super::typing::collect_type_aliases(&harvested.steps, &cx.state.type_env)?;
+    let file_aliases =
+        super::typing::collect_type_aliases(harvested.steps.as_ref(), &cx.state.type_env)?;
     for name in harvest_types {
         // Same single owner as `import_funcs`: gate first, persist
         // after. The fetch below cannot miss (gated), but keeps loud
         // failure instead of restating the scan.
         gate_harvested_name(
             ExportKind::Type,
-            &harvested.steps,
+            harvested.steps.as_ref(),
             &harvested.exports,
             name,
             harvest_path,
@@ -1082,7 +1083,7 @@ pub(crate) fn import_file<P: ProcessManager>(
     // bare types resolve against projected sites plus retained edges.
     // Cached re-imports reuse executed sites and skip execution. Runs
     // on every import so new sites attach and bodies re-check.
-    let aliases = super::typing::collect_type_aliases(&steps, &cx.state.type_env)?;
+    let aliases = super::typing::collect_type_aliases(steps.as_ref(), &cx.state.type_env)?;
     cx.state.set_raw_aliases_for_unit(&key, aliases.clone());
     // Record under the importing unit for the runtime placeholder gate:
     // zero-function imports leave no registry keys, so only this record
@@ -1109,13 +1110,13 @@ pub(crate) fn import_file<P: ProcessManager>(
     } else {
         // Phase 2 (init): runs once per file. Shared with harvests so
         // both observe the same module jail (see `ensure_module_init`).
-        let outcome = ensure_module_init(cx, &key, &resolved, &steps, path);
+        let outcome = ensure_module_init(cx, &key, &resolved, steps.as_ref(), path);
         // Re-apply the file's own harvests after the init restore: the
         // restore drops everything but exports, while harvested funcs
         // persist through the registry. Types persist like funcs do, so
         // the file's bodies resolve at call time exactly as validated.
         if outcome.is_ok() {
-            resolve_own_type_harvests(cx, &steps, &resolved)?;
+            resolve_own_type_harvests(cx, steps.as_ref(), &resolved)?;
         }
         outcome?
     };
@@ -1128,7 +1129,7 @@ pub(crate) fn import_file<P: ProcessManager>(
     {
         let func_exported: std::collections::HashSet<&str> =
             exports.funcs.iter().map(|e| e.as_str()).collect();
-        for step in &steps {
+        for step in steps.iter() {
             if let StepKind::FuncDef {
                 name,
                 params,
@@ -1219,12 +1220,14 @@ pub struct ClosureSite {
 /// literal spelling from the first import statement, for error messages;
 /// `dir` is the directory nested harvests resolve against (the file's
 /// own directory, so per-file validation needs no filesystem).
+/// `steps` is `Arc`-shared with the module registry record: diamond
+/// sites share the pointer, never the step vector.
 #[derive(Debug, Clone)]
 pub struct ClosureFile {
     pub key: String,
     pub path: String,
     pub dir: GuardedPath,
-    pub steps: Vec<Step>,
+    pub steps: Arc<[Step]>,
     pub exports: Exports,
     pub sites: Vec<ClosureSite>,
 }
@@ -1553,7 +1556,7 @@ fn record_site(
             key,
             path,
             dir: target.nested.clone(),
-            steps: target.body.clone(),
+            steps: Arc::clone(&target.body),
             exports: target.exports.clone(),
             sites: vec![site],
         }),
@@ -1562,9 +1565,11 @@ fn record_site(
 /// One resolved import target during expansion: the file, its parsed
 /// body, its `EXPORT` metadata (func plus type visibility gates, const
 /// forwarding), and the directory nested imports resolve against.
+/// `body` is `Arc`-shared with the module registry record, never
+/// cloned per expansion site.
 struct ExpandedImport {
     resolved: GuardedPath,
-    body: Vec<Step>,
+    body: Arc<[Step]>,
     exports: Exports,
     nested: GuardedPath,
 }
@@ -1615,7 +1620,9 @@ fn expand_load<P: ProcessManager>(
 /// reject cycles and depth overflow, and reuse the per-run parse cache.
 /// Returns the resolved file; the caller pushes the
 /// scope frame and the import-stack entry around execution.
-fn load_import<P: ProcessManager>(
+/// `pub(super)` so the `exec` test suite can drive the production
+/// loader twice and pin cache-hit `Arc` sharing.
+pub(super) fn load_import<P: ProcessManager>(
     state: &mut ExecState<P>,
     path: &str,
 ) -> DiagnosticResult<LoadedFile> {
@@ -1625,10 +1632,11 @@ fn load_import<P: ProcessManager>(
 }
 
 /// One resolved import target: the file, its parsed body, and its
-/// `EXPORT` visibility gates.
-struct LoadedFile {
+/// `EXPORT` visibility gates. `steps` is `Arc`-shared: cache hits
+/// clone the pointer, never the step vector.
+pub(super) struct LoadedFile {
     resolved: GuardedPath,
-    steps: Vec<Step>,
+    pub(super) steps: Arc<[Step]>,
     exports: Exports,
 }
 
@@ -1664,7 +1672,7 @@ fn load_file<P: ProcessManager>(
     if let Some(record) = state.modules.get(&key) {
         return Ok(LoadedFile {
             resolved,
-            steps: record.steps.clone(),
+            steps: Arc::clone(&record.steps),
             exports: record.exports.clone(),
         });
     }
@@ -1681,18 +1689,20 @@ fn load_file<P: ProcessManager>(
         table,
     )
     .map_err(|e| import_diag::import_parse_failed(path, &e))?;
+    let top_funcs = collect_top_funcs(&parsed.steps);
+    let shared: Arc<[Step]> = Arc::from(parsed.steps);
     state.modules.insert(
         key,
         super::state::ModuleRecord {
-            steps: parsed.steps.clone(),
+            steps: Arc::clone(&shared),
             exports: parsed.exports.clone(),
             init: None,
-            top_funcs: collect_top_funcs(&parsed.steps),
+            top_funcs,
         },
     );
     Ok(LoadedFile {
         resolved,
-        steps: parsed.steps,
+        steps: shared,
         exports: parsed.exports,
     })
 }

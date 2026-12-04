@@ -850,7 +850,11 @@ impl Default for TypeSnapshot {
 /// same record and the same shared state.
 #[derive(Clone, Default)]
 pub(super) struct ModuleRecord {
-    pub(super) steps: Vec<Step>,
+    /// Shared file body: allocated once at load, then shared by `Arc`
+    /// into cache-hit loaders instead of cloning `Vec<Step>` per
+    /// import. Per-func bodies in `top_funcs` are separate smaller
+    /// Arcs cut from these steps at load.
+    pub(super) steps: Arc<[Step]>,
     /// Single-file `EXPORT` metadata: `EXPORT` func names, `EXPORT TYPE`
     /// names, and `EXPORT CONST` names, each in source order. One struct
     /// (never three parallel lists) so the MCP server never confuses a
@@ -894,7 +898,7 @@ impl ModuleRecord {
     /// every constructor seeds the same fields.
     pub(super) fn entry_record(envs: HashMap<String, String>, cwd: GuardedPath) -> Self {
         Self {
-            steps: Vec::new(),
+            steps: Arc::from([]),
             exports: oxdock_parser::Exports::default(),
             init: Some(ModuleInit::entry_seed(envs, cwd)),
             top_funcs: HashMap::new(),
