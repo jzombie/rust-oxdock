@@ -897,6 +897,30 @@ struct ImporterCtx<'a> {
     entry_parent: Option<&'a GuardedPath>,
 }
 
+impl<'a> ImporterCtx<'a> {
+    /// Entry-unit context: entry-first closure-key probing against
+    /// the live base, with the entry parent for sibling lookup.
+    /// Single owner for the entry combination so call sites cannot
+    /// pair `is_entry: true` with a missing parent by hand.
+    fn entry(dir: &'a GuardedPath, entry_parent: Option<&'a GuardedPath>) -> Self {
+        Self {
+            dir,
+            is_entry: true,
+            entry_parent,
+        }
+    }
+
+    /// File-unit context: resolution purely against the file's own
+    /// directory, never entry-first and never with a parent.
+    fn file(dir: &'a GuardedPath) -> Self {
+        Self {
+            dir,
+            is_entry: false,
+            entry_parent: None,
+        }
+    }
+}
+
 /// Validate one `FileHarvest` site's type names against the defining
 /// file's exports. Strict file resolution: the walk already
 /// classified this site as a file harvest, so resolution failure
@@ -1112,28 +1136,11 @@ pub fn validate_script_closure<P: ProcessManager>(
     // file-local defs stay per-file, so same-named types coexist.
     let entry_base = super::import::import_base(exec);
     let entry_parent = exec.entry_file.as_ref().and_then(|entry| entry.parent());
+    let entry_ctx = ImporterCtx::entry(&entry_base, entry_parent.as_ref());
     let outcome: DiagnosticResult<ClosureTargets> = (|| {
-        merge_harvests_in(
-            exec,
-            files,
-            entry,
-            ImporterCtx {
-                dir: &entry_base,
-                is_entry: true,
-                entry_parent: entry_parent.as_ref(),
-            },
-        )?;
+        merge_harvests_in(exec, files, entry, entry_ctx)?;
         for file in files {
-            merge_harvests_in(
-                exec,
-                files,
-                &file.steps,
-                ImporterCtx {
-                    dir: &file.dir,
-                    is_entry: false,
-                    entry_parent: None,
-                },
-            )?;
+            merge_harvests_in(exec, files, &file.steps, ImporterCtx::file(&file.dir))?;
         }
         // Collect funcs per unit so params resolve in the defining
         // file's scope. Harvested funcs land under their import alias
@@ -1165,11 +1172,7 @@ pub fn validate_script_closure<P: ProcessManager>(
         unit_imports(
             entry,
             files,
-            ImporterCtx {
-                dir: &entry_base,
-                is_entry: true,
-                entry_parent: entry_parent.as_ref(),
-            },
+            entry_ctx,
             &mut entry_targets,
             &exec.module_table,
         );
@@ -1179,11 +1182,7 @@ pub fn validate_script_closure<P: ProcessManager>(
             unit_imports(
                 &file.steps,
                 files,
-                ImporterCtx {
-                    dir: &file.dir,
-                    is_entry: false,
-                    entry_parent: None,
-                },
+                ImporterCtx::file(&file.dir),
                 &mut targets,
                 &exec.module_table,
             );
@@ -1316,25 +1315,9 @@ pub fn validate_script_closure<P: ProcessManager>(
                         }
                     }
                 };
-                collect_unit(
-                    super::import::ENTRY_UNIT,
-                    entry,
-                    ImporterCtx {
-                        dir: &entry_base,
-                        is_entry: true,
-                        entry_parent: entry_parent.as_ref(),
-                    },
-                );
+                collect_unit(super::import::ENTRY_UNIT, entry, entry_ctx);
                 for file in files {
-                    collect_unit(
-                        &file.key,
-                        &file.steps,
-                        ImporterCtx {
-                            dir: &file.dir,
-                            is_entry: false,
-                            entry_parent: None,
-                        },
-                    );
+                    collect_unit(&file.key, &file.steps, ImporterCtx::file(&file.dir));
                 }
             }
             // Top-level harvest origins per unit for body seeding:
@@ -1527,11 +1510,7 @@ pub fn validate_script_closure<P: ProcessManager>(
             exec,
             files,
             entry,
-            ImporterCtx {
-                dir: &entry_base,
-                is_entry: true,
-                entry_parent: entry_parent.as_ref(),
-            },
+            entry_ctx,
             super::import::ENTRY_UNIT,
             &mut harvested,
         )?;
@@ -1540,11 +1519,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                 exec,
                 files,
                 &file.steps,
-                ImporterCtx {
-                    dir: &file.dir,
-                    is_entry: false,
-                    entry_parent: None,
-                },
+                ImporterCtx::file(&file.dir),
                 &file.key,
                 &mut harvested,
             )?;
@@ -2996,11 +2971,7 @@ fn patch_body_scopes_earliest_calls(
             unit_imports(
                 &file.steps[..at.min(file.steps.len())],
                 files,
-                ImporterCtx {
-                    dir: &file.dir,
-                    is_entry: false,
-                    entry_parent: None,
-                },
+                ImporterCtx::file(&file.dir),
                 &mut truncated,
                 table,
             );
@@ -3018,11 +2989,7 @@ fn patch_body_scopes_earliest_calls(
         unit_imports(
             &entry[..at.min(entry.len())],
             files,
-            ImporterCtx {
-                dir: entry_dir,
-                is_entry: true,
-                entry_parent,
-            },
+            ImporterCtx::entry(entry_dir, entry_parent),
             &mut truncated,
             table,
         );
