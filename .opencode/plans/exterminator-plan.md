@@ -307,6 +307,24 @@ union narrowing and missing-return detection across untaken arms.
   (share, no-op seals preserve sharing, detach on fork-local define,
   parent isolation) and the engine
   `aliased_file_imports_share_top_funcs_body_arc` fork assert.
+  Slice 5 landed: per-lookup harvest rebuilds deleted. `BindState`
+  carries precomputed `merged_targets` / `merged_entries` (unit base
+  cloned once at `bind_program` start; `FUNC` seed installed once per
+  func), maintained incrementally on scope push/pop (`push_paired` /
+  `pop_paired` with rebuild-on-pop only) and `IMPORT` records
+  (`apply_frame_entry` writes the live frame collision-checked and
+  shadows into the cache). `resolve_nested` collapses three clone
+  branches into one borrow (`&merged_*`, `None` visible; the func
+  `visible` set was redundant with the entries keys), drops the
+  `scoped` param, and never clones `ctx.unit_targets` per bind.
+  Production-path pins: `block_import_serves_repeated_binds...`
+  (same-block record + repeated borrows),
+  `block_import_does_not_leak_to_sibling_after_pop` (pop rebuild
+  isolation, `KEY_DSL_CHECK_VAR_TAG`), and
+  `block_bare_harvest_shadows_outer_and_restores_after_pop`
+  (`merged_entries` shadow + restore). AMEND: `pop_paired` skips the
+  rebuild on import-free pops (no unit-base clone); `apply_frame_entry`
+  writes both maps in one pass with disjoint borrows (no temp `Vec`s).
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 

@@ -1011,6 +1011,15 @@ struct BindState<'a> {
     order_next: usize,
     env: Vec<(ScopeId, Vec<(String, SlotId)>)>,
     imports: Vec<ImportFrame>,
+    /// Merged import views borrowed by every bind: the unit base
+    /// (`ctx.unit_targets` + `unit_top_entries`) plus all live
+    /// frames, rebuilt only on scope push/pop (never per lookup).
+    /// Inside `FUNC` bodies the base is the dominance-filtered seed,
+    /// never the unit top. Single cache so `ctx.unit_targets` stays
+    /// the sole owner of the unit base (borrowed once at init, never
+    /// cloned per bind).
+    merged_targets: super::native::AliasTargets,
+    merged_entries: super::state::HarvestBindings,
     func_depth: usize,
     binds: Vec<BoundBind>,
     refs: Vec<BoundVarRef>,
@@ -1091,6 +1100,89 @@ impl<'a> BindState<'a> {
         for name in names {
             self.push_ref(scope, name);
         }
+    }
+
+    /// Paired scope push: env frame plus an empty import frame. The
+    /// empty frame contributes nothing, so the merged views stay
+    /// valid without a rebuild. Single owner for paired pushes so
+    /// env and imports can never drift apart.
+    fn push_paired(&mut self, scope: ScopeId, vars: Vec<(String, SlotId)>) {
+        self.env.push((scope, vars));
+        self.imports.push(ImportFrame::default());
+    }
+
+    /// Paired scope pop: env frame plus its import frame; rebuild
+    /// the merged views only when the popped frame carried imports.
+    /// Import-free blocks (the common case: `IF`, `FOR`, `WHILE`,
+    /// plain nesting) skip the unit-base clone entirely. Pops run
+    /// once per block (not per bind), so even the non-empty rebuild
+    /// never pays per lookup. Inside `FUNC` bodies the merge covers
+    /// frames only (the seed is `imports[0]`); outside it layers
+    /// frames over the unit base.
+    fn pop_paired(&mut self) {
+        self.env.pop();
+        if let Some(popped) = self.imports.pop()
+            && (!popped.targets.is_empty() || !popped.entries.is_empty())
+        {
+            self.rebuild_merged();
+        }
+    }
+
+    /// Rebuild merged views from the live frames. Runs only on scope
+    /// pop and `FUNC` entry/exit (never per bind). Merge order is
+    /// oldest-first so inner frames shadow outer harvests (last
+    /// wins) and alias targets append in walk order, exactly like
+    /// the old per-lookup merge it replaces.
+    fn rebuild_merged(&mut self) {
+        let (mut targets, mut entries) = if self.func_depth > 0 {
+            (
+                super::native::AliasTargets::new(),
+                super::state::HarvestBindings::new(),
+            )
+        } else {
+            (self.ctx.unit_targets.clone(), self.unit_top_entries.clone())
+        };
+        for frame in &self.imports {
+            for (alias, frame_targets) in &frame.targets {
+                targets
+                    .entry(alias.clone())
+                    .or_default()
+                    .extend(frame_targets.iter().cloned());
+            }
+            for (name, entry) in &frame.entries {
+                entries.insert(name.clone(), entry.clone());
+            }
+        }
+        self.merged_targets = targets;
+        self.merged_entries = entries;
+    }
+
+    /// Apply one lowered frame entry to both the live scope frame
+    /// and the merged views. The frame insert stays collision-checked
+    /// (same-frame distinct shapes fail with the real source); the
+    /// merged insert overwrites (inner shadows outer/base), mirroring
+    /// the rebuild order. Disjoint field borrows write both maps in
+    /// one pass with no intermediate buffers.
+    fn apply_frame_entry(&mut self, entry: ImportFrame, source: &str) -> DiagnosticResult<()> {
+        let Some(frame) = self.imports.last_mut() else {
+            return Err(super::diagnostics::eval_closure_missing_scope_diverged());
+        };
+        for (alias, frame_targets) in entry.targets {
+            frame
+                .targets
+                .entry(alias.clone())
+                .or_default()
+                .extend(frame_targets.iter().cloned());
+            self.merged_targets
+                .entry(alias)
+                .or_default()
+                .extend(frame_targets);
+        }
+        for (name, frame_entry) in entry.entries {
+            insert_frame_entry(frame, name.clone(), frame_entry.clone(), source)?;
+            self.merged_entries.insert(name, frame_entry);
+        }
+        Ok(())
     }
 }
 
@@ -1240,6 +1332,11 @@ pub fn bind_program(input: BindProgramInput<'_>) -> DiagnosticResult<BoundProgra
         order_next: 1,
         env: vec![(scopes.root, Vec::new())],
         imports: vec![ImportFrame::default()],
+        // Single precompute of the unit base: borrowed below, never
+        // rebuilt per bind. Scope pushes/pops and `IMPORT` records
+        // maintain it incrementally.
+        merged_targets: ctx.unit_targets.clone(),
+        merged_entries: unit_top_entries.clone(),
         func_depth: 0,
         binds: Vec::new(),
         refs: Vec::new(),
@@ -1326,11 +1423,9 @@ fn walk_program_lowered(
                     continue;
                 }
                 let child = state.consume(current)?;
-                state.env.push((child, Vec::new()));
-                state.imports.push(ImportFrame::default());
+                state.push_paired(child, Vec::new());
                 walk_program_lowered(body, state, child)?;
-                state.env.pop();
-                state.imports.pop();
+                state.pop_paired();
             }
             LoweredStep::Leaf(step) => {
                 walk_program_leaf(step, state, current)?;
@@ -1405,7 +1500,11 @@ fn walk_program_leaf(
         }
         let saved_env = std::mem::take(&mut state.env);
         let saved_imports = std::mem::take(&mut state.imports);
+        let saved_targets = std::mem::take(&mut state.merged_targets);
+        let saved_entries = std::mem::take(&mut state.merged_entries);
         state.env = vec![(root, override_root), (func_scope, param_frame)];
+        state.merged_targets = seed.targets.clone();
+        state.merged_entries = seed.entries.clone();
         state.imports = vec![seed];
         state.func_depth += 1;
         let lowered_body = super::closure::lower_blocks(body);
@@ -1413,6 +1512,8 @@ fn walk_program_leaf(
         state.func_depth -= 1;
         state.env = saved_env;
         state.imports = saved_imports;
+        state.merged_targets = saved_targets;
+        state.merged_entries = saved_entries;
         outcome?;
         return Ok(());
     }
@@ -1432,13 +1533,12 @@ fn walk_program_leaf(
         // Loop headers always bind, even with an empty body: the
         // child scope, slots, and key/value tags exist regardless.
         let child = state.consume(current)?;
-        let scoped = child != root;
         let mut frame: Vec<(String, SlotId)> = Vec::new();
         if let Some(key) = key_var {
             let stripped = oxdock_parser::strip_sigil(key);
             // Untyped keys iterate positionally: no declared tag.
             let tag = match key_type {
-                Some(spelling) => resolve_nested(state, scoped, stripped, spelling)?,
+                Some(spelling) => resolve_nested(state, stripped, spelling)?,
                 None => TypeTag::Any,
             };
             let slot = state.link(child, stripped)?;
@@ -1454,7 +1554,7 @@ fn walk_program_leaf(
             });
         }
         let stripped = oxdock_parser::strip_sigil(var);
-        let tag = resolve_nested(state, scoped, stripped, var_type)?;
+        let tag = resolve_nested(state, stripped, var_type)?;
         let slot = state.link(child, stripped)?;
         frame.push((stripped.to_string(), slot));
         state.binds.push(BoundBind {
@@ -1467,12 +1567,10 @@ fn walk_program_leaf(
             col: step.col,
         });
         if !body.is_empty() {
-            state.env.push((child, frame));
-            state.imports.push(ImportFrame::default());
+            state.push_paired(child, frame);
             let lowered_body = super::closure::lower_blocks(body);
             walk_program_lowered(&lowered_body, state, child)?;
-            state.env.pop();
-            state.imports.pop();
+            state.pop_paired();
         }
         return Ok(());
     }
@@ -1484,17 +1582,14 @@ fn walk_program_leaf(
                 continue;
             }
             let child = state.consume(current)?;
-            state.env.push((child, Vec::new()));
-            state.imports.push(ImportFrame::default());
+            state.push_paired(child, Vec::new());
             let lowered_body = super::closure::lower_blocks(child_body);
             walk_program_lowered(&lowered_body, state, child)?;
-            state.env.pop();
-            state.imports.pop();
+            state.pop_paired();
         }
         let stripped = oxdock_parser::strip_sigil(var);
-        let scoped = current != root;
         let tag = match spelling {
-            Some(spelling) => resolve_nested(state, scoped, stripped, spelling)?,
+            Some(spelling) => resolve_nested(state, stripped, spelling)?,
             None => TypeTag::String,
         };
         let slot = state.link(current, stripped)?;
@@ -1524,119 +1619,38 @@ fn walk_program_leaf(
             continue;
         }
         let child = state.consume(current)?;
-        state.env.push((child, Vec::new()));
-        state.imports.push(ImportFrame::default());
+        state.push_paired(child, Vec::new());
         let lowered_body = super::closure::lower_blocks(child_body);
         walk_program_lowered(&lowered_body, state, child)?;
-        state.env.pop();
-        state.imports.pop();
+        state.pop_paired();
     }
     Ok(())
 }
 
-/// Tag for one declaration: frame imports innermost-first over
-/// the unit base, failing closed. Inside functions there is no
-/// unit-top fallback and no unfiltered harvests: the seed frame is
-/// the whole dominance-filtered unit-top view, so post-call imports
-/// stay invisible. Outside functions, a miss falls back to the
-/// strict unit-top resolve so unit-wide names keep working.
-fn resolve_nested(
-    state: &BindState<'_>,
-    scoped: bool,
-    var: &str,
-    spelling: &str,
-) -> DiagnosticResult<TypeTag> {
+/// Tag for one declaration through the precomputed merged views:
+/// the unit base plus live frames outside functions, the
+/// dominance-filtered seed plus live frames inside. No per-lookup
+/// rebuild and no `ctx.unit_targets` clone: binds borrow the cache
+/// maintained on scope push/pop and `IMPORT` records. Fails closed
+/// like the walk (`VOID`, syntax, unknown types never `Any`).
+fn resolve_nested(state: &BindState<'_>, var: &str, spelling: &str) -> DiagnosticResult<TypeTag> {
     let ctx = state.ctx;
-    if !scoped {
-        return ctx
-            .snapshot
-            .resolve_tag_with_targets_visible(
-                ctx.unit_key,
-                ctx.unit_targets,
-                ctx.type_exports,
-                spelling,
-                None,
-                Some(state.unit_top_entries),
-            )
-            .map_err(|err| super::diagnostics::check_var_tag(var, err))
-            .and_then(|tag| {
-                ctx.snapshot
-                    .check_declaration_tag(&format!("binding `${var}` declares"), &tag)
-                    .map_err(|err| super::diagnostics::check_var_tag(var, err))?;
-                Ok(tag)
-            });
-    }
-    if state.func_depth > 0 {
-        let mut effective = super::native::AliasTargets::new();
-        for frame in &state.imports {
-            for (alias, targets) in &frame.targets {
-                effective
-                    .entry(alias.clone())
-                    .or_default()
-                    .extend(targets.iter().cloned());
-            }
-        }
-        let mut entries = super::state::HarvestBindings::new();
-        for frame in &state.imports {
-            for (name, entry) in &frame.entries {
-                entries.insert(name.clone(), entry.clone());
-            }
-        }
-        let visible: HashSet<String> = entries.keys().cloned().collect();
-        return ctx
-            .snapshot
-            .resolve_tag_with_targets_visible(
-                ctx.unit_key,
-                &effective,
-                ctx.type_exports,
-                spelling,
-                Some(&visible),
-                Some(&entries),
-            )
-            .map_err(|err| super::diagnostics::check_var_tag(var, err))
-            .and_then(|tag| {
-                ctx.snapshot
-                    .check_declaration_tag(&format!("binding `${var}` declares"), &tag)
-                    .map_err(|err| super::diagnostics::check_var_tag(var, err))?;
-                Ok(tag)
-            });
-    }
-    // Block scopes observe the unit-top harvest view underneath
-    // their own frames (shadowing, never colliding): the root frame
-    // stays empty because unit-top imports already live in the unit
-    // targets, so seed from the precomputed unit-top entries like the
-    // func-entry seed does. Mirrors the runtime newest-first merge
-    // where live scope frames shadow unit-top harvests.
-    let mut effective = ctx.unit_targets.clone();
-    for frame in &state.imports {
-        for (alias, targets) in &frame.targets {
-            effective
-                .entry(alias.clone())
-                .or_default()
-                .extend(targets.iter().cloned());
-        }
-    }
-    let mut entries = state.unit_top_entries.clone();
-    for frame in &state.imports {
-        for (name, entry) in &frame.entries {
-            entries.insert(name.clone(), entry.clone());
-        }
-    }
-    let snapshot = ctx.snapshot;
-    match snapshot.resolve_tag_with_targets_visible(
-        ctx.unit_key,
-        &effective,
-        ctx.type_exports,
-        spelling,
-        None,
-        Some(&entries),
-    ) {
-        Ok(tag) => snapshot
-            .check_declaration_tag(&format!("binding `${var}` declares"), &tag)
-            .map_err(|err| super::diagnostics::check_var_tag(var, err))
-            .map(|()| tag),
-        Err(scoped_err) => Err(super::diagnostics::check_var_tag(var, scoped_err)),
-    }
+    ctx.snapshot
+        .resolve_tag_with_targets_visible(
+            ctx.unit_key,
+            &state.merged_targets,
+            ctx.type_exports,
+            spelling,
+            None,
+            Some(&state.merged_entries),
+        )
+        .map_err(|err| super::diagnostics::check_var_tag(var, err))
+        .and_then(|tag| {
+            ctx.snapshot
+                .check_declaration_tag(&format!("binding `${var}` declares"), &tag)
+                .map_err(|err| super::diagnostics::check_var_tag(var, err))?;
+            Ok(tag)
+        })
 }
 
 /// Record one live `IMPORT` step into the active scope frame.
@@ -1679,16 +1693,11 @@ fn record_walk_import(
         | super::closure::ImportDirective::FileHarvest { path, .. } => path.as_str(),
     };
     let entry = frame_entry_for_directive(&directive, step.guard.as_ref(), state.ctx)?;
-    let Some(frame) = state.imports.last_mut() else {
-        return Err(super::diagnostics::eval_closure_missing_scope_diverged());
-    };
-    for (alias, targets) in entry.targets {
-        frame.targets.entry(alias).or_default().extend(targets);
-    }
-    for (name, entry) in entry.entries {
-        insert_frame_entry(frame, name, entry, source)?;
-    }
-    Ok(())
+    // Single owner for frame + merged updates: the helper applies
+    // the entry to the live frame (collision-checked) and shadows it
+    // into the merged views, so binds borrowing the cache never see
+    // a stale projection.
+    state.apply_frame_entry(entry, source)
 }
 
 /// Type names visible through an executed `ImportSiteSet`: host
@@ -3097,6 +3106,211 @@ mod tests {
         // Walk order: `LET $y` RHS, self-read RHS, trailing `ECHO`.
         // `$other` reads resolve to no slot (never declared).
         assert_eq!(x_slots, vec![Some(outer), Some(outer), Some(inner)]);
+    }
+
+    fn host_import_leaf() -> LoweredStep {
+        leaf(StepKind::ImportFuncs {
+            path: "TEST".to_string(),
+            alias: None,
+            func_names: Vec::new(),
+            type_names: Vec::new(),
+        })
+    }
+
+    fn qualified_bind(var: &str) -> LoweredStep {
+        leaf(StepKind::Bind {
+            var: var.to_string(),
+            decl_type: "TEST::TAG".to_string(),
+            is_const: false,
+            rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Var {
+                name: "$other".to_string(),
+            }),
+        })
+    }
+
+    fn bind_with_host_snapshot(
+        lowered: &[LoweredStep],
+        scopes: &ScopeGraph,
+        snapshot: &super::super::state::TypeSnapshot,
+    ) -> DiagnosticResult<BoundProgramData> {
+        let targets = super::super::native::AliasTargets::new();
+        let all_targets: HashMap<String, super::super::native::AliasTargets> = HashMap::new();
+        let type_exports: HashMap<String, Vec<String>> = HashMap::new();
+        let table = oxdock_parser::ModuleTable::default();
+        let fs = oxdock_fs::MockFs::new();
+        use oxdock_fs::WorkspaceFs as _;
+        let ctx = BindImportCtx {
+            unit_key: super::super::import::ENTRY_UNIT,
+            unit_targets: &targets,
+            all_targets: &all_targets,
+            type_exports: &type_exports,
+            snapshot,
+            files: &[],
+            dir: fs.root().clone(),
+            entry_parent: None,
+            is_entry: true,
+            table: &table,
+            file_exists: HashMap::new(),
+        };
+        bind_program(BindProgramInput {
+            lowered,
+            scopes,
+            calls: &CallGraph::default(),
+            directives: &[],
+            ctx: &ctx,
+            unit_top_entries: &super::super::state::HarvestBindings::new(),
+        })
+    }
+
+    #[test]
+    fn block_import_serves_repeated_binds_through_merged_views() {
+        // Production path (`bind_program`): a block-level `IMPORT`
+        // records once into the merged views, and every later bind in
+        // the same block borrows the cache (no per-lookup rebuild).
+        // Both binds must resolve the host tag identically.
+        let lowered = vec![LoweredStep::Block {
+            guard: None,
+            body: vec![
+                host_import_leaf(),
+                qualified_bind("$a"),
+                qualified_bind("$b"),
+            ],
+            line: 0,
+            col: 0,
+        }];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let mut snapshot = super::super::state::TypeSnapshot::new();
+        snapshot.insert_host_type("TEST", "TAG", TypeTag::String);
+        let program =
+            bind_with_host_snapshot(&lowered, &scopes, &snapshot).expect("block binds resolve");
+        assert_eq!(program.binds.len(), 2);
+        for bind in &program.binds {
+            assert!(super::super::typing::tags_equal(
+                &bind.tag,
+                &TypeTag::String
+            ));
+        }
+    }
+
+    #[test]
+    fn block_import_does_not_leak_to_sibling_after_pop() {
+        // Pop rebuilds the merged views from the remaining frames, so
+        // a sibling block never observes the first block's `IMPORT`.
+        // If the cache leaked, this program would bind cleanly; it
+        // must fail closed on the sibling instead.
+        let lowered = vec![
+            LoweredStep::Block {
+                guard: None,
+                body: vec![host_import_leaf(), qualified_bind("$a")],
+                line: 0,
+                col: 0,
+            },
+            LoweredStep::Block {
+                guard: None,
+                body: vec![qualified_bind("$b")],
+                line: 0,
+                col: 0,
+            },
+        ];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let mut snapshot = super::super::state::TypeSnapshot::new();
+        snapshot.insert_host_type("TEST", "TAG", TypeTag::String);
+        let err = bind_with_host_snapshot(&lowered, &scopes, &snapshot)
+            .expect_err("sibling must not see the import");
+        assert_eq!(err.key(), super::super::diagnostics::KEY_DSL_CHECK_VAR_TAG);
+        assert!(format!("{err:#}").contains('b'), "names sibling: {err:#}");
+    }
+
+    #[test]
+    fn block_bare_harvest_shadows_outer_and_restores_after_pop() {
+        // `merged_entries` shadowing through the production path:
+        // the unit-top bare `TAG` is `STRING`; a block-local bare
+        // `IMPORT [TYPE TAG FROM TEST]` (`INT`) shadows it for binds
+        // in that block only. The sibling block after the pop must
+        // see `STRING` again. A stale cache would serve one shape in
+        // both blocks.
+        fn bare_bind(var: &str) -> LoweredStep {
+            leaf(StepKind::Bind {
+                var: var.to_string(),
+                decl_type: "TAG".to_string(),
+                is_const: false,
+                rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Var {
+                    name: "$other".to_string(),
+                }),
+            })
+        }
+        let lowered = vec![
+            LoweredStep::Block {
+                guard: None,
+                body: vec![
+                    leaf(StepKind::ImportFuncs {
+                        path: "TEST".to_string(),
+                        alias: None,
+                        func_names: Vec::new(),
+                        type_names: vec!["TAG".to_string()],
+                    }),
+                    bare_bind("$a"),
+                ],
+                line: 0,
+                col: 0,
+            },
+            LoweredStep::Block {
+                guard: None,
+                body: vec![bare_bind("$b")],
+                line: 0,
+                col: 0,
+            },
+        ];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let mut snapshot = super::super::state::TypeSnapshot::new();
+        snapshot.insert_host_type("TEST", "TAG", TypeTag::Int);
+        let mut unit_top_entries = super::super::state::HarvestBindings::new();
+        unit_top_entries.insert(
+            "TAG".to_string(),
+            super::super::state::HarvestEntry {
+                raw: super::super::state::RawTarget("TAG".to_string()),
+                shape: Some(TypeTag::String),
+                from_host: true,
+            },
+        );
+        let targets = super::super::native::AliasTargets::new();
+        let all_targets: HashMap<String, super::super::native::AliasTargets> = HashMap::new();
+        let type_exports: HashMap<String, Vec<String>> = HashMap::new();
+        let mut table = oxdock_parser::ModuleTable::default();
+        table.modules.insert("TEST".to_string(), None);
+        let fs = oxdock_fs::MockFs::new();
+        use oxdock_fs::WorkspaceFs as _;
+        let ctx = BindImportCtx {
+            unit_key: super::super::import::ENTRY_UNIT,
+            unit_targets: &targets,
+            all_targets: &all_targets,
+            type_exports: &type_exports,
+            snapshot: &snapshot,
+            files: &[],
+            dir: fs.root().clone(),
+            entry_parent: None,
+            is_entry: true,
+            table: &table,
+            file_exists: HashMap::new(),
+        };
+        let program = bind_program(BindProgramInput {
+            lowered: &lowered,
+            scopes: &scopes,
+            calls: &CallGraph::default(),
+            directives: &[],
+            ctx: &ctx,
+            unit_top_entries: &unit_top_entries,
+        })
+        .expect("shadowed binds resolve");
+        assert_eq!(program.binds.len(), 2);
+        assert!(
+            super::super::typing::tags_equal(&program.binds[0].tag, &TypeTag::Int),
+            "block sees the shadowing harvest"
+        );
+        assert!(
+            super::super::typing::tags_equal(&program.binds[1].tag, &TypeTag::String),
+            "sibling sees the outer harvest after pop"
+        );
     }
 
     #[test]
