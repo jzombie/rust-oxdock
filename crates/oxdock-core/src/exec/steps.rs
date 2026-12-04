@@ -1839,7 +1839,10 @@ mod thread_handle_tests {
         let diag = handle.wait().expect_err("exit request must surface");
         assert_eq!(exit_code_of_diag(&diag), Some(7));
         assert_eq!(diag.key(), step_diag::KEY_EVAL_EXIT_REQUESTED);
-        assert_eq!(diag.fields().get("code"), Some(&"7".to_string()));
+        assert_eq!(
+            diag.fields().get(step_diag::FIELD_CODE),
+            Some(&"7".to_string())
+        );
         assert_eq!(format!("{diag:#}"), "step 2: EXIT requested with code 7");
     }
 
@@ -1852,7 +1855,10 @@ mod thread_handle_tests {
         let diag = handle.reemit_error();
         assert_eq!(exit_code_of_diag(&diag), Some(7));
         assert_eq!(diag.key(), step_diag::KEY_EVAL_EXIT_REQUESTED);
-        assert_eq!(diag.fields().get("code"), Some(&"7".to_string()));
+        assert_eq!(
+            diag.fields().get(step_diag::FIELD_CODE),
+            Some(&"7".to_string())
+        );
     }
 }
 

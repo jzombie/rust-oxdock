@@ -172,7 +172,10 @@ mod tests {
             crate::exec::diagnostics::KEY_EVAL_EXIT_REQUESTED
         );
         assert_eq!(diag.message(), "EXIT requested with code 7");
-        assert_eq!(diag.fields().get("code"), Some(&"7".to_string()));
+        assert_eq!(
+            diag.fields().get(crate::exec::diagnostics::FIELD_CODE),
+            Some(&"7".to_string())
+        );
         assert!(
             diag.source().is_none(),
             "no identical source to duplicate rendering"
