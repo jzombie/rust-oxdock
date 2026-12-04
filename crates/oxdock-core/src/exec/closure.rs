@@ -901,12 +901,20 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                                 if TypeTag::builtin(name).is_some() {
                                     continue;
                                 }
+                                let origin = match (defining.clone(), host.clone()) {
+                                    (Some(file), _) => {
+                                        super::state::TypeHarvestOrigin::File { file }
+                                    }
+                                    (None, Some(host)) => {
+                                        super::state::TypeHarvestOrigin::Host { host }
+                                    }
+                                    (None, None) => continue,
+                                };
                                 edges.push(super::state::RetainedTypeHarvest {
                                     site: sited.site,
                                     is_unit_top: sited.is_unit_top,
                                     name: name.clone(),
-                                    defining: defining.clone(),
-                                    host: host.clone(),
+                                    origin,
                                 });
                             }
                         }
@@ -929,8 +937,9 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                                 site: sited.site,
                                 is_unit_top: sited.is_unit_top,
                                 name: name.clone(),
-                                defining: None,
-                                host: Some(host.clone()),
+                                origin: super::state::TypeHarvestOrigin::Host {
+                                    host: host.clone(),
+                                },
                             });
                         }
                     }

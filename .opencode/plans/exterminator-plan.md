@@ -284,13 +284,14 @@ never `Diagnostic::new` with a literal; tests assert via the const
 or the constructor. Land after PR 2 cuts, before PR 3 registry
 deletion, so the binder error paths have stable owners.
 
-## 7c. RetainedTypeHarvest origin enum (deferred)
+## 7c. RetainedTypeHarvest origin enum (done)
 
-`RetainedTypeHarvest` in `crates/oxdock-core/src/exec/state.rs` stores
-`defining: Option<String>` + `host: Option<String>`, allowing the
-unrepresentable `(None, None)` and `(Some, Some)` states. Replace with a
-single enum (`File(String)` | `Host(String)`) on a future cleanup. Kept
-as two options to stay subtractive and green in the current diff.
+`RetainedTypeHarvest` in `crates/oxdock-core/src/exec/state.rs` now
+stores a single `TypeHarvestOrigin` enum (`File { file }` |
+`Host { host }`), so the unrepresentable `(None, None)` and
+`(Some, Some)` states are gone. Writers in `closure.rs` build the
+enum, `executed_type_harvest_tag` matches on it, tests assert the
+`Host` variant.
 
 ## 8. Review rule
 

@@ -8902,7 +8902,7 @@ fn sited_type_harvest_block_local_resolves_inside_and_fails_after() {
 
 #[test]
 fn sited_host_type_harvest_resolves_when_executed() {
-    // Bare host harvests retain `(defining: None, host: Some)` edges
+    // Bare host harvests retain `Host` origin edges
     // and serve defining-namespace tags only through executed sites:
     // present sites resolve, absent sites fail closed.
     let fs = MockFs::new();
@@ -8938,8 +8938,12 @@ fn sited_host_type_harvest_resolves_when_executed() {
         .iter()
         .find(|e| e.name == "HTYPE")
         .expect("HTYPE edge retained");
-    assert_eq!(edge.defining, None);
-    assert_eq!(edge.host.as_deref(), Some("HOST_X"));
+    assert_eq!(
+        edge.origin,
+        super::state::TypeHarvestOrigin::Host {
+            host: "HOST_X".to_string()
+        }
+    );
     let mut executed = super::closure::ImportSiteSet::new();
     executed.insert(edge.site);
     let tag = state

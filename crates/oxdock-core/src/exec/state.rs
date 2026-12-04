@@ -339,10 +339,18 @@ pub(super) struct RetainedFuncHarvest {
     pub(super) defining: String,
 }
 
+/// Origin of one retained bare type harvest: the defining file key
+/// for file harvests or the owning host module for host harvests.
+/// Single enum so the empty and double origins are unrepresentable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TypeHarvestOrigin {
+    File { file: String },
+    Host { host: String },
+}
+
 /// One bare type-harvest edge retained per import site: the site
-/// that harvests `name` plus the defining file key (`Some` for file
-/// harvests) or the owning host module (`Some` for `HostTypes` and
-/// file-miss file harvests). Sited like func harvests so mutually
+/// that harvests `name` plus its origin (defining file or owning
+/// host module). Sited like func harvests so mutually
 /// exclusive guards and sibling scopes never collapse. Builtin
 /// names are never retained: they resolve through the builtin
 /// branch exactly like unharvested names.
@@ -351,8 +359,7 @@ pub(super) struct RetainedTypeHarvest {
     pub(super) site: super::closure::ImportSiteId,
     pub(super) is_unit_top: bool,
     pub(super) name: String,
-    pub(super) defining: Option<String>,
-    pub(super) host: Option<String>,
+    pub(super) origin: TypeHarvestOrigin,
 }
 
 #[derive(Clone, Default)]
@@ -571,13 +578,10 @@ impl RetainedClosure {
         name: &str,
     ) -> Option<TypeTag> {
         let edge = self.find_executed_type_harvest(unit, executed, name)?;
-        if let Some(defining) = edge.defining.as_deref() {
-            return self.unit_top_alias_tag(defining, name).cloned();
+        match &edge.origin {
+            TypeHarvestOrigin::File { file } => self.unit_top_alias_tag(file, name).cloned(),
+            TypeHarvestOrigin::Host { host } => snapshot.host_owned_tag_free(host, name),
         }
-        if let Some(host) = edge.host.as_deref() {
-            return snapshot.host_owned_tag_free(host, name);
-        }
-        None
     }
 
     /// Verified unit-top `TYPE` alias tag in one lookup: combines
