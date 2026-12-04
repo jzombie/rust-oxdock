@@ -809,7 +809,6 @@ fn module_lets_indexed_for_unit_with_input<P: ProcessManager>(
         type_exports,
         harvest_bindings,
     } = input;
-    let entries = harvest_bindings;
     let mut out = Vec::new();
     for (idx, step) in steps.iter().enumerate() {
         if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
@@ -825,22 +824,20 @@ fn module_lets_indexed_for_unit_with_input<P: ProcessManager>(
                 is_const,
                 ..
             } => {
-                let tag = match entries {
-                    Some(bindings) => exec
-                        .type_env
-                        .resolve_tag_with_targets_visible(
-                            unit,
-                            alias_targets,
-                            type_exports,
-                            decl_type,
-                            None,
-                            Some(bindings),
-                        )
-                        .map_err(|err| check_diag::check_var_tag(var, err))?,
-                    None => exec
-                        .resolve_tag_with_targets(unit, alias_targets, type_exports, decl_type)
-                        .map_err(|err| check_diag::check_var_tag(var, err))?,
-                };
+                // Snapshot-pure on both paths: `None` bindings fail
+                // closed for harvests exactly like unresolvable names,
+                // so single-file probes never observe live runtime state.
+                let tag = exec
+                    .type_env
+                    .resolve_tag_with_targets_visible(
+                        unit,
+                        alias_targets,
+                        type_exports,
+                        decl_type,
+                        None,
+                        harvest_bindings,
+                    )
+                    .map_err(|err| check_diag::check_var_tag(var, err))?;
                 out.push((
                     GuardedLet {
                         name: clean_var(var),

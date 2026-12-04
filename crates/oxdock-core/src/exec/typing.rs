@@ -392,12 +392,7 @@ impl TypeSnapshot {
     /// `None` lists nothing (no live view on build/LSP paths), so
     /// listings match `TYPES()` which projects the same live set.
     /// Single owner so diagnostics match `TYPES()`.
-    pub fn visible_harvest_names(
-        &self,
-        unit: &str,
-        harvest_visible: Option<&HashSet<String>>,
-    ) -> Vec<String> {
-        let _ = unit;
+    pub fn visible_harvest_names(&self, harvest_visible: Option<&HashSet<String>>) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         if let Some(visible) = harvest_visible {
             for name in visible {
@@ -433,7 +428,7 @@ impl TypeSnapshot {
         }
         known_types.sort();
         let mut known_aliases = self.alias_names_for_unit(unit);
-        for harvested in self.visible_harvest_names(unit, harvest_visible) {
+        for harvested in self.visible_harvest_names(harvest_visible) {
             if !known_aliases.contains(&harvested) {
                 known_aliases.push(harvested);
             }
