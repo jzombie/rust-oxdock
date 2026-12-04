@@ -1190,11 +1190,11 @@ pub fn validate_script_closure<P: ProcessManager>(
             // resolved tables drive resolution, raws drive target text.
             // Project spelled values to target strings; coordinates stay
             // on the bound vectors, never in the raw directory.
-            for (unit, map) in &raw_bare {
+            for (unit, map) in raw_bare {
                 exec.set_raw_aliases_for_unit(
-                    unit,
-                    map.iter()
-                        .map(|(name, spelled)| (name.clone(), spelled.target.clone()))
+                    &unit,
+                    map.into_iter()
+                        .map(|(name, spelled)| (name, spelled.target))
                         .collect(),
                 );
             }

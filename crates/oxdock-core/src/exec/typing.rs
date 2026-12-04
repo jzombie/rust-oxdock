@@ -1318,10 +1318,9 @@ impl<'a> CleanResolver<'a> {
             return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
         }
         if let Some(spelled) = self.raw_bare.get(unit).and_then(|m| m.get(name)) {
-            let target = spelled.target.clone();
             self.stack.push((unit.to_string(), name.to_string()));
             self.hop_stack.push(0);
-            let parsed = parse_spelling(&target)?;
+            let parsed = parse_spelling(&spelled.target)?;
             // Own right-hand side starts at the incoming depth: `TYPE
             // T = LIST<...>` budgets exactly like `LET $x:
             // LIST<...>`. Only traversing into another alias inside
