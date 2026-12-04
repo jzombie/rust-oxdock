@@ -1095,8 +1095,8 @@ impl ModuleInit {
             vars: HashMap::new(),
             const_vars: HashSet::new(),
             return_value: Value::string(String::new()),
-            envs,
-            inherit_names: Vec::new(),
+            envs: Arc::new(envs),
+            inherit_names: Arc::from([]),
             selection: WorkspaceSelection::Snapshot,
             cwd,
         }
@@ -1163,14 +1163,17 @@ pub(super) struct ModuleInit {
     /// caller-established values stay out). `INHERIT_ENV` names are
     /// re-read from the host at each call (see `inherit_names`),
     /// since a re-inherit of an already-present value leaves no delta
-    /// yet must still admit the name.
-    pub(super) envs: HashMap<String, String>,
+    /// yet must still admit the name. `Arc`-shared: per-call
+    /// `callee_file_ctx` bumps the pointer instead of cloning the
+    /// map, while prelude mutations detach through `Arc::make_mut`.
+    pub(super) envs: Arc<HashMap<String, String>>,
     /// Top-level `INHERIT_ENV` names of the module file, re-established
     /// from the host on every module-owned call. A module never
     /// inherits its caller's environment; each file declares what it
     /// reads, and the values flow from the host (or literals) at
-    /// init/call time.
-    pub(super) inherit_names: Vec<String>,
+    /// init/call time. `Arc`-shared like `envs`; prelude pushes
+    /// rebuild the slice, per-call reads bump the pointer.
+    pub(super) inherit_names: Arc<[String]>,
     /// The module top-level jail (#322): the workspace selection and
     /// cwd as the init body left them. Module-owned `FUNC`s restore
     /// this on entry (unless the body overrides it), so a callee
@@ -1511,8 +1514,8 @@ impl KeeperExpiry {
 /// selection, cwd). One alias shared by the resolver and every call
 /// site, never a restated tuple.
 pub(super) type FileCallCtx = (
-    HashMap<String, String>,
-    Vec<String>,
+    Arc<HashMap<String, String>>,
+    Arc<[String]>,
     WorkspaceSelection,
     GuardedPath,
 );
@@ -1754,8 +1757,8 @@ impl<P: ProcessManager> ExecState<P> {
     /// caller to the snapshot jail, so a module never observes the
     /// importer workspace. The surrounding `push_scope` restores the
     /// caller afterwards.
-    pub(super) fn reset_module_env(&mut self, envs: HashMap<String, String>) {
-        self.envs = Arc::new(envs);
+    pub(super) fn reset_module_env(&mut self, envs: Arc<HashMap<String, String>>) {
+        self.envs = envs;
     }
 
     /// Entry top-level tracking (#322 follow-up): true only for the

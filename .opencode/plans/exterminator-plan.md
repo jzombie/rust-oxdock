@@ -380,7 +380,7 @@ union narrowing and missing-return detection across untaken arms.
    Cleanup landed: check_site_harvest_collision drops the
    redundant unit parameter (fallback reads query.unit) and borrows
    the owned entry (no raw/shape clones on collision hits).
-   Slice 10 landed (uncommitted): jail seal keys on the executing
+   Slice 10 landed: jail seal keys on the executing
    definition site. define_func seals raw.jail by exact line and col
    (plus jail.is_none) instead of rescanning params equality plus a
    live-env guard re-evaluation per definition execution, sharing
@@ -390,6 +390,20 @@ union narrowing and missing-return detection across untaken arms.
    holds the executing def alone and the predicates agree on every
    reachable input; the seal path stays pinned by the existing
    callee-jail engine tests through run_steps_with_manager.
+   Slice 11 landed (uncommitted): module init envs share by Arc.
+   ModuleInit.envs is Arc<HashMap> and inherit_names Arc<[String]>,
+   so per-script-call callee_file_ctx bumps two pointers instead of
+   cloning the map plus the names vector; reset_module_env takes
+   the Arc directly (ExecState.envs already Arc, so no map clone
+   on either side). Entry prelude mutations run through
+   Arc::make_mut (in place when unshared, copy-on-write to isolate
+   any live ASYNC fork sharing modules) gated on a non-empty delta
+   so no-op INHERIT_ENV steps never detach a fork-shared map;
+   inherit pushes rebuild the slice; the frozen post-init Arc
+   is shared immutably afterwards. Pin:
+   module_init_envs_share_arc_across_calls (production path via
+   execute_steps with caller ENV shadowing plus Arc::ptr_eq on
+   init envs and inherit-names across repeated callee_file_ctx reads).
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 

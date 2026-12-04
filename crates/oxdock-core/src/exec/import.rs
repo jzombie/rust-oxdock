@@ -1046,8 +1046,8 @@ fn ensure_module_init<P: ProcessManager>(
             vars: drained,
             const_vars: drained_consts,
             return_value: value.clone(),
-            envs: module_env,
-            inherit_names,
+            envs: Arc::new(module_env),
+            inherit_names: Arc::from(inherit_names),
             selection: init_selection,
             cwd: init_cwd,
         });

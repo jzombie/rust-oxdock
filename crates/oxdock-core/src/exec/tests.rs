@@ -11480,6 +11480,83 @@ fn file_import_module_env_ignores_caller_values() {
     );
 }
 
+/// Module-init env sharing (PR 3 slice 11): per-call
+/// `callee_file_ctx` bumps the init envs `Arc` instead of cloning
+/// the map, so repeated module calls share one allocation. The
+/// script proves behavior is preserved (caller `ENV` never leaks
+/// in); the pointer assertions prove the sharing.
+#[test]
+fn module_init_envs_share_arc_across_calls() {
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "helper.oxdock",
+        indoc! {r#"
+            ENV SHARED=module-val
+            FUNC WHICH(): STRING {
+                RETURN "{{ env:SHARED }}"
+            }
+            EXPORT WHICH
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT ["helper.oxdock" AS H]
+        ENV SHARED=caller-val
+        LET $a: STRING = H::WHICH()
+        ASSERT_EQ $a "module-val"
+        LET $b: STRING = H::WHICH()
+        ASSERT_EQ $b "module-val"
+    "#});
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    execute_steps(
+        &mut state,
+        &mut proc,
+        &steps,
+        CommandStdin::Null,
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("isolated module calls run");
+    let lib_key = state
+        .modules
+        .keys()
+        .find(|k| k.as_str() != super::import::ENTRY_UNIT)
+        .cloned()
+        .expect("lib module recorded");
+    let init = state.modules[&lib_key]
+        .init
+        .as_ref()
+        .expect("lib init recorded");
+    let ctx1 = state
+        .callee_file_ctx(Some(lib_key.as_str()), None)
+        .expect("callee ctx resolves");
+    let ctx2 = state
+        .callee_file_ctx(Some(lib_key.as_str()), None)
+        .expect("callee ctx resolves again");
+    assert!(
+        Arc::ptr_eq(&init.envs, &ctx1.0),
+        "callee ctx must share the init envs Arc"
+    );
+    assert!(
+        Arc::ptr_eq(&init.inherit_names, &ctx1.1),
+        "callee ctx must share the init inherit-names Arc"
+    );
+    assert!(
+        Arc::ptr_eq(&ctx1.0, &ctx2.0),
+        "repeated callee ctx must share one envs allocation"
+    );
+    assert!(
+        Arc::ptr_eq(&ctx1.1, &ctx2.1),
+        "repeated callee ctx must share one inherit-names allocation"
+    );
+}
+
 #[test]
 fn file_import_module_capture_let_resolves() {
     // Module top-level capture initializers drain into the shared store

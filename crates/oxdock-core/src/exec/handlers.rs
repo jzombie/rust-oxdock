@@ -85,23 +85,34 @@ pub(super) fn inherit_env<P: ProcessManager>(
     if track_entry {
         // Entry prelude capture: the entry record's init store holds
         // the top-level names and values re-read from the engine on
-        // every entry call, mirroring module init capture.
+        // every entry call, mirroring module init capture. `make_mut`
+        // mutates in place when unshared and detaches copy-on-write
+        // to isolate any live `ASYNC` fork sharing `modules`; the
+        // non-empty gate below keeps no-op `INHERIT_ENV` steps from
+        // detaching a fork-shared map.
         if let Some(init) = cx
             .state
             .modules
             .get_mut(super::import::ENTRY_UNIT)
             .and_then(|record| record.init.as_mut())
         {
-            for key in &removals {
-                init.envs.remove(key);
-            }
-            for (key, value) in &inserts {
-                init.envs.insert(key.clone(), value.clone());
-            }
-            for key in keys {
-                if !init.inherit_names.contains(key) {
-                    init.inherit_names.push(key.clone());
+            if !removals.is_empty() || !inserts.is_empty() {
+                let init_envs = Arc::make_mut(&mut init.envs);
+                for key in &removals {
+                    init_envs.remove(key);
                 }
+                for (key, value) in &inserts {
+                    init_envs.insert(key.clone(), value.clone());
+                }
+            }
+            if keys.iter().any(|key| !init.inherit_names.contains(key)) {
+                let mut names = init.inherit_names.to_vec();
+                for key in keys {
+                    if !names.contains(key) {
+                        names.push(key.clone());
+                    }
+                }
+                init.inherit_names = Arc::from(names);
             }
         }
     }
@@ -186,7 +197,7 @@ pub(super) fn env<P: ProcessManager>(
             .get_mut(super::import::ENTRY_UNIT)
             .and_then(|record| record.init.as_mut())
     {
-        init.envs.insert(key.to_owned(), value.to_owned());
+        Arc::make_mut(&mut init.envs).insert(key.to_owned(), value.to_owned());
     }
     Ok(())
 }
