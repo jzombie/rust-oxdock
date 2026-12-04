@@ -1164,9 +1164,12 @@ pub fn validate_script_closure<P: ProcessManager>(
         let mut entry_targets: super::native::AliasTargets = HashMap::new();
         unit_imports(
             entry,
-            &entry_base,
             files,
-            entry_parent.as_ref(),
+            ImporterCtx {
+                dir: &entry_base,
+                is_entry: true,
+                entry_parent: entry_parent.as_ref(),
+            },
             &mut entry_targets,
             &exec.module_table,
         );
@@ -1175,9 +1178,12 @@ pub fn validate_script_closure<P: ProcessManager>(
             let mut targets = HashMap::new();
             unit_imports(
                 &file.steps,
-                &file.dir,
                 files,
-                None,
+                ImporterCtx {
+                    dir: &file.dir,
+                    is_entry: false,
+                    entry_parent: None,
+                },
                 &mut targets,
                 &exec.module_table,
             );
@@ -1236,21 +1242,17 @@ pub fn validate_script_closure<P: ProcessManager>(
                 // their defining file key; unresolved paths fall back
                 // to host names exactly like the previous step scan,
                 // failing closed later when no host owns the name.
-                let mut collect_unit = |importer: &str,
-                                        dir: &GuardedPath,
-                                        is_entry: bool,
-                                        entry_parent: Option<&GuardedPath>,
-                                        steps: &[Step]| {
+                let mut collect_unit = |importer: &str, steps: &[Step], ctx: ImporterCtx<'_>| {
                     let lowered = super::closure::lower_blocks(steps);
                     let directives =
                         super::closure::lower_imports(&lowered, &exec.module_table, |path| {
-                            if is_entry {
-                                super::import::top_level_file_exists(exec, dir, &[], path)
+                            if ctx.is_entry {
+                                super::import::top_level_file_exists(exec, ctx.dir, &[], path)
                             } else {
                                 super::import::top_level_file_exists(
                                     exec,
-                                    dir,
-                                    std::slice::from_ref(dir),
+                                    ctx.dir,
+                                    std::slice::from_ref(ctx.dir),
                                     path,
                                 )
                             }
@@ -1268,11 +1270,11 @@ pub fn validate_script_closure<P: ProcessManager>(
                             ) =>
                             {
                                 let defining = super::import::resolve_static_top_level(
-                                    entry_parent,
-                                    dir,
+                                    ctx.entry_parent,
+                                    ctx.dir,
                                     files,
                                     &path,
-                                    is_entry,
+                                    ctx.is_entry,
                                 );
                                 let origin = match defining {
                                     Some(file) => super::state::TypeHarvestOrigin::File { file },
@@ -1316,13 +1318,23 @@ pub fn validate_script_closure<P: ProcessManager>(
                 };
                 collect_unit(
                     super::import::ENTRY_UNIT,
-                    &entry_base,
-                    true,
-                    entry_parent.as_ref(),
                     entry,
+                    ImporterCtx {
+                        dir: &entry_base,
+                        is_entry: true,
+                        entry_parent: entry_parent.as_ref(),
+                    },
                 );
                 for file in files {
-                    collect_unit(&file.key, &file.dir, false, None, &file.steps);
+                    collect_unit(
+                        &file.key,
+                        &file.steps,
+                        ImporterCtx {
+                            dir: &file.dir,
+                            is_entry: false,
+                            entry_parent: None,
+                        },
+                    );
                 }
             }
             // Top-level harvest origins per unit for body seeding:
@@ -2380,15 +2392,15 @@ fn file_env_union(steps: &[Step]) -> HashSet<String> {
 /// block fails closed instead of seeing a binding whose step may
 /// never execute. `FUNC` bodies never land here either (their
 /// overlays in `collect_body_scopes` start from this same table).
-/// `entry_parent` enables entry-first key matching for the entry
-/// unit; file units pass `None`. Single owner for the closure's
-/// per-unit import view; dead steps register nowhere. The target
-/// map's key set is the alias set: no parallel `HashSet` is kept.
+/// The caller supplies the importer-unit resolution context (see
+/// `ImporterCtx`): entry selects entry-first key matching, file units
+/// resolve purely against their own directory. Single owner for the
+/// closure's per-unit import view; dead steps register nowhere. The
+/// target map's key set is the alias set: no parallel `HashSet` is kept.
 fn unit_imports(
     steps: &[Step],
-    dir: &GuardedPath,
     files: &[ClosureFile],
-    entry_parent: Option<&GuardedPath>,
+    ctx: ImporterCtx<'_>,
     targets: &mut super::native::AliasTargets,
     table: &oxdock_parser::ModuleTable,
 ) {
@@ -2398,10 +2410,18 @@ fn unit_imports(
     // Only unit-top sites seed the table; block-nested and dead imports
     // resolve from walk frames instead (or nowhere). Truncation callers
     // lower the prefix slice itself, so no index mapping is needed.
-    let is_entry = entry_parent.is_some();
+    // The caller supplies the importer-unit resolution context (see
+    // `ImporterCtx`): entry-first probing is explicit, never inferred.
     let lowered = super::closure::lower_blocks(steps);
     let imported = super::closure::lower_imports(&lowered, table, |path| {
-        super::import::resolve_static_top_level(entry_parent, dir, files, path, is_entry).is_some()
+        super::import::resolve_static_top_level(
+            ctx.entry_parent,
+            ctx.dir,
+            files,
+            path,
+            ctx.is_entry,
+        )
+        .is_some()
     });
     for (directive, _, is_unit_top, guard) in imported {
         if !is_unit_top {
@@ -2423,11 +2443,11 @@ fn unit_imports(
             }
             super::closure::ImportDirective::FileFull { path, alias, .. } => {
                 let defining = super::import::resolve_static_top_level(
-                    entry_parent,
-                    dir,
+                    ctx.entry_parent,
+                    ctx.dir,
                     files,
                     &path,
-                    is_entry,
+                    ctx.is_entry,
                 );
                 let host = if defining.is_none() {
                     Some(path.clone())
@@ -2449,11 +2469,11 @@ fn unit_imports(
                 // alias table.
                 let Some(alias) = alias else { continue };
                 let defining = super::import::resolve_static_top_level(
-                    entry_parent,
-                    dir,
+                    ctx.entry_parent,
+                    ctx.dir,
                     files,
                     &path,
-                    is_entry,
+                    ctx.is_entry,
                 );
                 let host = if defining.is_none() {
                     Some(path.clone())
@@ -2975,9 +2995,12 @@ fn patch_body_scopes_earliest_calls(
             let mut truncated: super::native::AliasTargets = HashMap::new();
             unit_imports(
                 &file.steps[..at.min(file.steps.len())],
-                &file.dir,
                 files,
-                None,
+                ImporterCtx {
+                    dir: &file.dir,
+                    is_entry: false,
+                    entry_parent: None,
+                },
                 &mut truncated,
                 table,
             );
@@ -2994,9 +3017,12 @@ fn patch_body_scopes_earliest_calls(
         let mut truncated: super::native::AliasTargets = HashMap::new();
         unit_imports(
             &entry[..at.min(entry.len())],
-            entry_dir,
             files,
-            entry_parent,
+            ImporterCtx {
+                dir: entry_dir,
+                is_entry: true,
+                entry_parent,
+            },
             &mut truncated,
             table,
         );
