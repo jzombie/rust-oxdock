@@ -554,29 +554,6 @@ impl ClosureGraph {
     }
 }
 
-/// Tag gate for variable declarations: resolve the spelling, then
-/// run the declaration-position gate. Snapshot-pure (no live
-/// execution state), so the compile-once binder and direct tests
-/// share it. Single owner for the `binding $var declares` wrap.
-pub(crate) fn resolve_bind_tag(
-    snapshot: &super::state::TypeSnapshot,
-    key: &str,
-    targets: &super::native::AliasTargets,
-    type_exports: &HashMap<String, Vec<String>>,
-    var: &str,
-    spelling: &str,
-) -> DiagnosticResult<TypeTag> {
-    snapshot
-        .resolve_tag_with_targets(key, targets, type_exports, spelling)
-        .map_err(|err| super::diagnostics::check_var_tag(var, err))
-        .and_then(|tag| {
-            snapshot
-                .check_declaration_tag(&format!("binding `${var}` declares"), &tag)
-                .map_err(|err| super::diagnostics::check_var_tag(var, err))?;
-            Ok(tag)
-        })
-}
-
 /// File-existence probes for one unit's every `IMPORT` path:
 /// precomputed once so the binder lowers imports without I/O.
 /// Stack and dir mirror the `lower_imports` probe at each unit.
@@ -727,28 +704,47 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
             table,
             file_exists,
         };
+        let unit_entries = super::type_binder::unit_top_harvest_view(unit_directives, &bind_ctx)?;
+        // One lexical pass per unit: binds, refs, and import
+        // frames share the scope cursor and env, so they can never
+        // disagree.
+        let program = super::type_binder::bind_program(super::type_binder::BindProgramInput {
+            lowered,
+            scopes: unit_scopes,
+            calls: unit_calls,
+            directives: unit_directives,
+            ctx: &bind_ctx,
+            unit_top_entries: &unit_entries,
+        })?;
         func_sigs.insert(
             unit,
             super::type_binder::bind_unit_func_sigs(
                 lowered,
                 unit_scopes,
                 &mut |name, params| {
-                    super::native::resolve_script_params_with_targets_visible(
-                        state,
+                    snapshot.resolve_script_params_visible(
                         key,
                         targets,
                         &type_exports,
                         name,
                         params,
                         None,
+                        Some(&unit_entries),
                     )
                 },
                 &mut |name, spelling| {
-                    state
-                        .resolve_tag_with_targets(key, targets, &type_exports, spelling)
+                    snapshot
+                        .resolve_tag_with_targets_visible(
+                            key,
+                            targets,
+                            &type_exports,
+                            spelling,
+                            None,
+                            Some(&unit_entries),
+                        )
                         .map_err(|err| super::diagnostics::check_func_tag(name, err))
                         .and_then(|tag| {
-                            state
+                            snapshot
                                 .check_return_tag(&format!("function `{name}` returns"), &tag)
                                 .map_err(|err| super::diagnostics::check_func_tag(name, err))?;
                             Ok(tag)
@@ -756,16 +752,6 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                 },
             )?,
         );
-        // One lexical pass per unit: binds, refs, and import
-        // frames share the scope cursor and env, so they can never
-        // disagree.
-        let program = super::type_binder::bind_program(
-            lowered,
-            unit_scopes,
-            unit_calls,
-            unit_directives,
-            &bind_ctx,
-        )?;
         binds.insert(unit, program.binds);
         bound_exprs.insert(unit, program.refs);
         return_proofs.insert(

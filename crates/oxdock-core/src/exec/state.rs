@@ -725,12 +725,6 @@ pub struct HostModuleTypes {
 pub struct TypeRegistry {
     /// Defining unit key to bare `NAME` to resolved tag.
     pub units: HashMap<String, HashMap<String, TypeTag>>,
-    /// Per-unit harvested bare imports: importer unit to bare `NAME`
-    /// to resolved tag. Bare names are collision-checked globally
-    /// (mirroring the runtime bare-global merge) while visibility stays
-    /// per importing unit, so qualified reads never leak through
-    /// unrelated harvests.
-    pub harvested: HashMap<String, HashMap<String, TypeTag>>,
 }
 
 /// ProcessManager-free type environment snapshot for LSP and other

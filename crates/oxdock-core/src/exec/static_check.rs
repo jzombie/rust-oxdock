@@ -416,16 +416,16 @@ struct Checker<'a, P: ProcessManager> {
     /// `entry_lets` union.
     entry_let_scopes: HashMap<FuncSite, Vec<GuardedLet>>,
     /// Per-entry-function top-level harvest view: unit-top harvest
-    /// names executed before the function's earliest reachable call
+    /// origins executed before the function's earliest reachable call
     /// site, keyed by [`FuncSite`] like `body_scopes`. Missing
     /// entries (uncalled, single-file probes) fall back to the full
     /// `top_harvests` union.
-    entry_harvest_scopes: HashMap<FuncSite, HashSet<String>>,
+    entry_harvest_scopes: HashMap<FuncSite, HashMap<String, super::state::TypeHarvestOrigin>>,
     /// Per-file-function top-level harvest view for calls during the
     /// file's own init: keyed by [`UnitFuncSite`]. Calls from
     /// outside observe the whole file (init already ran), so missing
     /// entries fall back to the full union like entry functions do.
-    file_harvest_scopes: HashMap<UnitFuncSite, HashSet<String>>,
+    file_harvest_scopes: HashMap<UnitFuncSite, HashMap<String, super::state::TypeHarvestOrigin>>,
     /// The entry's top-level `ENV` / `INHERIT_ENV` union, plus one per
     /// module key. Function bodies seed from the union covering their
     /// file: a module function sees its own file's prelude
@@ -478,14 +478,20 @@ struct Checker<'a, P: ProcessManager> {
     /// the importing unit like the runtime harvest map. Entry imports
     /// key under `"entry"`.
     harvested: HashMap<(String, String), String>,
-    /// Top-level bare-harvest names per unit: the subset of harvested
+    /// Top-level bare-harvest origins per unit: the subset of harvested
     /// names imported at the unit's top level (outside any `FUNC`
-    /// body or block). Function bodies seed their walk from exactly
-    /// these (call-time leniency), so one function's local harvest
-    /// never leaks into a sibling body, mirroring the per-function
-    /// import overlays. The top-level walk itself starts empty and
-    /// accumulates in execution order instead of reading this map.
-    top_harvests: HashMap<String, HashSet<String>>,
+    /// body or block), each with its defining file or owning host.
+    /// Function bodies seed their walk from exactly these (call-time
+    /// leniency), so one function's local harvest never leaks into a
+    /// sibling body, mirroring the per-function import overlays. The
+    /// top-level walk itself starts empty and accumulates in execution
+    /// order instead of reading this map.
+    top_harvests: HashMap<String, HashMap<String, super::state::TypeHarvestOrigin>>,
+    /// Precomputed leaf bindings per unit from `top_harvests`, built
+    /// once per closure after the unit tables exist. Collection reads
+    /// the active unit's map instead of rebuilding origins on every
+    /// type lookup and function definition.
+    harvest_bindings: HashMap<String, super::state::HarvestBindings>,
     /// Outbound alias targets for the checked unit: `ALIAS` to
     /// (defining file, import guard) pairs. `resolve_call` requires a
     /// unique resolvable target, so same-alias different-file imports
@@ -652,6 +658,99 @@ pub(crate) fn harvest_touches_module<P: ProcessManager>(
     Ok(None)
 }
 
+/// Defining-namespace shape for one harvest origin: file harvests
+/// resolve in the defining file's unit table, host harvests through
+/// the shared host-ownership rule, builtins and unresolvable names
+/// yield `None`. Snapshot-pure (no live execution state), so static
+/// validation never observes a prior run's retained closure. Single
+/// owner for the origin leaf so body seeding, collection, and the
+/// walk-time shape cannot disagree.
+fn harvest_origin_shape(
+    snapshot: &super::state::TypeSnapshot,
+    name: &str,
+    origin: &super::state::TypeHarvestOrigin,
+) -> Option<TypeTag> {
+    if TypeTag::builtin(name).is_some() {
+        return None;
+    }
+    match origin {
+        super::state::TypeHarvestOrigin::File { file } => snapshot
+            .type_registry
+            .units
+            .get(file)
+            .and_then(|m| m.get(name))
+            .cloned(),
+        super::state::TypeHarvestOrigin::Host { host } => snapshot.host_owned_tag_free(host, name),
+    }
+}
+
+/// Live leaf bindings from walk shapes: the runtime
+/// `HarvestBindings` single owner shared here so static leaf
+/// resolution cannot drift from execution. `from_host` stays
+/// false (tag resolution needs shapes only; host reporting
+/// reads `is_host_harvest_for_unit` at runtime).
+fn harvest_entries_from_shapes(shapes: &HashMap<String, TypeTag>) -> super::state::HarvestBindings {
+    let mut out = super::state::HarvestBindings::new();
+    for (name, tag) in shapes {
+        out.insert(
+            name.clone(),
+            super::state::HarvestEntry {
+                raw: super::state::RawTarget(String::new()),
+                shape: Some(tag.clone()),
+                from_host: false,
+            },
+        );
+    }
+    out
+}
+
+/// Live harvest bindings for a top-level origin set: resolvable
+/// shapes become leaf entries, builtins and unresolvable names stay
+/// absent and fall through to the builtin/unknown branches. Single
+/// owner for the origin-to-binding projection so collection and body
+/// seeding serve identical shapes.
+fn harvest_entries_for_origins(
+    snapshot: &super::state::TypeSnapshot,
+    origins: &HashMap<String, super::state::TypeHarvestOrigin>,
+) -> super::state::HarvestBindings {
+    let mut shapes: HashMap<String, TypeTag> = HashMap::new();
+    for (name, origin) in origins {
+        if let Some(tag) = harvest_origin_shape(snapshot, name, origin) {
+            shapes.insert(name.clone(), tag);
+        }
+    }
+    harvest_entries_from_shapes(&shapes)
+}
+
+/// Precomputed leaf bindings for every unit's top-level origins:
+/// built once per closure after the unit tables exist, so collection
+/// never rebuilds origins per lookup. Single owner for the per-unit
+/// projection; checkers clone the map instead of restating the loop.
+fn build_harvest_bindings(
+    snapshot: &super::state::TypeSnapshot,
+    top_harvests: &HashMap<String, HashMap<String, super::state::TypeHarvestOrigin>>,
+) -> HashMap<String, super::state::HarvestBindings> {
+    let mut out = HashMap::new();
+    for (unit, origins) in top_harvests {
+        out.insert(unit.clone(), harvest_entries_for_origins(snapshot, origins));
+    }
+    out
+}
+
+/// Input bundle for indexed top-level `LET` collection: the steps to
+/// scan plus the namespace they resolve against. `harvest_bindings`
+/// carries the unit's precomputed top-level leaf bindings (`None` on
+/// single-file probes, which fail closed for harvests); when present,
+/// they serve harvested shapes exactly like execution does.
+struct ModuleLetsInput<'a, P: ProcessManager> {
+    exec: &'a ExecState<P>,
+    steps: &'a [Step],
+    unit: &'a str,
+    alias_targets: &'a super::native::AliasTargets,
+    type_exports: &'a HashMap<String, Vec<String>>,
+    harvest_bindings: Option<&'a super::state::HarvestBindings>,
+}
+
 /// Top-level `LET` bindings of one file body: the declarations that
 /// execution makes visible to that file's functions (drained into the
 /// shared store for modules, held in the outer scope for the entry).
@@ -670,19 +769,13 @@ fn module_lets_for_unit<P: ProcessManager>(
         .collect())
 }
 
-fn module_lets_for_unit_with_targets<P: ProcessManager>(
-    steps: &[Step],
-    exec: &ExecState<P>,
-    unit: &str,
-    alias_targets: &super::native::AliasTargets,
-    type_exports: &HashMap<String, Vec<String>>,
+fn module_lets_for_unit_with_input<P: ProcessManager>(
+    input: ModuleLetsInput<'_, P>,
 ) -> DiagnosticResult<Vec<GuardedLet>> {
-    Ok(
-        module_lets_indexed_for_unit_with_targets(steps, exec, unit, alias_targets, type_exports)?
-            .into_iter()
-            .map(|(binding, _)| binding)
-            .collect(),
-    )
+    Ok(module_lets_indexed_for_unit_with_input(input)?
+        .into_iter()
+        .map(|(binding, _)| binding)
+        .collect())
 }
 
 fn module_lets_indexed_for_unit<P: ProcessManager>(
@@ -691,20 +784,32 @@ fn module_lets_indexed_for_unit<P: ProcessManager>(
     unit: &str,
 ) -> DiagnosticResult<Vec<(GuardedLet, usize)>> {
     // Single-file / runtime path: live `AliasTargets` for the unit.
-    // Closure validation passes explicit file targets via the
-    // `_with_targets` twin below, so unimported names fail per file.
+    // Harvests fail closed on probes (no origins), so unimported and
+    // unexecuted names fail per file exactly like closure validation.
     let alias_targets = super::import::unit_alias_targets(exec, unit);
     let exports = super::typing::module_type_exports_map(exec);
-    module_lets_indexed_for_unit_with_targets(steps, exec, unit, &alias_targets, &exports)
+    module_lets_indexed_for_unit_with_input(ModuleLetsInput {
+        exec,
+        steps,
+        unit,
+        alias_targets: &alias_targets,
+        type_exports: &exports,
+        harvest_bindings: None,
+    })
 }
 
-fn module_lets_indexed_for_unit_with_targets<P: ProcessManager>(
-    steps: &[Step],
-    exec: &ExecState<P>,
-    unit: &str,
-    alias_targets: &super::native::AliasTargets,
-    type_exports: &HashMap<String, Vec<String>>,
+fn module_lets_indexed_for_unit_with_input<P: ProcessManager>(
+    input: ModuleLetsInput<'_, P>,
 ) -> DiagnosticResult<Vec<(GuardedLet, usize)>> {
+    let ModuleLetsInput {
+        exec,
+        steps,
+        unit,
+        alias_targets,
+        type_exports,
+        harvest_bindings,
+    } = input;
+    let entries = harvest_bindings;
     let mut out = Vec::new();
     for (idx, step) in steps.iter().enumerate() {
         if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
@@ -720,9 +825,22 @@ fn module_lets_indexed_for_unit_with_targets<P: ProcessManager>(
                 is_const,
                 ..
             } => {
-                let tag = exec
-                    .resolve_tag_with_targets(unit, alias_targets, type_exports, decl_type)
-                    .map_err(|err| check_diag::check_var_tag(var, err))?;
+                let tag = match entries {
+                    Some(bindings) => exec
+                        .type_env
+                        .resolve_tag_with_targets_visible(
+                            unit,
+                            alias_targets,
+                            type_exports,
+                            decl_type,
+                            None,
+                            Some(bindings),
+                        )
+                        .map_err(|err| check_diag::check_var_tag(var, err))?,
+                    None => exec
+                        .resolve_tag_with_targets(unit, alias_targets, type_exports, decl_type)
+                        .map_err(|err| check_diag::check_var_tag(var, err))?,
+                };
                 out.push((
                     GuardedLet {
                         name: clean_var(var),
@@ -1018,11 +1136,12 @@ pub fn validate_script_closure<P: ProcessManager>(
             );
             file_targets.insert(file.key.clone(), targets);
         }
-        // Top-level bare-harvest names per unit, filled alongside the
-        // table build below: function bodies seed their walk from
+        // Top-level bare-harvest origins per unit, filled alongside
+        // the table build below: function bodies seed their walk from
         // exactly these (call-time leniency), while nested harvests
         // stay scoped to their own walk.
-        let mut top_harvests: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut top_harvests: HashMap<String, HashMap<String, super::state::TypeHarvestOrigin>> =
+            HashMap::new();
         // Per-unit canonical type tables: each importer's qualified
         // `ALIAS::NAME` resolves in the defining file's own namespace
         // (never the importer's), storing `TypeTag` directly so
@@ -1154,17 +1273,28 @@ pub fn validate_script_closure<P: ProcessManager>(
                     collect_unit(&file.key, &file.dir, false, None, &file.steps);
                 }
             }
-            // Top-level harvest names per unit for body seeding:
+            // Top-level harvest origins per unit for body seeding:
             // function bodies resolve harvests call-time leniently,
             // but only top-level harvests are visible there; nested
             // (function- or block-local) harvests stay scoped to
             // their own walk, mirroring the per-function overlays.
             for req in &to_harvest {
                 if req.top_level {
-                    top_harvests
-                        .entry(req.importer.clone())
-                        .or_default()
-                        .insert(req.name.clone());
+                    let origin = match (&req.defining, &req.host) {
+                        (Some(file), _) => {
+                            Some(super::state::TypeHarvestOrigin::File { file: file.clone() })
+                        }
+                        (None, Some(host)) => {
+                            Some(super::state::TypeHarvestOrigin::Host { host: host.clone() })
+                        }
+                        (None, None) => None,
+                    };
+                    if let Some(origin) = origin {
+                        top_harvests
+                            .entry(req.importer.clone())
+                            .or_default()
+                            .insert(req.name.clone(), origin);
+                    }
                 }
             }
             bound_type_aliases = super::typing::build_unit_tables(
@@ -1194,6 +1324,10 @@ pub fn validate_script_closure<P: ProcessManager>(
             // no global insertion here (which previously leaked across
             // units and collided on same-alias reuse).
         }
+        // Leaf bindings once per closure: built here after the unit
+        // tables exist, then cloned into every checker instead of
+        // rebuilding origins per file (`O(N)`, never `O(N^2)`).
+        let harvest_bindings = build_harvest_bindings(&exec.type_env, &top_harvests);
         // Per-function overlays: file-top imports plus each body
         // subtree, so function-local imports resolve inside their
         // function without leaking into sibling functions or the
@@ -1223,6 +1357,8 @@ pub fn validate_script_closure<P: ProcessManager>(
             checker.active_unit = super::import::ENTRY_UNIT.to_string();
             checker.alias_targets = entry_targets.clone();
             checker.file_targets = file_targets.clone();
+            checker.top_harvests = top_harvests.clone();
+            checker.harvest_bindings = harvest_bindings.clone();
             checker.module_type_exports = files
                 .iter()
                 .map(|f| (f.key.clone(), f.exports.types.clone()))
@@ -1263,13 +1399,14 @@ pub fn validate_script_closure<P: ProcessManager>(
             }
             extend_funcs_checked(&mut all_funcs, checker.funcs, "entry")?;
             home_funcs.extend(checker.home_funcs);
-            entry_lets = module_lets_for_unit_with_targets(
-                entry,
+            entry_lets = module_lets_for_unit_with_input(ModuleLetsInput {
                 exec,
-                super::import::ENTRY_UNIT,
-                &entry_targets,
-                &checker.module_type_exports,
-            )?;
+                steps: entry,
+                unit: super::import::ENTRY_UNIT,
+                alias_targets: &entry_targets,
+                type_exports: &checker.module_type_exports,
+                harvest_bindings: harvest_bindings.get(super::import::ENTRY_UNIT),
+            })?;
             Ok(())
         })?;
         for file in files {
@@ -1282,6 +1419,8 @@ pub fn validate_script_closure<P: ProcessManager>(
                 checker.active_unit = file.key.clone();
                 checker.alias_targets = file_targets.get(&file.key).cloned().unwrap_or_default();
                 checker.file_targets = file_targets.clone();
+                checker.top_harvests = top_harvests.clone();
+                checker.harvest_bindings = harvest_bindings.clone();
                 checker.module_type_exports = files
                     .iter()
                     .map(|f| (f.key.clone(), f.exports.types.clone()))
@@ -1295,13 +1434,14 @@ pub fn validate_script_closure<P: ProcessManager>(
                 harvest_first.extend(checker.harvest_first);
                 all_lets.insert(
                     file.key.clone(),
-                    module_lets_for_unit_with_targets(
-                        &file.steps,
+                    module_lets_for_unit_with_input(ModuleLetsInput {
                         exec,
-                        &file.key,
-                        &checker.alias_targets,
-                        &checker.module_type_exports,
-                    )?,
+                        steps: &file.steps,
+                        unit: &file.key,
+                        alias_targets: &checker.alias_targets,
+                        type_exports: &checker.module_type_exports,
+                        harvest_bindings: harvest_bindings.get(&file.key),
+                    })?,
                 );
                 all_const_exports.insert(file.key.clone(), file.exports.consts.clone());
                 Ok(())
@@ -1359,17 +1499,27 @@ pub fn validate_script_closure<P: ProcessManager>(
             .collect();
         let entry_let_scopes = entry_let_scopes(
             entry,
-            &all_funcs,
-            exec,
-            &entry_targets,
-            &type_exports_for_scopes,
+            EntryLetScopesInput {
+                all_funcs: &all_funcs,
+                lets: ModuleLetsInput {
+                    exec,
+                    steps: entry,
+                    unit: super::import::ENTRY_UNIT,
+                    alias_targets: &entry_targets,
+                    type_exports: &type_exports_for_scopes,
+                    harvest_bindings: harvest_bindings.get(super::import::ENTRY_UNIT),
+                },
+            },
         )?;
         let entry_harvest_scopes = entry_harvest_scopes(entry, &all_funcs, &top_harvests);
         // Per-file harvest views for module functions called during
         // their own file's init: lexical like the entry. Calls from
         // outside observe the whole file (init already ran), so
         // missing entries fall back to the full union.
-        let mut file_harvest_scopes: HashMap<UnitFuncSite, HashSet<String>> = HashMap::new();
+        let mut file_harvest_scopes: HashMap<
+            UnitFuncSite,
+            HashMap<String, super::state::TypeHarvestOrigin>,
+        > = HashMap::new();
         for file in files {
             for (key, scoped) in
                 unit_harvest_scopes(&file.steps, &all_funcs, &top_harvests, &file.key)
@@ -1459,6 +1609,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &file_targets,
                     import_ctx,
                     &top_harvests,
+                    &harvest_bindings,
                 );
                 checker.active_unit = super::import::unit_key(owner.as_deref()).to_string();
                 let ty = checker.func_return(&key, 0)?;
@@ -1534,6 +1685,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &file_targets,
                     import_ctx,
                     &top_harvests,
+                    &harvest_bindings,
                 );
                 checker.active_unit = module.clone();
                 let ty = checker.func_return_owned(&info, &canonical, 0)?;
@@ -1565,11 +1717,18 @@ pub fn validate_script_closure<P: ProcessManager>(
             alias_targets: &super::native::AliasTargets,
             body_scopes: &BodyScopes,
             entry_let_scopes: &HashMap<FuncSite, Vec<GuardedLet>>,
-            entry_harvest_scopes: &HashMap<FuncSite, HashSet<String>>,
-            file_harvest_scopes: &HashMap<UnitFuncSite, HashSet<String>>,
+            entry_harvest_scopes: &HashMap<
+                FuncSite,
+                HashMap<String, super::state::TypeHarvestOrigin>,
+            >,
+            file_harvest_scopes: &HashMap<
+                UnitFuncSite,
+                HashMap<String, super::state::TypeHarvestOrigin>,
+            >,
             file_targets: &HashMap<String, super::native::AliasTargets>,
             import_ctx: Option<ImportResolveCtx<'a>>,
-            top_harvests: &HashMap<String, HashSet<String>>,
+            top_harvests: &HashMap<String, HashMap<String, super::state::TypeHarvestOrigin>>,
+            harvest_bindings: &HashMap<String, super::state::HarvestBindings>,
         ) -> Checker<'a, P> {
             let mut checker = Checker::new(exec);
             checker.funcs = funcs.clone();
@@ -1597,6 +1756,7 @@ pub fn validate_script_closure<P: ProcessManager>(
             checker.file_targets = file_targets.clone();
             checker.body_scopes = body_scopes.clone();
             checker.top_harvests = top_harvests.clone();
+            checker.harvest_bindings = harvest_bindings.clone();
             checker.build_env_unions(entry, files);
             checker
         }
@@ -1633,6 +1793,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                     is_entry: true,
                 }),
                 &top_harvests,
+                &harvest_bindings,
             )
             .check_top_level(entry)
         })?;
@@ -1668,6 +1829,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                         is_entry: false,
                     }),
                     &top_harvests,
+                    &harvest_bindings,
                 )
                 .check_import_body(&file.key, &file.steps, Some(&file.key))
             })?;
@@ -2431,20 +2593,17 @@ fn template_call_names(text: &str, out: &mut Vec<String>) {
 /// instead of seeding the full union. Uncalled functions keep the
 /// full union: dead code observes nothing, so it stays lenient like
 /// the single-file probes.
+struct EntryLetScopesInput<'a, P: ProcessManager> {
+    all_funcs: &'a HashMap<String, FuncInfo>,
+    lets: ModuleLetsInput<'a, P>,
+}
+
 fn entry_let_scopes<P: ProcessManager>(
     entry: &[Step],
-    all_funcs: &HashMap<String, FuncInfo>,
-    exec: &ExecState<P>,
-    alias_targets: &super::native::AliasTargets,
-    type_exports: &HashMap<String, Vec<String>>,
+    input: EntryLetScopesInput<'_, P>,
 ) -> DiagnosticResult<HashMap<FuncSite, Vec<GuardedLet>>> {
-    let indexed = module_lets_indexed_for_unit_with_targets(
-        entry,
-        exec,
-        super::import::ENTRY_UNIT,
-        alias_targets,
-        type_exports,
-    )?;
+    let EntryLetScopesInput { all_funcs, lets } = input;
+    let indexed = module_lets_indexed_for_unit_with_input(lets)?;
     // Direct top-level mentions per bare name (definitions excluded:
     // their bodies run at call time, not at their step).
     let mut top_direct: HashMap<String, usize> = HashMap::new();
@@ -2644,33 +2803,34 @@ fn unit_ordered_harvests(steps: &[Step]) -> Vec<(String, usize)> {
 }
 
 /// Per-function top-level harvest view for one unit: unit-top
-/// harvest names executed before the function's earliest reachable
+/// harvest origins executed before the function's earliest reachable
 /// call site, keyed by [`FuncSite`]. Missing entries
 /// (uncalled, single-file probes) fall back to the full union:
 /// dead code stays lenient like the single-file probes.
 fn unit_harvest_scopes(
     steps: &[Step],
     all_funcs: &HashMap<String, FuncInfo>,
-    top_harvests: &HashMap<String, HashSet<String>>,
+    top_harvests: &HashMap<String, HashMap<String, super::state::TypeHarvestOrigin>>,
     unit: &str,
-) -> HashMap<FuncSite, HashSet<String>> {
+) -> HashMap<FuncSite, HashMap<String, super::state::TypeHarvestOrigin>> {
     let ordered = unit_ordered_harvests(steps);
     if ordered.is_empty() {
         return HashMap::new();
     }
     let earliest = unit_earliest_calls(steps, all_funcs, unit);
-    let unit_top: HashSet<String> = top_harvests.get(unit).cloned().unwrap_or_default();
+    let unit_top: HashMap<String, super::state::TypeHarvestOrigin> =
+        top_harvests.get(unit).cloned().unwrap_or_default();
     let mut out = HashMap::new();
     for (key, at) in &earliest {
         if *at == usize::MAX {
             continue;
         }
-        let scoped: HashSet<String> = ordered
-            .iter()
-            .filter(|(_, hidx)| *hidx < *at)
-            .map(|(n, _)| n.clone())
-            .filter(|n| unit_top.contains(n))
-            .collect();
+        let mut scoped: HashMap<String, super::state::TypeHarvestOrigin> = HashMap::new();
+        for (name, _) in ordered.iter().filter(|(_, hidx)| *hidx < *at) {
+            if let Some(origin) = unit_top.get(name) {
+                scoped.insert(name.clone(), origin.clone());
+            }
+        }
         out.insert(key.clone(), scoped);
     }
     out
@@ -2682,8 +2842,8 @@ fn unit_harvest_scopes(
 fn entry_harvest_scopes(
     entry: &[Step],
     all_funcs: &HashMap<String, FuncInfo>,
-    top_harvests: &HashMap<String, HashSet<String>>,
-) -> HashMap<FuncSite, HashSet<String>> {
+    top_harvests: &HashMap<String, HashMap<String, super::state::TypeHarvestOrigin>>,
+) -> HashMap<FuncSite, HashMap<String, super::state::TypeHarvestOrigin>> {
     unit_harvest_scopes(entry, all_funcs, top_harvests, super::import::ENTRY_UNIT)
 }
 
@@ -3286,6 +3446,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             harvest_first: HashMap::new(),
             harvested: HashMap::new(),
             top_harvests: HashMap::new(),
+            harvest_bindings: HashMap::new(),
             entry_let_scopes: HashMap::new(),
             entry_harvest_scopes: HashMap::new(),
             file_harvest_scopes: HashMap::new(),
@@ -3308,17 +3469,20 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     }
 
     /// Unit-scoped type resolution for this walk: the owning unit's
-    /// frozen tables plus this walk's unit-top alias targets (never
-    /// caller globals), so unimported `ALIAS::NAME` fails closed per
-    /// body. Function-local and block-local `IMPORT`s resolve via
-    /// `effective_alias_targets` at walk sites; this top-level entry
-    /// covers collection and other unit-top-only paths.
+    /// local tables plus top-level harvest origins plus this walk's
+    /// unit-top alias targets (never caller globals), so unimported
+    /// `ALIAS::NAME` fails closed per body. Function-local and
+    /// block-local `IMPORT`s resolve via `effective_alias_targets`
+    /// at walk sites; this top-level entry covers collection and
+    /// other unit-top-only paths.
     fn resolve_tag(&self, name: &str) -> DiagnosticResult<TypeTag> {
-        self.exec.resolve_tag_with_targets(
+        self.exec.type_env.resolve_tag_with_targets_visible(
             &self.active_unit,
             &self.alias_targets,
             &self.module_type_exports,
             name,
+            None,
+            self.harvest_bindings.get(&self.active_unit),
         )
     }
 
@@ -3336,7 +3500,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// of the frozen first shape.
     fn resolve_tag_in_env(&self, env: &Env, name: &str) -> DiagnosticResult<TypeTag> {
         let visible = env.visible_harvests();
-        let entries = Self::harvest_entries_from_shapes(&env.visible_harvest_shapes());
+        let entries = harvest_entries_from_shapes(&env.visible_harvest_shapes());
         self.exec.type_env.resolve_tag_with_targets_visible(
             &self.active_unit,
             &self.effective_alias_targets(env),
@@ -3347,58 +3511,37 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         )
     }
 
-    /// Live leaf bindings from walk shapes: the runtime
-    /// `HarvestBindings` single owner shared here so static leaf
-    /// resolution cannot drift from execution. `from_host` stays
-    /// false (tag resolution needs shapes only; host reporting
-    /// reads `is_host_harvest_for_unit` at runtime).
-    fn harvest_entries_from_shapes(
-        shapes: &HashMap<String, TypeTag>,
-    ) -> super::state::HarvestBindings {
-        let mut out = super::state::HarvestBindings::new();
-        for (name, tag) in shapes {
+    /// Defining-namespace shapes for an origin set: each top-level
+    /// harvest resolves in its defining file's unit (or owning host)
+    /// for body seeding (call-time leniency). Missing entries
+    /// (builtins, which bypass host tables, and unresolvable names)
+    /// seed `None` gating only and resolve through the builtin
+    /// branch exactly like unharvested names. Single owner for the
+    /// seed lookup so body seeding cannot drift from walk-time
+    /// shapes.
+    fn harvest_shapes_for_names(
+        &self,
+        harvests: &HashMap<String, super::state::TypeHarvestOrigin>,
+    ) -> HashMap<String, Option<TypeTag>> {
+        let mut out = HashMap::new();
+        for (name, origin) in harvests {
             out.insert(
                 name.clone(),
-                super::state::HarvestEntry {
-                    raw: super::state::RawTarget(String::new()),
-                    shape: Some(tag.clone()),
-                    from_host: false,
-                },
+                harvest_origin_shape(&self.exec.type_env, name, origin),
             );
         }
         out
     }
 
-    /// Frozen first-shapes for a name set: the unit's built table
-    /// supplies each top-level harvest's defining-namespace shape
-    /// for body seeding (call-time leniency). Missing entries
-    /// (builtins, which bypass host tables) seed `None` gating only
-    /// and resolve through the builtin branch exactly like
-    /// unharvested names. Single owner for the seed lookup so body
-    /// seeding cannot drift from the frozen build.
-    fn harvest_shapes_for_names(
-        &self,
-        unit: &str,
-        names: &HashSet<String>,
-    ) -> HashMap<String, Option<TypeTag>> {
-        let mut out = HashMap::new();
-        let frozen = self.exec.type_env.type_registry.harvested.get(unit);
-        for name in names {
-            let tag = frozen.and_then(|m| m.get(name)).cloned();
-            out.insert(name.clone(), tag);
-        }
-        out
-    }
-
     /// Defining-namespace shape for one bare harvest seen at walk
-    /// time: file harvests resolve in the defining file's unit,
+    /// time: file harvests resolve in the defining file's unit table,
     /// host harvests through the shared host-ownership rule. Single
     /// owner for walk-time shapes so `IF`/`ELSE` siblings resolve
-    /// each branch's own shape instead of the frozen first shape.
+    /// each branch's own shape instead of a shared first shape.
     /// Builtins bypass host tables everywhere (a bare `PIPE` is the
     /// builtin tag, never STD's `Custom` descriptor), so builtin
     /// harvests return `None` here and resolve through the builtin
-    /// branch exactly like the frozen build does. Returns `None`
+    /// branch exactly like unharvested names. Returns `None`
     /// when unresolvable here: callers gate the name and fall back
     /// to the builtin branch, failing closed like unimported names.
     fn static_harvest_shape(&self, path: &str, name: &str) -> Option<TypeTag> {
@@ -3416,17 +3559,16 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 path,
                 ctx.is_entry,
             );
-            if let Some(fkey) = defining {
-                if let Ok(tag) = self.exec.resolve_tag_for_unit(&fkey, name) {
-                    return Some(tag);
-                }
-            } else if let Some(tag) = self.exec.type_env.host_owned_tag_free(path, name) {
-                return Some(tag);
-            }
-        } else if let Some(tag) = self.exec.type_env.host_owned_tag_free(path, name) {
-            return Some(tag);
+            let origin = match defining {
+                Some(file) => super::state::TypeHarvestOrigin::File { file },
+                None => super::state::TypeHarvestOrigin::Host {
+                    host: path.to_string(),
+                },
+            };
+            harvest_origin_shape(&self.exec.type_env, name, &origin)
+        } else {
+            self.exec.type_env.host_owned_tag_free(path, name)
         }
-        None
     }
 
     /// Phase A: collect every `FuncDef` in the tree, resolving param
@@ -3982,7 +4124,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             name,
             params,
             None,
-            None,
+            self.harvest_bindings.get(&self.active_unit),
         )?;
         let declared = self
             .resolve_tag(return_type)
@@ -4557,9 +4699,9 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 info.line,
                 info.col,
             )) {
-                own_shapes = Some(self.harvest_shapes_for_names(unit, scoped));
-            } else if let Some(top) = self.top_harvests.get(unit).cloned() {
-                own_shapes = Some(self.harvest_shapes_for_names(unit, &top));
+                own_shapes = Some(self.harvest_shapes_for_names(scoped));
+            } else if let Some(top) = self.top_harvests.get(unit) {
+                own_shapes = Some(self.harvest_shapes_for_names(top));
             }
         } else if let Some(scoped) = self.file_harvest_scopes.get(&UnitFuncSite::new(
             unit.to_string(),
@@ -4569,9 +4711,9 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         )) {
             // Called during the file's own init: observe only
             // harvests executed before the earliest in-file call.
-            own_shapes = Some(self.harvest_shapes_for_names(unit, scoped));
-        } else if let Some(top) = self.top_harvests.get(unit).cloned() {
-            own_shapes = Some(self.harvest_shapes_for_names(unit, &top));
+            own_shapes = Some(self.harvest_shapes_for_names(scoped));
+        } else if let Some(top) = self.top_harvests.get(unit) {
+            own_shapes = Some(self.harvest_shapes_for_names(top));
         }
         let mut pushed_harvest = false;
         if let Some(mut shapes) = own_shapes {
@@ -4580,7 +4722,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             if let Some(parent) = self.func_harvest_stack.last() {
                 shapes.retain(|k, _| parent.contains_key(k));
                 // Preserve parent shapes for retained names so the nested
-                // view matches the outer exactly (same frozen source).
+                // view matches the outer exactly (same origin source).
                 for (k, v) in parent.iter() {
                     if shapes.contains_key(k) {
                         shapes.insert(k.clone(), v.clone());
@@ -5242,7 +5384,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             } => {
                 let effective = self.effective_alias_targets(env);
                 let visible = env.visible_harvests();
-                let entries = Self::harvest_entries_from_shapes(&env.visible_harvest_shapes());
+                let entries = harvest_entries_from_shapes(&env.visible_harvest_shapes());
                 let resolved = Self::resolve_params_with_targets(
                     self.exec,
                     &self.active_unit,

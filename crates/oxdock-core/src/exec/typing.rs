@@ -387,31 +387,18 @@ impl TypeSnapshot {
         names
     }
 
-    /// Visible harvested bare names for error listings: frozen
-    /// `harvested` keys for `unit` plus the position's visible set
-    /// itself, gated by `harvest_visible` when present. Unioning the
-    /// visible set keeps listings honest on direct-execution paths
-    /// where the frozen table lags the live bindings. Single owner
-    /// so diagnostics match `TYPES()`.
+    /// Visible harvested bare names for error listings: the live
+    /// visible set itself, gated by `harvest_visible` when present.
+    /// `None` lists nothing (no live view on build/LSP paths), so
+    /// listings match `TYPES()` which projects the same live set.
+    /// Single owner so diagnostics match `TYPES()`.
     pub fn visible_harvest_names(
         &self,
         unit: &str,
         harvest_visible: Option<&HashSet<String>>,
     ) -> Vec<String> {
+        let _ = unit;
         let mut names: Vec<String> = Vec::new();
-        if let Some(map) = self.type_registry.harvested.get(unit) {
-            for name in map.keys() {
-                if name.contains(MODULE_SEPARATOR) || names.contains(name) {
-                    continue;
-                }
-                if let Some(visible) = harvest_visible
-                    && !visible.contains(name)
-                {
-                    continue;
-                }
-                names.push(name.clone());
-            }
-        }
         if let Some(visible) = harvest_visible {
             for name in visible {
                 if name.contains(MODULE_SEPARATOR) || names.contains(name) {
@@ -686,7 +673,7 @@ impl TypeSnapshot {
     }
 
     /// Resolve one bare name through the frozen registry: unit table,
-    /// that unit's harvested imports, imported host modules (never
+    /// live harvest entries, imported host modules (never
     /// first-winner: distinct shapes across imports are ambiguous),
     /// then builtins. One rule for every unit, table or not: host
     /// shapes need an import and file aliases live per unit, so a
@@ -695,7 +682,7 @@ impl TypeSnapshot {
     /// Harvested names additionally gate on `harvest_visible`: when
     /// the scope restricts visibility, a harvest not yet imported at
     /// this position falls through to unknown instead of resolving
-    /// from the whole-file table. Single owner for the gate, so
+    /// from live bindings. Single owner for the gate, so
     /// static walk order and runtime execution order cannot disagree.
     fn resolve_bare_frozen(
         &self,
@@ -720,11 +707,10 @@ impl TypeSnapshot {
             return Ok(tag);
         }
         // Live scoped bindings: unit-top plus live scope frames.
-        // Gated by `harvest_visible` like the frozen table below, so a
-        // use before its `IMPORT` falls through to unknown instead of
-        // resolving from the whole-file table. Served here at the leaf
-        // level so `LIST<T>`, `MAP<k: T>`, unions, and `FUNC` params
-        // resolve on direct execution and lazy-rebuild paths exactly
+        // Gated by `harvest_visible` so a use before its `IMPORT`
+        // falls through to unknown instead of resolving. Served here
+        // at the leaf level so `LIST<T>`, `MAP<k: T>`, unions, and
+        // `FUNC` params resolve on direct execution paths exactly
         // like bare uses do. Entries without a shape (builtins,
         // lazy unknowns) fall through to the branches below. Local
         // `TYPE` aliases above still win: the unit table answered
@@ -734,29 +720,6 @@ impl TypeSnapshot {
             && scope.harvest_visible.is_none_or(|v| v.contains(name))
             && let Some(tag) = entry.shape.clone()
         {
-            if depth.saturating_add(tag_nesting_depth(&tag)) > MAX_GENERIC_DEPTH {
-                return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
-            }
-            return Ok(tag);
-        }
-        // Lexical harvests: locals above resolve position-free (forward
-        // references are unit-wide, like `TYPE` aliases), but a bare
-        // harvest only answers once its `IMPORT` has been seen. A
-        // restricted scope missing the name skips the hit and falls
-        // through: host-marker and builtin branches below still
-        // apply, and anything else reaches the same unknown error as
-        // an unimported name.
-        let harvest_hit = self
-            .type_registry
-            .harvested
-            .get(scope.unit)
-            .and_then(|m| m.get(name))
-            .cloned();
-        let harvest_hit = match (harvest_hit, scope.harvest_visible) {
-            (Some(_), Some(visible)) if !visible.contains(name) => None,
-            (hit, _) => hit,
-        };
-        if let Some(tag) = harvest_hit {
             if depth.saturating_add(tag_nesting_depth(&tag)) > MAX_GENERIC_DEPTH {
                 return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
             }
@@ -1720,7 +1683,6 @@ pub fn build_unit_tables(
             super::type_binder::unit_map_from_bound_aliases(bound),
         );
     }
-    let harvested = std::mem::take(&mut resolver.harvested);
     // Ensure every unit has an entry (even empty) so scoped lookup
     // fails closed instead of falling back to global aliases.
     for unit in raw_bare.keys() {
@@ -1735,15 +1697,6 @@ pub fn build_unit_tables(
         .or_default();
     drop(resolver);
     type_env.type_registry.units = bare_tags;
-    // Merge per-unit harvested imports back into the registry.
-    for ((unit, name), tag) in harvested {
-        type_env
-            .type_registry
-            .harvested
-            .entry(unit)
-            .or_default()
-            .insert(name, tag);
-    }
     Ok(bound_by_unit)
 }
 

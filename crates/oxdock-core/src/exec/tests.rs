@@ -9366,19 +9366,40 @@ fn closure_bind_tag_gate_names_stripped_var_once() {
     // The bind-layer gate itself, minus validation: the binder strips
     // sigils before resolving, so the production callback receives
     // `"a"` and formats `"binding `$a` declares"` exactly once. A raw
-    // `"$a"` here would render `"binding `$$a`"`.
+    // `"$a"` here would render `"binding `$$a`"`. Routes through
+    // `bind_program` (not a hardcoded gate string) so a double-sigil
+    // regression in the binder fails here.
     let fs = MockFs::new();
-    let state = create_exec_state(fs);
-    let targets = std::collections::HashMap::new();
-    let exports = std::collections::HashMap::new();
-    let err = super::closure::resolve_bind_tag(
-        &state.type_env,
-        super::import::ENTRY_UNIT,
-        &targets,
-        &exports,
-        "a",
-        "VOID",
-    )
+    let state = create_exec_state(fs.clone());
+    let steps = parse_entry("IMPORT [STD]\nLET $a: VOID = 1\n");
+    let lowered = super::closure::lower_blocks(&steps);
+    let scopes = super::type_binder::build_scope_graph(super::closure::UnitId::ENTRY, &lowered);
+    let targets = super::native::AliasTargets::new();
+    let all_targets: HashMap<String, super::native::AliasTargets> = HashMap::new();
+    let type_exports: HashMap<String, Vec<String>> = HashMap::new();
+    let table = oxdock_parser::ModuleTable::default();
+    let ctx = super::type_binder::BindImportCtx {
+        unit_key: super::import::ENTRY_UNIT,
+        unit_targets: &targets,
+        all_targets: &all_targets,
+        type_exports: &type_exports,
+        snapshot: &state.type_env,
+        files: &[],
+        dir: fs.root().clone(),
+        entry_parent: None,
+        is_entry: true,
+        table: &table,
+        file_exists: HashMap::new(),
+    };
+    let entries = HarvestBindings::new();
+    let err = super::type_binder::bind_program(super::type_binder::BindProgramInput {
+        lowered: &lowered,
+        scopes: &scopes,
+        calls: &super::type_binder::CallGraph::default(),
+        directives: &[],
+        ctx: &ctx,
+        unit_top_entries: &entries,
+    })
     .expect_err("VOID must fail the declaration gate");
     let msg = format!("{err:#}");
     assert!(msg.contains("$a"), "names the binding: {msg}");

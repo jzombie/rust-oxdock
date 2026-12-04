@@ -508,6 +508,33 @@ fn insert_frame_entry(
     Ok(())
 }
 
+/// Unit-top harvest bindings for binds: merge every unit-top
+/// directive's bare-harvest entries (shapes resolved in their defining
+/// namespace). Single owner for the unit-top projection so binds and
+/// func-sig binding serve identical harvests. Alias targets stay with
+/// `ctx.unit_targets` (never duplicated here); entries from different
+/// directives collide on distinct shapes like the static walk and the
+/// runtime scope-frame collision.
+pub(crate) fn unit_top_harvest_view(
+    directives: &[SitedDirective],
+    ctx: &BindImportCtx<'_>,
+) -> DiagnosticResult<super::state::HarvestBindings> {
+    let mut acc = ImportFrame::default();
+    for sited in directives.iter().filter(|sited| sited.is_unit_top) {
+        let frame = frame_entry_for_directive(&sited.directive, sited.guard.as_ref(), ctx)?;
+        let source: &str = match &sited.directive {
+            super::closure::ImportDirective::HostModule { host, .. }
+            | super::closure::ImportDirective::HostTypes { host, .. } => host.as_str(),
+            super::closure::ImportDirective::FileFull { path, .. }
+            | super::closure::ImportDirective::FileHarvest { path, .. } => path.as_str(),
+        };
+        for (name, entry) in frame.entries {
+            insert_frame_entry(&mut acc, name, entry, source)?;
+        }
+    }
+    Ok(acc.entries)
+}
+
 /// One bound variable reference: source name plus the resolved
 /// `SlotId`. `None` slot means unresolvable in the walked lexical
 /// scope (use-before-declaration or unknown name): kept for
@@ -535,6 +562,7 @@ struct BindState<'a> {
     calls: &'a CallGraph,
     ctx: &'a BindImportCtx<'a>,
     directives: &'a [SitedDirective],
+    unit_top_entries: &'a super::state::HarvestBindings,
     order_next: usize,
     env: Vec<(ScopeId, Vec<(String, SlotId)>)>,
     imports: Vec<ImportFrame>,
@@ -711,6 +739,19 @@ fn collect_expr_names(expr: &oxdock_parser::Expr, out: &mut Vec<String>) {
     }
 }
 
+/// Input bundle for one lexical bind pass: the lowered unit plus
+/// its scopes, calls, import directives, and compile-time context.
+/// Named fields so call sites read as documentation and argument
+/// order can never drift silently.
+pub struct BindProgramInput<'a> {
+    pub lowered: &'a [LoweredStep],
+    pub scopes: &'a ScopeGraph,
+    pub calls: &'a CallGraph,
+    pub directives: &'a [SitedDirective],
+    pub ctx: &'a BindImportCtx<'a>,
+    pub unit_top_entries: &'a super::state::HarvestBindings,
+}
+
 /// Bind every declaration and expression read in one lexical pass:
 /// scope creation order drives a lockstep cursor (every divergence
 /// fails closed), the env stack resolves reads against declarations
@@ -721,13 +762,15 @@ fn collect_expr_names(expr: &oxdock_parser::Expr, out: &mut Vec<String>) {
 /// otherwise). Tags resolve lexically (`None` visible set serves
 /// frame entries first, then unit-wide tables); `VOID`, syntax,
 /// and unknown types fail closed on both paths, never `Any`.
-pub fn bind_program(
-    lowered: &[LoweredStep],
-    scopes: &ScopeGraph,
-    calls: &CallGraph,
-    directives: &[SitedDirective],
-    ctx: &BindImportCtx<'_>,
-) -> DiagnosticResult<BoundProgramData> {
+pub fn bind_program(input: BindProgramInput<'_>) -> DiagnosticResult<BoundProgramData> {
+    let BindProgramInput {
+        lowered,
+        scopes,
+        calls,
+        directives,
+        ctx,
+        unit_top_entries,
+    } = input;
     let seqs = collect_root_decl_seq(lowered, scopes)?;
     let root_node = scopes
         .scopes
@@ -748,6 +791,7 @@ pub fn bind_program(
         calls,
         ctx,
         directives,
+        unit_top_entries,
         order_next: 1,
         env: vec![(scopes.root, Vec::new())],
         imports: vec![ImportFrame::default()],
@@ -1059,14 +1103,23 @@ fn resolve_nested(
 ) -> DiagnosticResult<TypeTag> {
     let ctx = state.ctx;
     if !scoped {
-        return super::closure::resolve_bind_tag(
-            ctx.snapshot,
-            ctx.unit_key,
-            ctx.unit_targets,
-            ctx.type_exports,
-            var,
-            spelling,
-        );
+        return ctx
+            .snapshot
+            .resolve_tag_with_targets_visible(
+                ctx.unit_key,
+                ctx.unit_targets,
+                ctx.type_exports,
+                spelling,
+                None,
+                Some(state.unit_top_entries),
+            )
+            .map_err(|err| super::diagnostics::check_var_tag(var, err))
+            .and_then(|tag| {
+                ctx.snapshot
+                    .check_declaration_tag(&format!("binding `${var}` declares"), &tag)
+                    .map_err(|err| super::diagnostics::check_var_tag(var, err))?;
+                Ok(tag)
+            });
     }
     if state.func_depth > 0 {
         let mut effective = super::native::AliasTargets::new();
@@ -1103,6 +1156,12 @@ fn resolve_nested(
                 Ok(tag)
             });
     }
+    // Block scopes observe the unit-top harvest view underneath
+    // their own frames (shadowing, never colliding): the root frame
+    // stays empty because unit-top imports already live in the unit
+    // targets, so seed from the precomputed unit-top entries like the
+    // func-entry seed does. Mirrors the runtime newest-first merge
+    // where live scope frames shadow unit-top harvests.
     let mut effective = ctx.unit_targets.clone();
     for frame in &state.imports {
         for (alias, targets) in &frame.targets {
@@ -1112,7 +1171,7 @@ fn resolve_nested(
                 .extend(targets.iter().cloned());
         }
     }
-    let mut entries = super::state::HarvestBindings::new();
+    let mut entries = state.unit_top_entries.clone();
     for frame in &state.imports {
         for (name, entry) in &frame.entries {
             entries.insert(name.clone(), entry.clone());
@@ -2199,7 +2258,14 @@ mod tests {
             table: &table,
             file_exists: HashMap::new(),
         };
-        bind_program(lowered, scopes, &CallGraph::default(), &[], &ctx)
+        bind_program(BindProgramInput {
+            lowered,
+            scopes,
+            calls: &CallGraph::default(),
+            directives: &[],
+            ctx: &ctx,
+            unit_top_entries: &super::super::state::HarvestBindings::new(),
+        })
     }
 
     fn bind_rhs(var: &str, rhs: &str, is_const: bool) -> LoweredStep {
@@ -2473,8 +2539,15 @@ mod tests {
                 table: &table,
                 file_exists: HashMap::new(),
             };
-            let err = bind_program(&lowered, &scopes, &calls, &directives, &ctx)
-                .expect_err("post-call alias must stay invisible in init-called body");
+            let err = bind_program(BindProgramInput {
+                lowered: &lowered,
+                scopes: &scopes,
+                calls: &calls,
+                directives: &directives,
+                ctx: &ctx,
+                unit_top_entries: &super::super::state::HarvestBindings::new(),
+            })
+            .expect_err("post-call alias must stay invisible in init-called body");
             let msg = format!("{err:#}");
             assert!(msg.contains("HM"), "names the late alias, got: {msg}");
         }
