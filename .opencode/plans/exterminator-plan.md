@@ -368,6 +368,19 @@ union narrowing and missing-return detection across untaken arms.
   for `FileFull` plus a shadowing aliased `FileHarvest`
   (block-local wins, raw proves it), host-fallback absence
   (`defining: None`), and multi-separator rejection.
+   Slice 9 landed (uncommitted): collision-path full-map rebuilds
+   deleted. The collision gate takes the bundled HarvestQuery
+   instead of a HarvestBindings reference and reads each new
+   harvest key through harvest_entry_for_name (pre-insert set, one
+   raw/shape clone per new key). Both record paths build the query
+   instead of the full map, so per-import collision checks no
+   longer clone every sibling harvest. Full-map construction
+   survives only in visible_harvest_entries_for_unit (snapshot leaf
+   resolution). Fail-closed pin: the zero-bare-harvest qualified
+   collision test exercises the new lookup end to end.
+   Cleanup (uncommitted): check_site_harvest_collision drops the
+   redundant unit parameter (fallback reads query.unit) and borrows
+   the owned entry (no raw/shape clones on collision hits).
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 

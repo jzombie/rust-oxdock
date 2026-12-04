@@ -832,11 +832,14 @@ fn mark_owner_sites_executed<P: ProcessManager>(
         if executed.contains(&sited.site) {
             continue;
         }
-        let existing =
-            state
-                .closure
-                .harvest_bindings_for_executed(&state.type_env, owner_unit, &executed);
-        check_site_harvest_collision(state, owner_unit, &sited, &existing)?;
+        // Collision reads ride the single-name projection (one entry
+        // per new harvest key), never a full-map rebuild per site.
+        let query = super::state::HarvestQuery {
+            snapshot: &state.type_env,
+            unit: owner_unit,
+            executed: &executed,
+        };
+        check_site_harvest_collision(state, &sited, &query)?;
         state
             .executed_import_sites
             .entry(owner_unit.to_string())
@@ -2380,11 +2383,15 @@ pub(crate) fn record_executed_import_site<P: ProcessManager>(
         let executed = executed_import_sites_for_unit(state, unit);
         // New site already executed (re-import): idempotent, no check.
         if !executed.contains(&site) {
-            let existing =
-                state
-                    .closure
-                    .harvest_bindings_for_executed(&state.type_env, unit, &executed);
-            check_site_harvest_collision(state, unit, &sited, &existing)?;
+            // Collision reads ride the single-name projection (one
+            // entry per new harvest key), never a full-map rebuild
+            // per import record.
+            let query = super::state::HarvestQuery {
+                snapshot: &state.type_env,
+                unit,
+                executed: &executed,
+            };
+            check_site_harvest_collision(state, &sited, &query)?;
         }
     }
     match route {
@@ -2423,7 +2430,8 @@ pub(crate) fn record_executed_import_site<P: ProcessManager>(
 
 /// Single owner for harvest collision on site record: every bare or
 /// qualified harvest name a directive provides is checked against the
-/// already-visible bindings (pre-insert set). Same raw or same shape
+/// already-visible entries (pre-insert set, read one name at a time
+/// through the single-name projection). Same raw or same shape
 /// stays idempotent; distinct shapes fail with the keyed
 /// `dsl.import.type_collision` diagnostic. Whole-file imports
 /// contribute one qualified entry per exported type, so a later
@@ -2433,9 +2441,8 @@ pub(crate) fn record_executed_import_site<P: ProcessManager>(
 /// persisted them.
 fn check_site_harvest_collision<P: ProcessManager>(
     state: &ExecState<P>,
-    unit: &str,
     sited: &super::closure::SitedDirective,
-    existing: &super::state::HarvestBindings,
+    query: &super::state::HarvestQuery<'_>,
 ) -> DiagnosticResult<()> {
     use super::closure::ImportDirective;
     struct NewHarvest {
@@ -2584,24 +2591,24 @@ fn check_site_harvest_collision<P: ProcessManager>(
         }
     }
     for new in news {
-        let Some(existing_entry) = existing.get(&new.key) else {
+        // Pre-insert visible entry only (the new site is not executed
+        // yet): single-name read, borrowed with no clones per new key.
+        let Some(existing_entry) = state.closure.harvest_entry_for_name(query, &new.key) else {
             continue;
         };
-        let existing_raw = existing_entry.raw.0.clone();
-        let existing_shape = existing_entry.shape.clone();
         let fallback = |a: &str, b: &str| {
             state
-                .resolve_tag_for_unit(unit, a)
+                .resolve_tag_for_unit(query.unit, a)
                 .ok()
-                .zip(state.resolve_tag_for_unit(unit, b).ok())
+                .zip(state.resolve_tag_for_unit(query.unit, b).ok())
                 .is_some_and(|(x, y)| super::typing::tags_equal(&x, &y))
         };
         // Reuse the single harvest-collision owner; the site record
         // carries the same path/name context the old per-name inserts
         // did, so messages cannot drift.
         collide_harvest(
-            &existing_raw,
-            existing_shape.as_ref(),
+            &existing_entry.raw.0,
+            existing_entry.shape.as_ref(),
             &new.raw,
             new.shape.as_ref(),
             fallback,
