@@ -9057,6 +9057,47 @@ fn closure_binds_disjoint_sibling_harvests_per_scope() {
 }
 
 #[test]
+fn closure_binds_type_aliases_matching_built_tables() {
+    // Bound `TYPE` aliases cover the built unit tables exactly:
+    // local aliases project with coordinates and tags, harvested
+    // names stay out (they live in the harvested map, not the unit
+    // table). Fails closed on any collector/table divergence.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    let steps = parse_entry("TYPE A = INT\nIMPORT [TYPE T FROM \"lib.oxfile\"]\nLET $x: A = 1\n");
+    let mut state = create_exec_state(fs);
+    let graph = super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let entry = super::closure::UnitId::ENTRY;
+    let aliases = &graph.type_aliases[&entry];
+    assert_eq!(aliases.len(), 1);
+    assert_eq!(aliases[0].name, "A");
+    assert!(super::typing::tags_equal(&aliases[0].tag, &TypeTag::Int));
+    assert_eq!(
+        (aliases[0].line, aliases[0].col),
+        (steps[0].line, steps[0].col)
+    );
+    let table = state
+        .type_env
+        .type_registry
+        .units
+        .get("entry")
+        .expect("entry table");
+    assert_eq!(table.len(), aliases.len());
+    assert!(
+        table
+            .get("A")
+            .is_some_and(|tag| super::typing::tags_equal(tag, &aliases[0].tag))
+    );
+}
+
+#[test]
 fn closure_init_called_func_cannot_see_post_call_imports() {
     // Call-site dominance end to end: `F` runs before the late
     // import, so its body cannot see the late alias or bare harvest.

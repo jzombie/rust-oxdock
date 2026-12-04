@@ -539,6 +539,7 @@ pub struct ClosureGraph {
     pub visible: HashMap<UnitId, HashMap<String, ImportSiteSet>>,
     pub func_sigs: HashMap<UnitId, Vec<super::type_binder::BoundFuncSig>>,
     pub binds: HashMap<UnitId, Vec<super::type_binder::BoundBind>>,
+    pub type_aliases: HashMap<UnitId, Vec<super::type_binder::BoundTypeAlias>>,
     pub bound_exprs: HashMap<UnitId, Vec<super::type_binder::BoundVarRef>>,
     pub return_proofs: HashMap<UnitId, Vec<super::type_binder::FuncReturnProof>>,
 }
@@ -683,6 +684,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
     }
     let mut func_sigs: HashMap<UnitId, Vec<super::type_binder::BoundFuncSig>> = HashMap::new();
     let mut binds = HashMap::new();
+    let mut type_aliases: HashMap<UnitId, Vec<super::type_binder::BoundTypeAlias>> = HashMap::new();
     let mut bound_exprs = HashMap::new();
     let mut return_proofs = HashMap::new();
     let targets_all = resolved.targets_all;
@@ -771,6 +773,69 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
             super::type_binder::prove_unit_func_returns(lowered, &func_sigs[&unit], unit_scopes)?,
         );
     }
+    // Bound `TYPE` aliases per unit: projection of the built tables
+    // with source coordinates. Runs after the table build above, so
+    // every collected alias has a tag. Absent-unit and absent-alias
+    // stay distinct fail-closed diagnostics.
+    {
+        let units = &state.type_env.type_registry.units;
+        let entry_table = units
+            .get(super::import::ENTRY_UNIT)
+            .ok_or_else(|| super::diagnostics::eval_closure_missing(super::import::ENTRY_UNIT))?;
+        type_aliases.insert(
+            UnitId::ENTRY,
+            super::type_binder::bind_unit_type_aliases(
+                &super::type_binder::BindTypeAliasesInput {
+                    unit_key: super::import::ENTRY_UNIT,
+                    steps,
+                    table: entry_table,
+                },
+            )?,
+        );
+        for (idx, file) in files.iter().enumerate() {
+            let unit = UnitId((idx as u32).saturating_add(1));
+            let file_table = units
+                .get(file.key.as_str())
+                .ok_or_else(|| super::diagnostics::eval_closure_missing(file.key.as_str()))?;
+            type_aliases.insert(
+                unit,
+                super::type_binder::bind_unit_type_aliases(
+                    &super::type_binder::BindTypeAliasesInput {
+                        unit_key: file.key.as_str(),
+                        steps: &file.steps,
+                        table: file_table,
+                    },
+                )?,
+            );
+        }
+    }
+    // Consistency gate: the projection must cover the built table
+    // exactly. Any divergence between the collector's enumeration
+    // and the table fails closed here instead of shipping two
+    // truths downstream.
+    for (unit, list) in &type_aliases {
+        let key = retention_key(unit, &files)?;
+        let table = state
+            .type_env
+            .type_registry
+            .units
+            .get(&key)
+            .ok_or_else(|| super::diagnostics::eval_closure_missing(&key))?;
+        if list.len() != table.len() {
+            return Err(super::diagnostics::eval_closure_missing(&key));
+        }
+        for alias in list {
+            let matches = table
+                .get(&alias.name)
+                .is_some_and(|tag| super::typing::tags_equal(tag, &alias.tag));
+            if !matches {
+                return Err(super::diagnostics::eval_closure_missing_alias(
+                    &key,
+                    &alias.name,
+                ));
+            }
+        }
+    }
     // Atomic retention: all fallible passes succeeded, so publish
     // the bound program once. Failed compilations leave the prior
     // `Arc` untouched instead of tearing half-mutated maps.
@@ -816,6 +881,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         visible,
         func_sigs,
         binds,
+        type_aliases,
         bound_exprs,
         return_proofs,
     })
