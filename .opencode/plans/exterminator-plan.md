@@ -343,8 +343,7 @@ union narrowing and missing-return detection across untaken arms.
   cloned, fresh-`Arc` in the steps-scan fallback). `import_funcs`
   resolves params/tags and defines entries directly off the view,
   so per-func harvests no longer clone spelling strings.
-  Slice 8 landed (uncommitted): single-name and keys-only harvest
-  projections. `RetainedClosure::harvest_entry_for_name`
+  Slice 8 landed: single-name and keys-only harvest projections. `RetainedClosure::harvest_entry_for_name`
   (`HarvestQuery` bundle: snapshot/unit/executed) serves one bare
   name via `find_executed_type_harvest` or one `ALIAS::TYPE` name
   via an exact-pair directive scan with the same
@@ -368,8 +367,8 @@ union narrowing and missing-return detection across untaken arms.
   for `FileFull` plus a shadowing aliased `FileHarvest`
   (block-local wins, raw proves it), host-fallback absence
   (`defining: None`), and multi-separator rejection.
-   Slice 9 landed (uncommitted): collision-path full-map rebuilds
-   deleted. The collision gate takes the bundled HarvestQuery
+   Slice 9 landed: collision-path full-map rebuilds deleted.
+   The collision gate takes the bundled HarvestQuery
    instead of a HarvestBindings reference and reads each new
    harvest key through harvest_entry_for_name (pre-insert set, one
    raw/shape clone per new key). Both record paths build the query
@@ -378,9 +377,19 @@ union narrowing and missing-return detection across untaken arms.
    survives only in visible_harvest_entries_for_unit (snapshot leaf
    resolution). Fail-closed pin: the zero-bare-harvest qualified
    collision test exercises the new lookup end to end.
-   Cleanup (uncommitted): check_site_harvest_collision drops the
+   Cleanup landed: check_site_harvest_collision drops the
    redundant unit parameter (fallback reads query.unit) and borrows
    the owned entry (no raw/shape clones on collision hits).
+   Slice 10 landed (uncommitted): jail seal keys on the executing
+   definition site. define_func seals raw.jail by exact line and col
+   (plus jail.is_none) instead of rescanning params equality plus a
+   live-env guard re-evaluation per definition execution, sharing
+   the site identity the body lookup and the bound signature
+   already use; the bucket lookup reuses the computed owner_unit
+   key. Parser rejects same-scope duplicate FUNCs, so the frame
+   holds the executing def alone and the predicates agree on every
+   reachable input; the seal path stays pinned by the existing
+   callee-jail engine tests through run_steps_with_manager.
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 

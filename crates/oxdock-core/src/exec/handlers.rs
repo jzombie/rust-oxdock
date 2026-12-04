@@ -2724,17 +2724,20 @@ pub(crate) fn define_func<P: ProcessManager>(
     if let Some(jail) = def_jail {
         // One unit lookup: the entry record lives under the sentinel
         // like any module, so jail sealing shares the frame-walk view.
+        // The seal keys on the executing definition site (line, col),
+        // the same identity the body lookup above and the bound
+        // signature use: a guard-skipped sibling with identical
+        // params stays unsealed, and re-execution never seals a
+        // never-run overload.
         let bucket = cx
             .state
             .modules
-            .get_mut(super::import::unit_key(owner.as_deref()))
+            .get_mut(&owner_unit)
             .map(|record| &mut record.top_funcs);
         if let Some(defs) = bucket.and_then(|tops| tops.get_mut(name))
-            && let Some(raw) = defs.iter_mut().find(|r| {
-                r.jail.is_none()
-                    && r.params.as_slice() == params
-                    && oxdock_parser::guard_option_allows(r.guard.as_ref(), &cx.state.envs)
-            })
+            && let Some(raw) = defs
+                .iter_mut()
+                .find(|r| r.jail.is_none() && r.line == line && r.col == col)
         {
             raw.jail = Some(jail.clone());
         }
