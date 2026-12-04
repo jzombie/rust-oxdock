@@ -196,12 +196,15 @@ pub(crate) fn gate_harvested_name(
     Ok(())
 }
 
-/// One harvested `FUNC` definition as collected: owned spellings
-/// plus return spelling, async flag, and body. Single owner for the
-/// collected shape, so `import_funcs` never indexes tuple positions.
-struct CollectedFuncDef {
-    params: Vec<oxdock_parser::SpelledParam>,
-    return_type: String,
+/// One harvested `FUNC` definition as collected: borrowed spellings
+/// plus return spelling, async flag, and shared body. Single owner
+/// for the collected shape, so `import_funcs` never indexes tuple
+/// positions. Params/return borrow the defining frame (`top_funcs`)
+/// or the loaded steps; only the body `Arc` is cloned (fresh `Arc`
+/// in the steps-scan fallback), never the spelling strings.
+struct HarvestedFuncView<'a> {
+    params: &'a [oxdock_parser::SpelledParam],
+    return_spelling: &'a str,
     is_async: bool,
     body: Arc<[Step]>,
 }
@@ -384,17 +387,19 @@ pub(crate) fn import_funcs<P: ProcessManager>(
             // function. Both fail here, before anything registers.
             gate_harvested_name(ExportKind::Func, steps.as_ref(), &exports, name, path)?;
             // Share the defining file's `top_funcs` body (allocated once
-            // at load): harvesting clones the `Arc`, never the steps.
-            // Falls back to a fresh `Arc` when the frame is absent.
+            // at load): harvesting clones the `Arc`, never the steps,
+            // and borrows the spellings (no params/return clone per
+            // func). Falls back to a fresh `Arc` when the frame is
+            // absent (nested defs scanned from the loaded steps).
             let Some(def) = cx
                 .state
                 .modules
                 .get(&key)
                 .and_then(|record| record.top_funcs.get(name))
                 .and_then(|defs| defs.first())
-                .map(|raw| CollectedFuncDef {
-                    params: raw.params.clone(),
-                    return_type: raw.return_spelling.clone(),
+                .map(|raw| HarvestedFuncView {
+                    params: raw.params.as_slice(),
+                    return_spelling: raw.return_spelling.as_str(),
                     is_async: raw.is_async,
                     body: Arc::clone(&raw.body),
                 })
@@ -407,9 +412,9 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                             is_async,
                             body,
                             ..
-                        } if def_name == name => Some(CollectedFuncDef {
-                            params: params.clone(),
-                            return_type: return_type.clone(),
+                        } if def_name == name => Some(HarvestedFuncView {
+                            params: params.as_slice(),
+                            return_spelling: return_type.as_str(),
                             is_async: *is_async,
                             body: Arc::from(body.as_slice()),
                         }),
@@ -422,8 +427,8 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                 return Err(import_diag::import_unknown_function(path, name));
             };
             let resolved_params =
-                super::native::resolve_script_params_for_unit(cx.state, &key, name, &def.params)?;
-            let return_tag = cx.state.resolve_tag_for_unit(&key, &def.return_type)?;
+                super::native::resolve_script_params_for_unit(cx.state, &key, name, def.params)?;
+            let return_tag = cx.state.resolve_tag_for_unit(&key, def.return_spelling)?;
             cx.state
                 .check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
             // Owner-tagged with the module: calls resolve names against
@@ -438,7 +443,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                             name,
                             &resolved_params,
                             return_tag.clone(),
-                            &def.return_type,
+                            def.return_spelling,
                             def.is_async,
                             Arc::clone(&def.body),
                             &key,
@@ -451,7 +456,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                             name,
                             &resolved_params,
                             return_tag.clone(),
-                            &def.return_type,
+                            def.return_spelling,
                             def.is_async,
                             Arc::clone(&def.body),
                             Some(&key),

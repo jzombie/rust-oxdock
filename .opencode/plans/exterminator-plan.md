@@ -325,7 +325,7 @@ union narrowing and missing-return detection across untaken arms.
   (`merged_entries` shadow + restore). AMEND: `pop_paired` skips the
   rebuild on import-free pops (no unit-base clone); `apply_frame_entry`
   writes both maps in one pass with disjoint borrows (no temp `Vec`s).
-  Slice 6 landed (uncommitted): borrowed dispatch. `live_top_func`
+  Slice 6 landed: borrowed dispatch. `live_top_func`
   returns `Option<&RawFuncDef>` (last guard-live overload, no
   params/guard clone per call); `ScriptSite::File` borrows the
   defining file's `top_funcs` overload (`raw: &RawFuncDef`, body
@@ -336,6 +336,13 @@ union narrowing and missing-return detection across untaken arms.
   with entry construction. Existing pointer-identity pins
   (`aliased_file_imports_share_top_funcs_body_arc`,
   `registry_get_shares_script_def_by_pointer`) cover it.
+  Slice 7 landed (uncommitted): borrowed harvest collection.
+  `CollectedFuncDef` (owned params/return per harvested func) is now
+  `HarvestedFuncView<'a>` (borrowed `params`/`return_spelling` from
+  the `top_funcs` frame or the loaded steps; only the body `Arc` is
+  cloned, fresh-`Arc` in the steps-scan fallback). `import_funcs`
+  resolves params/tags and defines entries directly off the view,
+  so per-func harvests no longer clone spelling strings.
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 
