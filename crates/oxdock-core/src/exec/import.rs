@@ -2157,7 +2157,28 @@ impl<P: ProcessManager> super::native::FuncFrameView for RuntimeFrame<'_, P> {
         Some(ScriptSite::File { raw, unit })
     }
     fn find_harvest(&self, unit: &str, base: &str) -> Option<Self::Hit> {
-        // Per-unit harvests: first textual definition wins.
+        // Sited harvests: the closure is authoritative once compiled.
+        // Retained edges carry their own `ImportSiteId`, filtered by
+        // the executed set (unit-top bits plus live scope frames), so
+        // skipped `[env:...]` guards and out-of-scope harvests never
+        // resolve. Uncompiled unit tests fall back to `harvest_map`.
+        if self.state.closure.directives.contains_key(unit) {
+            let executed = executed_import_sites_for_unit(self.state, unit);
+            let defining = self
+                .state
+                .closure
+                .find_executed_harvest(unit, &executed, base)?;
+            let raw = self
+                .state
+                .modules
+                .get(defining)
+                .and_then(|r| r.top_funcs.get(base))
+                .and_then(|defs| defs.first().cloned())?;
+            return Some(ScriptSite::File {
+                raw,
+                unit: Some(defining.to_string()),
+            });
+        }
         let defining = self
             .state
             .harvest_map

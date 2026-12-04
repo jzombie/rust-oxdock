@@ -839,6 +839,55 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                 .return_proofs
                 .insert(retention_key(unit, &files)?, list.clone());
         }
+        // Sited bare func-harvest edges: one entry per
+        // `FileHarvest` site per harvested func, resolved to the
+        // defining file key now so runtime filters by executed
+        // sites without re-resolving paths. Dead guards never
+        // appear here (directive lowering pruned them), so skipped
+        // imports cannot shadow executed ones.
+        for (unit, list) in &directives {
+            let unit_key = retention_key(unit, &files)?;
+            let (dir, is_entry) = if *unit == UnitId::ENTRY {
+                (base.clone(), true)
+            } else {
+                let file = files.get(unit.0 as usize - 1).ok_or_else(|| {
+                    super::diagnostics::eval_closure_missing(&format!("unit {}", unit.0))
+                })?;
+                (file.dir.clone(), false)
+            };
+            for sited in list {
+                let ImportDirective::FileHarvest {
+                    path,
+                    alias: None,
+                    funcs,
+                    ..
+                } = &sited.directive
+                else {
+                    continue;
+                };
+                if funcs.is_empty() {
+                    continue;
+                }
+                let Some(defining) = super::import::resolve_static_top_level(
+                    entry_parent.as_ref(),
+                    &dir,
+                    &files,
+                    path,
+                    is_entry,
+                ) else {
+                    continue;
+                };
+                let edges = retained.func_harvests.entry(unit_key.clone()).or_default();
+                for name in funcs {
+                    edges.push(super::state::RetainedFuncHarvest {
+                        site: sited.site,
+                        is_unit_top: sited.is_unit_top,
+                        name: name.clone(),
+                        defining: defining.clone(),
+                    });
+                }
+            }
+        }
         state.closure = std::sync::Arc::new(retained);
     }
     Ok(ClosureGraph {

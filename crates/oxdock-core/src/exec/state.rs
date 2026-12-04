@@ -327,6 +327,18 @@ pub struct ExecState<P: ProcessManager> {
 /// reads: directives plus bound declarations, signatures, return
 /// proofs, and scope graphs. Single owner for retention so `fork`,
 /// init, and `compile_closure` cannot drift between parallel maps.
+/// One bare func-harvest edge retained per import site: the site
+/// that harvests `name` plus the resolved defining file key. Sited
+/// so mutually exclusive `[env:...]` guards and sibling scopes
+/// never collapse into one `(unit, name)` entry.
+#[derive(Clone, Debug)]
+pub(super) struct RetainedFuncHarvest {
+    pub(super) site: super::closure::ImportSiteId,
+    pub(super) is_unit_top: bool,
+    pub(super) name: String,
+    pub(super) defining: String,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct RetainedClosure {
     pub(super) directives: HashMap<String, Vec<super::closure::SitedDirective>>,
@@ -334,6 +346,10 @@ pub(super) struct RetainedClosure {
     pub(super) binds: HashMap<String, Vec<super::type_binder::BoundBind>>,
     pub(super) func_sigs: HashMap<String, Vec<super::type_binder::BoundFuncSig>>,
     pub(super) return_proofs: HashMap<String, Vec<super::type_binder::FuncReturnProof>>,
+    /// Retained bare func-harvest edges per importer unit in source
+    /// site order. Runtime filters by executed sites, so skipped
+    /// guards and out-of-scope harvests never resolve.
+    pub(super) func_harvests: HashMap<String, Vec<RetainedFuncHarvest>>,
 }
 
 impl RetainedClosure {
@@ -403,6 +419,39 @@ impl RetainedClosure {
         self.return_proofs
             .get(unit)
             .is_some_and(|proofs| proofs.iter().any(|p| p.sym == sym))
+    }
+
+    /// Retained defining file key for one bare-harvested func
+    /// among the executed sites: block-local edges shadow unit-top
+    /// edges, last wins within the same level. Single owner for the
+    /// retained read; execution gating stays with the caller-supplied
+    /// executed set.
+    pub(super) fn find_executed_harvest(
+        &self,
+        unit: &str,
+        executed: &super::closure::ImportSiteSet,
+        name: &str,
+    ) -> Option<&str> {
+        let mut best: Option<&RetainedFuncHarvest> = None;
+        for edge in self.func_harvests.get(unit)?.iter() {
+            if edge.name != name || !executed.contains(&edge.site) {
+                continue;
+            }
+            match best {
+                None => best = Some(edge),
+                Some(current) => {
+                    // Block-local shadows unit-top; last wins inside
+                    // one level so duplicate executed harvests match
+                    // the runtime last-wins order.
+                    if !edge.is_unit_top && current.is_unit_top
+                        || edge.is_unit_top == current.is_unit_top
+                    {
+                        best = Some(edge);
+                    }
+                }
+            }
+        }
+        best.map(|edge| edge.defining.as_str())
     }
 
     /// Verified unit-top function signature in one lookup: combines

@@ -8603,6 +8603,121 @@ fn file_import_from_nested_import_resolves_against_harvested_dir() {
 }
 
 #[test]
+fn sited_harvest_taken_branch_resolves_executed_file() {
+    // A bare harvest inside the taken `IF` branch resolves through
+    // its sited edge filtered by executed sites. Same-name harvests
+    // from different files collide statically even across sibling
+    // scopes, so the retained edges here carry one defining file;
+    // site identity still matters for execution gating.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "b.oxfile",
+        indoc! {r#"
+                FUNC F(): STRING {
+                 RETURN "from-b"
+                }
+                EXPORT F
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        LET $cond: BOOL = true
+        LET $v: STRING = "unset"
+        IF $cond {
+            IMPORT [F FROM "b.oxfile"]
+            $v = F()
+        } ELSE {
+            LET $w: STRING = "else"
+        }
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("executed branch harvest resolves");
+    assert_eq!(bindings.get("v").and_then(|v| v.as_str()), Some("from-b"));
+}
+
+#[test]
+fn sited_harvest_skipped_guard_fails_closed() {
+    // The only bare harvest is skipped, but the file is loaded under
+    // an alias: a flat retained edge would resolve the unimported
+    // bare name to the skipped file. Execution gating must fail
+    // closed as unknown.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxfile",
+        indoc! {r#"
+                FUNC F(): STRING {
+                 RETURN "from-a"
+                }
+                EXPORT F
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        ENV SKIP = ""
+        [env:SKIP] IMPORT [F FROM "a.oxfile"]
+        IMPORT ["a.oxfile" AS A]
+        LET $v: STRING = F()
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("unknown function"),
+        "skipped harvest must fail closed, got: {err:#}"
+    );
+}
+
+#[test]
+fn sited_harvest_block_shadow_resolves_inner_file() {
+    // Unit-top harvest plus a block-local harvest of one name from
+    // the same file: the call before the block sees the unit-top
+    // edge, the call inside the block sees the shadowing block edge.
+    // Both edges carry one defining file (cross-file duplicates
+    // collide statically), so this pins multi-edge retention and
+    // the block-shadows-unit-top preference.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxfile",
+        indoc! {r#"
+                FUNC F(): STRING {
+                 RETURN "from-a"
+                }
+                EXPORT F
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [F FROM "a.oxfile"]
+        LET $cond: BOOL = true
+        LET $before: STRING = F()
+        LET $inner: STRING = "unset"
+        IF $cond {
+            IMPORT [F FROM "a.oxfile"]
+            $inner = F()
+        }
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("block shadow harvest resolves");
+    assert_eq!(
+        bindings.get("before").and_then(|v| v.as_str()),
+        Some("from-a")
+    );
+    assert_eq!(
+        bindings.get("inner").and_then(|v| v.as_str()),
+        Some("from-a")
+    );
+}
+
+#[test]
 fn closure_binds_unit_top_lets_consts_and_readline() {
     let fs = MockFs::new();
     let steps = parse_entry(indoc! {r#"
