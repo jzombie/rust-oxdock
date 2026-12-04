@@ -10551,7 +10551,7 @@ fn file_import_outside_entry_type_harvest_prefers_sibling() {
 
 #[test]
 fn dry_run_in_workspace_subdir_does_not_fall_back_to_root() {
-    // `dry_run_resolve` falls back to the workspace root only for
+    // `import_base` falls back to the workspace root only for
     // outside-workspace dirs. An in-workspace subdirectory script
     // importing a root-only sibling must fail the preview exactly
     // like validation and execution, not silently inherit it.
@@ -10571,8 +10571,9 @@ fn dry_run_in_workspace_subdir_does_not_fall_back_to_root() {
         LET $v: STRING = LIB::F()
     "#});
     let sub = fs.root().join("sub").expect("subdir");
-    let table = oxdock_parser::ModuleTable::default();
-    let result = crate::exec::dry_run_closure(&steps, "sub/main.oxdock", &sub, &fs, &table);
+    let mut state = create_exec_state(fs);
+    state.entry_file = Some(sub.join("main.oxdock").expect("entry"));
+    let result = super::closure::compile_closure(&mut state, &steps);
     assert!(
         result.is_err(),
         "in-workspace subdir must not inherit root lib, got: {result:?}"

@@ -6,8 +6,8 @@
 
 use indoc::indoc;
 use oxdock_core::{
-    Engine, EngineOutput, Field, HostModule, OxDockFn, OxDockType, RecordSchema, STD_MODULE_NAME,
-    TypeTag, Value,
+    DryRunInput, Engine, EngineOutput, Field, HostModule, OxDockFn, OxDockType, RecordSchema,
+    STD_MODULE_NAME, TypeTag, Value, compile_graph_with_fs_modules_and_entry, dry_run_listing,
 };
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 use oxdock_fs::{GuardedPath, GuardedTempDir, PathResolver, WorkspaceFs};
@@ -2964,9 +2964,15 @@ fn dry_run_validation_with_host_types() {
         Box::new(PathResolver::new(root.as_path(), root.as_path()).unwrap());
     oxdock_core::validate_steps_with_fs_modules_and_entry(fs, &steps, vec![tag_module()], None)
         .expect("dry-run validation accepts host types");
-    let resolver = PathResolver::new(root.as_path(), root.as_path()).unwrap();
-    let listing = oxdock_core::dry_run_closure(&steps, "<stdin>", &root, &resolver, &table)
-        .expect("dry-run listing expands");
+    let fs: Box<dyn WorkspaceFs> =
+        Box::new(PathResolver::new(root.as_path(), root.as_path()).unwrap());
+    let graph = compile_graph_with_fs_modules_and_entry(fs, &steps, vec![tag_module()], None)
+        .expect("listing compiles");
+    let listing = dry_run_listing(&DryRunInput {
+        graph: &graph,
+        entry_label: "<stdin>",
+    })
+    .expect("dry-run listing expands");
     assert_eq!(listing.len(), 3, "listing previews every step: {listing:?}");
     let bad = oxdock_core::parse_script_with_modules(
         "IMPORT [STD, TEST]\nLET $x: NOPE = MAKE_TAG()\n",

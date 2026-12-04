@@ -196,11 +196,17 @@ union narrowing and missing-return detection across untaken arms.
   shared test helpers and affected tests run through `compile_closure`.
   Dry-run host-vs-file classification routes through
   `ImportDirective::lower` (single owner).
-- [ ] PR 1 (deferred to BoundProgram) — Delete `dry_run_walk` /
-  `dry_run_walk_top_imports` (now single-owned in `closure.rs`); dry-run
-  walks `BoundProgram`. Replace `expand_walk*`, `unit_imports`,
-  `scan_harvest_steps` with `ClosureBuilder`; `ClosureGraph.directives`
-  becomes the sole resolver and is consumed instead of dropped.
+- [ ] PR 1 (deferred to BoundProgram) — dry-run walks the
+  compiled graph (landed, uncommitted): twin file loader, scope
+  arithmetic, and import recursion deleted from `closure.rs`; the
+  preview lists from `blocks`/`files`/`directives`, with host
+  fallback read from the compiled decision. The CLI compiles once
+  and lists from that graph (no separate validation pass);
+  `target` fails closed on a `defining` key the closure lacks;
+  the walker borrows unit slices, never clones. Remaining: replace
+  `expand_walk*`, `unit_imports`, `scan_harvest_steps` with
+  `ClosureBuilder`; `ClosureGraph.directives` becomes the sole
+  resolver and is consumed instead of dropped.
 - [ ] PR 2 — `ScopeGraph` + compile-time `TypeTag` lowering + dominance
   rule + return proof. Replace `CleanResolver` + `FrozenLookup` +
   alias/harvest maps with `ScopeGraph` + `BitSet<ImportSiteId>`.
@@ -423,8 +429,15 @@ union narrowing and missing-return detection across untaken arms.
    `coerce_value`, keys via `KEY_DSL_COERCE_*` consts) and
    `planned_coercions_run_end_to_end` (production path via
    `run_steps_with_manager`, static refusal via
-   `KEY_DSL_CHECK_EXACT_MISMATCH`). Follow-up: thread `CoercionOp`
-   into `BoundBind` and call-arg slots.
+   `KEY_DSL_CHECK_EXACT_MISMATCH`). Deferred: threading `CoercionOp`
+   into `BoundBind` and call-arg slots waits until expression typing
+   lives in one pass. Every runtime coercion site (`declare_var`,
+   `declare_const`, loop vars, script args, `assign`) carries a
+   dynamic actual value, so `coerce_value` already plans and applies
+   per value through the single table and no drift remains; pushing
+   ops into `BoundBind` now would duplicate `static_check`
+   expression inference in the binder or build a throwaway side
+   table between the passes.
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 

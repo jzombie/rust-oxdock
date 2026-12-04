@@ -31,8 +31,8 @@ pub use self::args::{
     json_to_value, json_to_value_typed, strip_json_comments, value_to_json, value_to_json_typed,
 };
 pub use self::closure::{
-    ClosureGraph, DryRunStep, HostModId, ImportDirective, ImportSiteId, LoweredStep, UnitId,
-    dry_run_closure,
+    ClosureGraph, DryRunInput, DryRunStep, HostModId, ImportDirective, ImportSiteId, LoweredStep,
+    UnitId, dry_run_listing,
 };
 #[cfg(any(test, feature = "test-harness"))]
 pub use self::conformance::assert_module_returns_conformance;
@@ -480,12 +480,39 @@ pub fn validate_steps_with_fs_modules_and_entry<P: ProcessManager>(
     modules: Vec<HostModule<P>>,
     entry_file: Option<GuardedPath>,
 ) -> DiagnosticResult<()> {
+    let mut state = new_state_with_modules(fs, modules, entry_file)?;
+    validate_closure_for_run(&mut state, steps).map(|_| ())
+}
+
+/// Compile the closure for `--dry-run` listing: the same
+/// execution-grade check as validation, but returning the compiled
+/// graph so the preview walks bound units instead of re-parsing
+/// files. The CLI compiles once through here (authoritative
+/// errors) and lists from the returned graph.
+pub fn compile_graph_with_fs_modules_and_entry<P: ProcessManager>(
+    fs: Box<dyn WorkspaceFs>,
+    steps: &[Step],
+    modules: Vec<HostModule<P>>,
+    entry_file: Option<GuardedPath>,
+) -> DiagnosticResult<ClosureGraph> {
+    let mut state = new_state_with_modules(fs, modules, entry_file)?;
+    validate_closure_inner(&mut state, steps).map(|(_, graph)| graph)
+}
+
+/// Shared state setup for whole-run validation and dry-run
+/// compilation: fresh state, entry file, and host modules. Single
+/// owner so both entry points register identically.
+fn new_state_with_modules<P: ProcessManager>(
+    fs: Box<dyn WorkspaceFs>,
+    modules: Vec<HostModule<P>>,
+    entry_file: Option<GuardedPath>,
+) -> DiagnosticResult<ExecState<P>> {
     let mut state = new_state(fs, ExecIo::new())?;
     state.entry_file = entry_file;
     for module in modules {
         state.register_module(module);
     }
-    validate_closure_for_run(&mut state, steps).map(|_| ())
+    Ok(state)
 }
 
 /// Shared run boundary: typo'd param and return tags plus the full
@@ -499,6 +526,17 @@ pub fn validate_closure_for_run<P: ProcessManager>(
     state: &mut ExecState<P>,
     steps: &[Step],
 ) -> DiagnosticResult<Vec<String>> {
+    validate_closure_inner(state, steps).map(|(exports, _)| exports)
+}
+
+/// Shared closure build for validation and dry-run compilation:
+/// aliases, function tags, entry frame, then the single compile.
+/// Callers split on the return: execution reads exports, the dry-run
+/// preview reads the graph. One build, never two spellings of it.
+fn validate_closure_inner<P: ProcessManager>(
+    state: &mut ExecState<P>,
+    steps: &[Step],
+) -> DiagnosticResult<(Vec<String>, ClosureGraph)> {
     let aliases = self::typing::collect_type_aliases(steps, &state.type_env)?;
     state.set_raw_aliases_for_unit(self::import::ENTRY_UNIT, aliases);
     state.validate_function_type_tags()?;
@@ -520,7 +558,8 @@ pub fn validate_closure_for_run<P: ProcessManager>(
     entry_record.steps = Arc::from(steps);
     entry_record.top_funcs = top_funcs;
     let graph = self::closure::compile_closure(state, steps)?;
-    Ok(graph.exports)
+    let exports = graph.exports.clone();
+    Ok((exports, graph))
 }
 
 #[allow(clippy::type_complexity)]

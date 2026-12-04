@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use oxdock_diagnostics::{DiagnosticResult, Span};
-use oxdock_fs::{GuardedPath, WorkspaceFs};
+use oxdock_fs::GuardedPath;
 use oxdock_parser::{GuardExpr, ModuleTable, Step, StepKind, TypeTag};
 
 use super::diagnostics as import_diag;
@@ -1005,229 +1005,227 @@ pub struct DryRunStep {
     pub step: Step,
 }
 
-pub fn dry_run_closure(
-    steps: &[Step],
-    entry_label: &str,
-    base: &GuardedPath,
-    fs: &dyn WorkspaceFs,
-    table: &ModuleTable,
-) -> DiagnosticResult<Vec<DryRunStep>> {
-    let mut out = Vec::new();
-    let mut stack: Vec<String> = Vec::new();
-    let mut cache: HashMap<String, Vec<Step>> = HashMap::new();
-    dry_run_walk(
-        steps,
-        entry_label,
-        base,
-        fs,
-        table,
-        &mut stack,
-        &mut cache,
-        &mut out,
-    )?;
-    Ok(out)
+/// Bundled inputs for [`dry_run_listing`]: the compiled closure and
+/// the entry label shown for entry-unit steps. One struct so the
+/// preview entry points never restate the pair.
+pub struct DryRunInput<'a> {
+    pub graph: &'a ClosureGraph,
+    pub entry_label: &'a str,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dry_run_walk(
-    steps: &[Step],
-    file: &str,
-    dir: &GuardedPath,
-    fs: &dyn WorkspaceFs,
-    table: &ModuleTable,
-    stack: &mut Vec<String>,
-    cache: &mut HashMap<String, Vec<Step>>,
-    out: &mut Vec<DryRunStep>,
-) -> DiagnosticResult<()> {
-    let mut pending_enter: usize = 0;
-    let mut last_own: Option<usize> = None;
-    for step in steps {
-        if step.kind.bare_module_marker().is_some() {
-            pending_enter += step.scope_enter;
-            if step.scope_exit > pending_enter {
-                let excess = step.scope_exit - pending_enter;
-                pending_enter = 0;
-                if let Some(idx) = last_own
-                    && out.get(idx).is_some_and(|s| s.file == file)
-                {
-                    out[idx].step.scope_exit += excess;
-                }
-            } else {
-                pending_enter -= step.scope_exit;
-            }
-            continue;
-        }
-        let mut emitted = step.clone();
-        emitted.scope_enter += pending_enter;
-        pending_enter = 0;
-        out.push(DryRunStep {
-            file: file.to_string(),
-            step: emitted,
-        });
-        last_own = Some(out.len() - 1);
-        if let StepKind::ImportFile { path, .. } = &step.kind {
-            let (key, body, nested_dir) = dry_run_load(fs, dir, path, table, stack, cache)?;
-            stack.push(key.clone());
-            dry_run_walk(&body, &key, &nested_dir, fs, table, stack, cache, out)?;
-            stack.pop();
-        }
-        if let StepKind::ImportFuncs { path, .. } = &step.kind
-            && step.kind.bare_module_marker().is_none()
-            && !is_host_type_preview(&step.kind, dir, fs, table, stack)
-        {
-            let (key, body, nested_dir) = dry_run_load(fs, dir, path, table, stack, cache)?;
-            stack.push(key.clone());
-            dry_run_walk_top_imports(&body, &key, &nested_dir, fs, table, stack, cache, out)?;
-            stack.pop();
-        }
-        dry_run_walk_kind(&step.kind, file, dir, fs, table, stack, cache, out)?;
-    }
-    Ok(())
-}
-
-fn is_host_type_preview(
-    kind: &StepKind,
-    dir: &GuardedPath,
-    fs: &dyn WorkspaceFs,
-    table: &ModuleTable,
-    stack: &[String],
-) -> bool {
-    let StepKind::ImportFuncs { path, .. } = kind else {
-        return false;
+/// Dry-run listing over the compiled closure: entry steps in order
+/// with file bodies inlined at their import positions, harvest
+/// imports contributing nested imports only. Reads the retained
+/// `blocks`/`files`/`directives` (folded scope trees, parsed bodies,
+/// compile-time file classification), so no step is re-parsed and no
+/// scope arithmetic is restated. Fail-closed on graph inconsistency
+/// (files the directives name but the closure lacks); cycles cannot
+/// survive compilation, and a revisit still fails with the
+/// import-cycle diagnostic instead of recursing forever.
+pub fn dry_run_listing(input: &DryRunInput<'_>) -> DiagnosticResult<Vec<DryRunStep>> {
+    let mut walker = DryRunWalker {
+        graph: input.graph,
+        entry_label: input.entry_label,
+        stack: Vec::new(),
+        out: Vec::new(),
     };
-    let file_exists = dry_run_resolve(fs, dir, path, stack.is_empty())
-        .is_ok_and(|resolved| fs.entry_kind(&resolved).is_ok());
-    matches!(
-        ImportDirective::lower(
-            kind,
-            Span::default(),
-            file_exists,
-            table.modules.contains_key(path)
-        ),
-        Some(ImportDirective::HostTypes { .. })
-    )
+    walker.walk_unit(UnitId::ENTRY)?;
+    Ok(walker.out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dry_run_load(
-    fs: &dyn WorkspaceFs,
-    dir: &GuardedPath,
-    path: &str,
-    table: &ModuleTable,
-    stack: &[String],
-    cache: &mut HashMap<String, Vec<Step>>,
-) -> DiagnosticResult<(String, Vec<Step>, GuardedPath)> {
-    let resolved = dry_run_resolve(fs, dir, path, stack.is_empty())?;
-    let key = resolved.display();
-    if stack.iter().any(|p| p == &key) {
-        let mut chain = stack.to_vec();
-        chain.push(key);
-        return Err(import_diag::import_cycle(&chain));
-    }
-    if stack.len() >= super::import::MAX_IMPORT_DEPTH {
-        return Err(import_diag::import_depth_limit(
-            super::import::MAX_IMPORT_DEPTH,
-            path,
-        ));
-    }
-    let nested_dir = resolved.parent().unwrap_or_else(|| dir.clone());
-    if let Some(cached) = cache.get(&key) {
-        return Ok((key, cached.clone(), nested_dir));
-    }
-    let parsed = read_and_parse_import(fs, &resolved, path, table)?;
-    cache.insert(key.clone(), parsed.clone());
-    Ok((key, parsed, nested_dir))
+/// One dry-run recursion target: the defining file unit plus whether
+/// the import inlines the whole body (file import) or nested imports
+/// only (harvest). Named struct, never a bare tuple, so a third
+/// shape fails to compile until handled here.
+struct DryRunTarget {
+    unit: UnitId,
+    full: bool,
 }
 
-fn dry_run_resolve(
-    fs: &dyn WorkspaceFs,
-    dir: &GuardedPath,
-    path: &str,
-    is_top: bool,
-) -> DiagnosticResult<GuardedPath> {
-    let fallback = super::import::workspace_fallback(fs);
-    super::import::resolve_top_level_with(fs, dir, is_top, None, is_top.then_some(&fallback), path)
+/// Single owner for dry-run recursion state: the compiled graph, the
+/// output listing, and the active unit stack for cycle detection.
+/// Every walker frame routes through here, so emission order (entry
+/// steps with bodies inlined at import positions, harvests nested)
+/// lives once instead of across parallel walkers.
+struct DryRunWalker<'a> {
+    graph: &'a ClosureGraph,
+    entry_label: &'a str,
+    stack: Vec<UnitId>,
+    out: Vec<DryRunStep>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dry_run_walk_top_imports(
-    steps: &[Step],
-    file: &str,
-    dir: &GuardedPath,
-    fs: &dyn WorkspaceFs,
-    table: &ModuleTable,
-    stack: &mut Vec<String>,
-    cache: &mut HashMap<String, Vec<Step>>,
-    out: &mut Vec<DryRunStep>,
-) -> DiagnosticResult<()> {
-    for step in steps {
-        if step.kind.bare_module_marker().is_some() {
-            continue;
+impl DryRunWalker<'_> {
+    /// Display label for one unit: the entry label for entry steps,
+    /// the resolved file key otherwise, mirroring the raw walker.
+    fn label(&self, unit: &UnitId) -> String {
+        if *unit == UnitId::ENTRY {
+            return self.entry_label.to_string();
         }
-        match &step.kind {
-            StepKind::ImportFile { .. } | StepKind::ImportFuncs { .. } => {
-                out.push(DryRunStep {
-                    file: file.to_string(),
-                    step: step.clone(),
-                });
+        self.graph
+            .files
+            .get(unit.0 as usize - 1)
+            .map(|file| file.key.clone())
+            .unwrap_or_else(|| self.entry_label.to_string())
+    }
+
+    /// File unit for one resolved key, or `None` when the closure
+    /// holds no such file.
+    fn unit_for_key(&self, key: &str) -> Option<UnitId> {
+        self.graph
+            .files
+            .iter()
+            .position(|file| file.key == key)
+            .map(|idx| UnitId((idx as u32).saturating_add(1)))
+    }
+
+    /// Recursion target for one import leaf: the defining file unit
+    /// the compile step recorded, with full nesting for file imports
+    /// and nested-imports-only for harvests. Host directives and
+    /// paths without a defining file yield `None` (leaf only),
+    /// exactly like the host-type preview did, but read from the
+    /// compiled decision instead of re-probing the filesystem.
+    /// A `defining` key with no matching file fails closed: the
+    /// graph is inconsistent and the preview must not silently
+    /// swallow it.
+    fn target(&self, unit: &UnitId, kind: &StepKind) -> DiagnosticResult<Option<DryRunTarget>> {
+        let (path, full) = match kind {
+            StepKind::ImportFile { path, .. } => (path, true),
+            StepKind::ImportFuncs { path, .. } => (path, false),
+            _ => return Ok(None),
+        };
+        let Some(directives) = self.graph.directives.get(unit) else {
+            return Ok(None);
+        };
+        for sited in directives {
+            let directive_path = match &sited.directive {
+                ImportDirective::FileFull { path, .. } if full => path,
+                ImportDirective::FileHarvest { path, .. } if !full => path,
+                _ => continue,
+            };
+            if directive_path != path {
+                continue;
             }
-            _ => {}
+            let Some(key) = sited.defining.as_deref() else {
+                continue;
+            };
+            let Some(target) = self.unit_for_key(key) else {
+                return Err(import_diag::eval_closure_missing(key));
+            };
+            return Ok(Some(DryRunTarget { unit: target, full }));
         }
+        Ok(None)
     }
-    for step in steps {
-        if step.kind.bare_module_marker().is_some() {
-            continue;
-        }
-        if let StepKind::ImportFile { path, .. } = &step.kind {
-            let (key, body, nested_dir) = dry_run_load(fs, dir, path, table, stack, cache)?;
-            stack.push(key.clone());
-            dry_run_walk(&body, &key, &nested_dir, fs, table, stack, cache, out)?;
-            stack.pop();
-        }
-        if let StepKind::ImportFuncs { path, .. } = &step.kind
-            && step.kind.bare_module_marker().is_none()
-            && !is_host_type_preview(&step.kind, dir, fs, table, stack)
-        {
-            let (key, body, nested_dir) = dry_run_load(fs, dir, path, table, stack, cache)?;
-            stack.push(key.clone());
-            dry_run_walk_top_imports(&body, &key, &nested_dir, fs, table, stack, cache, out)?;
-            stack.pop();
-        }
-    }
-    Ok(())
-}
 
-#[allow(clippy::too_many_arguments)]
-fn dry_run_walk_kind(
-    kind: &StepKind,
-    file: &str,
-    dir: &GuardedPath,
-    fs: &dyn WorkspaceFs,
-    table: &ModuleTable,
-    stack: &mut Vec<String>,
-    cache: &mut HashMap<String, Vec<Step>>,
-    out: &mut Vec<DryRunStep>,
-) -> DiagnosticResult<()> {
-    for body in super::import::child_bodies(kind) {
-        dry_run_walk(body, file, dir, fs, table, stack, cache, out)?;
+    /// Cycle-guarded unit entry: compiled closures are acyclic, and
+    /// a revisit still fails with the import-cycle diagnostic.
+    fn enter(&mut self, unit: UnitId) -> DiagnosticResult<()> {
+        if self.stack.contains(&unit) {
+            let mut chain: Vec<String> = self.stack.iter().map(|past| self.label(past)).collect();
+            chain.push(self.label(&unit));
+            return Err(import_diag::import_cycle(&chain));
+        }
+        self.stack.push(unit);
+        Ok(())
     }
-    Ok(())
-}
 
-fn read_and_parse_import(
-    fs: &dyn WorkspaceFs,
-    resolved: &GuardedPath,
-    path: &str,
-    table: &ModuleTable,
-) -> DiagnosticResult<Vec<Step>> {
-    let bytes = super::import::read_import_bytes(fs, resolved)
-        .map_err(|e| import_diag::import_cannot_read(path, &e))?;
-    let text = std::str::from_utf8(&bytes).map_err(|e| import_diag::import_bad_utf8(path, &e))?;
-    let table = table.clone();
-    let mut reserved = super::native::builtin_function_names();
-    reserved.extend(table.reserved_base_names());
-    oxdock_parser::parse_script_with_modules(text, crate::lower_command, reserved, table)
-        .map_err(|e| import_diag::import_parse_failed(path, &e))
+    /// Full walk of one unit: every leaf in order, bodies inlined at
+    /// import positions, nested bodies descended.
+    fn walk_unit(&mut self, unit: UnitId) -> DiagnosticResult<()> {
+        self.enter(unit)?;
+        let label = self.label(&unit);
+        let graph = self.graph;
+        let nodes = graph.blocks.get(&unit).map(Vec::as_slice).unwrap_or(&[]);
+        for node in nodes {
+            self.walk_node(&unit, &label, node)?;
+        }
+        self.stack.pop();
+        Ok(())
+    }
+
+    /// Nested-imports-only walk of one harvest target: only top-level
+    /// import leaves emit (braced blocks stay folded, arm interiors
+    /// stay with their steps), then targets recurse in order. Two
+    /// phases so leaves precede inlined bodies exactly like the raw
+    /// walker.
+    fn walk_top_imports(&mut self, unit: UnitId) -> DiagnosticResult<()> {
+        self.enter(unit)?;
+        let label = self.label(&unit);
+        let graph = self.graph;
+        let nodes = graph.blocks.get(&unit).map(Vec::as_slice).unwrap_or(&[]);
+        let mut targets = Vec::new();
+        for node in nodes {
+            let LoweredStep::Leaf(step) = node else {
+                continue;
+            };
+            if step.kind.bare_module_marker().is_some() {
+                continue;
+            }
+            match &step.kind {
+                StepKind::ImportFile { .. } | StepKind::ImportFuncs { .. } => {
+                    self.out.push(DryRunStep {
+                        file: label.clone(),
+                        step: step.as_ref().clone(),
+                    });
+                    if let Some(target) = self.target(&unit, &step.kind)? {
+                        targets.push(target);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for target in targets {
+            if target.full {
+                self.walk_unit(target.unit)?;
+            } else {
+                self.walk_top_imports(target.unit)?;
+            }
+        }
+        self.stack.pop();
+        Ok(())
+    }
+
+    /// One lowered node: leaves emit (bare markers skipped, imports
+    /// recursed, nested bodies descended), blocks descend.
+    fn walk_node(
+        &mut self,
+        unit: &UnitId,
+        label: &str,
+        node: &LoweredStep,
+    ) -> DiagnosticResult<()> {
+        match node {
+            LoweredStep::Leaf(step) => {
+                if step.kind.bare_module_marker().is_some() {
+                    return Ok(());
+                }
+                self.out.push(DryRunStep {
+                    file: label.to_string(),
+                    step: step.as_ref().clone(),
+                });
+                if let Some(target) = self.target(unit, &step.kind)? {
+                    if target.full {
+                        self.walk_unit(target.unit)?;
+                    } else {
+                        self.walk_top_imports(target.unit)?;
+                    }
+                }
+                for child in super::import::child_bodies(&step.kind) {
+                    if child.is_empty() {
+                        continue;
+                    }
+                    for nested in &lower_blocks(child) {
+                        self.walk_node(unit, label, nested)?;
+                    }
+                }
+                Ok(())
+            }
+            LoweredStep::Block { body, .. } => {
+                for nested in body {
+                    self.walk_node(unit, label, nested)?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1392,34 +1390,404 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_preview_skips_host_type_files() {
-        use oxdock_fs::{MockFs, WorkspaceFs};
-        let fs = MockFs::new();
-        let table = super::super::native::std_module_table();
-        let dir = fs.root().clone();
-        let stack: Vec<String> = Vec::new();
-        let host_types = StepKind::ImportFuncs {
+    fn dry_run_target_reads_compiled_file_classification() {
+        use oxdock_diagnostics::Span;
+        use oxdock_fs::GuardedPath;
+        // Host directives have no defining file, so the preview
+        // lists the leaf only; file imports resolve to their unit
+        // with full nesting, harvests with nested-only.
+        let dir = GuardedPath::new_root_from_str(".").expect("root");
+        let steps: Vec<Step> = Vec::new();
+        let file = super::super::import::ClosureFile {
+            key: "lib.oxfile".to_string(),
+            path: "lib.oxfile".to_string(),
+            dir,
+            steps: std::sync::Arc::from(steps),
+            exports: oxdock_parser::Exports {
+                funcs: Vec::new(),
+                types: Vec::new(),
+                consts: Vec::new(),
+            },
+            sites: Vec::new(),
+        };
+        let host_leaf = StepKind::ImportFuncs {
             path: "STD".to_string(),
             alias: None,
             func_names: Vec::new(),
             type_names: vec!["T".to_string()],
         };
-        assert!(is_host_type_preview(&host_types, &dir, &fs, &table, &stack));
-        let path = dir.join("lib.oxfile").expect("join");
-        fs.write_file(&path, b"EXPORT TYPE T = STRING\n")
-            .expect("seed");
-        let file_harvest = StepKind::ImportFuncs {
+        let harvest_leaf = StepKind::ImportFuncs {
             path: "lib.oxfile".to_string(),
             alias: None,
             func_names: Vec::new(),
             type_names: vec!["T".to_string()],
         };
-        assert!(!is_host_type_preview(
-            &file_harvest,
-            &dir,
-            &fs,
-            &table,
-            &stack
-        ));
+        let full_leaf = StepKind::ImportFile {
+            path: "lib.oxfile".to_string(),
+            alias: "L".to_string(),
+        };
+        let host_directive = SitedDirective {
+            unit: UnitId::ENTRY,
+            site: ImportSiteId(0),
+            step_idx: 0,
+            is_unit_top: true,
+            guard: None,
+            directive: ImportDirective::HostTypes {
+                host: "STD".to_string(),
+                alias: None,
+                types: vec!["T".to_string()],
+                span: Span::default(),
+            },
+            defining: None,
+        };
+        let harvest_directive = SitedDirective {
+            unit: UnitId::ENTRY,
+            site: ImportSiteId(1),
+            step_idx: 1,
+            is_unit_top: true,
+            guard: None,
+            directive: ImportDirective::FileHarvest {
+                path: "lib.oxfile".to_string(),
+                alias: None,
+                funcs: Vec::new(),
+                types: vec!["T".to_string()],
+                span: Span::default(),
+            },
+            defining: Some("lib.oxfile".to_string()),
+        };
+        let full_directive = SitedDirective {
+            unit: UnitId::ENTRY,
+            site: ImportSiteId(2),
+            step_idx: 2,
+            is_unit_top: true,
+            guard: None,
+            directive: ImportDirective::FileFull {
+                path: "lib.oxfile".to_string(),
+                alias: "L".to_string(),
+                span: Span::default(),
+            },
+            defining: Some("lib.oxfile".to_string()),
+        };
+        let mut directives = HashMap::new();
+        directives.insert(
+            UnitId::ENTRY,
+            vec![host_directive, harvest_directive, full_directive],
+        );
+        let graph = ClosureGraph {
+            files: vec![file],
+            directives,
+            ..Default::default()
+        };
+        let walker = DryRunWalker {
+            graph: &graph,
+            entry_label: "entry",
+            stack: Vec::new(),
+            out: Vec::new(),
+        };
+        assert!(
+            walker
+                .target(&UnitId::ENTRY, &host_leaf)
+                .expect("target ok")
+                .is_none()
+        );
+        let harvest = walker
+            .target(&UnitId::ENTRY, &harvest_leaf)
+            .expect("target ok")
+            .expect("harvest resolves");
+        assert_eq!(harvest.unit, UnitId(1));
+        assert!(!harvest.full);
+        let full = walker
+            .target(&UnitId::ENTRY, &full_leaf)
+            .expect("target ok")
+            .expect("full import resolves");
+        assert_eq!(full.unit, UnitId(1));
+        assert!(full.full);
+        let missing = StepKind::ImportFile {
+            path: "absent.oxfile".to_string(),
+            alias: "A".to_string(),
+        };
+        assert!(
+            walker
+                .target(&UnitId::ENTRY, &missing)
+                .expect("target ok")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn dry_run_listing_inlines_full_and_nests_harvest() {
+        use oxdock_diagnostics::Span;
+        use oxdock_fs::GuardedPath;
+        // Emission order: entry full import inlines the whole lib
+        // body; the lib harvest contributes nested imports only
+        // (two phases: leaves first, bodies after); the bare
+        // module marker never lists.
+        fn file(key: &str) -> super::super::import::ClosureFile {
+            super::super::import::ClosureFile {
+                key: key.to_string(),
+                path: key.to_string(),
+                dir: GuardedPath::new_root_from_str(".").expect("root"),
+                steps: std::sync::Arc::from(Vec::<Step>::new()),
+                exports: oxdock_parser::Exports {
+                    funcs: Vec::new(),
+                    types: Vec::new(),
+                    consts: Vec::new(),
+                },
+                sites: Vec::new(),
+            }
+        }
+        fn lined(kind: StepKind, line: usize) -> LoweredStep {
+            let mut step = leaf_step(kind, 0, 0);
+            step.line = line;
+            LoweredStep::Leaf(Box::new(step))
+        }
+        fn full(path: &str, alias: &str, step_idx: usize, site: u32) -> SitedDirective {
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(site),
+                step_idx,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::FileFull {
+                    path: path.to_string(),
+                    alias: alias.to_string(),
+                    span: Span::default(),
+                },
+                defining: Some(path.to_string()),
+            }
+        }
+        let bare = StepKind::ImportFuncs {
+            path: "STD".to_string(),
+            alias: None,
+            func_names: Vec::new(),
+            type_names: Vec::new(),
+        };
+        assert!(bare.bare_module_marker().is_some());
+        let mut blocks = HashMap::new();
+        blocks.insert(
+            UnitId::ENTRY,
+            vec![
+                lined(bare, 1),
+                lined(
+                    StepKind::ImportFile {
+                        path: "lib.oxfile".to_string(),
+                        alias: "L".to_string(),
+                    },
+                    2,
+                ),
+                lined(StepKind::Break, 3),
+            ],
+        );
+        blocks.insert(
+            UnitId(1),
+            vec![
+                lined(StepKind::Break, 10),
+                lined(
+                    StepKind::ImportFuncs {
+                        path: "inner.oxfile".to_string(),
+                        alias: None,
+                        func_names: Vec::new(),
+                        type_names: vec!["T".to_string()],
+                    },
+                    11,
+                ),
+            ],
+        );
+        blocks.insert(
+            UnitId(2),
+            vec![
+                lined(StepKind::Break, 20),
+                lined(
+                    StepKind::ImportFile {
+                        path: "deep.oxfile".to_string(),
+                        alias: "D".to_string(),
+                    },
+                    21,
+                ),
+            ],
+        );
+        blocks.insert(UnitId(3), vec![lined(StepKind::Break, 30)]);
+        let mut directives = HashMap::new();
+        directives.insert(UnitId::ENTRY, vec![full("lib.oxfile", "L", 1, 0)]);
+        directives.insert(
+            UnitId(1),
+            vec![SitedDirective {
+                unit: UnitId(1),
+                site: ImportSiteId(0),
+                step_idx: 1,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::FileHarvest {
+                    path: "inner.oxfile".to_string(),
+                    alias: None,
+                    funcs: Vec::new(),
+                    types: vec!["T".to_string()],
+                    span: Span::default(),
+                },
+                defining: Some("inner.oxfile".to_string()),
+            }],
+        );
+        directives.insert(
+            UnitId(2),
+            vec![SitedDirective {
+                unit: UnitId(2),
+                site: ImportSiteId(0),
+                step_idx: 1,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::FileFull {
+                    path: "deep.oxfile".to_string(),
+                    alias: "D".to_string(),
+                    span: Span::default(),
+                },
+                defining: Some("deep.oxfile".to_string()),
+            }],
+        );
+        let graph = ClosureGraph {
+            files: vec![
+                file("lib.oxfile"),
+                file("inner.oxfile"),
+                file("deep.oxfile"),
+            ],
+            blocks,
+            directives,
+            ..Default::default()
+        };
+        let listing = dry_run_listing(&DryRunInput {
+            graph: &graph,
+            entry_label: "entry",
+        })
+        .expect("listing walks");
+        let got: Vec<(&str, usize)> = listing
+            .iter()
+            .map(|item| (item.file.as_str(), item.step.line))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("entry", 2),
+                ("lib.oxfile", 10),
+                ("lib.oxfile", 11),
+                ("inner.oxfile", 21),
+                ("deep.oxfile", 30),
+                ("entry", 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn dry_run_listing_rejects_cycle() {
+        use oxdock_diagnostics::Span;
+        use oxdock_fs::GuardedPath;
+        // Entry imports `a`, `a` imports `b`, `b` imports `a`:
+        // the revisit fails with the import-cycle diagnostic.
+        fn file(key: &str) -> super::super::import::ClosureFile {
+            super::super::import::ClosureFile {
+                key: key.to_string(),
+                path: key.to_string(),
+                dir: GuardedPath::new_root_from_str(".").expect("root"),
+                steps: std::sync::Arc::from(Vec::<Step>::new()),
+                exports: oxdock_parser::Exports {
+                    funcs: Vec::new(),
+                    types: Vec::new(),
+                    consts: Vec::new(),
+                },
+                sites: Vec::new(),
+            }
+        }
+        fn import_leaf(path: &str, alias: &str) -> LoweredStep {
+            let step = leaf_step(
+                StepKind::ImportFile {
+                    path: path.to_string(),
+                    alias: alias.to_string(),
+                },
+                0,
+                0,
+            );
+            LoweredStep::Leaf(Box::new(step))
+        }
+        fn full_site(unit: UnitId, path: &str, alias: &str) -> SitedDirective {
+            SitedDirective {
+                unit,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::FileFull {
+                    path: path.to_string(),
+                    alias: alias.to_string(),
+                    span: Span::default(),
+                },
+                defining: Some(path.to_string()),
+            }
+        }
+        let mut blocks = HashMap::new();
+        blocks.insert(UnitId::ENTRY, vec![import_leaf("a.oxfile", "A")]);
+        blocks.insert(UnitId(1), vec![import_leaf("b.oxfile", "B")]);
+        blocks.insert(UnitId(2), vec![import_leaf("a.oxfile", "A")]);
+        let mut directives = HashMap::new();
+        directives.insert(
+            UnitId::ENTRY,
+            vec![full_site(UnitId::ENTRY, "a.oxfile", "A")],
+        );
+        directives.insert(UnitId(1), vec![full_site(UnitId(1), "b.oxfile", "B")]);
+        directives.insert(UnitId(2), vec![full_site(UnitId(2), "a.oxfile", "A")]);
+        let graph = ClosureGraph {
+            files: vec![file("a.oxfile"), file("b.oxfile")],
+            blocks,
+            directives,
+            ..Default::default()
+        };
+        let err = dry_run_listing(&DryRunInput {
+            graph: &graph,
+            entry_label: "entry",
+        })
+        .expect_err("cycle fails");
+        assert_eq!(err.key(), import_diag::KEY_DSL_IMPORT_CYCLE);
+    }
+
+    #[test]
+    fn dry_run_listing_fails_closed_on_missing_file() {
+        use oxdock_diagnostics::Span;
+        // The directive names a defining key the closure lacks:
+        // the preview errors instead of listing the leaf only.
+        let step = leaf_step(
+            StepKind::ImportFile {
+                path: "ghost.oxfile".to_string(),
+                alias: "G".to_string(),
+            },
+            0,
+            0,
+        );
+        let mut blocks = HashMap::new();
+        blocks.insert(UnitId::ENTRY, vec![LoweredStep::Leaf(Box::new(step))]);
+        let mut directives = HashMap::new();
+        directives.insert(
+            UnitId::ENTRY,
+            vec![SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::FileFull {
+                    path: "ghost.oxfile".to_string(),
+                    alias: "G".to_string(),
+                    span: Span::default(),
+                },
+                defining: Some("ghost.oxfile".to_string()),
+            }],
+        );
+        let graph = ClosureGraph {
+            directives,
+            blocks,
+            ..Default::default()
+        };
+        let err = dry_run_listing(&DryRunInput {
+            graph: &graph,
+            entry_label: "entry",
+        })
+        .expect_err("missing file fails");
+        assert_eq!(err.key(), import_diag::KEY_EVAL_CLOSURE_MISSING);
     }
 }
