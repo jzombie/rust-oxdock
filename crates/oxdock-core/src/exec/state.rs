@@ -279,10 +279,6 @@ pub struct ExecState<P: ProcessManager> {
     /// calls walk all live frames: with inits popped, every live
     /// frame is entry-owned by construction.
     pub(super) func_floors: Vec<usize>,
-    /// Bare-harvest visibility per importing unit (#322): (unit, base)
-    /// to defining file key. Harvests persist through this map past
-    /// init pops, never through scope frames.
-    pub(super) harvest_map: HashMap<(String, String), String>,
     /// Executed unit-top bare harvests: importer unit to harvest key
     /// to entry (raw spelling plus defining-namespace shape). Single
     /// owner is the harvest record path; `fork` flattens live scope
@@ -1453,7 +1449,6 @@ impl<P: ProcessManager> ExecState<P> {
             scope_harvest_frames: Vec::new(),
             init_scope_depths: Vec::new(),
             func_floors: self.func_floors.clone(),
-            harvest_map: self.harvest_map.clone(),
             unit_top_harvests,
             module_table: self.module_table.clone(),
             type_env,

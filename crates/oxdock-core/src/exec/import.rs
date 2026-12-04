@@ -505,15 +505,6 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                             None,
                         )?;
                     }
-                    // Harvest visibility per importing unit (#322):
-                    // record the defining file so calls resolve through
-                    // the harvest map, surviving init pops that evict
-                    // scope frames. Last harvest wins, mirroring the
-                    // registry slot it replaces for lookup.
-                    let unit = active_unit_key(cx.state);
-                    cx.state
-                        .harvest_map
-                        .insert((unit, name.clone()), key.clone());
                 }
             }
         }
@@ -2157,32 +2148,17 @@ impl<P: ProcessManager> super::native::FuncFrameView for RuntimeFrame<'_, P> {
         Some(ScriptSite::File { raw, unit })
     }
     fn find_harvest(&self, unit: &str, base: &str) -> Option<Self::Hit> {
-        // Sited harvests: the closure is authoritative once compiled.
-        // Retained edges carry their own `ImportSiteId`, filtered by
-        // the executed set (unit-top bits plus live scope frames), so
+        // Sited harvests only: the closure is authoritative. Retained
+        // edges carry their own `ImportSiteId`, filtered by the
+        // executed set (unit-top bits plus live scope frames), so
         // skipped `[env:...]` guards and out-of-scope harvests never
-        // resolve. Uncompiled unit tests fall back to `harvest_map`.
-        if self.state.closure.directives.contains_key(unit) {
-            let executed = executed_import_sites_for_unit(self.state, unit);
-            let defining = self
-                .state
-                .closure
-                .find_executed_harvest(unit, &executed, base)?;
-            let raw = self
-                .state
-                .modules
-                .get(defining)
-                .and_then(|r| r.top_funcs.get(base))
-                .and_then(|defs| defs.first().cloned())?;
-            return Some(ScriptSite::File {
-                raw,
-                unit: Some(defining.to_string()),
-            });
-        }
+        // resolve. Harvests survive init pops through the executed
+        // site set, never through scope frames.
+        let executed = executed_import_sites_for_unit(self.state, unit);
         let defining = self
             .state
-            .harvest_map
-            .get(&(unit.to_string(), base.to_string()))?;
+            .closure
+            .find_executed_harvest(unit, &executed, base)?;
         let raw = self
             .state
             .modules
@@ -2191,15 +2167,15 @@ impl<P: ProcessManager> super::native::FuncFrameView for RuntimeFrame<'_, P> {
             .and_then(|defs| defs.first().cloned())?;
         Some(ScriptSite::File {
             raw,
-            unit: Some(defining.clone()),
+            unit: Some(defining.to_string()),
         })
     }
 }
 
 /// Single frame walk for bare and `SCRIPT::` call spellings (#322):
 /// nested frames down to the call/init floor, then the owning file
-/// frame (entry included via its precomputed index), then the
-/// per-unit harvest map. Caller frames below the floor are
+/// frame (entry included via its precomputed index), then the sited
+/// harvest edges. Caller frames below the floor are
 /// unreachable by construction; at entry the live frames hold only
 /// entry-owned and explicitly harvested defs (inits pop). Qualified
 /// non-`SCRIPT` spellings and canonical matches never reach here:
