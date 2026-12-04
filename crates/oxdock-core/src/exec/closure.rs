@@ -337,7 +337,45 @@ pub fn lower_imports(
 )> {
     let mut out = Vec::new();
     let mut idx = 0usize;
-    collect_imports(lowered, table, &mut probe_file, &mut idx, false, &mut out);
+    collect_imports(
+        lowered,
+        table,
+        &mut probe_file,
+        &mut idx,
+        false,
+        true,
+        &mut out,
+    );
+    out
+}
+
+/// Conservative import enumeration for validation: every `IMPORT`
+/// site in walk order, including dead-guard and nested-body sites
+/// that never execute. Validation is conservative like expansion,
+/// so a broken harvest fails even where it cannot run. Single owner
+/// with `lower_imports`: the leaf classification runs through
+/// `ImportDirective::lower` once; only the dead-guard prune differs.
+pub fn lower_imports_conservative(
+    lowered: &[LoweredStep],
+    table: &ModuleTable,
+    mut probe_file: impl FnMut(&str) -> bool,
+) -> Vec<(
+    ImportDirective,
+    usize,
+    bool,
+    Option<oxdock_parser::GuardExpr>,
+)> {
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    collect_imports(
+        lowered,
+        table,
+        &mut probe_file,
+        &mut idx,
+        false,
+        false,
+        &mut out,
+    );
     out
 }
 
@@ -347,6 +385,7 @@ fn collect_imports(
     probe_file: &mut impl FnMut(&str) -> bool,
     idx: &mut usize,
     in_block: bool,
+    prune_dead: bool,
     out: &mut Vec<(
         ImportDirective,
         usize,
@@ -357,21 +396,23 @@ fn collect_imports(
     for node in lowered {
         match node {
             LoweredStep::Block { body, guard, .. } => {
-                if guard
-                    .as_ref()
-                    .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                if prune_dead
+                    && guard
+                        .as_ref()
+                        .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
                 {
                     continue;
                 }
-                collect_imports(body, table, probe_file, idx, true, out);
+                collect_imports(body, table, probe_file, idx, true, prune_dead, out);
             }
             LoweredStep::Leaf(step) => {
                 let at = *idx;
                 *idx += 1;
-                if step
-                    .guard
-                    .as_ref()
-                    .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                if prune_dead
+                    && step
+                        .guard
+                        .as_ref()
+                        .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
                 {
                     continue;
                 }
@@ -390,6 +431,7 @@ fn collect_imports(
                         probe_file,
                         &mut nested,
                         true,
+                        prune_dead,
                         out,
                     );
                     continue;
@@ -405,6 +447,7 @@ fn collect_imports(
                         probe_file,
                         &mut nested,
                         true,
+                        prune_dead,
                         out,
                     );
                 }

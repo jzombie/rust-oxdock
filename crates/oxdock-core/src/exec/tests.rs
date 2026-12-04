@@ -11318,6 +11318,40 @@ fn dead_alias_call_fails_in_static_gate() {
 }
 
 #[test]
+fn nested_dead_guarded_broken_host_harvest_still_fails_validation() {
+    // `merge_harvests_in` validates conservatively: a broken host
+    // harvest nested in a harvested file's conditional body still
+    // fails the static gate. Expansion walks harvested files
+    // `TopOnly`, so it never sees that body, and the dead guard
+    // never fires: the conservative walk is the only check.
+    // Production path via `validate_closure_for_run`; swapping the
+    // walk for the pruned one lets this pass.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxdock",
+        indoc! {r#"
+                FUNC H(): STRING {
+                    RETURN "h"
+                }
+                EXPORT H
+                IF true {
+                    [os:macos, os:windows] IMPORT [TYPE NOPE FROM STD]
+                }
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [H FROM "a.oxdock"]
+        LET $v: STRING = H()
+    "#});
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("nested dead-guarded broken host harvest must fail validation");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_IMPORT_UNKNOWN_TYPE);
+}
+
+#[test]
 fn block_nested_import_does_not_seed_unit_table() {
     // `unit_imports` seeds from unit-top sites only: conditional-body
     // imports lower to non-unit-top sites, so only the top-level

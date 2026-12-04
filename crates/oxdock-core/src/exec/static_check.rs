@@ -886,46 +886,41 @@ fn with_scope_aliases<P: ProcessManager, R>(
 /// Collision checking lives in `build_unit_tables` (top-level only);
 /// persistence belongs to execution, so this records nothing and
 /// leaves runtime harvest state empty for `execute_steps`.
-fn merge_harvest<P: ProcessManager>(
+/// Importer-unit resolution context: the directory the unit's paths
+/// resolve against, plus the entry-first probe flags. Bundled so the
+/// harvest walk probe and the file resolver read one entry-vs-file
+/// rule instead of restating it.
+#[derive(Clone, Copy)]
+struct ImporterCtx<'a> {
+    dir: &'a GuardedPath,
+    is_entry: bool,
+    entry_parent: Option<&'a GuardedPath>,
+}
+
+/// Validate one `FileHarvest` site's type names against the defining
+/// file's exports. Strict file resolution: the walk already
+/// classified this site as a file harvest, so resolution failure
+/// fails closed instead of falling back to host.
+fn merge_file_harvest<P: ProcessManager>(
     exec: &ExecState<P>,
     files: &[ClosureFile],
-    importer_unit: &str,
+    ctx: ImporterCtx<'_>,
     path: &str,
-    _alias: Option<&str>,
     type_names: &[String],
 ) -> DiagnosticResult<()> {
-    // Aliased builtin harvests stay permitted as dead aliases
-    // (`S::PIPE` fails at use, never at import): disjoint-branch
-    // tests rely on the alias existing with no file targets.
-    // Entry-first resolution shared with expansion: `resolve_static_top_level`
-    // probes the entry dir before `dir` for entry-unit imports, so an
-    // outside-workspace entry finds its sibling lib instead of aborting
-    // with "not in the import closure". Nested file units resolve purely
-    // against their own directory. The importer unit selects both: entry
-    // uses the live base with entry-first probing, files use their own
-    // directory without it.
-    let is_entry = importer_unit == super::import::ENTRY_UNIT;
-    let entry_base;
-    let dir: &GuardedPath = if is_entry {
-        entry_base = super::import::import_base(exec);
-        &entry_base
-    } else {
-        files
-            .iter()
-            .find(|f| f.key == importer_unit)
-            .map(|f| &f.dir)
-            .expect("importer unit has a closure file")
-    };
-    let entry_parent = exec.entry_file.as_ref().and_then(|entry| entry.parent());
-    let Some(key) =
-        super::import::resolve_static_top_level(entry_parent.as_ref(), dir, files, path, is_entry)
-    else {
-        if exec.module_table.modules.contains_key(path) {
-            if let Some(missing) = exec.type_env.missing_host_harvest(path, type_names) {
-                return Err(check_diag::import_unknown_type(path, &missing, None));
-            }
-            return Ok(());
-        }
+    // Entry-first resolution shared with expansion:
+    // `resolve_static_top_level` probes the entry dir before `dir`
+    // for entry-unit imports, so an outside-workspace entry finds
+    // its sibling lib instead of aborting with "not in the import
+    // closure". Nested file units resolve purely against their own
+    // directory.
+    let Some(key) = super::import::resolve_static_top_level(
+        ctx.entry_parent,
+        ctx.dir,
+        files,
+        path,
+        ctx.is_entry,
+    ) else {
         return Err(check_diag::import_not_in_closure(path));
     };
     let Some(file) = files.iter().find(|f| f.key == key) else {
@@ -952,6 +947,23 @@ fn merge_harvest<P: ProcessManager>(
         }
     }
     Ok(())
+}
+
+/// Validate one `HostTypes` site's type names against the host
+/// module. Strict host check: the walk already classified this site
+/// as a host harvest, so resolution never probes the filesystem.
+fn merge_host_harvest<P: ProcessManager>(
+    exec: &ExecState<P>,
+    path: &str,
+    type_names: &[String],
+) -> DiagnosticResult<()> {
+    if exec.module_table.modules.contains_key(path) {
+        if let Some(missing) = exec.type_env.missing_host_harvest(path, type_names) {
+            return Err(check_diag::import_unknown_type(path, &missing, None));
+        }
+        return Ok(());
+    }
+    Err(check_diag::import_not_in_closure(path))
 }
 
 /// Bare-harvest edges (#322): (importing unit, base) to defining
@@ -1003,35 +1015,45 @@ fn collect_func_harvest_edges<P: ProcessManager>(
 
 /// Validate every `IMPORT [TYPE ...]` harvest in `steps` (including
 /// nested bodies: validation is conservative, like expansion).
-/// The importer unit selects entry-first closure-key resolution for
-/// the entry unit; file units resolve purely against their own
-/// directory (see `merge_harvest`).
+/// The caller supplies the importer-unit resolution context: entry
+/// selects entry-first closure-key resolution, file units resolve
+/// purely against their own directory.
 fn merge_harvests_in<P: ProcessManager>(
     exec: &ExecState<P>,
     files: &[ClosureFile],
-    importer_unit: &str,
     steps: &[Step],
+    ctx: ImporterCtx<'_>,
 ) -> DiagnosticResult<()> {
-    for step in steps {
-        if let StepKind::ImportFuncs {
+    // Single classification owner: fold markers once with
+    // `lower_blocks`, then enumerate every `IMPORT` site through the
+    // conservative walk (`ImportDirective::lower` decides
+    // file-vs-host-vs-bare). Unlike `unit_imports` the walk stays
+    // conservative: dead-guard and nested-body harvests validate like
+    // expansion even though they never execute. Each arm consumes
+    // the classification without re-arbitrating: file sites resolve
+    // strictly as files, host sites check strictly as hosts.
+    let lowered = super::closure::lower_blocks(steps);
+    let sites = super::closure::lower_imports_conservative(&lowered, &exec.module_table, |path| {
+        super::import::resolve_static_top_level(
+            ctx.entry_parent,
+            ctx.dir,
+            files,
             path,
-            alias,
-            type_names,
-            ..
-        } = &step.kind
-            && !type_names.is_empty()
-        {
-            merge_harvest(
-                exec,
-                files,
-                importer_unit,
-                path,
-                alias.as_deref(),
-                type_names,
-            )?;
-        }
-        for body in super::import::child_bodies(&step.kind) {
-            merge_harvests_in(exec, files, importer_unit, body)?;
+            ctx.is_entry,
+        )
+        .is_some()
+    });
+    for (directive, ..) in sites {
+        match directive {
+            super::closure::ImportDirective::FileHarvest { path, types, .. }
+                if !types.is_empty() =>
+            {
+                merge_file_harvest(exec, files, ctx, &path, &types)?;
+            }
+            super::closure::ImportDirective::HostTypes { host, types, .. } if !types.is_empty() => {
+                merge_host_harvest(exec, &host, &types)?;
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -1078,10 +1100,30 @@ pub fn validate_script_closure<P: ProcessManager>(
     // and files resolves through the closure, EXPORT-gated,
     // collision-checked loud. Harvests land under their importer unit;
     // file-local defs stay per-file, so same-named types coexist.
+    let entry_base = super::import::import_base(exec);
+    let entry_parent = exec.entry_file.as_ref().and_then(|entry| entry.parent());
     let outcome: DiagnosticResult<ClosureTargets> = (|| {
-        merge_harvests_in(exec, files, super::import::ENTRY_UNIT, entry)?;
+        merge_harvests_in(
+            exec,
+            files,
+            entry,
+            ImporterCtx {
+                dir: &entry_base,
+                is_entry: true,
+                entry_parent: entry_parent.as_ref(),
+            },
+        )?;
         for file in files {
-            merge_harvests_in(exec, files, &file.key, &file.steps)?;
+            merge_harvests_in(
+                exec,
+                files,
+                &file.steps,
+                ImporterCtx {
+                    dir: &file.dir,
+                    is_entry: false,
+                    entry_parent: None,
+                },
+            )?;
         }
         // Collect funcs per unit so params resolve in the defining
         // file's scope. Harvested funcs land under their import alias
@@ -1109,8 +1151,6 @@ pub fn validate_script_closure<P: ProcessManager>(
         // the alias set (not a func-key prefix scan) proves the
         // namespace known. Scoped per unit so sibling modules cannot
         // cross-resolve each other's `AS` aliases.
-        let entry_base = super::import::import_base(exec);
-        let entry_parent = exec.entry_file.as_ref().and_then(|entry| entry.parent());
         let mut entry_targets: super::native::AliasTargets = HashMap::new();
         unit_imports(
             entry,
