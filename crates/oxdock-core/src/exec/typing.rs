@@ -1967,7 +1967,51 @@ impl<P: ProcessManager> ExecState<P> {
 
     /// Unit-scoped resolution for checkers holding only `&ExecState`.
     /// Derives live targets for `unit`, then delegates to the snapshot.
+    /// Compile-once fast paths run first: verified unit-top aliases
+    /// and executed sited type harvests read retained bound vectors
+    /// directly, so post-compile callers serve bound tags without
+    /// re-resolving spellings. Misses fall back to the snapshot
+    /// query and fail closed there, keeping uncompiled unit tests
+    /// and pre-retention compile paths green.
     pub fn resolve_tag_for_unit(&self, unit: &str, name: &str) -> DiagnosticResult<TypeTag> {
+        // Bare-name fast path only: the parser owns the spelling
+        // shapes (`Spelled::Named` vs generic/union), so qualified
+        // and composite spellings fall through to the shared walker
+        // instead of restating its `<...>` / `|` syntax here.
+        // `MODULE_SEPARATOR` stays the single owner for `::`.
+        if let Ok(Spelled::Named(bare)) = parse_spelling(name)
+            && !bare.contains(MODULE_SEPARATOR)
+        {
+            // Builtins never touch harvest state: they resolve
+            // globally without heap allocation, so skip both the
+            // verified alias probe and the executed-site build.
+            if let Some(tag) = TypeTag::builtin(&bare) {
+                return Ok(tag);
+            }
+            if let Some(tag) =
+                self.closure
+                    .verified_unit_top_alias_tag(unit, &self.executed_import_sites, &bare)
+            {
+                return Ok(tag.clone());
+            }
+            // Non-harvesting units skip the executed-site build
+            // entirely: no edges, no heap set, straight to the
+            // snapshot query below.
+            if self
+                .closure
+                .type_harvests
+                .get(unit)
+                .is_some_and(|edges| !edges.is_empty())
+            {
+                let executed = super::import::executed_import_sites_for_unit(self, unit);
+                if let Some(tag) =
+                    self.closure
+                        .executed_type_harvest_tag(&self.type_env, unit, &executed, &bare)
+                {
+                    return Ok(tag);
+                }
+            }
+        }
         let alias_targets = super::import::unit_alias_targets(self, unit);
         let exports = Self::module_type_exports(self);
         let entries = self.visible_harvest_entries_for_unit(unit);

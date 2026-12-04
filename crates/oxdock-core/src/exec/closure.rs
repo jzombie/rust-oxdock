@@ -839,12 +839,19 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                 .return_proofs
                 .insert(retention_key(unit, &files)?, list.clone());
         }
-        // Sited bare func-harvest edges: one entry per
-        // `FileHarvest` site per harvested func, resolved to the
-        // defining file key now so runtime filters by executed
-        // sites without re-resolving paths. Dead guards never
-        // appear here (directive lowering pruned them), so skipped
-        // imports cannot shadow executed ones.
+        for (unit, list) in &type_aliases {
+            retained
+                .type_aliases
+                .insert(retention_key(unit, &files)?, list.clone());
+        }
+        // Sited bare harvest edges: one entry per `FileHarvest` or
+        // `HostTypes` site per harvested name, resolved to the
+        // defining file key (or owning host) now so runtime filters
+        // by executed sites without re-resolving paths. Dead guards
+        // never appear here (directive lowering pruned them), so
+        // skipped imports cannot shadow executed ones. Builtin names
+        // are never retained: they resolve through the builtin branch
+        // exactly like unharvested names.
         for (unit, list) in &directives {
             let unit_key = retention_key(unit, &files)?;
             let (dir, is_entry) = if *unit == UnitId::ENTRY {
@@ -856,35 +863,78 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                 (file.dir.clone(), false)
             };
             for sited in list {
-                let ImportDirective::FileHarvest {
-                    path,
-                    alias: None,
-                    funcs,
-                    ..
-                } = &sited.directive
-                else {
-                    continue;
-                };
-                if funcs.is_empty() {
-                    continue;
-                }
-                let Some(defining) = super::import::resolve_static_top_level(
-                    entry_parent.as_ref(),
-                    &dir,
-                    &files,
-                    path,
-                    is_entry,
-                ) else {
-                    continue;
-                };
-                let edges = retained.func_harvests.entry(unit_key.clone()).or_default();
-                for name in funcs {
-                    edges.push(super::state::RetainedFuncHarvest {
-                        site: sited.site,
-                        is_unit_top: sited.is_unit_top,
-                        name: name.clone(),
-                        defining: defining.clone(),
-                    });
+                match &sited.directive {
+                    ImportDirective::FileHarvest {
+                        path,
+                        alias: None,
+                        funcs,
+                        types,
+                        ..
+                    } => {
+                        if funcs.is_empty() && types.is_empty() {
+                            continue;
+                        }
+                        let defining = super::import::resolve_static_top_level(
+                            entry_parent.as_ref(),
+                            &dir,
+                            &files,
+                            path,
+                            is_entry,
+                        );
+                        let host = defining.is_none().then(|| path.clone());
+                        if !funcs.is_empty()
+                            && let Some(defining_key) = defining.clone()
+                        {
+                            let edges = retained.func_harvests.entry(unit_key.clone()).or_default();
+                            for name in funcs {
+                                edges.push(super::state::RetainedFuncHarvest {
+                                    site: sited.site,
+                                    is_unit_top: sited.is_unit_top,
+                                    name: name.clone(),
+                                    defining: defining_key.clone(),
+                                });
+                            }
+                        }
+                        if !types.is_empty() {
+                            let edges = retained.type_harvests.entry(unit_key.clone()).or_default();
+                            for name in types {
+                                if TypeTag::builtin(name).is_some() {
+                                    continue;
+                                }
+                                edges.push(super::state::RetainedTypeHarvest {
+                                    site: sited.site,
+                                    is_unit_top: sited.is_unit_top,
+                                    name: name.clone(),
+                                    defining: defining.clone(),
+                                    host: host.clone(),
+                                });
+                            }
+                        }
+                    }
+                    ImportDirective::HostTypes {
+                        host,
+                        alias: None,
+                        types,
+                        ..
+                    } => {
+                        if types.is_empty() {
+                            continue;
+                        }
+                        let edges = retained.type_harvests.entry(unit_key.clone()).or_default();
+                        for name in types {
+                            if TypeTag::builtin(name).is_some() {
+                                continue;
+                            }
+                            edges.push(super::state::RetainedTypeHarvest {
+                                site: sited.site,
+                                is_unit_top: sited.is_unit_top,
+                                name: name.clone(),
+                                defining: None,
+                                host: Some(host.clone()),
+                            });
+                        }
+                    }
+                    _ => {}
                 }
             }
         }

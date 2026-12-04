@@ -8718,6 +8718,299 @@ fn sited_harvest_block_shadow_resolves_inner_file() {
 }
 
 #[test]
+fn retained_type_alias_resolves_via_verified_fast_path() {
+    // Retained bound `TYPE` aliases serve unit-top reads without
+    // re-resolving spellings: the verified fast path hits once the
+    // unit-top imports have executed, and builtins short-circuit
+    // without touching harvest state.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        TYPE T = MAP<x: STRING>
+        LET $v: T = {x: "hi"}
+    "#});
+    let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let unit = super::import::ENTRY_UNIT;
+    assert!(
+        state
+            .closure
+            .type_aliases
+            .get(unit)
+            .is_some_and(|v| !v.is_empty()),
+        "bound TYPE aliases must be retained"
+    );
+    assert!(
+        state.closure.unit_top_alias_tag(unit, "T").is_some(),
+        "ungated retained alias must exist straight after compile"
+    );
+    // Simulate executed unit-top imports: mark every unit-top site
+    // executed so the cache gate passes, mirroring post-`IMPORT`
+    // runtime state.
+    let mut executed = super::closure::ImportSiteSet::new();
+    if let Some(directives) = state.closure.directives.get(unit) {
+        for sited in directives.iter().filter(|s| s.is_unit_top) {
+            executed.insert(sited.site);
+        }
+    }
+    state
+        .executed_import_sites
+        .insert(unit.to_string(), executed);
+    let tag = state
+        .closure
+        .verified_unit_top_alias_tag(unit, &state.executed_import_sites, "T")
+        .expect("verified alias hits once imports execute")
+        .clone();
+    let expected = state
+        .resolve_tag_for_unit(unit, "T")
+        .expect("retained alias resolves");
+    assert!(
+        super::typing::tags_equal(&tag, &expected),
+        "retained and snapshot reads must agree"
+    );
+    assert!(
+        state.resolve_tag_for_unit(unit, "STRING").is_ok(),
+        "builtin fast path must resolve without harvest state"
+    );
+    assert!(
+        state.resolve_tag_for_unit(unit, "NOPE").is_err(),
+        "unknown bare names still fail closed"
+    );
+}
+
+#[test]
+fn sited_type_harvest_skipped_guard_fails_closed() {
+    // Skipped `[env:SKIP]` bare type harvest with the file loaded
+    // under an alias: execution fails closed as unknown type, while
+    // the retained sited edge exists but resolves through no
+    // executed site.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxfile",
+        indoc! {r#"
+                TYPE T = STRING
+                EXPORT TYPE T
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        ENV SKIP = ""
+        [env:SKIP] IMPORT [TYPE T FROM "a.oxfile"]
+        IMPORT ["a.oxfile" AS A]
+        LET $v: T = "x"
+    "#});
+    let err = run_expect_err(Box::new(fs.clone()), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("unknown type"),
+        "skipped type harvest must fail closed, got: {err:#}"
+    );
+    let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let unit = super::import::ENTRY_UNIT;
+    let edges = state
+        .closure
+        .type_harvests
+        .get(unit)
+        .expect("skipped harvest still retains its sited edge");
+    let edge = edges
+        .iter()
+        .find(|e| e.name == "T")
+        .expect("retained edges must name the skipped harvest");
+    let empty = super::closure::ImportSiteSet::new();
+    assert!(
+        state
+            .closure
+            .find_executed_type_harvest(unit, &empty, "T")
+            .is_none(),
+        "no executed site must resolve"
+    );
+    assert!(
+        state
+            .closure
+            .executed_type_harvest_tag(&state.type_env, unit, &empty, "T")
+            .is_none(),
+        "unexecuted harvest serves no tag"
+    );
+    let mut with_site = super::closure::ImportSiteSet::new();
+    with_site.insert(edge.site);
+    assert!(
+        state
+            .closure
+            .executed_type_harvest_tag(&state.type_env, unit, &with_site, "T")
+            .is_some(),
+        "the same edge resolves once its site executes"
+    );
+}
+
+#[test]
+fn sited_type_harvest_block_local_resolves_inside_and_fails_after() {
+    // Block-local `IMPORT [TYPE T ...]` resolves inside its block
+    // through the executed sited edge and fails closed after scope
+    // exit, when the scope site frame is reaped.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "b.oxfile",
+        indoc! {r#"
+                TYPE T = STRING
+                EXPORT TYPE T
+            "#},
+    );
+    let inside = parse_entry(indoc! {r#"
+        LET $cond: BOOL = true
+        LET $v: STRING = "unset"
+        IF $cond {
+            IMPORT [TYPE T FROM "b.oxfile"]
+            LET $w: T = "hi"
+            $v = $w
+        }
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs.clone()),
+        &inside,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("block-local type harvest resolves inside");
+    assert_eq!(bindings.get("v").and_then(|v| v.as_str()), Some("hi"));
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &inside).expect("closure compiles");
+    let unit = super::import::ENTRY_UNIT;
+    assert!(
+        state
+            .closure
+            .type_harvests
+            .get(unit)
+            .is_some_and(|edges| edges.iter().any(|e| e.name == "T" && !e.is_unit_top)),
+        "block harvest must retain a non-unit-top edge"
+    );
+    let after = parse_entry(indoc! {r#"
+        LET $cond: BOOL = true
+        IF $cond {
+            IMPORT [TYPE T FROM "b.oxfile"]
+            LET $w: T = "hi"
+        }
+        LET $v: T = "late"
+    "#});
+    let err = run_expect_err(Box::new(fs), &after, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("unknown type"),
+        "use after block exit must fail closed, got: {err:#}"
+    );
+}
+
+#[test]
+fn sited_host_type_harvest_resolves_when_executed() {
+    // Bare host harvests retain `(defining: None, host: Some)` edges
+    // and serve defining-namespace tags only through executed sites:
+    // present sites resolve, absent sites fail closed.
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    let fields: std::sync::Arc<[oxdock_parser::Field]> =
+        std::sync::Arc::from([oxdock_parser::Field {
+            name: "x".to_string(),
+            ty: oxdock_parser::TypeTag::Int,
+            docs: "",
+            optional: false,
+            default: None,
+            alias: None,
+        }]);
+    state
+        .type_env
+        .insert_host_type("HOST_X", "HTYPE", oxdock_parser::TypeTag::Record(fields));
+    state
+        .module_table
+        .modules
+        .insert("HOST_X".to_string(), None);
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [TYPE HTYPE FROM "HOST_X"]
+        LET $v: HTYPE = {x: 1}
+    "#});
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let unit = super::import::ENTRY_UNIT;
+    let edges = state
+        .closure
+        .type_harvests
+        .get(unit)
+        .expect("host harvest retains its sited edge");
+    let edge = edges
+        .iter()
+        .find(|e| e.name == "HTYPE")
+        .expect("HTYPE edge retained");
+    assert_eq!(edge.defining, None);
+    assert_eq!(edge.host.as_deref(), Some("HOST_X"));
+    let mut executed = super::closure::ImportSiteSet::new();
+    executed.insert(edge.site);
+    let tag = state
+        .closure
+        .executed_type_harvest_tag(&state.type_env, unit, &executed, "HTYPE")
+        .expect("executed host harvest serves its tag");
+    let expected = state
+        .type_env
+        .host_owned_tag_free("HOST_X", "HTYPE")
+        .expect("host owns HTYPE");
+    assert!(super::typing::tags_equal(&tag, &expected));
+    assert!(
+        state
+            .closure
+            .executed_type_harvest_tag(
+                &state.type_env,
+                unit,
+                &super::closure::ImportSiteSet::new(),
+                "HTYPE"
+            )
+            .is_none(),
+        "guarded-out host harvest must miss"
+    );
+    state
+        .executed_import_sites
+        .insert(unit.to_string(), executed);
+    assert!(
+        state.resolve_tag_for_unit(unit, "HTYPE").is_ok(),
+        "executed host harvest resolves via the retained fast path"
+    );
+    let mut cold = create_exec_state(MockFs::new());
+    cold.type_env.insert_host_type(
+        "HOST_X",
+        "HTYPE",
+        oxdock_parser::TypeTag::Record(std::sync::Arc::from([oxdock_parser::Field {
+            name: "x".to_string(),
+            ty: oxdock_parser::TypeTag::Int,
+            docs: "",
+            optional: false,
+            default: None,
+            alias: None,
+        }])),
+    );
+    cold.module_table.modules.insert("HOST_X".to_string(), None);
+    let guarded = parse_entry(indoc! {r#"
+        ENV SKIP = ""
+        [env:SKIP] IMPORT [TYPE HTYPE FROM "HOST_X"]
+        LET $v: HTYPE = {x: 1}
+    "#});
+    super::closure::compile_closure(&mut cold, &guarded).expect("guarded compiles");
+    assert!(
+        cold.closure
+            .type_harvests
+            .get(unit)
+            .is_some_and(|edges| edges.iter().any(|e| e.name == "HTYPE")),
+        "guarded host harvest still retains its edge"
+    );
+    assert!(
+        cold.closure
+            .executed_type_harvest_tag(
+                &cold.type_env,
+                unit,
+                &super::closure::ImportSiteSet::new(),
+                "HTYPE"
+            )
+            .is_none(),
+        "guarded-out host harvest must fail closed"
+    );
+}
+
+#[test]
 fn closure_binds_unit_top_lets_consts_and_readline() {
     let fs = MockFs::new();
     let steps = parse_entry(indoc! {r#"

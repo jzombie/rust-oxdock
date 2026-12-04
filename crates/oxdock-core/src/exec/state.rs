@@ -339,6 +339,22 @@ pub(super) struct RetainedFuncHarvest {
     pub(super) defining: String,
 }
 
+/// One bare type-harvest edge retained per import site: the site
+/// that harvests `name` plus the defining file key (`Some` for file
+/// harvests) or the owning host module (`Some` for `HostTypes` and
+/// file-miss file harvests). Sited like func harvests so mutually
+/// exclusive guards and sibling scopes never collapse. Builtin
+/// names are never retained: they resolve through the builtin
+/// branch exactly like unharvested names.
+#[derive(Clone, Debug)]
+pub(super) struct RetainedTypeHarvest {
+    pub(super) site: super::closure::ImportSiteId,
+    pub(super) is_unit_top: bool,
+    pub(super) name: String,
+    pub(super) defining: Option<String>,
+    pub(super) host: Option<String>,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct RetainedClosure {
     pub(super) directives: HashMap<String, Vec<super::closure::SitedDirective>>,
@@ -350,6 +366,14 @@ pub(super) struct RetainedClosure {
     /// site order. Runtime filters by executed sites, so skipped
     /// guards and out-of-scope harvests never resolve.
     pub(super) func_harvests: HashMap<String, Vec<RetainedFuncHarvest>>,
+    /// Retained bound `TYPE` aliases per unit key, cloned from the
+    /// `ClosureGraph` vectors so runtime reads bound tags without
+    /// re-parsing or re-resolving spellings.
+    pub(super) type_aliases: HashMap<String, Vec<super::type_binder::BoundTypeAlias>>,
+    /// Retained bare type-harvest edges per importer unit in source
+    /// site order. Runtime filters by executed sites, mirroring
+    /// `func_harvests`, so skipped guards never resolve.
+    pub(super) type_harvests: HashMap<String, Vec<RetainedTypeHarvest>>,
 }
 
 impl RetainedClosure {
@@ -493,6 +517,83 @@ impl RetainedClosure {
             return None;
         }
         self.unit_top_bind_tag(unit, name, line, col)
+    }
+
+    /// Unit-top `TYPE` alias tag by bare name. Direct projection
+    /// over the retained bound vectors, so tables and retention
+    /// cannot drift: the same vectors `build_unit_tables` projected
+    /// into the registry.
+    pub(super) fn unit_top_alias_tag(&self, unit: &str, name: &str) -> Option<&TypeTag> {
+        self.type_aliases
+            .get(unit)?
+            .iter()
+            .find(|alias| alias.name == name)
+            .map(|alias| &alias.tag)
+    }
+
+    /// Retained sited type-harvest edge among the executed sites:
+    /// block-local edges shadow unit-top edges, last wins within
+    /// one level. Mirrors `find_executed_harvest` so func and type
+    /// harvests share one shadowing rule and cannot disagree.
+    pub(super) fn find_executed_type_harvest(
+        &self,
+        unit: &str,
+        executed: &super::closure::ImportSiteSet,
+        name: &str,
+    ) -> Option<&RetainedTypeHarvest> {
+        let mut best: Option<&RetainedTypeHarvest> = None;
+        for edge in self.type_harvests.get(unit)?.iter() {
+            if edge.name != name || !executed.contains(&edge.site) {
+                continue;
+            }
+            match best {
+                None => best = Some(edge),
+                Some(current) => {
+                    if !edge.is_unit_top || current.is_unit_top {
+                        best = Some(edge);
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Defining-namespace tag for one executed bare type harvest:
+    /// file harvests read the defining unit's retained alias tag,
+    /// host harvests read the host table. Builtins have no edge
+    /// (never retained) and miss here, falling back to the builtin
+    /// branch exactly like unharvested names.
+    pub(super) fn executed_type_harvest_tag(
+        &self,
+        snapshot: &TypeSnapshot,
+        unit: &str,
+        executed: &super::closure::ImportSiteSet,
+        name: &str,
+    ) -> Option<TypeTag> {
+        let edge = self.find_executed_type_harvest(unit, executed, name)?;
+        if let Some(defining) = edge.defining.as_deref() {
+            return self.unit_top_alias_tag(defining, name).cloned();
+        }
+        if let Some(host) = edge.host.as_deref() {
+            return snapshot.host_owned_tag_free(host, name);
+        }
+        None
+    }
+
+    /// Verified unit-top `TYPE` alias tag in one lookup: combines
+    /// the unit-top cache gate with the retained alias scan.
+    /// Returns `None` on any miss; callers fall back to spelling
+    /// resolve and fail closed there.
+    pub(super) fn verified_unit_top_alias_tag(
+        &self,
+        unit: &str,
+        executed_sites: &HashMap<String, super::closure::ImportSiteSet>,
+        name: &str,
+    ) -> Option<&TypeTag> {
+        if !self.unit_top_cache_ready(unit, executed_sites) {
+            return None;
+        }
+        self.unit_top_alias_tag(unit, name)
     }
 }
 
