@@ -66,8 +66,8 @@ pub use self::native::{
     std_module_table,
 };
 pub use self::state::{
-    ExecState, HarvestBindings, HarvestEntry, MAX_RUNNING_TASKS, RegisteredType, TypeRegistry,
-    TypeSnapshot, const_mutation_error,
+    ExecState, HarvestBindings, HarvestEntry, MAX_RUNNING_TASKS, RegisteredType, TypeHarvestOrigin,
+    TypeRegistry, TypeSnapshot, const_mutation_error,
 };
 pub use self::static_check::check_exact_tags;
 pub use self::steps::StepCtx;

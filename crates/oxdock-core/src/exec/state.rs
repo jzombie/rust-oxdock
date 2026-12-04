@@ -339,7 +339,7 @@ pub(super) struct RetainedFuncHarvest {
 /// for file harvests or the owning host module for host harvests.
 /// Single enum so the empty and double origins are unrepresentable.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum TypeHarvestOrigin {
+pub enum TypeHarvestOrigin {
     File { file: String },
     Host { host: String },
 }

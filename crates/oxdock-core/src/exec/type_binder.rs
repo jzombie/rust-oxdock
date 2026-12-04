@@ -306,7 +306,7 @@ pub struct BoundTypeAlias {
 }
 
 /// Single owner for bound-alias to unit-map projection: name to
-/// resolved tag, cloning once per entry. `build_unit_tables` inserts
+/// resolved tag, cloning once per entry. `bind_type_aliases` inserts
 /// through here so the table and the bound vector can never drift.
 pub(super) fn unit_map_from_bound_aliases(bound: &[BoundTypeAlias]) -> HashMap<String, TypeTag> {
     let mut out = HashMap::with_capacity(bound.len());
@@ -314,6 +314,451 @@ pub(super) fn unit_map_from_bound_aliases(bound: &[BoundTypeAlias]) -> HashMap<S
         out.insert(alias.name.clone(), alias.tag.clone());
     }
     out
+}
+
+/// Per-unit `TYPE` alias resolver: resolves a bare name in its
+/// defining unit's namespace (locals plus that unit's own qualified
+/// imports plus harvested globals plus host/builtins), never caller
+/// entries. Stores `TypeTag` directly so defaults and field aliases
+/// survive. Every failure propagates: broken exports fail the
+/// closure even when unused, so no dead code hides a bad shape.
+/// Single owner for alias resolution, backing `bind_program`'s
+/// declaration path.
+struct TypeAliasResolver<'a> {
+    state: &'a super::state::TypeSnapshot,
+    raw_bare: &'a HashMap<String, HashMap<String, super::typing::SpelledTypeAlias>>,
+    targets: &'a HashMap<String, super::native::AliasTargets>,
+    exports: &'a HashMap<String, Vec<String>>,
+    harvests: HashMap<(String, String), super::state::TypeHarvestOrigin>,
+    bare_cache: HashMap<(String, String), (TypeTag, usize)>,
+    stack: Vec<(String, String)>,
+    hop_stack: Vec<usize>,
+    harvested: HashMap<(String, String), TypeTag>,
+    harvest_hops: HashMap<(String, String), usize>,
+}
+
+impl super::typing::SpelledLookup for TypeAliasResolver<'_> {
+    fn resolve_bare_leaf(
+        &mut self,
+        unit: &str,
+        name: &str,
+        depth: usize,
+    ) -> DiagnosticResult<TypeTag> {
+        self.resolve_bare(unit, name, depth)
+    }
+
+    fn resolve_qualified_leaf(
+        &mut self,
+        importer_unit: &str,
+        alias: &str,
+        base: &str,
+        depth: usize,
+    ) -> DiagnosticResult<TypeTag> {
+        self.resolve_qualified(importer_unit, alias, base, depth)
+    }
+
+    fn unknown(&self, unit: &str, spelling: &str) -> DiagnosticResult<TypeTag> {
+        Err(self
+            .state
+            .unknown_type_diag(unit, spelling, self.targets.get(unit), None))
+    }
+}
+
+impl<'a> TypeAliasResolver<'a> {
+    fn builtin_or_host(&self, name: &str) -> Option<TypeTag> {
+        if super::typing::check_bare_payload(name).is_err() {
+            return None;
+        }
+        self.state.bare_builtin_host_schema(name)
+    }
+
+    fn host_owned_tag(&self, host: &str, name: &str) -> Option<TypeTag> {
+        if super::typing::check_bare_payload(name).is_err() {
+            return None;
+        }
+        self.state.host_owned_tag_free(host, name)
+    }
+
+    fn harvest_tag(
+        &mut self,
+        importer: &str,
+        origin: &super::state::TypeHarvestOrigin,
+        name: &str,
+        depth: usize,
+    ) -> DiagnosticResult<TypeTag> {
+        match origin {
+            super::state::TypeHarvestOrigin::File { file } => {
+                let exported = self
+                    .exports
+                    .get(file)
+                    .is_some_and(|v| v.iter().any(|e| e == name));
+                if !exported {
+                    return Err(self.state.unknown_type_diag(
+                        importer,
+                        name,
+                        self.targets.get(importer),
+                        None,
+                    ));
+                }
+                self.resolve_bare(file, name, depth)
+            }
+            super::state::TypeHarvestOrigin::Host { host } => {
+                if let Some(tag) = self.host_owned_tag(host, name) {
+                    return Ok(tag);
+                }
+                Err(self
+                    .state
+                    .unknown_type_diag(importer, name, self.targets.get(importer), None))
+            }
+        }
+    }
+
+    fn resolve_bare(&mut self, unit: &str, name: &str, depth: usize) -> DiagnosticResult<TypeTag> {
+        use oxdock_parser::MAX_GENERIC_DEPTH;
+        use oxdock_parser::MODULE_SEPARATOR;
+        if depth > MAX_GENERIC_DEPTH {
+            return Err(super::diagnostics::typing_max_depth(
+                MAX_GENERIC_DEPTH,
+                name,
+            ));
+        }
+        let key = (unit.to_string(), name.to_string());
+        if let Some((hit, hit_hops)) = self.bare_cache.get(&key).cloned() {
+            if let Some(top) = self.hop_stack.last_mut() {
+                *top = (*top).max(hit_hops);
+            }
+            if self.stack.len().saturating_add(hit_hops) > MAX_GENERIC_DEPTH {
+                return Err(super::diagnostics::typing_max_depth(
+                    MAX_GENERIC_DEPTH,
+                    name,
+                ));
+            }
+            if depth.saturating_add(super::typing::tag_nesting_depth(&hit)) > MAX_GENERIC_DEPTH {
+                return Err(super::diagnostics::typing_max_depth(
+                    MAX_GENERIC_DEPTH,
+                    name,
+                ));
+            }
+            return Ok(hit);
+        }
+        if self.stack.iter().any(|(u, n)| u == unit && n == name) {
+            let mut chain: Vec<String> = self
+                .stack
+                .iter()
+                .map(|(u, n)| format!("{u}{MODULE_SEPARATOR}{n}"))
+                .collect();
+            chain.push(format!("{unit}{MODULE_SEPARATOR}{name}"));
+            return Err(super::diagnostics::alias_cycle(&chain));
+        }
+        if self.stack.len() > MAX_GENERIC_DEPTH {
+            return Err(super::diagnostics::typing_max_depth(
+                MAX_GENERIC_DEPTH,
+                name,
+            ));
+        }
+        if let Some(spelled) = self.raw_bare.get(unit).and_then(|m| m.get(name)) {
+            self.stack.push((unit.to_string(), name.to_string()));
+            self.hop_stack.push(0);
+            let parsed = oxdock_parser::parse_spelling(&spelled.target)?;
+            let out = super::typing::resolve_spelled_shared(self, unit, &parsed, depth);
+            let child_max = self.hop_stack.pop().unwrap_or(0);
+            self.stack.pop();
+            let tag = out?;
+            if depth.saturating_add(super::typing::tag_nesting_depth(&tag)) > MAX_GENERIC_DEPTH {
+                return Err(super::diagnostics::typing_max_depth(
+                    MAX_GENERIC_DEPTH,
+                    name,
+                ));
+            }
+            let my_hops = 1usize.saturating_add(child_max);
+            if self.stack.len().saturating_add(my_hops) > MAX_GENERIC_DEPTH {
+                return Err(super::diagnostics::typing_max_depth(
+                    MAX_GENERIC_DEPTH,
+                    name,
+                ));
+            }
+            self.bare_cache.insert(key.clone(), (tag.clone(), my_hops));
+            if let Some(parent) = self.hop_stack.last_mut() {
+                *parent = (*parent).max(my_hops);
+            }
+            return Ok(tag);
+        }
+        if let Some(tag) = self.harvested.get(&key).cloned()
+            && self.harvests.contains_key(&key)
+        {
+            // Alias building resolves only through top-level harvests:
+            // a cached local harvest must never let a unit-wide
+            // `TYPE SNEAKY = BAR` leak it. Direct local uses resolve
+            // later via live `HarvestBindings` entries gated by
+            // `harvest_visible`, never through this builder.
+            let hops = self.harvest_hops.get(&key).copied().unwrap_or(1);
+            if let Some(top) = self.hop_stack.last_mut() {
+                *top = (*top).max(hops);
+            }
+            if self.stack.len().saturating_add(hops) > MAX_GENERIC_DEPTH {
+                return Err(super::diagnostics::typing_max_depth(
+                    MAX_GENERIC_DEPTH,
+                    name,
+                ));
+            }
+            if depth.saturating_add(super::typing::tag_nesting_depth(&tag)) > MAX_GENERIC_DEPTH {
+                return Err(super::diagnostics::typing_max_depth(
+                    MAX_GENERIC_DEPTH,
+                    name,
+                ));
+            }
+            return Ok(tag);
+        }
+        if TypeTag::builtin(name).is_none()
+            && let Some(origin) = self.harvests.get(&key).cloned()
+        {
+            self.stack.push((unit.to_string(), name.to_string()));
+            self.hop_stack.push(0);
+            let out = self.harvest_tag(unit, &origin, name, depth);
+            let child_max = self.hop_stack.pop().unwrap_or(0);
+            self.stack.pop();
+            let tag = out?;
+            if depth.saturating_add(super::typing::tag_nesting_depth(&tag)) > MAX_GENERIC_DEPTH {
+                return Err(super::diagnostics::typing_max_depth(
+                    MAX_GENERIC_DEPTH,
+                    name,
+                ));
+            }
+            let my_hops = 1usize.saturating_add(child_max);
+            if self.stack.len().saturating_add(my_hops) > MAX_GENERIC_DEPTH {
+                return Err(super::diagnostics::typing_max_depth(
+                    MAX_GENERIC_DEPTH,
+                    name,
+                ));
+            }
+            self.harvested.insert(key.clone(), tag.clone());
+            self.harvest_hops.insert(key.clone(), my_hops);
+            self.bare_cache.insert(key, (tag.clone(), my_hops));
+            if let Some(parent) = self.hop_stack.last_mut() {
+                *parent = (*parent).max(my_hops);
+            }
+            return Ok(tag);
+        }
+        super::typing::check_bare_payload(name)?;
+        if let Some(targets) = self.targets.get(unit)
+            && let Some(outcome) = self.state.bare_across_imports(targets, name)
+        {
+            let tag = outcome?;
+            self.state
+                .check_tag_known(super::typing::DECLARATION_SITE, &tag, false)?;
+            return Ok(tag);
+        }
+        if let Some(tag) = self.builtin_or_host(name) {
+            self.state
+                .check_tag_known(super::typing::DECLARATION_SITE, &tag, false)?;
+            return Ok(tag);
+        }
+        Err(self.state.unknown_type_diag(
+            unit,
+            &format!("{unit}{MODULE_SEPARATOR}{name}"),
+            self.targets.get(unit),
+            None,
+        ))
+    }
+
+    fn resolve_qualified(
+        &mut self,
+        importer_unit: &str,
+        alias: &str,
+        base: &str,
+        depth: usize,
+    ) -> DiagnosticResult<TypeTag> {
+        use oxdock_parser::MAX_GENERIC_DEPTH;
+        use oxdock_parser::MODULE_SEPARATOR;
+        if depth > MAX_GENERIC_DEPTH {
+            return Err(super::diagnostics::typing_max_depth(
+                MAX_GENERIC_DEPTH,
+                base,
+            ));
+        }
+        let unknown = || {
+            self.state.unknown_type_diag(
+                importer_unit,
+                &format!("{importer_unit}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}"),
+                self.targets.get(importer_unit),
+                None,
+            )
+        };
+        let targets = self.targets.get(importer_unit);
+        let Some(entries) = targets.and_then(|m| m.get(alias)) else {
+            return Err(unknown());
+        };
+        let mut matches: Vec<(TypeTag, Option<oxdock_parser::GuardExpr>)> = Vec::new();
+        for target in entries {
+            if let Some(fkey) = &target.file {
+                let exported = self.exports.get(fkey);
+                let is_exported = exported.is_some_and(|v| v.iter().any(|e| e == base));
+                if !is_exported {
+                    continue;
+                }
+                let tag = self.resolve_bare(fkey, base, depth)?;
+                matches.push((tag, target.guard.clone()));
+            } else if let Some(host) = &target.host {
+                if let Some(allow) = &target.allowed
+                    && !allow.iter().any(|a| a == base)
+                {
+                    continue;
+                }
+                if let Some(tag) = self.host_owned_tag(host, base) {
+                    matches.push((tag, target.guard.clone()));
+                }
+            }
+        }
+        super::typing::collapse_qualified_matches(matches, alias, base, unknown)
+    }
+}
+
+/// Single owner for harvest-source text in collision diagnostics:
+/// file keys and host names render directly from the origin enum.
+fn describe_harvest_source(origin: &super::state::TypeHarvestOrigin) -> String {
+    match origin {
+        super::state::TypeHarvestOrigin::File { file } => file.clone(),
+        super::state::TypeHarvestOrigin::Host { host } => host.clone(),
+    }
+}
+
+/// Build per-unit bare tables: single owner for `TYPE` alias
+/// resolution backing `bind_program`. Resolves each alias once,
+/// pairs it with coordinates into `BoundTypeAlias`, then projects
+/// unit maps through `unit_map_from_bound_aliases` so tables and
+/// bound vectors can never drift. Returns bound vectors per unit
+/// key for `ClosureGraph` retention without a second lookup.
+pub(super) fn bind_type_aliases(
+    type_env: &mut super::state::TypeSnapshot,
+    input: &super::typing::BuildUnitTablesInput<'_>,
+) -> DiagnosticResult<HashMap<String, Vec<BoundTypeAlias>>> {
+    let super::typing::BuildUnitTablesInput {
+        raw_bare,
+        targets,
+        exports,
+        harvests,
+    } = *input;
+    let mut harvest_sources: HashMap<(String, String), super::state::TypeHarvestOrigin> =
+        HashMap::new();
+    let mut harvest_map: HashMap<(String, String), super::state::TypeHarvestOrigin> =
+        HashMap::new();
+    for req in harvests {
+        if !req.top_level {
+            continue;
+        }
+        harvest_map.insert((req.importer.clone(), req.name.clone()), req.origin.clone());
+    }
+    let mut resolver = TypeAliasResolver {
+        state: &*type_env,
+        raw_bare,
+        targets,
+        exports,
+        harvests: harvest_map,
+        bare_cache: HashMap::new(),
+        stack: Vec::new(),
+        hop_stack: Vec::new(),
+        harvested: HashMap::new(),
+        harvest_hops: HashMap::new(),
+    };
+    for req in harvests {
+        if !req.top_level {
+            if matches!(req.origin, super::state::TypeHarvestOrigin::File { .. }) {
+                resolver.harvest_tag(&req.importer, &req.origin, &req.name, 0)?;
+            }
+            continue;
+        }
+        match &req.origin {
+            super::state::TypeHarvestOrigin::Host { host } => {
+                if TypeTag::builtin(&req.name).is_some() {
+                    continue;
+                }
+                if let Some(tag) = resolver.host_owned_tag(host, &req.name) {
+                    let key = (req.importer.clone(), req.name.clone());
+                    if let Some(existing) = resolver.harvested.get(&key).cloned() {
+                        if !super::typing::tags_equal(&existing, &tag) {
+                            let prev = harvest_sources
+                                .get(&key)
+                                .map(describe_harvest_source)
+                                .unwrap_or_default();
+                            return Err(super::diagnostics::typing_harvest_collision(
+                                &req.name,
+                                &prev,
+                                &describe_harvest_source(&req.origin),
+                            ));
+                        }
+                        continue;
+                    }
+                    harvest_sources.insert(key.clone(), req.origin.clone());
+                    resolver.harvested.insert(key.clone(), tag);
+                    resolver.harvest_hops.insert(key, 1);
+                }
+                continue;
+            }
+            super::state::TypeHarvestOrigin::File { file } => {
+                let key = (req.importer.clone(), req.name.clone());
+                let tag = resolver.harvest_tag(&req.importer, &req.origin, &req.name, 0)?;
+                let hops = resolver
+                    .bare_cache
+                    .get(&(file.clone(), req.name.clone()))
+                    .map(|(_, h)| 1usize.saturating_add(*h))
+                    .unwrap_or(1);
+                if let Some(existing) = resolver.harvested.get(&key).cloned() {
+                    if !super::typing::tags_equal(&existing, &tag) {
+                        let prev = harvest_sources
+                            .get(&key)
+                            .map(describe_harvest_source)
+                            .unwrap_or_default();
+                        return Err(super::diagnostics::typing_harvest_collision(
+                            &req.name,
+                            &prev,
+                            &describe_harvest_source(&req.origin),
+                        ));
+                    }
+                    continue;
+                }
+                harvest_sources.insert(key.clone(), req.origin.clone());
+                resolver.harvest_hops.insert(key.clone(), hops);
+                resolver.harvested.insert(key, tag);
+            }
+        }
+    }
+    let mut units: Vec<&String> = raw_bare.keys().collect();
+    units.sort();
+    let mut bound_by_unit: HashMap<String, Vec<BoundTypeAlias>> = HashMap::new();
+    for unit in units {
+        let names = &raw_bare[unit];
+        let mut ordered: Vec<&String> = names.keys().collect();
+        ordered.sort();
+        let mut bound: Vec<BoundTypeAlias> = Vec::with_capacity(ordered.len());
+        for name in ordered {
+            let spelled = &names[name];
+            let tag = resolver.resolve_bare(unit, name, 0)?;
+            bound.push(BoundTypeAlias {
+                name: (*name).clone(),
+                tag,
+                line: spelled.line,
+                col: spelled.col,
+            });
+        }
+        bound.sort_by_key(|alias| (alias.line, alias.col));
+        bound_by_unit.insert((*unit).clone(), bound);
+    }
+    let mut bare_tags: HashMap<String, HashMap<String, TypeTag>> = HashMap::new();
+    for (unit, bound) in &bound_by_unit {
+        bare_tags.insert(unit.clone(), unit_map_from_bound_aliases(bound));
+    }
+    for unit in raw_bare.keys() {
+        bare_tags.entry(unit.clone()).or_default();
+    }
+    for importer in targets.keys() {
+        bare_tags.entry(importer.clone()).or_default();
+    }
+    bare_tags
+        .entry(super::import::ENTRY_UNIT.to_string())
+        .or_default();
+    drop(resolver);
+    type_env.type_registry.units = bare_tags;
+    Ok(bound_by_unit)
 }
 
 /// Lexical import frame: alias targets plus bare-harvest shapes

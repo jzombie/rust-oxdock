@@ -1224,13 +1224,17 @@ pub fn validate_script_closure<P: ProcessManager>(
                                     &path,
                                     is_entry,
                                 );
-                                let host = defining.is_none().then(|| path.clone());
-                                for name in &types {
+                                let origin = match defining {
+                                    Some(file) => super::state::TypeHarvestOrigin::File { file },
+                                    None => {
+                                        super::state::TypeHarvestOrigin::Host { host: path.clone() }
+                                    }
+                                };
+                                for name in types {
                                     to_harvest.push(super::typing::HarvestRequest {
                                         importer: importer.to_string(),
-                                        defining: defining.clone(),
-                                        host: host.clone(),
-                                        name: name.clone(),
+                                        origin: origin.clone(),
+                                        name,
                                         top_level: is_unit_top,
                                     });
                                 }
@@ -1245,12 +1249,13 @@ pub fn validate_script_closure<P: ProcessManager>(
                                 &types,
                             ) =>
                             {
-                                for name in &types {
+                                for name in types {
                                     to_harvest.push(super::typing::HarvestRequest {
                                         importer: importer.to_string(),
-                                        defining: None,
-                                        host: Some(host.clone()),
-                                        name: name.clone(),
+                                        origin: super::state::TypeHarvestOrigin::Host {
+                                            host: host.clone(),
+                                        },
+                                        name,
                                         top_level: is_unit_top,
                                     });
                                 }
@@ -1277,21 +1282,10 @@ pub fn validate_script_closure<P: ProcessManager>(
             // their own walk, mirroring the per-function overlays.
             for req in &to_harvest {
                 if req.top_level {
-                    let origin = match (&req.defining, &req.host) {
-                        (Some(file), _) => {
-                            Some(super::state::TypeHarvestOrigin::File { file: file.clone() })
-                        }
-                        (None, Some(host)) => {
-                            Some(super::state::TypeHarvestOrigin::Host { host: host.clone() })
-                        }
-                        (None, None) => None,
-                    };
-                    if let Some(origin) = origin {
-                        top_harvests
-                            .entry(req.importer.clone())
-                            .or_default()
-                            .insert(req.name.clone(), origin);
-                    }
+                    top_harvests
+                        .entry(req.importer.clone())
+                        .or_default()
+                        .insert(req.name.clone(), req.origin.clone());
                 }
             }
             bound_type_aliases = super::typing::build_unit_tables(
