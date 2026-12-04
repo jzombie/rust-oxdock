@@ -227,14 +227,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
             let site_key = super::closure::ImportSiteKey::HostModule {
                 host: path.to_string(),
             };
-            record_executed_alias_full(
-                cx.state,
-                path,
-                None,
-                Some(path.to_string()),
-                None,
-                Some(site_key),
-            )?;
+            record_executed_alias_full(cx.state, Some(site_key))?;
         }
         return Ok(());
     }
@@ -271,14 +264,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                     alias: Some(alias.to_string()),
                     types: type_names.to_vec(),
                 };
-                record_executed_alias_full(
-                    cx.state,
-                    alias,
-                    None,
-                    Some(path.to_string()),
-                    Some(type_names.to_vec()),
-                    Some(site_key),
-                )?;
+                record_executed_alias_full(cx.state, Some(site_key))?;
             } else {
                 // Bare harvests open exactly the named bare types in
                 // execution order, mirroring file harvests. Builtins
@@ -461,13 +447,12 @@ pub(crate) fn import_funcs<P: ProcessManager>(
         // registers. Visibility and collisions ride the executed site
         // recorded below, so no per-name persist here.
         {
-            let file_aliases = super::typing::collect_type_aliases(&steps, &cx.state.type_env)?;
             for name in type_names {
                 // Same single owner as funcs above: gate first. The
                 // alias fetch below cannot miss (gated), but keeps loud
                 // failure instead of restating the scan.
                 gate_harvested_name(ExportKind::Type, &steps, &exports, name, path)?;
-                if !file_aliases.contains_key(name) {
+                if !aliases.contains_key(name) {
                     return Err(import_diag::import_unknown_type(path, name, None));
                 }
             }
@@ -1090,14 +1075,7 @@ pub(crate) fn import_file<P: ProcessManager>(
         path: path.to_string(),
         alias: alias.to_string(),
     };
-    record_executed_alias_full(
-        cx.state,
-        alias,
-        Some(key.clone()),
-        None,
-        None,
-        Some(site_key),
-    )?;
+    record_executed_alias_full(cx.state, Some(site_key))?;
     // Initialized modules skip execution: every alias shares the
     // first init's state and `RETURN`. Nothing pushed below, so the
     // outer unwinds stay balanced.
@@ -1183,10 +1161,10 @@ pub(crate) fn import_file<P: ProcessManager>(
             }
         }
     }
-    // Qualified `ALIAS::TYPE` introspection reads live alias targets
-    // plus the defining file's raw aliases directly, so no per-name
-    // persist here. Bare resolution needs no persistence: qualified
-    // reads resolve in the defining unit.
+    // Qualified `ALIAS::TYPE` introspection and collision checks read
+    // the retained-to-binding projection, so no per-name persist here.
+    // Bare resolution needs no persistence: qualified reads resolve in
+    // the defining unit.
     Ok(init_value)
 }
 
@@ -2259,40 +2237,23 @@ pub(crate) fn resolve_const_ref<P: ProcessManager>(
         .ok_or_else(|| import_diag::import_const_unknown(&qualified))
 }
 
-/// Record one executed import under the importing unit: alias to its
-/// defining file key (`None` for host-only harvests, which keep the
-/// alias known with an explicit host branch, mirroring the static
-/// host fallback). Inside a function body the record lands on the
-/// innermost call frame for the active unit when executing at the
-/// call's own top level (scope depth equals the frame's entry
-/// depth), never the shared unit-top map, so sibling and caller
-/// scopes stay isolated. Inside a lexical block (`IF`/`FOR`/`WHILE`/
-/// `SWITCH`/...) the record lands on the innermost scope frame for
-/// the active unit at the current scope depth, unwinding with the
-/// block on scope exit — including blocks nested in function bodies.
-/// A module init's own top level and the entry top level land on the
-/// unit-top map. Runtime imports execute unconditionally once taken,
-/// so they record no guard.
+/// Record one executed import under the importing unit. Inside a
+/// function body the record lands on the innermost call frame for the
+/// active unit when executing at the call's own top level (scope depth
+/// equals the frame's entry depth), never the shared unit-top map, so
+/// sibling and caller scopes stay isolated. Inside a lexical block
+/// (`IF`/`FOR`/`WHILE`/`SWITCH`/...) the record lands on the
+/// innermost scope frame for the active unit at the current scope
+/// depth, unwinding with the block on scope exit, including blocks
+/// nested in function bodies. A module init's own top level and the
+/// entry top level land on the unit-top map. Runtime imports execute
+/// unconditionally once taken, so they record no guard.
 /// `site_key` carries the structural import key for executed-site
-/// tracking (`None` only where no directive exists): the site bit
-/// follows the exact same branch as the alias target, so the two
-/// stores can never disagree on scope versus unit-top.
+/// tracking (`None` only where no directive exists).
 pub(crate) fn record_executed_alias_full<P: ProcessManager>(
     state: &mut ExecState<P>,
-    alias: &str,
-    defining: Option<String>,
-    host: Option<String>,
-    allowed: Option<Vec<String>>,
     site_key: Option<super::closure::ImportSiteKey>,
 ) -> DiagnosticResult<()> {
-    // Directive-times-sites projection owns alias targets now:
-    // executed sites alone determine visibility, so alias details
-    // ride only for collision diagnostics, never stored. The `let`
-    // bindings keep the params used without underscore prefixes.
-    let _ = alias;
-    let _ = defining;
-    let _ = host;
-    let _ = allowed;
     let unit = active_unit_key(state);
     record_executed_import_site(state, &unit, site_key)
 }

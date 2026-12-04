@@ -608,11 +608,10 @@ impl RetainedClosure {
             }
         }
         // Qualified `ALIAS::TYPE` entries for aliased file harvests and
-        // whole-file imports: kept for collision and visibility parity
-        // (old maps held them). Introspection reads qualified through
-        // alias targets plus raw aliases instead, so these entries never
-        // serve reads directly. Host-aliased harvests stay absent,
-        // matching the old paths that never persisted them.
+        // whole-file imports: kept for collision checks and qualified
+        // introspection through this single projection owner.
+        // Host-aliased harvests stay absent, matching the old paths
+        // that never persisted them.
         if let Some(directives) = self.directives.get(unit) {
             let mut qualified_best: HashMap<String, (bool, String, Option<TypeTag>)> =
                 HashMap::new();
