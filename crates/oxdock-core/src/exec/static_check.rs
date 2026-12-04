@@ -1062,106 +1062,96 @@ pub fn validate_script_closure<P: ProcessManager>(
             // fails the closure even when unused.
             let mut to_harvest: Vec<super::typing::HarvestRequest> = Vec::new();
             {
-                // Bare-harvest universe for the closure: every unaliased
-                // `TYPE` harvest request keyed by importing unit, at any
-                // nesting level. The frozen table holds them unit-wide
-                // (tags never depend on position); the walk's harvest
-                // frames gate which names each position may see, so a
-                // block- or function-local harvest resolves in its
-                // scope without leaking into siblings or the top
-                // level. The shape predicate is shared with the walk
-                // accumulation, so collection and visibility agree.
-                #[allow(clippy::too_many_arguments)]
-                fn scan_harvest_steps(
-                    importer: &str,
-                    steps: &[Step],
-                    dir: &GuardedPath,
-                    is_entry: bool,
-                    entry_parent: Option<&GuardedPath>,
-                    files: &[super::import::ClosureFile],
-                    to_harvest: &mut Vec<super::typing::HarvestRequest>,
-                    nested: bool,
-                ) {
-                    // Flat guard blocks lower to scope-marker steps: the
-                    // walk pushes a frame per `scope_enter`, so depth
-                    // zero here is the same top level the walk sees.
-                    let mut depth: usize = 0;
-                    for step in steps {
-                        depth = depth.saturating_add(step.scope_enter);
-                        let dead = matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead);
-                        if !dead
-                            && let StepKind::ImportFuncs {
+                // Bare-harvest universe derived from lowered import
+                // directives: one enumeration owner with execution
+                // (`ImportDirective::lower` plus `collect_imports`), so
+                // dead guards prune identically and `is_unit_top`
+                // marks top-level harvests. File harvests resolve to
+                // their defining file key; unresolved paths fall back
+                // to host names exactly like the previous step scan,
+                // failing closed later when no host owns the name.
+                let mut collect_unit = |importer: &str,
+                                        dir: &GuardedPath,
+                                        is_entry: bool,
+                                        entry_parent: Option<&GuardedPath>,
+                                        steps: &[Step]| {
+                    let lowered = super::closure::lower_blocks(steps);
+                    let directives =
+                        super::closure::lower_imports(&lowered, &exec.module_table, |path| {
+                            if is_entry {
+                                super::import::top_level_file_exists(exec, dir, &[], path)
+                            } else {
+                                super::import::top_level_file_exists(
+                                    exec,
+                                    dir,
+                                    std::slice::from_ref(dir),
+                                    path,
+                                )
+                            }
+                        });
+                    for (directive, _, is_unit_top, _) in directives {
+                        match directive {
+                            super::closure::ImportDirective::FileHarvest {
                                 path,
                                 alias,
-                                type_names,
+                                types,
                                 ..
-                            } = &step.kind
-                            && oxdock_parser::is_bare_type_harvest_parts(
+                            } if oxdock_parser::is_bare_type_harvest_parts(
                                 alias.as_deref(),
-                                type_names,
-                            )
-                        {
-                            let defining = super::import::resolve_static_top_level(
-                                entry_parent,
-                                dir,
-                                files,
-                                path,
-                                is_entry,
-                            );
-                            for t in type_names {
-                                to_harvest.push(super::typing::HarvestRequest {
-                                    importer: importer.to_string(),
-                                    defining: defining.clone(),
-                                    host: defining.is_none().then(|| path.clone()),
-                                    name: t.clone(),
-                                    top_level: !nested && depth == 0,
-                                });
-                            }
-                        }
-                        // Any nested body scopes its harvests: `FUNC`
-                        // bodies never seed siblings or the unit top
-                        // level (only their own body walk), and
-                        // structured blocks (`IF` arms, loops) scope
-                        // like guard blocks do. Dead guards seed
-                        // nothing: their imports never execute.
-                        if !dead {
-                            for nested_steps in super::import::child_bodies(&step.kind) {
-                                scan_harvest_steps(
-                                    importer,
-                                    nested_steps,
-                                    dir,
-                                    is_entry,
+                                &types,
+                            ) =>
+                            {
+                                let defining = super::import::resolve_static_top_level(
                                     entry_parent,
+                                    dir,
                                     files,
-                                    to_harvest,
-                                    true,
+                                    &path,
+                                    is_entry,
                                 );
+                                let host = defining.is_none().then(|| path.clone());
+                                for name in &types {
+                                    to_harvest.push(super::typing::HarvestRequest {
+                                        importer: importer.to_string(),
+                                        defining: defining.clone(),
+                                        host: host.clone(),
+                                        name: name.clone(),
+                                        top_level: is_unit_top,
+                                    });
+                                }
                             }
+                            super::closure::ImportDirective::HostTypes {
+                                host,
+                                alias,
+                                types,
+                                ..
+                            } if oxdock_parser::is_bare_type_harvest_parts(
+                                alias.as_deref(),
+                                &types,
+                            ) =>
+                            {
+                                for name in &types {
+                                    to_harvest.push(super::typing::HarvestRequest {
+                                        importer: importer.to_string(),
+                                        defining: None,
+                                        host: Some(host.clone()),
+                                        name: name.clone(),
+                                        top_level: is_unit_top,
+                                    });
+                                }
+                            }
+                            _ => {}
                         }
-                        depth = depth.saturating_sub(step.scope_exit);
                     }
-                }
-                scan_harvest_steps(
+                };
+                collect_unit(
                     super::import::ENTRY_UNIT,
-                    entry,
                     &entry_base,
                     true,
                     entry_parent.as_ref(),
-                    files,
-                    &mut to_harvest,
-                    false,
+                    entry,
                 );
                 for file in files {
-                    scan_harvest_steps(
-                        &file.key,
-                        &file.steps,
-                        &file.dir,
-                        false,
-                        None,
-                        files,
-                        &mut to_harvest,
-                        false,
-                    );
+                    collect_unit(&file.key, &file.dir, false, None, &file.steps);
                 }
             }
             // Top-level harvest names per unit for body seeding:
