@@ -1795,15 +1795,17 @@ pub(super) fn collect_top_funcs(steps: &[Step]) -> HashMap<String, Vec<RawFuncDe
 
 /// Live top-level def of one file frame (#322): last definition wins,
 /// gated definitions filtered against the live env. Mirrors the
-/// previous scan's forward-overwrite order exactly.
-pub(super) fn live_top_func(
-    defs: &[RawFuncDef],
+/// previous scan's forward-overwrite order exactly. Borrows the
+/// winning overload (body shared by `Arc` at the use site) instead
+/// of cloning params/guard strings per dispatch.
+pub(super) fn live_top_func<'a>(
+    defs: &'a [RawFuncDef],
     envs: &impl oxdock_parser::EnvLookup,
-) -> Option<RawFuncDef> {
+) -> Option<&'a RawFuncDef> {
     let mut found = None;
     for def in defs {
         if oxdock_parser::guard_option_allows(def.guard.as_ref(), envs) {
-            found = Some(def.clone());
+            found = Some(def);
         }
     }
     found
@@ -1811,9 +1813,11 @@ pub(super) fn live_top_func(
 
 /// One script resolution site (#322): the single frame walk both
 /// the runtime dispatcher and the expression router share, so they
-/// can never disagree. Variants carry owned data; callers build
-/// entries or route on presence alone.
-pub(super) enum ScriptSite<P: ProcessManager> {
+/// can never disagree. `Live` carries its entry (already `Arc`-shared
+/// bodies); `File` borrows the defining file's `top_funcs` overload
+/// (body `Arc`-cloned at entry construction), so dispatch never clones
+/// params/guard strings.
+pub(super) enum ScriptSite<'a, P: ProcessManager> {
     /// Live nested definition from scope frames (covers entry
     /// top-level and nested defs positionally).
     Live(super::native::FuncEntry<P>),
@@ -1821,7 +1825,7 @@ pub(super) enum ScriptSite<P: ProcessManager> {
     /// unit key for jail attribution (`None` for the entry unit,
     /// whose calls push no module context).
     File {
-        raw: RawFuncDef,
+        raw: &'a RawFuncDef,
         unit: Option<String>,
     },
 }
@@ -1834,8 +1838,8 @@ struct RuntimeFrame<'a, P: ProcessManager> {
     current: Option<String>,
 }
 
-impl<P: ProcessManager> super::native::FuncFrameView for RuntimeFrame<'_, P> {
-    type Hit = ScriptSite<P>;
+impl<'a, P: ProcessManager> super::native::FuncFrameView for RuntimeFrame<'a, P> {
+    type Hit = ScriptSite<'a, P>;
     fn find_nested(&self, base: &str) -> Option<Self::Hit> {
         // Uniform floor: the innermost call/init boundary, or 0 at
         // the top level.
@@ -1871,7 +1875,7 @@ impl<P: ProcessManager> super::native::FuncFrameView for RuntimeFrame<'_, P> {
             .modules
             .get(defining)
             .and_then(|r| r.top_funcs.get(base))
-            .and_then(|defs| defs.first().cloned())?;
+            .and_then(|defs| defs.first())?;
         Some(ScriptSite::File {
             raw,
             unit: Some(defining.to_string()),
@@ -1888,10 +1892,10 @@ impl<P: ProcessManager> super::native::FuncFrameView for RuntimeFrame<'_, P> {
 /// non-`SCRIPT` spellings and canonical matches never reach here:
 /// the caller handles those through the alias matcher first.
 /// Returns `None` when only hosts/natives (or nothing) answer.
-pub(super) fn find_script_site<P: ProcessManager>(
-    state: &ExecState<P>,
+pub(super) fn find_script_site<'a, P: ProcessManager>(
+    state: &'a ExecState<P>,
     name: &str,
-) -> DiagnosticResult<Option<ScriptSite<P>>> {
+) -> DiagnosticResult<Option<ScriptSite<'a, P>>> {
     use super::native::FuncFrameView;
     let base = match name.split_once(MODULE_SEPARATOR) {
         Some((module, base)) if module == oxdock_parser::SCRIPT_MODULE_NAME => base,

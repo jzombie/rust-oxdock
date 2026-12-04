@@ -2755,7 +2755,7 @@ pub(crate) fn define_func<P: ProcessManager>(
 /// frame-walk hits, so arity, tags, and metadata can never disagree
 /// across lookup paths.
 fn build_script_entry<P: ProcessManager>(
-    state: &mut ExecState<P>,
+    state: &ExecState<P>,
     name: &str,
     raw: &RawFuncDef,
     module: Option<String>,
@@ -2873,7 +2873,7 @@ pub(crate) fn resolve_call_entry<P: ProcessManager>(
             _ => match super::import::find_script_site(cx.state, name)? {
                 Some(super::import::ScriptSite::Live(entry)) => entry,
                 Some(super::import::ScriptSite::File { raw, unit }) => {
-                    build_script_entry(cx.state, name, &raw, unit)?
+                    build_script_entry(cx.state, name, raw, unit)?
                 }
                 None => {
                     return Err(diag::eval_call_unknown(
