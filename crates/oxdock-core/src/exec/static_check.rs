@@ -3399,9 +3399,8 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// builtin tag, never STD's `Custom` descriptor), so builtin
     /// harvests return `None` here and resolve through the builtin
     /// branch exactly like the frozen build does. Returns `None`
-    /// when unresolvable here (single-file probes, unknown hosts):
-    /// callers fall back to the frozen table and builtin branches
-    /// exactly like before.
+    /// when unresolvable here: callers gate the name and fall back
+    /// to the builtin branch, failing closed like unimported names.
     fn static_harvest_shape(&self, path: &str, name: &str) -> Option<TypeTag> {
         // Builtins never shadow: `TYPE FOO = LIST<PIPE>` with a `PIPE`
         // harvest resolves the element to the builtin tag, never the
@@ -3427,18 +3426,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         } else if let Some(tag) = self.exec.type_env.host_owned_tag_free(path, name) {
             return Some(tag);
         }
-        // Fallback to the frozen first-shape for this importer when
-        // direct resolution misses (already-built closure tables).
-        // Keeps single-file and lazy paths resolving exactly like
-        // before while sibling branches with distinct shapes use
-        // their own walk-time shapes above.
-        self.exec
-            .type_env
-            .type_registry
-            .harvested
-            .get(&self.active_unit)
-            .and_then(|m| m.get(name))
-            .cloned()
+        None
     }
 
     /// Phase A: collect every `FuncDef` in the tree, resolving param
