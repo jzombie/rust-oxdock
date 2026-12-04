@@ -773,25 +773,20 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
             super::type_binder::prove_unit_func_returns(lowered, &func_sigs[&unit], unit_scopes)?,
         );
     }
-    // Bound `TYPE` aliases per unit: projection of the built tables
-    // with source coordinates. Runs after the table build above, so
-    // every collected alias has a tag. Absent-unit and absent-alias
-    // stay distinct fail-closed diagnostics. Length equality is the
-    // exact-coverage gate: the projector enumerates every `TypeAlias`
-    // step, so any count mismatch with the table fails closed here
-    // instead of shipping two truths downstream.
+    // Bound `TYPE` aliases per unit: single owner is the table build
+    // above (`build_unit_tables` returns the bound vectors it
+    // projected the tables from). Reused here without a second table
+    // lookup so tables and bound vectors can never drift. Length
+    // equality against the registry stays the exact-coverage gate.
     {
         let units = &state.type_env.type_registry.units;
+        let mut resolved_aliases = resolved.type_aliases;
+        let entry_bound = resolved_aliases
+            .remove(super::import::ENTRY_UNIT)
+            .ok_or_else(|| super::diagnostics::eval_closure_missing(super::import::ENTRY_UNIT))?;
         let entry_table = units
             .get(super::import::ENTRY_UNIT)
             .ok_or_else(|| super::diagnostics::eval_closure_missing(super::import::ENTRY_UNIT))?;
-        let entry_bound = super::type_binder::bind_unit_type_aliases(
-            &super::type_binder::BindTypeAliasesInput {
-                unit_key: super::import::ENTRY_UNIT,
-                steps,
-                table: entry_table,
-            },
-        )?;
         if entry_bound.len() != entry_table.len() {
             return Err(super::diagnostics::eval_closure_missing(
                 super::import::ENTRY_UNIT,
@@ -800,16 +795,12 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         type_aliases.insert(UnitId::ENTRY, entry_bound);
         for (idx, file) in files.iter().enumerate() {
             let unit = UnitId((idx as u32).saturating_add(1));
+            let file_bound = resolved_aliases
+                .remove(file.key.as_str())
+                .ok_or_else(|| super::diagnostics::eval_closure_missing(file.key.as_str()))?;
             let file_table = units
                 .get(file.key.as_str())
                 .ok_or_else(|| super::diagnostics::eval_closure_missing(file.key.as_str()))?;
-            let file_bound = super::type_binder::bind_unit_type_aliases(
-                &super::type_binder::BindTypeAliasesInput {
-                    unit_key: file.key.as_str(),
-                    steps: &file.steps,
-                    table: file_table,
-                },
-            )?;
             if file_bound.len() != file_table.len() {
                 return Err(super::diagnostics::eval_closure_missing(file.key.as_str()));
             }

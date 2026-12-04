@@ -938,6 +938,7 @@ fn merge_harvests_in<P: ProcessManager>(
 pub struct ClosureTargets {
     pub targets_all: HashMap<String, super::native::AliasTargets>,
     pub type_exports: HashMap<String, Vec<String>>,
+    pub type_aliases: HashMap<String, Vec<super::type_binder::BoundTypeAlias>>,
 }
 
 pub fn validate_script_closure<P: ProcessManager>(
@@ -1028,16 +1029,18 @@ pub fn validate_script_closure<P: ProcessManager>(
         // defaults and aliases survive. Scoped lookup keeps unimported
         // names unknown per unit (dry-run fails closed) and lets
         // independent files reuse the same alias without colliding.
+        let bound_type_aliases: HashMap<String, Vec<super::type_binder::BoundTypeAlias>>;
         {
-            let mut raw_bare: HashMap<String, HashMap<String, String>> = HashMap::new();
+            let mut raw_bare: HashMap<String, HashMap<String, super::typing::SpelledTypeAlias>> =
+                HashMap::new();
             raw_bare.insert(
                 super::import::ENTRY_UNIT.to_string(),
-                super::typing::collect_type_aliases(entry, &exec.type_env)?,
+                super::typing::collect_spelled_type_aliases(entry, &exec.type_env)?,
             );
             for file in files {
                 raw_bare.insert(
                     file.key.clone(),
-                    super::typing::collect_type_aliases(&file.steps, &exec.type_env)?,
+                    super::typing::collect_spelled_type_aliases(&file.steps, &exec.type_env)?,
                 );
             }
             let mut targets_all: HashMap<String, super::native::AliasTargets> = HashMap::new();
@@ -1174,7 +1177,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                         .insert(req.name.clone());
                 }
             }
-            super::typing::build_unit_tables(
+            bound_type_aliases = super::typing::build_unit_tables(
                 &mut exec.type_env,
                 &super::typing::BuildUnitTablesInput {
                     raw_bare: &raw_bare,
@@ -1185,8 +1188,15 @@ pub fn validate_script_closure<P: ProcessManager>(
             )?;
             // Persist per-unit raws for introspection (`TYPE_DESCRIBE`):
             // resolved tables drive resolution, raws drive target text.
+            // Project spelled values to target strings; coordinates stay
+            // on the bound vectors, never in the raw directory.
             for (unit, map) in &raw_bare {
-                exec.set_raw_aliases_for_unit(unit, map.clone());
+                exec.set_raw_aliases_for_unit(
+                    unit,
+                    map.iter()
+                        .map(|(name, spelled)| (name.clone(), spelled.target.clone()))
+                        .collect(),
+                );
             }
             // Direct host harvests (`IMPORT [HOST AS HM]` type-only) still
             // need `HM::HOST_TYPE` entries for the importing unit: the
@@ -1681,6 +1691,7 @@ pub fn validate_script_closure<P: ProcessManager>(
         Ok(ClosureTargets {
             targets_all,
             type_exports,
+            type_aliases: bound_type_aliases,
         })
     })();
     outcome

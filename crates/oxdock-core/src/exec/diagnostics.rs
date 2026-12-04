@@ -1171,19 +1171,6 @@ pub fn eval_closure_missing(unit: &str) -> Diagnostic {
     )
 }
 
-/// Unit table exists but names no such alias: the collector
-/// enumerated an alias the table lacks. Separate owner from the
-/// absent-unit case so the message never claims compilation was
-/// bypassed when it ran.
-pub fn eval_closure_missing_alias(unit: &str, name: &str) -> Diagnostic {
-    let message = format!("unit `{unit}` has no built type alias `{name}`");
-    Diagnostic::new(
-        KEY_EVAL_CLOSURE_MISSING,
-        message,
-        Diagnostic::make_fields(&[("unit", unit), ("name", name)]),
-    )
-}
-
 /// Scope table truncated during binding.
 pub fn eval_closure_missing_scope_truncated() -> Diagnostic {
     Diagnostic::new(

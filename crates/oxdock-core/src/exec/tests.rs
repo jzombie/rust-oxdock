@@ -1092,8 +1092,21 @@ fn try_build_test_tables(
     state: &mut ExecState<MockProcessManager>,
     aliases: HashMap<String, String>,
 ) -> oxdock_diagnostics::DiagnosticResult<()> {
-    let raw = HashMap::from([(super::import::ENTRY_UNIT.to_string(), aliases)]);
-    super::typing::build_unit_tables(
+    let spelled: HashMap<String, super::typing::SpelledTypeAlias> = aliases
+        .iter()
+        .map(|(name, target)| {
+            (
+                name.clone(),
+                super::typing::SpelledTypeAlias {
+                    target: target.clone(),
+                    line: 0,
+                    col: 0,
+                },
+            )
+        })
+        .collect();
+    let raw = HashMap::from([(super::import::ENTRY_UNIT.to_string(), spelled)]);
+    let _bound = super::typing::build_unit_tables(
         &mut state.type_env,
         &super::typing::BuildUnitTablesInput {
             raw_bare: &raw,
@@ -1103,7 +1116,12 @@ fn try_build_test_tables(
         },
     )?;
     for (unit, map) in &raw {
-        state.set_raw_aliases_for_unit(unit, map.clone());
+        state.set_raw_aliases_for_unit(
+            unit,
+            map.iter()
+                .map(|(name, spelled)| (name.clone(), spelled.target.clone()))
+                .collect(),
+        );
     }
     Ok(())
 }

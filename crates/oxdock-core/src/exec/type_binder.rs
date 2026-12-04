@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use oxdock_diagnostics::DiagnosticResult;
-use oxdock_parser::{Step, StepKind, TypeTag};
+use oxdock_parser::{StepKind, TypeTag};
 
 use super::closure::{LoweredStep, SitedDirective, UnitId};
 
@@ -293,10 +293,10 @@ pub struct BoundBind {
 }
 
 /// One bound `TYPE` alias: name plus its resolved tag and source
-/// coordinates. Projection of the unit's built table, so tags match
-/// the table by construction; coordinates disambiguate same-name
-/// aliases across units. Published on `ClosureGraph`; the table
-/// rewrite consumes these next.
+/// coordinates. Built once by `build_unit_tables` alongside the unit
+/// maps, so tags match the tables by construction; coordinates
+/// disambiguate same-name aliases across units. Published on
+/// `ClosureGraph` for retention without a second table lookup.
 #[derive(Debug, Clone)]
 pub struct BoundTypeAlias {
     pub name: String,
@@ -305,48 +305,15 @@ pub struct BoundTypeAlias {
     pub col: usize,
 }
 
-/// Input bundle for `bind_unit_type_aliases`: raw steps plus the
-/// unit's built table. One struct so call sites never grow
-/// positional args. The table is the single unit's map (not the
-/// whole registry): absent-unit and absent-alias stay distinct
-/// diagnostics at the call site.
-pub struct BindTypeAliasesInput<'a> {
-    pub unit_key: &'a str,
-    pub steps: &'a [Step],
-    pub table: &'a HashMap<String, TypeTag>,
-}
-
-/// Project one unit's `TYPE` aliases into bound entries: each alias
-/// pairs its source coordinates with the built table tag. Consumes
-/// the single `type_alias_spellings` enumeration, so coverage matches
-/// `collect_type_aliases` by construction (dead-guarded included,
-/// nested excluded); a guard-aware or scope-descending walk here
-/// would under- or over-cover the flat per-unit table instead.
-/// Duplicate names fail closed here rather than relying on collector
-/// ordering. Missing table entries fail closed.
-pub fn bind_unit_type_aliases(
-    input: &BindTypeAliasesInput<'_>,
-) -> DiagnosticResult<Vec<BoundTypeAlias>> {
-    let mut out = Vec::new();
-    let mut seen: HashSet<&str> = HashSet::new();
-    for spelling in super::typing::type_alias_spellings(input.steps) {
-        if !seen.insert(spelling.name) {
-            return Err(super::diagnostics::alias_already_defined(spelling.name));
-        }
-        let Some(tag) = input.table.get(spelling.name).cloned() else {
-            return Err(super::diagnostics::eval_closure_missing_alias(
-                input.unit_key,
-                spelling.name,
-            ));
-        };
-        out.push(BoundTypeAlias {
-            name: spelling.name.to_string(),
-            tag,
-            line: spelling.line,
-            col: spelling.col,
-        });
+/// Single owner for bound-alias to unit-map projection: name to
+/// resolved tag, cloning once per entry. `build_unit_tables` inserts
+/// through here so the table and the bound vector can never drift.
+pub(super) fn unit_map_from_bound_aliases(bound: &[BoundTypeAlias]) -> HashMap<String, TypeTag> {
+    let mut out = HashMap::with_capacity(bound.len());
+    for alias in bound {
+        out.insert(alias.name.clone(), alias.tag.clone());
     }
-    Ok(out)
+    out
 }
 
 /// Lexical import frame: alias targets plus bare-harvest shapes
@@ -3345,6 +3312,33 @@ mod tests {
 
     #[test]
     fn type_aliases_project_coords_and_tags() {
+        // Single-owner projection: bound vectors carry coords, the unit
+        // map carries tags. Both sides match by construction.
+        let bound = vec![
+            BoundTypeAlias {
+                name: "A".to_string(),
+                tag: TypeTag::String,
+                line: 3,
+                col: 7,
+            },
+            BoundTypeAlias {
+                name: "B".to_string(),
+                tag: TypeTag::Bool,
+                line: 5,
+                col: 1,
+            },
+        ];
+        let map = unit_map_from_bound_aliases(&bound);
+        assert_eq!(map.len(), 2);
+        assert!(super::super::typing::tags_equal(
+            &map["A"],
+            &TypeTag::String
+        ));
+        assert!(super::super::typing::tags_equal(&map["B"], &TypeTag::Bool));
+        assert_eq!((bound[0].line, bound[0].col), (3, 7));
+        assert_eq!((bound[1].line, bound[1].col), (5, 1));
+        // Enumeration coverage matches the collector: flat top-level
+        // only, dead-guarded included, nested excluded.
         let steps = vec![
             alias_step("A", 3, 7),
             alias_step("B", 5, 1),
@@ -3357,55 +3351,52 @@ mod tests {
                 col: 0,
             },
         ];
-        let table: HashMap<String, TypeTag> = HashMap::from([
-            ("A".to_string(), TypeTag::String),
-            ("B".to_string(), TypeTag::Bool),
-        ]);
-        let bound = bind_unit_type_aliases(&BindTypeAliasesInput {
-            unit_key: "entry",
-            steps: &steps,
-            table: &table,
-        })
-        .expect("bind");
-        assert_eq!(bound.len(), 2);
-        assert_eq!(bound[0].name, "A");
-        assert!(super::super::typing::tags_equal(
-            &bound[0].tag,
-            &TypeTag::String
-        ));
-        assert_eq!((bound[0].line, bound[0].col), (3, 7));
-        assert_eq!(bound[1].name, "B");
-        assert!(super::super::typing::tags_equal(
-            &bound[1].tag,
-            &TypeTag::Bool
-        ));
-        assert_eq!((bound[1].line, bound[1].col), (5, 1));
+        let spellings: Vec<_> = super::super::typing::type_alias_spellings(&steps).collect();
+        assert_eq!(spellings.len(), 2);
+        assert_eq!((spellings[0].line, spellings[0].col), (3, 7));
+        assert_eq!((spellings[1].line, spellings[1].col), (5, 1));
     }
 
     #[test]
-    fn type_aliases_missing_table_fails_closed() {
-        let steps = vec![alias_step("MISSING", 1, 1)];
-        let table: HashMap<String, TypeTag> = HashMap::new();
-        let err = bind_unit_type_aliases(&BindTypeAliasesInput {
-            unit_key: "entry",
-            steps: &steps,
-            table: &table,
-        })
-        .expect_err("missing alias fails");
-        assert!(format!("{err:?}").contains("MISSING"));
+    fn type_aliases_keep_source_order() {
+        // Reverse-alphabetical declarations retain source order in the
+        // bound vector while the table still holds both tags:
+        // resolution stays alphabetical for determinism, retention
+        // follows `(line, col)` like `func_sigs` and `binds`.
+        let steps = vec![alias_step("Z", 1, 1), alias_step("A", 5, 2)];
+        let snapshot = super::super::state::TypeSnapshot::new();
+        let spelled =
+            super::super::typing::collect_spelled_type_aliases(&steps, &snapshot).expect("spelled");
+        let raw = HashMap::from([("entry".to_string(), spelled)]);
+        let mut snapshot = super::super::state::TypeSnapshot::new();
+        let bound = super::super::typing::build_unit_tables(
+            &mut snapshot,
+            &super::super::typing::BuildUnitTablesInput {
+                raw_bare: &raw,
+                targets: &HashMap::new(),
+                exports: &HashMap::new(),
+                harvests: &[],
+            },
+        )
+        .expect("build")["entry"]
+            .clone();
+        assert_eq!(bound.len(), 2);
+        assert_eq!(bound[0].name, "Z");
+        assert_eq!((bound[0].line, bound[0].col), (1, 1));
+        assert_eq!(bound[1].name, "A");
+        assert_eq!((bound[1].line, bound[1].col), (5, 2));
+        let table = snapshot.type_registry.units["entry"].clone();
+        assert_eq!(table.len(), 2);
+        assert!(super::super::typing::tags_equal(&table["Z"], &bound[0].tag));
+        assert!(super::super::typing::tags_equal(&table["A"], &bound[1].tag));
     }
 
     #[test]
     fn type_aliases_duplicate_names_fail_closed() {
+        // Duplicate spellings fail closed at collection: the raw map
+        // never forms, so the table build cannot silently last-win.
+        let snapshot = super::super::state::TypeSnapshot::new();
         let steps = vec![alias_step("A", 1, 1), alias_step("A", 2, 5)];
-        let table: HashMap<String, TypeTag> = HashMap::from([("A".to_string(), TypeTag::String)]);
-        assert!(
-            bind_unit_type_aliases(&BindTypeAliasesInput {
-                unit_key: "entry",
-                steps: &steps,
-                table: &table,
-            })
-            .is_err()
-        );
+        assert!(super::super::typing::collect_type_aliases(&steps, &snapshot).is_err());
     }
 }

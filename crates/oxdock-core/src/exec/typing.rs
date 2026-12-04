@@ -1071,19 +1071,31 @@ pub fn type_alias_spellings(steps: &[Step]) -> impl Iterator<Item = TypeAliasSpe
     })
 }
 
+/// One top-level `TYPE` alias value: canonical target spelling plus
+/// source coordinates. Single value type for the `(unit, name)`
+/// domain, so raw maps and bound vectors share one owner instead of
+/// parallel `target` / `(line, col)` maps that can skew.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpelledTypeAlias {
+    pub target: String,
+    pub line: usize,
+    pub col: usize,
+}
+
 /// Collect top-level `TYPE` alias definitions into the run's
-/// alias directory: name to canonical target spelling. Runs
-/// before the static pass so forward references resolve
-/// run-wide. Duplicates and collisions with builtin, host,
+/// alias directory: name to spelled value (canonical target plus
+/// coordinates). Runs before the static pass so forward references
+/// resolve run-wide. Duplicates and collisions with builtin, host,
 /// schema, and top-level `FUNC` names are static errors
 /// naming the offender. Nested `TYPE` steps cannot occur
 /// (the parser rejects them); hand-built ones never resolve.
 /// Takes only the snapshot so LSP builds aliases without an
-/// `ExecState`.
-pub fn collect_type_aliases(
+/// `ExecState`. Single enumeration over `type_alias_spellings`,
+/// so coverage can never drift between targets and coordinates.
+pub fn collect_spelled_type_aliases(
     steps: &[Step],
     type_env: &TypeSnapshot,
-) -> DiagnosticResult<HashMap<String, String>> {
+) -> DiagnosticResult<HashMap<String, SpelledTypeAlias>> {
     let mut func_names = HashSet::new();
     for step in steps {
         if let StepKind::FuncDef { name, .. } = &step.kind {
@@ -1110,10 +1122,29 @@ pub fn collect_type_aliases(
         }
         aliases.insert(
             spelling.name.to_string(),
-            canonicalize_spelling(spelling.target),
+            SpelledTypeAlias {
+                target: canonicalize_spelling(spelling.target),
+                line: spelling.line,
+                col: spelling.col,
+            },
         );
     }
     Ok(aliases)
+}
+
+/// Collect top-level `TYPE` alias definitions into the run's
+/// alias directory: name to canonical target spelling. Thin
+/// projection over `collect_spelled_type_aliases` for callers that
+/// need target text only (harvest gating, raw introspection);
+/// validation and enumeration live in the spelled owner.
+pub fn collect_type_aliases(
+    steps: &[Step],
+    type_env: &TypeSnapshot,
+) -> DiagnosticResult<HashMap<String, String>> {
+    Ok(collect_spelled_type_aliases(steps, type_env)?
+        .into_iter()
+        .map(|(name, spelled)| (name, spelled.target))
+        .collect())
 }
 
 /// One bare `IMPORT [TYPE T FROM "file"]` harvest request: the
@@ -1144,7 +1175,7 @@ pub struct HarvestRequest {
 type HarvestOrigin = (Option<String>, Option<String>, bool);
 struct CleanResolver<'a> {
     state: &'a TypeSnapshot,
-    raw_bare: &'a HashMap<String, HashMap<String, String>>,
+    raw_bare: &'a HashMap<String, HashMap<String, SpelledTypeAlias>>,
     targets: &'a HashMap<String, super::native::AliasTargets>,
     exports: &'a HashMap<String, Vec<String>>,
     harvests: HashMap<(String, String), HarvestOrigin>,
@@ -1286,16 +1317,17 @@ impl<'a> CleanResolver<'a> {
         if self.stack.len() > MAX_GENERIC_DEPTH {
             return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
         }
-        if let Some(target) = self.raw_bare.get(unit).and_then(|m| m.get(name)).cloned() {
+        if let Some(spelled) = self.raw_bare.get(unit).and_then(|m| m.get(name)) {
+            let target = spelled.target.clone();
             self.stack.push((unit.to_string(), name.to_string()));
             self.hop_stack.push(0);
-            let spelled = parse_spelling(&target)?;
+            let parsed = parse_spelling(&target)?;
             // Own right-hand side starts at the incoming depth: `TYPE
             // T = LIST<...>` budgets exactly like `LET $x:
             // LIST<...>`. Only traversing into another alias inside
             // the spelling costs +1 (via nested generic levels and
             // recursive `resolve_bare` calls).
-            let out = resolve_spelled_shared(self, unit, &spelled, depth);
+            let out = resolve_spelled_shared(self, unit, &parsed, depth);
             let child_max = self.hop_stack.pop().unwrap_or(0);
             self.stack.pop();
             let tag = out?;
@@ -1480,30 +1512,34 @@ fn describe_harvest_source(defining: &Option<String>, host: &Option<String>) -> 
     }
 }
 
-/// Input bundle for `build_unit_tables`: raw alias spellings plus
+/// Input bundle for `build_unit_tables`: spelled alias values plus
 /// the import graph they resolve against. One struct so future
-/// call sites (coords, directives) never grow positional args.
+/// call sites (directives) never grow positional args.
 #[derive(Debug, Clone, Copy)]
 pub struct BuildUnitTablesInput<'a> {
-    pub raw_bare: &'a HashMap<String, HashMap<String, String>>,
+    pub raw_bare: &'a HashMap<String, HashMap<String, SpelledTypeAlias>>,
     pub targets: &'a HashMap<String, super::native::AliasTargets>,
     pub exports: &'a HashMap<String, Vec<String>>,
     pub harvests: &'a [HarvestRequest],
 }
 
 /// Build per-unit bare tables directly on a snapshot so LSP can
-/// construct type environments without an `ExecState`.
+/// construct type environments without an `ExecState`. Resolves each
+/// alias once, pairs it with its coordinates into `BoundTypeAlias`,
+/// then projects the unit maps through the single bound-alias owner
+/// so tables and bound vectors can never drift. Returns the bound
+/// vectors per unit key for `ClosureGraph` retention without a second
+/// table lookup.
 pub fn build_unit_tables(
     type_env: &mut TypeSnapshot,
     input: &BuildUnitTablesInput<'_>,
-) -> DiagnosticResult<()> {
+) -> DiagnosticResult<HashMap<String, Vec<super::type_binder::BoundTypeAlias>>> {
     let BuildUnitTablesInput {
         raw_bare,
         targets,
         exports,
         harvests,
     } = *input;
-    let mut bare_tags: HashMap<String, HashMap<String, TypeTag>> = HashMap::new();
     // Bare harvests collide per importing unit when shapes differ,
     // mirroring the runtime unit-top shape check. Different units
     // isolate by construction, and function/block-local harvests
@@ -1648,28 +1684,48 @@ pub fn build_unit_tables(
     }
     let mut units: Vec<&String> = raw_bare.keys().collect();
     units.sort();
+    let mut bound_by_unit: HashMap<String, Vec<super::type_binder::BoundTypeAlias>> =
+        HashMap::new();
     for unit in units {
         let names = &raw_bare[unit];
+        // Sorted for deterministic resolution: HashMap order is random
+        // per process and the first failure wins, so chain heads
+        // (`A0`) resolve before their tails and depth budgets trip
+        // instead of being masked by leaf errors. The bound vector is
+        // re-sorted into source `(line, col)` order below so retention
+        // matches declaration order like `func_sigs` and `binds`.
+        let mut ordered: Vec<&String> = names.keys().collect();
+        ordered.sort();
+        let mut bound: Vec<super::type_binder::BoundTypeAlias> = Vec::with_capacity(ordered.len());
+        for name in ordered {
+            // Every failure propagates: broken exports fail the closure
+            // even when unused. No poison, no silent skips. Coordinates
+            // ride the spelled value, so no parallel map can skew.
+            let spelled = &names[name];
+            let tag = resolver.resolve_bare(unit, name, 0)?;
+            bound.push(super::type_binder::BoundTypeAlias {
+                name: (*name).clone(),
+                tag,
+                line: spelled.line,
+                col: spelled.col,
+            });
+        }
+        bound.sort_by_key(|alias| (alias.line, alias.col));
+        // Exact-coverage gate lives with the single enumeration owner:
+        // `raw_bare` keys and bound entries match by construction here,
+        // so a later table/bound skew fails closed at the consumer.
+        bound_by_unit.insert((*unit).clone(), bound);
+    }
+    let mut bare_tags: HashMap<String, HashMap<String, TypeTag>> = HashMap::new();
+    for (unit, bound) in &bound_by_unit {
         // Every validated unit seeds an entry even with zero local
         // `TYPE` declarations: the lazy `execute_call_entry` rebuild
         // keys off `units` presence, and a missing entry would wipe
         // `harvested` on first call.
-        bare_tags.entry(unit.clone()).or_default();
-        // Sorted for deterministic builds: HashMap order is random
-        // per process and the first failure wins, so chain heads
-        // (`A0`) resolve before their tails and depth budgets trip
-        // instead of being masked by leaf errors.
-        let mut ordered: Vec<&String> = names.keys().collect();
-        ordered.sort();
-        for name in ordered {
-            // Every failure propagates: broken exports fail the closure
-            // even when unused. No poison, no silent skips.
-            let tag = resolver.resolve_bare(unit, name, 0)?;
-            bare_tags
-                .entry(unit.clone())
-                .or_default()
-                .insert(name.clone(), tag);
-        }
+        bare_tags.insert(
+            unit.clone(),
+            super::type_binder::unit_map_from_bound_aliases(bound),
+        );
     }
     let harvested = std::mem::take(&mut resolver.harvested);
     // Ensure every unit has an entry (even empty) so scoped lookup
@@ -1695,7 +1751,7 @@ pub fn build_unit_tables(
             .or_default()
             .insert(name, tag);
     }
-    Ok(())
+    Ok(bound_by_unit)
 }
 
 impl TypeSnapshot {
