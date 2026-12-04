@@ -3222,7 +3222,7 @@ mod tests {
         executed.insert(ImportSiteId(0));
         let names = visible_host_types_through_sites(&directives, &executed, &snapshot);
         assert!(!names.is_empty());
-        assert!(names.contains(&"STRING".to_string()));
+        assert!(names.iter().any(|i| i == "STRING"));
     }
 
     #[test]
@@ -3287,13 +3287,13 @@ mod tests {
         executed.insert(ImportSiteId(1));
         executed.insert(ImportSiteId(2));
         let names = visible_host_types_through_sites(&directives, &executed, &snapshot);
-        assert!(!names.contains(&"TAG".to_string()));
+        assert!(!names.iter().any(|i| i == "TAG"));
         // Same-shape duplicates collapse to one bare name.
         let mut snapshot = TypeSnapshot::new();
         snapshot.insert_host_type("MOD_A", "TAG", TypeTag::Record(std::sync::Arc::from([])));
         snapshot.insert_host_type("MOD_B", "TAG", TypeTag::Record(std::sync::Arc::from([])));
         let names = visible_host_types_through_sites(&directives, &executed, &snapshot);
-        assert!(names.contains(&"TAG".to_string()));
+        assert!(names.iter().any(|i| i == "TAG"));
     }
 
     fn alias_step(name: &str, line: usize, col: usize) -> oxdock_parser::Step {
