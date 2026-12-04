@@ -1572,15 +1572,11 @@ pub fn build_unit_tables(
         bare_cache: HashMap::new(),
         stack: Vec::new(),
         hop_stack: Vec::new(),
-        harvested: type_env
-            .type_registry
-            .harvested
-            .iter()
-            .flat_map(|(unit, map)| {
-                map.iter()
-                    .map(|(name, tag)| ((unit.clone(), name.clone()), tag.clone()))
-            })
-            .collect(),
+        // Single build only: the lazy `execute_call_entry` rebuild is
+        // deleted, so no prior registry state carries over. Harvests
+        // resolve on demand through `harvest_tag` below, never from a
+        // seeded cache.
+        harvested: HashMap::new(),
         harvest_hops: HashMap::new(),
     };
     // Eager file-harvest roots first: every file harvest resolves up
@@ -1718,9 +1714,8 @@ pub fn build_unit_tables(
     let mut bare_tags: HashMap<String, HashMap<String, TypeTag>> = HashMap::new();
     for (unit, bound) in &bound_by_unit {
         // Every validated unit seeds an entry even with zero local
-        // `TYPE` declarations: the lazy `execute_call_entry` rebuild
-        // keys off `units` presence, and a missing entry would wipe
-        // `harvested` on first call.
+        // `TYPE` declarations, so scoped lookup fails closed instead
+        // of falling back to global aliases.
         bare_tags.insert(
             unit.clone(),
             super::type_binder::unit_map_from_bound_aliases(bound),
