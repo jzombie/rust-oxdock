@@ -2034,12 +2034,11 @@ pub(crate) fn harvest_visible_for_unit<P: ProcessManager>(
     unit: &str,
 ) -> HashSet<String> {
     let executed = executed_import_sites_for_unit(state, unit);
-    state
-        .closure
-        .harvest_bindings_for_executed(&state.type_env, unit, &executed)
-        .keys()
-        .cloned()
-        .collect()
+    let scope = super::state::HarvestSiteScope {
+        unit,
+        executed: &executed,
+    };
+    state.closure.harvest_names_for_executed(&scope)
 }
 
 /// Directive-times-sites alias projection: executed `ImportSiteId`

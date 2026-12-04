@@ -705,6 +705,225 @@ fn scoped_bare_harvest_unwinds_on_pop() {
         "scoped harvest unwinds with its block"
     );
     assert!(visible.contains("TOP"), "unit-top harvest survives the pop");
+    // Single-name projection agrees with the full bindings map:
+    // every visible name serves the identical entry, and the
+    // unwound name misses on both paths. Pins the per-lookup
+    // fast path to the full projection through production reads.
+    // Shapes compare structurally (`TypeTag` has no `PartialEq`).
+    let entries = state.visible_harvest_entries_for_unit(unit);
+    for name in harvest_visible_for_unit(&state, unit) {
+        let single = state.harvest_entry_for_unit(unit, &name);
+        let full = entries.get(&name).cloned();
+        match (single, full) {
+            (Some(left), Some(right)) => {
+                assert_eq!(left.raw, right.raw, "raw agrees for {name}");
+                assert_eq!(left.from_host, right.from_host, "origin agrees for {name}");
+                match (left.shape, right.shape) {
+                    (Some(a), Some(b)) => {
+                        assert!(super::typing::tags_equal(&a, &b), "shape agrees for {name}")
+                    }
+                    (None, None) => {}
+                    (a, b) => panic!("shape presence disagrees for {name}: {a:?} vs {b:?}"),
+                }
+            }
+            (left, right) => panic!("presence disagrees for {name}: {left:?} vs {right:?}"),
+        }
+    }
+    assert!(state.harvest_entry_for_unit(unit, "BAR").is_none());
+    assert!(!entries.contains_key("BAR"));
+}
+
+#[test]
+fn qualified_harvest_projections_agree_with_full_bindings() {
+    // Parity across the three harvest projections for qualified
+    // `ALIAS::TYPE` names: the single-name read, the keys-only
+    // read, and the full bindings map. Covers `FileFull`, an
+    // aliased `FileHarvest`, block-local shadowing of a unit-top
+    // `ALIAS::T` from a different defining file (same shape so the
+    // record stays idempotent at the collision gate, distinct raw
+    // so the winner stays observable), host-fallback exclusion
+    // (`defining: None`), and multi-separator rejection. Every
+    // site executes through `record_executed_import_site`, the
+    // production record path.
+    use super::closure::{ImportDirective, ImportSiteId, ImportSiteKey, SitedDirective, UnitId};
+    use super::import::{harvest_visible_for_unit, record_executed_import_site};
+    use super::state::RetainedClosure;
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    let unit = "entry";
+    let mut retained = RetainedClosure::default();
+    retained.directives.insert(
+        unit.to_string(),
+        vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::FileFull {
+                    path: "lib/one".to_string(),
+                    alias: "A".to_string(),
+                    span: oxdock_diagnostics::Span::default(),
+                },
+                defining: Some("lib/one".to_string()),
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 1,
+                is_unit_top: false,
+                guard: None,
+                directive: ImportDirective::FileHarvest {
+                    path: "lib/two".to_string(),
+                    alias: Some("A".to_string()),
+                    funcs: Vec::new(),
+                    types: vec!["WIDGET".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+                defining: Some("lib/two".to_string()),
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(2),
+                step_idx: 2,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::FileHarvest {
+                    path: "missing".to_string(),
+                    alias: Some("H".to_string()),
+                    funcs: Vec::new(),
+                    types: vec!["GHOST".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+                defining: None,
+            },
+        ],
+    );
+    retained
+        .file_exports
+        .insert("lib/one".to_string(), vec!["WIDGET".to_string()]);
+    retained
+        .file_exports
+        .insert("lib/two".to_string(), vec!["WIDGET".to_string()]);
+    state.type_env.type_registry.units.insert(
+        "lib/one".to_string(),
+        HashMap::from([("WIDGET".to_string(), TypeTag::String)]),
+    );
+    state.type_env.type_registry.units.insert(
+        "lib/two".to_string(),
+        HashMap::from([("WIDGET".to_string(), TypeTag::String)]),
+    );
+    state.set_raw_aliases_for_unit(
+        "lib/one",
+        HashMap::from([("WIDGET".to_string(), "ONE_RAW".to_string())]),
+    );
+    state.set_raw_aliases_for_unit(
+        "lib/two",
+        HashMap::from([("WIDGET".to_string(), "TWO_RAW".to_string())]),
+    );
+    state.closure = std::sync::Arc::new(retained);
+    // Unit-top `FileFull` alone: the qualified name serves lib/one.
+    record_executed_import_site(
+        &mut state,
+        unit,
+        Some(ImportSiteKey::FileFull {
+            path: "lib/one".to_string(),
+            alias: "A".to_string(),
+        }),
+    )
+    .expect("unit-top site records");
+    assert_eq!(
+        harvest_visible_for_unit(&state, unit),
+        std::collections::HashSet::from(["A::WIDGET".to_string()]),
+        "unit-top FileFull publishes its qualified name",
+    );
+    let entry = state
+        .harvest_entry_for_unit(unit, "A::WIDGET")
+        .expect("unit-top entry serves");
+    assert_eq!(entry.raw.0, "ONE_RAW");
+    // Block-local aliased harvest shadows the unit-top file: same
+    // shape keeps the record idempotent, the raw proves the scope
+    // file won on every projection.
+    state.push_scope();
+    record_executed_import_site(
+        &mut state,
+        unit,
+        Some(ImportSiteKey::FileHarvest {
+            path: "lib/two".to_string(),
+            alias: Some("A".to_string()),
+            funcs: Vec::new(),
+            types: vec!["WIDGET".to_string()],
+        }),
+    )
+    .expect("scoped harvest records");
+    let names = harvest_visible_for_unit(&state, unit);
+    assert_eq!(
+        names,
+        std::collections::HashSet::from(["A::WIDGET".to_string()]),
+        "shadowed alias publishes one key",
+    );
+    let single = state
+        .harvest_entry_for_unit(unit, "A::WIDGET")
+        .expect("scoped entry serves");
+    assert_eq!(single.raw.0, "TWO_RAW", "block-local shadows unit-top");
+    assert!(!single.from_host);
+    let full = state.visible_harvest_entries_for_unit(unit);
+    assert_eq!(full.len(), 1);
+    let bound = full.get("A::WIDGET").expect("full map serves");
+    assert_eq!(bound.raw.0, "TWO_RAW");
+    assert_eq!(bound.from_host, single.from_host);
+    assert!(
+        single
+            .shape
+            .as_ref()
+            .zip(bound.shape.as_ref())
+            .is_some_and(|(a, b)| super::typing::tags_equal(a, b)),
+        "single-name and full-map shapes agree",
+    );
+    assert_eq!(
+        full.keys()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>(),
+        names,
+        "keys-only and full-map key sets agree",
+    );
+    state.pop_scope().expect("pop unwinds");
+    // Host-fallback aliased harvest projects nothing: absent from
+    // the keys set, the single-name read, and the full map alike.
+    // The pop restores the unit-top winner.
+    record_executed_import_site(
+        &mut state,
+        unit,
+        Some(ImportSiteKey::FileHarvest {
+            path: "missing".to_string(),
+            alias: Some("H".to_string()),
+            funcs: Vec::new(),
+            types: vec!["GHOST".to_string()],
+        }),
+    )
+    .expect("host-fallback site records");
+    let names = harvest_visible_for_unit(&state, unit);
+    assert_eq!(
+        names,
+        std::collections::HashSet::from(["A::WIDGET".to_string()]),
+        "host-fallback harvest stays absent",
+    );
+    let entry = state
+        .harvest_entry_for_unit(unit, "A::WIDGET")
+        .expect("entry serves after pop");
+    assert_eq!(entry.raw.0, "ONE_RAW");
+    assert!(state.harvest_entry_for_unit(unit, "H::GHOST").is_none());
+    assert!(state.harvest_entry_for_unit(unit, "A::B::C").is_none());
+    let full = state.visible_harvest_entries_for_unit(unit);
+    assert!(!full.contains_key("H::GHOST"));
+    assert_eq!(
+        full.keys()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>(),
+        names,
+        "keys-only and full-map key sets agree after pop",
+    );
 }
 
 #[test]

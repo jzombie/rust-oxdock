@@ -1446,17 +1446,20 @@ impl<P: ProcessManager> ExecState<P> {
     /// retained edges filtered by executed sites (block-local shadows
     /// unit-top, last wins). Every reader projects from the returned
     /// entry instead of restating the walk, so frame order cannot
-    /// drift between them.
+    /// drift between them. Single-name projection: clones only the
+    /// hit's raw/shape, never the whole sibling map.
     pub(super) fn harvest_entry_for_unit(
         &self,
         unit: &str,
         name: &str,
     ) -> Option<super::state::HarvestEntry> {
         let executed = super::import::executed_import_sites_for_unit(self, unit);
-        self.closure
-            .harvest_bindings_for_executed(&self.type_env, unit, &executed)
-            .get(name)
-            .cloned()
+        let query = super::state::HarvestQuery {
+            snapshot: &self.type_env,
+            unit,
+            executed: &executed,
+        };
+        self.closure.harvest_entry_for_name(&query, name)
     }
 
     /// Visible live harvest bindings for `unit`: retained edges

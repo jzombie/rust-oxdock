@@ -336,13 +336,38 @@ union narrowing and missing-return detection across untaken arms.
   with entry construction. Existing pointer-identity pins
   (`aliased_file_imports_share_top_funcs_body_arc`,
   `registry_get_shares_script_def_by_pointer`) cover it.
-  Slice 7 landed (uncommitted): borrowed harvest collection.
+  Slice 7 landed: borrowed harvest collection.
   `CollectedFuncDef` (owned params/return per harvested func) is now
   `HarvestedFuncView<'a>` (borrowed `params`/`return_spelling` from
   the `top_funcs` frame or the loaded steps; only the body `Arc` is
   cloned, fresh-`Arc` in the steps-scan fallback). `import_funcs`
   resolves params/tags and defines entries directly off the view,
   so per-func harvests no longer clone spelling strings.
+  Slice 8 landed (uncommitted): single-name and keys-only harvest
+  projections. `RetainedClosure::harvest_entry_for_name`
+  (`HarvestQuery` bundle: snapshot/unit/executed) serves one bare
+  name via `find_executed_type_harvest` or one `ALIAS::TYPE` name
+  via an exact-pair directive scan with the same
+  block-shadows-unit-top, last-wins rules, cloning only the hit's
+  raw/shape; `harvest_names_for_executed` (`HarvestSiteScope`
+  bundle) serves visible keys with no raw/shape clones.
+  `harvest_entry_for_unit` (typing.rs) and
+  `harvest_visible_for_unit` (import.rs) route through them, so
+  per-name type resolution and visibility checks no longer rebuild
+  the full `HarvestBindings` map per lookup. Collision paths keep
+  the full map (bounded per import-site record). AMEND: the
+  keys-only read inserts directly into the `HashSet` (membership
+  is invariant under shadowing, so no winner-tracking maps) and
+  gates aliased `FileHarvest` on `defining.is_some()` exactly
+  like the full and single-name projections, so host-fallback
+  harvests stay absent on every path. Pins:
+  `scoped_bare_harvest_unwinds_on_pop` asserts single-name vs
+  full-map agreement (raw/origin/shape, hit and miss);
+  `qualified_harvest_projections_agree_with_full_bindings`
+  asserts three-way parity (single-name, keys-only, full map)
+  for `FileFull` plus a shadowing aliased `FileHarvest`
+  (block-local wins, raw proves it), host-fallback absence
+  (`defining: None`), and multi-separator rejection.
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 

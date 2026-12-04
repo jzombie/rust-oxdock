@@ -6,7 +6,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use super::diagnostics as state_diag;
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 use oxdock_fs::{CargoScratch, GuardedPath, WorkspaceFs, WorkspaceSelection};
-use oxdock_parser::{GuardExpr, KEYWORD_TYPE, LIST_TYPE_NAME, Step, TypeTag, Value, sigil_var};
+use oxdock_parser::{
+    GuardExpr, KEYWORD_TYPE, LIST_TYPE_NAME, MODULE_SEPARATOR, Step, TypeTag, Value, sigil_var,
+};
 use oxdock_process::{BackgroundHandle, CancelHub, CommandContext, ProcessManager};
 
 use super::exit::exit_code_of_diag;
@@ -698,6 +700,215 @@ impl RetainedClosure {
         }
         self.unit_top_alias_tag(unit, name)
     }
+
+    /// Single-name harvest projection: the visible [`HarvestEntry`]
+    /// for one bare or `ALIAS::TYPE` name without building the full
+    /// [`HarvestBindings`] map. Bare names reuse
+    /// `find_executed_type_harvest` (single shadowing owner); qualified
+    /// names scan executed directives for the exact `alias`/`base`
+    /// pair with the same block-shadows-unit-top, last-wins rule the
+    /// full projection uses. Only the hit clones its raw/shape, so
+    /// per-name type resolution never clones every sibling harvest.
+    pub(super) fn harvest_entry_for_name(
+        &self,
+        query: &HarvestQuery<'_>,
+        name: &str,
+    ) -> Option<HarvestEntry> {
+        if let Some((alias, base)) = name.split_once(MODULE_SEPARATOR)
+            && !base.contains(MODULE_SEPARATOR)
+        {
+            return self.qualified_harvest_entry_for_name(query, alias, base);
+        }
+        if name.contains(MODULE_SEPARATOR) {
+            return None;
+        }
+        let edge = self.find_executed_type_harvest(query.unit, query.executed, name)?;
+        let (raw, shape, from_host) = match &edge.origin {
+            TypeHarvestOrigin::File { file } => {
+                let raw = query
+                    .snapshot
+                    .raw_aliases
+                    .get(file)
+                    .and_then(|m| m.get(name))
+                    .cloned()
+                    .unwrap_or_default();
+                let shape = query
+                    .snapshot
+                    .type_registry
+                    .units
+                    .get(file)
+                    .and_then(|m| m.get(name))
+                    .cloned();
+                (raw, shape, false)
+            }
+            TypeHarvestOrigin::Host { host } => {
+                let raw = oxdock_parser::qualify(host, name);
+                let shape = query.snapshot.host_owned_tag_free(host, name);
+                (raw, shape, true)
+            }
+        };
+        Some(HarvestEntry {
+            raw: RawTarget(raw),
+            shape,
+            from_host,
+        })
+    }
+
+    /// Qualified `ALIAS::TYPE` single-name projection behind
+    /// `harvest_entry_for_name`: exact `alias`/`base` matches among
+    /// executed directives, block-local shadows unit-top, last wins
+    /// within a level. Whole-file imports read their export list;
+    /// builtins never project; host-aliased harvests stay absent.
+    /// Single owner for the qualified match so the full projection
+    /// and the single-name read cannot disagree.
+    fn qualified_harvest_entry_for_name(
+        &self,
+        query: &HarvestQuery<'_>,
+        alias: &str,
+        base: &str,
+    ) -> Option<HarvestEntry> {
+        if TypeTag::builtin(base).is_some() {
+            return None;
+        }
+        let mut best: Option<(bool, &str)> = None;
+        let directives = self.directives.get(query.unit)?;
+        for sited in directives {
+            if !query.executed.contains(&sited.site) {
+                continue;
+            }
+            let (matches, defining): (bool, Option<&str>) = match &sited.directive {
+                super::closure::ImportDirective::FileHarvest {
+                    alias: Some(directive_alias),
+                    types,
+                    ..
+                } => (
+                    directive_alias == alias && types.iter().any(|ty| ty == base),
+                    sited.defining.as_deref(),
+                ),
+                super::closure::ImportDirective::FileFull {
+                    alias: directive_alias,
+                    ..
+                } => {
+                    if directive_alias != alias {
+                        continue;
+                    }
+                    let Some(defining) = sited.defining.as_deref() else {
+                        continue;
+                    };
+                    let Some(exported) = self.file_exports.get(defining) else {
+                        continue;
+                    };
+                    (exported.iter().any(|ty| ty == base), Some(defining))
+                }
+                _ => continue,
+            };
+            let Some(defining) = defining else {
+                continue;
+            };
+            if !matches {
+                continue;
+            }
+            match best {
+                None => best = Some((sited.is_unit_top, defining)),
+                Some((current_top, _)) => {
+                    if !sited.is_unit_top || current_top {
+                        best = Some((sited.is_unit_top, defining));
+                    }
+                }
+            }
+        }
+        let (_, defining) = best?;
+        let raw = query
+            .snapshot
+            .raw_aliases
+            .get(defining)
+            .and_then(|m| m.get(base))
+            .cloned()
+            .unwrap_or_default();
+        let shape = query
+            .snapshot
+            .type_registry
+            .units
+            .get(defining)
+            .and_then(|m| m.get(base))
+            .cloned();
+        Some(HarvestEntry {
+            raw: RawTarget(raw),
+            shape,
+            from_host: false,
+        })
+    }
+
+    /// Names-only harvest projection: every visible bare plus
+    /// `ALIAS::TYPE` key without resolving raw spellings or shapes.
+    /// Key membership is invariant under shadowing, so visible names
+    /// insert directly with no winner tracking; entry contents (and
+    /// their shadowing) stay owned by the full projection and the
+    /// single-name read. Visibility checks never clone sibling raws
+    /// or deep `TypeTag` shapes.
+    pub(super) fn harvest_names_for_executed(
+        &self,
+        scope: &HarvestSiteScope<'_>,
+    ) -> HashSet<String> {
+        let mut names: HashSet<String> = HashSet::new();
+        if let Some(edges) = self.type_harvests.get(scope.unit) {
+            for edge in edges {
+                if !scope.executed.contains(&edge.site) {
+                    continue;
+                }
+                names.insert(edge.name.clone());
+            }
+        }
+        if let Some(directives) = self.directives.get(scope.unit) {
+            for sited in directives {
+                if !scope.executed.contains(&sited.site) {
+                    continue;
+                }
+                let (alias, types): (&str, &[String]) = match &sited.directive {
+                    super::closure::ImportDirective::FileHarvest {
+                        alias: Some(alias),
+                        types,
+                        ..
+                    } if sited.defining.is_some() => (alias.as_str(), types.as_slice()),
+                    super::closure::ImportDirective::FileFull { alias, .. } => {
+                        let Some(defining) = sited.defining.as_deref() else {
+                            continue;
+                        };
+                        let Some(exported) = self.file_exports.get(defining) else {
+                            continue;
+                        };
+                        (alias.as_str(), exported.as_slice())
+                    }
+                    _ => continue,
+                };
+                for ty in types {
+                    if TypeTag::builtin(ty).is_some() {
+                        continue;
+                    }
+                    names.insert(oxdock_parser::qualify(alias, ty));
+                }
+            }
+        }
+        names
+    }
+}
+
+/// Bundled snapshot/unit/sites for single-name harvest reads: one
+/// named struct instead of a bare argument list, so the snapshot,
+/// the importer unit, and its executed sites travel together and a
+/// new call site cannot reorder or drop one.
+pub(super) struct HarvestQuery<'a> {
+    pub(super) snapshot: &'a TypeSnapshot,
+    pub(super) unit: &'a str,
+    pub(super) executed: &'a super::closure::ImportSiteSet,
+}
+
+/// Bundled unit/sites for keys-only harvest reads: the names
+/// projection needs no snapshot, so it takes this narrower scope
+/// instead of the full query and cannot accidentally resolve shapes.
+pub(super) struct HarvestSiteScope<'a> {
+    pub(super) unit: &'a str,
+    pub(super) executed: &'a super::closure::ImportSiteSet,
 }
 
 pub(super) struct ScopeSnapshot {
