@@ -5266,7 +5266,7 @@ fn parse_func_at(
     }
     let mut seen = HashSet::new();
     for param in &params {
-        if !seen.insert(param.name.clone()) {
+        if !seen.insert(param.name.as_str()) {
             return Err(fail(format!(
                 "FUNC {def_name} declares duplicate parameter ${}",
                 param.name
