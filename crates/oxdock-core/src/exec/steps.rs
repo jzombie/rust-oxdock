@@ -1656,7 +1656,18 @@ fn dispatch_flow_step<P: ProcessManager>(
             body,
             ..
         } => {
-            handlers::define_func(cx, name, params, return_type, *is_async, body, line, col)?;
+            handlers::define_func(
+                cx,
+                handlers::DefineFunc {
+                    name,
+                    params,
+                    return_type,
+                    is_async: *is_async,
+                    body,
+                    line,
+                    col,
+                },
+            )?;
             Ok(Flow::Done)
         }
         StepKind::Call { name, args } => {

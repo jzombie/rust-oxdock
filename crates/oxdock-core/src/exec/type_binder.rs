@@ -124,8 +124,8 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
                 col: step.col,
             },
         );
-        for (param, _, _) in params {
-            declare(graph, func_scope, param.clone(), false);
+        for param in params {
+            declare(graph, func_scope, param.name.clone(), false);
         }
         let lowered_body = super::closure::lower_blocks(body);
         walk_lowered(graph, root, &lowered_body, func_scope);
@@ -226,7 +226,7 @@ pub fn bind_unit_func_sigs(
     scopes: &ScopeGraph,
     resolve_params: &mut impl FnMut(
         &str,
-        &[(String, String, bool)],
+        &[oxdock_parser::SpelledParam],
     ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>>,
     resolve_return: &mut impl FnMut(&str, &str) -> DiagnosticResult<TypeTag>,
 ) -> DiagnosticResult<Vec<BoundFuncSig>> {
@@ -240,7 +240,7 @@ fn collect_sigs_top(
     scopes: &ScopeGraph,
     resolve_params: &mut impl FnMut(
         &str,
-        &[(String, String, bool)],
+        &[oxdock_parser::SpelledParam],
     ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>>,
     resolve_return: &mut impl FnMut(&str, &str) -> DiagnosticResult<TypeTag>,
     out: &mut Vec<BoundFuncSig>,
@@ -842,8 +842,8 @@ fn walk_program_leaf(
     {
         let func_scope = state.consume(root)?;
         let mut param_frame: Vec<(String, SlotId)> = Vec::with_capacity(params.len());
-        for (param, _, _) in params {
-            let stripped = oxdock_parser::strip_sigil(param);
+        for param in params {
+            let stripped = oxdock_parser::strip_sigil(&param.name);
             let slot = state.link(func_scope, stripped)?;
             param_frame.push((stripped.to_string(), slot));
         }
@@ -1745,7 +1745,11 @@ mod tests {
             bind("$a", true),
             leaf(StepKind::FuncDef {
                 name: "F".to_string(),
-                params: vec![("$p".to_string(), "STRING".to_string(), false)],
+                params: vec![oxdock_parser::SpelledParam {
+                    name: "$p".to_string(),
+                    type_spelling: "STRING".to_string(),
+                    optional: false,
+                }],
                 return_type: "VOID".to_string(),
                 is_async: false,
                 body: vec![oxdock_parser::Step {
@@ -1935,7 +1939,7 @@ mod tests {
 
     fn funcdef(
         name: &str,
-        params: Vec<(String, String, bool)>,
+        params: Vec<oxdock_parser::SpelledParam>,
         body: Vec<oxdock_parser::Step>,
     ) -> LoweredStep {
         leaf(StepKind::FuncDef {
@@ -1950,15 +1954,15 @@ mod tests {
 
     fn stub_params(
         _name: &str,
-        params: &[(String, String, bool)],
+        params: &[oxdock_parser::SpelledParam],
     ) -> oxdock_diagnostics::DiagnosticResult<Vec<(String, TypeTag, bool)>> {
         Ok(params
             .iter()
-            .map(|(name, _, optional)| {
+            .map(|param| {
                 (
-                    oxdock_parser::strip_sigil(name).to_string(),
+                    oxdock_parser::strip_sigil(&param.name).to_string(),
                     TypeTag::String,
-                    *optional,
+                    param.optional,
                 )
             })
             .collect())
@@ -1973,7 +1977,11 @@ mod tests {
         let lowered = vec![
             funcdef(
                 "F",
-                vec![("$p".to_string(), "STRING".to_string(), false)],
+                vec![oxdock_parser::SpelledParam {
+                    name: "$p".to_string(),
+                    type_spelling: "STRING".to_string(),
+                    optional: false,
+                }],
                 Vec::new(),
             ),
             funcdef("G", Vec::new(), Vec::new()),
@@ -2075,7 +2083,11 @@ mod tests {
             guard: Some(dead_guard()),
             kind: StepKind::FuncDef {
                 name: "DEAD".to_string(),
-                params: vec![("$p".to_string(), "STRING".to_string(), false)],
+                params: vec![oxdock_parser::SpelledParam {
+                    name: "$p".to_string(),
+                    type_spelling: "STRING".to_string(),
+                    optional: false,
+                }],
                 return_type: "STRING".to_string(),
                 is_async: false,
                 body: vec![inner],
@@ -2554,7 +2566,7 @@ mod tests {
                 is_bare: false,
             })
         }
-        fn func_with_body(name: &str, params: Vec<(String, String, bool)>) -> LoweredStep {
+        fn func_with_body(name: &str, params: Vec<oxdock_parser::SpelledParam>) -> LoweredStep {
             leaf(StepKind::FuncDef {
                 name: name.to_string(),
                 params,
@@ -2566,7 +2578,14 @@ mod tests {
         }
         let lowered = vec![
             bind_rhs("$p", "$other", false),
-            func_with_body("F", vec![("$p".to_string(), "STRING".to_string(), false)]),
+            func_with_body(
+                "F",
+                vec![oxdock_parser::SpelledParam {
+                    name: "$p".to_string(),
+                    type_spelling: "STRING".to_string(),
+                    optional: false,
+                }],
+            ),
             func_with_body("G", Vec::new()),
         ];
         let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
@@ -3111,7 +3130,11 @@ mod tests {
             },
             leaf(StepKind::FuncDef {
                 name: "F".to_string(),
-                params: vec![("$p".to_string(), "STRING".to_string(), false)],
+                params: vec![oxdock_parser::SpelledParam {
+                    name: "$p".to_string(),
+                    type_spelling: "STRING".to_string(),
+                    optional: false,
+                }],
                 return_type: "VOID".to_string(),
                 is_async: false,
                 body: vec![inner],

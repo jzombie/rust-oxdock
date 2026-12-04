@@ -198,6 +198,16 @@ pub(crate) fn gate_harvested_name(
     Ok(())
 }
 
+/// One harvested `FUNC` definition as collected: owned spellings
+/// plus return spelling, async flag, and body. Single owner for the
+/// collected shape, so `import_funcs` never indexes tuple positions.
+struct CollectedFuncDef {
+    params: Vec<oxdock_parser::SpelledParam>,
+    return_type: String,
+    is_async: bool,
+    body: Vec<Step>,
+}
+
 /// Execute `IMPORT [[F, G FROM "<path>" (AS <ALIAS>)?]]`: load the
 /// file, register only the named top-level `FUNC`s (bare, or under the
 /// alias), and execute the file's own top-level nested imports so the
@@ -446,9 +456,12 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                     is_async,
                     body,
                     ..
-                } if def_name == name => {
-                    Some((params.clone(), return_type.clone(), *is_async, body.clone()))
-                }
+                } if def_name == name => Some(CollectedFuncDef {
+                    params: params.clone(),
+                    return_type: return_type.clone(),
+                    is_async: *is_async,
+                    body: body.clone(),
+                }),
                 _ => None,
             }) else {
                 // Gated above: the scan already proved the def exists.
@@ -456,8 +469,8 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                 return Err(import_diag::import_unknown_function(path, name));
             };
             let resolved_params =
-                super::native::resolve_script_params_for_unit(cx.state, &key, name, &def.0)?;
-            let return_tag = cx.state.resolve_tag_for_unit(&key, &def.1)?;
+                super::native::resolve_script_params_for_unit(cx.state, &key, name, &def.params)?;
+            let return_tag = cx.state.resolve_tag_for_unit(&key, &def.return_type)?;
             cx.state
                 .check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
             // Owner-tagged with the module: calls resolve names against
@@ -472,9 +485,9 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                             name,
                             &resolved_params,
                             return_tag.clone(),
-                            &def.1,
-                            def.2,
-                            &def.3,
+                            &def.return_type,
+                            def.is_async,
+                            &def.body,
                             &key,
                         )?;
                     }
@@ -485,9 +498,9 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                             name,
                             &resolved_params,
                             return_tag.clone(),
-                            &def.1,
-                            def.2,
-                            &def.3,
+                            &def.return_type,
+                            def.is_async,
+                            &def.body,
                             Some(&key),
                             None,
                         )?;

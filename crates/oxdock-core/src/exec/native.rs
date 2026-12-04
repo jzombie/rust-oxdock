@@ -1148,7 +1148,7 @@ pub fn optional_zero_value(tag: &TypeTag) -> DiagnosticResult<Value> {
 pub fn resolve_script_params<P: ProcessManager>(
     state: &ExecState<P>,
     func_name: &str,
-    params: &[(String, String, bool)],
+    params: &[oxdock_parser::SpelledParam],
 ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
     let unit = super::import::active_unit_key(state);
     let alias_targets = super::import::unit_alias_targets(state, &unit);
@@ -1182,7 +1182,7 @@ impl TypeSnapshot {
         alias_targets: &AliasTargets,
         type_exports: &HashMap<String, Vec<String>>,
         func_name: &str,
-        params: &[(String, String, bool)],
+        params: &[oxdock_parser::SpelledParam],
         harvest_entries: Option<&super::state::HarvestBindings>,
     ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
         self.resolve_script_params_visible(
@@ -1208,30 +1208,30 @@ impl TypeSnapshot {
         alias_targets: &AliasTargets,
         type_exports: &HashMap<String, Vec<String>>,
         func_name: &str,
-        params: &[(String, String, bool)],
+        params: &[oxdock_parser::SpelledParam],
         harvest_visible: Option<&HashSet<String>>,
         harvest_entries: Option<&super::state::HarvestBindings>,
     ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
         let mut resolved = Vec::with_capacity(params.len());
-        for (pname, ptype, optional) in params {
-            let clean = strip_sigil(pname).to_string();
+        for param in params {
+            let clean = strip_sigil(&param.name).to_string();
             let tag = self
                 .resolve_tag_with_targets_visible(
                     unit,
                     alias_targets,
                     type_exports,
-                    ptype,
+                    &param.type_spelling,
                     harvest_visible,
                     harvest_entries,
                 )
                 .map_err(|err| std_diag::func_param_type(func_name, err))?;
             self.check_declaration_tag(&format!("function `{func_name}` param `${clean}`"), &tag)?;
-            if *optional {
+            if param.optional {
                 optional_zero_value(&tag)
                     .map(|_| ())
                     .map_err(|err| std_diag::func_optional_param(func_name, &clean, err))?;
             }
-            resolved.push((clean, tag, *optional));
+            resolved.push((clean, tag, param.optional));
         }
         Ok(resolved)
     }
@@ -1243,7 +1243,7 @@ pub fn resolve_script_params_with_targets<P: ProcessManager>(
     alias_targets: &AliasTargets,
     type_exports: &HashMap<String, Vec<String>>,
     func_name: &str,
-    params: &[(String, String, bool)],
+    params: &[oxdock_parser::SpelledParam],
 ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
     let entries = state.visible_harvest_entries_for_unit(unit);
     state.type_env.resolve_script_params(
@@ -1266,7 +1266,7 @@ pub fn resolve_script_params_with_targets_visible<P: ProcessManager>(
     alias_targets: &AliasTargets,
     type_exports: &HashMap<String, Vec<String>>,
     func_name: &str,
-    params: &[(String, String, bool)],
+    params: &[oxdock_parser::SpelledParam],
     harvest_visible: Option<&HashSet<String>>,
 ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
     let entries = state.visible_harvest_entries_for_unit(unit);
@@ -1287,7 +1287,7 @@ pub fn resolve_script_params_for_unit<P: ProcessManager>(
     state: &ExecState<P>,
     unit: &str,
     func_name: &str,
-    params: &[(String, String, bool)],
+    params: &[oxdock_parser::SpelledParam],
 ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
     let alias_targets = super::import::unit_alias_targets(state, unit);
     let type_exports = ExecState::<P>::module_type_exports(state);

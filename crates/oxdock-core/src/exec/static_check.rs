@@ -169,6 +169,16 @@ enum StaticTy {
     Void,
 }
 
+/// One probed `FUNC` definition as collected: owned spellings plus
+/// return spelling, async flag, and body. Single owner for the probe
+/// shape, so the module-touch walk never indexes tuple positions.
+struct CollectedProbe {
+    params: Vec<oxdock_parser::SpelledParam>,
+    return_type: String,
+    is_async: bool,
+    body: Vec<Step>,
+}
+
 /// One collected script function: resolved params, body, and owning
 /// file module (#115, `None` for entry/REPL functions). The owner
 /// decides whose shared store the body resolves against.
@@ -605,31 +615,32 @@ pub(crate) fn harvest_touches_module<P: ProcessManager>(
         .module_env_unions
         .insert(module.to_string(), file_env_union(steps));
     for name in names {
-        let Some((params, return_type, is_async, body)) =
-            steps.iter().find_map(|step| match &step.kind {
-                StepKind::FuncDef {
-                    name: def_name,
-                    params,
-                    return_type,
-                    is_async,
-                    body,
-                    ..
-                } if def_name == name => {
-                    Some((params.clone(), return_type.clone(), *is_async, body.clone()))
-                }
-                _ => None,
-            })
-        else {
+        let Some(probe) = steps.iter().find_map(|step| match &step.kind {
+            StepKind::FuncDef {
+                name: def_name,
+                params,
+                return_type,
+                is_async,
+                body,
+                ..
+            } if def_name == name => Some(CollectedProbe {
+                params: params.clone(),
+                return_type: return_type.clone(),
+                is_async: *is_async,
+                body: body.clone(),
+            }),
+            _ => None,
+        }) else {
             continue;
         };
         let probe_key = format!("__probe__{MODULE_SEPARATOR}{name}");
         checker.define_collected(
             &probe_key,
             vec![probe_key.clone()],
-            &params,
-            &return_type,
-            is_async,
-            &body,
+            &probe.params,
+            &probe.return_type,
+            probe.is_async,
+            &probe.body,
             Some(module),
             0,
             0,
@@ -3964,7 +3975,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     fn make_func_info(
         &self,
         name: &str,
-        params: &[(String, String, bool)],
+        params: &[oxdock_parser::SpelledParam],
         return_type: &str,
         is_async: bool,
         body: &[Step],
@@ -4015,7 +4026,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         alias_targets: &super::native::AliasTargets,
         type_exports: &HashMap<String, Vec<String>>,
         func_name: &str,
-        params: &[(String, String, bool)],
+        params: &[oxdock_parser::SpelledParam],
         harvest_visible: Option<&HashSet<String>>,
         harvest_entries: Option<&super::state::HarvestBindings>,
     ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
@@ -4051,7 +4062,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         &mut self,
         name: &str,
         keys: Vec<String>,
-        params: &[(String, String, bool)],
+        params: &[oxdock_parser::SpelledParam],
         return_type: &str,
         is_async: bool,
         body: &[Step],

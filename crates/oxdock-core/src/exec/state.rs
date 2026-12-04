@@ -404,6 +404,49 @@ impl RetainedClosure {
             .get(unit)
             .is_some_and(|proofs| proofs.iter().any(|p| p.sym == sym))
     }
+
+    /// Verified unit-top function signature in one lookup: combines
+    /// the unit-top cache gate, the exact-coordinate `func_sig`
+    /// scan, and the return-proof check. Single owner for the
+    /// cache-hit rule shared by `define_func` and
+    /// `build_script_entry`, so the two can never disagree on what
+    /// counts as a hit. Returns `None` on any miss; callers fall
+    /// back to spelling resolve and fail closed there.
+    pub(super) fn verified_func_sig(
+        &self,
+        unit: &str,
+        executed_sites: &HashMap<String, super::closure::ImportSiteSet>,
+        name: &str,
+        line: usize,
+        col: usize,
+    ) -> Option<&super::type_binder::BoundFuncSig> {
+        if !self.unit_top_cache_ready(unit, executed_sites) {
+            return None;
+        }
+        let sig = self.func_sig(unit, name, line, col)?;
+        if !self.has_return_proof(unit, sig.sym) {
+            return None;
+        }
+        Some(sig)
+    }
+
+    /// Verified unit-top `LET`/`CONST` tag in one lookup: combines the
+    /// unit-top cache gate with the exact-coordinate bind scan.
+    /// Single owner for the `assign` cache-hit rule. Returns `None`
+    /// on any miss; callers fall back to spelling resolve.
+    pub(super) fn verified_unit_top_bind_tag(
+        &self,
+        unit: &str,
+        executed_sites: &HashMap<String, super::closure::ImportSiteSet>,
+        name: &str,
+        line: usize,
+        col: usize,
+    ) -> Option<&TypeTag> {
+        if !self.unit_top_cache_ready(unit, executed_sites) {
+            return None;
+        }
+        self.unit_top_bind_tag(unit, name, line, col)
+    }
 }
 
 pub(super) struct ScopeSnapshot {
@@ -659,7 +702,7 @@ impl ModuleRecord {
 /// fall back to the defining file default at call time.
 #[derive(Clone, Debug, Default)]
 pub(super) struct RawFuncDef {
-    pub(super) params: Vec<(String, String, bool)>,
+    pub(super) params: Vec<oxdock_parser::SpelledParam>,
     pub(super) return_spelling: String,
     pub(super) is_async: bool,
     pub(super) body: Vec<Step>,

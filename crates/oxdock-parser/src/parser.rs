@@ -5048,7 +5048,7 @@ fn parse_while_single(
 /// pass own the error).
 struct FuncHeader {
     name: String,
-    params: Vec<(String, String, bool)>,
+    params: Vec<crate::SpelledParam>,
     return_type: String,
     block: usize,
 }
@@ -5133,7 +5133,11 @@ fn parse_func_header(
                         "FUNC {def_name} optional ? params must be trailing: `${pname}` follows an optional param"
                     ));
                 }
-                params.push((pname, ptype, optional));
+                params.push(crate::SpelledParam {
+                    name: pname,
+                    type_spelling: ptype,
+                    optional,
+                });
                 pcur.pos = tend;
                 pcur.skip_gap_nl();
                 if pcur.eat_punct(',') {
@@ -5261,10 +5265,11 @@ fn parse_func_at(
         )));
     }
     let mut seen = HashSet::new();
-    for (pname, _, _) in &params {
-        if !seen.insert(pname.clone()) {
+    for param in &params {
+        if !seen.insert(param.name.clone()) {
             return Err(fail(format!(
-                "FUNC {def_name} declares duplicate parameter ${pname}"
+                "FUNC {def_name} declares duplicate parameter ${}",
+                param.name
             )));
         }
     }

@@ -2631,33 +2631,42 @@ pub(crate) fn for_loop<P: ProcessManager>(
 /// Copy-on-write into a fresh registry Arc so `fork()` sharers keep the
 /// old view, while `push_scope`/`pop_scope` snapshots revert nested
 /// definitions on block exit.
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct DefineFunc<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) params: &'a [oxdock_parser::SpelledParam],
+    pub(crate) return_type: &'a str,
+    pub(crate) is_async: bool,
+    pub(crate) body: &'a [Step],
+    pub(crate) line: usize,
+    pub(crate) col: usize,
+}
+
 pub(crate) fn define_func<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
-    name: &str,
-    params: &[(String, String, bool)],
-    return_type: &str,
-    is_async: bool,
-    body: &[Step],
-    line: usize,
-    col: usize,
+    def: DefineFunc<'_>,
 ) -> DiagnosticResult<()> {
+    let DefineFunc {
+        name,
+        params,
+        return_type,
+        is_async,
+        body,
+        line,
+        col,
+    } = def;
     // Resolution scopes to the defining file's unit (owner on the
     // module stack), never the importer's active unit. Exact
     // `(line, col)` coordinates select the bound signature; the
     // unit-top cache gate enforces unconditional executed imports.
     let owner_unit = super::import::unit_key(cx.state.current_module().as_deref()).to_string();
-    let cache_hit = cx
-        .state
-        .closure
-        .unit_top_cache_ready(&owner_unit, &cx.state.executed_import_sites)
-        && cx
-            .state
-            .closure
-            .func_sig(&owner_unit, name, line, col)
-            .is_some_and(|sig| cx.state.closure.has_return_proof(&owner_unit, sig.sym));
-    let (resolved, return_tag) = match cx.state.closure.func_sig(&owner_unit, name, line, col) {
-        Some(sig) if cache_hit => (sig.params.clone(), sig.return_tag.clone()),
+    let (resolved, return_tag) = match cx.state.closure.verified_func_sig(
+        &owner_unit,
+        &cx.state.executed_import_sites,
+        name,
+        line,
+        col,
+    ) {
+        Some(sig) => (sig.params.clone(), sig.return_tag.clone()),
         _ => {
             let resolved =
                 super::resolve_script_params_for_unit(cx.state, &owner_unit, name, params)?;
@@ -2711,7 +2720,7 @@ pub(crate) fn define_func<P: ProcessManager>(
         if let Some(defs) = bucket.and_then(|tops| tops.get_mut(name))
             && let Some(raw) = defs.iter_mut().find(|r| {
                 r.jail.is_none()
-                    && r.params == params
+                    && r.params.as_slice() == params
                     && oxdock_parser::guard_option_allows(r.guard.as_ref(), &cx.state.envs)
             })
         {
@@ -2745,16 +2754,14 @@ fn build_script_entry<P: ProcessManager>(
     // functions from aliasing; the cache gate enforces unconditional
     // executed imports.
     let unit = super::import::unit_key(module.as_deref()).to_string();
-    let cache_hit = state
-        .closure
-        .unit_top_cache_ready(&unit, &state.executed_import_sites)
-        && state
-            .closure
-            .func_sig(&unit, name, raw.line, raw.col)
-            .is_some_and(|sig| state.closure.has_return_proof(&unit, sig.sym));
-    let (resolved_params, return_tag) = match state.closure.func_sig(&unit, name, raw.line, raw.col)
-    {
-        Some(sig) if cache_hit => (sig.params.clone(), sig.return_tag.clone()),
+    let (resolved_params, return_tag) = match state.closure.verified_func_sig(
+        &unit,
+        &state.executed_import_sites,
+        name,
+        raw.line,
+        raw.col,
+    ) {
+        Some(sig) => (sig.params.clone(), sig.return_tag.clone()),
         _ => {
             let resolved_params = super::native::resolve_script_params(state, name, &raw.params)?;
             let return_tag = state
@@ -3277,25 +3284,18 @@ pub(crate) fn assign<P: ProcessManager>(
     // unit-top cache gate enforces unconditional executed imports.
     // Misses fall back to spelling resolve and fail closed there.
     let unit = super::import::active_unit_key(cx.state);
-    let cache_hit = cx
+    let tag = cx
         .state
         .closure
-        .unit_top_cache_ready(&unit, &cx.state.executed_import_sites)
-        && cx
-            .state
-            .closure
-            .unit_top_bind_tag(&unit, &clean_var, line, col)
-            .is_some();
-    let tag = if cache_hit {
-        let unit = super::import::active_unit_key(cx.state);
-        cx.state
-            .closure
-            .unit_top_bind_tag(&unit, &clean_var, line, col)
-            .cloned()
-            .map_or_else(|| cx.state.resolve_tag(&decl_type), Ok)?
-    } else {
-        cx.state.resolve_tag(&decl_type)?
-    };
+        .verified_unit_top_bind_tag(
+            &unit,
+            &cx.state.executed_import_sites,
+            &clean_var,
+            line,
+            col,
+        )
+        .cloned()
+        .map_or_else(|| cx.state.resolve_tag(&decl_type), Ok)?;
     cx.state.declare_binding(clean_var, tag, value, is_const)?;
     Ok(())
 }
@@ -4763,7 +4763,18 @@ pub(crate) fn dispatch_func_def<P: ProcessManager>(
     else {
         unreachable!()
     };
-    define_func(cx, name, params, return_type, *is_async, body, 0, 0)
+    define_func(
+        cx,
+        DefineFunc {
+            name,
+            params,
+            return_type,
+            is_async: *is_async,
+            body,
+            line: 0,
+            col: 0,
+        },
+    )
 }
 
 pub(crate) fn dispatch_import_file<P: ProcessManager>(
