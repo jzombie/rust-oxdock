@@ -317,37 +317,33 @@ pub struct BindTypeAliasesInput<'a> {
 }
 
 /// Project one unit's `TYPE` aliases into bound entries: each alias
-/// pairs its source coordinates with the built table tag. Covers
-/// every `TypeAlias` step like `collect_type_aliases` does
-/// (dead-guarded ones included, nested bodies excluded), so the
-/// bound set matches the table exactly; a guard-aware or
-/// scope-descending walk here would under- or over-cover the flat
-/// per-unit table instead. Duplicate names fail closed here rather
-/// than relying on collector ordering. Missing table entries fail
-/// closed.
+/// pairs its source coordinates with the built table tag. Consumes
+/// the single `type_alias_spellings` enumeration, so coverage matches
+/// `collect_type_aliases` by construction (dead-guarded included,
+/// nested excluded); a guard-aware or scope-descending walk here
+/// would under- or over-cover the flat per-unit table instead.
+/// Duplicate names fail closed here rather than relying on collector
+/// ordering. Missing table entries fail closed.
 pub fn bind_unit_type_aliases(
     input: &BindTypeAliasesInput<'_>,
 ) -> DiagnosticResult<Vec<BoundTypeAlias>> {
     let mut out = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
-    for step in input.steps {
-        let StepKind::TypeAlias { name, .. } = &step.kind else {
-            continue;
-        };
-        if !seen.insert(name.as_str()) {
-            return Err(super::diagnostics::alias_already_defined(name));
+    for spelling in super::typing::type_alias_spellings(input.steps) {
+        if !seen.insert(spelling.name) {
+            return Err(super::diagnostics::alias_already_defined(spelling.name));
         }
-        let Some(tag) = input.table.get(name).cloned() else {
+        let Some(tag) = input.table.get(spelling.name).cloned() else {
             return Err(super::diagnostics::eval_closure_missing_alias(
                 input.unit_key,
-                name,
+                spelling.name,
             ));
         };
         out.push(BoundTypeAlias {
-            name: name.clone(),
+            name: spelling.name.to_string(),
             tag,
-            line: step.line,
-            col: step.col,
+            line: spelling.line,
+            col: spelling.col,
         });
     }
     Ok(out)

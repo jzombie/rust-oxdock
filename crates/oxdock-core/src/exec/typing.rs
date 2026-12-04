@@ -1044,6 +1044,33 @@ fn finish_union(members: Vec<TypeTag>) -> DiagnosticResult<TypeTag> {
     Ok(TypeTag::union(unique))
 }
 
+/// One top-level `TYPE` alias spelling: name plus its raw target
+/// spelling and source coordinates. Single enumeration owner for
+/// every `TypeAlias` step scan: flat top-level only (dead-guarded
+/// included, nested bodies excluded), matching the flat per-unit
+/// table. Both `collect_type_aliases` and the bound projector
+/// consume this, so coverage can never drift between them.
+#[derive(Debug, Clone, Copy)]
+pub struct TypeAliasSpelling<'a> {
+    pub name: &'a str,
+    pub target: &'a str,
+    pub line: usize,
+    pub col: usize,
+}
+
+/// Enumerate top-level `TYPE` alias steps in order.
+pub fn type_alias_spellings(steps: &[Step]) -> impl Iterator<Item = TypeAliasSpelling<'_>> {
+    steps.iter().filter_map(|step| match &step.kind {
+        StepKind::TypeAlias { name, target } => Some(TypeAliasSpelling {
+            name: name.as_str(),
+            target: target.as_str(),
+            line: step.line,
+            col: step.col,
+        }),
+        _ => None,
+    })
+}
+
 /// Collect top-level `TYPE` alias definitions into the run's
 /// alias directory: name to canonical target spelling. Runs
 /// before the static pass so forward references resolve
@@ -1064,27 +1091,27 @@ pub fn collect_type_aliases(
         }
     }
     let mut aliases = HashMap::new();
-    for step in steps {
-        let StepKind::TypeAlias { name, target } = &step.kind else {
-            continue;
-        };
-        if aliases.contains_key(name) {
-            return Err(typing_diag::alias_already_defined(name));
+    for spelling in type_alias_spellings(steps) {
+        if aliases.contains_key(spelling.name) {
+            return Err(typing_diag::alias_already_defined(spelling.name));
         }
-        if TypeTag::builtin(name).is_some() {
-            return Err(typing_diag::alias_builtin_collision(name));
+        if TypeTag::builtin(spelling.name).is_some() {
+            return Err(typing_diag::alias_builtin_collision(spelling.name));
         }
         // Script aliases collide with STD host types only: module-owned
         // types need an import and never block a bare alias.
         if let Some(std_types) = type_env.host_modules.get(crate::STD_MODULE_NAME)
-            && std_types.types.contains_key(name)
+            && std_types.types.contains_key(spelling.name)
         {
-            return Err(typing_diag::alias_host_collision(name));
+            return Err(typing_diag::alias_host_collision(spelling.name));
         }
-        if func_names.contains(name) {
-            return Err(typing_diag::alias_func_collision(name));
+        if func_names.contains(spelling.name) {
+            return Err(typing_diag::alias_func_collision(spelling.name));
         }
-        aliases.insert(name.clone(), canonicalize_spelling(target));
+        aliases.insert(
+            spelling.name.to_string(),
+            canonicalize_spelling(spelling.target),
+        );
     }
     Ok(aliases)
 }
