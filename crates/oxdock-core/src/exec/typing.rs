@@ -1572,10 +1572,9 @@ pub fn build_unit_tables(
         bare_cache: HashMap::new(),
         stack: Vec::new(),
         hop_stack: Vec::new(),
-        // Single build only: the lazy `execute_call_entry` rebuild is
-        // deleted, so no prior registry state carries over. Harvests
-        // resolve on demand through `harvest_tag` below, never from a
-        // seeded cache.
+        // Single compile-once build with no carry-over from prior
+        // `TypeSnapshot` state. Harvests resolve on demand through
+        // `harvest_tag` below, never from a seeded cache.
         harvested: HashMap::new(),
         harvest_hops: HashMap::new(),
     };
