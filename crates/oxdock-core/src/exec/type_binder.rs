@@ -2946,6 +2946,7 @@ mod tests {
             step_idx: 1,
             is_unit_top: true,
             guard: None,
+            defining: None,
             directive: ImportDirective::HostTypes {
                 host: "TEST".to_string(),
                 alias: Some("HM".to_string()),
@@ -3719,6 +3720,7 @@ mod tests {
                 step_idx: 0,
                 is_unit_top: true,
                 guard: None,
+                defining: None,
                 directive: ImportDirective::HostModule {
                     host: "STD".to_string(),
                     span: oxdock_diagnostics::Span::default(),
@@ -3730,6 +3732,7 @@ mod tests {
                 step_idx: 1,
                 is_unit_top: true,
                 guard: None,
+                defining: None,
                 directive: ImportDirective::HostModule {
                     host: "MISSING".to_string(),
                     span: oxdock_diagnostics::Span::default(),
@@ -3768,6 +3771,7 @@ mod tests {
                 step_idx: 0,
                 is_unit_top: true,
                 guard: None,
+                defining: None,
                 directive: ImportDirective::HostModule {
                     host: "MOD_A".to_string(),
                     span: oxdock_diagnostics::Span::default(),
@@ -3779,6 +3783,7 @@ mod tests {
                 step_idx: 1,
                 is_unit_top: true,
                 guard: None,
+                defining: None,
                 directive: ImportDirective::HostModule {
                     host: "MOD_B".to_string(),
                     span: oxdock_diagnostics::Span::default(),
@@ -3790,6 +3795,7 @@ mod tests {
                 step_idx: 2,
                 is_unit_top: true,
                 guard: None,
+                defining: None,
                 directive: ImportDirective::HostTypes {
                     host: "MOD_A".to_string(),
                     alias: Some("T".to_string()),

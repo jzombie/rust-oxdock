@@ -317,6 +317,12 @@ pub struct SitedDirective {
     pub is_unit_top: bool,
     pub guard: Option<GuardExpr>,
     pub directive: ImportDirective,
+    /// Resolved defining file key for file imports (`FileFull` /
+    /// `FileHarvest`): `Some` when the path resolves to a closure
+    /// file, `None` for host directives or unresolvable paths (host
+    /// fallback). Computed once in `compile_closure` so runtime
+    /// alias projection never re-resolves paths.
+    pub defining: Option<String>,
 }
 
 pub fn lower_imports(
@@ -448,6 +454,7 @@ pub(crate) fn with_sites(
                 is_unit_top,
                 guard,
                 directive,
+                defining: None,
             },
         )
         .collect()
@@ -625,6 +632,43 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                 }),
             ),
         );
+    }
+    // Compile-once file-key resolution for alias projection: every
+    // `FileFull` / `FileHarvest` site records its defining file key
+    // now, so runtime never re-resolves paths. Host directives and
+    // unresolvable paths keep `None` (host fallback at read time).
+    {
+        let entry_parent = state.entry_file.as_ref().and_then(|entry| entry.parent());
+        let mut units: Vec<UnitId> = directives.keys().copied().collect();
+        units.sort_by_key(|unit| unit.0);
+        for unit in units {
+            let (dir, is_entry) = if unit == UnitId::ENTRY {
+                (base.clone(), true)
+            } else {
+                match files.get(unit.0 as usize - 1) {
+                    Some(file) => (file.dir.clone(), false),
+                    None => continue,
+                }
+            };
+            if let Some(list) = directives.get_mut(&unit) {
+                for sited in list.iter_mut() {
+                    let path = match &sited.directive {
+                        ImportDirective::FileFull { path, .. }
+                        | ImportDirective::FileHarvest { path, .. } => path.clone(),
+                        ImportDirective::HostModule { .. } | ImportDirective::HostTypes { .. } => {
+                            continue;
+                        }
+                    };
+                    sited.defining = super::import::resolve_static_top_level(
+                        entry_parent.as_ref(),
+                        &dir,
+                        &files,
+                        &path,
+                        is_entry,
+                    );
+                }
+            }
+        }
     }
     let host_mods = assign_host_mods(&directives);
     /// Single owner for `UnitId` retention keys: entry maps to the
@@ -829,6 +873,11 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
             retained
                 .type_aliases
                 .insert(retention_key(unit, &files)?, list.clone());
+        }
+        for file in &files {
+            retained
+                .file_exports
+                .insert(file.key.clone(), file.exports.types.clone());
         }
         // Sited bare harvest edges: one entry per `FileHarvest` or
         // `HostTypes` site per harvested name, resolved to the

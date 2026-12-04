@@ -749,8 +749,9 @@ impl TypeSnapshot {
     }
 
     /// Replace a unit's local alias definitions. Locals only:
-    /// harvested bare imports live in `ExecState::unit_top_harvests`,
-    /// never here, so a blind replace cannot erase harvests.
+    /// harvested bare imports project from retained edges plus
+    /// executed sites, never here, so a blind replace cannot erase
+    /// harvests.
     pub(super) fn set_raw_aliases_for_unit(&mut self, unit: &str, next: HashMap<String, String>) {
         self.raw_aliases.insert(unit.to_string(), next);
     }
@@ -1441,65 +1442,52 @@ impl<P: ProcessManager> ExecState<P> {
         self.type_env.alias_names_for_unit(unit)
     }
 
-    /// Single owner for visible harvest-entry lookup: live scope frames
-    /// (newest first, at/above the call floor), then unit-top harvests.
-    /// Every reader projects from the returned entry instead of
-    /// restating the walk, so frame order cannot drift between them.
+    /// Single owner for visible harvest-entry lookup: projected
+    /// retained edges filtered by executed sites (block-local shadows
+    /// unit-top, last wins). Every reader projects from the returned
+    /// entry instead of restating the walk, so frame order cannot
+    /// drift between them.
     pub(super) fn harvest_entry_for_unit(
         &self,
         unit: &str,
         name: &str,
-    ) -> Option<&super::state::HarvestEntry> {
-        let lookup = super::state::HarvestKey(name.to_string());
-        let live_floor = super::import::call_frame_targets_and_floor(self, unit).1;
-        for frame in self.scope_harvest_frames.iter().rev() {
-            if frame.unit == unit
-                && frame.depth >= live_floor
-                && let Some(entry) = frame.entries.get(&lookup)
-            {
-                return Some(entry);
-            }
-        }
-        self.unit_top_harvests
-            .get(unit)
-            .and_then(|m| m.get(&lookup))
+    ) -> Option<super::state::HarvestEntry> {
+        let executed = super::import::executed_import_sites_for_unit(self, unit);
+        self.closure
+            .harvest_bindings_for_executed(&self.type_env, unit, &executed)
+            .get(name)
+            .cloned()
     }
 
-    /// Visible live harvest bindings for `unit`: unit-top harvests
-    /// plus live scope frames (newest first, at/above the call
-    /// floor), first-wins. Pre-gated, so snapshot leaf resolution
-    /// serves shapes without re-checking visibility. Single owner
-    /// for the merge; snapshot queries project from here instead of
-    /// restating the frame walk.
+    /// Visible live harvest bindings for `unit`: retained edges
+    /// filtered by executed sites, plus qualified `ALIAS::TYPE` entries
+    /// for executed aliased file harvests. Pre-gated, so snapshot leaf
+    /// resolution serves shapes without re-checking visibility. Single
+    /// owner for the merge; snapshot queries project from here instead
+    /// of restating the frame walk.
     pub(crate) fn visible_harvest_entries_for_unit(
         &self,
         unit: &str,
     ) -> super::state::HarvestBindings {
-        let mut out: super::state::HarvestBindings = HashMap::new();
-        let live_floor = super::import::call_frame_targets_and_floor(self, unit).1;
-        for frame in self.scope_harvest_frames.iter().rev() {
-            if frame.unit != unit || frame.depth < live_floor {
-                continue;
-            }
-            for (key, entry) in &frame.entries {
-                out.entry(key.0.clone()).or_insert_with(|| entry.clone());
-            }
-        }
-        if let Some(top) = self.unit_top_harvests.get(unit) {
-            for (key, entry) in top {
-                out.entry(key.0.clone()).or_insert_with(|| entry.clone());
-            }
-        }
-        out
+        let executed = super::import::executed_import_sites_for_unit(self, unit);
+        self.closure
+            .harvest_bindings_for_executed(&self.type_env, unit, &executed)
     }
 
     pub fn alias_target_for_unit(&self, unit: &str, name: &str) -> Option<String> {
-        // Qualified `ALIAS::TYPE` reads resolve from the unit-top map
-        // directly (never listed in TYPES(), but introspectable where
-        // `LET` succeeds): check live scope frames first, then
-        // unit-top harvests, then locals.
-        if name.contains(MODULE_SEPARATOR) {
-            if let Some(entry) = self.harvest_entry_for_unit(unit, name) {
+        // Qualified `ALIAS::TYPE` reads resolve from the single
+        // retained-to-binding projection (executed `FileFull` exports
+        // and aliased `FileHarvest` subsets share one owner), so
+        // type-only harvests, subset gating, and multi-file disjoint
+        // aliases all agree with collision checks. Falls back to the
+        // unit's raw map for names the projection never lists.
+        if let Some((_alias, base)) = name.split_once(MODULE_SEPARATOR) {
+            if base.contains(MODULE_SEPARATOR) {
+                return None;
+            }
+            if let Some(entry) = self.harvest_entry_for_unit(unit, name)
+                && !entry.raw.0.is_empty()
+            {
                 return Some(entry.raw.0.clone());
             }
             return self.type_env.raw_alias_target_for_unit(unit, name);

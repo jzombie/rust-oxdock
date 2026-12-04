@@ -600,11 +600,13 @@ fn symlink_errors_report_underlying_cause() {
 #[test]
 fn scoped_bare_harvest_unwinds_on_pop() {
     // Runtime mirror of the static harvest frames: a bare harvest
-    // recorded inside a lexical scope is visible there (unit-top
-    // raws plus live scope frames), then unwound by the same
-    // `pop_scope` retain that reaps alias frames. Unit-top records
+    // recorded inside a lexical scope is visible there (retained
+    // edges filtered by executed sites), then unwound by the same
+    // `pop_scope` retain that reaps site frames. Unit-top records
     // persist across the pop.
-    use super::import::{HarvestImport, harvest_visible_for_unit, insert_imported_type_for_unit};
+    use super::closure::{ImportDirective, ImportSiteId, ImportSiteKey, SitedDirective, UnitId};
+    use super::import::{harvest_visible_for_unit, record_executed_import_site};
+    use super::state::{RetainedClosure, RetainedTypeHarvest, TypeHarvestOrigin};
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
     let unit = "entry";
@@ -612,35 +614,87 @@ fn scoped_bare_harvest_unwinds_on_pop() {
         !harvest_visible_for_unit(&state, unit).contains("BAR"),
         "starts invisible"
     );
+    // Compile-once retention: one unit-top edge (TOP) and one
+    // block-local edge (BAR), each with its own site.
+    let mut retained = RetainedClosure::default();
+    retained.directives.insert(
+        unit.to_string(),
+        vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::HostTypes {
+                    host: "STD".to_string(),
+                    alias: None,
+                    types: vec!["TOP".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+                defining: None,
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 1,
+                is_unit_top: false,
+                guard: None,
+                directive: ImportDirective::HostTypes {
+                    host: "STD".to_string(),
+                    alias: None,
+                    types: vec!["BAR".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+                defining: None,
+            },
+        ],
+    );
+    retained.type_harvests.insert(
+        unit.to_string(),
+        vec![
+            RetainedTypeHarvest {
+                site: ImportSiteId(0),
+                is_unit_top: true,
+                name: "TOP".to_string(),
+                origin: TypeHarvestOrigin::Host {
+                    host: "STD".to_string(),
+                },
+            },
+            RetainedTypeHarvest {
+                site: ImportSiteId(1),
+                is_unit_top: false,
+                name: "BAR".to_string(),
+                origin: TypeHarvestOrigin::Host {
+                    host: "STD".to_string(),
+                },
+            },
+        ],
+    );
+    state.closure = std::sync::Arc::new(retained);
     // Unit-top record persists.
-    insert_imported_type_for_unit(
+    record_executed_import_site(
         &mut state,
-        &HarvestImport {
-            importer_unit: unit,
-            name: "TOP",
-            target: "MAP<x: STRING>",
+        unit,
+        Some(ImportSiteKey::HostTypes {
+            host: "STD".to_string(),
             alias: None,
-            path: "lib.oxfile",
-            defining: None,
-            host: None,
-        },
+            types: vec!["TOP".to_string()],
+        }),
     )
-    .expect("unit-top harvest records");
+    .expect("unit-top site records");
     // Scoped record inside a pushed scope.
     state.push_scope();
-    insert_imported_type_for_unit(
+    record_executed_import_site(
         &mut state,
-        &HarvestImport {
-            importer_unit: unit,
-            name: "BAR",
-            target: "MAP<x: STRING>",
+        unit,
+        Some(ImportSiteKey::HostTypes {
+            host: "STD".to_string(),
             alias: None,
-            path: "lib.oxfile",
-            defining: None,
-            host: None,
-        },
+            types: vec!["BAR".to_string()],
+        }),
     )
-    .expect("scoped harvest records");
+    .expect("scoped site records");
     let visible = harvest_visible_for_unit(&state, unit);
     assert!(visible.contains("BAR"), "scoped harvest visible inside");
     assert!(visible.contains("TOP"), "unit-top harvest visible inside");
@@ -651,15 +705,6 @@ fn scoped_bare_harvest_unwinds_on_pop() {
         "scoped harvest unwinds with its block"
     );
     assert!(visible.contains("TOP"), "unit-top harvest survives the pop");
-    // The unit-top raw map never held the scoped name: only the
-    // frame did, so nothing leaks into later introspection.
-    assert!(
-        state
-            .type_env
-            .raw_alias_target_for_unit(unit, "BAR")
-            .is_none(),
-        "scoped harvest never touches unit-top raws"
-    );
 }
 
 #[test]
@@ -1050,16 +1095,12 @@ fn create_exec_state(fs: MockFs) -> ExecState<MockProcessManager> {
         functions: super::native::FunctionRegistry::with_builtins(),
         entry_file: None,
         import_stack: Vec::new(),
-        executed_alias_targets: std::collections::HashMap::new(),
         closure: std::sync::Arc::default(),
         executed_import_sites: std::collections::HashMap::new(),
-        call_alias_frames: Vec::new(),
-        scope_alias_frames: Vec::new(),
-        scope_harvest_frames: Vec::new(),
+        call_site_frames: Vec::new(),
         scope_site_frames: Vec::new(),
         init_scope_depths: Vec::new(),
         func_floors: Vec::new(),
-        unit_top_harvests: std::collections::HashMap::new(),
         modules: std::collections::HashMap::from([(
             super::import::ENTRY_UNIT.to_string(),
             super::state::ModuleRecord::entry_record(
@@ -12103,16 +12144,12 @@ fn workflow_inline_scripts_pass_static_gate() {
                 functions: super::native::FunctionRegistry::with_builtins(),
                 entry_file: None,
                 import_stack: Vec::new(),
-                executed_alias_targets: std::collections::HashMap::new(),
                 closure: std::sync::Arc::default(),
                 executed_import_sites: std::collections::HashMap::new(),
-                call_alias_frames: Vec::new(),
-                scope_alias_frames: Vec::new(),
-                scope_harvest_frames: Vec::new(),
+                call_site_frames: Vec::new(),
                 scope_site_frames: Vec::new(),
                 init_scope_depths: Vec::new(),
                 func_floors: Vec::new(),
-                unit_top_harvests: std::collections::HashMap::new(),
                 modules: std::collections::HashMap::from([(
                     super::import::ENTRY_UNIT.to_string(),
                     super::state::ModuleRecord::entry_record(
@@ -14922,5 +14959,100 @@ LET $bad: BOOL = $xs.0.nested.a"#,
     assert!(
         format!("{err:#}").contains("TypeMismatch"),
         "nested reordered records must stay precise: {err:#}"
+    );
+}
+
+#[test]
+fn zero_bare_harvest_qualified_collision_fails_closed() {
+    // Zero bare harvests: the qualified projection must still observe
+    // both imports, so a second `A::T` with a different shape fails
+    // at the second `IMPORT` even with no `A::T` use site. Routes
+    // through `run_steps_with_manager` (compile plus `bind_program`)
+    // so a projection bypass fails here.
+    for second in [
+        "IMPORT [\"b.oxfile\" AS A]",
+        "IMPORT [TYPE T FROM \"b.oxfile\" AS A]",
+    ] {
+        let fs = MockFs::new();
+        seed_lib(
+            &fs,
+            "a.oxfile",
+            indoc! {r#"
+                TYPE T = INT
+                EXPORT [TYPE T]
+            "#},
+        );
+        seed_lib(
+            &fs,
+            "b.oxfile",
+            indoc! {r#"
+                TYPE T = STRING
+                EXPORT [TYPE T]
+            "#},
+        );
+        // Both imports guard-gated (parser rejects an unguarded
+        // duplicate): with both flags set both sites execute and the
+        // second `A::T` collides despite zero bare harvests.
+        let steps = parse_entry(&format!(
+            "IMPORT [STD]\nENV USE_A = \"1\"\nENV USE_B = \"1\"\n[env:USE_A] IMPORT [\"a.oxfile\" AS A]\n[env:USE_B] {second}\n"
+        ));
+        let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("collides"),
+            "second import ({second}) must collide: {rendered}"
+        );
+    }
+}
+
+#[test]
+fn aliased_harvest_subset_introspection_gates_unharvested() {
+    // Type-only aliased harvest introspection serves the harvested
+    // subset only: `A::T1` resolves, `A::T2` stays absent even though
+    // the defining file exports both and no module record exists.
+    // Runs compile plus execution, then reads through the single
+    // retained projection owner.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxfile",
+        indoc! {r#"
+            TYPE T1 = STRING
+            TYPE T2 = INT
+            EXPORT [TYPE T1, TYPE T2]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        IMPORT [TYPE T1 FROM "a.oxfile" AS A]
+        LET $x: A::T1 = "hi"
+    "#});
+    let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    execute_steps(
+        &mut state,
+        &mut proc,
+        &steps,
+        CommandStdin::Null,
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("subset harvest executes");
+    assert!(
+        state
+            .alias_target_for_unit(super::import::ENTRY_UNIT, "A::T1")
+            .is_some(),
+        "harvested subset stays visible"
+    );
+    assert!(
+        state
+            .alias_target_for_unit(super::import::ENTRY_UNIT, "A::T2")
+            .is_none(),
+        "unharvested export stays invisible"
     );
 }

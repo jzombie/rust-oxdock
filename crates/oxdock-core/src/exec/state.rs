@@ -195,33 +195,21 @@ pub struct ExecState<P: ProcessManager> {
     /// params-only and never see module state). Reads and mutations
     /// consult the topmost `Some` store after lexical frames miss.
     pub(super) module_stack: Vec<Option<String>>,
-    /// Executed file-import alias targets per unit (#115): alias to
-    /// defining file keys for imports that actually ran, keyed by the
-    /// importing unit (`"entry"` for entry steps, the file key for
-    /// module bodies). Unit-top layer only: unit-top-level imports
-    /// land here (anything executed without a live lexical scope);
-    /// function-local imports land on the innermost
-    /// [`ExecState::call_alias_frames`] entry instead, and block
-    /// imports on the innermost [`ExecState::scope_alias_frames`]
-    /// entry, so neither leaks past its boundary. Mirrors the static
-    /// per-unit `outbound_alias_targets` for the runtime placeholder
-    /// gate, so file-backed `EXPAND` templates (invisible to static
-    /// checking) classify known aliases identically: host harvests
-    /// record an explicit host branch, and module bodies resolve
-    /// against their own file's imports, never the importer's.
-    pub(super) executed_alias_targets: HashMap<String, super::native::AliasTargets>,
     /// Executed unit-top import sites per unit: the `ImportSiteId`
     /// bits for imports that actually ran at unit top level.
     /// Function-local imports land on the innermost
-    /// [`ExecState::call_alias_frames`] entry instead, and block
+    /// [`ExecState::call_site_frames`] entry instead, and block
     /// imports on [`ExecState::scope_site_frames`], so neither leaks
-    /// past its boundary. Read by joining all three stores (mirroring
-    /// `unit_alias_targets`); written beside every alias record.
+    /// past its boundary. Alias targets and harvest bindings project
+    /// from these sites plus the retained directives, never from
+    /// stored maps.
     pub(super) executed_import_sites: HashMap<String, super::closure::ImportSiteSet>,
-    /// Live block-level executed import sites, innermost last:
-    /// parallel to [`ExecState::scope_alias_frames`] (same depth and
-    /// unit tagging, same `pop_scope` reaping and `fork` flattening)
-    /// but carrying only site bits for `ScopeGraph` filtering.
+    /// Live block-level executed import sites, innermost last: one
+    /// entry per live lexical scope that executed an `IMPORT`, tagged
+    /// with the scope-stack depth and importing unit. `pop_scope`
+    /// reaps deeper frames; `fork` flattens live frames into the
+    /// child's unit-top set. Single owner for block site tracking;
+    /// alias and harvest reads project from these bits.
     pub(super) scope_site_frames: Vec<ScopeSiteFrame>,
     /// Compile-once bound program per unit key (`"entry"` for the
     /// entry script, file keys for modules): directives for
@@ -233,58 +221,25 @@ pub struct ExecState<P: ProcessManager> {
     /// Immutable after `compile_closure`: shared via `Arc` so
     /// `fork()` clones cheaply.
     pub(super) closure: Arc<RetainedClosure>,
-    /// Block-scoped import frames, innermost last: one entry per
-    /// live lexical scope that executed an `IMPORT`, tagged with the
-    /// scope-stack depth at creation and the importing unit. Reads
-    /// merge every live frame for their unit (outer-to-inner) over
-    /// the unit-top map, so an `IMPORT` inside `IF`/`FOR`/`WHILE`/
-    /// `SWITCH`/`ISOLATED` resolves within its block and unwinds on
-    /// exit. `pop_scope` drops frames deeper than the surviving
-    /// stack; `fork` flattens live frames into the child's unit-top
-    /// map (the child manages its own scopes). Function bodies keep
-    /// using [`ExecState::call_alias_frames`], checked first.
-    pub(super) scope_alias_frames: Vec<ScopeAliasFrame>,
-    /// Block-scoped bare harvests, innermost last: the same scope
-    /// shape as [`ExecState::scope_alias_frames`] but carrying
-    /// harvested bare `TYPE` name-to-target spellings (no alias:
-    /// bare names need none). An `IMPORT [TYPE T FROM ...]` executed
-    /// inside a block records here instead of the unit-top raw map,
-    /// so the harvest unwinds with its block exactly like alias
-    /// imports do. `pop_scope` reaps entries deeper than the surviving
-    /// stack; `fork` flattens live spellings into the child's
-    /// unit-top raws.
-    /// Single owner for the harvest scope-frame shape; the record
-    /// routing lives with `record_executed_alias_full` so the two
-    /// can never disagree on scope versus unit-top.
-    pub(super) scope_harvest_frames: Vec<ScopeHarvestFrame>,
     /// Active function-call import frames: one entry per live
     /// [`call_func_value`](super::handlers::call_func_value) invocation,
-    /// holding that invocation's own local imports. The innermost frame
-    /// for the active unit shadows the unit-top map exactly like the
-    /// static per-function overlays shadow the unit imports; popping on
-    /// return (via an RAII guard) restores the caller's view. Each
-    /// frame records the scope-stack depth at call entry: imports
-    /// execute into the call frame only at that depth (the body's own
-    /// top level), while deeper block scopes record into
-    /// [`ExecState::scope_alias_frames`] so they unwind on block exit;
-    /// reads merge only scope frames deeper than the innermost live
-    /// call frame, so a caller block's imports never leak into a
-    /// same-unit callee.
-    pub(super) call_alias_frames: Vec<CallAliasFrame>,
+    /// holding that invocation's executed import sites. The innermost
+    /// frame for the active unit shadows unit-top sites exactly like
+    /// the static per-function overlays shadow the unit imports;
+    /// popping on return restores the caller's view. Each frame
+    /// records the scope-stack depth at call entry: imports execute
+    /// into the call frame only at that depth (the body's own top
+    /// level), while deeper block scopes record into
+    /// [`ExecState::scope_site_frames`] so they unwind on block exit.
+    pub(super) call_site_frames: Vec<CallSiteFrame>,
     /// Frame-2..N floor (#322): `functions.scopes` index at which the
     /// current module call (or init) body starts. Nested-frame lookup
     /// walks down to this floor and no further, so caller frames from
     /// other units are unreachable by construction. Pushed alongside
-    /// `call_alias_frames` (and init scopes) on every path. Entry
+    /// `call_site_frames` (and init scopes) on every path. Entry
     /// calls walk all live frames: with inits popped, every live
     /// frame is entry-owned by construction.
     pub(super) func_floors: Vec<usize>,
-    /// Executed unit-top bare harvests: importer unit to harvest key
-    /// to entry (raw spelling plus defining-namespace shape). Single
-    /// owner is the harvest record path; `fork` flattens live scope
-    /// entries here. Locals stay in `type_env.raw_aliases`, so the
-    /// two stores can never skew or pollute each other.
-    pub(super) unit_top_harvests: HashMap<String, HashMap<HarvestKey, HarvestEntry>>,
     /// Parse-time module table (#115): imported files parse with the same
     /// table as the entry script.
     pub(super) module_table: oxdock_parser::ModuleTable,
@@ -377,6 +332,12 @@ pub(super) struct RetainedClosure {
     /// site order. Runtime filters by executed sites, mirroring
     /// `func_harvests`, so skipped guards never resolve.
     pub(super) type_harvests: HashMap<String, Vec<RetainedTypeHarvest>>,
+    /// Per-file exported TYPE names (file key to names in source
+    /// order), retained so whole-file imports (`IMPORT ["f" AS A]`)
+    /// project qualified `A::T` harvest entries without filesystem or
+    /// module-table access. Single owner for the export list; bindings
+    /// and collision checks share it.
+    pub(super) file_exports: HashMap<String, Vec<String>>,
 }
 
 impl RetainedClosure {
@@ -580,6 +541,149 @@ impl RetainedClosure {
         }
     }
 
+    /// Snapshot-pure harvest bindings for one unit's executed sites:
+    /// every retained edge whose site executed contributes, with
+    /// block-local shadowing unit-top and last-wins within a level
+    /// (same rule as `find_executed_type_harvest`, applied per name).
+    /// Shapes resolve from the snapshot (defining unit tables or host
+    /// tables); raws come from the defining unit's raw aliases or the
+    /// qualified host spelling; `from_host` marks host origins. Single
+    /// owner for the retained-to-binding projection so resolution and
+    /// introspection share one map.
+    pub(super) fn harvest_bindings_for_executed(
+        &self,
+        snapshot: &TypeSnapshot,
+        unit: &str,
+        executed: &super::closure::ImportSiteSet,
+    ) -> HarvestBindings {
+        let mut out = HarvestBindings::new();
+        if let Some(edges) = self.type_harvests.get(unit) {
+            let mut best: HashMap<String, &RetainedTypeHarvest> = HashMap::new();
+            for edge in edges {
+                if !executed.contains(&edge.site) {
+                    continue;
+                }
+                match best.get(&edge.name) {
+                    None => {
+                        best.insert(edge.name.clone(), edge);
+                    }
+                    Some(current) => {
+                        if !edge.is_unit_top || current.is_unit_top {
+                            best.insert(edge.name.clone(), edge);
+                        }
+                    }
+                }
+            }
+            for (name, edge) in best {
+                let (raw, shape, from_host) = match &edge.origin {
+                    TypeHarvestOrigin::File { file } => {
+                        let raw = snapshot
+                            .raw_aliases
+                            .get(file)
+                            .and_then(|m| m.get(&name))
+                            .cloned()
+                            .unwrap_or_default();
+                        let shape = snapshot
+                            .type_registry
+                            .units
+                            .get(file)
+                            .and_then(|m| m.get(&name))
+                            .cloned();
+                        (raw, shape, false)
+                    }
+                    TypeHarvestOrigin::Host { host } => {
+                        let raw = oxdock_parser::qualify(host, &name);
+                        let shape = snapshot.host_owned_tag_free(host, &name);
+                        (raw, shape, true)
+                    }
+                };
+                out.insert(
+                    name,
+                    HarvestEntry {
+                        raw: RawTarget(raw),
+                        shape,
+                        from_host,
+                    },
+                );
+            }
+        }
+        // Qualified `ALIAS::TYPE` entries for aliased file harvests and
+        // whole-file imports: kept for collision and visibility parity
+        // (old maps held them). Introspection reads qualified through
+        // alias targets plus raw aliases instead, so these entries never
+        // serve reads directly. Host-aliased harvests stay absent,
+        // matching the old paths that never persisted them.
+        if let Some(directives) = self.directives.get(unit) {
+            let mut qualified_best: HashMap<String, (bool, String, Option<TypeTag>)> =
+                HashMap::new();
+            for sited in directives {
+                if !executed.contains(&sited.site) {
+                    continue;
+                }
+                let (alias, types, defining): (&String, &[String], Option<String>) =
+                    match &sited.directive {
+                        super::closure::ImportDirective::FileHarvest {
+                            alias: Some(alias),
+                            types,
+                            ..
+                        } => (alias, types.as_slice(), sited.defining.clone()),
+                        super::closure::ImportDirective::FileFull { alias, .. } => {
+                            let Some(defining) = sited.defining.clone() else {
+                                continue;
+                            };
+                            let Some(exported) = self.file_exports.get(&defining) else {
+                                continue;
+                            };
+                            (alias, exported.as_slice(), Some(defining))
+                        }
+                        _ => continue,
+                    };
+                let Some(defining) = defining else {
+                    continue;
+                };
+                for ty in types {
+                    if TypeTag::builtin(ty).is_some() {
+                        continue;
+                    }
+                    let key = oxdock_parser::qualify(alias, ty);
+                    let raw = snapshot
+                        .raw_aliases
+                        .get(&defining)
+                        .and_then(|m| m.get(ty))
+                        .cloned()
+                        .unwrap_or_default();
+                    let shape = snapshot
+                        .type_registry
+                        .units
+                        .get(&defining)
+                        .and_then(|m| m.get(ty))
+                        .cloned();
+                    match qualified_best.get(&key) {
+                        None => {
+                            qualified_best.insert(key, (sited.is_unit_top, raw, shape));
+                        }
+                        Some((current_top, _, _)) => {
+                            if !sited.is_unit_top || *current_top {
+                                qualified_best.insert(key, (sited.is_unit_top, raw, shape));
+                            }
+                        }
+                    }
+                }
+            }
+            for (key, (_, raw, shape)) in qualified_best {
+                out.insert(
+                    key,
+                    HarvestEntry {
+                        raw: RawTarget(raw),
+                        shape,
+                        from_host: false,
+                    },
+                );
+            }
+        }
+        out
+    }
+
     /// Verified unit-top `TYPE` alias tag in one lookup: combines
     /// the unit-top cache gate with the retained alias scan.
     /// Returns `None` on any miss; callers fall back to spelling
@@ -603,37 +707,18 @@ pub(super) struct ScopeSnapshot {
     pub(super) envs: Arc<HashMap<String, String>>,
 }
 
-/// One live block's imports: the scope-stack depth at creation plus
-/// the importing unit's alias targets. Single owner for the
-/// scope-frame shape; `record_executed_alias` writes it,
-/// `unit_alias_frames` merges it, `pop_scope` reaps it.
-#[derive(Clone, Default)]
-pub(super) struct ScopeAliasFrame {
-    pub(super) depth: usize,
-    pub(super) unit: String,
-    pub(super) targets: super::native::AliasTargets,
-}
-
 /// One live block's executed imports: the scope-stack depth at
 /// creation plus the importing unit's executed `ImportSiteId` set.
-/// Parallel lifecycle to [`ScopeAliasFrame`] (written by the site
-/// record path, merged by site visibility, reaped by `pop_scope`,
-/// flattened into the child's unit-top set by `fork`), but carrying
-/// only site bits: introspection filters `ScopeGraph` directives
-/// through these, never alias maps.
+/// Written by the site record path, merged by site visibility,
+/// reaped by `pop_scope`, flattened into the child's unit-top set
+/// by `fork`. Introspection filters `ScopeGraph` directives through
+/// these, never alias maps.
 #[derive(Clone, Default)]
 pub(super) struct ScopeSiteFrame {
     pub(super) depth: usize,
     pub(super) unit: String,
     pub(super) sites: super::closure::ImportSiteSet,
 }
-
-/// Bare-harvest key: the importer-local name a harvested `TYPE`
-/// is visible under. Bare `NAME` for `IMPORT [TYPE T FROM ...]`,
-/// `ALIAS::NAME` for the `AS ALIAS` form. Never a raw target
-/// spelling: keys name the binding, targets name the source.
-#[derive(Clone, Debug, Hash, PartialEq, Eq, Default)]
-pub struct HarvestKey(pub(crate) String);
 
 /// Unresolved harvest target spelling: the canonical source text
 /// (`LIST<INNER>`, `MOD::T`) as collected from the defining file.
@@ -666,35 +751,21 @@ pub struct HarvestEntry {
     pub(crate) from_host: bool,
 }
 
-/// One live block's bare-harvest names: the scope-stack depth at
-/// creation plus the importing unit's harvested bare `TYPE`
-/// entries. Same lifecycle as [`ScopeAliasFrame`] (written by the
-/// harvest record path, merged by harvest visibility, reaped by
-/// `pop_scope`, flattened into the child's unit-top raws by
-/// `fork`), but keyed bare: harvests need no alias.
-#[derive(Clone, Default)]
-pub(super) struct ScopeHarvestFrame {
-    pub(super) depth: usize,
-    pub(super) unit: String,
-    pub(super) entries: HashMap<HarvestKey, HarvestEntry>,
-}
-
 /// One live function call's imports: the importing unit, the
 /// scope-stack depth at call entry (right after the call scope
-/// pushes), and the call's own local imports. The depth tells
-/// `record_executed_alias` apart the body's own top level (records
-/// here) from nested blocks (record into [`ScopeAliasFrame`]), and
-/// tells `unit_alias_targets` which scope frames belong to this
-/// invocation (deeper ones) versus caller context. A forked child
-/// restarts its scope stack at zero, so a cloned frame whose depth
-/// exceeds the child's stack is stale: the child still merges its
-/// targets (inherited visibility) but applies no depth floor from
-/// it. Single owner for the call-frame shape.
+/// pushes), and the call's executed import sites. The depth tells the
+/// site record path apart the body's own top level (records here)
+/// from nested blocks (record into [`ScopeSiteFrame`]), and tells
+/// site visibility which scope frames belong to this invocation
+/// (deeper ones) versus caller context. A forked child restarts its
+/// scope stack at zero, so a cloned frame whose depth exceeds the
+/// child's stack is stale: the child still merges its sites
+/// (inherited visibility) but applies no depth floor from it.
+/// Single owner for the call-frame shape.
 #[derive(Clone, Default)]
-pub(super) struct CallAliasFrame {
+pub(super) struct CallSiteFrame {
     pub(super) unit: String,
     pub(super) depth: usize,
-    pub(super) targets: super::native::AliasTargets,
     pub(super) sites: super::closure::ImportSiteSet,
 }
 
@@ -1331,40 +1402,23 @@ impl<P: ProcessManager> ExecState<P> {
     /// - A cloned filesystem handle (shared snapshot backing, independent root selection)
     /// - Cloned envs, cwd, cargo scratch name, var_scopes, const_scopes
     /// - Fresh bg_children, scope_stack (empty -- child manages its own)
-    /// - Block imports flattened into the cloned unit-top map (the live
-    ///   frames stay with the parent's scopes, so the child observes
-    ///   what the parent saw at spawn without inheriting unwindable frames)
     /// - Block import sites flattened into the cloned unit-top site set
-    ///   with the same callee floor as harvests, so hidden caller
-    ///   block-local imports never leak into async children (mirrors
-    ///   the harvest flatten below; alias targets flatten unfiltered
-    ///   as before)
+    ///   with the callee floor, so hidden caller block-local imports
+    ///   never leak into async children spawned inside callees.
     /// - Shared assert_windows, assert_windows_stderr, exact_stdout (Arc clones)
     /// - Cloned io configuration
     /// - Independent cancel_token, active_process (child manages its own)
     /// - Shared named_tasks and next_task_id (via Arc clone)
     #[allow(dead_code)]
     pub(super) fn fork(&self) -> Self {
-        let mut executed_alias_targets = self.executed_alias_targets.clone();
-        for frame in &self.scope_alias_frames {
-            for (alias, targets) in &frame.targets {
-                executed_alias_targets
-                    .entry(frame.unit.clone())
-                    .or_default()
-                    .entry(alias.clone())
-                    .or_default()
-                    .extend(targets.iter().cloned());
-            }
-        }
-        // Block import sites flatten with the harvest callee floor
-        // (not the unfiltered alias flatten above): only frames at or
-        // above the live call floor for their unit survive, so hidden
-        // caller block-local imports never leak into async children
-        // spawned inside callees.
+        // Block import sites flatten with the callee floor: only frames
+        // at or above the live call floor for their unit survive, so
+        // hidden caller block-local imports never leak into async
+        // children spawned inside callees.
         let mut executed_import_sites = self.executed_import_sites.clone();
         for frame in &self.scope_site_frames {
             let mut live_floor = 0;
-            for call in self.call_alias_frames.iter().rev() {
+            for call in self.call_site_frames.iter().rev() {
                 if call.unit == frame.unit && call.depth <= self.scope_stack.len() {
                     live_floor = call.depth;
                     break;
@@ -1376,28 +1430,6 @@ impl<P: ProcessManager> ExecState<P> {
             let set = executed_import_sites.entry(frame.unit.clone()).or_default();
             for site in frame.sites.iter() {
                 set.insert(site);
-            }
-        }
-        // Scoped harvests flatten per callee visibility: only frames
-        // at or above the live call floor for their unit survive,
-        // so hidden caller block-local harvests never leak into
-        // async children spawned inside callees.
-        let type_env = self.type_env.clone();
-        let mut unit_top_harvests = self.unit_top_harvests.clone();
-        for frame in &self.scope_harvest_frames {
-            let mut live_floor = 0;
-            for call in self.call_alias_frames.iter().rev() {
-                if call.unit == frame.unit && call.depth <= self.scope_stack.len() {
-                    live_floor = call.depth;
-                    break;
-                }
-            }
-            if frame.depth < live_floor {
-                continue;
-            }
-            let unit_map = unit_top_harvests.entry(frame.unit.clone()).or_default();
-            for (key, entry) in &frame.entries {
-                unit_map.entry(key.clone()).or_insert_with(|| entry.clone());
             }
         }
         Self {
@@ -1434,18 +1466,14 @@ impl<P: ProcessManager> ExecState<P> {
             import_stack: self.import_stack.clone(),
             modules: self.modules.clone(),
             module_stack: self.module_stack.clone(),
-            executed_alias_targets,
             executed_import_sites,
             closure: Arc::clone(&self.closure),
-            call_alias_frames: self.call_alias_frames.clone(),
-            scope_alias_frames: Vec::new(),
+            call_site_frames: self.call_site_frames.clone(),
             scope_site_frames: Vec::new(),
-            scope_harvest_frames: Vec::new(),
             init_scope_depths: Vec::new(),
             func_floors: self.func_floors.clone(),
-            unit_top_harvests,
             module_table: self.module_table.clone(),
-            type_env,
+            type_env: self.type_env.clone(),
             module_states: self.module_states.clone(),
             call_depth: self.call_depth,
             init_inherit_stack: self.init_inherit_stack.clone(),
@@ -1578,7 +1606,7 @@ impl<P: ProcessManager> ExecState<P> {
     }
 
     /// Exit a lexical scope, restoring everything `push_scope` saved
-    /// plus dropping block import frames deeper than the surviving
+    /// plus dropping block import site frames deeper than the surviving
     /// stack, so block imports unwind with their block.
     pub(super) fn pop_scope(&mut self) -> DiagnosticResult<()> {
         let snapshot = self
@@ -1591,10 +1619,7 @@ impl<P: ProcessManager> ExecState<P> {
         self.functions.pop_scope();
         self.pop_var_scope();
         let depth = self.scope_stack.len();
-        self.scope_alias_frames.retain(|frame| frame.depth <= depth);
         self.scope_site_frames.retain(|frame| frame.depth <= depth);
-        self.scope_harvest_frames
-            .retain(|frame| frame.depth <= depth);
         Ok(())
     }
     pub(super) fn declare_var(

@@ -35,7 +35,7 @@ use super::diagnostics as diag;
 use super::fs_ops::copy_entry;
 use super::io::{StreamHandle, TaskTee, TeeStream, write_stderr, write_stdout};
 use super::native::FuncBody;
-use super::state::{CallAliasFrame, ExecState, MAX_CALL_DEPTH, RawFuncDef, TaskPhase};
+use super::state::{CallSiteFrame, ExecState, MAX_CALL_DEPTH, RawFuncDef, TaskPhase};
 use super::steps::{Flow, StepCtx, TtyRequest};
 use oxdock_pipe::{KeeperGuard, PipeHandle, PipeInner, SharedOutput};
 
@@ -3067,10 +3067,9 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                 // pattern with no unsafe.
                 let unit_key = super::import::unit_key(def.module.as_deref()).to_string();
                 let call_depth = cx.state.scope_stack.len();
-                cx.state.call_alias_frames.push(CallAliasFrame {
+                cx.state.call_site_frames.push(CallSiteFrame {
                     unit: unit_key,
                     depth: call_depth,
-                    targets: HashMap::new(),
                     sites: super::closure::ImportSiteSet::new(),
                 });
                 // Frame floor for the nested walk (#322): scope frames
@@ -3102,7 +3101,7 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                 // `pop_scope` below. (Panics propagate without popping,
                 // exactly like the scope stack: no `catch_unwind`
                 // anywhere unwraps them.)
-                let _ = cx.state.call_alias_frames.pop();
+                let _ = cx.state.call_site_frames.pop();
                 let _ = cx.state.func_floors.pop();
                 let flow = flow?;
                 match flow {
