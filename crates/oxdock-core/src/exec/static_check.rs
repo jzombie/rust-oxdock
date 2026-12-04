@@ -969,45 +969,55 @@ fn merge_host_harvest<P: ProcessManager>(
 /// Bare-harvest edges (#322): (importing unit, base) to defining
 /// file, walked per importing file (entry keyed `"entry"`). Path
 /// resolution reuses the shared static top-level resolver, so
-/// defining keys match the runtime harvest map exactly. Host-module
-/// paths are skipped: host funcs resolve through the host map.
-/// Nested bodies included: validation is conservative, like
-/// expansion; unexecuted conditional harvests fail loud at runtime.
+/// defining keys match the runtime harvest map exactly. Host paths
+/// are skipped: host funcs resolve through the host map.
+/// Single classification owner: fold markers once with
+/// `lower_blocks`, then enumerate every `IMPORT` site through the
+/// conservative walk (`ImportDirective::lower` decides
+/// file-vs-host-vs-bare). Nested and dead-guard bodies included:
+/// validation is conservative, like expansion; unexecuted
+/// conditional harvests fail loud at runtime.
 fn collect_func_harvest_edges<P: ProcessManager>(
     exec: &ExecState<P>,
-    files: &[super::import::ClosureFile],
-    dir: &GuardedPath,
+    files: &[ClosureFile],
     steps: &[Step],
+    ctx: ImporterCtx<'_>,
     unit: &str,
-    is_entry: bool,
     out: &mut HashMap<(String, String), String>,
 ) -> DiagnosticResult<()> {
-    for step in steps {
-        if let StepKind::ImportFuncs {
+    let lowered = super::closure::lower_blocks(steps);
+    let sites = super::closure::lower_imports_conservative(&lowered, &exec.module_table, |path| {
+        super::import::resolve_static_top_level(
+            ctx.entry_parent,
+            ctx.dir,
+            files,
+            path,
+            ctx.is_entry,
+        )
+        .is_some()
+    });
+    for (directive, ..) in sites {
+        if let super::closure::ImportDirective::FileHarvest {
             path,
             alias: None,
-            func_names,
+            funcs,
             ..
-        } = &step.kind
-            && !func_names.is_empty()
-            && !exec.module_table.modules.contains_key(path)
+        } = directive
+            && !funcs.is_empty()
+            && !exec.module_table.modules.contains_key(&path)
         {
-            let entry_parent = exec.entry_file.as_ref().and_then(|entry| entry.parent());
             let Some(key) = super::import::resolve_static_top_level(
-                entry_parent.as_ref(),
-                dir,
+                ctx.entry_parent,
+                ctx.dir,
                 files,
-                path,
-                is_entry,
+                &path,
+                ctx.is_entry,
             ) else {
-                return Err(check_diag::import_not_in_closure(path));
+                return Err(check_diag::import_not_in_closure(&path));
             };
-            for name in func_names {
-                out.insert((unit.to_string(), name.clone()), key.clone());
+            for name in funcs {
+                out.insert((unit.to_string(), name), key.clone());
             }
-        }
-        for body in super::import::child_bodies(&step.kind) {
-            collect_func_harvest_edges(exec, files, dir, body, unit, is_entry, out)?;
         }
     }
     Ok(())
@@ -1504,20 +1514,26 @@ pub fn validate_script_closure<P: ProcessManager>(
         collect_func_harvest_edges(
             exec,
             files,
-            &entry_base,
             entry,
+            ImporterCtx {
+                dir: &entry_base,
+                is_entry: true,
+                entry_parent: entry_parent.as_ref(),
+            },
             super::import::ENTRY_UNIT,
-            true,
             &mut harvested,
         )?;
         for file in files {
             collect_func_harvest_edges(
                 exec,
                 files,
-                &file.dir,
                 &file.steps,
+                ImporterCtx {
+                    dir: &file.dir,
+                    is_entry: false,
+                    entry_parent: None,
+                },
                 &file.key,
-                false,
                 &mut harvested,
             )?;
         }

@@ -11352,6 +11352,83 @@ fn nested_dead_guarded_broken_host_harvest_still_fails_validation() {
 }
 
 #[test]
+fn nested_dead_guarded_broken_func_harvest_still_fails_validation() {
+    // `collect_func_harvest_edges` validates conservatively: a broken
+    // func harvest nested in a harvested file's conditional body still
+    // fails the static gate. Expansion walks harvested files
+    // `TopOnly`, so it never sees that body, and the dead guard
+    // never fires: the conservative walk is the only check.
+    // Production path via `validate_closure_for_run`; swapping the
+    // walk for the pruned one lets this pass.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxdock",
+        indoc! {r#"
+                FUNC H(): STRING {
+                    RETURN "h"
+                }
+                EXPORT H
+                IF true {
+                    [os:macos, os:windows] IMPORT [NOPE FROM "missing.oxdock"]
+                }
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [H FROM "a.oxdock"]
+        LET $v: STRING = H()
+    "#});
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("nested dead-guarded broken func harvest must fail validation");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_IMPORT_NOT_IN_CLOSURE);
+}
+
+#[test]
+fn host_func_harvest_skips_bare_edges() {
+    // `FileHarvest` carries both file and host func harvests: there is
+    // no `HostFuncs` variant, so host paths are filtered via
+    // `module_table.modules.contains_key`. A host func harvest nested
+    // in a harvested file's conditional body is invisible to expansion
+    // (harvested bodies walk `TopOnly`) but visible to the
+    // conservative edge walk: without the host filter it would fail
+    // with `not_in_closure`, but host funcs resolve through the host
+    // map, so no bare edge is recorded. Production path via
+    // `validate_closure_for_run`.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxdock",
+        indoc! {r#"
+                FUNC H(): STRING {
+                    RETURN "h"
+                }
+                EXPORT H
+                IF true {
+                    IMPORT [FOO FROM "HOST_X"]
+                }
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [H FROM "a.oxdock"]
+        LET $v: STRING = H()
+    "#});
+    let mut state = create_exec_state(fs);
+    state
+        .module_table
+        .modules
+        .insert("HOST_X".to_string(), None);
+    state.push_var_scope();
+    let outcome = super::validate_closure_for_run(&mut state, &steps);
+    assert!(
+        outcome.is_ok(),
+        "host func harvest must skip bare edges, got: {:#?}",
+        outcome.err()
+    );
+}
+
+#[test]
 fn block_nested_import_does_not_seed_unit_table() {
     // `unit_imports` seeds from unit-top sites only: conditional-body
     // imports lower to non-unit-top sites, so only the top-level
