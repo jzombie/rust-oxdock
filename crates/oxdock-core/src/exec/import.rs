@@ -227,7 +227,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
             let site_key = super::closure::ImportSiteKey::HostModule {
                 host: path.to_string(),
             };
-            record_executed_alias_full(cx.state, Some(site_key))?;
+            record_active_import_site(cx.state, Some(site_key))?;
         }
         return Ok(());
     }
@@ -264,7 +264,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                     alias: Some(alias.to_string()),
                     types: type_names.to_vec(),
                 };
-                record_executed_alias_full(cx.state, Some(site_key))?;
+                record_active_import_site(cx.state, Some(site_key))?;
             } else {
                 // Bare harvests open exactly the named bare types in
                 // execution order, mirroring file harvests. Builtins
@@ -1075,7 +1075,7 @@ pub(crate) fn import_file<P: ProcessManager>(
         path: path.to_string(),
         alias: alias.to_string(),
     };
-    record_executed_alias_full(cx.state, Some(site_key))?;
+    record_active_import_site(cx.state, Some(site_key))?;
     // Initialized modules skip execution: every alias shares the
     // first init's state and `RETURN`. Nothing pushed below, so the
     // outer unwinds stay balanced.
@@ -2250,7 +2250,7 @@ pub(crate) fn resolve_const_ref<P: ProcessManager>(
 /// unconditionally once taken, so they record no guard.
 /// `site_key` carries the structural import key for executed-site
 /// tracking (`None` only where no directive exists).
-pub(crate) fn record_executed_alias_full<P: ProcessManager>(
+pub(crate) fn record_active_import_site<P: ProcessManager>(
     state: &mut ExecState<P>,
     site_key: Option<super::closure::ImportSiteKey>,
 ) -> DiagnosticResult<()> {
