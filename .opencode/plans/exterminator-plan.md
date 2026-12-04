@@ -404,6 +404,27 @@ union narrowing and missing-return detection across untaken arms.
    module_init_envs_share_arc_across_calls (production path via
    execute_steps with caller ENV shadowing plus Arc::ptr_eq on
    init envs and inherit-names across repeated callee_file_ctx reads).
+   Slice 12 landed: coercion kernel split. `CoercionOp` plus
+   `plan_coercion` live once in `typing.rs` (scalar pairs, identity
+   for exact, `ANY`, and zero-cost upcasts, `VerifyShape` for
+   bare-into-shaped narrowing, `VOID` refused on either side);
+   `apply_coercion` in `args.rs` runs the op with the same
+   value-dependent refusals and the same keyed diagnostics
+   (`coerce_type_mismatch`, `coerce_string_to_pipe`,
+   `coerce_pipe_to_string`, `coerce_check_failed`). `coerce_value` and `coerce_scalar` route
+   admission through the plan, and static `check_arg` replaces its
+   `coercible_pair` twin with the same plan, so both layers agree
+   by construction. Strictness preserved both ways: strings still
+   never parse into `INT`/`FLOAT`, floats never narrow into `INT`.
+   The static table gains the `INT` into `BOOL` pair the runtime
+   always admitted (`1`/`0` by value); the one test pinning the old
+   drift now refuses the `.a: INT` leaf into `DURATION` instead. Pins:
+   `planned_coercions_agree_with_runtime` (plan versus apply versus
+   `coerce_value`, keys via `KEY_DSL_COERCE_*` consts) and
+   `planned_coercions_run_end_to_end` (production path via
+   `run_steps_with_manager`, static refusal via
+   `KEY_DSL_CHECK_EXACT_MISMATCH`). Follow-up: thread `CoercionOp`
+   into `BoundBind` and call-arg slots.
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 

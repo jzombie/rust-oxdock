@@ -1714,6 +1714,61 @@ fn bool_converter_is_strict() {
 }
 
 #[test]
+fn planned_coercions_run_end_to_end() {
+    // Production path: scripts through `run_steps_with_manager`
+    // coerce by value exactly where the planned table admits, and
+    // fail with the same keyed diagnostics where it refuses.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $s: STRING = 7
+        LET $f: FLOAT = 7
+        LET $t: BOOL = "yes"
+        LET $flag: BOOL = 1
+        ASSERT_EQ $s "7"
+        ASSERT_EQ $f 7.0
+        ASSERT_EQ $t true
+        ASSERT_EQ $flag true
+    "#})
+    .expect("parses");
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("planned coercions run");
+    assert_eq!(bindings.get("s").and_then(|v| v.as_str()), Some("7"));
+    assert_eq!(bindings.get("f").and_then(|v| v.as_f64()), Some(7.0));
+    // Static refusal: strings never parse into int slots, so the
+    // binder fails closed before execution with the exact-mismatch
+    // key, never the runtime coercion key.
+    let steps = crate::parse_script(r#"LET $x: INT = "123""#).expect("parses");
+    let err = match run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("string into int must fail"),
+        Err(err) => err,
+    };
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_EXACT_MISMATCH);
+    // Runtime refusal: the pair plans but the value decides, so a
+    // garbage bool spelling fails at execution with the coercion
+    // mismatch key.
+    let steps = crate::parse_script(r#"LET $b: BOOL = "maybe""#).expect("parses");
+    let err = match run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("garbage bool must fail"),
+        Err(err) => err,
+    };
+    assert_eq!(err.key(), diagnostics::KEY_DSL_COERCE_TYPE_MISMATCH);
+}
+
+#[test]
 fn script_optional_params_fill_zero_values() {
     // Omitted trailing `?` params fill before the body binds, so
     // plain `IF $flag` works on an omitted BOOL and MAP lookups
@@ -15437,9 +15492,12 @@ fn nested_reordered_records_deduplicate() {
     // type itself is exercised by
     // `structural_tags_equal_is_recursively_order_free` in
     // static_check::tests. This pins precise end-to-end projection.
+    // The refusal reads the deduplicated `.a: INT` leaf into a slot
+    // `INT` never coerces to: the projection stays precise and the
+    // failure stays strict. (`BOOL` would admit `1`/`0` by value.)
     let steps = parse_entry(
         r#"LET $xs: LIST<MAP<nested: MAP<a: INT, b: INT>>> = [{nested: {a: 1, b: 2}}, {nested: {b: 2, a: 1}}]
-LET $bad: BOOL = $xs.0.nested.a"#,
+LET $bad: DURATION = $xs.0.nested.a"#,
     );
     let fs = MockFs::new();
     let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());

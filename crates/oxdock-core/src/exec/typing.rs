@@ -148,6 +148,71 @@ pub(crate) fn tags_equal(a: &TypeTag, b: &TypeTag) -> bool {
     }
 }
 
+/// Explicit runtime value conversion. Single enum so the static
+/// admission table and the runtime executor cannot drift: every
+/// scalar pair the binder admits names the op applied at execution.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CoercionOp {
+    Identity,
+    VerifyShape,
+    StringToBool,
+    StringToDuration,
+    StringToPath,
+    IntToString,
+    IntToFloat,
+    IntToBool,
+    FloatToString,
+    BoolToString,
+    DurationToString,
+    PathToString,
+}
+
+/// Bundled inputs for [`plan_coercion`]: the flowing tag and the
+/// declared slot. One struct so call sites never restate the pair.
+pub(crate) struct CoercionPlanInput<'a> {
+    pub(crate) actual: &'a TypeTag,
+    pub(crate) expected: &'a TypeTag,
+}
+
+/// Single owner for scalar coercion admission. Returns the op when
+/// the pair converts by value, `None` otherwise. Covers exact
+/// identity, `ANY` target, the scalar pairs the runtime executor
+/// applies, and bare-into-shaped narrowing through `VerifyShape`.
+/// `VOID` never plans on either side: it carries no runtime value.
+/// Unions, handles, and same-constructor shapes stay with their
+/// owners; they report `None` here and their own checks admit them
+/// downstream.
+pub(crate) fn plan_coercion(input: &CoercionPlanInput<'_>) -> Option<CoercionOp> {
+    if matches!(input.actual, TypeTag::Void) || matches!(input.expected, TypeTag::Void) {
+        return None;
+    }
+    if matches!(input.expected, TypeTag::Any) {
+        return Some(CoercionOp::Identity);
+    }
+    if tags_equal(input.actual, input.expected) {
+        return Some(CoercionOp::Identity);
+    }
+    match (input.actual, input.expected) {
+        (TypeTag::String, TypeTag::Bool) => Some(CoercionOp::StringToBool),
+        (TypeTag::String, TypeTag::Duration) => Some(CoercionOp::StringToDuration),
+        (TypeTag::String, TypeTag::Path) => Some(CoercionOp::StringToPath),
+        (TypeTag::Int, TypeTag::String) => Some(CoercionOp::IntToString),
+        (TypeTag::Int, TypeTag::Float) => Some(CoercionOp::IntToFloat),
+        (TypeTag::Int, TypeTag::Bool) => Some(CoercionOp::IntToBool),
+        (TypeTag::Float, TypeTag::String) => Some(CoercionOp::FloatToString),
+        (TypeTag::Bool, TypeTag::String) => Some(CoercionOp::BoolToString),
+        (TypeTag::Duration, TypeTag::String) => Some(CoercionOp::DurationToString),
+        (TypeTag::Path, TypeTag::String) => Some(CoercionOp::PathToString),
+        (TypeTag::ListOf(_), TypeTag::List)
+        | (TypeTag::Record(_), TypeTag::Map)
+        | (TypeTag::MapOf(_), TypeTag::Map) => Some(CoercionOp::Identity),
+        (TypeTag::List, TypeTag::ListOf(_)) | (TypeTag::Map, TypeTag::MapOf(_)) => {
+            Some(CoercionOp::VerifyShape)
+        }
+        _ => None,
+    }
+}
+
 /// Single owner for qualified-match collapse: 0 matches unknown, 1 shape
 /// returns it, distinct shapes ambiguous. Both frozen and clean resolvers
 /// run here so the bodies cannot drift.

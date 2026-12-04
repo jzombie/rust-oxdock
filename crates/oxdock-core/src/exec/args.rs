@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::diagnostics as args_diag;
 use super::state::ExecState;
 use super::steps::StepCtx;
+use super::typing::{CoercionOp, CoercionPlanInput, plan_coercion};
 
 /// Single mismatch constructor for the coercion path: names the
 /// expected tag structurally and the word the value holds. All
@@ -155,6 +156,85 @@ fn fill_record(expected: &TypeTag, value: &Value) -> Option<Value> {
     }
 }
 
+/// Bundled inputs for [`apply_coercion`]: the planned op, the
+/// runtime word, the declared slot, and the call-site context naming
+/// mismatch diagnostics. One struct so conversions never restate it.
+pub(crate) struct CoercionApplyInput<'a> {
+    pub(crate) operation: CoercionOp,
+    pub(crate) value: &'a Value,
+    pub(crate) expected: &'a TypeTag,
+    pub(crate) context: &'a str,
+}
+
+/// Single runtime executor for scalar coercions. Runs the op planned
+/// by [`plan_coercion`]: value-dependent refusals (unparseable bool,
+/// duration, non-0/1 int, mistyped narrowing elements) report the
+/// same diagnostics the direct arms did. `Identity` passes through;
+/// `VerifyShape` re-validates elements, so every op is self-contained.
+pub(crate) fn apply_coercion(input: &CoercionApplyInput<'_>) -> DiagnosticResult<Value> {
+    let mismatch = || args_diag::coerce_type_mismatch(input.context, input.expected, input.value);
+    match input.operation {
+        CoercionOp::Identity => Ok(input.value.clone()),
+        CoercionOp::VerifyShape => {
+            oxdock_parser::check_value(input.expected, input.value)
+                .map_err(|err| args_diag::coerce_check_failed(&err))?;
+            Ok(input.value.clone())
+        }
+        CoercionOp::StringToBool => match input.value.as_str() {
+            Some(s) => match parse_bool_str(s) {
+                Some(b) => Ok(Value::bool(b)),
+                None => Err(mismatch()),
+            },
+            None => Err(mismatch()),
+        },
+        CoercionOp::StringToDuration => match input.value.as_str() {
+            Some(s) => oxdock_parser::command::parse_duration(s.trim())
+                .map(Value::duration)
+                .map_err(|_| mismatch()),
+            None => Err(mismatch()),
+        },
+        CoercionOp::StringToPath => match input.value.as_str() {
+            Some(s) => {
+                // Narrow exception: materializing the PATH payload. Guard checks
+                // still run through oxdock-fs at use time.
+                #[allow(clippy::disallowed_types)]
+                let path = std::path::PathBuf::from(s.trim());
+                Ok(Value::path(path))
+            }
+            None => Err(mismatch()),
+        },
+        CoercionOp::IntToString => match input.value.as_i64() {
+            Some(n) => Ok(Value::string(n.to_string())),
+            None => Err(mismatch()),
+        },
+        CoercionOp::IntToFloat => match input.value.as_i64() {
+            Some(n) => Ok(Value::float(n as f64)),
+            None => Err(mismatch()),
+        },
+        CoercionOp::IntToBool => match input.value.as_i64() {
+            Some(1) => Ok(Value::bool(true)),
+            Some(0) => Ok(Value::bool(false)),
+            _ => Err(mismatch()),
+        },
+        CoercionOp::FloatToString => match input.value.as_f64() {
+            Some(f) => Ok(Value::string(f.to_string())),
+            None => Err(mismatch()),
+        },
+        CoercionOp::BoolToString => match input.value.as_bool() {
+            Some(b) => Ok(Value::string(b.to_string())),
+            None => Err(mismatch()),
+        },
+        CoercionOp::DurationToString => match input.value.as_duration() {
+            Some(d) => Ok(Value::string(oxdock_parser::command::format_duration(&d))),
+            None => Err(mismatch()),
+        },
+        CoercionOp::PathToString => match input.value.as_path() {
+            Some(p) => Ok(Value::string(p.to_string_lossy().to_string())),
+            None => Err(mismatch()),
+        },
+    }
+}
+
 /// Coerce a runtime [`Value`] word into a declared type name. Single
 /// coercion point. Type references are plain names resolved against the
 /// run's name directory here (not at parse time, where host descriptors
@@ -204,113 +284,47 @@ pub(crate) fn coerce_value(value: Value, expected: &TypeTag) -> DiagnosticResult
     // Values of other shapes never cross-coerce; the mismatch below
     // reports both names through the tag.
     if let Some(s) = value.as_str() {
-        return match expected {
-            // Strict integer slots: strings never parse here. The
-            // explicit `INT()` converter owns string parsing, so a
-            // string at an `INT` position fails naming both instead
-            // of silently re-parsing at every consumer.
-            TypeTag::Bool => match parse_bool_str(s) {
-                Some(b) => Ok(Value::bool(b)),
-                None => Err(args_diag::coerce_type_mismatch(
+        if let TypeTag::Pipe = expected {
+            // Strict: plain strings never coerce to pipes, so a handle is
+            // always created explicitly via `LET $p: PIPE`. Anything else
+            // is a TypeMismatch.
+            return Err(args_diag::coerce_string_to_pipe(s));
+        }
+        // Admission runs through the single planned table so static
+        // and runtime agree by construction instead of one promising
+        // what the other rejects. `STRING` into `INT`/`FLOAT` stays
+        // rejected here: parsing belongs to the explicit converters.
+        let actual = TypeTag::String;
+        match plan_coercion(&CoercionPlanInput {
+            actual: &actual,
+            expected,
+        }) {
+            Some(operation) => {
+                return apply_coercion(&CoercionApplyInput {
+                    operation,
+                    value: &value,
+                    expected,
+                    context: "coercion",
+                });
+            }
+            None => {
+                return Err(args_diag::coerce_type_mismatch(
                     "coercion", expected, &value,
-                )),
-            },
-            TypeTag::Pipe => {
-                // Strict: plain strings never coerce to pipes, so a handle is
-                // always created explicitly via `LET $p: PIPE`. Anything else
-                // is a TypeMismatch.
-                Err(args_diag::coerce_string_to_pipe(s))
+                ));
             }
-            TypeTag::Duration => oxdock_parser::command::parse_duration(s.trim())
-                .map(Value::duration)
-                .map_err(|_| args_diag::coerce_type_mismatch("coercion", expected, &value)),
-            TypeTag::Path => {
-                // Narrow exception: materializing the PATH payload. Guard checks
-                // still run through oxdock-fs at use time.
-                #[allow(clippy::disallowed_types)]
-                let path = std::path::PathBuf::from(s.trim());
-                Ok(Value::path(path))
-            }
-            // Every other tag rejects strings here: values that
-            // already conform returned through `check_value` above,
-            // so this arm only sees genuine mismatches. Each tag is
-            // listed so a new word kind fails to compile until its
-            // string-coercion rule is explicit. `INT` and `FLOAT`
-            // stay in this list deliberately: string parsing belongs
-            // to the explicit converters, never to coercion.
-            TypeTag::String
-            | TypeTag::Int
-            | TypeTag::Float
-            | TypeTag::List
-            | TypeTag::Map
-            | TypeTag::Handle
-            | TypeTag::HandleOf(_)
-            | TypeTag::Void
-            | TypeTag::Semaphore
-            | TypeTag::Permit
-            | TypeTag::Any
-            | TypeTag::Custom(_)
-            | TypeTag::ListOf(_)
-            | TypeTag::Record(_)
-            | TypeTag::MapOf(_)
-            | TypeTag::Union(..) => Err(args_diag::coerce_type_mismatch(
-                "coercion", expected, &value,
-            )),
-        };
+        }
     }
     coerce_scalar(&value, expected)
 }
 
 /// Scalar cross-coercions between numeric, boolean, duration, path, and
-/// pipe-name words. Anything else is a `TypeMismatch`. Admissions are
-/// explicit `if`s; the fallthrough rejects closed, so a new tag is
-/// refused here until its coercion rule is written.
+/// pipe-name words. Anything else is a `TypeMismatch`. Admissions run
+/// through the planned table; the fallthrough rejects closed, so a
+/// new tag is refused here until its coercion rule is written.
 fn coerce_scalar(value: &Value, expected: &TypeTag) -> DiagnosticResult<Value> {
-    if let Some(n) = value.as_i64() {
-        if matches!(expected, TypeTag::String) {
-            return Ok(Value::string(n.to_string()));
-        }
-        if matches!(expected, TypeTag::Float) {
-            return Ok(Value::float(n as f64));
-        }
-        if matches!(expected, TypeTag::Bool) {
-            match n {
-                1 => return Ok(Value::bool(true)),
-                0 => return Ok(Value::bool(false)),
-                _ => {
-                    return Err(args_diag::coerce_type_mismatch("coercion", expected, value));
-                }
-            }
-        }
-        return Err(args_diag::coerce_type_mismatch("coercion", expected, value));
-    }
-    if let Some(f) = value.as_f64() {
-        if matches!(expected, TypeTag::String) {
-            return Ok(Value::string(f.to_string()));
-        }
-        // Strict: floats never narrow to integers here. Whole floats
-        // pass through the explicit `INT()` converter instead, so an
-        // `INT` slot names the mismatch rather than truncating.
-        return Err(args_diag::coerce_type_mismatch("coercion", expected, value));
-    }
-    if let Some(b) = value.as_bool() {
-        if matches!(expected, TypeTag::String) {
-            return Ok(Value::string(b.to_string()));
-        }
-        return Err(args_diag::coerce_type_mismatch("coercion", expected, value));
-    }
-    if let Some(d) = value.as_duration() {
-        if matches!(expected, TypeTag::String) {
-            return Ok(Value::string(oxdock_parser::command::format_duration(&d)));
-        }
-        return Err(args_diag::coerce_type_mismatch("coercion", expected, value));
-    }
-    if let Some(p) = value.as_path() {
-        if matches!(expected, TypeTag::String) {
-            return Ok(Value::string(p.to_string_lossy().to_string()));
-        }
-        return Err(args_diag::coerce_type_mismatch("coercion", expected, value));
-    }
+    // Strict: floats never narrow to integers here. Whole floats
+    // pass through the explicit `INT()` converter instead, so an
+    // `INT` slot names the mismatch rather than truncating.
     if value.as_pipe_handle().is_some() {
         // Pipes are refused in string slots: they carry streams between
         // steps, not text, and silently rendering a handle hides a bug.
@@ -320,7 +334,31 @@ fn coerce_scalar(value: &Value, expected: &TypeTag) -> DiagnosticResult<Value> {
         }
         return Err(args_diag::coerce_type_mismatch("coercion", expected, value));
     }
-    Err(args_diag::coerce_type_mismatch("coercion", expected, value))
+    let actual = if value.as_i64().is_some() {
+        TypeTag::Int
+    } else if value.as_f64().is_some() {
+        TypeTag::Float
+    } else if value.as_bool().is_some() {
+        TypeTag::Bool
+    } else if value.as_duration().is_some() {
+        TypeTag::Duration
+    } else if value.as_path().is_some() {
+        TypeTag::Path
+    } else {
+        return Err(args_diag::coerce_type_mismatch("coercion", expected, value));
+    };
+    match plan_coercion(&CoercionPlanInput {
+        actual: &actual,
+        expected,
+    }) {
+        Some(operation) => apply_coercion(&CoercionApplyInput {
+            operation,
+            value,
+            expected,
+            context: "coercion",
+        }),
+        None => Err(args_diag::coerce_type_mismatch("coercion", expected, value)),
+    }
 }
 
 /// Resolve an [`Arg`] using an [`ExecState`] directly (no [`StepCtx`] needed).
@@ -3175,6 +3213,207 @@ mod tests {
             format!("{err:#}").contains("expected INT|FLOAT"),
             "names the set: {err:#}"
         );
+    }
+
+    #[test]
+    fn planned_coercions_agree_with_runtime() {
+        use std::time::Duration;
+        struct PlannedCase {
+            actual: TypeTag,
+            expected: TypeTag,
+            operation: CoercionOp,
+            value: Value,
+        }
+        // String-to-path through production coercion: no direct
+        // path construction here, so the disallowed path type never
+        // appears in test code.
+        let path_value =
+            coerce_value(Value::string("x".to_string()), &TypeTag::Path).expect("string to path");
+        let cases = vec![
+            PlannedCase {
+                actual: TypeTag::String,
+                expected: TypeTag::Bool,
+                operation: CoercionOp::StringToBool,
+                value: Value::string("true".to_string()),
+            },
+            PlannedCase {
+                actual: TypeTag::String,
+                expected: TypeTag::Duration,
+                operation: CoercionOp::StringToDuration,
+                value: Value::string("10s".to_string()),
+            },
+            PlannedCase {
+                actual: TypeTag::String,
+                expected: TypeTag::Path,
+                operation: CoercionOp::StringToPath,
+                value: Value::string("x".to_string()),
+            },
+            PlannedCase {
+                actual: TypeTag::Int,
+                expected: TypeTag::String,
+                operation: CoercionOp::IntToString,
+                value: Value::int(7),
+            },
+            PlannedCase {
+                actual: TypeTag::Int,
+                expected: TypeTag::Float,
+                operation: CoercionOp::IntToFloat,
+                value: Value::int(7),
+            },
+            PlannedCase {
+                actual: TypeTag::Int,
+                expected: TypeTag::Bool,
+                operation: CoercionOp::IntToBool,
+                value: Value::int(1),
+            },
+            PlannedCase {
+                actual: TypeTag::Float,
+                expected: TypeTag::String,
+                operation: CoercionOp::FloatToString,
+                value: Value::float(2.5),
+            },
+            PlannedCase {
+                actual: TypeTag::Bool,
+                expected: TypeTag::String,
+                operation: CoercionOp::BoolToString,
+                value: Value::bool(true),
+            },
+            PlannedCase {
+                actual: TypeTag::Duration,
+                expected: TypeTag::String,
+                operation: CoercionOp::DurationToString,
+                value: Value::duration(Duration::from_secs(1)),
+            },
+            PlannedCase {
+                actual: TypeTag::Path,
+                expected: TypeTag::String,
+                operation: CoercionOp::PathToString,
+                value: path_value,
+            },
+        ];
+        for case in &cases {
+            let planned = plan_coercion(&CoercionPlanInput {
+                actual: &case.actual,
+                expected: &case.expected,
+            });
+            assert_eq!(planned, Some(case.operation), "plan must admit the pair");
+            let applied = apply_coercion(&CoercionApplyInput {
+                operation: case.operation,
+                value: &case.value,
+                expected: &case.expected,
+                context: "coercion",
+            })
+            .expect("planned op applies");
+            let coerced = coerce_value(case.value.clone(), &case.expected).expect("runtime agrees");
+            assert_eq!(applied, coerced, "apply must match coercion");
+        }
+        // Value-dependent refusals plan but fail at runtime with the
+        // same mismatch key as direct coercion.
+        for (value, expected) in [
+            (Value::string("maybe".to_string()), TypeTag::Bool),
+            (Value::string("junk".to_string()), TypeTag::Duration),
+            (Value::int(2), TypeTag::Bool),
+        ] {
+            let err = coerce_value(value, &expected).expect_err("must refuse");
+            assert_eq!(err.key(), args_diag::KEY_DSL_COERCE_TYPE_MISMATCH);
+        }
+        // Refused pairs plan nothing and fail with keyed diagnostics.
+        let actual = TypeTag::String;
+        assert!(
+            plan_coercion(&CoercionPlanInput {
+                actual: &actual,
+                expected: &TypeTag::Int,
+            })
+            .is_none()
+        );
+        let err =
+            coerce_value(Value::string("123".to_string()), &TypeTag::Int).expect_err("must refuse");
+        assert_eq!(err.key(), args_diag::KEY_DSL_COERCE_TYPE_MISMATCH);
+        let actual = TypeTag::Float;
+        assert!(
+            plan_coercion(&CoercionPlanInput {
+                actual: &actual,
+                expected: &TypeTag::Int,
+            })
+            .is_none()
+        );
+        let err = coerce_value(Value::float(2.5), &TypeTag::Int).expect_err("must refuse");
+        assert_eq!(err.key(), args_diag::KEY_DSL_COERCE_TYPE_MISMATCH);
+        let actual = TypeTag::String;
+        assert!(
+            plan_coercion(&CoercionPlanInput {
+                actual: &actual,
+                expected: &TypeTag::Pipe,
+            })
+            .is_none()
+        );
+        let err =
+            coerce_value(Value::string("x".to_string()), &TypeTag::Pipe).expect_err("must refuse");
+        assert_eq!(err.key(), args_diag::KEY_DSL_COERCE_STRING_TO_PIPE);
+        let actual = TypeTag::Pipe;
+        assert!(
+            plan_coercion(&CoercionPlanInput {
+                actual: &actual,
+                expected: &TypeTag::String,
+            })
+            .is_none()
+        );
+        let err = coerce_value(Value::pipe_fresh(), &TypeTag::String).expect_err("must refuse");
+        assert_eq!(err.key(), args_diag::KEY_DSL_COERCE_PIPE_TO_STRING);
+        // Narrowing plans shape verification: valid elements pass,
+        // mistyped elements fail with the shape-check key.
+        let list_of_int = TypeTag::ListOf(std::sync::Arc::new(TypeTag::Int));
+        let actual = TypeTag::List;
+        assert_eq!(
+            plan_coercion(&CoercionPlanInput {
+                actual: &actual,
+                expected: &list_of_int,
+            }),
+            Some(CoercionOp::VerifyShape)
+        );
+        let good = Value::list(vec![Value::int(1)]);
+        let applied = apply_coercion(&CoercionApplyInput {
+            operation: CoercionOp::VerifyShape,
+            value: &good,
+            expected: &list_of_int,
+            context: "coercion",
+        })
+        .expect("valid elements pass");
+        assert_eq!(applied, good);
+        let bad = Value::list(vec![Value::bool(true)]);
+        let err = apply_coercion(&CoercionApplyInput {
+            operation: CoercionOp::VerifyShape,
+            value: &bad,
+            expected: &list_of_int,
+            context: "coercion",
+        })
+        .expect_err("mistyped elements fail");
+        assert_eq!(err.key(), args_diag::KEY_DSL_COERCE_CHECK_FAILED);
+        let map_of_int = TypeTag::MapOf(std::sync::Arc::new(TypeTag::Int));
+        let actual = TypeTag::Map;
+        assert_eq!(
+            plan_coercion(&CoercionPlanInput {
+                actual: &actual,
+                expected: &map_of_int,
+            }),
+            Some(CoercionOp::VerifyShape)
+        );
+        // `VOID` carries no runtime value, so it never plans on
+        // either side, even against itself or `ANY`.
+        for (actual, expected) in [
+            (TypeTag::Void, TypeTag::Any),
+            (TypeTag::Void, TypeTag::Void),
+            (TypeTag::Int, TypeTag::Void),
+        ] {
+            assert!(
+                plan_coercion(&CoercionPlanInput {
+                    actual: &actual,
+                    expected: &expected,
+                })
+                .is_none(),
+                "void must never plan"
+            );
+        }
     }
 
     #[test]

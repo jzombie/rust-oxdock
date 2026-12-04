@@ -1868,31 +1868,6 @@ pub(super) fn tags_equal(left: &TypeTag, right: &TypeTag) -> bool {
     super::typing::tags_equal(left, right)
 }
 
-/// Scalar pairs the runtime coercion admits by value. Single table
-/// shared by `check_arg`: static and runtime agree by construction
-/// instead of one promising what the other rejects. Deliberately
-/// excludes `STRING` into `INT`/`FLOAT` and `FLOAT` into `INT`:
-/// those need the explicit converter at the call site.
-fn coercible_pair(actual: &TypeTag, expected: &TypeTag) -> bool {
-    matches!(
-        (actual, expected),
-        (TypeTag::String, TypeTag::Bool)
-            | (TypeTag::String, TypeTag::Duration)
-            | (TypeTag::String, TypeTag::Path)
-            | (TypeTag::Int, TypeTag::String)
-            | (TypeTag::Int, TypeTag::Float)
-            | (TypeTag::Float, TypeTag::String)
-            | (TypeTag::Bool, TypeTag::String)
-            | (TypeTag::Duration, TypeTag::String)
-            | (TypeTag::Path, TypeTag::String)
-            | (TypeTag::ListOf(_), TypeTag::List)
-            | (TypeTag::List, TypeTag::ListOf(_))
-            | (TypeTag::Record(_), TypeTag::Map)
-            | (TypeTag::MapOf(_), TypeTag::Map)
-            | (TypeTag::Map, TypeTag::MapOf(_))
-    )
-}
-
 /// Single mismatch constructor for exact shape checks: names both
 /// sides structurally. The three call sites below reported
 /// byte-identical text before; they share this now so a wording fix
@@ -6108,21 +6083,26 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             }
             return Err(exact_mismatch(ctx, expected, &actual));
         }
-        // Mirror coerce_value/coerce_scalar: allow pairs the runtime
-        // decides by value; reject pairs that always bail. `STRING`
-        // never coerces into `INT` or `FLOAT`, and `FLOAT` never
-        // narrows into `INT`: those need the explicit `INT()` or
-        // `FLOAT()` converter at the call site. Shaped values satisfy
-        // bare words (a record IS a map); bare words never satisfy
-        // fixed shapes, except the unknown list shape: an empty or
-        // heterogeneous literal infers bare `LIST`, which enters
-        // `LIST<...>` vacuously (mirroring the bare `MAP` into
-        // `MAP<...>` arm). Literals infer their own shapes, so
-        // dynamic values still gate through `LET` instead of slipping
-        // into shaped positions. Same-constructor shapes compare
-        // exactly below; the runtime walk re-validates every element,
-        // so a mixed literal still fails loudly at execution.
-        if coercible_pair(&actual, expected) {
+        // Planned coercions admit pairs the runtime decides by value;
+        // rejected pairs always bail. `STRING` never coerces into
+        // `INT` or `FLOAT`, and `FLOAT` never narrows into `INT`:
+        // those need the explicit `INT()` or `FLOAT()` converter at
+        // the call site. Shaped values satisfy bare words (a record
+        // IS a map); bare words never satisfy fixed shapes, except
+        // the unknown list shape: an empty or heterogeneous literal
+        // infers bare `LIST`, which enters `LIST<...>` vacuously
+        // (mirroring the bare `MAP` into `MAP<...>` arm). Literals
+        // infer their own shapes, so dynamic values still gate
+        // through `LET` instead of slipping into shaped positions.
+        // Same-constructor shapes compare exactly below; the runtime
+        // walk re-validates every element, so a mixed literal still
+        // fails loudly at execution.
+        if super::typing::plan_coercion(&super::typing::CoercionPlanInput {
+            actual: &actual,
+            expected,
+        })
+        .is_some()
+        {
             return Ok(());
         }
         // Handles delegate to the canonical relation so the gates
