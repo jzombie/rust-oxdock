@@ -11318,6 +11318,110 @@ fn dead_alias_call_fails_in_static_gate() {
 }
 
 #[test]
+fn block_nested_import_does_not_seed_unit_table() {
+    // `unit_imports` seeds from unit-top sites only: conditional-body
+    // imports lower to non-unit-top sites, so only the top-level
+    // import seeds the unit table. Production paths via
+    // `compile_closure` (directive flags) and `validate_script_closure`
+    // (alias targets): both share `lower_blocks` + `ImportDirective::lower`.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "h.oxdock",
+        indoc! {r#"
+                FUNC F($x: STRING): STRING {
+                    RETURN $x
+                }
+                EXPORT F
+            "#},
+    );
+    // Marker-scoped (bare-guard-block) imports lower to non-unit-top
+    // sites too, pinning `lower_blocks` marker folding alongside the
+    // `IF` child-body path. Production path via `compile_closure`:
+    // the graph carries all three directives with their unit-top flags.
+    seed_lib(
+        &fs,
+        "nested.oxdock",
+        indoc! {r#"
+                FUNC N($x: STRING): STRING {
+                    RETURN $x
+                }
+                EXPORT N
+            "#},
+    );
+    seed_lib(
+        &fs,
+        "marker.oxdock",
+        indoc! {r#"
+                FUNC M($x: STRING): STRING {
+                    RETURN $x
+                }
+                EXPORT M
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT ["h.oxdock" AS ALIAS]
+        ENV FOO = ""
+        IF true {
+            IMPORT ["nested.oxdock" AS NEST]
+        }
+        [env:FOO] {
+            IMPORT ["marker.oxdock" AS MARK]
+        }
+        LET $v: STRING = ALIAS::F("v")
+    "#});
+    let mut state = create_exec_state(fs.clone());
+    let graph = super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let entry_dirs = graph
+        .directives
+        .get(&super::closure::UnitId::ENTRY)
+        .expect("entry directives");
+    let top = entry_dirs
+        .iter()
+        .find(|s| matches!(&s.directive, super::closure::ImportDirective::FileFull { alias, .. } if alias == "ALIAS"))
+        .expect("top-level import directive");
+    let nested = entry_dirs
+        .iter()
+        .find(|s| matches!(&s.directive, super::closure::ImportDirective::FileFull { alias, .. } if alias == "NEST"))
+        .expect("nested import directive");
+    let marker = entry_dirs
+        .iter()
+        .find(|s| matches!(&s.directive, super::closure::ImportDirective::FileFull { alias, .. } if alias == "MARK"))
+        .expect("marker-scoped import directive");
+    assert!(top.is_unit_top, "top-level import must seed the unit table");
+    assert!(
+        !nested.is_unit_top,
+        "IF-nested import must stay out of the unit table"
+    );
+    assert!(
+        !marker.is_unit_top,
+        "marker-scoped import must stay out of the unit table"
+    );
+    let mut vstate = create_exec_state(fs);
+    let targets = super::static_check::validate_script_closure(&steps, &graph.files, &mut vstate)
+        .expect("closure validates")
+        .targets_all;
+    let entry_targets = targets
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry targets");
+    assert!(
+        entry_targets.contains_key("ALIAS"),
+        "top-level import must seed targets, got: {:?}",
+        entry_targets.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !entry_targets.contains_key("NEST"),
+        "nested import must not seed targets, got: {:?}",
+        entry_targets.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !entry_targets.contains_key("MARK"),
+        "marker-scoped import must not seed targets, got: {:?}",
+        entry_targets.keys().collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn template_disjoint_host_branch_does_not_suggest_let() {
     // `check_template_call` agrees with `resolve_call` on disjoint
     // aliases: with a host-harvest branch competing, `{{ LIB::FOO() }}`

@@ -2336,100 +2336,101 @@ fn unit_imports(
     targets: &mut super::native::AliasTargets,
     table: &oxdock_parser::ModuleTable,
 ) {
-    // Marker depth mirrors the runtime scope stack step for step:
-    // the walk pushes a frame per `scope_enter` and pops per
-    // `scope_exit`, so collection tracks the same nesting to decide
-    // what counts as top level. Bare guard blocks lower to flat
-    // steps carrying markers (no `StepKind` body to recurse into),
-    // and only depth zero is the unit top level.
-    let mut depth: usize = 0;
-    for step in steps {
-        depth = depth.saturating_add(step.scope_enter);
-        // Only depth zero counts, and only for live steps:
-        // marker-scoped and dead steps never seed the unit table,
-        // resolving from the walk frames instead (or nowhere).
-        let live_top_level =
-            depth == 0 && !matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead);
-        let import: Option<(String, String, Vec<String>)> =
-            if live_top_level && !matches!(step.kind, StepKind::FuncDef { .. }) {
-                match &step.kind {
-                    StepKind::ImportFile { path, alias } => {
-                        Some((path.clone(), alias.clone(), Vec::new()))
-                    }
-                    StepKind::ImportFuncs {
-                        path,
-                        alias: Some(alias),
-                        type_names,
-                        ..
-                    } => Some((path.clone(), alias.clone(), type_names.clone())),
-                    StepKind::ImportFuncs {
-                        path,
-                        alias: None,
-                        func_names,
-                        type_names,
-                    } if func_names.is_empty() && type_names.is_empty() => {
-                        // Bare module marker self-imports under its own name.
-                        // Bind directly to the host module without file
-                        // resolution: runtime and expansion bind `TEST` to
-                        // host `TEST` unconditionally, so a sibling file
-                        // named `TEST` must never hijack the marker here.
-                        // Opaque (unknown-host) markers record nothing:
-                        // they are no-ops for custom tables, never file
-                        // loads. Single owner (`bare_module_marker`) for
-                        // the shape; this branch only binds it.
-                        if !table.modules.contains_key(path) {
-                            None
-                        } else {
-                            let unit = targets.entry(path.clone()).or_default();
-                            unit.push(super::native::AliasTarget {
-                                file: None,
-                                host: Some(path.clone()),
-                                guard: step.guard.clone(),
-                                allowed: None,
-                            });
-                            None
-                        }
-                    }
-                    StepKind::ImportFuncs {
-                        path: _,
-                        alias: None,
-                        func_names,
-                        type_names,
-                    } if func_names.is_empty() && !type_names.is_empty() => None,
-                    _ => None,
-                }
-            } else {
-                None
-            };
-        depth = depth.saturating_sub(step.scope_exit);
-        let Some((path, alias, harvest_types)) = import else {
+    // Single classification owner: fold scope markers once with
+    // `lower_blocks`, then reuse `lower_imports` (`ImportDirective::lower`
+    // decides file-vs-host-vs-bare, dead guards prune identically).
+    // Only unit-top sites seed the table; block-nested and dead imports
+    // resolve from walk frames instead (or nowhere). Truncation callers
+    // lower the prefix slice itself, so no index mapping is needed.
+    let is_entry = entry_parent.is_some();
+    let lowered = super::closure::lower_blocks(steps);
+    let imported = super::closure::lower_imports(&lowered, table, |path| {
+        super::import::resolve_static_top_level(entry_parent, dir, files, path, is_entry).is_some()
+    });
+    for (directive, _, is_unit_top, guard) in imported {
+        if !is_unit_top {
             continue;
-        };
-        let unit = targets.entry(alias).or_default();
-        let is_entry = entry_parent.is_some();
-        // Host harvests have no closure file: record an explicit
-        // host branch so disjoint file+host aliases never collapse
-        // to `Canonical` (see `classify_alias_call`). The host name
-        // rides along so type binding filters to that host's own
-        // types (never every host module's).
-        let defining =
-            super::import::resolve_static_top_level(entry_parent, dir, files, &path, is_entry);
-        let host = if defining.is_none() {
-            Some(path.clone())
-        } else {
-            None
-        };
-        let allowed = if host.is_some() && !harvest_types.is_empty() {
-            Some(harvest_types)
-        } else {
-            None
-        };
-        unit.push(super::native::AliasTarget {
-            file: defining,
-            host,
-            guard: step.guard.clone(),
-            allowed,
-        });
+        }
+        match directive {
+            super::closure::ImportDirective::HostModule { host, .. } => {
+                // Opaque (unknown-host) markers are no-ops, never file loads.
+                if !table.modules.contains_key(&host) {
+                    continue;
+                }
+                let unit = targets.entry(host.clone()).or_default();
+                unit.push(super::native::AliasTarget {
+                    file: None,
+                    host: Some(host),
+                    guard,
+                    allowed: None,
+                });
+            }
+            super::closure::ImportDirective::FileFull { path, alias, .. } => {
+                let defining = super::import::resolve_static_top_level(
+                    entry_parent,
+                    dir,
+                    files,
+                    &path,
+                    is_entry,
+                );
+                let host = if defining.is_none() {
+                    Some(path.clone())
+                } else {
+                    None
+                };
+                let unit = targets.entry(alias).or_default();
+                unit.push(super::native::AliasTarget {
+                    file: defining,
+                    host,
+                    guard,
+                    allowed: None,
+                });
+            }
+            super::closure::ImportDirective::FileHarvest {
+                path, alias, types, ..
+            } => {
+                // Bare harvests (no alias) seed the harvest map, never the
+                // alias table.
+                let Some(alias) = alias else { continue };
+                let defining = super::import::resolve_static_top_level(
+                    entry_parent,
+                    dir,
+                    files,
+                    &path,
+                    is_entry,
+                );
+                let host = if defining.is_none() {
+                    Some(path.clone())
+                } else {
+                    None
+                };
+                let allowed = if host.is_some() && !types.is_empty() {
+                    Some(types)
+                } else {
+                    None
+                };
+                let unit = targets.entry(alias).or_default();
+                unit.push(super::native::AliasTarget {
+                    file: defining,
+                    host,
+                    guard,
+                    allowed,
+                });
+            }
+            super::closure::ImportDirective::HostTypes {
+                host, alias, types, ..
+            } => {
+                let Some(alias) = alias else { continue };
+                let allowed = if types.is_empty() { None } else { Some(types) };
+                let unit = targets.entry(alias).or_default();
+                unit.push(super::native::AliasTarget {
+                    file: None,
+                    host: Some(host),
+                    guard,
+                    allowed,
+                });
+            }
+        }
     }
 }
 
