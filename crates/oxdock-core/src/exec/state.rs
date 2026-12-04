@@ -443,9 +443,7 @@ impl RetainedClosure {
                     // Block-local shadows unit-top; last wins inside
                     // one level so duplicate executed harvests match
                     // the runtime last-wins order.
-                    if !edge.is_unit_top && current.is_unit_top
-                        || edge.is_unit_top == current.is_unit_top
-                    {
+                    if !edge.is_unit_top || current.is_unit_top {
                         best = Some(edge);
                     }
                 }
