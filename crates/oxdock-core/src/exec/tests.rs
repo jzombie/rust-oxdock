@@ -4463,6 +4463,121 @@ fn spill_buffer_drain_string_strict_round_trips_and_rejects_non_utf8() {
 /// must fail on a hang, never freeze the suite. `env` seeds `{{ env:... }}`
 /// lookups (fresh `ExecIo` is bypassed here, so entries go straight into
 /// the run state, which is uniquely owned at this point).
+#[test]
+fn aliased_file_imports_share_top_funcs_body_arc() {
+    // PR 3 slice 1: the step vector allocates once in
+    // `collect_top_funcs`; the canonical registry entry, repeated
+    // lookups, and forks all clone the `Arc`, never the steps. The
+    // script proves behavior is preserved; the pointer assertions
+    // prove the sharing (a deep clone would keep behavior identical
+    // while breaking every `ptr_eq` below).
+    let lib =
+        "IMPORT [STD]\nEXPORT [FUNC DOUBLE]\nFUNC DOUBLE($x: INT): INT {\n    RETURN $x * 2\n}\n";
+    let fs = MockFs::new();
+    // Phase 1: materialize the lib (closure compile resolves imports
+    // statically, so generated imports are unsupported: the file must
+    // exist before the importing closure compiles). `MockFs::clone`
+    // shares the underlying files, so phase 2 observes this write.
+    {
+        let write = Step {
+            guard: None,
+            kind: StepKind::Write {
+                path: oxdock_parser::Arg::String("lib.oxdock".to_string(), true),
+                contents: Some(oxdock_parser::Arg::String(lib.to_string(), true)),
+            },
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 0,
+            col: 0,
+        };
+        let steps = vec![write];
+        let mut state = create_exec_state(fs.clone());
+        super::closure::compile_closure(&mut state, &steps).expect("write compiles");
+        let mut proc = MockProcessManager::default();
+        execute_steps(
+            &mut state,
+            &mut proc,
+            &steps,
+            CommandStdin::Null,
+            false,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .expect("lib materializes");
+    }
+    // Phase 2: import the same file twice; the script proves behavior
+    // is preserved while the pointer assertions below prove sharing.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        IMPORT ["lib.oxdock" AS A1]
+        IMPORT ["lib.oxdock" AS A2]
+        LET $v: INT = A1::DOUBLE(21)
+        ASSERT_EQ $v 42
+        LET $w: INT = A2::DOUBLE(21)
+        ASSERT_EQ $w 42
+    "#})
+    .expect("entry parses");
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    execute_steps(
+        &mut state,
+        &mut proc,
+        &steps,
+        CommandStdin::Null,
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("aliased imports run");
+    let lib_key = state
+        .modules
+        .keys()
+        .find(|k| k.as_str() != super::import::ENTRY_UNIT)
+        .cloned()
+        .expect("lib module recorded");
+    let raw = state.modules[&lib_key]
+        .top_funcs
+        .get("DOUBLE")
+        .and_then(|defs| defs.first())
+        .expect("top funcs recorded");
+    let canonical = super::native::file_func_key(&lib_key, "DOUBLE");
+    let entry = state
+        .functions
+        .get(&canonical)
+        .expect("canonical registered");
+    let super::native::FuncBody::Script(def) = &entry.body else {
+        panic!("script body expected");
+    };
+    assert!(
+        Arc::ptr_eq(&raw.body, &def.body),
+        "canonical entry must share the top_funcs body Arc"
+    );
+    let again = state.functions.get(&canonical).expect("registered");
+    let super::native::FuncBody::Script(again_def) = &again.body else {
+        panic!("script body expected");
+    };
+    assert!(
+        def.ptr_eq(again_def),
+        "get() must share the FuncDefData Arc"
+    );
+    let forked = state.fork();
+    let fork_entry = forked.functions.get(&canonical).expect("registered");
+    let super::native::FuncBody::Script(fork_def) = &fork_entry.body else {
+        panic!("script body expected");
+    };
+    assert!(
+        def.ptr_eq(fork_def),
+        "fork() must share the FuncDefData Arc"
+    );
+}
+
 fn run_mock_steps(
     steps: &[Step],
     env: Vec<(String, String)>,

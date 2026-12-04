@@ -917,7 +917,10 @@ pub(super) struct RawFuncDef {
     pub(super) params: Vec<oxdock_parser::SpelledParam>,
     pub(super) return_spelling: String,
     pub(super) is_async: bool,
-    pub(super) body: Vec<Step>,
+    /// Shared body: allocated once in `collect_top_funcs`, then shared
+    /// by `Arc` into registry entries and call-time materialization
+    /// instead of cloning `Vec<Step>` per lookup.
+    pub(super) body: Arc<[Step]>,
     pub(super) guard: Option<GuardExpr>,
     pub(super) jail: Option<(WorkspaceSelection, GuardedPath)>,
     pub(super) line: usize,

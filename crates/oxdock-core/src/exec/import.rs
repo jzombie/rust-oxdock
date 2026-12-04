@@ -12,6 +12,7 @@
 //! (diamond-safe).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use super::diagnostics as import_diag;
 use oxdock_diagnostics::DiagnosticResult;
@@ -202,7 +203,7 @@ struct CollectedFuncDef {
     params: Vec<oxdock_parser::SpelledParam>,
     return_type: String,
     is_async: bool,
-    body: Vec<Step>,
+    body: Arc<[Step]>,
 }
 
 /// Execute `IMPORT [[F, G FROM "<path>" (AS <ALIAS>)?]]`: load the
@@ -382,22 +383,40 @@ pub(crate) fn import_funcs<P: ProcessManager>(
             // owner): unexported means private, undefined means no such
             // function. Both fail here, before anything registers.
             gate_harvested_name(ExportKind::Func, &steps, &exports, name, path)?;
-            let Some(def) = steps.iter().find_map(|step| match &step.kind {
-                StepKind::FuncDef {
-                    name: def_name,
-                    params,
-                    return_type,
-                    is_async,
-                    body,
-                    ..
-                } if def_name == name => Some(CollectedFuncDef {
-                    params: params.clone(),
-                    return_type: return_type.clone(),
-                    is_async: *is_async,
-                    body: body.clone(),
-                }),
-                _ => None,
-            }) else {
+            // Share the defining file's `top_funcs` body (allocated once
+            // at load): harvesting clones the `Arc`, never the steps.
+            // Falls back to a fresh `Arc` when the frame is absent.
+            let Some(def) = cx
+                .state
+                .modules
+                .get(&key)
+                .and_then(|record| record.top_funcs.get(name))
+                .and_then(|defs| defs.first())
+                .map(|raw| CollectedFuncDef {
+                    params: raw.params.clone(),
+                    return_type: raw.return_spelling.clone(),
+                    is_async: raw.is_async,
+                    body: Arc::clone(&raw.body),
+                })
+                .or_else(|| {
+                    steps.iter().find_map(|step| match &step.kind {
+                        StepKind::FuncDef {
+                            name: def_name,
+                            params,
+                            return_type,
+                            is_async,
+                            body,
+                            ..
+                        } if def_name == name => Some(CollectedFuncDef {
+                            params: params.clone(),
+                            return_type: return_type.clone(),
+                            is_async: *is_async,
+                            body: Arc::from(body.as_slice()),
+                        }),
+                        _ => None,
+                    })
+                })
+            else {
                 // Gated above: the scan already proved the def exists.
                 // This preserves loud failure without restating it.
                 return Err(import_diag::import_unknown_function(path, name));
@@ -421,7 +440,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                             return_tag.clone(),
                             &def.return_type,
                             def.is_async,
-                            &def.body,
+                            Arc::clone(&def.body),
                             &key,
                         )?;
                     }
@@ -434,7 +453,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                             return_tag.clone(),
                             &def.return_type,
                             def.is_async,
-                            &def.body,
+                            Arc::clone(&def.body),
                             Some(&key),
                             None,
                         )?;
@@ -1128,13 +1147,27 @@ pub(crate) fn import_file<P: ProcessManager>(
                     let return_tag = cx.state.resolve_tag_for_unit(&key, return_type)?;
                     cx.state
                         .check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
+                    // Share the defining file's `top_funcs` body for this
+                    // exact definition site (allocated once at load),
+                    // instead of cloning the step vector per import.
+                    let shared = cx
+                        .state
+                        .modules
+                        .get(&key)
+                        .and_then(|record| record.top_funcs.get(name))
+                        .and_then(|defs| {
+                            defs.iter()
+                                .find(|raw| raw.line == step.line && raw.col == step.col)
+                        })
+                        .map(|raw| Arc::clone(&raw.body))
+                        .unwrap_or_else(|| Arc::from(body.as_slice()));
                     cx.state.functions.define_file_func(
                         name,
                         &resolved_params,
                         return_tag,
                         return_type,
                         *is_async,
-                        body,
+                        shared,
                         &key,
                     )?;
                     // Init ran before registration, so the `seal_canonical_jail`
@@ -1739,7 +1772,7 @@ pub(super) fn collect_top_funcs(steps: &[Step]) -> HashMap<String, Vec<RawFuncDe
                 params: params.clone(),
                 return_spelling: return_type.clone(),
                 is_async: *is_async,
-                body: body.clone(),
+                body: Arc::from(body.as_slice()),
                 guard: step.guard.clone(),
                 jail: None,
                 line: step.line,

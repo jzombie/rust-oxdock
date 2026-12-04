@@ -251,6 +251,31 @@ union narrowing and missing-return detection across untaken arms.
    Known gaps (deferred): same-named block-local `FUNC` definitions share one name-keyed entry; nested-position tag over-approximation (static walk gates precision); untyped `FOR` keys bind `Any`.
 - [ ] PR 3 — `FuncSymId`, `VarSlotId`, explicit `CoercionOp`. Delete
   string registry cloning and `harvest_map`.
+  Slice 1 landed (uncommitted): script FUNC bodies reference-shared.
+  `RawFuncDef.body` / `CollectedFuncDef.body` / `FuncDefData.body` are
+  `Arc<[Step]>` (allocated once in `collect_top_funcs` / at the
+  registration site, `Arc::clone` across the top_funcs-to-registry
+  boundary and in `build_script_entry`); `FuncBody::Script` holds a
+  `SharedFuncDef(Arc<FuncDefData>)` wrapper with `Deref` reads and a
+  single `seal_jail` mutation path via `Arc::make_mut` before
+  alias/harvest fan-out. Per-call dispatch (`get` / `get_scoped`) and
+  `fork` bump the `Arc` instead of deep-cloning `Vec<Step>`.
+  Deferred to later PR 3 slices: per-dispatch `FuncMeta` clones (name /
+  module strings, `Vec<FuncParam>`) still copy on every `get`; `fork`
+  still clones the entries map keys + metas (bodies are cheap now);
+  `ModuleRecord.steps` keeps owned `Vec<Step>` alongside the
+  `top_funcs` Arcs (duplicate storage until `BoundProgram` owns steps).
+  Slice 1b (AMEND): the `top_funcs`-to-registry boundary shares for
+  real. `import_funcs` sources `CollectedFuncDef.body` from the
+  defining module's `top_funcs` (steps-scan fallback); `import_file`
+  and `define_func` match the exact `(line, col)` definition site and
+  `Arc::clone` its body (fresh-`Arc` fallback for nested defs and
+  absent frames). Pointer-identity tests pin it:
+  `aliased_file_imports_share_top_funcs_body_arc` (top_funcs vs
+  canonical entry vs `get` vs `fork`),
+  `registry_get_shares_script_def_by_pointer`,
+  `seal_jail_mutates_in_place_when_uniquely_owned`,
+  `seal_jail_copies_on_write_when_shared` (with body-Arc preservation).
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 

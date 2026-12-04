@@ -1095,7 +1095,9 @@ pub(super) struct FuncDefData {
     pub(super) return_type: TypeTag,
     pub(super) return_spelling: String,
     pub(super) is_async: bool,
-    pub(super) body: Vec<Step>,
+    /// Shared body: one allocation per registration, cloned by `Arc`
+    /// on dispatch, fork, and frame-walk materialization.
+    pub(super) body: Arc<[Step]>,
     /// Owning file module (#115, resolved display path): module-owned
     /// `FUNC`s resolve names against the module's shared store after
     /// lexical frames miss. `None` for entry/REPL definitions, which
@@ -1321,8 +1323,51 @@ pub fn check_script_param_tags(
 /// pure scalar function, a stateful function with step context, or a
 /// dual entry whose pure arm serves `{{ }}` placeholders while the ctx
 /// arm serves every context that carries step IO.
+/// Reference-shared script definition payload: the `Arc` allocates
+/// once at registration and clones in O(1) on every call dispatch
+/// (`get` / `get_scoped`), `fork`, and frame-walk materialization,
+/// instead of deep-cloning `Vec<Step>` bodies per call. Reads deref
+/// to `FuncDefData` with no boilerplate; the only post-construction
+/// mutation (definition-site jail sealing) goes through `seal_jail`,
+/// which runs before alias/harvest fan-out so `make_mut` mutates in
+/// place instead of cloning.
+#[derive(Debug, Clone)]
+pub(super) struct SharedFuncDef(Arc<FuncDefData>);
+
+impl SharedFuncDef {
+    pub(super) fn new(data: FuncDefData) -> Self {
+        Self(Arc::new(data))
+    }
+
+    /// Seal the definition-site jail exactly once. Runs before
+    /// alias/harvest fan-out, so the strong count is one and
+    /// `make_mut` mutates in place.
+    fn seal_jail(&mut self, jail: (WorkspaceSelection, GuardedPath)) {
+        if self.def_jail.is_none() {
+            Arc::make_mut(&mut self.0).def_jail = Some(jail);
+        }
+    }
+
+    /// Pointer identity of the shared payload: two handles name the
+    /// same `FuncDefData` allocation. Test seam proving dispatch,
+    /// fork, and frame-walk materialization clone the `Arc`, never
+    /// the definition.
+    #[cfg(test)]
+    pub(super) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::ops::Deref for SharedFuncDef {
+    type Target = FuncDefData;
+
+    fn deref(&self) -> &FuncDefData {
+        &self.0
+    }
+}
+
 pub(super) enum FuncBody<P: ProcessManager> {
-    Script(FuncDefData),
+    Script(SharedFuncDef),
     Pure(PureFn),
     Ctx(NativeFn<P>),
     Both { pure: PureFn, ctx: NativeFn<P> },
@@ -1886,7 +1931,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         return_type: TypeTag,
         return_spelling: &str,
         is_async: bool,
-        body: &[Step],
+        body: Arc<[Step]>,
         module: Option<&str>,
         def_jail: Option<(WorkspaceSelection, GuardedPath)>,
     ) -> DiagnosticResult<()> {
@@ -1944,15 +1989,15 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                     docs: "Defined via FUNC in script.",
                     examples: &[],
                 },
-                body: FuncBody::Script(FuncDefData {
+                body: FuncBody::Script(SharedFuncDef::new(FuncDefData {
                     params: params.to_vec(),
                     return_type,
                     return_spelling: return_spelling.to_string(),
                     is_async,
-                    body: body.to_vec(),
+                    body,
                     module: module.map(|m| m.to_string()),
                     def_jail,
-                }),
+                })),
             },
         );
         if let Some(frame) = self.scopes.last_mut() {
@@ -1977,7 +2022,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         return_type: TypeTag,
         return_spelling: &str,
         is_async: bool,
-        body: &[Step],
+        body: Arc<[Step]>,
         defining: &str,
     ) -> DiagnosticResult<()> {
         // The importer alias selects the defining file at dispatch;
@@ -2038,19 +2083,19 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                     docs: "Defined via FUNC in an imported script.",
                     examples: &[],
                 },
-                body: FuncBody::Script(FuncDefData {
+                body: FuncBody::Script(SharedFuncDef::new(FuncDefData {
                     params: params.to_vec(),
                     return_type,
                     return_spelling: return_spelling.to_string(),
                     is_async,
-                    body: body.to_vec(),
+                    body,
                     module: Some(defining.to_string()),
                     // Harvest registration never captures a jail: it
                     // runs in the importer context, so capturing here
                     // would leak caller ambient into the defining
                     // file. The file fallback applies at call time.
                     def_jail: None,
-                }),
+                })),
             },
         );
         if let Some(frame) = self.scopes.get_mut(frame_idx) {
@@ -2076,9 +2121,8 @@ impl<P: ProcessManager> FunctionRegistry<P> {
     ) {
         if let Some(entry) = self.entries.get_mut(canonical)
             && let FuncBody::Script(def) = &mut entry.body
-            && def.def_jail.is_none()
         {
-            def.def_jail = Some(jail);
+            def.seal_jail(jail);
         }
     }
 
@@ -7170,5 +7214,91 @@ mod tests {
             ConstHolders::Found(files) => assert_eq!(files, vec!["b".to_string()]),
             other => panic!("single holder must be found, got {other:?}"),
         }
+    }
+
+    fn test_script_body() -> Arc<[Step]> {
+        Arc::from(crate::parse_script("RETURN 1").expect("test body parses"))
+    }
+
+    fn test_shared_def(body: Arc<[Step]>) -> SharedFuncDef {
+        SharedFuncDef::new(FuncDefData {
+            params: Vec::new(),
+            return_type: TypeTag::Void,
+            return_spelling: "VOID".to_string(),
+            is_async: false,
+            body,
+            module: None,
+            def_jail: None,
+        })
+    }
+
+    #[test]
+    fn registry_get_shares_script_def_by_pointer() {
+        // Per-call dispatch clones the `Arc` handle, never the step
+        // vector: two lookups of one entry name the same payload.
+        let body = test_script_body();
+        let mut reg = FunctionRegistry::<DefaultProcessManager>::with_builtins();
+        reg.define_script(
+            "F",
+            &[],
+            TypeTag::Void,
+            "VOID",
+            false,
+            Arc::clone(&body),
+            None,
+            None,
+        )
+        .expect("define test func");
+        let first = reg.get("SCRIPT::F").expect("registered");
+        let second = reg.get("SCRIPT::F").expect("registered");
+        let (FuncBody::Script(a), FuncBody::Script(b)) = (&first.body, &second.body) else {
+            panic!("script body expected");
+        };
+        assert!(a.ptr_eq(b), "get() must share the FuncDefData Arc");
+        assert!(
+            Arc::ptr_eq(&a.body, &body),
+            "registry must keep the registered body Arc"
+        );
+    }
+
+    #[test]
+    fn seal_jail_mutates_in_place_when_uniquely_owned() {
+        // Unique owners seal without allocating: the payload pointer
+        // is unchanged and a second seal keeps the first value.
+        let mut def = test_shared_def(test_script_body());
+        let before: *const FuncDefData = &*def;
+        let first = (
+            WorkspaceSelection::Snapshot,
+            GuardedPath::new_root_from_str(".").expect("test root"),
+        );
+        def.seal_jail(first.clone());
+        assert_eq!(def.def_jail, Some(first.clone()), "seal stores the jail");
+        let after: *const FuncDefData = &*def;
+        assert_eq!(before, after, "unique seal must not reallocate");
+        def.seal_jail((
+            WorkspaceSelection::Local,
+            GuardedPath::new_root_from_str(".").expect("test root"),
+        ));
+        assert_eq!(def.def_jail, Some(first), "second seal is a no-op");
+    }
+
+    #[test]
+    fn seal_jail_copies_on_write_when_shared() {
+        // Shared handles detach on seal: the original keeps no jail
+        // while the sealed handle gains one, and the step vector
+        // stays one allocation across the copy.
+        let mut def = test_shared_def(test_script_body());
+        let snapshot = def.clone();
+        def.seal_jail((
+            WorkspaceSelection::Snapshot,
+            GuardedPath::new_root_from_str(".").expect("test root"),
+        ));
+        assert!(snapshot.def_jail.is_none(), "original keeps no jail");
+        assert!(def.def_jail.is_some(), "sealed handle gains the jail");
+        assert!(!def.ptr_eq(&snapshot), "seal must detach the payload");
+        assert!(
+            Arc::ptr_eq(&def.body, &snapshot.body),
+            "body steps stay shared across the copy"
+        );
     }
 }

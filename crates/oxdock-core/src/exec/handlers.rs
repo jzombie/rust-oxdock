@@ -2699,13 +2699,25 @@ pub(crate) fn define_func<P: ProcessManager>(
         && cx.state.functions.scope_depth()
             == cx.state.func_floors.last().copied().unwrap_or(0) + 1;
     let def_jail = at_file_top.then(|| (cx.state.fs.selection(), cx.state.cwd.clone()));
+    // Share the unit's `top_funcs` body for this exact definition
+    // site (allocated once at load), instead of cloning the step
+    // vector per definition execution. Nested and block-local defs
+    // match no top-level frame and take the fresh-`Arc` fallback.
+    let shared_body: Arc<[Step]> = cx
+        .state
+        .modules
+        .get(&owner_unit)
+        .and_then(|record| record.top_funcs.get(name))
+        .and_then(|defs| defs.iter().find(|raw| raw.line == line && raw.col == col))
+        .map(|raw| Arc::clone(&raw.body))
+        .unwrap_or_else(|| Arc::from(body));
     cx.state.functions.define_script(
         name,
         &resolved,
         return_tag,
         return_type,
         is_async,
-        body,
+        shared_body,
         owner.as_deref(),
         def_jail.clone(),
     )?;
@@ -2795,19 +2807,21 @@ fn build_script_entry<P: ProcessManager>(
             docs: "Defined via FUNC in script.",
             examples: &[],
         },
-        body: FuncBody::Script(super::native::FuncDefData {
-            params: resolved_params,
-            return_type: return_tag,
-            return_spelling: raw.return_spelling.clone(),
-            is_async: raw.is_async,
-            body: raw.body.clone(),
-            module,
-            // Sealed at definition execution, carried here: the frame
-            // walk serves the def as its file left it, never caller
-            // ambient. `None` for never-executed defs (forward refs,
-            // skipped harvests); the file fallback applies instead.
-            def_jail: raw.jail.clone(),
-        }),
+        body: FuncBody::Script(super::native::SharedFuncDef::new(
+            super::native::FuncDefData {
+                params: resolved_params,
+                return_type: return_tag,
+                return_spelling: raw.return_spelling.clone(),
+                is_async: raw.is_async,
+                body: Arc::clone(&raw.body),
+                module,
+                // Sealed at definition execution, carried here: the frame
+                // walk serves the def as its file left it, never caller
+                // ambient. `None` for never-executed defs (forward refs,
+                // skipped harvests); the file fallback applies instead.
+                def_jail: raw.jail.clone(),
+            },
+        )),
     })
 }
 
