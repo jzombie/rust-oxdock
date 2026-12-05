@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use oxdock_diagnostics::{DiagnosticResult, Span};
-use oxdock_parser::{GuardExpr, ModuleTable, Step, StepKind, TypeTag};
+use oxdock_parser::{GuardExpr, ModuleTable, Step, StepImportKind, StepKind, TypeTag};
 
 use super::diagnostics as import_diag;
 
@@ -209,11 +209,11 @@ impl ImportDirective {
         match self {
             ImportDirective::FileFull { path, .. } => Some(DirectiveFile {
                 path,
-                kind: FileImportKind::Full,
+                kind: StepImportKind::Full,
             }),
             ImportDirective::FileHarvest { path, .. } => Some(DirectiveFile {
                 path,
-                kind: FileImportKind::Harvest,
+                kind: StepImportKind::Harvest,
             }),
             ImportDirective::HostModule { .. } | ImportDirective::HostTypes { .. } => None,
         }
@@ -406,22 +406,14 @@ impl TypeHarvestSite<'_> {
 }
 
 /// One file import as projected by [`ImportDirective::as_file`]:
-/// borrowed path plus the semantic import mode (`FileFull` inlines
-/// the whole body, `FileHarvest` nests harvest imports only).
-/// Named struct with an explicit mode enum, never a bare bool or
-/// tuple, so a third shape fails to compile until handled here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileImportKind {
-    Full,
-    Harvest,
-}
-
-/// One file import as projected by [`ImportDirective::as_file`]:
-/// borrowed path plus the semantic import mode.
+/// borrowed path plus the parser-owned semantic import mode
+/// (`Full` inlines the whole body, `Harvest` nests harvest imports
+/// only). The mode enum lives once in the parser beside the
+/// `StepKind` shape it classifies, so core never restates it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirectiveFile<'a> {
     pub path: &'a str,
-    pub kind: FileImportKind,
+    pub kind: StepImportKind,
 }
 
 /// Structural key for one runtime import: mirrors
@@ -668,22 +660,16 @@ fn collect_imports(
                         out,
                     );
                 }
-                let is_import = matches!(
-                    step.kind,
-                    StepKind::ImportFile { .. } | StepKind::ImportFuncs { .. }
-                );
-                if !is_import {
+                // Single path owner: `StepKind::import_path` decides
+                // which leaves carry a path, then `lower` decides
+                // file-vs-host-vs-bare. `ImportFile` ignores the host
+                // probe by construction, so reading it uniformly here
+                // cannot change classification.
+                let Some(path) = step.kind.import_path() else {
                     continue;
-                }
-                let (file_exists, modules_contains) = match &step.kind {
-                    StepKind::ImportFile { path, .. } => (probe_file(path), false),
-                    StepKind::ImportFuncs { path, .. } => {
-                        let exists = probe_file(path);
-                        let known = table.modules.contains_key(path);
-                        (exists, known)
-                    }
-                    _ => (false, false),
                 };
+                let file_exists = probe_file(path);
+                let modules_contains = table.modules.contains_key(path);
                 if let Some(directive) =
                     ImportDirective::lower(&step.kind, step.span(), file_exists, modules_contains)
                 {
@@ -1315,11 +1301,13 @@ impl DryRunWalker<'_> {
     /// graph is inconsistent and the preview must not silently
     /// swallow it.
     fn target(&self, unit: &UnitId, kind: &StepKind) -> DiagnosticResult<Option<DryRunTarget>> {
-        let (path, expected) = match kind {
-            StepKind::ImportFile { path, .. } => (path.as_str(), FileImportKind::Full),
-            StepKind::ImportFuncs { path, .. } => (path.as_str(), FileImportKind::Harvest),
-            _ => return Ok(None),
+        // Single shape owner: `StepKind::import_parts` carries path
+        // plus full-vs-harvest in one check.
+        let Some(parts) = kind.import_parts() else {
+            return Ok(None);
         };
+        let path = parts.path;
+        let expected = parts.kind;
         let Some(directives) = self.graph.directives.get(unit) else {
             return Ok(None);
         };
@@ -1336,10 +1324,14 @@ impl DryRunWalker<'_> {
             let Some(target) = self.unit_for_key(key) else {
                 return Err(import_diag::eval_closure_missing(key));
             };
-            return Ok(Some(DryRunTarget {
-                unit: target,
-                full: matches!(file.kind, FileImportKind::Full),
-            }));
+            // Wildcard-free `StepImportKind` match, so a future
+            // import variant fails to compile here instead of
+            // silently previewing as a harvest.
+            let full = match file.kind {
+                StepImportKind::Full => true,
+                StepImportKind::Harvest => false,
+            };
+            return Ok(Some(DryRunTarget { unit: target, full }));
         }
         Ok(None)
     }
@@ -1615,6 +1607,61 @@ mod tests {
             .import_path(),
             "STD"
         );
+        // `StepKind` path and kind projections read the same rule
+        // from the source side: every import leaf carries its path
+        // plus its full-vs-harvest shape, bare markers included,
+        // while non-imports carry none. Fails with either
+        // `import_parts` arm dropped. Compile-time exhaustiveness
+        // over future shapes lives at the consumers (the wildcard-free
+        // matches in `DryRunWalker::target` and `record_walk_import`),
+        // not here.
+        assert_eq!(
+            StepKind::ImportFile {
+                path: "lib.oxfile".to_string(),
+                alias: "L".to_string(),
+            }
+            .import_path(),
+            Some("lib.oxfile")
+        );
+        assert_eq!(
+            StepKind::ImportFile {
+                path: "lib.oxfile".to_string(),
+                alias: "L".to_string(),
+            }
+            .import_parts(),
+            Some(oxdock_parser::StepImportParts {
+                path: "lib.oxfile",
+                kind: oxdock_parser::StepImportKind::Full,
+            })
+        );
+        assert_eq!(
+            StepKind::ImportFuncs {
+                path: "lib.oxfile".to_string(),
+                alias: Some("L".to_string()),
+                func_names: vec!["F".to_string()],
+                type_names: Vec::new(),
+            }
+            .import_path(),
+            Some("lib.oxfile")
+        );
+        assert_eq!(
+            StepKind::ImportFuncs {
+                path: "lib.oxfile".to_string(),
+                alias: Some("L".to_string()),
+                func_names: vec!["F".to_string()],
+                type_names: Vec::new(),
+            }
+            .import_parts()
+            .map(|parts| parts.kind),
+            Some(oxdock_parser::StepImportKind::Harvest)
+        );
+        assert_eq!(bare.import_path(), Some("STD"));
+        assert_eq!(
+            bare.import_parts().map(|parts| parts.kind),
+            Some(oxdock_parser::StepImportKind::Harvest)
+        );
+        assert_eq!(StepKind::Break.import_path(), None);
+        assert_eq!(StepKind::Break.import_parts(), None);
     }
 
     #[test]

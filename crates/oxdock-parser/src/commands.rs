@@ -934,6 +934,24 @@ macro_rules! define_expr_walkers {
     };
 }
 
+/// Full-vs-harvest shape of an `IMPORT` leaf: whole-file inline
+/// (`ImportFile`) or nested-harvests-only (`ImportFuncs`). Single
+/// owner for the `StepKind` side of the file-kind split, so core
+/// readers never restate the discriminant to derive it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepImportKind {
+    Full,
+    Harvest,
+}
+
+/// Borrowed path plus full-vs-harvest shape of one `IMPORT` leaf.
+/// Named struct, never a tuple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepImportParts<'a> {
+    pub path: &'a str,
+    pub kind: StepImportKind,
+}
+
 impl StepKind {
     define_expr_walkers!(f, walk_arg, walk_opt, walk_target, {
             StepKind::Bind { rhs: BindRhs::Expr(expr), .. } | StepKind::Set { expr, .. } => f(expr),
@@ -1290,6 +1308,31 @@ impl StepKind {
             }
             _ => None,
         }
+    }
+
+    /// Borrowed path plus full-vs-harvest shape for `IMPORT` leaves
+    /// (`ImportFile` plus every `ImportFuncs` shape, bare markers
+    /// included). Single owner for the which-variants-carry-a-path
+    /// rule, so core walkers never restate the two-arm match to
+    /// probe or compare. Probe-free and zero-clone.
+    pub fn import_parts(&self) -> Option<StepImportParts<'_>> {
+        match self {
+            StepKind::ImportFile { path, .. } => Some(StepImportParts {
+                path: path.as_str(),
+                kind: StepImportKind::Full,
+            }),
+            StepKind::ImportFuncs { path, .. } => Some(StepImportParts {
+                path: path.as_str(),
+                kind: StepImportKind::Harvest,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Borrowed import path for `IMPORT` leaves. Thin projection over
+    /// [`StepKind::import_parts`], so the variant rule lives once.
+    pub fn import_path(&self) -> Option<&str> {
+        self.import_parts().map(|parts| parts.path)
     }
 }
 

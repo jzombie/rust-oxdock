@@ -1671,10 +1671,15 @@ fn record_walk_import(
     step: &oxdock_parser::Step,
     state: &mut BindState<'_>,
 ) -> DiagnosticResult<()> {
-    let step_path: &str = match &step.kind {
-        StepKind::ImportFile { path, .. } | StepKind::ImportFuncs { path, .. } => path,
-        _ => return Ok(()),
+    // Single shape owner: `StepKind::import_parts` carries path plus
+    // full-vs-harvest in one check, so the tripwire cannot disagree
+    // with collection on what counts as an import or which shape it
+    // is. The `StepImportKind` match below is exhaustive, so a future
+    // import shape fails to compile here instead of binding silently.
+    let Some(parts) = step.kind.import_parts() else {
+        return Ok(());
     };
+    let step_path = parts.path;
     // `state.directives` is a `Copy` shared slice: bind it once so
     // the site borrows below never tie to the `&mut state` borrow,
     // and the verified `step_path` (borrowed from the step, never
@@ -1690,20 +1695,29 @@ fn record_walk_import(
     let Some(sited) = directives.get(cursor) else {
         return Err(super::diagnostics::eval_closure_missing_scope_diverged());
     };
-    // Shape plus path: a same-path `ImportFile`/`ImportFuncs` skew
-    // would otherwise bind the wrong directive silently.
-    let shape_matches = matches!(
-        (&step.kind, &sited.directive),
-        (
-            StepKind::ImportFile { .. },
-            super::closure::ImportDirective::FileFull { .. }
-        ) | (
-            StepKind::ImportFuncs { .. },
+    // Shape plus path: a same-path full/harvest skew would otherwise
+    // bind the wrong directive silently. Wildcard-free match over
+    // both enums, so a future `StepImportKind` or `ImportDirective`
+    // variant fails to compile here instead of binding silently.
+    let shape_matches = match (parts.kind, &sited.directive) {
+        (oxdock_parser::StepImportKind::Full, super::closure::ImportDirective::FileFull { .. })
+        | (
+            oxdock_parser::StepImportKind::Harvest,
             super::closure::ImportDirective::FileHarvest { .. }
-                | super::closure::ImportDirective::HostTypes { .. }
-                | super::closure::ImportDirective::HostModule { .. }
+            | super::closure::ImportDirective::HostTypes { .. }
+            | super::closure::ImportDirective::HostModule { .. },
+        ) => true,
+        (
+            oxdock_parser::StepImportKind::Full,
+            super::closure::ImportDirective::FileHarvest { .. }
+            | super::closure::ImportDirective::HostTypes { .. }
+            | super::closure::ImportDirective::HostModule { .. },
         )
-    );
+        | (
+            oxdock_parser::StepImportKind::Harvest,
+            super::closure::ImportDirective::FileFull { .. },
+        ) => false,
+    };
     if !shape_matches || sited.directive.import_path() != step_path {
         return Err(super::diagnostics::eval_closure_missing_scope_diverged());
     }
