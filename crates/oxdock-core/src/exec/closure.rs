@@ -224,6 +224,53 @@ impl ImportDirective {
             _ => false,
         }
     }
+
+    /// Bare `TYPE` harvest projection: the single owner for the
+    /// alias-free non-empty-types rule (`is_bare_type_harvest_parts`),
+    /// so harvest-order scans and harvest-request collection read one
+    /// spelling instead of restating the two-arm match. File and host
+    /// variants stay distinct (callers resolve defining files only for
+    /// the file arm); every other directive projects to `None`.
+    pub fn bare_type_harvest(&self) -> Option<BareHarvestSite<'_>> {
+        match self {
+            ImportDirective::FileHarvest {
+                path, alias, types, ..
+            } if oxdock_parser::is_bare_type_harvest_parts(alias.as_deref(), types) => {
+                Some(BareHarvestSite::File {
+                    path: path.as_str(),
+                    types: types.as_slice(),
+                })
+            }
+            ImportDirective::HostTypes {
+                host, alias, types, ..
+            } if oxdock_parser::is_bare_type_harvest_parts(alias.as_deref(), types) => {
+                Some(BareHarvestSite::Host {
+                    host: host.as_str(),
+                    types: types.as_slice(),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// One bare `TYPE` harvest site as projected by
+/// [`ImportDirective::bare_type_harvest`]: struct variants only, never
+/// positional tuples, mirroring `TypeHarvestOrigin`'s file-vs-host split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BareHarvestSite<'a> {
+    File { path: &'a str, types: &'a [String] },
+    Host { host: &'a str, types: &'a [String] },
+}
+
+impl BareHarvestSite<'_> {
+    /// Harvested type names, variant-independent: order scans read
+    /// through here instead of matching file-vs-host twice.
+    pub fn types(&self) -> &[String] {
+        match self {
+            BareHarvestSite::File { types, .. } | BareHarvestSite::Host { types, .. } => types,
+        }
+    }
 }
 
 /// Structural key for one runtime import: mirrors
@@ -1449,6 +1496,73 @@ mod tests {
         let hosts = assign_host_mods(&per_unit);
         assert_eq!(hosts.len(), 1);
         assert_eq!(hosts[0], ("STD".to_string(), HostModId(0)));
+    }
+
+    #[test]
+    fn bare_type_harvest_projection_reads_both_variants() {
+        // Single owner for the bare-harvest rule: the projection serves
+        // file and host bare sites (alias-free, non-empty types) and
+        // rejects aliased harvests plus full imports. Production path
+        // via `lower_imports`: the file probe selects the variant, the
+        // projection reads it back without re-arbitrating.
+        fn harvest_leaf(alias: Option<&str>) -> LoweredStep {
+            LoweredStep::Leaf(Box::new(leaf_step(
+                StepKind::ImportFuncs {
+                    path: "b.oxfile".to_string(),
+                    alias: alias.map(str::to_string),
+                    func_names: Vec::new(),
+                    type_names: vec!["T".to_string()],
+                },
+                0,
+                0,
+            )))
+        }
+        let table = oxdock_parser::ModuleTable::default();
+        let file = lower_imports(&[harvest_leaf(None)], &table, |_| true);
+        assert_eq!(file.len(), 1);
+        let site = file[0]
+            .0
+            .bare_type_harvest()
+            .expect("bare file harvest projects");
+        assert!(matches!(site, BareHarvestSite::File { path, .. } if path == "b.oxfile"));
+        assert_eq!(site.types(), &["T".to_string()]);
+        // Host classification needs a known host module plus no file
+        // route, exactly like `is_host_type_harvest_site` demands.
+        let mut hosts = oxdock_parser::ModuleTable::default();
+        hosts.modules.insert("b.oxfile".to_string(), None);
+        let host = lower_imports(&[harvest_leaf(None)], &hosts, |_| false);
+        assert_eq!(host.len(), 1);
+        let site = host[0]
+            .0
+            .bare_type_harvest()
+            .expect("bare host harvest projects");
+        assert!(matches!(site, BareHarvestSite::Host { host, .. } if host == "b.oxfile"));
+        assert_eq!(site.types(), &["T".to_string()]);
+        for probe in [true, false] {
+            let aliased = lower_imports(&[harvest_leaf(Some("A"))], &table, |_| probe);
+            assert_eq!(aliased.len(), 1);
+            assert!(
+                aliased[0].0.bare_type_harvest().is_none(),
+                "aliased harvests never project"
+            );
+        }
+        let full = lower_imports(
+            &[LoweredStep::Leaf(Box::new(leaf_step(
+                StepKind::ImportFile {
+                    path: "lib.oxfile".to_string(),
+                    alias: "L".to_string(),
+                },
+                0,
+                0,
+            )))],
+            &table,
+            |_| true,
+        );
+        assert_eq!(full.len(), 1);
+        assert!(
+            full[0].0.bare_type_harvest().is_none(),
+            "full imports never project"
+        );
     }
 
     #[test]

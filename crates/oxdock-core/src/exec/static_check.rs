@@ -1257,61 +1257,46 @@ pub fn validate_script_closure<P: ProcessManager>(
                             }
                         });
                     for (directive, _, is_unit_top, _) in directives {
-                        match directive {
-                            super::closure::ImportDirective::FileHarvest {
-                                path,
-                                alias,
-                                types,
-                                ..
-                            } if oxdock_parser::is_bare_type_harvest_parts(
-                                alias.as_deref(),
-                                &types,
-                            ) =>
-                            {
+                        // Single projection owner: the file arm resolves
+                        // its defining key (falling back to host), the
+                        // host arm names its owner directly.
+                        match directive.bare_type_harvest() {
+                            Some(super::closure::BareHarvestSite::File { path, types }) => {
                                 let defining = super::import::resolve_static_top_level(
                                     ctx.entry_parent,
                                     ctx.dir,
                                     files,
-                                    &path,
+                                    path,
                                     ctx.is_entry,
                                 );
                                 let origin = match defining {
                                     Some(file) => super::state::TypeHarvestOrigin::File { file },
-                                    None => {
-                                        super::state::TypeHarvestOrigin::Host { host: path.clone() }
-                                    }
+                                    None => super::state::TypeHarvestOrigin::Host {
+                                        host: path.to_string(),
+                                    },
                                 };
                                 for name in types {
                                     to_harvest.push(super::typing::HarvestRequest {
                                         importer: importer.to_string(),
                                         origin: origin.clone(),
-                                        name,
+                                        name: name.clone(),
                                         top_level: is_unit_top,
                                     });
                                 }
                             }
-                            super::closure::ImportDirective::HostTypes {
-                                host,
-                                alias,
-                                types,
-                                ..
-                            } if oxdock_parser::is_bare_type_harvest_parts(
-                                alias.as_deref(),
-                                &types,
-                            ) =>
-                            {
+                            Some(super::closure::BareHarvestSite::Host { host, types }) => {
                                 for name in types {
                                     to_harvest.push(super::typing::HarvestRequest {
                                         importer: importer.to_string(),
                                         origin: super::state::TypeHarvestOrigin::Host {
-                                            host: host.clone(),
+                                            host: host.to_string(),
                                         },
-                                        name,
+                                        name: name.clone(),
                                         top_level: is_unit_top,
                                     });
                                 }
                             }
-                            _ => {}
+                            None => {}
                         }
                     }
                 };
@@ -2857,20 +2842,12 @@ fn unit_ordered_harvests(
         if !is_unit_top {
             continue;
         }
-        let types = match &directive {
-            super::closure::ImportDirective::FileHarvest { alias, types, .. }
-                if oxdock_parser::is_bare_type_harvest_parts(alias.as_deref(), types) =>
-            {
-                types
-            }
-            super::closure::ImportDirective::HostTypes { alias, types, .. }
-                if oxdock_parser::is_bare_type_harvest_parts(alias.as_deref(), types) =>
-            {
-                types
-            }
-            _ => continue,
+        // Single projection owner: file and host bare sites feed the
+        // same name order, so positions stay probe-independent.
+        let Some(site) = directive.bare_type_harvest() else {
+            continue;
         };
-        for t in types {
+        for t in site.types() {
             if !ordered.iter().any(|(n, _)| n == t) {
                 ordered.push((t.clone(), step_idx));
             }
