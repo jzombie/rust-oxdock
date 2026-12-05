@@ -967,12 +967,7 @@ pub(crate) fn unit_top_harvest_view(
     let mut acc = ImportFrame::default();
     for sited in directives.iter().filter(|sited| sited.is_unit_top) {
         let frame = frame_entry_for_directive(&sited.directive, sited.guard.as_ref(), ctx)?;
-        let source: &str = match &sited.directive {
-            super::closure::ImportDirective::HostModule { host, .. }
-            | super::closure::ImportDirective::HostTypes { host, .. } => host.as_str(),
-            super::closure::ImportDirective::FileFull { path, .. }
-            | super::closure::ImportDirective::FileHarvest { path, .. } => path.as_str(),
-        };
+        let source: &str = sited.directive.import_path();
         for (name, entry) in frame.entries {
             insert_frame_entry(&mut acc, name, entry, source)?;
         }
@@ -1485,12 +1480,7 @@ fn walk_program_leaf(
         {
             let entry =
                 frame_entry_for_directive(&sited.directive, sited.guard.as_ref(), state.ctx)?;
-            let source: &str = match &sited.directive {
-                super::closure::ImportDirective::HostModule { host, .. }
-                | super::closure::ImportDirective::HostTypes { host, .. } => host.as_str(),
-                super::closure::ImportDirective::FileFull { path, .. }
-                | super::closure::ImportDirective::FileHarvest { path, .. } => path.as_str(),
-            };
+            let source: &str = sited.directive.import_path();
             for (alias, targets) in entry.targets {
                 seed.targets.entry(alias).or_default().extend(targets);
             }
@@ -1686,12 +1676,7 @@ fn record_walk_import(
     let Some(directive) = directive else {
         return Ok(());
     };
-    let source: &str = match &directive {
-        super::closure::ImportDirective::HostModule { host, .. }
-        | super::closure::ImportDirective::HostTypes { host, .. } => host.as_str(),
-        super::closure::ImportDirective::FileFull { path, .. }
-        | super::closure::ImportDirective::FileHarvest { path, .. } => path.as_str(),
-    };
+    let source: &str = directive.import_path();
     let entry = frame_entry_for_directive(&directive, step.guard.as_ref(), state.ctx)?;
     // Single owner for frame + merged updates: the helper applies
     // the entry to the live frame (collision-checked) and shadows it

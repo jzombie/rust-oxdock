@@ -185,6 +185,22 @@ impl ImportDirective {
         }
     }
 
+    /// Borrowed import path for every variant: host name for
+    /// `HostModule` / `HostTypes`, file path for `FileFull` /
+    /// `FileHarvest`. Single owner for the path projection, so bind
+    /// frames and probe maps never restate the four-arm match.
+    /// Probe-free and zero-clone.
+    pub fn import_path(&self) -> &str {
+        match self {
+            ImportDirective::HostModule { host, .. } | ImportDirective::HostTypes { host, .. } => {
+                host.as_str()
+            }
+            ImportDirective::FileFull { path, .. } | ImportDirective::FileHarvest { path, .. } => {
+                path.as_str()
+            }
+        }
+    }
+
     /// Borrowed file-import view: path plus whether the import inlines
     /// the whole body (`FileFull`) or nests harvest imports only
     /// (`FileHarvest`). Single owner for the file-vs-host split, so
@@ -726,15 +742,13 @@ fn probe_import_paths<P: oxdock_process::ProcessManager>(
 ) -> HashMap<String, bool> {
     let mut out = HashMap::new();
     for sited in directives {
-        let path =
-            match &sited.directive {
-                ImportDirective::HostModule { host, .. }
-                | ImportDirective::HostTypes { host, .. } => host.clone(),
-                ImportDirective::FileFull { path, .. }
-                | ImportDirective::FileHarvest { path, .. } => path.clone(),
-            };
-        out.entry(path.clone())
-            .or_insert_with(|| super::import::top_level_file_exists(state, dir, stack, &path));
+        let path = sited.directive.import_path();
+        if !out.contains_key(path) {
+            out.insert(
+                path.to_string(),
+                super::import::top_level_file_exists(state, dir, stack, path),
+            );
+        }
     }
     out
 }
@@ -1508,6 +1522,44 @@ mod tests {
             ImportDirective::lower(&host_types, Span::default(), true, true),
             Some(ImportDirective::FileHarvest { .. })
         ));
+        assert_eq!(
+            ImportDirective::HostModule {
+                host: "STD".to_string(),
+                span: Span::default(),
+            }
+            .import_path(),
+            "STD"
+        );
+        assert_eq!(
+            ImportDirective::FileFull {
+                path: "lib.oxfile".to_string(),
+                alias: "L".to_string(),
+                span: Span::default(),
+            }
+            .import_path(),
+            "lib.oxfile"
+        );
+        assert_eq!(
+            ImportDirective::FileHarvest {
+                path: "lib.oxfile".to_string(),
+                alias: None,
+                funcs: Vec::new(),
+                types: vec!["T".to_string()],
+                span: Span::default(),
+            }
+            .import_path(),
+            "lib.oxfile"
+        );
+        assert_eq!(
+            ImportDirective::HostTypes {
+                host: "STD".to_string(),
+                alias: None,
+                types: vec!["T".to_string()],
+                span: Span::default(),
+            }
+            .import_path(),
+            "STD"
+        );
     }
 
     #[test]
