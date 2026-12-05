@@ -50,14 +50,12 @@ fn word_count(summary: Value) -> DiagnosticResult<Value> {
 
 fn main() -> anyhow::Result<()> {
     let mut engine = Engine::new();
-    engine.register_type::<Stats>();
     engine.register_module(HostModule {
         name: "DEMO".to_string(),
         funcs: vec![Summarize::registration(), WordCount::registration()],
         // Opaque custom types (`#[oxdock_type]` descriptors) this module's
-        // functions mint or accept. Empty: the examples register types on
-        // the engine directly, or use none.
-        types: vec![],
+        // functions mint or accept.
+        types: vec![Stats::descriptor()],
         // Named MAP shapes for functions returning structured bundles
         // (field tables like `NET_LISTEN_INFO`). These return scalars and
         // opaque tags only, so none.

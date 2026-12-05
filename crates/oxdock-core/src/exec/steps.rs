@@ -823,6 +823,8 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
     out_pipe: Option<Arc<PipeInner>>,
     stdin_pipe: Option<Arc<PipeInner>>,
     tty: Option<TtyRequest>,
+    line: usize,
+    col: usize,
 ) -> DiagnosticResult<Flow> {
     let mut cx = StepCtx {
         state,
@@ -859,7 +861,7 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
             rhs: oxdock_parser::BindRhs::Capture(_),
             ..
         } => {
-            return dispatch_flow_step(cmd, &mut cx, generation, idx);
+            return dispatch_flow_step(cmd, &mut cx, generation, idx, line, col);
         }
         _ => {}
     }
@@ -1089,7 +1091,7 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
             decl_type,
             is_const,
             rhs: oxdock_parser::BindRhs::Expr(expr),
-        } => handlers::assign(&mut cx, var, decl_type.clone(), expr, *is_const),
+        } => handlers::assign(&mut cx, var, decl_type.clone(), expr, *is_const, line, col),
         StepKind::Bind {
             var,
             decl_type,
@@ -1263,7 +1265,9 @@ fn execute_steps_inner<P: ProcessManager>(args: InnerArgs<'_, P>) -> DiagnosticR
                             stdin_pipe: stdin_pipe.clone(),
                             tty: None,
                         };
-                        dispatch_flow_step(&step.kind, &mut cx, generation, idx)
+                        dispatch_flow_step(
+                            &step.kind, &mut cx, generation, idx, step.line, step.col,
+                        )
                     }
                     _ => {
                         let flow = execute_single_step_with_generation(
@@ -1279,6 +1283,8 @@ fn execute_steps_inner<P: ProcessManager>(args: InnerArgs<'_, P>) -> DiagnosticR
                             out_pipe.clone(),
                             stdin_pipe.clone(),
                             None,
+                            step.line,
+                            step.col,
                         )?;
                         if matches!(
                             &step.kind,
@@ -1638,6 +1644,8 @@ fn dispatch_flow_step<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     generation: usize,
     idx: usize,
+    line: usize,
+    col: usize,
 ) -> DiagnosticResult<Flow> {
     match cmd {
         StepKind::FuncDef {
@@ -1648,7 +1656,18 @@ fn dispatch_flow_step<P: ProcessManager>(
             body,
             ..
         } => {
-            handlers::define_func(cx, name, params, return_type, *is_async, body)?;
+            handlers::define_func(
+                cx,
+                handlers::DefineFunc {
+                    name,
+                    params,
+                    return_type,
+                    is_async: *is_async,
+                    body,
+                    line,
+                    col,
+                },
+            )?;
             Ok(Flow::Done)
         }
         StepKind::Call { name, args } => {
@@ -1749,7 +1768,7 @@ mod thread_handle_tests {
         });
         let mut handle = bare_handle(Some(join));
         let diag = handle.wait().expect_err("panic must surface");
-        assert_eq!(diag.key(), "dsl.eval.async_thread_panicked");
+        assert_eq!(diag.key(), step_diag::KEY_EVAL_ASYNC_THREAD_PANICKED);
         assert!(diag.message().contains("boom-payload"));
     }
 
@@ -1761,7 +1780,7 @@ mod thread_handle_tests {
         });
         let mut handle = bare_handle(Some(join));
         let diag = handle.wait().expect_err("wrapped failure must surface");
-        assert_eq!(diag.key(), "dsl.eval.async_cancelled");
+        assert_eq!(diag.key(), step_diag::KEY_EVAL_ASYNC_CANCELLED);
         assert_eq!(
             diag.contexts(),
             &["step 1".to_string(), "step 2".to_string()],
@@ -1777,7 +1796,7 @@ mod thread_handle_tests {
         handle.thread_exit_code = Some(7);
         let diag = handle.reemit_error();
         assert_eq!(exit_code_of_diag(&diag), Some(7));
-        assert_eq!(diag.key(), "dsl.eval.async_cancelled");
+        assert_eq!(diag.key(), step_diag::KEY_EVAL_ASYNC_CANCELLED);
     }
 
     #[test]
@@ -1796,7 +1815,7 @@ mod thread_handle_tests {
         let diag = handle.reemit_error();
         let err = anyhow::Error::new(diag.clone());
         assert_eq!(exit_code_of_diag(&diag), Some(7));
-        assert_eq!(diag.key(), "dsl.eval.async_cancelled");
+        assert_eq!(diag.key(), step_diag::KEY_EVAL_ASYNC_CANCELLED);
         let io = err
             .chain()
             .find_map(|cause| cause.downcast_ref::<std::io::Error>())
@@ -1819,8 +1838,11 @@ mod thread_handle_tests {
         let mut handle = bare_handle(Some(join));
         let diag = handle.wait().expect_err("exit request must surface");
         assert_eq!(exit_code_of_diag(&diag), Some(7));
-        assert_eq!(diag.key(), "dsl.eval.exit_requested");
-        assert_eq!(diag.fields().get("code"), Some(&"7".to_string()));
+        assert_eq!(diag.key(), step_diag::KEY_EVAL_EXIT_REQUESTED);
+        assert_eq!(
+            diag.fields().get(step_diag::FIELD_CODE),
+            Some(&"7".to_string())
+        );
         assert_eq!(format!("{diag:#}"), "step 2: EXIT requested with code 7");
     }
 
@@ -1832,8 +1854,11 @@ mod thread_handle_tests {
         handle.thread_exit_code = Some(7);
         let diag = handle.reemit_error();
         assert_eq!(exit_code_of_diag(&diag), Some(7));
-        assert_eq!(diag.key(), "dsl.eval.exit_requested");
-        assert_eq!(diag.fields().get("code"), Some(&"7".to_string()));
+        assert_eq!(diag.key(), step_diag::KEY_EVAL_EXIT_REQUESTED);
+        assert_eq!(
+            diag.fields().get(step_diag::FIELD_CODE),
+            Some(&"7".to_string())
+        );
     }
 }
 

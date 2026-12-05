@@ -1159,6 +1159,20 @@ where
     out as *mut ()
 }
 
+/// One key-path hop failure, site-agnostic: every expansion and eval
+/// site maps these to its own diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraverseError {
+    /// Map hop naming an absent key.
+    MissingKey { key: String },
+    /// Non-numeric segment on a list.
+    BadIndex { segment: String },
+    /// Numeric index past the end of a list.
+    IndexOutOfBounds { index: usize, len: usize },
+    /// Any hop into a scalar value.
+    OnPrimitive { segment: String },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1263,18 +1277,4 @@ mod tests {
         assert_eq!(holders.load(Ordering::SeqCst), 0);
         assert_eq!(inner.available(), 4);
     }
-}
-
-/// One key-path hop failure, site-agnostic: every expansion and eval
-/// site maps these to its own diagnostics.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TraverseError {
-    /// Map hop naming an absent key.
-    MissingKey { key: String },
-    /// Non-numeric segment on a list.
-    BadIndex { segment: String },
-    /// Numeric index past the end of a list.
-    IndexOutOfBounds { index: usize, len: usize },
-    /// Any hop into a scalar value.
-    OnPrimitive { segment: String },
 }

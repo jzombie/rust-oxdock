@@ -1,0 +1,1904 @@
+use std::collections::HashMap;
+
+use oxdock_diagnostics::{DiagnosticResult, Span};
+use oxdock_fs::GuardedPath;
+use oxdock_parser::{GuardExpr, ModuleTable, Step, StepKind, TypeTag};
+
+use super::diagnostics as import_diag;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UnitId(pub u32);
+
+impl UnitId {
+    pub const ENTRY: UnitId = UnitId(0);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HostModId(pub u16);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImportSiteId(pub u32);
+
+/// Bit set over a unit's `ImportSiteId` values: one bit per site
+/// index. Single owner for executed-import tracking (`TYPES()` /
+/// `TYPE_DESCRIBE()` / `FUNCS()` / `DESCRIBE()` filter the same
+/// `ScopeGraph` through these bits). Dense, no hash lookups at
+/// runtime.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportSiteSet {
+    bits: Vec<u64>,
+}
+
+impl ImportSiteSet {
+    pub fn new() -> Self {
+        Self { bits: Vec::new() }
+    }
+
+    pub fn insert(&mut self, site: ImportSiteId) {
+        let idx = site.0 as usize;
+        let word = idx / 64;
+        if self.bits.len() <= word {
+            self.bits.resize(word + 1, 0);
+        }
+        self.bits[word] |= 1u64 << (idx % 64);
+    }
+
+    pub fn contains(&self, site: &ImportSiteId) -> bool {
+        let idx = site.0 as usize;
+        let word = idx / 64;
+        self.bits
+            .get(word)
+            .is_some_and(|w| (w & (1u64 << (idx % 64))) != 0)
+    }
+
+    pub fn len(&self) -> usize {
+        self.bits.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = ImportSiteId> + '_ {
+        self.bits.iter().enumerate().flat_map(|(word, bits)| {
+            (0..64).filter_map(move |bit| {
+                ((bits >> bit) & 1 == 1).then_some(ImportSiteId((word * 64 + bit) as u32))
+            })
+        })
+    }
+}
+
+impl FromIterator<ImportSiteId> for ImportSiteSet {
+    fn from_iter<I: IntoIterator<Item = ImportSiteId>>(iter: I) -> Self {
+        let mut set = Self::new();
+        for site in iter {
+            set.insert(site);
+        }
+        set
+    }
+}
+
+impl<'a> FromIterator<&'a ImportSiteId> for ImportSiteSet {
+    fn from_iter<I: IntoIterator<Item = &'a ImportSiteId>>(iter: I) -> Self {
+        let mut set = Self::new();
+        for site in iter {
+            set.insert(*site);
+        }
+        set
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportDirective {
+    HostModule {
+        host: String,
+        span: Span,
+    },
+    HostTypes {
+        host: String,
+        alias: Option<String>,
+        types: Vec<String>,
+        span: Span,
+    },
+    FileFull {
+        path: String,
+        alias: String,
+        span: Span,
+    },
+    FileHarvest {
+        path: String,
+        alias: Option<String>,
+        funcs: Vec<String>,
+        types: Vec<String>,
+        span: Span,
+    },
+}
+
+impl ImportDirective {
+    pub fn lower(
+        kind: &StepKind,
+        span: Span,
+        file_exists: bool,
+        modules_contains: bool,
+    ) -> Option<ImportDirective> {
+        match kind {
+            StepKind::ImportFile { path, alias } => Some(ImportDirective::FileFull {
+                path: path.clone(),
+                alias: alias.clone(),
+                span,
+            }),
+            StepKind::ImportFuncs {
+                path,
+                alias,
+                func_names,
+                type_names,
+            } => {
+                if oxdock_parser::is_bare_module_parts(
+                    path,
+                    alias.as_deref(),
+                    func_names,
+                    type_names,
+                ) {
+                    return Some(ImportDirective::HostModule {
+                        host: path.clone(),
+                        span,
+                    });
+                }
+                if super::import::is_host_type_harvest_site(
+                    file_exists,
+                    modules_contains,
+                    func_names,
+                    type_names,
+                ) {
+                    return Some(ImportDirective::HostTypes {
+                        host: path.clone(),
+                        alias: alias.clone(),
+                        types: type_names.clone(),
+                        span,
+                    });
+                }
+                Some(ImportDirective::FileHarvest {
+                    path: path.clone(),
+                    alias: alias.clone(),
+                    funcs: func_names.clone(),
+                    types: type_names.clone(),
+                    span,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn host(&self) -> Option<&str> {
+        match self {
+            ImportDirective::HostModule { host, .. } | ImportDirective::HostTypes { host, .. } => {
+                Some(host)
+            }
+            ImportDirective::FileFull { .. } | ImportDirective::FileHarvest { .. } => None,
+        }
+    }
+
+    /// Span-ignoring structural equality: same variant with equal
+    /// fields, so runtime executed directives match compile-time
+    /// unit-top entries without span noise. Single owner for the
+    /// comparison; `unit_top_cache_ready` is the only caller.
+    pub(crate) fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                ImportDirective::HostModule { host, .. },
+                ImportDirective::HostModule { host: h, .. },
+            ) => host == h,
+            (
+                ImportDirective::HostTypes {
+                    host, alias, types, ..
+                },
+                ImportDirective::HostTypes {
+                    host: h,
+                    alias: a,
+                    types: t,
+                    ..
+                },
+            ) => host == h && alias == a && types == t,
+            (
+                ImportDirective::FileFull { path, alias, .. },
+                ImportDirective::FileFull {
+                    path: p, alias: a, ..
+                },
+            ) => path == p && alias == a,
+            (
+                ImportDirective::FileHarvest {
+                    path,
+                    alias,
+                    funcs,
+                    types,
+                    ..
+                },
+                ImportDirective::FileHarvest {
+                    path: p,
+                    alias: a,
+                    funcs: f,
+                    types: t,
+                    ..
+                },
+            ) => path == p && alias == a && funcs == f && types == t,
+            _ => false,
+        }
+    }
+}
+
+/// Structural key for one runtime import: mirrors
+/// `ImportDirective::lower` field for field (spans excluded), so
+/// execution maps an executed `IMPORT` step back to its
+/// compile-time `ImportSiteId`. Call sites construct the variant
+/// matching the branch taken, so no probe is restated at record
+/// time. Single owner for the lowering mirror.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ImportSiteKey {
+    HostModule {
+        host: String,
+    },
+    HostTypes {
+        host: String,
+        alias: Option<String>,
+        types: Vec<String>,
+    },
+    FileFull {
+        path: String,
+        alias: String,
+    },
+    FileHarvest {
+        path: String,
+        alias: Option<String>,
+        funcs: Vec<String>,
+        types: Vec<String>,
+    },
+}
+
+fn site_key_matches(directive: &ImportDirective, key: &ImportSiteKey) -> bool {
+    match (directive, key) {
+        (ImportDirective::HostModule { host, .. }, ImportSiteKey::HostModule { host: h }) => {
+            host == h
+        }
+        (
+            ImportDirective::HostTypes {
+                host, alias, types, ..
+            },
+            ImportSiteKey::HostTypes {
+                host: h,
+                alias: a,
+                types: t,
+            },
+        ) => host == h && alias == a && types == t,
+        (
+            ImportDirective::FileFull { path, alias, .. },
+            ImportSiteKey::FileFull { path: p, alias: a },
+        ) => path == p && alias == a,
+        (
+            ImportDirective::FileHarvest {
+                path,
+                alias,
+                funcs,
+                types,
+                ..
+            },
+            ImportSiteKey::FileHarvest {
+                path: p,
+                alias: a,
+                funcs: f,
+                types: t,
+            },
+        ) => path == p && alias == a && funcs == f && types == t,
+        _ => false,
+    }
+}
+
+/// First site in `directives` whose directive structurally matches
+/// `key` and whose `is_unit_top` matches `unit_top`. First-wins is
+/// observationally sufficient: duplicate imports expose identical
+/// names, and the executed-set container (unit-top vs live frame)
+/// carries the scoping, never the site identity.
+pub(crate) fn find_import_site(
+    directives: &[SitedDirective],
+    key: &ImportSiteKey,
+    unit_top: bool,
+) -> Option<ImportSiteId> {
+    directives
+        .iter()
+        .filter(|sited| sited.is_unit_top == unit_top)
+        .find(|sited| site_key_matches(&sited.directive, key))
+        .map(|sited| sited.site)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SitedDirective {
+    pub unit: UnitId,
+    pub site: ImportSiteId,
+    pub step_idx: usize,
+    pub is_unit_top: bool,
+    pub guard: Option<GuardExpr>,
+    pub directive: ImportDirective,
+    /// Resolved defining file key for file imports (`FileFull` /
+    /// `FileHarvest`): `Some` when the path resolves to a closure
+    /// file, `None` for host directives or unresolvable paths (host
+    /// fallback). Computed once in `compile_closure` so runtime
+    /// alias projection never re-resolves paths.
+    pub defining: Option<String>,
+}
+
+pub fn lower_imports(
+    lowered: &[LoweredStep],
+    table: &ModuleTable,
+    mut probe_file: impl FnMut(&str) -> bool,
+) -> Vec<(
+    ImportDirective,
+    usize,
+    bool,
+    Option<oxdock_parser::GuardExpr>,
+)> {
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    collect_imports(
+        lowered,
+        table,
+        &mut probe_file,
+        &mut idx,
+        false,
+        true,
+        &mut out,
+    );
+    out
+}
+
+/// Conservative import enumeration for validation: every `IMPORT`
+/// site in walk order, including dead-guard and nested-body sites
+/// that never execute. Validation is conservative like expansion,
+/// so a broken harvest fails even where it cannot run. Single owner
+/// with `lower_imports`: the leaf classification runs through
+/// `ImportDirective::lower` once; only the dead-guard prune differs.
+pub fn lower_imports_conservative(
+    lowered: &[LoweredStep],
+    table: &ModuleTable,
+    mut probe_file: impl FnMut(&str) -> bool,
+) -> Vec<(
+    ImportDirective,
+    usize,
+    bool,
+    Option<oxdock_parser::GuardExpr>,
+)> {
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    collect_imports(
+        lowered,
+        table,
+        &mut probe_file,
+        &mut idx,
+        false,
+        false,
+        &mut out,
+    );
+    out
+}
+
+pub(crate) fn lowered_leaf_count(nodes: &[LoweredStep]) -> usize {
+    nodes
+        .iter()
+        .map(|node| match node {
+            LoweredStep::Leaf(_) => 1,
+            LoweredStep::Block { body, .. } => lowered_leaf_count(body),
+        })
+        .sum()
+}
+
+fn collect_imports(
+    lowered: &[LoweredStep],
+    table: &ModuleTable,
+    probe_file: &mut impl FnMut(&str) -> bool,
+    idx: &mut usize,
+    in_block: bool,
+    prune_dead: bool,
+    out: &mut Vec<(
+        ImportDirective,
+        usize,
+        bool,
+        Option<oxdock_parser::GuardExpr>,
+    )>,
+) {
+    for node in lowered {
+        match node {
+            LoweredStep::Block { body, guard, .. } => {
+                if prune_dead
+                    && guard
+                        .as_ref()
+                        .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                {
+                    // Dead blocks never execute, but their leaves still
+                    // occupy flat `steps` positions: advance past them so
+                    // later `step_idx` values stay aligned with the raw
+                    // indices `unit_earliest_calls` compares against.
+                    // `lower_blocks` never emits guarded blocks today, so
+                    // this fires only for synthetic trees (pinned below);
+                    // without it a future guarded emission would skew
+                    // every later index fail-open.
+                    *idx += lowered_leaf_count(body);
+                    continue;
+                }
+                collect_imports(body, table, probe_file, idx, true, prune_dead, out);
+            }
+            LoweredStep::Leaf(step) => {
+                let at = *idx;
+                *idx += 1;
+                if prune_dead
+                    && step
+                        .guard
+                        .as_ref()
+                        .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                {
+                    continue;
+                }
+                // Function bodies and structured arms (`IF` / `FOR` /
+                // `WHILE` / `SWITCH` / ...) hold live imports too: they
+                // execute when the body runs, so the closure tracks
+                // them as non-unit-top sites. A throwaway counter keeps
+                // the unit-top leaf sequence aligned with the call
+                // graph; non-unit-top sites never compare step
+                // indices (visibility filters them out).
+                if let StepKind::FuncDef { body, .. } = &step.kind {
+                    let mut nested = 0usize;
+                    collect_imports(
+                        &lower_blocks(body),
+                        table,
+                        probe_file,
+                        &mut nested,
+                        true,
+                        prune_dead,
+                        out,
+                    );
+                    continue;
+                }
+                for child_body in super::import::child_bodies(&step.kind) {
+                    if child_body.is_empty() {
+                        continue;
+                    }
+                    let mut nested = 0usize;
+                    collect_imports(
+                        &lower_blocks(child_body),
+                        table,
+                        probe_file,
+                        &mut nested,
+                        true,
+                        prune_dead,
+                        out,
+                    );
+                }
+                let is_import = matches!(
+                    step.kind,
+                    StepKind::ImportFile { .. } | StepKind::ImportFuncs { .. }
+                );
+                if !is_import {
+                    continue;
+                }
+                let (file_exists, modules_contains) = match &step.kind {
+                    StepKind::ImportFile { path, .. } => (probe_file(path), false),
+                    StepKind::ImportFuncs { path, .. } => {
+                        let exists = probe_file(path);
+                        let known = table.modules.contains_key(path);
+                        (exists, known)
+                    }
+                    _ => (false, false),
+                };
+                if let Some(directive) =
+                    ImportDirective::lower(&step.kind, step.span(), file_exists, modules_contains)
+                {
+                    out.push((directive, at, !in_block, step.guard.clone()));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn with_sites(
+    unit: UnitId,
+    directives: Vec<(
+        ImportDirective,
+        usize,
+        bool,
+        Option<oxdock_parser::GuardExpr>,
+    )>,
+) -> Vec<SitedDirective> {
+    directives
+        .into_iter()
+        .enumerate()
+        .map(
+            |(idx, (directive, step_idx, is_unit_top, guard))| SitedDirective {
+                unit,
+                site: ImportSiteId(idx as u32),
+                step_idx,
+                is_unit_top,
+                guard,
+                directive,
+                defining: None,
+            },
+        )
+        .collect()
+}
+
+fn assign_host_mods(directives: &HashMap<UnitId, Vec<SitedDirective>>) -> Vec<(String, HostModId)> {
+    let mut units: Vec<UnitId> = directives.keys().copied().collect();
+    units.sort_by_key(|unit| unit.0);
+    let mut hosts: Vec<(String, HostModId)> = Vec::new();
+    for unit in units {
+        for sited in &directives[&unit] {
+            if let Some(name) = sited.directive.host()
+                && !hosts.iter().any(|(h, _)| h == name)
+            {
+                hosts.push((name.to_string(), HostModId(hosts.len() as u16)));
+            }
+        }
+    }
+    hosts
+}
+
+#[derive(Debug, Clone)]
+pub enum LoweredStep {
+    Leaf(Box<Step>),
+    Block {
+        guard: Option<GuardExpr>,
+        body: Vec<LoweredStep>,
+        line: usize,
+        col: usize,
+    },
+}
+
+pub fn lower_blocks(steps: &[Step]) -> Vec<LoweredStep> {
+    let mut stack: Vec<Vec<LoweredStep>> = vec![Vec::new()];
+    let mut block_meta: Vec<(Option<GuardExpr>, usize, usize)> = Vec::new();
+    for step in steps {
+        for _ in 0..step.scope_enter {
+            stack.push(Vec::new());
+            block_meta.push((None, step.line, step.col));
+        }
+        let mut leaf = step.clone();
+        leaf.scope_enter = 0;
+        leaf.scope_exit = 0;
+        if let Some(top) = stack.last_mut() {
+            top.push(LoweredStep::Leaf(Box::new(leaf)));
+        }
+        for _ in 0..step.scope_exit {
+            if stack.len() <= 1 {
+                break;
+            }
+            let body = stack.pop().unwrap_or_default();
+            let (guard, line, col) = block_meta.pop().unwrap_or((None, step.line, step.col));
+            let block = LoweredStep::Block {
+                guard,
+                body,
+                line,
+                col,
+            };
+            if let Some(top) = stack.last_mut() {
+                top.push(block);
+            }
+        }
+    }
+    while stack.len() > 1 {
+        let body = stack.pop().unwrap_or_default();
+        let (guard, line, col) = block_meta.pop().unwrap_or((None, 0, 0));
+        let block = LoweredStep::Block {
+            guard,
+            body,
+            line,
+            col,
+        };
+        if let Some(top) = stack.last_mut() {
+            top.push(block);
+        }
+    }
+    stack.pop().unwrap_or_default()
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ClosureGraph {
+    pub files: Vec<super::import::ClosureFile>,
+    pub exports: Vec<String>,
+    pub directives: HashMap<UnitId, Vec<SitedDirective>>,
+    pub host_mods: Vec<(String, HostModId)>,
+    pub blocks: HashMap<UnitId, Vec<LoweredStep>>,
+    pub scopes: HashMap<UnitId, super::type_binder::ScopeGraph>,
+    pub calls: HashMap<UnitId, super::type_binder::CallGraph>,
+    pub visible: HashMap<UnitId, HashMap<String, ImportSiteSet>>,
+    pub func_sigs: HashMap<UnitId, Vec<super::type_binder::BoundFuncSig>>,
+    pub binds: HashMap<UnitId, Vec<super::type_binder::BoundBind>>,
+    pub type_aliases: HashMap<UnitId, Vec<super::type_binder::BoundTypeAlias>>,
+    pub bound_exprs: HashMap<UnitId, Vec<super::type_binder::BoundVarRef>>,
+    pub return_proofs: HashMap<UnitId, Vec<super::type_binder::FuncReturnProof>>,
+}
+
+impl ClosureGraph {
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+}
+
+/// File-existence probes for one unit's every `IMPORT` path:
+/// precomputed once so the binder lowers imports without I/O.
+/// Stack and dir mirror the `lower_imports` probe at each unit.
+fn probe_import_paths<P: oxdock_process::ProcessManager>(
+    state: &super::state::ExecState<P>,
+    dir: &GuardedPath,
+    stack: &[GuardedPath],
+    directives: &[SitedDirective],
+) -> HashMap<String, bool> {
+    let mut out = HashMap::new();
+    for sited in directives {
+        let path =
+            match &sited.directive {
+                ImportDirective::HostModule { host, .. }
+                | ImportDirective::HostTypes { host, .. } => host.clone(),
+                ImportDirective::FileFull { path, .. }
+                | ImportDirective::FileHarvest { path, .. } => path.clone(),
+            };
+        out.entry(path.clone())
+            .or_insert_with(|| super::import::top_level_file_exists(state, dir, stack, &path));
+    }
+    out
+}
+
+pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
+    state: &mut super::state::ExecState<P>,
+    steps: &[Step],
+) -> DiagnosticResult<ClosureGraph> {
+    let files = super::import::expand_import_closure(state, steps)?;
+    let resolved = super::static_check::validate_script_closure(steps, &files, state)?;
+    let mut exports = Vec::new();
+    for file in &files {
+        exports.extend(file.exports.types.iter().cloned());
+    }
+    let table = state.module_table.clone();
+    let base = super::import::import_base(state);
+    let mut blocks = HashMap::new();
+    blocks.insert(UnitId::ENTRY, lower_blocks(steps));
+    for (idx, file) in files.iter().enumerate() {
+        blocks.insert(
+            UnitId((idx as u32).saturating_add(1)),
+            lower_blocks(&file.steps),
+        );
+    }
+    let mut directives: HashMap<UnitId, Vec<SitedDirective>> = HashMap::new();
+    directives.insert(
+        UnitId::ENTRY,
+        with_sites(
+            UnitId::ENTRY,
+            lower_imports(&blocks[&UnitId::ENTRY], &table, |path| {
+                super::import::top_level_file_exists(state, &base, &[], path)
+            }),
+        ),
+    );
+    for (idx, file) in files.iter().enumerate() {
+        let unit = UnitId((idx as u32).saturating_add(1));
+        let dir = file.dir.clone();
+        directives.insert(
+            unit,
+            with_sites(
+                unit,
+                lower_imports(&blocks[&unit], &table, |path| {
+                    super::import::top_level_file_exists(
+                        state,
+                        &dir,
+                        std::slice::from_ref(&dir),
+                        path,
+                    )
+                }),
+            ),
+        );
+    }
+    // Compile-once file-key resolution for alias projection: every
+    // `FileFull` / `FileHarvest` site records its defining file key
+    // now, so runtime never re-resolves paths. Host directives and
+    // unresolvable paths keep `None` (host fallback at read time).
+    {
+        let entry_parent = state.entry_file.as_ref().and_then(|entry| entry.parent());
+        let mut units: Vec<UnitId> = directives.keys().copied().collect();
+        units.sort_by_key(|unit| unit.0);
+        for unit in units {
+            let (dir, is_entry) = if unit == UnitId::ENTRY {
+                (base.clone(), true)
+            } else {
+                match files.get(unit.0 as usize - 1) {
+                    Some(file) => (file.dir.clone(), false),
+                    None => continue,
+                }
+            };
+            if let Some(list) = directives.get_mut(&unit) {
+                for sited in list.iter_mut() {
+                    let path = match &sited.directive {
+                        ImportDirective::FileFull { path, .. }
+                        | ImportDirective::FileHarvest { path, .. } => path.clone(),
+                        ImportDirective::HostModule { .. } | ImportDirective::HostTypes { .. } => {
+                            continue;
+                        }
+                    };
+                    sited.defining = super::import::resolve_static_top_level(
+                        entry_parent.as_ref(),
+                        &dir,
+                        &files,
+                        &path,
+                        is_entry,
+                    );
+                }
+            }
+        }
+    }
+    let host_mods = assign_host_mods(&directives);
+    /// Single owner for `UnitId` retention keys: entry maps to the
+    /// entry sentinel, file units map to their file key. Fails closed
+    /// with a keyed diagnostic on out-of-bounds units.
+    fn retention_key(
+        unit: &UnitId,
+        files: &[super::import::ClosureFile],
+    ) -> DiagnosticResult<String> {
+        if *unit == UnitId::ENTRY {
+            return Ok(super::import::ENTRY_UNIT.to_string());
+        }
+        files
+            .get(unit.0 as usize - 1)
+            .map(|f| f.key.clone())
+            .ok_or_else(|| super::diagnostics::eval_closure_missing(&format!("unit {}", unit.0)))
+    }
+    let mut scopes = HashMap::new();
+    let mut calls = HashMap::new();
+    for (unit, lowered) in &blocks {
+        scopes.insert(*unit, super::type_binder::build_scope_graph(*unit, lowered));
+        calls.insert(*unit, super::type_binder::build_call_graph(lowered));
+    }
+    let mut visible = HashMap::new();
+    for (unit, lowered) in &blocks {
+        let empty_calls = super::type_binder::CallGraph::default();
+        let unit_calls = calls.get(unit).unwrap_or(&empty_calls);
+        let empty: Vec<SitedDirective> = Vec::new();
+        let unit_directives = directives.get(unit).unwrap_or(&empty);
+        visible.insert(
+            *unit,
+            super::type_binder::build_visible_imports(lowered, unit_calls, unit_directives),
+        );
+    }
+    let mut func_sigs: HashMap<UnitId, Vec<super::type_binder::BoundFuncSig>> = HashMap::new();
+    let mut binds = HashMap::new();
+    let mut type_aliases: HashMap<UnitId, Vec<super::type_binder::BoundTypeAlias>> = HashMap::new();
+    let mut bound_exprs = HashMap::new();
+    let mut return_proofs = HashMap::new();
+    let targets_all = resolved.targets_all;
+    let type_exports = resolved.type_exports;
+    let entry_parent = state.entry_file.as_ref().and_then(|entry| entry.parent());
+    let table = &state.module_table;
+    let snapshot = &state.type_env;
+    let mut ordered: Vec<UnitId> = blocks.keys().copied().collect();
+    ordered.sort_by_key(|unit| unit.0);
+    for unit in ordered {
+        let lowered = &blocks[&unit];
+        let (key, dir, is_entry, probe_stack): (&str, GuardedPath, bool, Vec<GuardedPath>) =
+            if unit == UnitId::ENTRY {
+                (super::import::ENTRY_UNIT, base.clone(), true, Vec::new())
+            } else {
+                let file = files
+                    .get(unit.0 as usize - 1)
+                    .unwrap_or_else(|| panic!("closure unit without file"));
+                let stack = vec![file.dir.clone()];
+                (file.key.as_str(), file.dir.clone(), false, stack)
+            };
+        let unit_scopes = &scopes[&unit];
+        let empty_calls = super::type_binder::CallGraph::default();
+        let unit_calls = calls.get(&unit).unwrap_or(&empty_calls);
+        let empty_targets: super::native::AliasTargets = HashMap::new();
+        let targets = targets_all.get(key).unwrap_or(&empty_targets);
+        let empty_directives: Vec<SitedDirective> = Vec::new();
+        let unit_directives = directives.get(&unit).unwrap_or(&empty_directives);
+        let file_exists = probe_import_paths(state, &dir, &probe_stack, unit_directives);
+        let bind_ctx = super::type_binder::BindImportCtx {
+            unit_key: key,
+            unit_targets: targets,
+            all_targets: &targets_all,
+            type_exports: &type_exports,
+            snapshot,
+            files: &files,
+            dir: dir.clone(),
+            entry_parent: entry_parent.clone(),
+            is_entry,
+            table,
+            file_exists,
+        };
+        let unit_entries = super::type_binder::unit_top_harvest_view(unit_directives, &bind_ctx)?;
+        // One lexical pass per unit: binds, refs, and import
+        // frames share the scope cursor and env, so they can never
+        // disagree.
+        let program = super::type_binder::bind_program(super::type_binder::BindProgramInput {
+            lowered,
+            scopes: unit_scopes,
+            calls: unit_calls,
+            directives: unit_directives,
+            ctx: &bind_ctx,
+            unit_top_entries: &unit_entries,
+        })?;
+        func_sigs.insert(
+            unit,
+            super::type_binder::bind_unit_func_sigs(
+                lowered,
+                unit_scopes,
+                &mut |name, params| {
+                    snapshot.resolve_script_params_visible(
+                        key,
+                        targets,
+                        &type_exports,
+                        name,
+                        params,
+                        None,
+                        Some(&unit_entries),
+                    )
+                },
+                &mut |name, spelling| {
+                    snapshot
+                        .resolve_tag_with_targets_visible(
+                            key,
+                            targets,
+                            &type_exports,
+                            spelling,
+                            None,
+                            Some(&unit_entries),
+                        )
+                        .map_err(|err| super::diagnostics::check_func_tag(name, err))
+                        .and_then(|tag| {
+                            snapshot
+                                .check_return_tag(&format!("function `{name}` returns"), &tag)
+                                .map_err(|err| super::diagnostics::check_func_tag(name, err))?;
+                            Ok(tag)
+                        })
+                },
+            )?,
+        );
+        binds.insert(unit, program.binds);
+        bound_exprs.insert(unit, program.refs);
+        return_proofs.insert(
+            unit,
+            super::type_binder::prove_unit_func_returns(lowered, &func_sigs[&unit], unit_scopes)?,
+        );
+    }
+    // Bound `TYPE` aliases per unit: single owner is the table build
+    // above (`build_unit_tables` returns the bound vectors it
+    // projected the tables from). Reused here without a second table
+    // lookup so tables and bound vectors can never drift. Length
+    // equality against the registry stays the exact-coverage gate.
+    {
+        let units = &state.type_env.type_registry.units;
+        let mut resolved_aliases = resolved.type_aliases;
+        let entry_bound = resolved_aliases
+            .remove(super::import::ENTRY_UNIT)
+            .ok_or_else(|| super::diagnostics::eval_closure_missing(super::import::ENTRY_UNIT))?;
+        let entry_table = units
+            .get(super::import::ENTRY_UNIT)
+            .ok_or_else(|| super::diagnostics::eval_closure_missing(super::import::ENTRY_UNIT))?;
+        if entry_bound.len() != entry_table.len() {
+            return Err(super::diagnostics::eval_closure_missing(
+                super::import::ENTRY_UNIT,
+            ));
+        }
+        type_aliases.insert(UnitId::ENTRY, entry_bound);
+        for (idx, file) in files.iter().enumerate() {
+            let unit = UnitId((idx as u32).saturating_add(1));
+            let file_bound = resolved_aliases
+                .remove(file.key.as_str())
+                .ok_or_else(|| super::diagnostics::eval_closure_missing(file.key.as_str()))?;
+            let file_table = units
+                .get(file.key.as_str())
+                .ok_or_else(|| super::diagnostics::eval_closure_missing(file.key.as_str()))?;
+            if file_bound.len() != file_table.len() {
+                return Err(super::diagnostics::eval_closure_missing(file.key.as_str()));
+            }
+            type_aliases.insert(unit, file_bound);
+        }
+    }
+    // Atomic retention: all fallible passes succeeded, so publish
+    // the bound program once. Failed compilations leave the prior
+    // `Arc` untouched instead of tearing half-mutated maps.
+    // `ClosureGraph` still owns the `UnitId`-keyed tables until the
+    // bound executor retires it; retention clones the vectors once.
+    {
+        let mut retained = super::state::RetainedClosure::default();
+        for (unit, list) in &directives {
+            retained
+                .directives
+                .insert(retention_key(unit, &files)?, list.clone());
+        }
+        for (unit, graph) in &scopes {
+            retained
+                .scopes
+                .insert(retention_key(unit, &files)?, graph.clone());
+        }
+        for (unit, list) in &binds {
+            retained
+                .binds
+                .insert(retention_key(unit, &files)?, list.clone());
+        }
+        for (unit, list) in &func_sigs {
+            retained
+                .func_sigs
+                .insert(retention_key(unit, &files)?, list.clone());
+        }
+        for (unit, list) in &return_proofs {
+            retained
+                .return_proofs
+                .insert(retention_key(unit, &files)?, list.clone());
+        }
+        for (unit, list) in &type_aliases {
+            retained
+                .type_aliases
+                .insert(retention_key(unit, &files)?, list.clone());
+        }
+        for file in &files {
+            retained
+                .file_exports
+                .insert(file.key.clone(), file.exports.types.clone());
+        }
+        // Sited bare harvest edges: one entry per `FileHarvest` or
+        // `HostTypes` site per harvested name, resolved to the
+        // defining file key (or owning host) now so runtime filters
+        // by executed sites without re-resolving paths. Dead guards
+        // never appear here (directive lowering pruned them), so
+        // skipped imports cannot shadow executed ones. Builtin names
+        // are never retained: they resolve through the builtin branch
+        // exactly like unharvested names.
+        for (unit, list) in &directives {
+            let unit_key = retention_key(unit, &files)?;
+            let (dir, is_entry) = if *unit == UnitId::ENTRY {
+                (base.clone(), true)
+            } else {
+                let file = files.get(unit.0 as usize - 1).ok_or_else(|| {
+                    super::diagnostics::eval_closure_missing(&format!("unit {}", unit.0))
+                })?;
+                (file.dir.clone(), false)
+            };
+            for sited in list {
+                match &sited.directive {
+                    ImportDirective::FileHarvest {
+                        path,
+                        alias: None,
+                        funcs,
+                        types,
+                        ..
+                    } => {
+                        if funcs.is_empty() && types.is_empty() {
+                            continue;
+                        }
+                        let defining = super::import::resolve_static_top_level(
+                            entry_parent.as_ref(),
+                            &dir,
+                            &files,
+                            path,
+                            is_entry,
+                        );
+                        if !funcs.is_empty()
+                            && let Some(defining_key) = defining.clone()
+                        {
+                            let edges = retained.func_harvests.entry(unit_key.clone()).or_default();
+                            for name in funcs {
+                                edges.push(super::state::RetainedFuncHarvest {
+                                    site: sited.site,
+                                    is_unit_top: sited.is_unit_top,
+                                    name: name.clone(),
+                                    defining: defining_key.clone(),
+                                });
+                            }
+                        }
+                        if !types.is_empty() {
+                            let edges = retained.type_harvests.entry(unit_key.clone()).or_default();
+                            for name in types {
+                                if TypeTag::builtin(name).is_some() {
+                                    continue;
+                                }
+                                let origin = match &defining {
+                                    Some(file) => {
+                                        super::state::TypeHarvestOrigin::File { file: file.clone() }
+                                    }
+                                    None => {
+                                        super::state::TypeHarvestOrigin::Host { host: path.clone() }
+                                    }
+                                };
+                                edges.push(super::state::RetainedTypeHarvest {
+                                    site: sited.site,
+                                    is_unit_top: sited.is_unit_top,
+                                    name: name.clone(),
+                                    origin,
+                                });
+                            }
+                        }
+                    }
+                    ImportDirective::HostTypes {
+                        host,
+                        alias: None,
+                        types,
+                        ..
+                    } => {
+                        if types.is_empty() {
+                            continue;
+                        }
+                        let edges = retained.type_harvests.entry(unit_key.clone()).or_default();
+                        for name in types {
+                            if TypeTag::builtin(name).is_some() {
+                                continue;
+                            }
+                            edges.push(super::state::RetainedTypeHarvest {
+                                site: sited.site,
+                                is_unit_top: sited.is_unit_top,
+                                name: name.clone(),
+                                origin: super::state::TypeHarvestOrigin::Host {
+                                    host: host.clone(),
+                                },
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        state.closure = std::sync::Arc::new(retained);
+    }
+    Ok(ClosureGraph {
+        files,
+        exports,
+        directives,
+        host_mods,
+        blocks,
+        scopes,
+        calls,
+        visible,
+        func_sigs,
+        binds,
+        type_aliases,
+        bound_exprs,
+        return_proofs,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct DryRunStep {
+    pub file: String,
+    pub step: Step,
+}
+
+/// Bundled inputs for [`dry_run_listing`]: the compiled closure and
+/// the entry label shown for entry-unit steps. One struct so the
+/// preview entry points never restate the pair.
+pub struct DryRunInput<'a> {
+    pub graph: &'a ClosureGraph,
+    pub entry_label: &'a str,
+}
+
+/// Dry-run listing over the compiled closure: entry steps in order
+/// with file bodies inlined at their import positions, harvest
+/// imports contributing nested imports only. Reads the retained
+/// `blocks`/`files`/`directives` (folded scope trees, parsed bodies,
+/// compile-time file classification), so no step is re-parsed and no
+/// scope arithmetic is restated. Fail-closed on graph inconsistency
+/// (files the directives name but the closure lacks); cycles cannot
+/// survive compilation, and a revisit still fails with the
+/// import-cycle diagnostic instead of recursing forever.
+pub fn dry_run_listing(input: &DryRunInput<'_>) -> DiagnosticResult<Vec<DryRunStep>> {
+    let mut walker = DryRunWalker {
+        graph: input.graph,
+        entry_label: input.entry_label,
+        stack: Vec::new(),
+        out: Vec::new(),
+    };
+    walker.walk_unit(UnitId::ENTRY)?;
+    Ok(walker.out)
+}
+
+/// One dry-run recursion target: the defining file unit plus whether
+/// the import inlines the whole body (file import) or nested imports
+/// only (harvest). Named struct, never a bare tuple, so a third
+/// shape fails to compile until handled here.
+struct DryRunTarget {
+    unit: UnitId,
+    full: bool,
+}
+
+/// Single owner for dry-run recursion state: the compiled graph, the
+/// output listing, and the active unit stack for cycle detection.
+/// Every walker frame routes through here, so emission order (entry
+/// steps with bodies inlined at import positions, harvests nested)
+/// lives once instead of across parallel walkers.
+struct DryRunWalker<'a> {
+    graph: &'a ClosureGraph,
+    entry_label: &'a str,
+    stack: Vec<UnitId>,
+    out: Vec<DryRunStep>,
+}
+
+impl DryRunWalker<'_> {
+    /// Display label for one unit: the entry label for entry steps,
+    /// the resolved file key otherwise, mirroring the raw walker.
+    fn label(&self, unit: &UnitId) -> String {
+        if *unit == UnitId::ENTRY {
+            return self.entry_label.to_string();
+        }
+        self.graph
+            .files
+            .get(unit.0 as usize - 1)
+            .map(|file| file.key.clone())
+            .unwrap_or_else(|| self.entry_label.to_string())
+    }
+
+    /// File unit for one resolved key, or `None` when the closure
+    /// holds no such file.
+    fn unit_for_key(&self, key: &str) -> Option<UnitId> {
+        self.graph
+            .files
+            .iter()
+            .position(|file| file.key == key)
+            .map(|idx| UnitId((idx as u32).saturating_add(1)))
+    }
+
+    /// Recursion target for one import leaf: the defining file unit
+    /// the compile step recorded, with full nesting for file imports
+    /// and nested-imports-only for harvests. Host directives and
+    /// paths without a defining file yield `None` (leaf only),
+    /// exactly like the host-type preview did, but read from the
+    /// compiled decision instead of re-probing the filesystem.
+    /// A `defining` key with no matching file fails closed: the
+    /// graph is inconsistent and the preview must not silently
+    /// swallow it.
+    fn target(&self, unit: &UnitId, kind: &StepKind) -> DiagnosticResult<Option<DryRunTarget>> {
+        let (path, full) = match kind {
+            StepKind::ImportFile { path, .. } => (path, true),
+            StepKind::ImportFuncs { path, .. } => (path, false),
+            _ => return Ok(None),
+        };
+        let Some(directives) = self.graph.directives.get(unit) else {
+            return Ok(None);
+        };
+        for sited in directives {
+            let directive_path = match &sited.directive {
+                ImportDirective::FileFull { path, .. } if full => path,
+                ImportDirective::FileHarvest { path, .. } if !full => path,
+                _ => continue,
+            };
+            if directive_path != path {
+                continue;
+            }
+            let Some(key) = sited.defining.as_deref() else {
+                continue;
+            };
+            let Some(target) = self.unit_for_key(key) else {
+                return Err(import_diag::eval_closure_missing(key));
+            };
+            return Ok(Some(DryRunTarget { unit: target, full }));
+        }
+        Ok(None)
+    }
+
+    /// Cycle-guarded unit entry: compiled closures are acyclic, and
+    /// a revisit still fails with the import-cycle diagnostic.
+    fn enter(&mut self, unit: UnitId) -> DiagnosticResult<()> {
+        if self.stack.contains(&unit) {
+            let mut chain: Vec<String> = self.stack.iter().map(|past| self.label(past)).collect();
+            chain.push(self.label(&unit));
+            return Err(import_diag::import_cycle(&chain));
+        }
+        self.stack.push(unit);
+        Ok(())
+    }
+
+    /// Full walk of one unit: every leaf in order, bodies inlined at
+    /// import positions, nested bodies descended.
+    fn walk_unit(&mut self, unit: UnitId) -> DiagnosticResult<()> {
+        self.enter(unit)?;
+        let label = self.label(&unit);
+        let graph = self.graph;
+        let nodes = graph.blocks.get(&unit).map(Vec::as_slice).unwrap_or(&[]);
+        for node in nodes {
+            self.walk_node(&unit, &label, node)?;
+        }
+        self.stack.pop();
+        Ok(())
+    }
+
+    /// Nested-imports-only walk of one harvest target: only top-level
+    /// import leaves emit (braced blocks stay folded, arm interiors
+    /// stay with their steps), then targets recurse in order. Two
+    /// phases so leaves precede inlined bodies exactly like the raw
+    /// walker.
+    fn walk_top_imports(&mut self, unit: UnitId) -> DiagnosticResult<()> {
+        self.enter(unit)?;
+        let label = self.label(&unit);
+        let graph = self.graph;
+        let nodes = graph.blocks.get(&unit).map(Vec::as_slice).unwrap_or(&[]);
+        let mut targets = Vec::new();
+        for node in nodes {
+            let LoweredStep::Leaf(step) = node else {
+                continue;
+            };
+            if step.kind.bare_module_marker().is_some() {
+                continue;
+            }
+            match &step.kind {
+                StepKind::ImportFile { .. } | StepKind::ImportFuncs { .. } => {
+                    self.out.push(DryRunStep {
+                        file: label.clone(),
+                        step: step.as_ref().clone(),
+                    });
+                    if let Some(target) = self.target(&unit, &step.kind)? {
+                        targets.push(target);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for target in targets {
+            if target.full {
+                self.walk_unit(target.unit)?;
+            } else {
+                self.walk_top_imports(target.unit)?;
+            }
+        }
+        self.stack.pop();
+        Ok(())
+    }
+
+    /// One lowered node: leaves emit (bare markers skipped, imports
+    /// recursed, nested bodies descended), blocks descend.
+    fn walk_node(
+        &mut self,
+        unit: &UnitId,
+        label: &str,
+        node: &LoweredStep,
+    ) -> DiagnosticResult<()> {
+        match node {
+            LoweredStep::Leaf(step) => {
+                if step.kind.bare_module_marker().is_some() {
+                    return Ok(());
+                }
+                self.out.push(DryRunStep {
+                    file: label.to_string(),
+                    step: step.as_ref().clone(),
+                });
+                if let Some(target) = self.target(unit, &step.kind)? {
+                    if target.full {
+                        self.walk_unit(target.unit)?;
+                    } else {
+                        self.walk_top_imports(target.unit)?;
+                    }
+                }
+                for child in super::import::child_bodies(&step.kind) {
+                    if child.is_empty() {
+                        continue;
+                    }
+                    for nested in &lower_blocks(child) {
+                        self.walk_node(unit, label, nested)?;
+                    }
+                }
+                Ok(())
+            }
+            LoweredStep::Block { body, .. } => {
+                for nested in body {
+                    self.walk_node(unit, label, nested)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxdock_parser::StepKind;
+
+    fn leaf_step(kind: StepKind, enter: usize, exit: usize) -> Step {
+        Step {
+            guard: None,
+            kind,
+            scope_enter: enter,
+            scope_exit: exit,
+            line: 0,
+            col: 0,
+        }
+    }
+
+    #[test]
+    fn site_set_tracks_bits_without_hash() {
+        let mut set = ImportSiteSet::new();
+        assert!(set.is_empty());
+        set.insert(ImportSiteId(0));
+        set.insert(ImportSiteId(65));
+        assert!(set.contains(&ImportSiteId(0)));
+        assert!(set.contains(&ImportSiteId(65)));
+        assert!(!set.contains(&ImportSiteId(1)));
+        assert_eq!(set.len(), 2);
+        let round: Vec<ImportSiteId> = set.iter().collect();
+        assert!(round.contains(&ImportSiteId(0)));
+        assert!(round.contains(&ImportSiteId(65)));
+    }
+
+    #[test]
+    fn block_fold_nests_flat_markers() {
+        let steps = vec![
+            leaf_step(StepKind::Break, 1, 0),
+            leaf_step(StepKind::Break, 0, 1),
+        ];
+        let tree = lower_blocks(&steps);
+        assert_eq!(tree.len(), 1);
+        match &tree[0] {
+            LoweredStep::Block { body, .. } => assert_eq!(body.len(), 2),
+            LoweredStep::Leaf(_) => panic!("expected a block"),
+        }
+    }
+
+    #[test]
+    fn bare_markers_keep_block_boundaries() {
+        let marker = Step {
+            guard: None,
+            kind: StepKind::ImportFuncs {
+                path: "STD".to_string(),
+                alias: None,
+                func_names: Vec::new(),
+                type_names: Vec::new(),
+            },
+            scope_enter: 1,
+            scope_exit: 1,
+            line: 0,
+            col: 0,
+        };
+        let tree = lower_blocks(&[marker]);
+        assert_eq!(tree.len(), 1);
+        match &tree[0] {
+            LoweredStep::Block { body, .. } => {
+                assert_eq!(body.len(), 1);
+                match &body[0] {
+                    LoweredStep::Leaf(step) => {
+                        assert_eq!(step.scope_enter, 0);
+                        assert_eq!(step.scope_exit, 0);
+                    }
+                    LoweredStep::Block { .. } => panic!("marker stays a leaf"),
+                }
+            }
+            LoweredStep::Leaf(_) => panic!("block boundary lost"),
+        }
+    }
+
+    #[test]
+    fn import_directive_shapes_lower_once() {
+        let bare = StepKind::ImportFuncs {
+            path: "STD".to_string(),
+            alias: None,
+            func_names: Vec::new(),
+            type_names: Vec::new(),
+        };
+        assert!(matches!(
+            ImportDirective::lower(&bare, Span::default(), false, true),
+            Some(ImportDirective::HostModule { .. })
+        ));
+        let harvest = StepKind::ImportFuncs {
+            path: "lib.oxfile".to_string(),
+            alias: Some("L".to_string()),
+            func_names: vec!["F".to_string()],
+            type_names: Vec::new(),
+        };
+        assert!(matches!(
+            ImportDirective::lower(&harvest, Span::default(), true, false),
+            Some(ImportDirective::FileHarvest { .. })
+        ));
+        let full = StepKind::ImportFile {
+            path: "lib.oxfile".to_string(),
+            alias: "L".to_string(),
+        };
+        assert!(matches!(
+            ImportDirective::lower(&full, Span::default(), true, false),
+            Some(ImportDirective::FileFull { .. })
+        ));
+        let host_types = StepKind::ImportFuncs {
+            path: "STD".to_string(),
+            alias: None,
+            func_names: Vec::new(),
+            type_names: vec!["T".to_string()],
+        };
+        assert!(matches!(
+            ImportDirective::lower(&host_types, Span::default(), false, true),
+            Some(ImportDirective::HostTypes { .. })
+        ));
+        assert!(matches!(
+            ImportDirective::lower(&host_types, Span::default(), true, true),
+            Some(ImportDirective::FileHarvest { .. })
+        ));
+    }
+
+    #[test]
+    fn site_and_host_ids_assign_in_order() {
+        let table = oxdock_parser::ModuleTable::default();
+        let steps = vec![
+            leaf_step(
+                StepKind::ImportFuncs {
+                    path: "STD".to_string(),
+                    alias: None,
+                    func_names: Vec::new(),
+                    type_names: Vec::new(),
+                },
+                0,
+                0,
+            ),
+            leaf_step(
+                StepKind::ImportFile {
+                    path: "lib.oxfile".to_string(),
+                    alias: "L".to_string(),
+                },
+                0,
+                0,
+            ),
+        ];
+        let lowered = lower_blocks(&steps);
+        let sited = with_sites(UnitId::ENTRY, lower_imports(&lowered, &table, |_| false));
+        assert_eq!(sited.len(), 2);
+        assert_eq!(sited[0].site, ImportSiteId(0));
+        assert_eq!(sited[1].site, ImportSiteId(1));
+        assert_eq!(sited[0].step_idx, 0);
+        assert_eq!(sited[1].step_idx, 1);
+        assert!(sited[0].is_unit_top && sited[1].is_unit_top);
+        let mut per_unit = HashMap::new();
+        per_unit.insert(UnitId::ENTRY, sited);
+        let hosts = assign_host_mods(&per_unit);
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0], ("STD".to_string(), HostModId(0)));
+    }
+
+    #[test]
+    fn pruned_dead_block_advances_leaf_index() {
+        // Pruned dead-guarded blocks still occupy flat positions:
+        // `collect_imports` advances past their leaves so later
+        // `step_idx` values stay aligned with `steps` indices (the
+        // legacy harvest order compares them directly against
+        // `unit_earliest_calls`). `lower_blocks` never emits guarded
+        // blocks today, so the tree is synthetic; without the advance
+        // the trailing import stamps 0 instead of 2 and any post-call
+        // comparison against it fails open.
+        use oxdock_parser::{Guard, Ns};
+        let dead = GuardExpr::Predicate(Guard::Attr {
+            ns: Ns::Bool,
+            key: None,
+            val: Some("false".to_string()),
+        });
+        assert!(!oxdock_parser::guard_satisfiable(&dead));
+        fn file_leaf(path: &str, alias: &str) -> LoweredStep {
+            LoweredStep::Leaf(Box::new(leaf_step(
+                StepKind::ImportFile {
+                    path: path.to_string(),
+                    alias: alias.to_string(),
+                },
+                0,
+                0,
+            )))
+        }
+        let lowered = vec![
+            LoweredStep::Block {
+                body: vec![file_leaf("a.oxfile", "A"), file_leaf("b.oxfile", "B")],
+                guard: Some(dead),
+                line: 0,
+                col: 0,
+            },
+            file_leaf("c.oxfile", "C"),
+        ];
+        let table = oxdock_parser::ModuleTable::default();
+        let out = lower_imports(&lowered, &table, |_| true);
+        // Pruned sites never enter the output; the lone survivor
+        // must keep its flat index.
+        assert_eq!(out.len(), 1);
+        assert!(out[0].2, "trailing import stays unit-top");
+        assert_eq!(
+            out[0].1, 2,
+            "trailing import must keep its flat index, got: {}",
+            out[0].1
+        );
+    }
+
+    #[test]
+    fn dry_run_target_reads_compiled_file_classification() {
+        use oxdock_diagnostics::Span;
+        use oxdock_fs::GuardedPath;
+        // Host directives have no defining file, so the preview
+        // lists the leaf only; file imports resolve to their unit
+        // with full nesting, harvests with nested-only.
+        let dir = GuardedPath::new_root_from_str(".").expect("root");
+        let steps: Vec<Step> = Vec::new();
+        let file = super::super::import::ClosureFile {
+            key: "lib.oxfile".to_string(),
+            path: "lib.oxfile".to_string(),
+            dir,
+            steps: std::sync::Arc::from(steps),
+            exports: oxdock_parser::Exports {
+                funcs: Vec::new(),
+                types: Vec::new(),
+                consts: Vec::new(),
+            },
+            sites: Vec::new(),
+        };
+        let host_leaf = StepKind::ImportFuncs {
+            path: "STD".to_string(),
+            alias: None,
+            func_names: Vec::new(),
+            type_names: vec!["T".to_string()],
+        };
+        let harvest_leaf = StepKind::ImportFuncs {
+            path: "lib.oxfile".to_string(),
+            alias: None,
+            func_names: Vec::new(),
+            type_names: vec!["T".to_string()],
+        };
+        let full_leaf = StepKind::ImportFile {
+            path: "lib.oxfile".to_string(),
+            alias: "L".to_string(),
+        };
+        let host_directive = SitedDirective {
+            unit: UnitId::ENTRY,
+            site: ImportSiteId(0),
+            step_idx: 0,
+            is_unit_top: true,
+            guard: None,
+            directive: ImportDirective::HostTypes {
+                host: "STD".to_string(),
+                alias: None,
+                types: vec!["T".to_string()],
+                span: Span::default(),
+            },
+            defining: None,
+        };
+        let harvest_directive = SitedDirective {
+            unit: UnitId::ENTRY,
+            site: ImportSiteId(1),
+            step_idx: 1,
+            is_unit_top: true,
+            guard: None,
+            directive: ImportDirective::FileHarvest {
+                path: "lib.oxfile".to_string(),
+                alias: None,
+                funcs: Vec::new(),
+                types: vec!["T".to_string()],
+                span: Span::default(),
+            },
+            defining: Some("lib.oxfile".to_string()),
+        };
+        let full_directive = SitedDirective {
+            unit: UnitId::ENTRY,
+            site: ImportSiteId(2),
+            step_idx: 2,
+            is_unit_top: true,
+            guard: None,
+            directive: ImportDirective::FileFull {
+                path: "lib.oxfile".to_string(),
+                alias: "L".to_string(),
+                span: Span::default(),
+            },
+            defining: Some("lib.oxfile".to_string()),
+        };
+        let mut directives = HashMap::new();
+        directives.insert(
+            UnitId::ENTRY,
+            vec![host_directive, harvest_directive, full_directive],
+        );
+        let graph = ClosureGraph {
+            files: vec![file],
+            directives,
+            ..Default::default()
+        };
+        let walker = DryRunWalker {
+            graph: &graph,
+            entry_label: "entry",
+            stack: Vec::new(),
+            out: Vec::new(),
+        };
+        assert!(
+            walker
+                .target(&UnitId::ENTRY, &host_leaf)
+                .expect("target ok")
+                .is_none()
+        );
+        let harvest = walker
+            .target(&UnitId::ENTRY, &harvest_leaf)
+            .expect("target ok")
+            .expect("harvest resolves");
+        assert_eq!(harvest.unit, UnitId(1));
+        assert!(!harvest.full);
+        let full = walker
+            .target(&UnitId::ENTRY, &full_leaf)
+            .expect("target ok")
+            .expect("full import resolves");
+        assert_eq!(full.unit, UnitId(1));
+        assert!(full.full);
+        let missing = StepKind::ImportFile {
+            path: "absent.oxfile".to_string(),
+            alias: "A".to_string(),
+        };
+        assert!(
+            walker
+                .target(&UnitId::ENTRY, &missing)
+                .expect("target ok")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn dry_run_listing_inlines_full_and_nests_harvest() {
+        use oxdock_diagnostics::Span;
+        use oxdock_fs::GuardedPath;
+        // Emission order: entry full import inlines the whole lib
+        // body; the lib harvest contributes nested imports only
+        // (two phases: leaves first, bodies after); the bare
+        // module marker never lists.
+        fn file(key: &str) -> super::super::import::ClosureFile {
+            super::super::import::ClosureFile {
+                key: key.to_string(),
+                path: key.to_string(),
+                dir: GuardedPath::new_root_from_str(".").expect("root"),
+                steps: std::sync::Arc::from(Vec::<Step>::new()),
+                exports: oxdock_parser::Exports {
+                    funcs: Vec::new(),
+                    types: Vec::new(),
+                    consts: Vec::new(),
+                },
+                sites: Vec::new(),
+            }
+        }
+        fn lined(kind: StepKind, line: usize) -> LoweredStep {
+            let mut step = leaf_step(kind, 0, 0);
+            step.line = line;
+            LoweredStep::Leaf(Box::new(step))
+        }
+        fn full(path: &str, alias: &str, step_idx: usize, site: u32) -> SitedDirective {
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(site),
+                step_idx,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::FileFull {
+                    path: path.to_string(),
+                    alias: alias.to_string(),
+                    span: Span::default(),
+                },
+                defining: Some(path.to_string()),
+            }
+        }
+        let bare = StepKind::ImportFuncs {
+            path: "STD".to_string(),
+            alias: None,
+            func_names: Vec::new(),
+            type_names: Vec::new(),
+        };
+        assert!(bare.bare_module_marker().is_some());
+        let mut blocks = HashMap::new();
+        blocks.insert(
+            UnitId::ENTRY,
+            vec![
+                lined(bare, 1),
+                lined(
+                    StepKind::ImportFile {
+                        path: "lib.oxfile".to_string(),
+                        alias: "L".to_string(),
+                    },
+                    2,
+                ),
+                lined(StepKind::Break, 3),
+            ],
+        );
+        blocks.insert(
+            UnitId(1),
+            vec![
+                lined(StepKind::Break, 10),
+                lined(
+                    StepKind::ImportFuncs {
+                        path: "inner.oxfile".to_string(),
+                        alias: None,
+                        func_names: Vec::new(),
+                        type_names: vec!["T".to_string()],
+                    },
+                    11,
+                ),
+            ],
+        );
+        blocks.insert(
+            UnitId(2),
+            vec![
+                lined(StepKind::Break, 20),
+                lined(
+                    StepKind::ImportFile {
+                        path: "deep.oxfile".to_string(),
+                        alias: "D".to_string(),
+                    },
+                    21,
+                ),
+            ],
+        );
+        blocks.insert(UnitId(3), vec![lined(StepKind::Break, 30)]);
+        let mut directives = HashMap::new();
+        directives.insert(UnitId::ENTRY, vec![full("lib.oxfile", "L", 1, 0)]);
+        directives.insert(
+            UnitId(1),
+            vec![SitedDirective {
+                unit: UnitId(1),
+                site: ImportSiteId(0),
+                step_idx: 1,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::FileHarvest {
+                    path: "inner.oxfile".to_string(),
+                    alias: None,
+                    funcs: Vec::new(),
+                    types: vec!["T".to_string()],
+                    span: Span::default(),
+                },
+                defining: Some("inner.oxfile".to_string()),
+            }],
+        );
+        directives.insert(
+            UnitId(2),
+            vec![SitedDirective {
+                unit: UnitId(2),
+                site: ImportSiteId(0),
+                step_idx: 1,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::FileFull {
+                    path: "deep.oxfile".to_string(),
+                    alias: "D".to_string(),
+                    span: Span::default(),
+                },
+                defining: Some("deep.oxfile".to_string()),
+            }],
+        );
+        let graph = ClosureGraph {
+            files: vec![
+                file("lib.oxfile"),
+                file("inner.oxfile"),
+                file("deep.oxfile"),
+            ],
+            blocks,
+            directives,
+            ..Default::default()
+        };
+        let listing = dry_run_listing(&DryRunInput {
+            graph: &graph,
+            entry_label: "entry",
+        })
+        .expect("listing walks");
+        let got: Vec<(&str, usize)> = listing
+            .iter()
+            .map(|item| (item.file.as_str(), item.step.line))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("entry", 2),
+                ("lib.oxfile", 10),
+                ("lib.oxfile", 11),
+                ("inner.oxfile", 21),
+                ("deep.oxfile", 30),
+                ("entry", 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn dry_run_listing_rejects_cycle() {
+        use oxdock_diagnostics::Span;
+        use oxdock_fs::GuardedPath;
+        // Entry imports `a`, `a` imports `b`, `b` imports `a`:
+        // the revisit fails with the import-cycle diagnostic.
+        fn file(key: &str) -> super::super::import::ClosureFile {
+            super::super::import::ClosureFile {
+                key: key.to_string(),
+                path: key.to_string(),
+                dir: GuardedPath::new_root_from_str(".").expect("root"),
+                steps: std::sync::Arc::from(Vec::<Step>::new()),
+                exports: oxdock_parser::Exports {
+                    funcs: Vec::new(),
+                    types: Vec::new(),
+                    consts: Vec::new(),
+                },
+                sites: Vec::new(),
+            }
+        }
+        fn import_leaf(path: &str, alias: &str) -> LoweredStep {
+            let step = leaf_step(
+                StepKind::ImportFile {
+                    path: path.to_string(),
+                    alias: alias.to_string(),
+                },
+                0,
+                0,
+            );
+            LoweredStep::Leaf(Box::new(step))
+        }
+        fn full_site(unit: UnitId, path: &str, alias: &str) -> SitedDirective {
+            SitedDirective {
+                unit,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::FileFull {
+                    path: path.to_string(),
+                    alias: alias.to_string(),
+                    span: Span::default(),
+                },
+                defining: Some(path.to_string()),
+            }
+        }
+        let mut blocks = HashMap::new();
+        blocks.insert(UnitId::ENTRY, vec![import_leaf("a.oxfile", "A")]);
+        blocks.insert(UnitId(1), vec![import_leaf("b.oxfile", "B")]);
+        blocks.insert(UnitId(2), vec![import_leaf("a.oxfile", "A")]);
+        let mut directives = HashMap::new();
+        directives.insert(
+            UnitId::ENTRY,
+            vec![full_site(UnitId::ENTRY, "a.oxfile", "A")],
+        );
+        directives.insert(UnitId(1), vec![full_site(UnitId(1), "b.oxfile", "B")]);
+        directives.insert(UnitId(2), vec![full_site(UnitId(2), "a.oxfile", "A")]);
+        let graph = ClosureGraph {
+            files: vec![file("a.oxfile"), file("b.oxfile")],
+            blocks,
+            directives,
+            ..Default::default()
+        };
+        let err = dry_run_listing(&DryRunInput {
+            graph: &graph,
+            entry_label: "entry",
+        })
+        .expect_err("cycle fails");
+        assert_eq!(err.key(), import_diag::KEY_DSL_IMPORT_CYCLE);
+    }
+
+    #[test]
+    fn dry_run_listing_fails_closed_on_missing_file() {
+        use oxdock_diagnostics::Span;
+        // The directive names a defining key the closure lacks:
+        // the preview errors instead of listing the leaf only.
+        let step = leaf_step(
+            StepKind::ImportFile {
+                path: "ghost.oxfile".to_string(),
+                alias: "G".to_string(),
+            },
+            0,
+            0,
+        );
+        let mut blocks = HashMap::new();
+        blocks.insert(UnitId::ENTRY, vec![LoweredStep::Leaf(Box::new(step))]);
+        let mut directives = HashMap::new();
+        directives.insert(
+            UnitId::ENTRY,
+            vec![SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::FileFull {
+                    path: "ghost.oxfile".to_string(),
+                    alias: "G".to_string(),
+                    span: Span::default(),
+                },
+                defining: Some("ghost.oxfile".to_string()),
+            }],
+        );
+        let graph = ClosureGraph {
+            directives,
+            blocks,
+            ..Default::default()
+        };
+        let err = dry_run_listing(&DryRunInput {
+            graph: &graph,
+            entry_label: "entry",
+        })
+        .expect_err("missing file fails");
+        assert_eq!(err.key(), import_diag::KEY_EVAL_CLOSURE_MISSING);
+    }
+}

@@ -6,8 +6,8 @@
 
 use indoc::indoc;
 use oxdock_core::{
-    Engine, EngineOutput, Field, HostModule, OxDockFn, OxDockType, RecordSchema, STD_MODULE_NAME,
-    TypeTag, Value,
+    DryRunInput, Engine, EngineOutput, Field, HostModule, OxDockFn, OxDockType, RecordSchema,
+    STD_MODULE_NAME, TypeTag, Value, compile_graph_with_fs_modules_and_entry, dry_run_listing,
 };
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 use oxdock_fs::{GuardedPath, GuardedTempDir, PathResolver, WorkspaceFs};
@@ -74,6 +74,41 @@ fn run_with_tag_hosts(root: &GuardedPath, script: &str) -> Result<(), anyhow::Er
     Ok(engine.run_script(root, script).map(|_| ())?)
 }
 
+/// Two sibling host-owned label types for import-scope tests: same
+/// registration shape as `TAG`, distinct names so `TYPES()` can list
+/// one without the other.
+#[oxdock_type(name = "T1")]
+#[derive(Debug, Clone, PartialEq)]
+struct H1(String);
+
+impl fmt::Display for H1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "h1:{}", self.0)
+    }
+}
+
+#[oxdock_type(name = "T2")]
+#[derive(Debug, Clone, PartialEq)]
+struct H2(String);
+
+impl fmt::Display for H2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "h2:{}", self.0)
+    }
+}
+
+fn engine_with_two_host_types() -> Engine<oxdock_process::DefaultProcessManager> {
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![],
+        types: vec![H1::descriptor(), H2::descriptor()],
+        record_schemas: vec![],
+        states: vec![],
+    });
+    engine
+}
+
 /// Explicit `IMPORT [TYPE TAG FROM "TEST"]` documents the host
 /// dependency the same way script harvests do: the import validates the
 /// type resolves globally and records no file. Bare `LET $t: TAG` keeps
@@ -102,6 +137,95 @@ fn host_type_explicit_import_validates_globally() {
     )
     .expect_err("unknown host TYPE must fail");
     assert!(err.to_string().contains("has no such TYPE `NOPE`"), "{err}");
+}
+
+/// `TYPES()` lists exactly the executed harvest subset: an
+/// env-skipped `IMPORT [TYPE T1, TYPE T2 FROM "TEST"]` followed by
+/// `IMPORT [TYPE T1 FROM "TEST"]` lists `T1` without leaking `T2`.
+/// Subset site matching would light the skipped site and expose
+/// the unimported name.
+#[test]
+fn types_lists_only_executed_subset_harvest() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    engine_with_two_host_types()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                ENV OXDOCK_SKIP = ""
+                [env:OXDOCK_SKIP] IMPORT [TYPE T1, TYPE T2 FROM "TEST"]
+                IMPORT [TYPE T1 FROM "TEST"]
+                LET $names: LIST<STRING> = TYPES()
+                WRITE names.txt "{{ $names }}"
+            "#},
+        )
+        .expect("TYPES runs");
+    let listed = read_trimmed(&root.join("names.txt").unwrap());
+    assert!(listed.contains("T1"), "executed harvest listed: {listed}");
+    assert!(
+        !listed.contains("T2"),
+        "unexecuted harvest stays hidden: {listed}"
+    );
+}
+
+/// `TYPES()` hides function-local harvests from same-unit callees
+/// and after return: `CALLER()` importing `TYPE TAG FROM TEST` (at
+/// its top level and inside a block) sees `TAG`, while `CALLEE()`
+/// and the top level after both calls do not.
+#[test]
+fn types_hide_function_local_harvests() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    run_with_tag_hosts(
+        &root,
+        indoc! {r#"
+            IMPORT [STD]
+            FUNC CALLER(): STRING {
+                IMPORT [TYPE TAG FROM TEST]
+                LET $names: LIST<STRING> = TYPES()
+                ASSERT_CONTAINS $names "TAG"
+                RETURN "ok"
+            }
+            FUNC CALLER_BLOCK(): STRING {
+                LET $go: BOOL = true
+                IF $go {
+                    IMPORT [TYPE TAG FROM TEST]
+                    LET $names: LIST<STRING> = TYPES()
+                    ASSERT_CONTAINS $names "TAG"
+                }
+                RETURN "ok"
+            }
+            FUNC CALLER_EARLY(): STRING {
+                [bool:true] {
+                    IMPORT [TYPE TAG FROM TEST]
+                    LET $names: LIST<STRING> = TYPES()
+                    ASSERT_CONTAINS $names "TAG"
+                    RETURN "ok"
+                }
+                RETURN "unreached"
+            }
+            FUNC CALLEE(): STRING {
+                LET $names: LIST<STRING> = TYPES()
+                WRITE callee.txt "{{ $names }}"
+                RETURN "ok"
+            }
+            LET $a: STRING = CALLER()
+            LET $b: STRING = CALLER_BLOCK()
+            LET $e: STRING = CALLER_EARLY()
+            LET $c: STRING = CALLEE()
+            LET $names: LIST<STRING> = TYPES()
+            WRITE top.txt "{{ $names }}"
+        "#},
+    )
+    .expect("function-local harvests stay scoped");
+    let callee = read_trimmed(&root.join("callee.txt").unwrap());
+    assert!(
+        !callee.contains("TAG"),
+        "callee hides CALLER harvest: {callee}"
+    );
+    let top = read_trimmed(&root.join("top.txt").unwrap());
+    assert!(!top.contains("TAG"), "top hides returned harvest: {top}");
 }
 
 fn guard_root(temp: &GuardedTempDir) -> GuardedPath {
@@ -971,6 +1095,129 @@ fn host_record_schema_resolves_qualified_and_bare() {
             "{spelling} fails closed without import: {err}"
         );
     }
+}
+
+/// Block-local and nested `FUNC` signatures stay validation-gated:
+/// closure signature binding covers unit-top `FUNC`s only, so a
+/// `FUNC` declared inside an `IF` block or an outer `FUNC` body
+/// resolves its parameter and return types through the same unit-top
+/// tables the collection uses. A block- or function-local `IMPORT`
+/// is invisible to those signatures: each shape fails closed with
+/// the validation `unknown type` error, and none may surface
+/// `dsl.eval.closure_missing` from signature binding. A unit-top
+/// signature over a unit-top import keeps passing as the control.
+#[test]
+fn nested_and_block_local_func_sigs_stay_validation_gated() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE PUBLIC_T = MAP<y: STRING>
+            TYPE BAR = MAP<y: STRING>
+            FUNC MK($y: STRING): MAP<y: STRING> {
+                RETURN {y: $y}
+            }
+            EXPORT [TYPE PUBLIC_T, TYPE BAR, FUNC MK]
+        "#},
+    );
+    // Control: unit-top signature over a unit-top import binds and runs.
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxfile" AS L]
+                FUNC F($x: L::PUBLIC_T): L::PUBLIC_T {
+                    RETURN $x
+                }
+                LET $v: L::PUBLIC_T = F({y: "a"})
+                WRITE out.txt "{{ $v.y }}"
+            "#},
+        )
+        .expect("unit-top signature over unit-top import runs");
+    assert_eq!(read_trimmed(&root.join("out.txt").unwrap()), "a");
+    // (a) `IF`-nested signature over a block-local file alias.
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IF true {
+                    IMPORT ["lib.oxfile" AS L]
+                    FUNC F($x: L::PUBLIC_T): L::PUBLIC_T {
+                        RETURN $x
+                    }
+                }
+            "#},
+        )
+        .expect_err("block-local alias must fail the nested signature");
+    assert!(
+        diagnostic_chain_contains(&err, "unknown type"),
+        "nested signature fails closed naming the type: {err}"
+    );
+    assert!(
+        !diagnostic_chain_contains(&err, "closure_missing"),
+        "signature binding must not claim a missing scope: {err}"
+    );
+    // (b) function-nested signature over a function-local host import.
+    let mut engine = Engine::new();
+    engine.register_module(HostModule {
+        name: "TEST".to_string(),
+        funcs: vec![MakeTag::registration(), ReadTag::registration()],
+        types: vec![Tag::descriptor()],
+        record_schemas: vec![],
+        states: vec![],
+    });
+    let err = engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                FUNC OUTER(): STRING {
+                    IMPORT [TEST]
+                    FUNC INNER($t: TEST::TAG): STRING {
+                        RETURN READ_TAG($t)
+                    }
+                    RETURN INNER(MAKE_TAG())
+                }
+                LET $v: STRING = OUTER()
+                WRITE out2.txt "{{ $v }}"
+            "#},
+        )
+        .expect_err("function-local import must fail the nested signature");
+    assert!(
+        diagnostic_chain_contains(&err, "unknown type"),
+        "nested signature fails closed naming the type: {err}"
+    );
+    assert!(
+        !diagnostic_chain_contains(&err, "closure_missing"),
+        "signature binding must not claim a missing scope: {err}"
+    );
+    // (c) `IF`-nested signature over a block-local `TYPE` harvest.
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IF true {
+                    IMPORT [TYPE BAR FROM "lib.oxfile"]
+                    FUNC F($x: BAR): BAR {
+                        RETURN $x
+                    }
+                }
+            "#},
+        )
+        .expect_err("block-local harvest must fail the nested signature");
+    assert!(
+        diagnostic_chain_contains(&err, "unknown type"),
+        "nested signature fails closed naming the type: {err}"
+    );
+    assert!(
+        !diagnostic_chain_contains(&err, "closure_missing"),
+        "signature binding must not claim a missing scope: {err}"
+    );
 }
 
 /// Two host modules sharing one bare schema name stay isolated:
@@ -2717,9 +2964,15 @@ fn dry_run_validation_with_host_types() {
         Box::new(PathResolver::new(root.as_path(), root.as_path()).unwrap());
     oxdock_core::validate_steps_with_fs_modules_and_entry(fs, &steps, vec![tag_module()], None)
         .expect("dry-run validation accepts host types");
-    let resolver = PathResolver::new(root.as_path(), root.as_path()).unwrap();
-    let listing = oxdock_core::dry_run_closure(&steps, "<stdin>", &root, &resolver, &table)
-        .expect("dry-run listing expands");
+    let fs: Box<dyn WorkspaceFs> =
+        Box::new(PathResolver::new(root.as_path(), root.as_path()).unwrap());
+    let graph = compile_graph_with_fs_modules_and_entry(fs, &steps, vec![tag_module()], None)
+        .expect("listing compiles");
+    let listing = dry_run_listing(&DryRunInput {
+        graph: &graph,
+        entry_label: "<stdin>",
+    })
+    .expect("dry-run listing expands");
     assert_eq!(listing.len(), 3, "listing previews every step: {listing:?}");
     let bad = oxdock_core::parse_script_with_modules(
         "IMPORT [STD, TEST]\nLET $x: NOPE = MAKE_TAG()\n",
@@ -2806,4 +3059,236 @@ fn file_init_call_before_harvest_fails_closed() {
         )
         .expect("ordered file passes");
     assert_eq!(read_trimmed(&root.join("out.txt").unwrap()), "a");
+}
+/// `TYPE_DESCRIBE` site gating: `SCRIPT::` reads the unit-local
+/// alias, compound spellings gate each leaf, bare harvests never
+/// open qualifiers, and func-only aliases expose no types.
+#[test]
+fn type_describe_script_qualifier_passes() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                TYPE LOCAL_T = MAP<x: STRING>
+                LET $info: MAP<ANY> = TYPE_DESCRIBE("SCRIPT::LOCAL_T")
+                WRITE out.txt "{{ $info.name }}"
+                LET $compound: MAP<ANY> = TYPE_DESCRIBE("LIST<SCRIPT::LOCAL_T>")
+                WRITE compound.txt "{{ $compound.name }}"
+            "#},
+        )
+        .expect("SCRIPT:: local describes");
+    assert_eq!(read_trimmed(&root.join("out.txt").unwrap()), "LOCAL_T");
+    assert_eq!(
+        read_trimmed(&root.join("compound.txt").unwrap()),
+        "LIST<SCRIPT::LOCAL_T>"
+    );
+    for bad in ["SCRIPT::STRING", "SCRIPT::NOPE"] {
+        let script = format!(
+            "IMPORT [STD]\nTYPE LOCAL_T = MAP<x: STRING>\nLET $info: MAP<ANY> = TYPE_DESCRIBE(\"{bad}\")\n"
+        );
+        let err = Engine::new()
+            .run_script(&root, &script)
+            .expect_err(&format!("{bad} must fail closed"));
+        assert!(
+            diagnostic_chain_contains(&err, "unknown type"),
+            "{bad} fails closed: {err:#}"
+        );
+    }
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                TYPE LOCAL_T = MAP<x: STRING>
+                LET $info: MAP<ANY> = TYPE_DESCRIBE("SCRIPT::NOPE")
+            "#},
+        )
+        .expect_err("SCRIPT::NOPE must fail closed");
+    assert!(
+        diagnostic_chain_contains(&err, "SCRIPT::NOPE"),
+        "diagnostic preserves qualifier: {err:#}"
+    );
+}
+
+#[test]
+fn type_describe_script_qualifier_rejects_bare_harvest() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE PUBLIC_T = MAP<x: STRING>
+            FUNC MK($x: STRING): STRING {
+                RETURN $x
+            }
+            EXPORT [TYPE PUBLIC_T, FUNC MK]
+        "#},
+    );
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT [TYPE PUBLIC_T FROM "lib.oxfile"]
+                LET $info: MAP<ANY> = TYPE_DESCRIBE("SCRIPT::PUBLIC_T")
+            "#},
+        )
+        .expect_err("SCRIPT:: over bare harvest must fail closed");
+    assert!(
+        diagnostic_chain_contains(&err, "unknown type"),
+        "SCRIPT::PUBLIC_T fails closed: {err:#}"
+    );
+}
+
+#[test]
+fn type_describe_myscript_alias_survives_script_strip() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE PUBLIC_T = MAP<x: STRING>
+            FUNC MK($x: STRING): STRING {
+                RETURN $x
+            }
+            EXPORT [TYPE PUBLIC_T, FUNC MK]
+        "#},
+    );
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxfile" AS MYSCRIPT]
+                LET $info: MAP<ANY> = TYPE_DESCRIBE("MYSCRIPT::PUBLIC_T")
+                WRITE out.txt "{{ $info.name }}"
+                LET $compound: MAP<ANY> = TYPE_DESCRIBE("LIST<MYSCRIPT::PUBLIC_T>")
+                WRITE compound.txt "{{ $compound.name }}"
+            "#},
+        )
+        .expect("MYSCRIPT alias describes");
+    assert!(
+        read_trimmed(&root.join("out.txt").unwrap()).contains("PUBLIC_T"),
+        "MYSCRIPT qualifier describes"
+    );
+    assert_eq!(
+        read_trimmed(&root.join("compound.txt").unwrap()),
+        "LIST<MYSCRIPT::PUBLIC_T>"
+    );
+}
+
+#[test]
+fn type_describe_compound_leaf_gates_on_executed_import() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE PUBLIC_T = MAP<x: STRING>
+            FUNC MK($x: STRING): STRING {
+                RETURN $x
+            }
+            EXPORT [TYPE PUBLIC_T, FUNC MK]
+        "#},
+    );
+    Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT ["lib.oxfile" AS L]
+                LET $info: MAP<ANY> = TYPE_DESCRIBE("LIST<L::PUBLIC_T>")
+                WRITE out.txt "{{ $info.name }}"
+            "#},
+        )
+        .expect("executed compound describes");
+    assert_eq!(
+        read_trimmed(&root.join("out.txt").unwrap()),
+        "LIST<L::PUBLIC_T>"
+    );
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                ENV OXDOCK_SKIP = ""
+                [env:OXDOCK_SKIP] IMPORT ["lib.oxfile" AS L]
+                LET $info: MAP<ANY> = TYPE_DESCRIBE("LIST<L::PUBLIC_T>")
+            "#},
+        )
+        .expect_err("skipped compound must fail");
+    assert!(
+        diagnostic_chain_contains(&err, "unknown type"),
+        "skipped leaf fails closed: {err:#}"
+    );
+}
+
+#[test]
+fn type_describe_bare_harvest_never_opens_qualifier() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let engine = engine_with_two_host_types();
+    engine
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT [TYPE T1 FROM "TEST"]
+                LET $ok: MAP<ANY> = TYPE_DESCRIBE("T1")
+                WRITE out.txt "{{ $ok.name }}"
+            "#},
+        )
+        .expect("bare harvest describes");
+    assert_eq!(read_trimmed(&root.join("out.txt").unwrap()), "T1");
+    for bad in ["TEST::T1", "TEST::T2"] {
+        let err = engine
+            .run_script(
+                &root,
+                &format!(
+                    "IMPORT [STD]\nIMPORT [TYPE T1 FROM \"TEST\"]\nLET $bad: MAP<ANY> = TYPE_DESCRIBE(\"{bad}\")\n"
+                ),
+            )
+            .expect_err("unimported module qualifier must fail");
+        assert!(
+            diagnostic_chain_contains(&err, "unknown type"),
+            "{bad} fails closed: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn type_describe_func_only_alias_exposes_no_types() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    write_lib(
+        &root,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE PUBLIC_T = MAP<x: STRING>
+            FUNC MK($x: STRING): STRING {
+                RETURN $x
+            }
+            EXPORT [TYPE PUBLIC_T, FUNC MK]
+        "#},
+    );
+    let err = Engine::new()
+        .run_script(
+            &root,
+            indoc! {r#"
+                IMPORT [STD]
+                IMPORT [FUNC MK FROM "lib.oxfile" AS L]
+                LET $bad: MAP<ANY> = TYPE_DESCRIBE("L::PUBLIC_T")
+            "#},
+        )
+        .expect_err("func-only alias exposes no types");
+    assert!(
+        diagnostic_chain_contains(&err, "unknown type"),
+        "allowlist gates the base: {err:#}"
+    );
 }

@@ -7,6 +7,7 @@
 
 use indoc::indoc;
 use oxdock_core::Engine;
+use oxdock_core::exec::diagnostics as exec_diag;
 use oxdock_diagnostics::flatten_chain;
 use oxdock_fs::{GuardedPath, GuardedTempDir, PathResolver};
 
@@ -944,7 +945,7 @@ fn const_qualified_keypath_static_miss_fails_closed() {
                 IMPORT ["lib.oxdock" AS LIB]
                 LET $v: INT = $LIB::LIMITS.bogus
             "#},
-            "dsl.check.unknown_field",
+            exec_diag::KEY_DSL_CHECK_UNKNOWN_FIELD,
             "unknown field `bogus`",
         ),
         (
@@ -952,7 +953,7 @@ fn const_qualified_keypath_static_miss_fails_closed() {
                 IMPORT ["lib.oxdock" AS LIB]
                 LET $s: INT = $LIB::LIMITS.bogus + 1
             "#},
-            "dsl.check.unknown_field",
+            exec_diag::KEY_DSL_CHECK_UNKNOWN_FIELD,
             "unknown field `bogus`",
         ),
         (
@@ -960,7 +961,7 @@ fn const_qualified_keypath_static_miss_fails_closed() {
                 IMPORT ["lib.oxdock" AS LIB]
                 LET $t: STRING = "{{ $LIB::LIMITS.bogus }}"
             "#},
-            "dsl.check.unknown_field",
+            exec_diag::KEY_DSL_CHECK_UNKNOWN_FIELD,
             "unknown field `bogus`",
         ),
         (
@@ -969,7 +970,7 @@ fn const_qualified_keypath_static_miss_fails_closed() {
                 IMPORT ["lib.oxdock" AS LIB]
                 LET $u: STRING = "{{ STD::INT($LIB::LIMITS.bogus) }}"
             "#},
-            "dsl.check.unknown_field",
+            exec_diag::KEY_DSL_CHECK_UNKNOWN_FIELD,
             "unknown field `bogus`",
         ),
         (
@@ -977,7 +978,7 @@ fn const_qualified_keypath_static_miss_fails_closed() {
                 IMPORT ["lib.oxdock" AS LIB]
                 LET $v: STRING = $LIB::ITEMS.foo
             "#},
-            "dsl.check.invalid_array_index",
+            exec_diag::KEY_DSL_CHECK_INVALID_ARRAY_INDEX,
             "invalid array index `foo`",
         ),
         (
@@ -985,7 +986,7 @@ fn const_qualified_keypath_static_miss_fails_closed() {
                 IMPORT ["lib.oxdock" AS LIB]
                 LET $v: STRING = $LIB::VERSION.key
             "#},
-            "dsl.check.cannot_traverse",
+            exec_diag::KEY_DSL_CHECK_CANNOT_TRAVERSE,
             "cannot traverse into scalar value at key `key`",
         ),
     ] {
@@ -1022,7 +1023,7 @@ fn const_qualified_keypath_runtime_miss_fails_closed() {
                 IMPORT ["lib.oxdock" AS LIB]
                 LET $v: INT = $LIB::OPEN.bogus
             "#},
-            "dsl.eval.key_not_found",
+            exec_diag::KEY_DSL_EVAL_KEY_NOT_FOUND,
             "Key 'bogus' not found in map",
         ),
         (
@@ -1030,7 +1031,7 @@ fn const_qualified_keypath_runtime_miss_fails_closed() {
                 IMPORT ["lib.oxdock" AS LIB]
                 LET $s: INT = $LIB::OPEN.bogus + 1
             "#},
-            "dsl.eval.key_not_found",
+            exec_diag::KEY_DSL_EVAL_KEY_NOT_FOUND,
             "Key 'bogus' not found in map",
         ),
         (
@@ -1038,7 +1039,7 @@ fn const_qualified_keypath_runtime_miss_fails_closed() {
                 IMPORT ["lib.oxdock" AS LIB]
                 LET $t: STRING = "{{ $LIB::OPEN.bogus }}"
             "#},
-            "dsl.eval.key_not_found",
+            exec_diag::KEY_DSL_EVAL_KEY_NOT_FOUND,
             "Key 'bogus' not found in map",
         ),
         (
@@ -1047,7 +1048,7 @@ fn const_qualified_keypath_runtime_miss_fails_closed() {
                 IMPORT ["lib.oxdock" AS LIB]
                 LET $u: STRING = "{{ STD::LEN($LIB::NAMES.bogus) }}"
             "#},
-            "dsl.eval.key_not_found",
+            exec_diag::KEY_DSL_EVAL_KEY_NOT_FOUND,
             "Key 'bogus' not found in map",
         ),
         (
@@ -1055,7 +1056,7 @@ fn const_qualified_keypath_runtime_miss_fails_closed() {
                 IMPORT ["lib.oxdock" AS LIB]
                 LET $e: STRING = $LIB::ITEMS.9
             "#},
-            "dsl.eval.index_out_of_bounds",
+            exec_diag::KEY_DSL_EVAL_INDEX_OUT_OF_BOUNDS,
             "Index 9 out of bounds",
         ),
         (
@@ -1063,7 +1064,7 @@ fn const_qualified_keypath_runtime_miss_fails_closed() {
                 IMPORT ["lib.oxdock" AS LIB]
                 LET $t2: STRING = "{{ $LIB::ITEMS.9 }}"
             "#},
-            "dsl.eval.index_out_of_bounds",
+            exec_diag::KEY_DSL_EVAL_INDEX_OUT_OF_BOUNDS,
             "Index 9 out of bounds",
         ),
         (
@@ -1071,7 +1072,7 @@ fn const_qualified_keypath_runtime_miss_fails_closed() {
                 IMPORT ["lib.oxdock" AS LIB]
                 LET $m: INT = $LIB::NUMS.5 + 1
             "#},
-            "dsl.eval.index_out_of_bounds",
+            exec_diag::KEY_DSL_EVAL_INDEX_OUT_OF_BOUNDS,
             "Index 5 out of bounds",
         ),
     ] {
@@ -1153,7 +1154,7 @@ fn const_lib_own_named_type_for_own_const() {
             "#},
         )
         .expect_err("private closed-shape miss must fail statically");
-    assert_eq!(err.key(), "dsl.check.unknown_field");
+    assert_eq!(err.key(), exec_diag::KEY_DSL_CHECK_UNKNOWN_FIELD);
     assert!(err.to_string().contains("unknown field `bogus`"), "{err}");
     // Entry-local named types serve entry CONST and LET without any
     // import: the entry unit resolves its own tables.
@@ -1179,7 +1180,7 @@ fn const_lib_own_named_type_for_own_const() {
             "#},
         )
         .expect_err("entry closed-shape miss must fail statically");
-    assert_eq!(err.key(), "dsl.check.unknown_field");
+    assert_eq!(err.key(), exec_diag::KEY_DSL_CHECK_UNKNOWN_FIELD);
     assert!(err.to_string().contains("unknown field `bogus`"), "{err}");
 }
 
@@ -1243,7 +1244,11 @@ fn const_qualified_keypath_nested_template_args_resolve() {
         let err = Engine::new()
             .run_script(&root, script)
             .expect_err("nested statically bad qualified key must fail");
-        assert_eq!(err.key(), "dsl.check.unknown_field", "{script}");
+        assert_eq!(
+            err.key(),
+            exec_diag::KEY_DSL_CHECK_UNKNOWN_FIELD,
+            "{script}"
+        );
         assert!(err.to_string().contains("unknown field `bogus`"), "{err}");
     }
     // Open-shape and index misses survive the static gate and fail
@@ -1256,7 +1261,7 @@ fn const_qualified_keypath_nested_template_args_resolve() {
                 IMPORT ["lib.oxdock" AS LIB]
                 LET $v: STRING = "{{ STD::LEN([$LIB::OPEN.bogus]) }}"
             "#},
-            "dsl.eval.key_not_found",
+            exec_diag::KEY_DSL_EVAL_KEY_NOT_FOUND,
             "bogus",
         ),
         (
@@ -1265,7 +1270,7 @@ fn const_qualified_keypath_nested_template_args_resolve() {
                 IMPORT ["lib.oxdock" AS LIB]
                 LET $v: STRING = "{{ STD::LEN({k: $LIB::OPEN.bogus}) }}"
             "#},
-            "dsl.eval.key_not_found",
+            exec_diag::KEY_DSL_EVAL_KEY_NOT_FOUND,
             "bogus",
         ),
         (
@@ -1274,7 +1279,7 @@ fn const_qualified_keypath_nested_template_args_resolve() {
                 IMPORT ["lib.oxdock" AS LIB]
                 LET $v: STRING = "{{ STD::LEN([$LIB::ITEMS.9]) }}"
             "#},
-            "dsl.eval.index_out_of_bounds",
+            exec_diag::KEY_DSL_EVAL_INDEX_OUT_OF_BOUNDS,
             "9",
         ),
         (
@@ -1283,7 +1288,7 @@ fn const_qualified_keypath_nested_template_args_resolve() {
                 IMPORT ["lib.oxdock" AS LIB]
                 LET $v: STRING = "{{ STD::LEN({k: $LIB::ITEMS.9}) }}"
             "#},
-            "dsl.eval.index_out_of_bounds",
+            exec_diag::KEY_DSL_EVAL_INDEX_OUT_OF_BOUNDS,
             "9",
         ),
     ] {
@@ -1348,7 +1353,7 @@ fn const_qualified_keypath_malformed_dots_fail_closed() {
                 IMPORT ["lib.oxdock" AS LIB]
                 ECHO "{{ $LIB::LIMITS. }}"
             "#},
-            "dsl.check.invalid_placeholder_key",
+            exec_diag::KEY_DSL_CHECK_INVALID_PLACEHOLDER_KEY,
             "invalid placeholder key: '$LIB::LIMITS.'",
         ),
         (
@@ -1356,7 +1361,7 @@ fn const_qualified_keypath_malformed_dots_fail_closed() {
                 IMPORT ["lib.oxdock" AS LIB]
                 ECHO "{{ $LIB::LIMITS..x }}"
             "#},
-            "dsl.check.invalid_placeholder_key",
+            exec_diag::KEY_DSL_CHECK_INVALID_PLACEHOLDER_KEY,
             "invalid placeholder key: '$LIB::LIMITS..x'",
         ),
         (
@@ -1364,7 +1369,7 @@ fn const_qualified_keypath_malformed_dots_fail_closed() {
                 IMPORT ["lib.oxdock" AS LIB]
                 ECHO "{{ $LIB::LIMITS.bad-seg }}"
             "#},
-            "dsl.check.invalid_placeholder_key",
+            exec_diag::KEY_DSL_CHECK_INVALID_PLACEHOLDER_KEY,
             "invalid placeholder key: '$LIB::LIMITS.bad-seg'",
         ),
         (
@@ -1373,7 +1378,7 @@ fn const_qualified_keypath_malformed_dots_fail_closed() {
                 IMPORT ["lib.oxdock" AS LIB]
                 ECHO "{{ STD::LEN($LIB::ITEMS.) }}"
             "#},
-            "dsl.check.invalid_placeholder_arg",
+            exec_diag::KEY_DSL_CHECK_INVALID_PLACEHOLDER_ARG,
             "invalid placeholder call argument `$LIB::ITEMS.`",
         ),
         (
@@ -1382,7 +1387,7 @@ fn const_qualified_keypath_malformed_dots_fail_closed() {
                 IMPORT ["lib.oxdock" AS LIB]
                 ECHO "{{ STD::LEN($LIB::ITEMS.bad-seg) }}"
             "#},
-            "dsl.check.invalid_placeholder_arg",
+            exec_diag::KEY_DSL_CHECK_INVALID_PLACEHOLDER_ARG,
             "invalid placeholder call argument `$LIB::ITEMS.bad-seg`",
         ),
     ] {

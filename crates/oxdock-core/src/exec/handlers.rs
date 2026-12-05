@@ -35,7 +35,7 @@ use super::diagnostics as diag;
 use super::fs_ops::copy_entry;
 use super::io::{StreamHandle, TaskTee, TeeStream, write_stderr, write_stdout};
 use super::native::FuncBody;
-use super::state::{CallAliasFrame, ExecState, MAX_CALL_DEPTH, RawFuncDef, TaskPhase};
+use super::state::{CallSiteFrame, ExecState, MAX_CALL_DEPTH, RawFuncDef, TaskPhase};
 use super::steps::{Flow, StepCtx, TtyRequest};
 use oxdock_pipe::{KeeperGuard, PipeHandle, PipeInner, SharedOutput};
 
@@ -85,23 +85,34 @@ pub(super) fn inherit_env<P: ProcessManager>(
     if track_entry {
         // Entry prelude capture: the entry record's init store holds
         // the top-level names and values re-read from the engine on
-        // every entry call, mirroring module init capture.
+        // every entry call, mirroring module init capture. `make_mut`
+        // mutates in place when unshared and detaches copy-on-write
+        // to isolate any live `ASYNC` fork sharing `modules`; the
+        // non-empty gate below keeps no-op `INHERIT_ENV` steps from
+        // detaching a fork-shared map.
         if let Some(init) = cx
             .state
             .modules
             .get_mut(super::import::ENTRY_UNIT)
             .and_then(|record| record.init.as_mut())
         {
-            for key in &removals {
-                init.envs.remove(key);
-            }
-            for (key, value) in &inserts {
-                init.envs.insert(key.clone(), value.clone());
-            }
-            for key in keys {
-                if !init.inherit_names.contains(key) {
-                    init.inherit_names.push(key.clone());
+            if !removals.is_empty() || !inserts.is_empty() {
+                let init_envs = Arc::make_mut(&mut init.envs);
+                for key in &removals {
+                    init_envs.remove(key);
                 }
+                for (key, value) in &inserts {
+                    init_envs.insert(key.clone(), value.clone());
+                }
+            }
+            if keys.iter().any(|key| !init.inherit_names.contains(key)) {
+                let mut names = init.inherit_names.to_vec();
+                for key in keys {
+                    if !names.contains(key) {
+                        names.push(key.clone());
+                    }
+                }
+                init.inherit_names = Arc::from(names);
             }
         }
     }
@@ -186,7 +197,7 @@ pub(super) fn env<P: ProcessManager>(
             .get_mut(super::import::ENTRY_UNIT)
             .and_then(|record| record.init.as_mut())
     {
-        init.envs.insert(key.to_owned(), value.to_owned());
+        Arc::make_mut(&mut init.envs).insert(key.to_owned(), value.to_owned());
     }
     Ok(())
 }
@@ -2206,6 +2217,8 @@ pub(crate) fn with_io<P: ProcessManager>(
         out_pipe,
         stdin_pipe,
         tty,
+        0,
+        0,
     )
 }
 
@@ -2629,24 +2642,51 @@ pub(crate) fn for_loop<P: ProcessManager>(
 /// Copy-on-write into a fresh registry Arc so `fork()` sharers keep the
 /// old view, while `push_scope`/`pop_scope` snapshots revert nested
 /// definitions on block exit.
+pub(crate) struct DefineFunc<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) params: &'a [oxdock_parser::SpelledParam],
+    pub(crate) return_type: &'a str,
+    pub(crate) is_async: bool,
+    pub(crate) body: &'a [Step],
+    pub(crate) line: usize,
+    pub(crate) col: usize,
+}
+
 pub(crate) fn define_func<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
-    name: &str,
-    params: &[(String, String, bool)],
-    return_type: &str,
-    is_async: bool,
-    body: &[Step],
+    def: DefineFunc<'_>,
 ) -> DiagnosticResult<()> {
-    // Resolve param and return type names where the directory lives, so the
-    // registry only ever holds tags. Unknown names fail here naming
-    // the function and every known type and schema. Resolution scopes
-    // to the defining file's unit (owner on the module stack), never
-    // the importer's active unit, so `CONFIG` in lib resolves in lib.
+    let DefineFunc {
+        name,
+        params,
+        return_type,
+        is_async,
+        body,
+        line,
+        col,
+    } = def;
+    // Resolution scopes to the defining file's unit (owner on the
+    // module stack), never the importer's active unit. Exact
+    // `(line, col)` coordinates select the bound signature; the
+    // unit-top cache gate enforces unconditional executed imports.
     let owner_unit = super::import::unit_key(cx.state.current_module().as_deref()).to_string();
-    let resolved = super::resolve_script_params_for_unit(cx.state, &owner_unit, name, params)?;
-    let return_tag = cx.state.resolve_tag_for_unit(&owner_unit, return_type)?;
-    cx.state
-        .check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
+    let (resolved, return_tag) = match cx.state.closure.verified_func_sig(
+        &owner_unit,
+        &cx.state.executed_import_sites,
+        name,
+        line,
+        col,
+    ) {
+        Some(sig) => (sig.params.clone(), sig.return_tag.clone()),
+        _ => {
+            let resolved =
+                super::resolve_script_params_for_unit(cx.state, &owner_unit, name, params)?;
+            let return_tag = cx.state.resolve_tag_for_unit(&owner_unit, return_type)?;
+            cx.state
+                .check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
+            (resolved, return_tag)
+        }
+    };
     // Runtime counterpart of the parse-time scope validation; the single
     // registry owns the reserved, duplicate, and shadowing rules. The
     // owner is the innermost module on the stack (lexically enclosing
@@ -2670,30 +2710,45 @@ pub(crate) fn define_func<P: ProcessManager>(
         && cx.state.functions.scope_depth()
             == cx.state.func_floors.last().copied().unwrap_or(0) + 1;
     let def_jail = at_file_top.then(|| (cx.state.fs.selection(), cx.state.cwd.clone()));
+    // Share the unit's `top_funcs` body for this exact definition
+    // site (allocated once at load), instead of cloning the step
+    // vector per definition execution. Nested and block-local defs
+    // match no top-level frame and take the fresh-`Arc` fallback.
+    let shared_body: Arc<[Step]> = cx
+        .state
+        .modules
+        .get(&owner_unit)
+        .and_then(|record| record.top_funcs.get(name))
+        .and_then(|defs| defs.iter().find(|raw| raw.line == line && raw.col == col))
+        .map(|raw| Arc::clone(&raw.body))
+        .unwrap_or_else(|| Arc::from(body));
     cx.state.functions.define_script(
         name,
         &resolved,
         return_tag,
         return_type,
         is_async,
-        body,
+        shared_body,
         owner.as_deref(),
         def_jail.clone(),
     )?;
     if let Some(jail) = def_jail {
         // One unit lookup: the entry record lives under the sentinel
         // like any module, so jail sealing shares the frame-walk view.
+        // The seal keys on the executing definition site (line, col),
+        // the same identity the body lookup above and the bound
+        // signature use: a guard-skipped sibling with identical
+        // params stays unsealed, and re-execution never seals a
+        // never-run overload.
         let bucket = cx
             .state
             .modules
-            .get_mut(super::import::unit_key(owner.as_deref()))
+            .get_mut(&owner_unit)
             .map(|record| &mut record.top_funcs);
         if let Some(defs) = bucket.and_then(|tops| tops.get_mut(name))
-            && let Some(raw) = defs.iter_mut().find(|r| {
-                r.jail.is_none()
-                    && r.params == params
-                    && oxdock_parser::guard_option_allows(r.guard.as_ref(), &cx.state.envs)
-            })
+            && let Some(raw) = defs
+                .iter_mut()
+                .find(|r| r.jail.is_none() && r.line == line && r.col == col)
         {
             raw.jail = Some(jail.clone());
         }
@@ -2714,18 +2769,36 @@ pub(crate) fn define_func<P: ProcessManager>(
 /// frame-walk hits, so arity, tags, and metadata can never disagree
 /// across lookup paths.
 fn build_script_entry<P: ProcessManager>(
-    state: &mut ExecState<P>,
+    state: &ExecState<P>,
     name: &str,
     raw: &RawFuncDef,
     module: Option<String>,
 ) -> oxdock_diagnostics::DiagnosticResult<super::native::FuncEntry<P>> {
-    let resolved_params = super::native::resolve_script_params(state, name, &raw.params)?;
-    let return_tag = state
-        .resolve_tag(&raw.return_spelling)
-        .map_err(|err| diag::eval_call_return_tag_failed(name, err))?;
-    state.check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
+    // Unit-top frame hits reuse compile-once signatures and proofs;
+    // forward refs and skipped harvests fall back to spelling resolve.
+    // Exact `(line, col)` coordinates prevent shadowed `L::T`
+    // functions from aliasing; the cache gate enforces unconditional
+    // executed imports.
+    let unit = super::import::unit_key(module.as_deref()).to_string();
+    let (resolved_params, return_tag) = match state.closure.verified_func_sig(
+        &unit,
+        &state.executed_import_sites,
+        name,
+        raw.line,
+        raw.col,
+    ) {
+        Some(sig) => (sig.params.clone(), sig.return_tag.clone()),
+        _ => {
+            let resolved_params = super::native::resolve_script_params(state, name, &raw.params)?;
+            let return_tag = state
+                .resolve_tag(&raw.return_spelling)
+                .map_err(|err| diag::eval_call_return_tag_failed(name, err))?;
+            state.check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
+            (resolved_params, return_tag)
+        }
+    };
     Ok(super::native::FuncEntry {
-        meta: super::native::FuncMeta {
+        meta: Arc::new(super::native::FuncMeta {
             name: name.to_string(),
             module: module.clone().unwrap_or_default(),
             kind: super::native::FuncKind::Script,
@@ -2747,20 +2820,22 @@ fn build_script_entry<P: ProcessManager>(
             summary: "DSL-defined function.",
             docs: "Defined via FUNC in script.",
             examples: &[],
-        },
-        body: FuncBody::Script(super::native::FuncDefData {
-            params: resolved_params,
-            return_type: return_tag,
-            return_spelling: raw.return_spelling.clone(),
-            is_async: raw.is_async,
-            body: raw.body.clone(),
-            module,
-            // Sealed at definition execution, carried here: the frame
-            // walk serves the def as its file left it, never caller
-            // ambient. `None` for never-executed defs (forward refs,
-            // skipped harvests); the file fallback applies instead.
-            def_jail: raw.jail.clone(),
         }),
+        body: FuncBody::Script(super::native::SharedFuncDef::new(
+            super::native::FuncDefData {
+                params: resolved_params,
+                return_type: return_tag,
+                return_spelling: raw.return_spelling.clone(),
+                is_async: raw.is_async,
+                body: Arc::clone(&raw.body),
+                module,
+                // Sealed at definition execution, carried here: the frame
+                // walk serves the def as its file left it, never caller
+                // ambient. `None` for never-executed defs (forward refs,
+                // skipped harvests); the file fallback applies instead.
+                def_jail: raw.jail.clone(),
+            },
+        )),
     })
 }
 
@@ -2812,7 +2887,7 @@ pub(crate) fn resolve_call_entry<P: ProcessManager>(
             _ => match super::import::find_script_site(cx.state, name)? {
                 Some(super::import::ScriptSite::Live(entry)) => entry,
                 Some(super::import::ScriptSite::File { raw, unit }) => {
-                    build_script_entry(cx.state, name, &raw, unit)?
+                    build_script_entry(cx.state, name, raw, unit)?
                 }
                 None => {
                     return Err(diag::eval_call_unknown(
@@ -2961,9 +3036,6 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
             // wipe, or restore here: function-local and block-local
             // `IMPORT`s work for types exactly like `FUNC` calls.
             let owner_unit = super::import::unit_key(module_key.as_deref()).to_string();
-            // Scope resolution to the callee unit. Tables were built
-            // during the static closure; direct-API runs without a
-            // closure build them lazily here from live modules.
             if !cx
                 .state
                 .type_env
@@ -2971,57 +3043,7 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                 .units
                 .contains_key(&owner_unit)
             {
-                let mut raw_bare: HashMap<String, HashMap<String, String>> = HashMap::new();
-                for (unit, record) in cx.state.modules.iter() {
-                    // `ENTRY_UNIT` record holds entry steps when present.
-                    let aliases =
-                        super::typing::collect_type_aliases(&record.steps, &cx.state.type_env)?;
-                    raw_bare.insert(unit.clone(), aliases);
-                }
-                let mut targets_all: HashMap<String, super::native::AliasTargets> = HashMap::new();
-                for unit in raw_bare.keys() {
-                    targets_all.insert(
-                        unit.clone(),
-                        super::import::unit_alias_targets(cx.state, unit),
-                    );
-                }
-                targets_all.insert(
-                    owner_unit.clone(),
-                    super::import::unit_alias_targets(cx.state, &owner_unit),
-                );
-                let mut exports_map: HashMap<String, Vec<String>> = HashMap::new();
-                for (unit, record) in cx.state.modules.iter() {
-                    exports_map.insert(unit.clone(), record.exports.types.clone());
-                }
-                // Direct-API lazy build: no closure harvest scan here,
-                // so bare `IMPORT [TYPE T FROM "f"]` harvests have no
-                // requests to resolve on demand. Anything referencing
-                // such a name fails closed as unknown instead of
-                // silently missing: the closure path above is the
-                // owner for harvest-aware builds. Preserve runtime
-                // `harvested` across the rebuild: with zero local
-                // `TYPE` declarations the fresh tables would otherwise
-                // wipe the executed harvests the call needs.
-                let saved_harvested = cx.state.type_env.type_registry.harvested.clone();
-                super::typing::build_unit_tables(
-                    &mut cx.state.type_env,
-                    &raw_bare,
-                    &targets_all,
-                    &exports_map,
-                    &[],
-                )?;
-                for (unit, map) in saved_harvested {
-                    cx.state
-                        .type_env
-                        .type_registry
-                        .harvested
-                        .entry(unit)
-                        .or_default()
-                        .extend(map);
-                }
-                for (unit, map) in &raw_bare {
-                    cx.state.set_raw_aliases_for_unit(unit, map.clone());
-                }
+                return Err(diag::eval_closure_missing(&owner_unit));
             }
             // Module-owned bodies execute with their module on the
             // context stack, so name resolution falls back to the
@@ -3073,10 +3095,10 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                 // pattern with no unsafe.
                 let unit_key = super::import::unit_key(def.module.as_deref()).to_string();
                 let call_depth = cx.state.scope_stack.len();
-                cx.state.call_alias_frames.push(CallAliasFrame {
+                cx.state.call_site_frames.push(CallSiteFrame {
                     unit: unit_key,
                     depth: call_depth,
-                    targets: HashMap::new(),
+                    sites: super::closure::ImportSiteSet::new(),
                 });
                 // Frame floor for the nested walk (#322): scope frames
                 // at or above this index belong to the current call;
@@ -3107,7 +3129,7 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                 // `pop_scope` below. (Panics propagate without popping,
                 // exactly like the scope stack: no `catch_unwind`
                 // anywhere unwraps them.)
-                let _ = cx.state.call_alias_frames.pop();
+                let _ = cx.state.call_site_frames.pop();
                 let _ = cx.state.func_floors.pop();
                 let flow = flow?;
                 match flow {
@@ -3280,10 +3302,27 @@ pub(crate) fn assign<P: ProcessManager>(
     decl_type: String,
     expr: &Expr,
     is_const: bool,
+    line: usize,
+    col: usize,
 ) -> DiagnosticResult<()> {
     let value = super::args::evaluate_expr(expr, cx)?;
     let clean_var = strip_sigil(var).to_string();
-    let tag = cx.state.resolve_tag(&decl_type)?;
+    // Exact `(line, col)` coordinates select the bound tag; the
+    // unit-top cache gate enforces unconditional executed imports.
+    // Misses fall back to spelling resolve and fail closed there.
+    let unit = super::import::active_unit_key(cx.state);
+    let tag = cx
+        .state
+        .closure
+        .verified_unit_top_bind_tag(
+            &unit,
+            &cx.state.executed_import_sites,
+            &clean_var,
+            line,
+            col,
+        )
+        .cloned()
+        .map_or_else(|| cx.state.resolve_tag(&decl_type), Ok)?;
     cx.state.declare_binding(clean_var, tag, value, is_const)?;
     Ok(())
 }
@@ -3448,6 +3487,8 @@ pub(crate) fn assign_capture<P: ProcessManager>(
         // A `WITH_IO [tty]` capture re-resolves its own request when the
         // inner step runs through `with_io`; ambient carriage stays empty.
         cx.tty,
+        0,
+        0,
     )?;
     match flow {
         Flow::Done => {}
@@ -4749,7 +4790,18 @@ pub(crate) fn dispatch_func_def<P: ProcessManager>(
     else {
         unreachable!()
     };
-    define_func(cx, name, params, return_type, *is_async, body)
+    define_func(
+        cx,
+        DefineFunc {
+            name,
+            params,
+            return_type,
+            is_async: *is_async,
+            body,
+            line: 0,
+            col: 0,
+        },
+    )
 }
 
 pub(crate) fn dispatch_import_file<P: ProcessManager>(
@@ -5354,7 +5406,7 @@ pub(crate) fn dispatch_bind_step<P: ProcessManager>(
     };
     use oxdock_parser::BindRhs;
     match rhs {
-        BindRhs::Expr(expr) => assign(cx, var, decl_type.clone(), expr, *is_const),
+        BindRhs::Expr(expr) => assign(cx, var, decl_type.clone(), expr, *is_const, 0, 0),
         BindRhs::Capture(cmd) => Ok(top_level_flow(assign_capture(
             cx,
             super::steps::allocate_assert_generation(),

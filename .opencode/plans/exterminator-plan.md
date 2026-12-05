@@ -1,0 +1,487 @@
+# Exterminator Plan — compile-once BoundProgram (single architecture)
+
+Goal: `static_check` becomes a mandatory lowering compiler.
+`Raw &[Step] -> ClosureGraph -> BoundProgram`. Runtime executes only `BoundProgram`.
+No parallel implementations. No compat shims. Fail closed with keyed diagnostics.
+
+## 0. Non-goals
+
+No new syntax. No transitional fallbacks.
+
+## 1. Seam audit (why the current code is dual-language)
+
+| Subsystem | Static representation | Runtime representation |
+|---|---|---|
+| Lexical scope and call floors | `Env` frames + `BodyScopes` + harvest scope maps + `func_harvest_stack` in `oxdock_core::exec::static_check` | `ExecState` `var_scopes` / `const_scopes` / `scope_stack` / alias and harvest frames / `func_floors` / `executed_alias_targets` / `unit_top_harvests` in `oxdock_core::exec::state` and `oxdock_core::exec::import` |
+| Import graph and file walking | `expand_import_closure` / `expand_walk` + `unit_imports` + `scan_harvest_steps` + `merge_harvests_in` | `dry_run_walk` + `import_file` + `import_funcs` + `resolve_own_type_harvests` |
+| Type resolution | `CleanResolver` + `TypeRegistry::harvested` in `oxdock_core::exec::typing` | `FrozenLookup` + `TargetScope` + `HarvestBindings` + lazy `execute_call_entry` rebuild in `oxdock_core::exec::handlers` |
+| Callable and constant resolution | `Checker::funcs`, `home_funcs`, `Env::func_frames`, `module_const_exports` | `FunctionRegistry`, `ModuleRecord::top_funcs`, `ExecState::harvest_map`, `const_scopes` |
+| Expression and template typing vs eval | `Checker::infer_expr`, RPN checker, placeholder checker | `oxdock_core::exec::args` evaluator + `oxdock_process::expand::StreamingExpand` |
+
+## 2. Target: BoundProgram IR
+
+```text
+Raw Source / &[Step]
+        |
+        v
+Phase 1: Module and Import Loader — ClosureBuilder
+- Resolves all file/host paths once, single file-before-host rule
+- Evaluates static platform guards, prunes dead branches
+- Folds flat scope markers into Block trees + ImportDirective nodes
+- Produces immutable ClosureGraph
+        |
+        v
+Phase 2: Symbol, Scope and Type Binder — type_binder
+- Single ScopeArena, resolves every spelling once
+- Every Var/Const -> SlotId, Func -> SymId, Type -> TypeTag
+- Emits BoundProgram (zero unresolved names)
+        |
+        +--> Dry-Run Printer (walks BoundProgram)
+        +--> MCP Tool Schema Builder (reads BoundProgram exports)
+        v
+Phase 3: Pure Operational Executor
+- Indexes by SlotId / SymId / UnitId
+- Zero string type resolution, zero lazy rebuilds
+```
+
+`execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is
+deleted. All entry points go through `compile_closure` before the
+internal `execute_bound_program(&BoundProgram)` executor. Public Rust
+entry points that accept `&[Step]` (`Engine::run_steps`,
+`run_steps_with_manager*`, `run_steps_with_lazy_snapshot*`,
+`oxdock-embed`) are kept as wrappers: they run `compile_closure` first,
+then call the bound executor. `McpSession::init` compiles once; tool
+calls use `execute_bound_func(&BoundProgram, FuncSymId, &[Value])`
+directly — no synthetic `StepKind::Call` AST nodes and no
+`execute_single_step_with_generation` over raw steps. `REMOTE`
+`BoundStep::RemoteBlock` retains both the bound local body (bound
+transfer `VarAddr` values) and the serializable `Arc<[Step]>` transport
+payload required by `RemoteRunner`.
+
+## 3. Phase 1: closure builder (`closure.rs`)
+
+Replace `expand_walk`, `expand_walk_top`, `dry_run_walk`,
+`dry_run_walk_top_imports`, `unit_imports`, `scan_harvest_steps` with one
+`ClosureBuilder`.
+
+- Assign dense `UnitId` (`ENTRY = 0`) and `HostModId`.
+- Lower `IMPORT` once into:
+  - `ImportDirective::HostModule`
+  - `ImportDirective::HostTypes`
+  - `ImportDirective::FileFull`
+  - `ImportDirective::FileHarvest`
+- Single file-before-host check here. Downstream never probes filesystem or
+  `module_table` to guess file-vs-host.
+- Fold parser flat `scope_enter` / `scope_exit` markers into
+  `LoweredStep::Block { guard, body }` here. After this point zero files
+  outside `closure.rs` read scope markers. This fixes dry-run
+  `HostModule` scope-balancing by construction.
+- Delete `validate_import_body_types` and `ExecState::validated_modules`.
+  Every file compiles in the full graph before step 0. No isolated
+  single-file validation.
+- Delete lazy `build_unit_tables` rebuild in `execute_call_entry`.
+  Unit tables are immutable Phase 2 products.
+- Delete `dry_run_walk` and `dry_run_walk_top_imports`. Dry-run walks
+  `BoundProgram`.
+
+## 4. Phase 2: scope graph and type binder (`type_binder.rs`)
+
+Delete `FrozenLookup`, `TypeRegistry::harvested`,
+`ExecState::unit_top_harvests`, `ScopeHarvestFrame`, `BodyScopes`,
+harvest scope maps, and alias frame twins.
+
+- One `ScopeGraph` per unit. Every block (`{ ... }`, `IF` arm, `FOR`,
+  `WHILE`, `TIMEOUT`, `FAIL`, `REMOTE`, `ASYNC`, `FUNC` body) gets `ScopeId`
+  with a parent pointer. `FUNC` bodies parent to `unit_root_scope`:
+  call-floor isolation is structural, not `live_floor` arithmetic.
+- Bind every `LET` / param / return / `TYPE` spelling once against
+  `(UnitId, ScopeId, StepPos)` into canonical `TypeTag`. `BoundBind` and
+  `BoundFuncDef` store the tag. Runtime never parses type strings;
+  `resolve_script_params` reads bound params.
+- Single structural equality: `oxdock_core::exec::typing::tags_equal`.
+  Delete `structural_tags_equal` and `unified_const_tag` twins.
+- Single host-type owner: `TypeSnapshot::host_owned_tag_free` and
+  `TypeSnapshot::bare_across_imports`. Delete wrapper copies.
+- Single alias matcher: `oxdock_core::exec::native::classify_alias_call`
+  runs once at compile time. Runtime never formats `SCRIPT::` / `ALIAS::`
+  strings for lookup.
+- Platform guards prune in Phase 1. Environment guards assign `GuardBit`
+  in `BoundUnit`. Runtime keeps only `BitSet<ImportSiteId>` per unit.
+  `STD::TYPES()` / `STD::TYPE_DESCRIBE()` and `STD::FUNCS()` /
+  `STD::DESCRIBE()` query the same `ScopeGraph` filtered by executed
+  imports: visible type symbols plus visible function symbols
+  (`HostFuncId` / `FuncSymId`, `ALIAS::FUNC` and harvested bindings gated
+  by `BitSet<ImportSiteId>`). No runtime alias/harvest map mutation, no
+  string `FunctionRegistry` view cloning for introspection.
+
+### Dominance and call-graph rule (normative)
+
+`FUNC` body parent is `unit_root_scope`. Visibility is call-site
+dominance, never definition-site walk order:
+
+- Called during own unit top-level init: compute the unit `CallGraph`
+  earliest top-level call index. The body observes only unit-top
+  `ImportSiteId` values and `Const` / `Let` slots dominating that call.
+- Not called during own unit init (exported `.oxfile` library funcs,
+  `EXPORT`ed MCP tools, helpers reachable only from those exports):
+  the body observes the post-init unit-top scope, because external and
+  MCP callers run only after unit init completes.
+- Single-file validation is deleted, so no probe leniency exists.
+
+### Return-path verification
+
+`FuncDef` signatures declare param and return `TypeTag` values resolved
+once during signature binding. `type_binder` checks each body once for
+exhaustive return coverage (`!falls_through` for non-`VOID`) and
+synthesizes `HandleOf<T>` payload tags on `BoundStep::Async` so `Await`
+checks against the bound tag. This replaces `Checker::inferred` with an
+explicit `BoundFuncSig` + return proof, preserving `VOID` / `ANY` /
+union narrowing and missing-return detection across untaken arms.
+
+## 5. Phase 3: callables, slots, coercion, templates
+
+- `BoundCall` carries `CallTarget::Host`, `CallTarget::Script(FuncSymId)`,
+  or `CallTarget::GuardedOverloads`. Delete string `FunctionRegistry`
+  view cloning and `harvest_map`. `STD::FUNCS()` / `STD::DESCRIBE()` read
+  the same `ScopeGraph` + `BitSet<ImportSiteId>` function visibility.
+- Variable addressing splits in two. `VarAddr::Unit { unit: UnitId, slot: SlotId }`
+  addresses unit-top `LET` / `CONST` slots (fixed per unit). `VarAddr::Local
+  { frame_offset: u16, slot: SlotId }` addresses call-frame locals relative
+  to the active frame base pointer `fp`; `ASYNC` `fork()` clones live frames
+  above `fp`. Each `BoundUnit` stores `slot_names: Vec<String>` to materialize
+  `EngineOutput.bindings: BTreeMap<String, Value>` (and `EXPAND` variable maps)
+  at boundaries with zero string lookups during step execution.
+- One coercion kernel in `oxdock_core::exec::typing::coercion`:
+  `can_coerce` at compile time emits `BoundExpr::Coerce(CoercionOp)`,
+  runtime runs `apply_coercion`. Runtime never guesses coercion.
+- Compile inline `{{ ... }}` into
+  `BoundTemplatePart::{Lit, Env, Expr(BoundExpr)}` during binding.
+  `oxdock-process` inline expansion becomes a byte writer fed pre-evaluated
+  values.
+- `EXPAND <src> <dst>` (external `.tmpl` files read from `WorkspaceFs` at
+  runtime, including files written by earlier steps) is not pre-compiled.
+  `BoundStep::Expand` carries the call-site `ScopeViewId` (plus override map).
+  At runtime `StreamingExpand` calls back into `oxdock-core` with each
+  `TemplateSegment::Placeholder`: parse via `oxdock-parser`, bind with the
+  same Phase 2 expression binder against `ScopeViewId`, evaluate the resulting
+  `BoundExpr`. One binder, one evaluator; external-file expansion keeps working.
+- Guard fixes: delete `oxdock_core::exec::remote::statically_false_guard`,
+  call `oxdock_parser::guard_satisfiable`. Add a parser-owned `GuardExpr`
+  visitor for env-name collection instead of hand-matching in static.
+
+## 5b. ExecState consolidation (frozen retention vs live tracking)
+
+- Compile-once maps keyed by unit (`directives`, `scopes`, `binds`,
+  `func_sigs`, `return_proofs`) collapse into one immutable struct
+  (`RetainedClosure`) with one init, one `Arc` `fork` clone, and one
+  atomic `compile_closure` publish. This is the pattern for frozen
+  retention only.
+- Live execution tracking stays separate with its own owners:
+  executed sites (`executed_import_sites` + `scope_site_frames`),
+  alias targets (`executed_alias_targets` + `scope_alias_frames` +
+  `call_alias_frames`), harvests (`harvest_map` + `unit_top_harvests`
+  + `scope_harvest_frames`), and call floors (`func_floors`,
+  `call_depth`). These mutate per step, reaped on `pop_scope` and
+  flattened on `fork` with call-floor rules. Never merge `Arc`-shared
+  immutable retention with per-step mutable tracking in one struct.
+
+## 6. Execution sequence (subtractive PRs)
+
+- [x] PR 1 (gateway + lazy-path deletions) — `closure.rs` with `UnitId` /
+  `HostModId` / `ImportDirective` IR + `LoweredStep::Block` trees +
+  `compile_closure` wired through `validate_closure_for_run`; deleted
+  `validate_import_body_types`, `validated_modules`, lazy
+  `build_unit_tables` rebuild in `execute_call_entry` (fail-closed
+  `dsl.eval.closure_missing`); nested units probe with `is_entry = false`;
+  shared test helpers and affected tests run through `compile_closure`.
+  Dry-run host-vs-file classification routes through
+  `ImportDirective::lower` (single owner).
+- [ ] PR 1 (deferred to BoundProgram) — dry-run walks the
+  compiled graph: twin file loader, scope
+  arithmetic, and import recursion deleted from `closure.rs`; the
+  preview lists from `blocks`/`files`/`directives`, with host
+  fallback read from the compiled decision. The CLI compiles once
+  and lists from that graph (no separate validation pass);
+  `target` fails closed on a `defining` key the closure lacks;
+  the walker borrows unit slices, never clones. Remaining: replace
+  `expand_walk*`, `unit_imports`, `scan_harvest_steps` with
+  `ClosureBuilder`; `ClosureGraph.directives` becomes the sole
+  resolver and is consumed instead of dropped. Slice 1 landed: the expand_walk and expand_walk_top twins collapsed into one mode-parameterized walker (ExpandMode Full and TopOnly, expand_walk_top deleted); the file-vs-host-vs-bare classification lives once and conditional bodies join only on the Full path. Pin: expansion_full_walks_conditional_bodies_harvest_stays_top_level (production path via expand_import_closure, verified to fail with modes conflated). Slice 1 committed as ca8522dc. Slice 2 landed: unit_imports scope-marker arithmetic and duplicated file-vs-host-vs-bare classification deleted; it now folds markers once with lower_blocks and classifies once through ImportDirective lower via lower_imports (dead guards prune identically, only unit-top sites seed targets, opaque markers skipped, bare harvests skip alias targets, missing files fall back to host). Pin: block_nested_import_does_not_seed_unit_table (production paths via compile_closure directive flags plus validate_script_closure targets, verified to fail with the unit-top filter removed). Slice 2 committed as 3433ec77. Slice 3 committed as 47e2afe5: merge_harvests_in manual ImportFuncs match plus child_bodies recursion deleted; it folds markers once with lower_blocks and classifies once through ImportDirective lower via the new conservative walk (lower_imports_conservative shares collect_imports with a prune_dead flag, so dead-guard and nested-body harvests still validate like expansion while unit_imports keeps the pruned walk); file and host type sites consume the classification without re-arbitrating (AMEND of the as-landed slice): merge_file_harvest resolves strictly as a file, merge_host_harvest checks strictly as a host, and ImporterCtx bundles the caller-passed unit dir so no expect and no resolve-per-import probe waste remains. Pin: nested_dead_guarded_broken_host_harvest_still_fails_validation (production path via validate_closure_for_run, verified to fail with the conservative walk pruned). Slice 4 committed as 91caedd0: collect_func_harvest_edges manual ImportFuncs match plus child_bodies recursion deleted; it folds markers once with lower_blocks and classifies once through ImportDirective lower via lower_imports_conservative (dead-guard and nested-body func harvests validate like expansion); only unaliased FileHarvest sites with non-empty funcs resolve strictly as files through the caller-passed ImporterCtx (AMEND: FileHarvest carries both file and host func harvests since there is no HostFuncs variant, so host paths stay filtered via module_table.modules.contains_key). Pins: nested_dead_guarded_broken_func_harvest_still_fails_validation (production path via validate_closure_for_run, verified to fail with the walk pruned) plus host_func_harvest_skips_bare_edges (nested host func harvest in a harvested file passes validation, verified to fail with dsl.import.not_in_closure when the host filter is removed). Slice 5 committed as 0b4fcb9a plus constructors as ee17f898: ImporterCtx is the single entry-vs-file rule owner across all four harvest/table consumers: unit_imports drops its entry_parent.is_some() inference for an explicit caller-passed ctx (4 call sites: entry/file tables plus both earliest-call truncations in patch_body_scopes_earliest_calls), and the to_harvest collect_unit scan bundles the same ctx instead of restating dir/is_entry/entry_parent. Probes unchanged (resolve_static for tables/edges, fs existence for harvest requests and graph directives). No behavior change by construction (top only takes effect through entry_parent, which the inference already tracked); verification is the full workspace suite plus the slice 2/3/4 pins that exercise these paths. Slice 6 landed: unit_ordered_harvests scope_enter/scope_exit depth arithmetic deleted; it folds markers once with lower_blocks and classifies once through ImportDirective lower via lower_imports (dead guards prune identically, only unit-top FileHarvest/HostTypes bare sites seed the order; the closed |_| false probe only selects the File vs Host variant, so names and positions are probe-independent and no filesystem context is needed); unit_harvest_scopes/entry_harvest_scopes thread the module table through. Pin: func_body_block_local_bare_harvest_stays_invisible (direct validate_script_closure path, isolating the legacy harvest-scope gate from the bound binder dominance gate which would fail the same script on its own; verified to pass validation with the unit-top filter removed; extended with a dead-guarded bare block proving pruned leaves keep flat positions). AMEND: pruned dead-guarded LoweredStep::Block nodes now advance the leaf index past their bodies via lowered_leaf_count, so later step_idx values stay aligned with flat steps indices; synthetic pin pruned_dead_block_advances_leaf_index (guarded block is unreachable via lower_blocks, which never emits block guards, so the branch is covered synthetically; verified to stamp 0 instead of 2 with the advance removed) plus directives_step_idx_skips_dead_block_leaves (compile_closure records the flat index). Slice 7 landed: collect_top_direct dead-guarded LoweredStep::Block nodes now advance the leaf index past their bodies via the shared lowered_leaf_count owner (promoted to pub(crate) in closure.rs, reused from type_binder.rs, never restated), so later call indices stay aligned with the step_idx values collect_imports records for the same units (compared directly in visible_imports_for_func); synthetic pin pruned_dead_block_advances_call_index (guarded block is unreachable via lower_blocks, which never emits block guards, so the branch is covered synthetically; verified to stamp 0 instead of 2 with the advance removed).
+- [ ] PR 2 — `ScopeGraph` + compile-time `TypeTag` lowering + dominance
+  rule + return proof. Replace `CleanResolver` + `FrozenLookup` +
+  alias/harvest maps with `ScopeGraph` + `BitSet<ImportSiteId>`.
+  Foundation landed: `type_binder.rs` with `ScopeId` / `ScopeGraph`
+  (`UnitRoot` / `Block` / `FuncBody`, `FUNC` parents to unit root via
+  `lower_blocks` + `child_bodies`) and `CallGraph` earliest-call map
+  reusing `step_call_names` / `push_entry_call_name` (bare `Call` heads
+  included, dead guards skipped, transitive fixpoint); `ClosureGraph`
+  carries per-unit `scopes` + `calls`.
+  Dominance landed: `ImportDirective` lowering walks `LoweredStep` DFS
+  with per-leaf `step_idx` (dead guards pruned, `FUNC` bodies excluded
+  from unit-top imports); `SitedDirective` carries
+  `(unit, site, step_idx, is_unit_top)`; `visible_imports_for_func`
+  grants only unit-top pre-call imports to init-called funcs and only
+  unit-top post-init imports to uncalled/exported funcs (braced-block
+  imports never leak into `FUNC` bodies); `ClosureGraph.directives` is
+  per-unit (`HashMap<UnitId, Vec<SitedDirective>>`, `ImportSiteId`
+  indexes its own unit); `collect_top_direct` / `collect_defined_funcs`
+  traverse `child_bodies` for nested `FUNC` definitions and skip dead
+  `Block` guards in lockstep with import lowering.
+  Callee collection is one liveness-gated owner (`step_live`,
+  `record_funcdef_callees` + `collect_body_calls` /
+  `collect_nested_funcdefs` over `&[Step]`,
+  no throwaway `lower_blocks` clones); dead-guarded body calls never
+  propagate into `CallGraph.earliest`.
+  Slots landed: `SlotId` / `SlotTable` on `ScopeGraph`, assigned during
+  the scope walk (`LET` / `CONST` / `READLINE` / `PROMPT` in the
+  enclosing scope, `FUNC` params in the func scope, `FOR` vars in the
+  body scope, dead leaves declare nothing, names sigil-stripped).
+  Signatures landed: `FuncSymId` / `BoundFuncSig` bound per unit-top
+  `FUNC` in `ClosureGraph.func_sigs`, resolved through the same
+  closure-derived `unit_imports` targets + file type exports the
+  static collection uses (never runtime-executed imports); return
+  tags pass the same `check_return_tag` gate. Nested and block-local
+  `FUNC`s skip binding (walk-time effective resolution owns them);
+  `ScopeKind::FuncBody` keys `(name, line, col)` with exact lookup
+  (no root fallback); units iterate sorted with borrowed scopes and
+  targets; `custom_types` pins the unit-top control plus all three
+  nested shapes end to end.
+  Binds landed: `BoundBind` bound per unit-top `LET` / `CONST` /
+  `READLINE` / `PROMPT` in `ClosureGraph.binds`, resolved through the
+  same closure-derived targets + file type exports (readline/prompt
+  bind `STRING`, `VOID` positions fail via the same
+  `check_declaration_tag` gate the walk uses); each bind links its
+  lockstep root `SlotId` with sigil-stripped names, failing closed
+  (`dsl.eval.closure_missing`) on scope/slot misalignment. Targets collapsed: validate returns ClosureTargets; compile reuses them, no recompute. Return proofs landed: FuncReturnProof in return_proofs with effective_return payload unwrap, proof_kind dispatch (no clone), WithIoBlock arm, diverging EXIT/FAIL accepted.
+     `ImportSiteSet` landed: dense bit set over `ImportSiteId`; `visible` maps per func to bit sets; `ExecState::closure_directives` carries per-unit directives plus `executed_import_sites` / `scope_site_frames` recorded at every import execution (unit-top, call-frame, and block routes share one routing owner); `TYPES()` filters directives through the merged executed set (aliased `HostTypes` never leak bare names, same-shape duplicates collapse, distinct shapes stay qualified-only). `FrozenLookup` deleted: `TargetScope` owns the snapshot and impls `SpelledLookup`. Single-pass binder landed: `bind_program` builds `BoundBind`s + `BoundVarRef`s in one lexical walk (lockstep scope cursor propagates via `?`, env resolves reads against already-walked declarations, RHS and `ASYNC` bodies before LHS inserts, `FUNC` bodies see dominance-filtered unit roots, params inserted into the func env, `For` key/value types bound to loop scopes, `VOID`/syntax/unknown fail closed on both paths with no `Any` fallback); expression coverage rides the parser-owned `walk_exprs` walker plus boxed `WithIo`/`Capture` sub-commands (with their string-carried names), `Await` payloads, `Expr::Block` nests, and string-carried step names; nested `LET`s resolve against per-scope lexical import frames seeded from dominance-filtered unit-top imports (sibling scopes never merge, aliased file harvests carry `allowed`). `binds` is single; `bind_unit_binds` / `bind_all_binds` / `bind_expr_refs` / `last_child` / `resolve_var` / `ScopedImports` / `nested_harvest_shapes` / `find_bare_harvest_site` deleted. Binder dominance hardened: inside FUNC bodies the frame seed is the whole unit-top view (no unfiltered unit_targets clone, harvests gated to seed names, no unit-top fallback masking block ambiguity); SitedDirective carries guard onto every emitted alias target and same-frame distinct bare harvests fail closed like the static and runtime owners; empty FOR bodies still bind loop scopes/vars/tags; record_executed_import_site and compile_closure borrow instead of cloning per step/unit.
+   Known gaps (deferred): same-named block-local `FUNC` definitions share one name-keyed entry; nested-position tag over-approximation (static walk gates precision); untyped `FOR` keys bind `Any`.
+- [ ] PR 3 — `FuncSymId`, `VarSlotId`, explicit `CoercionOp`. Delete
+  string registry cloning and `harvest_map`.
+  Slice 1 landed (uncommitted): script FUNC bodies reference-shared.
+  `RawFuncDef.body` / `CollectedFuncDef.body` / `FuncDefData.body` are
+  `Arc<[Step]>` (allocated once in `collect_top_funcs` / at the
+  registration site, `Arc::clone` across the top_funcs-to-registry
+  boundary and in `build_script_entry`); `FuncBody::Script` holds a
+  `SharedFuncDef(Arc<FuncDefData>)` wrapper with `Deref` reads and a
+  single `seal_jail` mutation path via `Arc::make_mut` before
+  alias/harvest fan-out. Per-call dispatch (`get` / `get_scoped`) and
+  `fork` bump the `Arc` instead of deep-cloning `Vec<Step>`.
+  Slice 2 landed (uncommitted): per-dispatch `FuncMeta` shares too.
+  `FuncEntry.meta` is `Arc<FuncMeta>`; `get` / `get_scoped` / `fork`
+  bump the pointer instead of cloning name/module strings plus the
+  param vector. Cold listing paths (`all_metas`, `pure_metas`,
+  `native_metas`, `entries_metas`, `exported_metas`) still mint owned
+  `FuncMeta` from the `Arc`. Pointer-identity tests extended:
+  `registry_get_shares_script_def_by_pointer` and
+  `aliased_file_imports_share_top_funcs_body_arc` assert
+  `Arc::ptr_eq` on `meta` across `get` and `fork`.
+  Deferred to later PR 3 slices: per-func `top_funcs` bodies
+  stay separate smaller `Arc`s cut at load (duplicate storage until
+  `BoundProgram` owns steps).
+  Slice 3 landed: module file bodies reference-share too.
+  `ModuleRecord.steps`, `LoadedFile.steps`, `ExpandedImport.body`,
+  and `ClosureFile.steps` are `Arc<[Step]>` (allocated once in
+  `load_file`, `Arc::clone` on cache hits, into the closure walk, and
+  across `record_site` diamonds); `entry_record.steps` wraps the
+  entry slice once. All `&[Step]` readers borrow through deref or
+  `.as_ref()`; only `for`-loops and one `as_slice` needed mechanical
+  touch-ups. `load_import` / `LoadedFile.steps` are `pub(super)` so
+  the test suite drives the production loader. Pointer-identity test:
+  `cached_imports_share_module_steps_arc` (miss vs hit vs record).
+  Slice 1b (AMEND): the `top_funcs`-to-registry boundary shares for
+  real. `import_funcs` sources `CollectedFuncDef.body` from the
+  defining module's `top_funcs` (steps-scan fallback); `import_file`
+  and `define_func` match the exact `(line, col)` definition site and
+  `Arc::clone` its body (fresh-`Arc` fallback for nested defs and
+  absent frames). Pointer-identity tests pin it:
+  `aliased_file_imports_share_top_funcs_body_arc` (top_funcs vs
+  canonical entry vs `get` vs `fork`),
+  `registry_get_shares_script_def_by_pointer`,
+  `seal_jail_mutates_in_place_when_uniquely_owned`,
+  `seal_jail_copies_on_write_when_shared` (with body-Arc preservation).
+  Slice 4 landed: the registry entry map shares too.
+  `FunctionRegistry.entries` is `Arc<HashMap<..>>`; `fork` (every
+  `ASYNC` spawn) clones the pointer instead of the map keys, while
+  all five write paths (native insert, both script definitions, jail
+  seals, scope pops) route through the single `entries_mut`
+  copy-on-write gate (`Arc::make_mut`: in-place when uniquely owned,
+  detaching clone when a fork shares). Reads ride deref, plus one
+  `&map` to `.iter()` touch-up. `seal_canonical_jail` pre-checks
+  immutably so no-op seals (missing keys, already-sealed entries)
+  never detach a fork-shared map. `#[cfg(test)] shares_entries_with`
+  seam pins it: `fork_shares_entries_and_mutation_detaches`
+  (share, no-op seals preserve sharing, detach on fork-local define,
+  parent isolation) and the engine
+  `aliased_file_imports_share_top_funcs_body_arc` fork assert.
+  Slice 5 landed: per-lookup harvest rebuilds deleted. `BindState`
+  carries precomputed `merged_targets` / `merged_entries` (unit base
+  cloned once at `bind_program` start; `FUNC` seed installed once per
+  func), maintained incrementally on scope push/pop (`push_paired` /
+  `pop_paired` with rebuild-on-pop only) and `IMPORT` records
+  (`apply_frame_entry` writes the live frame collision-checked and
+  shadows into the cache). `resolve_nested` collapses three clone
+  branches into one borrow (`&merged_*`, `None` visible; the func
+  `visible` set was redundant with the entries keys), drops the
+  `scoped` param, and never clones `ctx.unit_targets` per bind.
+  Production-path pins: `block_import_serves_repeated_binds...`
+  (same-block record + repeated borrows),
+  `block_import_does_not_leak_to_sibling_after_pop` (pop rebuild
+  isolation, `KEY_DSL_CHECK_VAR_TAG`), and
+  `block_bare_harvest_shadows_outer_and_restores_after_pop`
+  (`merged_entries` shadow + restore). AMEND: `pop_paired` skips the
+  rebuild on import-free pops (no unit-base clone); `apply_frame_entry`
+  writes both maps in one pass with disjoint borrows (no temp `Vec`s).
+  Slice 6 landed: borrowed dispatch. `live_top_func`
+  returns `Option<&RawFuncDef>` (last guard-live overload, no
+  params/guard clone per call); `ScriptSite::File` borrows the
+  defining file's `top_funcs` overload (`raw: &RawFuncDef`, body
+  `Arc`-cloned only at `build_script_entry`); harvest path serves
+  `defs.first()` by reference (same first-pick rule, no clone).
+  `build_script_entry` narrows to `&ExecState` (read-only: verified
+  sig, spelling resolve, tag gates), so the borrowed site coexists
+  with entry construction. Existing pointer-identity pins
+  (`aliased_file_imports_share_top_funcs_body_arc`,
+  `registry_get_shares_script_def_by_pointer`) cover it.
+  Slice 7 landed: borrowed harvest collection.
+  `CollectedFuncDef` (owned params/return per harvested func) is now
+  `HarvestedFuncView<'a>` (borrowed `params`/`return_spelling` from
+  the `top_funcs` frame or the loaded steps; only the body `Arc` is
+  cloned, fresh-`Arc` in the steps-scan fallback). `import_funcs`
+  resolves params/tags and defines entries directly off the view,
+  so per-func harvests no longer clone spelling strings.
+  Slice 8 landed: single-name and keys-only harvest projections. `RetainedClosure::harvest_entry_for_name`
+  (`HarvestQuery` bundle: snapshot/unit/executed) serves one bare
+  name via `find_executed_type_harvest` or one `ALIAS::TYPE` name
+  via an exact-pair directive scan with the same
+  block-shadows-unit-top, last-wins rules, cloning only the hit's
+  raw/shape; `harvest_names_for_executed` (`HarvestSiteScope`
+  bundle) serves visible keys with no raw/shape clones.
+  `harvest_entry_for_unit` (typing.rs) and
+  `harvest_visible_for_unit` (import.rs) route through them, so
+  per-name type resolution and visibility checks no longer rebuild
+  the full `HarvestBindings` map per lookup. Collision paths keep
+  the full map (bounded per import-site record). AMEND: the
+  keys-only read inserts directly into the `HashSet` (membership
+  is invariant under shadowing, so no winner-tracking maps) and
+  gates aliased `FileHarvest` on `defining.is_some()` exactly
+  like the full and single-name projections, so host-fallback
+  harvests stay absent on every path. Pins:
+  `scoped_bare_harvest_unwinds_on_pop` asserts single-name vs
+  full-map agreement (raw/origin/shape, hit and miss);
+  `qualified_harvest_projections_agree_with_full_bindings`
+  asserts three-way parity (single-name, keys-only, full map)
+  for `FileFull` plus a shadowing aliased `FileHarvest`
+  (block-local wins, raw proves it), host-fallback absence
+  (`defining: None`), and multi-separator rejection.
+   Slice 9 landed: collision-path full-map rebuilds deleted.
+   The collision gate takes the bundled HarvestQuery
+   instead of a HarvestBindings reference and reads each new
+   harvest key through harvest_entry_for_name (pre-insert set, one
+   raw/shape clone per new key). Both record paths build the query
+   instead of the full map, so per-import collision checks no
+   longer clone every sibling harvest. Full-map construction
+   survives only in visible_harvest_entries_for_unit (snapshot leaf
+   resolution). Fail-closed pin: the zero-bare-harvest qualified
+   collision test exercises the new lookup end to end.
+   Cleanup landed: check_site_harvest_collision drops the
+   redundant unit parameter (fallback reads query.unit) and borrows
+   the owned entry (no raw/shape clones on collision hits).
+   Slice 10 landed: jail seal keys on the executing
+   definition site. define_func seals raw.jail by exact line and col
+   (plus jail.is_none) instead of rescanning params equality plus a
+   live-env guard re-evaluation per definition execution, sharing
+   the site identity the body lookup and the bound signature
+   already use; the bucket lookup reuses the computed owner_unit
+   key. Parser rejects same-scope duplicate FUNCs, so the frame
+   holds the executing def alone and the predicates agree on every
+   reachable input; the seal path stays pinned by the existing
+   callee-jail engine tests through run_steps_with_manager.
+   Slice 11 landed (uncommitted): module init envs share by Arc.
+   ModuleInit.envs is Arc<HashMap> and inherit_names Arc<[String]>,
+   so per-script-call callee_file_ctx bumps two pointers instead of
+   cloning the map plus the names vector; reset_module_env takes
+   the Arc directly (ExecState.envs already Arc, so no map clone
+   on either side). Entry prelude mutations run through
+   Arc::make_mut (in place when unshared, copy-on-write to isolate
+   any live ASYNC fork sharing modules) gated on a non-empty delta
+   so no-op INHERIT_ENV steps never detach a fork-shared map;
+   inherit pushes rebuild the slice; the frozen post-init Arc
+   is shared immutably afterwards. Pin:
+   module_init_envs_share_arc_across_calls (production path via
+   execute_steps with caller ENV shadowing plus Arc::ptr_eq on
+   init envs and inherit-names across repeated callee_file_ctx reads).
+   Slice 12 landed: coercion kernel split. `CoercionOp` plus
+   `plan_coercion` live once in `typing.rs` (scalar pairs, identity
+   for exact, `ANY`, and zero-cost upcasts, `VerifyShape` for
+   bare-into-shaped narrowing, `VOID` refused on either side);
+   `apply_coercion` in `args.rs` runs the op with the same
+   value-dependent refusals and the same keyed diagnostics
+   (`coerce_type_mismatch`, `coerce_string_to_pipe`,
+   `coerce_pipe_to_string`, `coerce_check_failed`). `coerce_value` and `coerce_scalar` route
+   admission through the plan, and static `check_arg` replaces its
+   `coercible_pair` twin with the same plan, so both layers agree
+   by construction. Strictness preserved both ways: strings still
+   never parse into `INT`/`FLOAT`, floats never narrow into `INT`.
+   The static table gains the `INT` into `BOOL` pair the runtime
+   always admitted (`1`/`0` by value); the one test pinning the old
+   drift now refuses the `.a: INT` leaf into `DURATION` instead. Pins:
+   `planned_coercions_agree_with_runtime` (plan versus apply versus
+   `coerce_value`, keys via `KEY_DSL_COERCE_*` consts) and
+   `planned_coercions_run_end_to_end` (production path via
+   `run_steps_with_manager`, static refusal via
+   `KEY_DSL_CHECK_EXACT_MISMATCH`). Deferred: threading `CoercionOp`
+   into `BoundBind` and call-arg slots waits until expression typing
+   lives in one pass. Every runtime coercion site (`declare_var`,
+   `declare_const`, loop vars, script args, `assign`) carries a
+   dynamic actual value, so `coerce_value` already plans and applies
+   per value through the single table and no drift remains; pushing
+   ops into `BoundBind` now would duplicate `static_check`
+   expression inference in the binder or build a throwaway side
+   table between the passes.
+- [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
+  `oxdock-core`; shrink `oxdock-process` to a pure writer.
+
+## 7. Acceptance
+
+- `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is
+  deleted; public `&[Step]` Rust wrappers compile via `compile_closure`
+  before calling `execute_bound_program`. `McpSession` tool calls go through
+  `execute_bound_func`; `BoundStep::RemoteBlock` keeps its transport payload.
+- `grep -rn "scope_enter\\|scope_exit" crates/oxdock-core/src/exec`
+  hits only `closure.rs`.
+- `grep -rn "resolve_tag\\|parse_spelling" crates/oxdock-core/src/exec`
+  hits only `type_binder.rs` / `typing.rs`. Zero hits in `handlers.rs`,
+  `steps.rs`, `import.rs`, `args.rs`.
+- `ExecState` has no `AliasTargets`, `HarvestEntry`, alias/harvest
+  frames, or `validated_modules`. Dynamic `[env:...]` tracking for
+  `TYPES()` / `TYPE_DESCRIBE()` / `FUNCS()` / `DESCRIBE()` uses
+  `BitSet<ImportSiteId>` over the `ScopeGraph`.
+- `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo fmt --check`, `cargo test --workspace --tests` green.
+
+## 7b. Diagnostic magic-string cleanup (deferred)
+Audit found 619 unique `dsl.*` keys with 90 raw `Diagnostic::new`
+call sites outside `diagnostics.rs`, plus literal `err.key()`
+assertions. `type_binder.rs` builds 9 distinct messages under one
+`dsl.eval.closure_missing` key instead of routing through
+`diagnostics.rs`; `exit.rs` tests hand-roll `dsl.eval.async_cancelled`.
+Rule: every key lives once as a `KEY_*` const beside its
+`diagnostics.rs` constructor; production code calls the constructor,
+never `Diagnostic::new` with a literal; tests assert via the const
+or the constructor. Land after PR 2 cuts, before PR 3 registry
+deletion, so the binder error paths have stable owners.
+
+## 7c. RetainedTypeHarvest origin enum (done)
+
+`RetainedTypeHarvest` in `crates/oxdock-core/src/exec/state.rs` now
+stores a single `TypeHarvestOrigin` enum (`File { file }` |
+`Host { host }`), so the unrepresentable `(None, None)` and
+`(Some, Some)` states are gone. Writers in `closure.rs` build the
+enum, `executed_type_harvest_tag` matches on it, tests assert the
+`Host` variant.
+
+## 8. Review rule
+
+Sign-off certifies this diff: single lowering path, symbol-path
+references (no line numbers), acceptance greps run, differential
+static/runtime resolution tests green.

@@ -17,7 +17,7 @@ use std::fmt;
 
 use crate::ast::{
     Arg, ArgPart, ArithOp, Command, CompareOp, Expr, GuardExpr, IoBinding, IoStream, MathOp,
-    ModuleTable, PipeTarget, Step, Value, WorkspaceTarget,
+    ModuleTable, PipeTarget, SpelledParam, Step, Value, WorkspaceTarget,
 };
 use crate::command::{
     ArgSpec, ArgType, CommandMeta, Example, FlagSpec, FlagValueType, IoDirection, Stream,
@@ -1498,7 +1498,7 @@ declare_commands! {
         IsolatedInheritEnv { keys: Vec<String> },
         RemoteBlock { target: String, vars: Vec<String>, env: Vec<String>, body: Vec<Step> },
         RunExec { argv: Vec<Arg> },
-        FuncDef { name: String, params: Vec<(String, String, bool)>, return_type: String, is_async: bool, body: Vec<Step>, docs: Option<(String, String)> },
+        FuncDef { name: String, params: Vec<SpelledParam>, return_type: String, is_async: bool, body: Vec<Step>, docs: Option<(String, String)> },
         Call { name: String, args: Vec<Expr> },
         Return { expr: Box<Expr>, is_bare: bool },
         ImportFile { path: String, alias: String },
@@ -6163,12 +6163,12 @@ impl fmt::Display for StepKind {
                 }
                 let ps: Vec<String> = params
                     .iter()
-                    .map(|(p, t, optional)| {
+                    .map(|param| {
                         format!(
                             "{}{}: {}",
-                            sigil_var(p),
-                            if *optional { "?" } else { "" },
-                            t
+                            sigil_var(&param.name),
+                            if param.optional { "?" } else { "" },
+                            param.type_spelling
                         )
                     })
                     .collect();
@@ -7884,7 +7884,11 @@ mod tests {
         assert_eq!(name, "GREET");
         assert_eq!(
             params,
-            &vec![("name".to_string(), "STRING".to_string(), false)],
+            &vec![SpelledParam {
+                name: "name".to_string(),
+                type_spelling: "STRING".to_string(),
+                optional: false,
+            }],
             "{params:?}"
         );
         assert_eq!(return_type, "STRING", "{return_type:?}");
@@ -7912,8 +7916,16 @@ mod tests {
         assert_eq!(
             params,
             &vec![
-                ("a".to_string(), "STRING".to_string(), false),
-                ("b".to_string(), "INT".to_string(), true),
+                SpelledParam {
+                    name: "a".to_string(),
+                    type_spelling: "STRING".to_string(),
+                    optional: false,
+                },
+                SpelledParam {
+                    name: "b".to_string(),
+                    type_spelling: "INT".to_string(),
+                    optional: true,
+                },
             ],
             "{params:?}"
         );

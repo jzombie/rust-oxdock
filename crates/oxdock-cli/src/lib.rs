@@ -12,12 +12,13 @@ use std::sync::{Arc, Mutex};
 
 use oxdock_core::ExecIo;
 pub use oxdock_core::{
-    Engine, EngineOutput, ExecState, ExitRequest, FuncKind, FuncMeta, FuncParam, HostModule,
-    HostRegistration, NativeFn, OxDockFn, OxDockType, PureFn, PushManifestSink, StepCtx,
-    TypeDescriptor, Value, dry_run_closure, exit_code_of_diag, parse_script,
-    parse_script_with_modules, run_steps, run_steps_with_context, run_steps_with_context_result,
-    run_steps_with_lazy_snapshot_and_modules_and_entry, run_steps_with_manager_with_modules,
-    run_steps_with_manager_with_modules_and_entry, run_steps_without_snapshot,
+    DryRunInput, Engine, EngineOutput, ExecState, ExitRequest, FuncKind, FuncMeta, FuncParam,
+    HostModule, HostRegistration, NativeFn, OxDockFn, OxDockType, PureFn, PushManifestSink,
+    StepCtx, TypeDescriptor, Value, compile_graph_with_fs_modules_and_entry, dry_run_listing,
+    exit_code_of_diag, parse_script, parse_script_with_modules, run_steps, run_steps_with_context,
+    run_steps_with_context_result, run_steps_with_lazy_snapshot_and_modules_and_entry,
+    run_steps_with_manager_with_modules, run_steps_with_manager_with_modules_and_entry,
+    run_steps_without_snapshot,
 };
 pub use oxdock_parser::{Guard, Step, StepKind};
 pub use oxdock_process::shell_program;
@@ -251,30 +252,29 @@ fn print_dry_run(
     script: &ScriptSource,
     workspace_root: &GuardedPath,
 ) -> DiagnosticResult<()> {
-    let table = cli_module_table();
     let entry_file = entry_file_of(script);
-    // Shared validation before any listing: same closure check as
-    // execution and MCP init, with default module instances (no socket
-    // binds, preserving the preview contract).
-    {
-        let resolver = PathResolver::new_lazy(workspace_root.clone())?;
-        let fs: Box<dyn WorkspaceFs> = Box::new(resolver);
-        oxdock_core::validate_steps_with_fs_modules_and_entry(
-            fs,
-            steps,
-            cli_host_modules_with(None),
-            entry_file.clone(),
-        )?;
-    }
-    let (label, base) = match script {
-        ScriptSource::Path(path) => (
-            path.display(),
-            path.parent().unwrap_or_else(|| workspace_root.clone()),
-        ),
-        ScriptSource::Stdin => ("<stdin>".to_string(), workspace_root.clone()),
+    let label = match script {
+        ScriptSource::Path(path) => path.display(),
+        ScriptSource::Stdin => "<stdin>".to_string(),
     };
+    // Single build materializes the graph the preview walks: the same
+    // execution-grade check as validation and MCP init, with default
+    // module instances (no socket binds, preserving the preview
+    // contract). The listing reads bound units (folded blocks,
+    // parsed bodies, compiled file classification) instead of
+    // re-parsing imports with a parallel walker.
     let resolver = PathResolver::new(workspace_root.as_path(), workspace_root.as_path())?;
-    let listing = dry_run_closure(steps, &label, &base, &resolver, &table)?;
+    let fs: Box<dyn WorkspaceFs> = Box::new(resolver);
+    let graph = oxdock_core::compile_graph_with_fs_modules_and_entry(
+        fs,
+        steps,
+        cli_host_modules_with(None),
+        entry_file,
+    )?;
+    let listing = dry_run_listing(&DryRunInput {
+        graph: &graph,
+        entry_label: &label,
+    })?;
     for item in listing {
         println!("{}:{} {}", item.file, item.step.line, item.step.kind);
     }

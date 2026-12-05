@@ -78,7 +78,7 @@ fn func_params_accept_generic_spellings() {
     match &steps[0].kind {
         StepKind::FuncDef { params, .. } => {
             assert_eq!(params.len(), 1);
-            assert_eq!(params[0].1, "LIST<MAP>");
+            assert_eq!(params[0].type_spelling, "LIST<MAP>");
         }
         other => panic!("expected FuncDef, got {other:?}"),
     }
@@ -104,8 +104,8 @@ fn func_params_accept_multiline_lists() {
         } => {
             assert_eq!(name, "FOO");
             assert_eq!(params.len(), 2);
-            assert_eq!(params[0].1, "STRING");
-            assert_eq!(params[1].1, "MAP<a: STRING, b: INT>");
+            assert_eq!(params[0].type_spelling, "STRING");
+            assert_eq!(params[1].type_spelling, "MAP<a: STRING, b: INT>");
             assert_eq!(return_type, "STRING");
         }
         other => panic!("expected FuncDef, got {other:?}"),
