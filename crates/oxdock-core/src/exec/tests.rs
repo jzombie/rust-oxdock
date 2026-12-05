@@ -9586,6 +9586,40 @@ fn directives_step_idx_skips_dead_block_leaves() {
 }
 
 #[test]
+fn pre_call_harvest_after_dead_block_stays_visible() {
+    // Dead leaves still advance the call index: the pre-call harvest
+    // keeps its flat index (2) and the call keeps its own (4), so the
+    // harvest compares before the call and stays visible to `F`.
+    // Without the advance the call stamps 2, the order hides the only
+    // harvest, and validation rejects `T`.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "b.oxfile",
+        indoc! {r#"
+                TYPE T = STRING
+                EXPORT TYPE T
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        [os:macos, os:windows] {
+            LET $a: INT = 1
+            LET $b: INT = 2
+        }
+        IMPORT [TYPE T FROM "b.oxfile"]
+        FUNC F(): STRING {
+            LET $x: T = "hi"
+            RETURN $x
+        }
+        LET $got: STRING = F()
+    "#});
+    let mut state = create_exec_state(fs);
+    let files = super::import::expand_import_closure(&mut state, &steps).expect("expansion walks");
+    super::static_check::validate_script_closure(&steps, &files, &mut state)
+        .expect("pre-call harvest stays visible past the dead block");
+}
+
+#[test]
 fn sited_host_type_harvest_resolves_when_executed() {
     // Bare host harvests retain `Host` origin edges
     // and serve defining-namespace tags only through executed sites:

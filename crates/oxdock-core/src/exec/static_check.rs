@@ -2720,31 +2720,71 @@ fn entry_let_scopes<P: ProcessManager>(
 /// back to the full union): dead code stays lenient like the
 /// single-file probes. Single owner for the call graph; harvest
 /// and alias gating share it so neither can drift.
+/// Direct top-level call mentions of one unit's steps: (name, step
+/// idx) in textual order. Definitions never count as call sites;
+/// dead leaves never execute. Both still occupy their flat positions,
+/// and pruned dead blocks advance past their bodies via the shared
+/// `lowered_leaf_count` owner, so the indices stay aligned with the
+/// `step_idx` values the import lowerer records for the same unit
+/// (compared directly in `unit_harvest_scopes`).
+fn collect_unit_top_calls(
+    lowered: &[super::closure::LoweredStep],
+    idx: &mut usize,
+    out: &mut HashMap<String, usize>,
+) {
+    for node in lowered {
+        match node {
+            super::closure::LoweredStep::Block { body, guard, .. } => {
+                if guard
+                    .as_ref()
+                    .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                {
+                    // Dead blocks never execute, but their leaves still
+                    // occupy flat `steps` positions: advance past them so
+                    // later call indices stay aligned with import order.
+                    // `lower_blocks` never emits guarded blocks today, so
+                    // this fires only for synthetic trees.
+                    *idx += super::closure::lowered_leaf_count(body);
+                    continue;
+                }
+                collect_unit_top_calls(body, idx, out);
+            }
+            super::closure::LoweredStep::Leaf(step) => {
+                let pos = *idx;
+                *idx += 1;
+                if matches!(step.kind, StepKind::FuncDef { .. }) {
+                    continue;
+                }
+                if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
+                    continue;
+                }
+                let mut names = Vec::new();
+                step_call_names(&step.kind, false, &mut names);
+                for name in names {
+                    out.entry(name)
+                        .and_modify(|at| *at = (*at).min(pos))
+                        .or_insert(pos);
+                }
+            }
+        }
+    }
+}
+
 fn unit_earliest_calls(
     steps: &[Step],
     all_funcs: &HashMap<String, FuncInfo>,
     unit: &str,
 ) -> HashMap<FuncSite, usize> {
-    // Direct top-level mentions per bare name (definitions excluded).
+    // Single enumeration owner: fold scope markers once with
+    // `lower_blocks`, then reuse `step_call_names` per live leaf
+    // (definitions excluded, dead guards skipped, flat positions
+    // preserved across pruned sites exactly like the import lowerer).
     // Dead-guarded steps never execute, so their calls must not pin
     // `earliest` before a later import.
+    let lowered = super::closure::lower_blocks(steps);
     let mut top_direct: HashMap<String, usize> = HashMap::new();
-    for (idx, step) in steps.iter().enumerate() {
-        if matches!(step.kind, StepKind::FuncDef { .. }) {
-            continue;
-        }
-        if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
-            continue;
-        }
-        let mut names = Vec::new();
-        step_call_names(&step.kind, false, &mut names);
-        for name in names {
-            top_direct
-                .entry(name)
-                .and_modify(|at| *at = (*at).min(idx))
-                .or_insert(idx);
-        }
-    }
+    let mut idx = 0usize;
+    collect_unit_top_calls(&lowered, &mut idx, &mut top_direct);
     let mut funcs: Vec<FuncSite> = Vec::new();
     let mut callees: HashMap<FuncSite, Vec<String>> = HashMap::new();
     for info in all_funcs.values() {
@@ -7243,6 +7283,62 @@ mod tests {
         assert_eq!(
             classify_guard(Some(&GuardExpr::Not(Box::new(static_bool("false"))))),
             GuardClass::Unconditional
+        );
+    }
+
+    #[test]
+    fn pruned_dead_block_advances_top_call_index() {
+        // Pruned dead-guarded blocks still occupy flat positions:
+        // `collect_unit_top_calls` advances past their leaves so later
+        // call indices stay aligned with the `step_idx` values the
+        // import lowerer records for the same unit. `lower_blocks`
+        // never emits guarded blocks today, so the tree is synthetic;
+        // without the advance the trailing call stamps 0 instead of 2.
+        // (`step_call_names` never records a bare `Call` head, so the
+        // trailing leaf binds the call like production scripts do.)
+        let dead = static_bool("false");
+        assert!(!oxdock_parser::guard_satisfiable(&dead));
+        fn break_leaf() -> super::super::closure::LoweredStep {
+            super::super::closure::LoweredStep::Leaf(Box::new(Step {
+                guard: None,
+                kind: StepKind::Break,
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 0,
+                col: 0,
+            }))
+        }
+        let lowered = vec![
+            super::super::closure::LoweredStep::Block {
+                body: vec![break_leaf(), break_leaf()],
+                guard: Some(dead),
+                line: 0,
+                col: 0,
+            },
+            super::super::closure::LoweredStep::Leaf(Box::new(Step {
+                guard: None,
+                kind: StepKind::Bind {
+                    var: "$got".to_string(),
+                    decl_type: "STRING".to_string(),
+                    is_const: false,
+                    rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Call {
+                        name: "F".to_string(),
+                        args: Vec::new(),
+                    }),
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 0,
+                col: 0,
+            })),
+        ];
+        let mut out = HashMap::new();
+        let mut idx = 0usize;
+        collect_unit_top_calls(&lowered, &mut idx, &mut out);
+        assert_eq!(
+            out.get("F"),
+            Some(&2),
+            "trailing call must keep its flat index"
         );
     }
 
