@@ -876,11 +876,26 @@ impl RetainedClosure {
                     continue;
                 }
                 let (alias, types): (&str, &[String]) = match &sited.directive {
-                    super::closure::ImportDirective::FileHarvest {
-                        alias: Some(alias),
-                        types,
-                        ..
-                    } if sited.defining.is_some() => (alias.as_str(), types.as_slice()),
+                    super::closure::ImportDirective::FileHarvest { .. } => {
+                        // Single harvest-shape owner like the
+                        // single-name read: the alias plus
+                        // listed-types rule lives once in
+                        // `type_harvest`, so the names projection
+                        // cannot disagree with it. Bare harvests and
+                        // unresolvable sites contribute no qualifier.
+                        let Some(super::closure::TypeHarvestSite::File {
+                            alias: Some(alias),
+                            types,
+                            ..
+                        }) = sited.directive.type_harvest()
+                        else {
+                            continue;
+                        };
+                        if sited.defining.is_none() {
+                            continue;
+                        }
+                        (alias, types)
+                    }
                     super::closure::ImportDirective::FileFull { alias, .. } => {
                         let Some(defining) = sited.defining.as_deref() else {
                             continue;
