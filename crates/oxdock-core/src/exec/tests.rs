@@ -16135,6 +16135,197 @@ fn distinct_bare_host_harvests_collide_on_record() {
 }
 
 #[test]
+fn distinct_bare_file_harvests_collide_on_record() {
+    // Collision collection reads file harvests through the shared
+    // `type_harvest` projection, branching once on its alias:
+    // bare names bind bare keys, qualified names bind qualified
+    // keys. Production path via
+    // `record_executed_import_site` on a manually retained closure
+    // (static collection would reject the duplicate first, so the
+    // record path is pinned directly).
+    use super::closure::{ImportDirective, ImportSiteId, ImportSiteKey, SitedDirective, UnitId};
+    use super::import::{ENTRY_UNIT, record_executed_import_site};
+    use super::state::{RetainedClosure, RetainedTypeHarvest, TypeHarvestOrigin};
+    use std::collections::HashMap;
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.type_env.type_registry.units.insert(
+        "lib/a".to_string(),
+        HashMap::from([("T".to_string(), oxdock_parser::TypeTag::Int)]),
+    );
+    state.type_env.type_registry.units.insert(
+        "lib/b".to_string(),
+        HashMap::from([("T".to_string(), oxdock_parser::TypeTag::String)]),
+    );
+    state.type_env.type_registry.units.insert(
+        "lib/c".to_string(),
+        HashMap::from([("T".to_string(), oxdock_parser::TypeTag::Int)]),
+    );
+    state.set_raw_aliases_for_unit(
+        "lib/a",
+        HashMap::from([("T".to_string(), "A_RAW".to_string())]),
+    );
+    state.set_raw_aliases_for_unit(
+        "lib/b",
+        HashMap::from([("T".to_string(), "B_RAW".to_string())]),
+    );
+    state.set_raw_aliases_for_unit(
+        "lib/c",
+        HashMap::from([("T".to_string(), "C_RAW".to_string())]),
+    );
+    let mut retained = RetainedClosure::default();
+    retained.directives.insert(
+        ENTRY_UNIT.to_string(),
+        vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                defining: Some("lib/a".to_string()),
+                directive: ImportDirective::FileHarvest {
+                    path: "lib/a".to_string(),
+                    alias: None,
+                    funcs: Vec::new(),
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 1,
+                is_unit_top: true,
+                guard: None,
+                defining: Some("lib/b".to_string()),
+                directive: ImportDirective::FileHarvest {
+                    path: "lib/b".to_string(),
+                    alias: None,
+                    funcs: Vec::new(),
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(2),
+                step_idx: 2,
+                is_unit_top: true,
+                guard: None,
+                defining: Some("lib/b".to_string()),
+                directive: ImportDirective::FileHarvest {
+                    path: "lib/b".to_string(),
+                    alias: Some("B".to_string()),
+                    funcs: Vec::new(),
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(3),
+                step_idx: 3,
+                is_unit_top: true,
+                guard: None,
+                defining: Some("lib/c".to_string()),
+                directive: ImportDirective::FileHarvest {
+                    path: "lib/c".to_string(),
+                    alias: Some("B".to_string()),
+                    funcs: Vec::new(),
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+        ],
+    );
+    // Retained edges mirror what `compile_closure` would persist:
+    // bare sites retain File-origin edges, aliased sites retain
+    // none, like the retention path.
+    retained.type_harvests.insert(
+        ENTRY_UNIT.to_string(),
+        vec![
+            RetainedTypeHarvest {
+                site: ImportSiteId(0),
+                is_unit_top: true,
+                name: "T".to_string(),
+                origin: TypeHarvestOrigin::File {
+                    file: "lib/a".to_string(),
+                },
+            },
+            RetainedTypeHarvest {
+                site: ImportSiteId(1),
+                is_unit_top: true,
+                name: "T".to_string(),
+                origin: TypeHarvestOrigin::File {
+                    file: "lib/b".to_string(),
+                },
+            },
+        ],
+    );
+    state.closure = std::sync::Arc::new(retained);
+    record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::FileHarvest {
+            path: "lib/a".to_string(),
+            alias: None,
+            funcs: Vec::new(),
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect("first bare file harvest records");
+    // An aliased harvest binds a qualified name only, so it records
+    // cleanly beside the bare harvest. This pins the bare branch to
+    // the alias-None arm: binding it as a bare key would collide
+    // below.
+    record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::FileHarvest {
+            path: "lib/b".to_string(),
+            alias: Some("B".to_string()),
+            funcs: Vec::new(),
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect("aliased file harvest records without colliding");
+    let err = record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::FileHarvest {
+            path: "lib/b".to_string(),
+            alias: None,
+            funcs: Vec::new(),
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect_err("distinct bare file shape must collide");
+    assert!(
+        format!("{err:#}").contains("collides"),
+        "second bare file harvest must collide: {err:#}"
+    );
+    // Same qualified name with a distinct shape collides through the
+    // `type_harvest` branch, pinning qualified collection against
+    // accidental deletion.
+    let err = record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::FileHarvest {
+            path: "lib/c".to_string(),
+            alias: Some("B".to_string()),
+            funcs: Vec::new(),
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect_err("distinct qualified file shape must collide");
+    assert!(
+        format!("{err:#}").contains("collides"),
+        "second qualified file harvest must collide: {err:#}"
+    );
+}
+
+#[test]
 fn aliased_harvest_subset_introspection_gates_unharvested() {
     // Type-only aliased harvest introspection serves the harvested
     // subset only: `A::T1` resolves, `A::T2` stays absent even though

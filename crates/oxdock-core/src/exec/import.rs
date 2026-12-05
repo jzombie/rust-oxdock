@@ -2462,17 +2462,29 @@ fn check_site_harvest_collision<P: ProcessManager>(
                 });
             }
         }
-        ImportDirective::FileHarvest {
-            path, alias, types, ..
-        } => {
-            let defining = sited.defining.clone();
+        ImportDirective::FileHarvest { .. } => {
+            // Single projection owner like the merge scans: the
+            // alias-agnostic non-empty-types shape lives once in
+            // `type_harvest`, so collision collection cannot
+            // disagree with it. Bare harvests bind bare names
+            // (file or host fallback when unresolvable, mirroring
+            // retention origins); aliased harvests bind qualified
+            // names only.
+            let Some(super::closure::TypeHarvestSite::File { path, alias, types }) =
+                sited.directive.type_harvest()
+            else {
+                return Ok(());
+            };
+            // Borrowed defining key: the map reads only borrow,
+            // so no owned clone is needed on the record path.
+            let defining = sited.defining.as_deref();
             match alias {
                 None => {
                     for name in types {
                         if TypeTag::builtin(name).is_some() {
                             continue;
                         }
-                        match &defining {
+                        match defining {
                             Some(file) => {
                                 let raw = state
                                     .type_env
@@ -2493,7 +2505,7 @@ fn check_site_harvest_collision<P: ProcessManager>(
                                     raw,
                                     shape,
                                     name: name.clone(),
-                                    path: path.clone(),
+                                    path: path.to_string(),
                                 });
                             }
                             None => {
@@ -2504,7 +2516,7 @@ fn check_site_harvest_collision<P: ProcessManager>(
                                     raw: qualify(path, name),
                                     shape: state.type_env.host_owned_tag_free(path, name),
                                     name: name.clone(),
-                                    path: path.clone(),
+                                    path: path.to_string(),
                                 });
                             }
                         }
@@ -2521,7 +2533,7 @@ fn check_site_harvest_collision<P: ProcessManager>(
                         let raw = state
                             .type_env
                             .raw_aliases
-                            .get(&defining)
+                            .get(defining)
                             .and_then(|m| m.get(name))
                             .cloned()
                             .unwrap_or_default();
@@ -2529,7 +2541,7 @@ fn check_site_harvest_collision<P: ProcessManager>(
                             .type_env
                             .type_registry
                             .units
-                            .get(&defining)
+                            .get(defining)
                             .and_then(|m| m.get(name))
                             .cloned();
                         news.push(NewHarvest {
@@ -2537,7 +2549,7 @@ fn check_site_harvest_collision<P: ProcessManager>(
                             raw,
                             shape,
                             name: name.clone(),
-                            path: path.clone(),
+                            path: path.to_string(),
                         });
                     }
                 }
