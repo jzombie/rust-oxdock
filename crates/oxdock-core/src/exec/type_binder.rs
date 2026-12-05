@@ -1714,13 +1714,17 @@ pub fn visible_host_types_through_sites(
                     }
                 }
             }
-            super::closure::ImportDirective::HostTypes {
-                host, alias, types, ..
-            } => {
+            super::closure::ImportDirective::HostTypes { .. } => {
+                // Single bare-type owner like retention: the host
+                // shape (`alias: None` plus non-empty `types`)
+                // lives once in `bare_type_harvest`, so visibility
+                // cannot disagree with the order and request scans.
                 // Aliased harvests never open bare names.
-                if alias.is_some() {
+                let Some(super::closure::BareHarvestSite::Host { host, types }) =
+                    sited.directive.bare_type_harvest()
+                else {
                     continue;
-                }
+                };
                 if let Some(owned) = snapshot.host_modules.get(host) {
                     for ty in types {
                         if owned.types.contains_key(ty) {
@@ -4058,6 +4062,82 @@ mod tests {
         snapshot.insert_host_type("MOD_B", "TAG", TypeTag::Record(std::sync::Arc::from([])));
         let names = visible_host_types_through_sites(&directives, &executed, &snapshot);
         assert!(names.iter().any(|i| i == "TAG"));
+    }
+
+    #[test]
+    fn bare_host_harvest_opens_bare_name_only_when_executed() {
+        // Single-owner check: bare `HostTypes` harvests open bare
+        // names through `bare_type_harvest`, gated on executed
+        // sites. The harvest site alone (module site unexecuted)
+        // proves the harvest arm serves the name, not the module arm.
+        use super::super::closure::{ImportDirective, ImportSiteId, ImportSiteSet, SitedDirective};
+        use super::super::state::TypeSnapshot;
+        let mut snapshot = TypeSnapshot::new();
+        snapshot.insert_host_type("MOD_A", "TAG", TypeTag::Record(std::sync::Arc::from([])));
+        let directives = vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::HostModule {
+                    host: "MOD_A".to_string(),
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 1,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::HostTypes {
+                    host: "MOD_A".to_string(),
+                    alias: None,
+                    types: vec!["TAG".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(2),
+                step_idx: 2,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::HostTypes {
+                    host: "MOD_A".to_string(),
+                    alias: Some("A".to_string()),
+                    types: vec!["TAG".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+        ];
+        let mut executed = ImportSiteSet::new();
+        executed.insert(ImportSiteId(1));
+        let names = visible_host_types_through_sites(&directives, &executed, &snapshot);
+        assert!(
+            names.iter().any(|i| i == "TAG"),
+            "executed bare host harvest opens its bare name"
+        );
+        // An executed aliased harvest opens no bare name: this pins
+        // `bare_type_harvest` against `type_harvest`, which would
+        // project the aliased site too.
+        let mut executed = ImportSiteSet::new();
+        executed.insert(ImportSiteId(2));
+        let names = visible_host_types_through_sites(&directives, &executed, &snapshot);
+        assert!(
+            !names.iter().any(|i| i == "TAG"),
+            "executed aliased host harvest opens no bare name"
+        );
+        let names = visible_host_types_through_sites(&directives, &ImportSiteSet::new(), &snapshot);
+        assert!(
+            !names.iter().any(|i| i == "TAG"),
+            "unexecuted harvest opens no bare name"
+        );
     }
 
     fn alias_step(name: &str, line: usize, col: usize) -> oxdock_parser::Step {
