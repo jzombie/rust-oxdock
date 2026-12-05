@@ -16326,6 +16326,79 @@ fn distinct_bare_file_harvests_collide_on_record() {
 }
 
 #[test]
+fn qualified_harvest_entry_serves_executed_aliased_site() {
+    // Single-name qualified reads route through the shared
+    // `type_harvest` projection: an executed aliased harvest serves
+    // its `ALIAS::TYPE` entry with the defining unit's raw and shape,
+    // while nothing executed serves nothing. Production path via
+    // `harvest_entry_for_unit` on a manually retained closure (the
+    // record path populates the executed set, like execution would).
+    use super::closure::{ImportDirective, ImportSiteId, ImportSiteKey, SitedDirective, UnitId};
+    use super::import::{ENTRY_UNIT, record_executed_import_site};
+    use super::state::RetainedClosure;
+    use std::collections::HashMap;
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.type_env.type_registry.units.insert(
+        "lib/a".to_string(),
+        HashMap::from([("T".to_string(), oxdock_parser::TypeTag::String)]),
+    );
+    state.set_raw_aliases_for_unit(
+        "lib/a",
+        HashMap::from([("T".to_string(), "A_RAW".to_string())]),
+    );
+    let mut retained = RetainedClosure::default();
+    retained.directives.insert(
+        ENTRY_UNIT.to_string(),
+        vec![SitedDirective {
+            unit: UnitId::ENTRY,
+            site: ImportSiteId(0),
+            step_idx: 0,
+            is_unit_top: true,
+            guard: None,
+            defining: Some("lib/a".to_string()),
+            directive: ImportDirective::FileHarvest {
+                path: "lib/a".to_string(),
+                alias: Some("A".to_string()),
+                funcs: Vec::new(),
+                types: vec!["T".to_string()],
+                span: oxdock_diagnostics::Span::default(),
+            },
+        }],
+    );
+    state.closure = std::sync::Arc::new(retained);
+    assert!(
+        state.harvest_entry_for_unit(ENTRY_UNIT, "A::T").is_none(),
+        "unexecuted aliased harvest serves nothing"
+    );
+    record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::FileHarvest {
+            path: "lib/a".to_string(),
+            alias: Some("A".to_string()),
+            funcs: Vec::new(),
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect("aliased file harvest records");
+    let entry = state
+        .harvest_entry_for_unit(ENTRY_UNIT, "A::T")
+        .expect("executed aliased harvest serves its qualified entry");
+    assert_eq!(entry.raw.0, "A_RAW");
+    assert!(
+        state
+            .harvest_entry_for_unit(ENTRY_UNIT, "A::MISSING")
+            .is_none(),
+        "unlisted qualified names stay absent"
+    );
+    assert!(
+        state.harvest_entry_for_unit(ENTRY_UNIT, "T").is_none(),
+        "aliased harvests open no bare name"
+    );
+}
+
+#[test]
 fn aliased_harvest_subset_introspection_gates_unharvested() {
     // Type-only aliased harvest introspection serves the harvested
     // subset only: `A::T1` resolves, `A::T2` stays absent even though

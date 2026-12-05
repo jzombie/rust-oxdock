@@ -777,14 +777,25 @@ impl RetainedClosure {
                 continue;
             }
             let (matches, defining): (bool, Option<&str>) = match &sited.directive {
-                super::closure::ImportDirective::FileHarvest {
-                    alias: Some(directive_alias),
-                    types,
-                    ..
-                } => (
-                    directive_alias == alias && types.iter().any(|ty| ty == base),
-                    sited.defining.as_deref(),
-                ),
+                super::closure::ImportDirective::FileHarvest { .. } => {
+                    // Single harvest-shape owner like the spelling
+                    // gates: the alias plus listed-types rule lives
+                    // once in `type_harvest`, so this read cannot
+                    // disagree with them. Bare harvests expose no
+                    // qualifier.
+                    let Some(super::closure::TypeHarvestSite::File {
+                        alias: Some(directive_alias),
+                        types,
+                        ..
+                    }) = sited.directive.type_harvest()
+                    else {
+                        continue;
+                    };
+                    (
+                        directive_alias == alias && types.iter().any(|ty| ty == base),
+                        sited.defining.as_deref(),
+                    )
+                }
                 super::closure::ImportDirective::FileFull {
                     alias: directive_alias,
                     ..
