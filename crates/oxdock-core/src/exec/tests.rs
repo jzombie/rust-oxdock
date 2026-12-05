@@ -16003,6 +16003,138 @@ fn zero_bare_harvest_qualified_collision_fails_closed() {
 }
 
 #[test]
+fn distinct_bare_host_harvests_collide_on_record() {
+    // Collision collection reads bare host harvests through
+    // `bare_type_harvest`: recording a second bare harvest of the
+    // same name with a distinct shape fails closed with the keyed
+    // collision diagnostic. Production path via
+    // `record_executed_import_site` on a manually retained closure
+    // (static collection would reject the duplicate first, so the
+    // record path is pinned directly).
+    use super::closure::{ImportDirective, ImportSiteId, ImportSiteKey, SitedDirective, UnitId};
+    use super::import::{ENTRY_UNIT, record_executed_import_site};
+    use super::state::{RetainedClosure, RetainedTypeHarvest, TypeHarvestOrigin};
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state
+        .type_env
+        .insert_host_type("HOST_A", "T", oxdock_parser::TypeTag::Int);
+    state
+        .type_env
+        .insert_host_type("HOST_B", "T", oxdock_parser::TypeTag::String);
+    let mut retained = RetainedClosure::default();
+    retained.directives.insert(
+        ENTRY_UNIT.to_string(),
+        vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::HostTypes {
+                    host: "HOST_A".to_string(),
+                    alias: None,
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 1,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::HostTypes {
+                    host: "HOST_B".to_string(),
+                    alias: None,
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(2),
+                step_idx: 2,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::HostTypes {
+                    host: "HOST_B".to_string(),
+                    alias: Some("B".to_string()),
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+        ],
+    );
+    // Retained edges mirror what `compile_closure` would persist:
+    // the single-name lookup serves pre-insert entries from these
+    // (the aliased site retains no edge, like the retention path).
+    retained.type_harvests.insert(
+        ENTRY_UNIT.to_string(),
+        vec![
+            RetainedTypeHarvest {
+                site: ImportSiteId(0),
+                is_unit_top: true,
+                name: "T".to_string(),
+                origin: TypeHarvestOrigin::Host {
+                    host: "HOST_A".to_string(),
+                },
+            },
+            RetainedTypeHarvest {
+                site: ImportSiteId(1),
+                is_unit_top: true,
+                name: "T".to_string(),
+                origin: TypeHarvestOrigin::Host {
+                    host: "HOST_B".to_string(),
+                },
+            },
+        ],
+    );
+    state.closure = std::sync::Arc::new(retained);
+    record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::HostTypes {
+            host: "HOST_A".to_string(),
+            alias: None,
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect("first bare host harvest records");
+    // An aliased harvest records cleanly: it contributes no bare
+    // bindings. This pins `bare_type_harvest` against `type_harvest`,
+    // which would project the aliased site and collide below.
+    record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::HostTypes {
+            host: "HOST_B".to_string(),
+            alias: Some("B".to_string()),
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect("aliased host harvest records without colliding");
+    let err = record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::HostTypes {
+            host: "HOST_B".to_string(),
+            alias: None,
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect_err("distinct bare host shape must collide");
+    assert!(
+        format!("{err:#}").contains("collides"),
+        "second bare host harvest must collide: {err:#}"
+    );
+}
+
+#[test]
 fn aliased_harvest_subset_introspection_gates_unharvested() {
     // Type-only aliased harvest introspection serves the harvested
     // subset only: `A::T1` resolves, `A::T2` stays absent even though

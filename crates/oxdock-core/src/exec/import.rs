@@ -2437,12 +2437,18 @@ fn check_site_harvest_collision<P: ProcessManager>(
                 });
             }
         }
-        ImportDirective::HostTypes {
-            host, alias, types, ..
-        } => {
-            if alias.is_some() {
+        ImportDirective::HostTypes { .. } => {
+            // Single bare-type owner like retention, binder
+            // visibility, and the spelling gates: the bare shape
+            // (`alias: None` plus non-empty `types`) lives once in
+            // `bare_type_harvest`, so collision collection cannot
+            // disagree with them. Aliased harvests contribute no
+            // bindings here, like the old paths.
+            let Some(super::closure::BareHarvestSite::Host { host, types }) =
+                sited.directive.bare_type_harvest()
+            else {
                 return Ok(());
-            }
+            };
             for name in types {
                 if TypeTag::builtin(name).is_some() {
                     continue;
@@ -2452,7 +2458,7 @@ fn check_site_harvest_collision<P: ProcessManager>(
                     raw: qualify(host, name),
                     shape: state.type_env.host_owned_tag_free(host, name),
                     name: name.clone(),
-                    path: host.clone(),
+                    path: host.to_string(),
                 });
             }
         }
