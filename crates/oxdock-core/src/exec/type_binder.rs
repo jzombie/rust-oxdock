@@ -2121,6 +2121,14 @@ fn collect_top_direct(
                     .as_ref()
                     .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
                 {
+                    // Dead blocks never execute, but their leaves still
+                    // occupy flat `steps` positions: advance past them so
+                    // later call indices stay aligned with the `step_idx`
+                    // values `collect_imports` records for the same units
+                    // (compared directly in `visible_imports_for_func`).
+                    // `lower_blocks` never emits guarded blocks today, so
+                    // this fires only for synthetic trees (pinned below).
+                    *idx += super::closure::lowered_leaf_count(body);
                     continue;
                 }
                 collect_top_direct(body, top_direct, callees, idx);
@@ -2443,6 +2451,37 @@ mod tests {
         assert_eq!(graph.earliest.get("F"), Some(&1));
         let only_dead = build_call_graph(&[dead]);
         assert!(!only_dead.earliest.contains_key("F"));
+    }
+
+    #[test]
+    fn pruned_dead_block_advances_call_index() {
+        // Pruned dead-guarded blocks still occupy flat positions:
+        // `collect_top_direct` advances past their leaves so later
+        // call indices stay aligned with the `step_idx` values
+        // `collect_imports` records for the same units.
+        // `lower_blocks` never emits guarded blocks today, so the
+        // tree is synthetic; without the advance the trailing call
+        // stamps 0 instead of 2, shrinking the RHS of
+        // `step_idx < call_idx` so valid pre-call imports after
+        // the dead block read as hidden.
+        let lowered = vec![
+            LoweredStep::Block {
+                body: vec![leaf(StepKind::Break), leaf(StepKind::Break)],
+                guard: Some(dead_guard()),
+                line: 0,
+                col: 0,
+            },
+            leaf(StepKind::Call {
+                name: "F".to_string(),
+                args: Vec::new(),
+            }),
+        ];
+        let graph = build_call_graph(&lowered);
+        assert_eq!(
+            graph.earliest.get("F"),
+            Some(&2),
+            "trailing call must keep its flat index"
+        );
     }
 
     #[test]
@@ -3844,7 +3883,9 @@ mod tests {
         assert!(directives[0].is_unit_top);
         assert!(!directives[1].is_unit_top);
         let calls = build_call_graph(&lowered);
-        assert_eq!(calls.earliest.get("F"), Some(&2));
+        // Flat positions: import=0, block import=1, dead import=2
+        // (pruned but occupying), call=3.
+        assert_eq!(calls.earliest.get("F"), Some(&3));
         let visible = visible_imports_for_func("F", &calls, &directives);
         assert!(visible.contains(&ImportSiteId(0)));
         assert!(!visible.contains(&ImportSiteId(1)));

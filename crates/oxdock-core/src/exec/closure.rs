@@ -379,7 +379,7 @@ pub fn lower_imports_conservative(
     out
 }
 
-fn lowered_leaf_count(nodes: &[LoweredStep]) -> usize {
+pub(crate) fn lowered_leaf_count(nodes: &[LoweredStep]) -> usize {
     nodes
         .iter()
         .map(|node| match node {
