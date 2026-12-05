@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 use oxdock_diagnostics::{DiagnosticResult, Span};
-use oxdock_fs::GuardedPath;
 use oxdock_parser::{GuardExpr, ModuleTable, Step, StepKind, TypeTag};
 
 use super::diagnostics as import_diag;
@@ -943,19 +942,18 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
     let mut return_proofs = HashMap::new();
     let targets_all = resolved.targets_all;
     let type_exports = resolved.type_exports;
-    let entry_parent = state.entry_file.as_ref().and_then(|entry| entry.parent());
     let snapshot = &state.type_env;
     let mut ordered: Vec<UnitId> = blocks.keys().copied().collect();
     ordered.sort_by_key(|unit| unit.0);
     for unit in ordered {
         let lowered = &blocks[&unit];
-        let (key, dir, is_entry): (&str, GuardedPath, bool) = if unit == UnitId::ENTRY {
-            (super::import::ENTRY_UNIT, base.clone(), true)
+        let key: &str = if unit == UnitId::ENTRY {
+            super::import::ENTRY_UNIT
         } else {
             let file = files
                 .get(unit.0 as usize - 1)
                 .unwrap_or_else(|| panic!("closure unit without file"));
-            (file.key.as_str(), file.dir.clone(), false)
+            file.key.as_str()
         };
         let unit_scopes = &scopes[&unit];
         let empty_calls = super::type_binder::CallGraph::default();
@@ -970,10 +968,6 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
             all_targets: &targets_all,
             type_exports: &type_exports,
             snapshot,
-            files: &files,
-            dir: dir.clone(),
-            entry_parent: entry_parent.clone(),
-            is_entry,
         };
         let unit_entries = super::type_binder::unit_top_harvest_view(unit_directives, &bind_ctx)?;
         // One lexical pass per unit: binds, refs, and import
@@ -1116,14 +1110,6 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         // exactly like unharvested names.
         for (unit, list) in &directives {
             let unit_key = retention_key(unit, &files)?;
-            let (dir, is_entry) = if *unit == UnitId::ENTRY {
-                (base.clone(), true)
-            } else {
-                let file = files.get(unit.0 as usize - 1).ok_or_else(|| {
-                    super::diagnostics::eval_closure_missing(&format!("unit {}", unit.0))
-                })?;
-                (file.dir.clone(), false)
-            };
             for sited in list {
                 match &sited.directive {
                     ImportDirective::FileHarvest { path, .. } => {
@@ -1139,15 +1125,16 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                         if func_site.is_none() && type_site.is_none() {
                             continue;
                         }
-                        let defining = super::import::resolve_static_top_level(
-                            entry_parent.as_ref(),
-                            &dir,
-                            &files,
-                            path,
-                            is_entry,
-                        );
+                        // Compiled defining key only, like the binder:
+                        // `compile_closure` resolved every file path
+                        // once above, so retention never re-resolves
+                        // and cannot disagree on file-vs-host.
+                        // Borrowed: clones happen only at the owned
+                        // edge-construction sites below, never on
+                        // empty or host-fallback paths.
+                        let defining = sited.defining.as_deref();
                         if let Some(site) = func_site
-                            && let Some(defining_key) = defining.clone()
+                            && let Some(defining_key) = defining
                         {
                             let edges = retained.func_harvests.entry(unit_key.clone()).or_default();
                             for name in site.funcs {
@@ -1155,7 +1142,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                                     site: sited.site,
                                     is_unit_top: sited.is_unit_top,
                                     name: name.clone(),
-                                    defining: defining_key.clone(),
+                                    defining: defining_key.to_string(),
                                 });
                             }
                         }
@@ -1165,10 +1152,10 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                                 if TypeTag::builtin(name).is_some() {
                                     continue;
                                 }
-                                let origin = match &defining {
-                                    Some(file) => {
-                                        super::state::TypeHarvestOrigin::File { file: file.clone() }
-                                    }
+                                let origin = match defining {
+                                    Some(file) => super::state::TypeHarvestOrigin::File {
+                                        file: file.to_string(),
+                                    },
                                     None => {
                                         super::state::TypeHarvestOrigin::Host { host: path.clone() }
                                     }

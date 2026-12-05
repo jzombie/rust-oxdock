@@ -774,39 +774,39 @@ struct ImportFrame {
 }
 
 /// Compile-time import context for the binder: everything needed to
-/// resolve a compiled directive into its frame entry without
-/// executing. Directives arrive compiled (classification lives
-/// once in `ImportDirective::lower`); this bundle only carries the
-/// resolution inputs. All plain data; no `ExecState` borrow, so
-/// binding stays a pure function of the closure.
+/// resolve a compiled site into its frame entry without executing.
+/// Directives arrive compiled (classification in `ImportDirective::lower`
+/// plus the `defining` file key in `compile_closure`); this bundle
+/// only carries the tag-resolution inputs. All plain data; no
+/// `ExecState` borrow, so binding stays a pure function of the closure.
 pub struct BindImportCtx<'a> {
     pub unit_key: &'a str,
     pub unit_targets: &'a super::native::AliasTargets,
     pub all_targets: &'a HashMap<String, super::native::AliasTargets>,
     pub type_exports: &'a HashMap<String, Vec<String>>,
     pub snapshot: &'a super::state::TypeSnapshot,
-    pub files: &'a [super::import::ClosureFile],
-    pub dir: oxdock_fs::GuardedPath,
-    pub entry_parent: Option<oxdock_fs::GuardedPath>,
-    pub is_entry: bool,
 }
 
-/// Lower one import directive into its frame contribution: alias
+/// Lower one compiled import site into its frame contribution: alias
 /// targets for full and aliased harvests, bare names plus
 /// defining-namespace shapes for bare harvests. Single owner for
 /// directive-to-frame lowering, shared by func-entry seeding and
-/// walk-time recording, so the two can never disagree. `guard`
-/// carries the step's import guard onto every emitted alias target,
-/// mirroring the static walk and runtime stores. Same-frame bare
-/// harvests with distinct shapes fail closed (like the static
+/// walk-time recording, so the two can never disagree. Takes the
+/// whole `SitedDirective` (directive plus compiled `defining` key
+/// plus guard) so file resolution rides the compile-once decision
+/// in `compile_closure` and never re-probes the filesystem here.
+/// `guard` carries the step's import guard onto every emitted alias
+/// target, mirroring the static walk and runtime stores. Same-frame
+/// bare harvests with distinct shapes fail closed (like the static
 /// `append_harvest` and runtime `collide_harvest`); disjoint
 /// sibling frames never meet, so they reuse names freely.
 fn frame_entry_for_directive(
-    directive: &super::closure::ImportDirective,
-    guard: Option<&oxdock_parser::GuardExpr>,
+    sited: &super::closure::SitedDirective,
     ctx: &BindImportCtx<'_>,
 ) -> DiagnosticResult<ImportFrame> {
     use super::closure::ImportDirective;
+    let guard = sited.guard.as_ref();
+    let directive = &sited.directive;
     let mut frame = ImportFrame::default();
     match directive {
         ImportDirective::HostModule { host, .. } => {
@@ -856,14 +856,11 @@ fn frame_entry_for_directive(
                 }
             }
         }
-        ImportDirective::FileFull { path, alias, .. } => {
-            if let Some(key) = super::import::resolve_static_top_level(
-                ctx.entry_parent.as_ref(),
-                &ctx.dir,
-                ctx.files,
-                path,
-                ctx.is_entry,
-            ) {
+        ImportDirective::FileFull { alias, .. } => {
+            // Compiled defining key only: `compile_closure` resolved
+            // the path once, so this walk never re-probes the
+            // filesystem and cannot disagree on file-vs-host.
+            if let Some(key) = sited.defining.clone() {
                 frame
                     .targets
                     .entry(alias.clone())
@@ -879,13 +876,11 @@ fn frame_entry_for_directive(
         ImportDirective::FileHarvest {
             path, alias, types, ..
         } => {
-            let Some(key) = super::import::resolve_static_top_level(
-                ctx.entry_parent.as_ref(),
-                &ctx.dir,
-                ctx.files,
-                path,
-                ctx.is_entry,
-            ) else {
+            // Same compiled-defining owner as `FileFull`: an
+            // unresolvable path (`defining: None`) binds nothing
+            // here, like the old re-resolution early return, and
+            // host fallback stays with the readers.
+            let Some(key) = sited.defining.clone() else {
                 return Ok(frame);
             };
             if let Some(alias) = alias {
@@ -966,7 +961,7 @@ pub(crate) fn unit_top_harvest_view(
 ) -> DiagnosticResult<super::state::HarvestBindings> {
     let mut acc = ImportFrame::default();
     for sited in directives.iter().filter(|sited| sited.is_unit_top) {
-        let frame = frame_entry_for_directive(&sited.directive, sited.guard.as_ref(), ctx)?;
+        let frame = frame_entry_for_directive(sited, ctx)?;
         let source: &str = sited.directive.import_path();
         for (name, entry) in frame.entries {
             insert_frame_entry(&mut acc, name, entry, source)?;
@@ -1497,8 +1492,7 @@ fn walk_program_leaf(
                     .is_none_or(|at| sited.step_idx < *at)
             })
         {
-            let entry =
-                frame_entry_for_directive(&sited.directive, sited.guard.as_ref(), state.ctx)?;
+            let entry = frame_entry_for_directive(sited, state.ctx)?;
             let source: &str = sited.directive.import_path();
             for (alias, targets) in entry.targets {
                 seed.targets.entry(alias).or_default().extend(targets);
@@ -1714,7 +1708,7 @@ fn record_walk_import(
         return Err(super::diagnostics::eval_closure_missing_scope_diverged());
     }
     let ctx = state.ctx;
-    let frame = frame_entry_for_directive(&sited.directive, sited.guard.as_ref(), ctx)?;
+    let frame = frame_entry_for_directive(sited, ctx)?;
     state.dir_cursor = cursor + 1;
     // Single owner for frame + merged updates: the helper applies
     // the entry to the live frame (collision-checked) and shadows it
@@ -2758,22 +2752,16 @@ mod tests {
         lowered: &[LoweredStep],
         scopes: &ScopeGraph,
     ) -> DiagnosticResult<BoundProgramData> {
-        use oxdock_fs::WorkspaceFs as _;
         let snapshot = super::super::state::TypeSnapshot::new();
         let targets = super::super::native::AliasTargets::new();
         let all_targets: HashMap<String, super::super::native::AliasTargets> = HashMap::new();
         let type_exports: HashMap<String, Vec<String>> = HashMap::new();
-        let fs = oxdock_fs::MockFs::new();
         let ctx = BindImportCtx {
             unit_key: super::super::import::ENTRY_UNIT,
             unit_targets: &targets,
             all_targets: &all_targets,
             type_exports: &type_exports,
             snapshot: &snapshot,
-            files: &[],
-            dir: fs.root().clone(),
-            entry_parent: None,
-            is_entry: true,
         };
         bind_program(BindProgramInput {
             lowered,
@@ -2910,7 +2898,7 @@ mod tests {
         // reaches every emitted alias target, while same-frame bare
         // harvests with distinct shapes fail closed (fail-closed on
         // every path per `dsl.typing.ambiguous`, never `STRING|INT`).
-        use super::super::closure::ImportDirective;
+        use super::super::closure::{ImportDirective, ImportSiteId, SitedDirective};
         use oxdock_parser::{Guard, GuardExpr, Ns};
         let guard = GuardExpr::Predicate(Guard::Attr {
             ns: Ns::Env,
@@ -2921,27 +2909,33 @@ mod tests {
         let targets = super::super::native::AliasTargets::new();
         let all_targets: HashMap<String, super::super::native::AliasTargets> = HashMap::new();
         let type_exports: HashMap<String, Vec<String>> = HashMap::new();
-        let fs = oxdock_fs::MockFs::new();
         {
-            use oxdock_fs::WorkspaceFs as _;
             let ctx = BindImportCtx {
                 unit_key: super::super::import::ENTRY_UNIT,
                 unit_targets: &targets,
                 all_targets: &all_targets,
                 type_exports: &type_exports,
                 snapshot: &snapshot,
-                files: &[],
-                dir: fs.root().clone(),
-                entry_parent: None,
-                is_entry: true,
             };
-            let directive = ImportDirective::HostModule {
-                host: "STD".to_string(),
-                span: oxdock_diagnostics::Span::default(),
+            let sited = SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: Some(guard.clone()),
+                defining: None,
+                directive: ImportDirective::HostModule {
+                    host: "STD".to_string(),
+                    span: oxdock_diagnostics::Span::default(),
+                },
             };
-            let frame = frame_entry_for_directive(&directive, Some(&guard), &ctx).expect("lowers");
+            let frame = frame_entry_for_directive(&sited, &ctx).expect("lowers");
             assert_eq!(frame.targets["STD"][0].guard, Some(guard.clone()));
-            let unguarded = frame_entry_for_directive(&directive, None, &ctx).expect("lowers");
+            let unguarded_sited = SitedDirective {
+                guard: None,
+                ..sited
+            };
+            let unguarded = frame_entry_for_directive(&unguarded_sited, &ctx).expect("lowers");
             assert_eq!(unguarded.targets["STD"][0].guard, None);
         }
         // Distinct same-frame harvests collide even when guarded.
@@ -2970,6 +2964,101 @@ mod tests {
             )
             .is_err(),
             "distinct same-frame harvests fail closed"
+        );
+    }
+
+    #[test]
+    fn frame_entry_serves_compiled_defining_without_re_resolution() {
+        // `frame_entry_for_directive` reads the compiled `defining`
+        // key, never re-resolves the path: a file site with
+        // `defining: Some` binds its target with no filesystem at
+        // all, while `defining: None` binds nothing. A
+        // re-resolution implementation would bind nothing in both
+        // cases (no files to resolve against), so this pin fails
+        // without the defining threading. Both file arms are
+        // pinned: `FileFull` plus the aliased `FileHarvest` shape.
+        use super::super::closure::{ImportDirective, ImportSiteId, SitedDirective};
+        let targets = super::super::native::AliasTargets::new();
+        let all_targets: HashMap<String, super::super::native::AliasTargets> = HashMap::new();
+        let type_exports: HashMap<String, Vec<String>> = HashMap::new();
+        let snapshot = super::super::state::TypeSnapshot::new();
+        let ctx = BindImportCtx {
+            unit_key: super::super::import::ENTRY_UNIT,
+            unit_targets: &targets,
+            all_targets: &all_targets,
+            type_exports: &type_exports,
+            snapshot: &snapshot,
+        };
+        let resolved = SitedDirective {
+            unit: UnitId::ENTRY,
+            site: ImportSiteId(0),
+            step_idx: 0,
+            is_unit_top: false,
+            guard: None,
+            defining: Some("lib.oxfile".to_string()),
+            directive: ImportDirective::FileFull {
+                path: "lib.oxfile".to_string(),
+                alias: "L".to_string(),
+                span: oxdock_diagnostics::Span::default(),
+            },
+        };
+        let frame = frame_entry_for_directive(&resolved, &ctx).expect("resolved binds");
+        assert_eq!(
+            frame.targets["L"][0].file.as_deref(),
+            Some("lib.oxfile"),
+            "compiled defining serves the target"
+        );
+        let unresolved = SitedDirective {
+            defining: None,
+            ..resolved
+        };
+        let empty = frame_entry_for_directive(&unresolved, &ctx).expect("unresolved binds empty");
+        assert!(
+            empty.targets.is_empty(),
+            "missing defining binds nothing, got: {:?}",
+            empty.targets
+        );
+        // Aliased `FileHarvest` rides the same compiled key: the
+        // target carries the defining file plus the allowed subset,
+        // and `None` binds nothing here (host fallback stays with
+        // the readers, like the old re-resolution early return).
+        let resolved_harvest = SitedDirective {
+            unit: UnitId::ENTRY,
+            site: ImportSiteId(1),
+            step_idx: 1,
+            is_unit_top: false,
+            guard: None,
+            defining: Some("lib.oxfile".to_string()),
+            directive: ImportDirective::FileHarvest {
+                path: "lib.oxfile".to_string(),
+                alias: Some("L".to_string()),
+                funcs: Vec::new(),
+                types: vec!["T".to_string()],
+                span: oxdock_diagnostics::Span::default(),
+            },
+        };
+        let harvest_frame =
+            frame_entry_for_directive(&resolved_harvest, &ctx).expect("harvest binds");
+        assert_eq!(
+            harvest_frame.targets["L"][0].file.as_deref(),
+            Some("lib.oxfile"),
+            "harvest defining serves the target"
+        );
+        assert_eq!(
+            harvest_frame.targets["L"][0].allowed,
+            Some(vec!["T".to_string()]),
+            "harvest allowed subset rides the site"
+        );
+        let unresolved_harvest = SitedDirective {
+            defining: None,
+            ..resolved_harvest
+        };
+        let empty_harvest =
+            frame_entry_for_directive(&unresolved_harvest, &ctx).expect("harvest binds empty");
+        assert!(
+            empty_harvest.targets.is_empty(),
+            "harvest without defining binds nothing, got: {:?}",
+            empty_harvest.targets
         );
     }
 
@@ -3037,19 +3126,13 @@ mod tests {
         let type_exports: HashMap<String, Vec<String>> = HashMap::new();
         let mut snapshot = super::super::state::TypeSnapshot::new();
         snapshot.insert_host_type("TEST", "TAG", TypeTag::String);
-        let fs = oxdock_fs::MockFs::new();
         {
-            use oxdock_fs::WorkspaceFs as _;
             let ctx = BindImportCtx {
                 unit_key: super::super::import::ENTRY_UNIT,
                 unit_targets: &targets,
                 all_targets: &all_targets,
                 type_exports: &type_exports,
                 snapshot: &snapshot,
-                files: &[],
-                dir: fs.root().clone(),
-                entry_parent: None,
-                is_entry: true,
             };
             let err = bind_program(BindProgramInput {
                 lowered: &lowered,
@@ -3202,18 +3285,12 @@ mod tests {
             UnitId::ENTRY,
             super::super::closure::lower_imports(lowered, &table, |_| false),
         );
-        let fs = oxdock_fs::MockFs::new();
-        use oxdock_fs::WorkspaceFs as _;
         let ctx = BindImportCtx {
             unit_key: super::super::import::ENTRY_UNIT,
             unit_targets: &targets,
             all_targets: &all_targets,
             type_exports: &type_exports,
             snapshot,
-            files: &[],
-            dir: fs.root().clone(),
-            entry_parent: None,
-            is_entry: true,
         };
         bind_program(BindProgramInput {
             lowered,
@@ -3348,18 +3425,12 @@ mod tests {
             UnitId::ENTRY,
             super::super::closure::lower_imports(&lowered, &table, |_| false),
         );
-        let fs = oxdock_fs::MockFs::new();
-        use oxdock_fs::WorkspaceFs as _;
         let ctx = BindImportCtx {
             unit_key: super::super::import::ENTRY_UNIT,
             unit_targets: &targets,
             all_targets: &all_targets,
             type_exports: &type_exports,
             snapshot: &snapshot,
-            files: &[],
-            dir: fs.root().clone(),
-            entry_parent: None,
-            is_entry: true,
         };
         let program = bind_program(BindProgramInput {
             lowered: &lowered,
@@ -3421,18 +3492,12 @@ mod tests {
                 span: oxdock_diagnostics::Span::default(),
             },
         }];
-        let fs = oxdock_fs::MockFs::new();
-        use oxdock_fs::WorkspaceFs as _;
         let ctx = BindImportCtx {
             unit_key: super::super::import::ENTRY_UNIT,
             unit_targets: &targets,
             all_targets: &all_targets,
             type_exports: &type_exports,
             snapshot: &snapshot,
-            files: &[],
-            dir: fs.root().clone(),
-            entry_parent: None,
-            is_entry: true,
         };
         let err = bind_program(BindProgramInput {
             lowered: &lowered,
@@ -3487,18 +3552,12 @@ mod tests {
                 span: oxdock_diagnostics::Span::default(),
             },
         }];
-        let fs = oxdock_fs::MockFs::new();
-        use oxdock_fs::WorkspaceFs as _;
         let ctx = BindImportCtx {
             unit_key: super::super::import::ENTRY_UNIT,
             unit_targets: &targets,
             all_targets: &all_targets,
             type_exports: &type_exports,
             snapshot: &snapshot,
-            files: &[],
-            dir: fs.root().clone(),
-            entry_parent: None,
-            is_entry: true,
         };
         let err = bind_program(BindProgramInput {
             lowered: &lowered,
@@ -3572,18 +3631,12 @@ mod tests {
                 },
             },
         ];
-        let fs = oxdock_fs::MockFs::new();
-        use oxdock_fs::WorkspaceFs as _;
         let ctx = BindImportCtx {
             unit_key: super::super::import::ENTRY_UNIT,
             unit_targets: &targets,
             all_targets: &all_targets,
             type_exports: &type_exports,
             snapshot: &snapshot,
-            files: &[],
-            dir: fs.root().clone(),
-            entry_parent: None,
-            is_entry: true,
         };
         let err = bind_program(BindProgramInput {
             lowered: &lowered,

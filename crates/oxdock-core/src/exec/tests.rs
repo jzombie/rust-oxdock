@@ -9453,6 +9453,75 @@ fn sited_type_harvest_skipped_guard_fails_closed() {
 }
 
 #[test]
+fn retained_bare_file_harvest_records_compiled_defining() {
+    // Retention consumes the compiled `defining` key instead of
+    // re-resolving the path: a bare file harvest retains `File`
+    // type edges and func edges keyed by the same defining the
+    // compiled site carries, so the retention loop cannot disagree
+    // with `compile_closure` on file-vs-host. Production path via
+    // `compile_closure` (no hardcoded keys: the edge origin must
+    // equal the retained site's own defining).
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxfile",
+        indoc! {r#"
+                TYPE T = STRING
+                FUNC F(): STRING {
+                    RETURN "hi"
+                }
+                EXPORT [TYPE T, FUNC F]
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [FUNC F, TYPE T FROM "a.oxfile"]
+    "#});
+    let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let unit = super::import::ENTRY_UNIT;
+    let type_edge = state
+        .closure
+        .type_harvests
+        .get(unit)
+        .expect("type edges retained")
+        .iter()
+        .find(|e| e.name == "T")
+        .expect("T edge retained");
+    let func_edge = state
+        .closure
+        .func_harvests
+        .get(unit)
+        .expect("func edges retained")
+        .iter()
+        .find(|e| e.name == "F")
+        .expect("F edge retained");
+    let sited = state
+        .closure
+        .directives
+        .get(unit)
+        .expect("entry directives retained")
+        .iter()
+        .find(|s| s.site == type_edge.site)
+        .expect("type edge site retained");
+    assert_eq!(
+        sited.site, func_edge.site,
+        "one bare harvest retains one shared site"
+    );
+    let defining = sited.defining.clone().expect("file harvest defines");
+    assert_eq!(
+        type_edge.origin,
+        super::state::TypeHarvestOrigin::File {
+            file: defining.clone()
+        },
+        "type edge rides the compiled defining"
+    );
+    assert_eq!(
+        func_edge.defining, defining,
+        "func edge rides the compiled defining"
+    );
+}
+
+#[test]
 fn sited_type_harvest_block_local_resolves_inside_and_fails_after() {
     // Block-local `IMPORT [TYPE T ...]` resolves inside its block
     // through the executed sited edge and fails closed after scope
@@ -10125,10 +10194,6 @@ fn closure_bind_tag_gate_names_stripped_var_once() {
         all_targets: &all_targets,
         type_exports: &type_exports,
         snapshot: &state.type_env,
-        files: &[],
-        dir: fs.root().clone(),
-        entry_parent: None,
-        is_entry: true,
     };
     let entries = HarvestBindings::new();
     let err = super::type_binder::bind_program(super::type_binder::BindProgramInput {
