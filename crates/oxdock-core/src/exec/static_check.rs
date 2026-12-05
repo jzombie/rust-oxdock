@@ -1545,7 +1545,8 @@ pub fn validate_script_closure<P: ProcessManager>(
                 },
             },
         )?;
-        let entry_harvest_scopes = entry_harvest_scopes(entry, &all_funcs, &top_harvests);
+        let entry_harvest_scopes =
+            entry_harvest_scopes(entry, &all_funcs, &top_harvests, &exec.module_table);
         // Per-file harvest views for module functions called during
         // their own file's init: lexical like the entry. Calls from
         // outside observe the whole file (init already ran), so
@@ -1555,9 +1556,13 @@ pub fn validate_script_closure<P: ProcessManager>(
             HashMap<String, super::state::TypeHarvestOrigin>,
         > = HashMap::new();
         for file in files {
-            for (key, scoped) in
-                unit_harvest_scopes(&file.steps, &all_funcs, &top_harvests, &file.key)
-            {
+            for (key, scoped) in unit_harvest_scopes(
+                &file.steps,
+                &all_funcs,
+                &top_harvests,
+                &file.key,
+                &exec.module_table,
+            ) {
                 file_harvest_scopes.insert(key.in_unit(file.key.clone()), scoped);
             }
         }
@@ -2792,29 +2797,43 @@ fn unit_earliest_calls(
 /// land here: only depth-zero top-level harvests seed functions,
 /// so a block-defined `FUNC` can never observe an enclosing `IF`
 /// block harvest that its runtime call floor would hide.
-fn unit_ordered_harvests(steps: &[Step]) -> Vec<(String, usize)> {
-    // Ordered top-level harvests: (name, step idx) in textual order.
+fn unit_ordered_harvests(
+    steps: &[Step],
+    table: &oxdock_parser::ModuleTable,
+) -> Vec<(String, usize)> {
+    // Single enumeration owner: fold scope markers once with
+    // `lower_blocks`, then reuse `lower_imports`
+    // (`ImportDirective::lower` decides file-vs-host-vs-bare, dead
+    // guards prune identically). Only unit-top sites seed the order;
+    // block-nested and dead imports resolve from walk frames instead
+    // (or nowhere). The probe only selects the `FileHarvest` vs
+    // `HostTypes` variant: both arms feed the same bare-name order,
+    // so positions and names are probe-independent and a closed probe
+    // keeps this helper free of filesystem context.
+    let lowered = super::closure::lower_blocks(steps);
+    let imported = super::closure::lower_imports(&lowered, table, |_| false);
     let mut ordered: Vec<(String, usize)> = Vec::new();
-    {
-        let mut depth: usize = 0;
-        for (idx, step) in steps.iter().enumerate() {
-            depth = depth.saturating_add(step.scope_enter);
-            let live_top =
-                depth == 0 && !matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead);
-            if live_top
-                && !matches!(step.kind, StepKind::FuncDef { .. })
-                && let StepKind::ImportFuncs {
-                    type_names, alias, ..
-                } = &step.kind
-                && oxdock_parser::is_bare_type_harvest_parts(alias.as_deref(), type_names)
+    for (directive, step_idx, is_unit_top, _) in imported {
+        if !is_unit_top {
+            continue;
+        }
+        let types = match &directive {
+            super::closure::ImportDirective::FileHarvest { alias, types, .. }
+                if oxdock_parser::is_bare_type_harvest_parts(alias.as_deref(), types) =>
             {
-                for t in type_names {
-                    if !ordered.iter().any(|(n, _)| n == t) {
-                        ordered.push((t.clone(), idx));
-                    }
-                }
+                types
             }
-            depth = depth.saturating_sub(step.scope_exit);
+            super::closure::ImportDirective::HostTypes { alias, types, .. }
+                if oxdock_parser::is_bare_type_harvest_parts(alias.as_deref(), types) =>
+            {
+                types
+            }
+            _ => continue,
+        };
+        for t in types {
+            if !ordered.iter().any(|(n, _)| n == t) {
+                ordered.push((t.clone(), step_idx));
+            }
         }
     }
     ordered
@@ -2830,8 +2849,9 @@ fn unit_harvest_scopes(
     all_funcs: &HashMap<String, FuncInfo>,
     top_harvests: &HashMap<String, HashMap<String, super::state::TypeHarvestOrigin>>,
     unit: &str,
+    table: &oxdock_parser::ModuleTable,
 ) -> HashMap<FuncSite, HashMap<String, super::state::TypeHarvestOrigin>> {
-    let ordered = unit_ordered_harvests(steps);
+    let ordered = unit_ordered_harvests(steps, table);
     if ordered.is_empty() {
         return HashMap::new();
     }
@@ -2861,8 +2881,15 @@ fn entry_harvest_scopes(
     entry: &[Step],
     all_funcs: &HashMap<String, FuncInfo>,
     top_harvests: &HashMap<String, HashMap<String, super::state::TypeHarvestOrigin>>,
+    table: &oxdock_parser::ModuleTable,
 ) -> HashMap<FuncSite, HashMap<String, super::state::TypeHarvestOrigin>> {
-    unit_harvest_scopes(entry, all_funcs, top_harvests, super::import::ENTRY_UNIT)
+    unit_harvest_scopes(
+        entry,
+        all_funcs,
+        top_harvests,
+        super::import::ENTRY_UNIT,
+        table,
+    )
 }
 
 /// The walk appends the body's own imports to its lexical frame when

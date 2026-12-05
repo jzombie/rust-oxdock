@@ -9488,6 +9488,104 @@ fn sited_type_harvest_block_local_resolves_inside_and_fails_after() {
 }
 
 #[test]
+fn func_body_block_local_bare_harvest_stays_invisible() {
+    // Block-local bare `TYPE` harvests never seed the harvest order:
+    // `unit_ordered_harvests` enumerates only unit-top sites via
+    // `lower_blocks` + `lower_imports`, so an early block-local
+    // harvest of `T` cannot stand in for the later top-level harvest
+    // when an expression call lands between them: the `FUNC` body
+    // observes only pre-call top-level harvests and fails closed.
+    // Direct `validate_script_closure` path (the legacy harvest-scope
+    // gate in isolation: the bound binder would fail this script too,
+    // on its own dominance gate, so only the direct path
+    // discriminates the order); dropping the unit-top filter lets
+    // validation pass.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "b.oxfile",
+        indoc! {r#"
+                TYPE T = STRING
+                EXPORT TYPE T
+            "#},
+    );
+    // Flat indices: IF=0, dead LETs=1..2, FUNCDEF=3, call=4,
+    // trailing harvest=5. The dead block never executes, but its
+    // leaves still occupy positions: without the alignment the
+    // trailing harvest would stamp `step_idx = 3`, compare before
+    // the call at 4, and leak into `F`'s scope (fail open).
+    let steps = parse_entry(indoc! {r#"
+        IF true {
+            IMPORT [TYPE T FROM "b.oxfile"]
+        }
+        [os:macos, os:windows] {
+            LET $a: INT = 1
+            LET $b: INT = 2
+        }
+        FUNC F(): STRING {
+            LET $x: T = "hi"
+            RETURN $x
+        }
+        LET $got: STRING = F()
+        IMPORT [TYPE T FROM "b.oxfile"]
+    "#});
+    let mut state = create_exec_state(fs);
+    let files = super::import::expand_import_closure(&mut state, &steps).expect("expansion walks");
+    let err = super::static_check::validate_script_closure(&steps, &files, &mut state)
+        .err()
+        .expect("block-local harvest must not satisfy pre-call order");
+    assert!(
+        format!("{err:#}").contains("unknown type `T`"),
+        "pre-call order must hide the later harvest, got: {err:#}"
+    );
+}
+
+#[test]
+fn directives_step_idx_skips_dead_block_leaves() {
+    // Dead leaves still advance `step_idx`: the harvest keeps
+    // its flat index (2) via `compile_closure`.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "b.oxfile",
+        indoc! {r#"
+                TYPE T = STRING
+                EXPORT TYPE T
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        [os:macos, os:windows] {
+            LET $a: INT = 1
+            LET $b: INT = 2
+        }
+        IMPORT [TYPE T FROM "b.oxfile"]
+        FUNC F(): STRING {
+            LET $x: T = "hi"
+            RETURN $x
+        }
+        LET $got: STRING = F()
+    "#});
+    let mut state = create_exec_state(fs);
+    let graph = super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let entry_dirs = graph
+        .directives
+        .get(&super::closure::UnitId::ENTRY)
+        .expect("entry directives");
+    let harvest = entry_dirs
+        .iter()
+        .find(
+            |sited| matches!(&sited.directive, super::closure::ImportDirective::FileHarvest { types, .. } if types.iter().any(|t| t == "T")),
+        )
+        .expect("top-level harvest directive");
+    assert!(harvest.is_unit_top, "trailing harvest is unit-top");
+    assert_eq!(
+        harvest.step_idx, 2,
+        "harvest must record its flat steps index, got: {}",
+        harvest.step_idx
+    );
+}
+
+#[test]
 fn sited_host_type_harvest_resolves_when_executed() {
     // Bare host harvests retain `Host` origin edges
     // and serve defining-namespace tags only through executed sites:

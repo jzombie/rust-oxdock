@@ -379,6 +379,16 @@ pub fn lower_imports_conservative(
     out
 }
 
+fn lowered_leaf_count(nodes: &[LoweredStep]) -> usize {
+    nodes
+        .iter()
+        .map(|node| match node {
+            LoweredStep::Leaf(_) => 1,
+            LoweredStep::Block { body, .. } => lowered_leaf_count(body),
+        })
+        .sum()
+}
+
 fn collect_imports(
     lowered: &[LoweredStep],
     table: &ModuleTable,
@@ -401,6 +411,15 @@ fn collect_imports(
                         .as_ref()
                         .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
                 {
+                    // Dead blocks never execute, but their leaves still
+                    // occupy flat `steps` positions: advance past them so
+                    // later `step_idx` values stay aligned with the raw
+                    // indices `unit_earliest_calls` compares against.
+                    // `lower_blocks` never emits guarded blocks today, so
+                    // this fires only for synthetic trees (pinned below);
+                    // without it a future guarded emission would skew
+                    // every later index fail-open.
+                    *idx += lowered_leaf_count(body);
                     continue;
                 }
                 collect_imports(body, table, probe_file, idx, true, prune_dead, out);
@@ -1430,6 +1449,55 @@ mod tests {
         let hosts = assign_host_mods(&per_unit);
         assert_eq!(hosts.len(), 1);
         assert_eq!(hosts[0], ("STD".to_string(), HostModId(0)));
+    }
+
+    #[test]
+    fn pruned_dead_block_advances_leaf_index() {
+        // Pruned dead-guarded blocks still occupy flat positions:
+        // `collect_imports` advances past their leaves so later
+        // `step_idx` values stay aligned with `steps` indices (the
+        // legacy harvest order compares them directly against
+        // `unit_earliest_calls`). `lower_blocks` never emits guarded
+        // blocks today, so the tree is synthetic; without the advance
+        // the trailing import stamps 0 instead of 2 and any post-call
+        // comparison against it fails open.
+        use oxdock_parser::{Guard, Ns};
+        let dead = GuardExpr::Predicate(Guard::Attr {
+            ns: Ns::Bool,
+            key: None,
+            val: Some("false".to_string()),
+        });
+        assert!(!oxdock_parser::guard_satisfiable(&dead));
+        fn file_leaf(path: &str, alias: &str) -> LoweredStep {
+            LoweredStep::Leaf(Box::new(leaf_step(
+                StepKind::ImportFile {
+                    path: path.to_string(),
+                    alias: alias.to_string(),
+                },
+                0,
+                0,
+            )))
+        }
+        let lowered = vec![
+            LoweredStep::Block {
+                body: vec![file_leaf("a.oxfile", "A"), file_leaf("b.oxfile", "B")],
+                guard: Some(dead),
+                line: 0,
+                col: 0,
+            },
+            file_leaf("c.oxfile", "C"),
+        ];
+        let table = oxdock_parser::ModuleTable::default();
+        let out = lower_imports(&lowered, &table, |_| true);
+        // Pruned sites never enter the output; the lone survivor
+        // must keep its flat index.
+        assert_eq!(out.len(), 1);
+        assert!(out[0].2, "trailing import stays unit-top");
+        assert_eq!(
+            out[0].1, 2,
+            "trailing import must keep its flat index, got: {}",
+            out[0].1
+        );
     }
 
     #[test]
