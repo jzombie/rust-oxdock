@@ -315,6 +315,40 @@ impl ImportDirective {
             _ => None,
         }
     }
+
+    /// Bare `FUNC` harvest projection: alias-free non-empty-funcs
+    /// (`is_bare_func_harvest_parts`), the single owner for the
+    /// bare-func shape, so the static func-edge scan and the
+    /// retained-closure func recording read one spelling instead of
+    /// restating the `alias: None` plus non-empty-`funcs` match.
+    /// Only `FileHarvest` carries funcs (host func harvests arrive
+    /// as file-shaped sites filtered by the host map at each call
+    /// site); every other directive projects to `None`.
+    pub fn bare_func_harvest(&self) -> Option<BareFuncHarvest<'_>> {
+        match self {
+            ImportDirective::FileHarvest {
+                path, alias, funcs, ..
+            } if oxdock_parser::is_bare_func_harvest_parts(alias.as_deref(), funcs) => {
+                Some(BareFuncHarvest {
+                    path: path.as_str(),
+                    funcs: funcs.as_slice(),
+                })
+            }
+            ImportDirective::FileFull { .. }
+            | ImportDirective::HostModule { .. }
+            | ImportDirective::FileHarvest { .. }
+            | ImportDirective::HostTypes { .. } => None,
+        }
+    }
+}
+
+/// One bare `FUNC` harvest site as projected by
+/// [`ImportDirective::bare_func_harvest`]: borrowed path plus the
+/// harvested func names. Named struct, never a positional tuple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BareFuncHarvest<'a> {
+    pub path: &'a str,
+    pub funcs: &'a [String],
 }
 
 /// One bare `TYPE` harvest site as projected by
@@ -1102,14 +1136,17 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
             };
             for sited in list {
                 match &sited.directive {
-                    ImportDirective::FileHarvest {
-                        path,
-                        alias: None,
-                        funcs,
-                        types,
-                        ..
-                    } => {
-                        if funcs.is_empty() && types.is_empty() {
+                    ImportDirective::FileHarvest { path, .. } => {
+                        // Single owners for both bare shapes: funcs via
+                        // `bare_func_harvest`, types via
+                        // `bare_type_harvest`, so retention cannot
+                        // disagree with either scan. Aliased harvests
+                        // bind through import execution, never through
+                        // retained edges (both projections are
+                        // bare-only).
+                        let func_site = sited.directive.bare_func_harvest();
+                        let type_site = sited.directive.bare_type_harvest();
+                        if func_site.is_none() && type_site.is_none() {
                             continue;
                         }
                         let defining = super::import::resolve_static_top_level(
@@ -1119,11 +1156,11 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                             path,
                             is_entry,
                         );
-                        if !funcs.is_empty()
+                        if let Some(site) = func_site
                             && let Some(defining_key) = defining.clone()
                         {
                             let edges = retained.func_harvests.entry(unit_key.clone()).or_default();
-                            for name in funcs {
+                            for name in site.funcs {
                                 edges.push(super::state::RetainedFuncHarvest {
                                     site: sited.site,
                                     is_unit_top: sited.is_unit_top,
@@ -1132,9 +1169,9 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                                 });
                             }
                         }
-                        if !types.is_empty() {
+                        if let Some(site) = type_site {
                             let edges = retained.type_harvests.entry(unit_key.clone()).or_default();
-                            for name in types {
+                            for name in site.types() {
                                 if TypeTag::builtin(name).is_some() {
                                     continue;
                                 }
@@ -1756,6 +1793,115 @@ mod tests {
         assert!(
             func_only[0].0.bare_type_harvest().is_none(),
             "func-only harvests never project bare"
+        );
+    }
+
+    #[test]
+    fn bare_func_harvest_projection_reads_file_sites() {
+        // Single owner for the bare-func rule: the projection serves
+        // alias-free non-empty-func `FileHarvest` sites and rejects
+        // aliased harvests, empty-func harvests, full imports, and
+        // host-type sites. Production path via `lower_imports`.
+        fn func_leaf(alias: Option<&str>, funcs: Vec<&str>) -> LoweredStep {
+            LoweredStep::Leaf(Box::new(leaf_step(
+                StepKind::ImportFuncs {
+                    path: "b.oxfile".to_string(),
+                    alias: alias.map(str::to_string),
+                    func_names: funcs.into_iter().map(str::to_string).collect(),
+                    type_names: Vec::new(),
+                },
+                0,
+                0,
+            )))
+        }
+        let table = oxdock_parser::ModuleTable::default();
+        let bare = lower_imports(&[func_leaf(None, vec!["F"])], &table, |_| true);
+        assert_eq!(bare.len(), 1);
+        let site = bare[0]
+            .0
+            .bare_func_harvest()
+            .expect("bare func harvest projects");
+        assert_eq!(site.path, "b.oxfile");
+        assert_eq!(site.funcs, &["F".to_string()]);
+        for probe in [true, false] {
+            let aliased = lower_imports(&[func_leaf(Some("A"), vec!["F"])], &table, |_| probe);
+            assert_eq!(aliased.len(), 1);
+            assert!(
+                aliased[0].0.bare_func_harvest().is_none(),
+                "aliased func harvests never project"
+            );
+        }
+        let empty = lower_imports(&[func_leaf(None, vec![])], &table, |_| true);
+        // Empty funcs plus empty types lowers to a bare module marker,
+        // never to a harvest site.
+        assert_eq!(empty.len(), 1);
+        assert!(
+            empty[0].0.bare_func_harvest().is_none(),
+            "empty func harvests never project"
+        );
+        let full = lower_imports(
+            &[LoweredStep::Leaf(Box::new(leaf_step(
+                StepKind::ImportFile {
+                    path: "lib.oxfile".to_string(),
+                    alias: "L".to_string(),
+                },
+                0,
+                0,
+            )))],
+            &table,
+            |_| true,
+        );
+        assert_eq!(full.len(), 1);
+        assert!(
+            full[0].0.bare_func_harvest().is_none(),
+            "full imports never project funcs"
+        );
+        let type_only = lower_imports(
+            &[LoweredStep::Leaf(Box::new(leaf_step(
+                StepKind::ImportFuncs {
+                    path: "b.oxfile".to_string(),
+                    alias: None,
+                    func_names: Vec::new(),
+                    type_names: vec!["T".to_string()],
+                },
+                0,
+                0,
+            )))],
+            &table,
+            |_| true,
+        );
+        assert_eq!(type_only.len(), 1);
+        assert!(
+            type_only[0].0.bare_func_harvest().is_none(),
+            "type-only harvests never project funcs"
+        );
+        // Host type sites lower to `HostTypes` (known host module,
+        // no file route) and never project funcs: this exercises
+        // the `HostTypes` arm the file-probe cases above skip.
+        let mut hosts = oxdock_parser::ModuleTable::default();
+        hosts.modules.insert("b.oxfile".to_string(), None);
+        let host_types = lower_imports(
+            &[LoweredStep::Leaf(Box::new(leaf_step(
+                StepKind::ImportFuncs {
+                    path: "b.oxfile".to_string(),
+                    alias: None,
+                    func_names: Vec::new(),
+                    type_names: vec!["T".to_string()],
+                },
+                0,
+                0,
+            )))],
+            &hosts,
+            |_| false,
+        );
+        assert_eq!(host_types.len(), 1);
+        assert!(
+            matches!(host_types[0].0, ImportDirective::HostTypes { .. }),
+            "closed probe plus known host lowers to HostTypes"
+        );
+        assert!(
+            host_types[0].0.bare_func_harvest().is_none(),
+            "host-type sites never project funcs"
         );
     }
 

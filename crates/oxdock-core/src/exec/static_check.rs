@@ -1021,27 +1021,23 @@ fn collect_func_harvest_edges<P: ProcessManager>(
         .is_some()
     });
     for (directive, ..) in sites {
-        if let super::closure::ImportDirective::FileHarvest {
-            path,
-            alias: None,
-            funcs,
-            ..
-        } = directive
-            && !funcs.is_empty()
-            && !exec.module_table.modules.contains_key(&path)
-        {
-            let Some(key) = super::import::resolve_static_top_level(
-                ctx.entry_parent,
-                ctx.dir,
-                files,
-                &path,
-                ctx.is_entry,
-            ) else {
-                return Err(check_diag::import_not_in_closure(&path));
-            };
-            for name in funcs {
-                out.insert((unit.to_string(), name), key.clone());
-            }
+        let Some(site) = directive.bare_func_harvest() else {
+            continue;
+        };
+        if exec.module_table.modules.contains_key(site.path) {
+            continue;
+        }
+        let Some(key) = super::import::resolve_static_top_level(
+            ctx.entry_parent,
+            ctx.dir,
+            files,
+            site.path,
+            ctx.is_entry,
+        ) else {
+            return Err(check_diag::import_not_in_closure(site.path));
+        };
+        for name in site.funcs {
+            out.insert((unit.to_string(), name.clone()), key.clone());
         }
     }
     Ok(())
