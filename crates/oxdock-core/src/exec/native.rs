@@ -4137,21 +4137,19 @@ fn bare_harvest_executed_through_sites(
     executed: &super::closure::ImportSiteSet,
     base: &str,
 ) -> bool {
-    use super::closure::ImportDirective;
     for sited in directives {
         if !executed.contains(&sited.site) {
             continue;
         }
-        match &sited.directive {
-            ImportDirective::HostTypes {
-                alias: None, types, ..
-            }
-            | ImportDirective::FileHarvest {
-                alias: None, types, ..
-            } if types.iter().any(|t| t == base) => {
-                return true;
-            }
-            _ => {}
+        // Single bare-type owner like retention and binder
+        // visibility: the bare shape (`alias: None` plus
+        // non-empty `types`) lives once in `bare_type_harvest`,
+        // so this gate cannot disagree with either scan.
+        // Aliased harvests expose no bare name.
+        if let Some(site) = sited.directive.bare_type_harvest()
+            && site.types().iter().any(|t| t == base)
+        {
+            return true;
         }
     }
     false
@@ -6756,6 +6754,92 @@ mod tests {
         assert!(
             err.contains("known functions: T::ECHO"),
             "lists known names: {err}"
+        );
+    }
+
+    #[test]
+    fn bare_harvest_gate_opens_bare_name_only_when_executed() {
+        // Single-owner check: bare `TYPE` harvests gate bare names
+        // through `bare_type_harvest`, gated on executed sites.
+        // Each bare variant opens only its own name when executed.
+        use super::super::closure::{
+            ImportDirective, ImportSiteId, ImportSiteSet, SitedDirective, UnitId,
+        };
+        let directives = vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::FileHarvest {
+                    path: "lib.oxfile".to_string(),
+                    alias: None,
+                    funcs: Vec::new(),
+                    types: vec!["TAG".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 1,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::HostTypes {
+                    host: "MOD_A".to_string(),
+                    alias: None,
+                    types: vec!["HTAG".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(2),
+                step_idx: 2,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::FileHarvest {
+                    path: "lib.oxfile".to_string(),
+                    alias: Some("A".to_string()),
+                    funcs: Vec::new(),
+                    types: vec!["TAG".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+        ];
+        let mut executed = ImportSiteSet::new();
+        executed.insert(ImportSiteId(0));
+        assert!(
+            bare_harvest_executed_through_sites(&directives, &executed, "TAG"),
+            "executed bare file harvest opens its bare name"
+        );
+        assert!(
+            !bare_harvest_executed_through_sites(&directives, &executed, "HTAG"),
+            "unexecuted bare host harvest opens no bare name"
+        );
+        // The host variant opens its own name when executed.
+        let mut executed = ImportSiteSet::new();
+        executed.insert(ImportSiteId(1));
+        assert!(
+            bare_harvest_executed_through_sites(&directives, &executed, "HTAG"),
+            "executed bare host harvest opens its bare name"
+        );
+        // An executed aliased harvest opens no bare name: this pins
+        // `bare_type_harvest` against `type_harvest`, which would
+        // project the aliased site too.
+        let mut executed = ImportSiteSet::new();
+        executed.insert(ImportSiteId(2));
+        assert!(
+            !bare_harvest_executed_through_sites(&directives, &executed, "TAG"),
+            "executed aliased harvest opens no bare name"
+        );
+        assert!(
+            !bare_harvest_executed_through_sites(&directives, &ImportSiteSet::new(), "TAG"),
+            "unexecuted harvest opens no bare name"
         );
     }
 
