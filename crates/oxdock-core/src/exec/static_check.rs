@@ -4381,61 +4381,39 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     }
 
     fn collect_step(&mut self, step: &Step, module: Option<&str>) -> DiagnosticResult<()> {
-        match &step.kind {
-            StepKind::FuncDef {
+        if let StepKind::FuncDef {
+            name,
+            params,
+            return_type,
+            is_async,
+            body,
+            ..
+        } = &step.kind
+        {
+            self.define_collected(
                 name,
+                vec![
+                    name.clone(),
+                    oxdock_parser::qualify(oxdock_parser::SCRIPT_MODULE_NAME, name),
+                ],
                 params,
                 return_type,
-                is_async,
+                *is_async,
                 body,
-                ..
-            } => {
-                self.define_collected(
-                    name,
-                    vec![
-                        name.clone(),
-                        oxdock_parser::qualify(oxdock_parser::SCRIPT_MODULE_NAME, name),
-                    ],
-                    params,
-                    return_type,
-                    *is_async,
-                    body,
-                    module,
-                    step.line,
-                    step.col,
-                )?;
-            }
-            StepKind::If {
-                then_body,
-                else_ifs,
-                else_body,
-                ..
-            } => {
-                self.collect_owned(then_body, module)?;
-                for (_, arm) in else_ifs {
-                    self.collect_owned(arm, module)?;
-                }
-                if let Some(arm) = else_body {
-                    self.collect_owned(arm, module)?;
-                }
-            }
-            StepKind::Switch {
-                cases,
-                default_body,
-                ..
-            } => {
-                for (_, arm) in cases {
-                    self.collect_owned(arm, module)?;
-                }
-                if let Some(arm) = default_body {
-                    self.collect_owned(arm, module)?;
-                }
-            }
-            StepKind::For { body, .. } | StepKind::While { body, .. } => {
-                self.collect_owned(body, module)?;
-            }
-            StepKind::AsyncBlock { body } => self.collect_owned(body, module)?,
-            _ => {}
+                module,
+                step.line,
+                step.col,
+            )?;
+            return Ok(());
+        }
+        // Single traversal owner: every nested body (conditional arms,
+        // loops, `WithIo`, `Bind` captures, `Timeout` / `Fail` /
+        // `Isolated` / `Remote` blocks, inline `Expr` blocks) routes
+        // through `child_bodies`, so collection cannot drift from
+        // expansion and import walks. `FuncDef` bodies stay above:
+        // `define_collected` already walks them.
+        for nested in super::import::child_bodies(&step.kind) {
+            self.collect_owned(nested, module)?;
         }
         Ok(())
     }
@@ -7480,6 +7458,74 @@ mod tests {
             dead_out.is_empty(),
             "dead-guarded block must seed no overlays"
         );
+    }
+
+    #[test]
+    fn collect_step_finds_timeout_nested_func() {
+        // `collect_step` routes every nested body through the shared
+        // `child_bodies` owner instead of restating `If` / `Switch` /
+        // loop arms: a `FUNC` inside a `Timeout` body (no manual arm
+        // ever covered it) collects like the conditional-arm defs.
+        // Restoring the manual arms misses the timeout def.
+        use oxdock_fs::MockFs;
+        use oxdock_process::MockProcessManager;
+        fn func_step(name: &str, line: usize) -> Step {
+            Step {
+                guard: None,
+                kind: StepKind::FuncDef {
+                    name: name.to_string(),
+                    params: Vec::new(),
+                    return_type: "STRING".to_string(),
+                    is_async: false,
+                    body: Vec::new(),
+                    docs: None,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line,
+                col: 0,
+            }
+        }
+        let fs = MockFs::new();
+        let state: ExecState<MockProcessManager> =
+            crate::exec::new_state(Box::new(fs), crate::exec::ExecIo::new()).expect("state");
+        let mut checker = Checker::new(&state);
+        let steps = vec![
+            func_step("TOP", 1),
+            Step {
+                guard: None,
+                kind: StepKind::If {
+                    cond: Box::new(oxdock_parser::Expr::Var {
+                        name: "$flag".to_string(),
+                    }),
+                    then_body: vec![func_step("COND", 3)],
+                    else_ifs: Vec::new(),
+                    else_body: None,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 0,
+                col: 0,
+            },
+            Step {
+                guard: None,
+                kind: StepKind::Timeout {
+                    duration: oxdock_parser::Arg::String("1s".to_string(), false),
+                    body: vec![func_step("TIMEOUT_NESTED", 5)],
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 0,
+                col: 0,
+            },
+        ];
+        checker.collect_owned(&steps, None).expect("collect");
+        for want in ["TOP", "COND", "TIMEOUT_NESTED"] {
+            assert!(
+                checker.funcs.contains_key(want),
+                "missing collected func {want}"
+            );
+        }
     }
 
     #[test]

@@ -4040,6 +4040,28 @@ fn timeout_body_error_passes_through_without_firing() {
     );
 }
 
+#[test]
+fn timeout_nested_func_body_validates_end_to_end() {
+    // `collect_step` routes through the shared `child_bodies` owner,
+    // so a `FUNC` inside a `TIMEOUT` block is discovered and its body
+    // validates through the production gate. With the manual arms
+    // restored the func is missed and validation wrongly passes.
+    let steps = parse_entry(indoc! {r#"
+        TIMEOUT 30s {
+            FUNC BROKEN(): STRING { RETURN $missing }
+        }
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("timeout-nested broken body must fail statically");
+    assert!(
+        format!("{err:#}").contains("undefined variable"),
+        "timeout-nested body must report undefined variable, got: {err:#}"
+    );
+}
+
 /// ProcessManager double whose background commands block until killed,
 /// modelling a hung OS process deterministically (no sleeps in the test:
 ///
