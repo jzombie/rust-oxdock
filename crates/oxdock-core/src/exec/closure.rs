@@ -116,27 +116,15 @@ pub enum ImportDirective {
 
 impl ImportDirective {
     /// Borrowed bare-module classifier: `IMPORT [MOD]` with no alias,
-    /// funcs, or types. Probe-free and zero-clone, so walkers that
-    /// only need the `HostModule` discriminant borrow here instead of
-    /// building an owned directive through `lower` with dummy probes.
+    /// funcs, or types. Thin core-level view over the parser-owned
+    /// `StepKind::bare_module_marker` (the `StepKind` match arms live
+    /// once there; the emptiness rule lives once in
+    /// `is_bare_module_parts`), so walkers that only need the
+    /// `HostModule` discriminant borrow here instead of building an
+    /// owned directive through `lower` with dummy probes. Probe-free
+    /// and zero-clone.
     pub fn host_module(kind: &StepKind) -> Option<&str> {
-        match kind {
-            StepKind::ImportFuncs {
-                path,
-                alias,
-                func_names,
-                type_names,
-            } if oxdock_parser::is_bare_module_parts(
-                path,
-                alias.as_deref(),
-                func_names,
-                type_names,
-            ) =>
-            {
-                Some(path.as_str())
-            }
-            _ => None,
-        }
+        kind.bare_module_marker()
     }
 
     pub fn lower(
