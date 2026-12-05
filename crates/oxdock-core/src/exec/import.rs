@@ -1306,67 +1306,62 @@ fn expand_walk_mode<P: ProcessManager>(
                 )?;
                 stack.pop();
             }
-            StepKind::ImportFuncs {
-                path,
-                alias,
-                func_names,
-                type_names,
-            } => {
-                // Bare module markers record no file: they only seed
-                // host-type scope. Single owner decides. Opaque markers
-                // (unknown hosts) are no-ops too, never file loads.
-                if oxdock_parser::is_bare_module_parts(
-                    path,
-                    alias.as_deref(),
-                    func_names,
-                    type_names,
+            StepKind::ImportFuncs { path, .. } => {
+                // Single classification owner: `ImportDirective::lower`
+                // decides bare-vs-host-harvest-vs-file, so expansion
+                // cannot drift from `lower_imports` / `unit_imports`.
+                // Bare markers (`HostModule`) and host-type harvests
+                // (`HostTypes`) record no file; only file harvests load.
+                let file_exists = top_level_file_exists(state, dir, stack, path);
+                let modules_contains = state.module_table.modules.contains_key(path);
+                match super::closure::ImportDirective::lower(
+                    &step.kind,
+                    step.span(),
+                    file_exists,
+                    modules_contains,
                 ) {
-                    continue;
-                }
-                // Host plugin types share the harvest syntax: a type-only
-                // harvest naming a known host module validates the types
-                // resolve as module-owned (`MOD::X`) or globals and
-                // records no file. Entry-first probe
-                // (see `top_level_file_exists`): a sibling file named like
-                // a host module routes to the file when present. Mixed
-                // func+type harvests from host modules stay unsupported (use
-                // `IMPORT [MOD]` for host funcs).
-                {
-                    let file_exists = top_level_file_exists(state, dir, stack, path);
-                    if is_host_type_harvest_site(
-                        file_exists,
-                        state.module_table.modules.contains_key(path),
-                        func_names,
-                        type_names,
-                    ) {
-                        if let Some(missing) = state.type_env.missing_host_harvest(path, type_names)
-                        {
-                            return Err(import_diag::import_unknown_type(path, &missing, None));
+                    Some(super::closure::ImportDirective::HostModule { .. }) => {
+                        continue;
+                    }
+                    Some(super::closure::ImportDirective::HostTypes { host, types, .. }) => {
+                        if let Some(missing) = state.type_env.missing_host_harvest(&host, &types) {
+                            return Err(import_diag::import_unknown_type(&host, &missing, None));
                         }
                         continue;
                     }
+                    Some(super::closure::ImportDirective::FileHarvest {
+                        path,
+                        alias,
+                        funcs,
+                        types,
+                        ..
+                    }) => {
+                        let target = expand_load(state, dir, stack, &path)?;
+                        record_site(
+                            files,
+                            &target,
+                            path,
+                            ClosureSite {
+                                alias,
+                                func_names: Some(funcs),
+                                type_names: Some(types),
+                            },
+                        );
+                        stack.push(target.resolved);
+                        expand_walk_mode(
+                            state,
+                            &target.body,
+                            &target.nested,
+                            stack,
+                            files,
+                            ExpandMode::TopOnly,
+                        )?;
+                        stack.pop();
+                    }
+                    // `ImportFuncs` never lowers to `FileFull` or `None`;
+                    // no file to record on those shapes.
+                    Some(super::closure::ImportDirective::FileFull { .. }) | None => {}
                 }
-                let target = expand_load(state, dir, stack, path)?;
-                record_site(
-                    files,
-                    &target,
-                    path.clone(),
-                    ClosureSite {
-                        alias: alias.clone(),
-                        func_names: Some(func_names.clone()),
-                        type_names: Some(type_names.clone()),
-                    },
-                );
-                stack.push(target.resolved);
-                expand_walk_mode(
-                    state,
-                    &target.body,
-                    &target.nested,
-                    stack,
-                    files,
-                    ExpandMode::TopOnly,
-                )?;
-                stack.pop();
             }
             _ => {}
         }
