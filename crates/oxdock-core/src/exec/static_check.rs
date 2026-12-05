@@ -5806,8 +5806,8 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             StepKind::ImportFuncs {
                 path,
                 alias,
-                func_names,
                 type_names,
+                ..
             } => {
                 // Aliased harvests scope like file imports; bare
                 // module markers (`IMPORT [TEST]`) self-record
@@ -5825,14 +5825,16 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         Some(type_names.clone())
                     };
                     self.record_walk_import(alias, path, step.guard.as_ref(), env, allowed);
-                } else if func_names.is_empty()
-                    && type_names.is_empty()
+                } else if super::closure::ImportDirective::host_module(&step.kind).is_some()
                     && self.exec.module_table.modules.contains_key(path)
                 {
                     // Bare marker binds host-directly without file
                     // resolution: a sibling file named like the host
                     // must never hijack `IMPORT [TEST]` here, mirroring
-                    // runtime and `unit_imports`.
+                    // runtime and `unit_imports`. Single shape owner:
+                    // `host_module` (via parser `bare_module_marker`)
+                    // decides the marker shape, so the walk cannot
+                    // disagree with lowering on what counts.
                     env.append_import_target(
                         path.clone(),
                         None,

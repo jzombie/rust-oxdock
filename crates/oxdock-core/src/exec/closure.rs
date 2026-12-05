@@ -2173,6 +2173,44 @@ mod tests {
             type_names: Vec::new(),
         };
         assert_eq!(ImportDirective::host_module(&bare), Some("STD"));
+        // Single shape owner: only alias-free, name-free harvests read
+        // as markers. Fails if the emptiness rule drifts to accept
+        // aliased or name-carrying harvests, or file imports.
+        assert_eq!(
+            ImportDirective::host_module(&StepKind::ImportFuncs {
+                path: "STD".to_string(),
+                alias: Some("A".to_string()),
+                func_names: Vec::new(),
+                type_names: Vec::new(),
+            }),
+            None
+        );
+        assert_eq!(
+            ImportDirective::host_module(&StepKind::ImportFuncs {
+                path: "STD".to_string(),
+                alias: None,
+                func_names: vec!["F".to_string()],
+                type_names: Vec::new(),
+            }),
+            None
+        );
+        assert_eq!(
+            ImportDirective::host_module(&StepKind::ImportFuncs {
+                path: "STD".to_string(),
+                alias: None,
+                func_names: Vec::new(),
+                type_names: vec!["T".to_string()],
+            }),
+            None
+        );
+        assert_eq!(
+            ImportDirective::host_module(&StepKind::ImportFile {
+                path: "STD".to_string(),
+                alias: "A".to_string(),
+            }),
+            None
+        );
+        assert_eq!(ImportDirective::host_module(&StepKind::Break), None);
         let mut blocks = HashMap::new();
         blocks.insert(
             UnitId::ENTRY,
