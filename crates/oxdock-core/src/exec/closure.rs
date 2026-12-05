@@ -267,29 +267,50 @@ impl ImportDirective {
         }
     }
 
-    /// Bare `TYPE` harvest projection: the single owner for the
-    /// alias-free non-empty-types rule (`is_bare_type_harvest_parts`),
-    /// so harvest-order scans and harvest-request collection read one
-    /// spelling instead of restating the two-arm match. File and host
-    /// variants stay distinct (callers resolve defining files only for
-    /// the file arm); every other directive projects to `None`.
-    pub fn bare_type_harvest(&self) -> Option<BareHarvestSite<'_>> {
+    /// Any `TYPE` harvest projection: the single owner for the
+    /// non-empty-types rule, alias-agnostic, so merge scans read one
+    /// spelling instead of restating the file-vs-host match. File and
+    /// host variants stay distinct; every other directive projects
+    /// to `None`.
+    pub fn type_harvest(&self) -> Option<TypeHarvestSite<'_>> {
         match self {
             ImportDirective::FileHarvest {
                 path, alias, types, ..
-            } if oxdock_parser::is_bare_type_harvest_parts(alias.as_deref(), types) => {
-                Some(BareHarvestSite::File {
-                    path: path.as_str(),
-                    types: types.as_slice(),
-                })
-            }
+            } if !types.is_empty() => Some(TypeHarvestSite::File {
+                path: path.as_str(),
+                alias: alias.as_deref(),
+                types: types.as_slice(),
+            }),
             ImportDirective::HostTypes {
                 host, alias, types, ..
-            } if oxdock_parser::is_bare_type_harvest_parts(alias.as_deref(), types) => {
-                Some(BareHarvestSite::Host {
-                    host: host.as_str(),
-                    types: types.as_slice(),
-                })
+            } if !types.is_empty() => Some(TypeHarvestSite::Host {
+                host: host.as_str(),
+                alias: alias.as_deref(),
+                types: types.as_slice(),
+            }),
+            ImportDirective::FileFull { .. }
+            | ImportDirective::HostModule { .. }
+            | ImportDirective::FileHarvest { .. }
+            | ImportDirective::HostTypes { .. } => None,
+        }
+    }
+
+    /// Bare `TYPE` harvest projection: alias-free non-empty-types
+    /// (`is_bare_type_harvest_parts`), delegating through
+    /// [`ImportDirective::type_harvest`] so the file-vs-host match
+    /// lives once. Harvest-order scans and harvest-request collection
+    /// read this; merge scans read `type_harvest` directly.
+    pub fn bare_type_harvest(&self) -> Option<BareHarvestSite<'_>> {
+        match self.type_harvest() {
+            Some(TypeHarvestSite::File { path, alias, types })
+                if oxdock_parser::is_bare_type_harvest_parts(alias, types) =>
+            {
+                Some(BareHarvestSite::File { path, types })
+            }
+            Some(TypeHarvestSite::Host { host, alias, types })
+                if oxdock_parser::is_bare_type_harvest_parts(alias, types) =>
+            {
+                Some(BareHarvestSite::Host { host, types })
             }
             _ => None,
         }
@@ -313,6 +334,24 @@ impl BareHarvestSite<'_> {
             BareHarvestSite::File { types, .. } | BareHarvestSite::Host { types, .. } => types,
         }
     }
+}
+
+/// One `TYPE` harvest site as projected by
+/// [`ImportDirective::type_harvest`]: alias-agnostic non-empty types,
+/// struct variants only, never positional tuples. Merge scans read
+/// this; [`BareHarvestSite`] is the alias-free view derived from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeHarvestSite<'a> {
+    File {
+        path: &'a str,
+        alias: Option<&'a str>,
+        types: &'a [String],
+    },
+    Host {
+        host: &'a str,
+        alias: Option<&'a str>,
+        types: &'a [String],
+    },
 }
 
 /// One file import as projected by [`ImportDirective::as_file`]:
@@ -1664,6 +1703,59 @@ mod tests {
         assert!(
             full[0].0.bare_type_harvest().is_none(),
             "full imports never project"
+        );
+        assert!(
+            full[0].0.type_harvest().is_none(),
+            "full imports never project types"
+        );
+        // Distinct contract: aliased harvests project types but never
+        // bare; func-only harvests (empty types) project neither.
+        for probe in [true, false] {
+            let aliased = lower_imports(&[harvest_leaf(Some("A"))], &table, |_| probe);
+            assert_eq!(aliased.len(), 1);
+            assert!(
+                matches!(
+                    aliased[0].0.type_harvest(),
+                    Some(TypeHarvestSite::File { .. })
+                ),
+                "aliased file harvests still carry types"
+            );
+        }
+        let aliased_host = lower_imports(&[harvest_leaf(Some("A"))], &hosts, |_| false);
+        assert_eq!(aliased_host.len(), 1);
+        assert!(
+            matches!(
+                aliased_host[0].0.type_harvest(),
+                Some(TypeHarvestSite::Host { .. })
+            ),
+            "aliased host harvests still carry types"
+        );
+        assert!(
+            aliased_host[0].0.bare_type_harvest().is_none(),
+            "aliased host harvests never project bare"
+        );
+        let func_only = lower_imports(
+            &[LoweredStep::Leaf(Box::new(leaf_step(
+                StepKind::ImportFuncs {
+                    path: "b.oxfile".to_string(),
+                    alias: None,
+                    func_names: vec!["F".to_string()],
+                    type_names: Vec::new(),
+                },
+                0,
+                0,
+            )))],
+            &table,
+            |_| true,
+        );
+        assert_eq!(func_only.len(), 1);
+        assert!(
+            func_only[0].0.type_harvest().is_none(),
+            "func-only harvests carry no types"
+        );
+        assert!(
+            func_only[0].0.bare_type_harvest().is_none(),
+            "func-only harvests never project bare"
         );
     }
 

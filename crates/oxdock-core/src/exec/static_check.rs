@@ -1078,16 +1078,14 @@ fn merge_harvests_in<P: ProcessManager>(
         .is_some()
     });
     for (directive, ..) in sites {
-        match directive {
-            super::closure::ImportDirective::FileHarvest { path, types, .. }
-                if !types.is_empty() =>
-            {
-                merge_file_harvest(exec, files, ctx, &path, &types)?;
+        match directive.type_harvest() {
+            Some(super::closure::TypeHarvestSite::File { path, types, .. }) => {
+                merge_file_harvest(exec, files, ctx, path, types)?;
             }
-            super::closure::ImportDirective::HostTypes { host, types, .. } if !types.is_empty() => {
-                merge_host_harvest(exec, &host, &types)?;
+            Some(super::closure::TypeHarvestSite::Host { host, types, .. }) => {
+                merge_host_harvest(exec, host, types)?;
             }
-            _ => {}
+            None => {}
         }
     }
     Ok(())
