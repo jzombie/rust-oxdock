@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use oxdock_diagnostics::{DiagnosticResult, Span};
-use oxdock_parser::{GuardExpr, ModuleTable, Step, StepImportKind, StepKind, TypeTag};
+use oxdock_parser::{
+    GuardExpr, ModuleTable, Step, StepImportKind, StepImportParts, StepKind, TypeTag,
+};
 
 use super::diagnostics as import_diag;
 
@@ -1300,12 +1302,11 @@ impl DryRunWalker<'_> {
     /// A `defining` key with no matching file fails closed: the
     /// graph is inconsistent and the preview must not silently
     /// swallow it.
-    fn target(&self, unit: &UnitId, kind: &StepKind) -> DiagnosticResult<Option<DryRunTarget>> {
-        // Single shape owner: `StepKind::import_parts` carries path
-        // plus full-vs-harvest in one check.
-        let Some(parts) = kind.import_parts() else {
-            return Ok(None);
-        };
+    fn target(
+        &self,
+        unit: &UnitId,
+        parts: StepImportParts<'_>,
+    ) -> DiagnosticResult<Option<DryRunTarget>> {
         let path = parts.path;
         let expected = parts.kind;
         let Some(directives) = self.graph.directives.get(unit) else {
@@ -1380,17 +1381,19 @@ impl DryRunWalker<'_> {
             if is_dry_run_skipped(step) {
                 continue;
             }
-            match &step.kind {
-                StepKind::ImportFile { .. } | StepKind::ImportFuncs { .. } => {
-                    self.out.push(DryRunStep {
-                        file: label.clone(),
-                        step: step.as_ref().clone(),
-                    });
-                    if let Some(target) = self.target(&unit, &step.kind)? {
-                        targets.push(target);
-                    }
-                }
-                _ => {}
+            // Single shape owner: `StepKind::import_parts` decides
+            // which leaves are imports, so the listing cannot disagree
+            // with collection or the target lookup on what counts.
+            // The derived parts ride into `target`, never re-derived.
+            let Some(parts) = step.kind.import_parts() else {
+                continue;
+            };
+            self.out.push(DryRunStep {
+                file: label.clone(),
+                step: step.as_ref().clone(),
+            });
+            if let Some(target) = self.target(&unit, parts)? {
+                targets.push(target);
             }
         }
         for target in targets {
@@ -1421,7 +1424,11 @@ impl DryRunWalker<'_> {
                     file: label.to_string(),
                     step: step.as_ref().clone(),
                 });
-                if let Some(target) = self.target(unit, &step.kind)? {
+                // Same single owner as the top-imports listing: the
+                // derived parts ride into `target`, never re-derived.
+                if let Some(parts) = step.kind.import_parts()
+                    && let Some(target) = self.target(unit, parts)?
+                {
                     if target.full {
                         self.walk_unit(target.unit)?;
                     } else {
@@ -2077,18 +2084,27 @@ mod tests {
         };
         assert!(
             walker
-                .target(&UnitId::ENTRY, &host_leaf)
+                .target(
+                    &UnitId::ENTRY,
+                    host_leaf.import_parts().expect("host leaf is import")
+                )
                 .expect("target ok")
                 .is_none()
         );
         let harvest = walker
-            .target(&UnitId::ENTRY, &harvest_leaf)
+            .target(
+                &UnitId::ENTRY,
+                harvest_leaf.import_parts().expect("harvest leaf is import"),
+            )
             .expect("target ok")
             .expect("harvest resolves");
         assert_eq!(harvest.unit, UnitId(1));
         assert!(!harvest.full);
         let full = walker
-            .target(&UnitId::ENTRY, &full_leaf)
+            .target(
+                &UnitId::ENTRY,
+                full_leaf.import_parts().expect("full leaf is import"),
+            )
             .expect("target ok")
             .expect("full import resolves");
         assert_eq!(full.unit, UnitId(1));
@@ -2099,7 +2115,10 @@ mod tests {
         };
         assert!(
             walker
-                .target(&UnitId::ENTRY, &missing)
+                .target(
+                    &UnitId::ENTRY,
+                    missing.import_parts().expect("missing leaf is import")
+                )
                 .expect("target ok")
                 .is_none()
         );
