@@ -621,13 +621,28 @@ impl RetainedClosure {
                 if !executed.contains(&sited.site) {
                     continue;
                 }
-                let (alias, types, defining): (&String, &[String], Option<String>) =
+                let (alias, types, defining): (&str, &[String], Option<String>) =
                     match &sited.directive {
-                        super::closure::ImportDirective::FileHarvest {
-                            alias: Some(alias),
-                            types,
-                            ..
-                        } => (alias, types.as_slice(), sited.defining.clone()),
+                        super::closure::ImportDirective::FileHarvest { .. } => {
+                            // Single harvest-shape owner like the
+                            // single-name and names-only reads: the
+                            // alias plus listed-types rule lives once
+                            // in `type_harvest`, so the bindings map
+                            // cannot disagree with them. Bare harvests
+                            // and empty-types sites contribute nothing.
+                            let Some(super::closure::TypeHarvestSite::File {
+                                alias: Some(alias),
+                                types,
+                                ..
+                            }) = sited.directive.type_harvest()
+                            else {
+                                continue;
+                            };
+                            if sited.defining.is_none() {
+                                continue;
+                            }
+                            (alias, types, sited.defining.clone())
+                        }
                         super::closure::ImportDirective::FileFull { alias, .. } => {
                             let Some(defining) = sited.defining.clone() else {
                                 continue;
@@ -635,7 +650,7 @@ impl RetainedClosure {
                             let Some(exported) = self.file_exports.get(&defining) else {
                                 continue;
                             };
-                            (alias, exported.as_slice(), Some(defining))
+                            (alias.as_str(), exported.as_slice(), Some(defining))
                         }
                         _ => continue,
                     };
