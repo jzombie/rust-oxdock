@@ -2930,28 +2930,63 @@ type BodyScopes = HashMap<UnitFuncSite, super::native::AliasTargets>;
 /// unit's own table (never an enclosing function's overlay), so
 /// nested definitions stay isolated exactly like the runtime frames.
 /// Dead steps contribute nothing, like the unit walk.
+/// Single folding owner: scope markers fold once with `lower_blocks`,
+/// then the lowered walk below collects every definition (block,
+/// conditional, and nested-function bodies included).
 fn collect_body_scopes(
     steps: &[Step],
     module_key: &str,
     unit_top: &super::native::AliasTargets,
     out: &mut BodyScopes,
 ) {
-    for step in steps {
-        if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
-            continue;
-        }
-        if let StepKind::FuncDef { name, body, .. } = &step.kind {
-            out.insert(
-                UnitFuncSite::new(module_key.to_string(), name.clone(), step.line, step.col),
-                unit_top.clone(),
-            );
-            // Nested definitions isolate to the unit top-level too:
-            // at runtime the nested body runs under its own fresh
-            // frame, never the enclosing function's frame.
-            collect_body_scopes(body, module_key, unit_top, out);
-        } else {
-            for nested in super::import::child_bodies(&step.kind) {
-                collect_body_scopes(nested, module_key, unit_top, out);
+    let lowered = super::closure::lower_blocks(steps);
+    collect_body_scopes_lowered(&lowered, module_key, unit_top, out);
+}
+
+/// Lowered walk behind [`collect_body_scopes`]: block recursion plus
+/// per-leaf definition collection. `FUNC` bodies and structured arms
+/// lower through the entry above so marker folding never drifts
+/// between levels. Dead leaves and dead blocks contribute nothing.
+fn collect_body_scopes_lowered(
+    lowered: &[super::closure::LoweredStep],
+    module_key: &str,
+    unit_top: &super::native::AliasTargets,
+    out: &mut BodyScopes,
+) {
+    for node in lowered {
+        match node {
+            super::closure::LoweredStep::Block { body, guard, .. } => {
+                if guard
+                    .as_ref()
+                    .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                {
+                    continue;
+                }
+                collect_body_scopes_lowered(body, module_key, unit_top, out);
+            }
+            super::closure::LoweredStep::Leaf(step) => {
+                if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
+                    continue;
+                }
+                if let StepKind::FuncDef { name, body, .. } = &step.kind {
+                    out.insert(
+                        UnitFuncSite::new(
+                            module_key.to_string(),
+                            name.clone(),
+                            step.line,
+                            step.col,
+                        ),
+                        unit_top.clone(),
+                    );
+                    // Nested definitions isolate to the unit top-level too:
+                    // at runtime the nested body runs under its own fresh
+                    // frame, never the enclosing function's frame.
+                    collect_body_scopes(body, module_key, unit_top, out);
+                } else {
+                    for nested in super::import::child_bodies(&step.kind) {
+                        collect_body_scopes(nested, module_key, unit_top, out);
+                    }
+                }
             }
         }
     }
@@ -7316,6 +7351,134 @@ mod tests {
             out.get("F"),
             Some(&2),
             "trailing call must keep its flat index"
+        );
+    }
+
+    #[test]
+    fn body_scopes_find_block_and_conditional_nested_defs() {
+        // `collect_body_scopes` folds scope markers once with
+        // `lower_blocks`, then walks blocks, conditional arms, and
+        // nested function bodies: a `FUNC` inside a braced block, one
+        // inside an `IF` arm, and one nested in another `FUNC` body
+        // all keep overlays, while a dead-guarded `FUNC` contributes
+        // nothing like the unit walk. Dropping the block recursion
+        // misses the block-nested def; dropping the dead filter leaks
+        // the dead def; dropping the child-bodies walk misses the
+        // conditional def; dropping the `FuncDef`-body recursion
+        // misses the nested def.
+        fn func_step(name: &str, line: usize) -> Step {
+            Step {
+                guard: None,
+                kind: StepKind::FuncDef {
+                    name: name.to_string(),
+                    params: Vec::new(),
+                    return_type: "STRING".to_string(),
+                    is_async: false,
+                    body: Vec::new(),
+                    docs: None,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line,
+                col: 0,
+            }
+        }
+        fn marker(enter: usize, exit: usize) -> Step {
+            Step {
+                guard: None,
+                kind: StepKind::Break,
+                scope_enter: enter,
+                scope_exit: exit,
+                line: 0,
+                col: 0,
+            }
+        }
+        let dead = static_bool("false");
+        assert!(!oxdock_parser::guard_satisfiable(&dead));
+        let top = Step {
+            guard: None,
+            kind: StepKind::FuncDef {
+                name: "TOP".to_string(),
+                params: Vec::new(),
+                return_type: "STRING".to_string(),
+                is_async: false,
+                body: vec![func_step("NESTED", 2)],
+                docs: None,
+            },
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 1,
+            col: 0,
+        };
+        let steps = vec![
+            top,
+            marker(1, 0),
+            func_step("INNER", 3),
+            marker(0, 1),
+            Step {
+                guard: None,
+                kind: StepKind::If {
+                    cond: Box::new(oxdock_parser::Expr::Var {
+                        name: "$flag".to_string(),
+                    }),
+                    then_body: vec![func_step("COND", 5)],
+                    else_ifs: Vec::new(),
+                    else_body: None,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 0,
+                col: 0,
+            },
+            Step {
+                guard: Some(dead.clone()),
+                kind: StepKind::FuncDef {
+                    name: "DEAD".to_string(),
+                    params: Vec::new(),
+                    return_type: "STRING".to_string(),
+                    is_async: false,
+                    body: Vec::new(),
+                    docs: None,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 7,
+                col: 0,
+            },
+        ];
+        let mut out: BodyScopes = HashMap::new();
+        collect_body_scopes(&steps, "entry", &HashMap::new(), &mut out);
+        assert_eq!(
+            out.len(),
+            4,
+            "top, nested, block-nested, and conditional defs only"
+        );
+        for want in ["TOP", "NESTED", "INNER", "COND"] {
+            assert!(
+                out.keys().any(|site| site.name == want),
+                "missing overlay for {want}"
+            );
+        }
+        assert!(
+            out.keys().all(|site| site.name != "DEAD"),
+            "dead-guarded def must not seed an overlay"
+        );
+        // Synthetic dead block: `lower_blocks` never emits guarded
+        // blocks today, so this covers the prune branch directly;
+        // without it the block-nested def would leak an overlay.
+        let dead_block = vec![super::super::closure::LoweredStep::Block {
+            body: vec![super::super::closure::LoweredStep::Leaf(Box::new(
+                func_step("BLOCK_DEAD", 9),
+            ))],
+            guard: Some(dead),
+            line: 0,
+            col: 0,
+        }];
+        let mut dead_out: BodyScopes = HashMap::new();
+        collect_body_scopes_lowered(&dead_block, "entry", &HashMap::new(), &mut dead_out);
+        assert!(
+            dead_out.is_empty(),
+            "dead-guarded block must seed no overlays"
         );
     }
 
