@@ -1192,15 +1192,17 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                             }
                         }
                     }
-                    ImportDirective::HostTypes {
-                        host,
-                        alias: None,
-                        types,
-                        ..
-                    } => {
-                        if types.is_empty() {
+                    ImportDirective::HostTypes { .. } => {
+                        // Single bare-type owner like the `FileHarvest`
+                        // arm above: the host shape (`alias: None`
+                        // plus non-empty `types`) lives once in
+                        // `bare_type_harvest`, so retention cannot
+                        // disagree with the order and request scans.
+                        let Some(BareHarvestSite::Host { host, types }) =
+                            sited.directive.bare_type_harvest()
+                        else {
                             continue;
-                        }
+                        };
                         let edges = retained.type_harvests.entry(unit_key.clone()).or_default();
                         for name in types {
                             if TypeTag::builtin(name).is_some() {
@@ -1211,7 +1213,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                                 is_unit_top: sited.is_unit_top,
                                 name: name.clone(),
                                 origin: super::state::TypeHarvestOrigin::Host {
-                                    host: host.clone(),
+                                    host: host.to_string(),
                                 },
                             });
                         }
