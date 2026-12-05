@@ -4115,13 +4115,17 @@ fn alias_executed_through_sites(
         }
         let provides = match &sited.directive {
             ImportDirective::HostModule { host, .. } => host == alias,
-            ImportDirective::HostTypes {
-                alias: bind, types, ..
-            } => bind.as_deref() == Some(alias) && types.iter().any(|t| t == base),
             ImportDirective::FileFull { alias: bind, .. } => bind == alias,
-            ImportDirective::FileHarvest {
-                alias: bind, types, ..
-            } => bind.as_deref() == Some(alias) && types.iter().any(|t| t == base),
+            ImportDirective::FileHarvest { .. } | ImportDirective::HostTypes { .. } => {
+                // Single any-types owner like the bare gate below:
+                // the alias plus non-empty-`types` shape lives once
+                // in `type_harvest`, so this gate cannot disagree
+                // with the merge scans. Bare harvests expose no
+                // qualifier; empty harvests expose no name.
+                matches!(sited.directive.type_harvest(), Some(site)
+                    if site.alias() == Some(alias)
+                        && site.types().iter().any(|t| t == base))
+            }
         };
         if provides {
             return true;
@@ -6840,6 +6844,93 @@ mod tests {
         assert!(
             !bare_harvest_executed_through_sites(&directives, &ImportSiteSet::new(), "TAG"),
             "unexecuted harvest opens no bare name"
+        );
+    }
+
+    #[test]
+    fn qualified_harvest_gate_opens_qualified_name_only_when_executed() {
+        // Single-owner check: qualified `ALIAS::T` names gate through
+        // `type_harvest`, gated on executed sites. Harvest arms share
+        // one projection read, so file and host sites agree by
+        // construction; full and module imports keep their own arms.
+        use super::super::closure::{
+            ImportDirective, ImportSiteId, ImportSiteSet, SitedDirective, UnitId,
+        };
+        let directives = vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::FileHarvest {
+                    path: "lib.oxfile".to_string(),
+                    alias: Some("A".to_string()),
+                    funcs: Vec::new(),
+                    types: vec!["TAG".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 1,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::HostTypes {
+                    host: "MOD_A".to_string(),
+                    alias: Some("H".to_string()),
+                    types: vec!["HTAG".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(2),
+                step_idx: 2,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::FileHarvest {
+                    path: "lib.oxfile".to_string(),
+                    alias: None,
+                    funcs: Vec::new(),
+                    types: vec!["TAG".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+        ];
+        let mut executed = ImportSiteSet::new();
+        executed.insert(ImportSiteId(0));
+        assert!(
+            alias_executed_through_sites(&directives, &executed, "A", "TAG"),
+            "executed aliased file harvest opens its qualified name"
+        );
+        assert!(
+            !alias_executed_through_sites(&directives, &executed, "H", "HTAG"),
+            "unexecuted aliased host harvest opens no qualified name"
+        );
+        // The host variant opens its own qualified name when executed.
+        let mut executed = ImportSiteSet::new();
+        executed.insert(ImportSiteId(1));
+        assert!(
+            alias_executed_through_sites(&directives, &executed, "H", "HTAG"),
+            "executed aliased host harvest opens its qualified name"
+        );
+        assert!(
+            !alias_executed_through_sites(&directives, &executed, "H", "MISSING"),
+            "unlisted type opens no qualified name"
+        );
+        // An executed bare harvest opens no qualified name: it binds
+        // no alias. The aliased asserts above pin `type_harvest`
+        // against `bare_type_harvest`, which projects no aliased site.
+        let mut executed = ImportSiteSet::new();
+        executed.insert(ImportSiteId(2));
+        assert!(
+            !alias_executed_through_sites(&directives, &executed, "A", "TAG"),
+            "executed bare harvest opens no qualified name"
         );
     }
 

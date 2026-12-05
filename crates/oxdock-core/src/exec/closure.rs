@@ -388,6 +388,24 @@ pub enum TypeHarvestSite<'a> {
     },
 }
 
+impl TypeHarvestSite<'_> {
+    /// Harvest alias, variant-independent: qualifier gates read
+    /// through here instead of matching file-vs-host twice.
+    pub fn alias(&self) -> Option<&str> {
+        match self {
+            TypeHarvestSite::File { alias, .. } | TypeHarvestSite::Host { alias, .. } => *alias,
+        }
+    }
+
+    /// Harvested type names, variant-independent: qualifier gates read
+    /// through here instead of matching file-vs-host twice.
+    pub fn types(&self) -> &[String] {
+        match self {
+            TypeHarvestSite::File { types, .. } | TypeHarvestSite::Host { types, .. } => types,
+        }
+    }
+}
+
 /// One file import as projected by [`ImportDirective::as_file`]:
 /// borrowed path plus the semantic import mode (`FileFull` inlines
 /// the whole body, `FileHarvest` nests harvest imports only).
