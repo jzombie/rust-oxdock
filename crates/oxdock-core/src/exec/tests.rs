@@ -10119,7 +10119,6 @@ fn closure_bind_tag_gate_names_stripped_var_once() {
     let targets = super::native::AliasTargets::new();
     let all_targets: HashMap<String, super::native::AliasTargets> = HashMap::new();
     let type_exports: HashMap<String, Vec<String>> = HashMap::new();
-    let table = oxdock_parser::ModuleTable::default();
     let ctx = super::type_binder::BindImportCtx {
         unit_key: super::import::ENTRY_UNIT,
         unit_targets: &targets,
@@ -10130,8 +10129,6 @@ fn closure_bind_tag_gate_names_stripped_var_once() {
         dir: fs.root().clone(),
         entry_parent: None,
         is_entry: true,
-        table: &table,
-        file_exists: HashMap::new(),
     };
     let entries = HarvestBindings::new();
     let err = super::type_binder::bind_program(super::type_binder::BindProgramInput {

@@ -822,28 +822,6 @@ impl ClosureGraph {
     }
 }
 
-/// File-existence probes for one unit's every `IMPORT` path:
-/// precomputed once so the binder lowers imports without I/O.
-/// Stack and dir mirror the `lower_imports` probe at each unit.
-fn probe_import_paths<P: oxdock_process::ProcessManager>(
-    state: &super::state::ExecState<P>,
-    dir: &GuardedPath,
-    stack: &[GuardedPath],
-    directives: &[SitedDirective],
-) -> HashMap<String, bool> {
-    let mut out = HashMap::new();
-    for sited in directives {
-        let path = sited.directive.import_path();
-        if !out.contains_key(path) {
-            out.insert(
-                path.to_string(),
-                super::import::top_level_file_exists(state, dir, stack, path),
-            );
-        }
-    }
-    out
-}
-
 pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
     state: &mut super::state::ExecState<P>,
     steps: &[Step],
@@ -966,22 +944,19 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
     let targets_all = resolved.targets_all;
     let type_exports = resolved.type_exports;
     let entry_parent = state.entry_file.as_ref().and_then(|entry| entry.parent());
-    let table = &state.module_table;
     let snapshot = &state.type_env;
     let mut ordered: Vec<UnitId> = blocks.keys().copied().collect();
     ordered.sort_by_key(|unit| unit.0);
     for unit in ordered {
         let lowered = &blocks[&unit];
-        let (key, dir, is_entry, probe_stack): (&str, GuardedPath, bool, Vec<GuardedPath>) =
-            if unit == UnitId::ENTRY {
-                (super::import::ENTRY_UNIT, base.clone(), true, Vec::new())
-            } else {
-                let file = files
-                    .get(unit.0 as usize - 1)
-                    .unwrap_or_else(|| panic!("closure unit without file"));
-                let stack = vec![file.dir.clone()];
-                (file.key.as_str(), file.dir.clone(), false, stack)
-            };
+        let (key, dir, is_entry): (&str, GuardedPath, bool) = if unit == UnitId::ENTRY {
+            (super::import::ENTRY_UNIT, base.clone(), true)
+        } else {
+            let file = files
+                .get(unit.0 as usize - 1)
+                .unwrap_or_else(|| panic!("closure unit without file"));
+            (file.key.as_str(), file.dir.clone(), false)
+        };
         let unit_scopes = &scopes[&unit];
         let empty_calls = super::type_binder::CallGraph::default();
         let unit_calls = calls.get(&unit).unwrap_or(&empty_calls);
@@ -989,7 +964,6 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         let targets = targets_all.get(key).unwrap_or(&empty_targets);
         let empty_directives: Vec<SitedDirective> = Vec::new();
         let unit_directives = directives.get(&unit).unwrap_or(&empty_directives);
-        let file_exists = probe_import_paths(state, &dir, &probe_stack, unit_directives);
         let bind_ctx = super::type_binder::BindImportCtx {
             unit_key: key,
             unit_targets: targets,
@@ -1000,8 +974,6 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
             dir: dir.clone(),
             entry_parent: entry_parent.clone(),
             is_entry,
-            table,
-            file_exists,
         };
         let unit_entries = super::type_binder::unit_top_harvest_view(unit_directives, &bind_ctx)?;
         // One lexical pass per unit: binds, refs, and import

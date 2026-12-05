@@ -774,9 +774,11 @@ struct ImportFrame {
 }
 
 /// Compile-time import context for the binder: everything needed to
-/// lower an `IMPORT` step into its frame entry without executing.
-/// All plain data; no `ExecState` borrow, so binding stays a pure
-/// function of the closure.
+/// resolve a compiled directive into its frame entry without
+/// executing. Directives arrive compiled (classification lives
+/// once in `ImportDirective::lower`); this bundle only carries the
+/// resolution inputs. All plain data; no `ExecState` borrow, so
+/// binding stays a pure function of the closure.
 pub struct BindImportCtx<'a> {
     pub unit_key: &'a str,
     pub unit_targets: &'a super::native::AliasTargets,
@@ -787,8 +789,6 @@ pub struct BindImportCtx<'a> {
     pub dir: oxdock_fs::GuardedPath,
     pub entry_parent: Option<oxdock_fs::GuardedPath>,
     pub is_entry: bool,
-    pub table: &'a oxdock_parser::ModuleTable,
-    pub file_exists: HashMap<String, bool>,
 }
 
 /// Lower one import directive into its frame contribution: alias
@@ -1016,6 +1016,13 @@ struct BindState<'a> {
     merged_targets: super::native::AliasTargets,
     merged_entries: super::state::HarvestBindings,
     func_depth: usize,
+    /// Next unconsumed directive index for the walk-order cursor:
+    /// `record_walk_import` consumes non-unit-top sites in walk
+    /// order instead of re-lowering steps, so the walk and the
+    /// compiled sites can never disagree on classification.
+    /// Unit-top sites are skipped (they live in the unit targets).
+    /// Monotonic: the walk visits each import leaf once.
+    dir_cursor: usize,
     binds: Vec<BoundBind>,
     refs: Vec<BoundVarRef>,
     cursor: HashMap<ScopeId, usize>,
@@ -1333,12 +1340,24 @@ pub fn bind_program(input: BindProgramInput<'_>) -> DiagnosticResult<BoundProgra
         merged_targets: ctx.unit_targets.clone(),
         merged_entries: unit_top_entries.clone(),
         func_depth: 0,
+        dir_cursor: 0,
         binds: Vec::new(),
         refs: Vec::new(),
         cursor: HashMap::new(),
         root_full,
     };
     walk_program_lowered(lowered, &mut state, scopes.root)?;
+    // Fail-closed cursor exhaustion: every non-unit-top directive
+    // must have been consumed by the walk. A compiled site the walk
+    // never visits would otherwise bind nothing silently, breaking
+    // the 1:1 walk/compile contract in the direction the per-step
+    // tripwire cannot see.
+    if state.directives[state.dir_cursor..]
+        .iter()
+        .any(|sited| !sited.is_unit_top)
+    {
+        return Err(super::diagnostics::eval_closure_missing_scope_diverged());
+    }
     Ok(BoundProgramData {
         binds: state.binds,
         refs: state.refs,
@@ -1644,45 +1663,64 @@ fn resolve_nested(state: &BindState<'_>, var: &str, spelling: &str) -> Diagnosti
 }
 
 /// Record one live `IMPORT` step into the active scope frame.
-/// Unit-top imports already live in the unit targets, so the root
-/// frame stays empty and no duplicate targets can collide.
+/// Consumes the unit's compiled `SitedDirective`s in walk order
+/// instead of re-lowering the step: unit-top sites are skipped
+/// (they already live in the unit targets, so the root frame stays
+/// empty and no duplicate targets can collide), and the next
+/// non-unit-top site must be this import. The shape-plus-path
+/// tripwire fails closed on any walk/compile divergence, so a skew
+/// can never bind the wrong file or the wrong directive shape.
+/// Classification (file-vs-host-vs-bare), span, and guards ride the
+/// compiled site, so this walk cannot disagree with expansion or
+/// validation on what counts.
 fn record_walk_import(
     step: &oxdock_parser::Step,
     state: &mut BindState<'_>,
 ) -> DiagnosticResult<()> {
-    let directive = match &step.kind {
-        StepKind::ImportFile { path, alias } => Some(super::closure::ImportDirective::FileFull {
-            path: path.clone(),
-            alias: alias.clone(),
-            span: step.span(),
-        }),
-        StepKind::ImportFuncs { path, .. } => {
-            let file_exists = state
-                .ctx
-                .file_exists
-                .get(path.as_str())
-                .copied()
-                .unwrap_or(false);
-            let modules_contains = state.ctx.table.modules.contains_key(path.as_str());
-            super::closure::ImportDirective::lower(
-                &step.kind,
-                step.span(),
-                file_exists,
-                modules_contains,
-            )
-        }
-        _ => None,
+    let step_path: &str = match &step.kind {
+        StepKind::ImportFile { path, .. } | StepKind::ImportFuncs { path, .. } => path,
+        _ => return Ok(()),
     };
-    let Some(directive) = directive else {
-        return Ok(());
+    // `state.directives` is a `Copy` shared slice: bind it once so
+    // the site borrows below never tie to the `&mut state` borrow,
+    // and the verified `step_path` (borrowed from the step, never
+    // from `state`) can serve as the frame source with no clone.
+    let directives = state.directives;
+    let mut cursor = state.dir_cursor;
+    while directives
+        .get(cursor)
+        .is_some_and(|sited| sited.is_unit_top)
+    {
+        cursor += 1;
+    }
+    let Some(sited) = directives.get(cursor) else {
+        return Err(super::diagnostics::eval_closure_missing_scope_diverged());
     };
-    let source: &str = directive.import_path();
-    let entry = frame_entry_for_directive(&directive, step.guard.as_ref(), state.ctx)?;
+    // Shape plus path: a same-path `ImportFile`/`ImportFuncs` skew
+    // would otherwise bind the wrong directive silently.
+    let shape_matches = matches!(
+        (&step.kind, &sited.directive),
+        (
+            StepKind::ImportFile { .. },
+            super::closure::ImportDirective::FileFull { .. }
+        ) | (
+            StepKind::ImportFuncs { .. },
+            super::closure::ImportDirective::FileHarvest { .. }
+                | super::closure::ImportDirective::HostTypes { .. }
+                | super::closure::ImportDirective::HostModule { .. }
+        )
+    );
+    if !shape_matches || sited.directive.import_path() != step_path {
+        return Err(super::diagnostics::eval_closure_missing_scope_diverged());
+    }
+    let ctx = state.ctx;
+    let frame = frame_entry_for_directive(&sited.directive, sited.guard.as_ref(), ctx)?;
+    state.dir_cursor = cursor + 1;
     // Single owner for frame + merged updates: the helper applies
     // the entry to the live frame (collision-checked) and shadows it
     // into the merged views, so binds borrowing the cache never see
     // a stale projection.
-    state.apply_frame_entry(entry, source)
+    state.apply_frame_entry(frame, step_path)
 }
 
 /// Type names visible through an executed `ImportSiteSet`: host
@@ -2725,7 +2763,6 @@ mod tests {
         let targets = super::super::native::AliasTargets::new();
         let all_targets: HashMap<String, super::super::native::AliasTargets> = HashMap::new();
         let type_exports: HashMap<String, Vec<String>> = HashMap::new();
-        let table = oxdock_parser::ModuleTable::default();
         let fs = oxdock_fs::MockFs::new();
         let ctx = BindImportCtx {
             unit_key: super::super::import::ENTRY_UNIT,
@@ -2737,8 +2774,6 @@ mod tests {
             dir: fs.root().clone(),
             entry_parent: None,
             is_entry: true,
-            table: &table,
-            file_exists: HashMap::new(),
         };
         bind_program(BindProgramInput {
             lowered,
@@ -2886,7 +2921,6 @@ mod tests {
         let targets = super::super::native::AliasTargets::new();
         let all_targets: HashMap<String, super::super::native::AliasTargets> = HashMap::new();
         let type_exports: HashMap<String, Vec<String>> = HashMap::new();
-        let table = oxdock_parser::ModuleTable::default();
         let fs = oxdock_fs::MockFs::new();
         {
             use oxdock_fs::WorkspaceFs as _;
@@ -2900,8 +2934,6 @@ mod tests {
                 dir: fs.root().clone(),
                 entry_parent: None,
                 is_entry: true,
-                table: &table,
-                file_exists: HashMap::new(),
             };
             let directive = ImportDirective::HostModule {
                 host: "STD".to_string(),
@@ -3005,7 +3037,6 @@ mod tests {
         let type_exports: HashMap<String, Vec<String>> = HashMap::new();
         let mut snapshot = super::super::state::TypeSnapshot::new();
         snapshot.insert_host_type("TEST", "TAG", TypeTag::String);
-        let table = oxdock_parser::ModuleTable::default();
         let fs = oxdock_fs::MockFs::new();
         {
             use oxdock_fs::WorkspaceFs as _;
@@ -3019,8 +3050,6 @@ mod tests {
                 dir: fs.root().clone(),
                 entry_parent: None,
                 is_entry: true,
-                table: &table,
-                file_exists: HashMap::new(),
             };
             let err = bind_program(BindProgramInput {
                 lowered: &lowered,
@@ -3165,6 +3194,14 @@ mod tests {
         let all_targets: HashMap<String, super::super::native::AliasTargets> = HashMap::new();
         let type_exports: HashMap<String, Vec<String>> = HashMap::new();
         let table = oxdock_parser::ModuleTable::default();
+        // Production path: the walk consumes compiled directives,
+        // never re-lowers steps. Compile them here through the same
+        // `lower_imports` owner (no files exist, so bare markers stay
+        // file-shaped).
+        let directives = super::super::closure::with_sites(
+            UnitId::ENTRY,
+            super::super::closure::lower_imports(lowered, &table, |_| false),
+        );
         let fs = oxdock_fs::MockFs::new();
         use oxdock_fs::WorkspaceFs as _;
         let ctx = BindImportCtx {
@@ -3177,14 +3214,12 @@ mod tests {
             dir: fs.root().clone(),
             entry_parent: None,
             is_entry: true,
-            table: &table,
-            file_exists: HashMap::new(),
         };
         bind_program(BindProgramInput {
             lowered,
             scopes,
             calls: &CallGraph::default(),
-            directives: &[],
+            directives: &directives,
             ctx: &ctx,
             unit_top_entries: &super::super::state::HarvestBindings::new(),
         })
@@ -3306,6 +3341,13 @@ mod tests {
         let type_exports: HashMap<String, Vec<String>> = HashMap::new();
         let mut table = oxdock_parser::ModuleTable::default();
         table.modules.insert("TEST".to_string(), None);
+        // Production path: the walk consumes compiled directives.
+        // Compile them through the same `lower_imports` owner (no
+        // files exist, so the `TEST` harvest stays host-shaped).
+        let directives = super::super::closure::with_sites(
+            UnitId::ENTRY,
+            super::super::closure::lower_imports(&lowered, &table, |_| false),
+        );
         let fs = oxdock_fs::MockFs::new();
         use oxdock_fs::WorkspaceFs as _;
         let ctx = BindImportCtx {
@@ -3318,14 +3360,12 @@ mod tests {
             dir: fs.root().clone(),
             entry_parent: None,
             is_entry: true,
-            table: &table,
-            file_exists: HashMap::new(),
         };
         let program = bind_program(BindProgramInput {
             lowered: &lowered,
             scopes: &scopes,
             calls: &CallGraph::default(),
-            directives: &[],
+            directives: &directives,
             ctx: &ctx,
             unit_top_entries: &unit_top_entries,
         })
@@ -3338,6 +3378,226 @@ mod tests {
         assert!(
             super::super::typing::tags_equal(&program.binds[1].tag, &TypeTag::String),
             "sibling sees the outer harvest after pop"
+        );
+    }
+
+    #[test]
+    fn walk_diverges_on_skewed_compiled_directives() {
+        // The bind walk consumes compiled `SitedDirective`s in walk
+        // order instead of re-lowering steps: the next non-unit-top
+        // site must be the walked import. A skewed directive list
+        // (right shape, wrong path) fails closed with the divergence
+        // diagnostic instead of binding the wrong file.
+        use super::super::closure::{ImportDirective, ImportSiteId, SitedDirective};
+        let lowered = vec![LoweredStep::Block {
+            guard: None,
+            body: vec![leaf(StepKind::ImportFuncs {
+                path: "TEST".to_string(),
+                alias: None,
+                func_names: Vec::new(),
+                type_names: vec!["TAG".to_string()],
+            })],
+            line: 0,
+            col: 0,
+        }];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let mut snapshot = super::super::state::TypeSnapshot::new();
+        snapshot.insert_host_type("TEST", "TAG", TypeTag::Int);
+        let targets = super::super::native::AliasTargets::new();
+        let all_targets: HashMap<String, super::super::native::AliasTargets> = HashMap::new();
+        let type_exports: HashMap<String, Vec<String>> = HashMap::new();
+        let directives = vec![SitedDirective {
+            unit: UnitId::ENTRY,
+            site: ImportSiteId(0),
+            step_idx: 0,
+            is_unit_top: false,
+            guard: None,
+            defining: None,
+            directive: ImportDirective::FileHarvest {
+                path: "OTHER".to_string(),
+                alias: None,
+                funcs: Vec::new(),
+                types: vec!["TAG".to_string()],
+                span: oxdock_diagnostics::Span::default(),
+            },
+        }];
+        let fs = oxdock_fs::MockFs::new();
+        use oxdock_fs::WorkspaceFs as _;
+        let ctx = BindImportCtx {
+            unit_key: super::super::import::ENTRY_UNIT,
+            unit_targets: &targets,
+            all_targets: &all_targets,
+            type_exports: &type_exports,
+            snapshot: &snapshot,
+            files: &[],
+            dir: fs.root().clone(),
+            entry_parent: None,
+            is_entry: true,
+        };
+        let err = bind_program(BindProgramInput {
+            lowered: &lowered,
+            scopes: &scopes,
+            calls: &CallGraph::default(),
+            directives: &directives,
+            ctx: &ctx,
+            unit_top_entries: &super::super::state::HarvestBindings::new(),
+        })
+        .expect_err("skewed directives must diverge");
+        assert_eq!(
+            err.key(),
+            super::super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
+            "divergence is fail-closed: {err:#}"
+        );
+    }
+
+    #[test]
+    fn walk_diverges_on_same_path_shape_skew() {
+        // The tripwire checks shape alongside path: a walked
+        // `ImportFile` step must not consume a `FileHarvest`
+        // directive for the same path (or vice versa). Paths alone
+        // would agree here, so a path-only gate would bind the wrong
+        // directive silently.
+        use super::super::closure::{ImportDirective, ImportSiteId, SitedDirective};
+        let lowered = vec![LoweredStep::Block {
+            guard: None,
+            body: vec![leaf(StepKind::ImportFile {
+                path: "lib".to_string(),
+                alias: "L".to_string(),
+            })],
+            line: 0,
+            col: 0,
+        }];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let snapshot = super::super::state::TypeSnapshot::new();
+        let targets = super::super::native::AliasTargets::new();
+        let all_targets: HashMap<String, super::super::native::AliasTargets> = HashMap::new();
+        let type_exports: HashMap<String, Vec<String>> = HashMap::new();
+        let directives = vec![SitedDirective {
+            unit: UnitId::ENTRY,
+            site: ImportSiteId(0),
+            step_idx: 0,
+            is_unit_top: false,
+            guard: None,
+            defining: None,
+            directive: ImportDirective::FileHarvest {
+                path: "lib".to_string(),
+                alias: Some("L".to_string()),
+                funcs: Vec::new(),
+                types: vec!["T".to_string()],
+                span: oxdock_diagnostics::Span::default(),
+            },
+        }];
+        let fs = oxdock_fs::MockFs::new();
+        use oxdock_fs::WorkspaceFs as _;
+        let ctx = BindImportCtx {
+            unit_key: super::super::import::ENTRY_UNIT,
+            unit_targets: &targets,
+            all_targets: &all_targets,
+            type_exports: &type_exports,
+            snapshot: &snapshot,
+            files: &[],
+            dir: fs.root().clone(),
+            entry_parent: None,
+            is_entry: true,
+        };
+        let err = bind_program(BindProgramInput {
+            lowered: &lowered,
+            scopes: &scopes,
+            calls: &CallGraph::default(),
+            directives: &directives,
+            ctx: &ctx,
+            unit_top_entries: &super::super::state::HarvestBindings::new(),
+        })
+        .expect_err("same-path shape skew must diverge");
+        assert_eq!(
+            err.key(),
+            super::super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
+            "shape skew is fail-closed: {err:#}"
+        );
+    }
+
+    #[test]
+    fn walk_diverges_on_unconsumed_trailing_directive() {
+        // End-of-walk exhaustion closes the contract in the other
+        // direction: a compiled non-unit-top site the walk never
+        // visits must fail instead of binding nothing silently. The
+        // per-step tripwire cannot see this skew (no step runs), so
+        // `bind_program` checks the cursor tail itself.
+        use super::super::closure::{ImportDirective, ImportSiteId, SitedDirective};
+        let lowered = vec![LoweredStep::Block {
+            guard: None,
+            body: vec![leaf(StepKind::ImportFuncs {
+                path: "TEST".to_string(),
+                alias: None,
+                func_names: Vec::new(),
+                type_names: vec!["TAG".to_string()],
+            })],
+            line: 0,
+            col: 0,
+        }];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let mut snapshot = super::super::state::TypeSnapshot::new();
+        snapshot.insert_host_type("TEST", "TAG", TypeTag::Int);
+        let targets = super::super::native::AliasTargets::new();
+        let all_targets: HashMap<String, super::super::native::AliasTargets> = HashMap::new();
+        let type_exports: HashMap<String, Vec<String>> = HashMap::new();
+        let directives = vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: false,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::HostTypes {
+                    host: "TEST".to_string(),
+                    alias: None,
+                    types: vec!["TAG".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 0,
+                is_unit_top: false,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::FileHarvest {
+                    path: "orphan".to_string(),
+                    alias: None,
+                    funcs: Vec::new(),
+                    types: vec!["TAG".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+        ];
+        let fs = oxdock_fs::MockFs::new();
+        use oxdock_fs::WorkspaceFs as _;
+        let ctx = BindImportCtx {
+            unit_key: super::super::import::ENTRY_UNIT,
+            unit_targets: &targets,
+            all_targets: &all_targets,
+            type_exports: &type_exports,
+            snapshot: &snapshot,
+            files: &[],
+            dir: fs.root().clone(),
+            entry_parent: None,
+            is_entry: true,
+        };
+        let err = bind_program(BindProgramInput {
+            lowered: &lowered,
+            scopes: &scopes,
+            calls: &CallGraph::default(),
+            directives: &directives,
+            ctx: &ctx,
+            unit_top_entries: &super::super::state::HarvestBindings::new(),
+        })
+        .expect_err("unconsumed trailing directive must diverge");
+        assert_eq!(
+            err.key(),
+            super::super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
+            "trailing skew is fail-closed: {err:#}"
         );
     }
 
