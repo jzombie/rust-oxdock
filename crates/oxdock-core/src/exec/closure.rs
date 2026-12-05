@@ -115,6 +115,30 @@ pub enum ImportDirective {
 }
 
 impl ImportDirective {
+    /// Borrowed bare-module classifier: `IMPORT [MOD]` with no alias,
+    /// funcs, or types. Probe-free and zero-clone, so walkers that
+    /// only need the `HostModule` discriminant borrow here instead of
+    /// building an owned directive through `lower` with dummy probes.
+    pub fn host_module(kind: &StepKind) -> Option<&str> {
+        match kind {
+            StepKind::ImportFuncs {
+                path,
+                alias,
+                func_names,
+                type_names,
+            } if oxdock_parser::is_bare_module_parts(
+                path,
+                alias.as_deref(),
+                func_names,
+                type_names,
+            ) =>
+            {
+                Some(path.as_str())
+            }
+            _ => None,
+        }
+    }
+
     pub fn lower(
         kind: &StepKind,
         span: Span,
@@ -133,14 +157,9 @@ impl ImportDirective {
                 func_names,
                 type_names,
             } => {
-                if oxdock_parser::is_bare_module_parts(
-                    path,
-                    alias.as_deref(),
-                    func_names,
-                    type_names,
-                ) {
+                if let Some(host) = Self::host_module(kind) {
                     return Some(ImportDirective::HostModule {
-                        host: path.clone(),
+                        host: host.to_string(),
                         span,
                     });
                 }
@@ -1151,6 +1170,14 @@ struct DryRunTarget {
     full: bool,
 }
 
+/// Bare-marker skip for dry-run emission: a leaf `IMPORT [MOD]`
+/// never lists. Single owner is `ImportDirective::host_module`, a
+/// borrowed probe-free classifier, so the walker never clones import
+/// payloads and never restates the parser emptiness check.
+fn is_dry_run_skipped(step: &Step) -> bool {
+    ImportDirective::host_module(&step.kind).is_some()
+}
+
 /// Single owner for dry-run recursion state: the compiled graph, the
 /// output listing, and the active unit stack for cycle detection.
 /// Every walker frame routes through here, so emission order (entry
@@ -1266,7 +1293,7 @@ impl DryRunWalker<'_> {
             let LoweredStep::Leaf(step) = node else {
                 continue;
             };
-            if step.kind.bare_module_marker().is_some() {
+            if is_dry_run_skipped(step) {
                 continue;
             }
             match &step.kind {
@@ -1303,7 +1330,7 @@ impl DryRunWalker<'_> {
     ) -> DiagnosticResult<()> {
         match node {
             LoweredStep::Leaf(step) => {
-                if step.kind.bare_module_marker().is_some() {
+                if is_dry_run_skipped(step) {
                     return Ok(());
                 }
                 self.out.push(DryRunStep {
@@ -1787,7 +1814,7 @@ mod tests {
             func_names: Vec::new(),
             type_names: Vec::new(),
         };
-        assert!(bare.bare_module_marker().is_some());
+        assert_eq!(ImportDirective::host_module(&bare), Some("STD"));
         let mut blocks = HashMap::new();
         blocks.insert(
             UnitId::ENTRY,
