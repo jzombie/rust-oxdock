@@ -185,6 +185,25 @@ impl ImportDirective {
         }
     }
 
+    /// Borrowed file-import view: path plus whether the import inlines
+    /// the whole body (`FileFull`) or nests harvest imports only
+    /// (`FileHarvest`). Single owner for the file-vs-host split, so
+    /// the compile-time defining loop and the dry-run target lookup
+    /// never restate the variant match. Probe-free and zero-clone.
+    pub fn as_file(&self) -> Option<DirectiveFile<'_>> {
+        match self {
+            ImportDirective::FileFull { path, .. } => Some(DirectiveFile {
+                path,
+                kind: FileImportKind::Full,
+            }),
+            ImportDirective::FileHarvest { path, .. } => Some(DirectiveFile {
+                path,
+                kind: FileImportKind::Harvest,
+            }),
+            ImportDirective::HostModule { .. } | ImportDirective::HostTypes { .. } => None,
+        }
+    }
+
     /// Span-ignoring structural equality: same variant with equal
     /// fields, so runtime executed directives match compile-time
     /// unit-top entries without span noise. Single owner for the
@@ -278,6 +297,25 @@ impl BareHarvestSite<'_> {
             BareHarvestSite::File { types, .. } | BareHarvestSite::Host { types, .. } => types,
         }
     }
+}
+
+/// One file import as projected by [`ImportDirective::as_file`]:
+/// borrowed path plus the semantic import mode (`FileFull` inlines
+/// the whole body, `FileHarvest` nests harvest imports only).
+/// Named struct with an explicit mode enum, never a bare bool or
+/// tuple, so a third shape fails to compile until handled here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileImportKind {
+    Full,
+    Harvest,
+}
+
+/// One file import as projected by [`ImportDirective::as_file`]:
+/// borrowed path plus the semantic import mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectiveFile<'a> {
+    pub path: &'a str,
+    pub kind: FileImportKind,
 }
 
 /// Structural key for one runtime import: mirrors
@@ -768,18 +806,14 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
             };
             if let Some(list) = directives.get_mut(&unit) {
                 for sited in list.iter_mut() {
-                    let path = match &sited.directive {
-                        ImportDirective::FileFull { path, .. }
-                        | ImportDirective::FileHarvest { path, .. } => path.clone(),
-                        ImportDirective::HostModule { .. } | ImportDirective::HostTypes { .. } => {
-                            continue;
-                        }
+                    let Some(file) = sited.directive.as_file() else {
+                        continue;
                     };
                     sited.defining = super::import::resolve_static_top_level(
                         entry_parent.as_ref(),
                         &dir,
                         &files,
-                        &path,
+                        file.path,
                         is_entry,
                     );
                 }
@@ -1212,21 +1246,19 @@ impl DryRunWalker<'_> {
     /// graph is inconsistent and the preview must not silently
     /// swallow it.
     fn target(&self, unit: &UnitId, kind: &StepKind) -> DiagnosticResult<Option<DryRunTarget>> {
-        let (path, full) = match kind {
-            StepKind::ImportFile { path, .. } => (path, true),
-            StepKind::ImportFuncs { path, .. } => (path, false),
+        let (path, expected) = match kind {
+            StepKind::ImportFile { path, .. } => (path.as_str(), FileImportKind::Full),
+            StepKind::ImportFuncs { path, .. } => (path.as_str(), FileImportKind::Harvest),
             _ => return Ok(None),
         };
         let Some(directives) = self.graph.directives.get(unit) else {
             return Ok(None);
         };
         for sited in directives {
-            let directive_path = match &sited.directive {
-                ImportDirective::FileFull { path, .. } if full => path,
-                ImportDirective::FileHarvest { path, .. } if !full => path,
-                _ => continue,
+            let Some(file) = sited.directive.as_file() else {
+                continue;
             };
-            if directive_path != path {
+            if file.path != path || file.kind != expected {
                 continue;
             }
             let Some(key) = sited.defining.as_deref() else {
@@ -1235,7 +1267,10 @@ impl DryRunWalker<'_> {
             let Some(target) = self.unit_for_key(key) else {
                 return Err(import_diag::eval_closure_missing(key));
             };
-            return Ok(Some(DryRunTarget { unit: target, full }));
+            return Ok(Some(DryRunTarget {
+                unit: target,
+                full: matches!(file.kind, FileImportKind::Full),
+            }));
         }
         Ok(None)
     }
