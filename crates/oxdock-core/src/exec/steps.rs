@@ -807,8 +807,9 @@ fn teardown_tasks_on_error<P: ProcessManager>(state: &mut ExecState<P>) {
     }
 }
 
-/// Single owner for flow-vs-leaf routing. Both dispatch sites
-/// consume this, so a new compound shape updates once.
+/// Single owner for flow-vs-leaf routing. The single-step `match cmd`
+/// dispatches through this; `routing_tests` pins it via the test-only
+/// `step_routes_to_flow`, so a new compound shape updates once.
 macro_rules! compound_step_pat {
     () => {
         StepKind::FuncDef { .. }
@@ -833,11 +834,10 @@ macro_rules! compound_step_pat {
     };
 }
 
-/// Flow-vs-leaf router consuming the single structural pattern.
-/// `execute_steps_inner` branches on this; the single-step leaf
-/// `match cmd` below dispatches through its own `compound_step_pat!`
-/// arm, so both sites share one pattern owner with zero `unreachable!`
-/// branches in the single-step path.
+/// Test-only router consuming the single structural pattern. Production
+/// needs no router: the single-step `match cmd` below dispatches through
+/// its own `compound_step_pat!` arm.
+#[cfg(test)]
 fn step_routes_to_flow(cmd: &StepKind) -> bool {
     if let compound_step_pat!() = cmd {
         return true;
@@ -1254,52 +1254,35 @@ fn execute_steps_inner<P: ProcessManager>(args: InnerArgs<'_, P>) -> DiagnosticR
             if !should_run {
                 Ok(Flow::Done)
             } else {
-                // Single dispatch table: compound steps run the Flow path;
-                // every other variant runs the shared leaf pipeline in
-                // `execute_single_step_with_generation`, so the two loops
-                // can never drift. Routing lives once in
-                // `compound_step_pat!()` via `step_routes_to_flow`.
-                let flow_result: DiagnosticResult<Flow> = if step_routes_to_flow(&step.kind) {
-                    let mut cx = StepCtx {
-                        state,
-                        process,
-                        stdin: stdin.clone(),
-                        expose_stdin,
-                        out: out.clone(),
-                        err: err.clone(),
-                        out_pipe: out_pipe.clone(),
-                        stdin_pipe: stdin_pipe.clone(),
-                        tty: None,
-                    };
-                    dispatch_flow_step(&step.kind, &mut cx, generation, idx, step.line, step.col)
-                } else {
-                    let flow = execute_single_step_with_generation(SingleStepArgs {
-                        state,
-                        process,
-                        cmd: &step.kind,
-                        generation,
-                        idx,
-                        stdin: stdin.clone(),
-                        expose_stdin,
-                        out: out.clone(),
-                        err: err.clone(),
-                        out_pipe: out_pipe.clone(),
-                        stdin_pipe: stdin_pipe.clone(),
-                        tty: None,
-                        line: step.line,
-                        col: step.col,
-                    })?;
-                    if matches!(
-                        &step.kind,
-                        StepKind::Env { .. }
-                            | StepKind::InheritEnv { .. }
-                            | StepKind::IsolatedInheritEnv { .. }
-                    ) {
-                        sync_iteration_assert_needles(state, steps, generation)?;
-                    }
-                    Ok(flow)
-                };
-                flow_result
+                // Every step runs the shared single-step pipeline in
+                // `execute_single_step_with_generation`, whose trailing
+                // `compound_step_pat!` arm runs the Flow path, so the two
+                // loops can never drift.
+                let flow = execute_single_step_with_generation(SingleStepArgs {
+                    state,
+                    process,
+                    cmd: &step.kind,
+                    generation,
+                    idx,
+                    stdin: stdin.clone(),
+                    expose_stdin,
+                    out: out.clone(),
+                    err: err.clone(),
+                    out_pipe: out_pipe.clone(),
+                    stdin_pipe: stdin_pipe.clone(),
+                    tty: None,
+                    line: step.line,
+                    col: step.col,
+                })?;
+                if matches!(
+                    &step.kind,
+                    StepKind::Env { .. }
+                        | StepKind::InheritEnv { .. }
+                        | StepKind::IsolatedInheritEnv { .. }
+                ) {
+                    sync_iteration_assert_needles(state, steps, generation)?;
+                }
+                Ok(flow)
             }
         })()
         .map_err(|err| step_error(steps, step, idx, err));
