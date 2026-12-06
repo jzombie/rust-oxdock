@@ -1669,6 +1669,46 @@ mod tests {
         );
         assert_eq!(StepKind::Break.import_path(), None);
         assert_eq!(StepKind::Break.import_parts(), None);
+        // `as_import` projects the borrowed payloads through the same
+        // single owner: full carries path plus alias, every harvest
+        // shape carries path plus alias plus name lists, non-imports
+        // carry none. Fails with either `as_import` arm dropped.
+        assert_eq!(
+            StepKind::ImportFile {
+                path: "lib.oxfile".to_string(),
+                alias: "L".to_string(),
+            }
+            .as_import(),
+            Some(oxdock_parser::StepImport::Full {
+                path: "lib.oxfile",
+                alias: "L",
+            })
+        );
+        assert_eq!(
+            StepKind::ImportFuncs {
+                path: "lib.oxfile".to_string(),
+                alias: Some("L".to_string()),
+                func_names: vec!["F".to_string()],
+                type_names: Vec::new(),
+            }
+            .as_import(),
+            Some(oxdock_parser::StepImport::Harvest {
+                path: "lib.oxfile",
+                alias: Some("L"),
+                func_names: &["F".to_string()],
+                type_names: &[],
+            })
+        );
+        assert_eq!(
+            bare.as_import(),
+            Some(oxdock_parser::StepImport::Harvest {
+                path: "STD",
+                alias: None,
+                func_names: &[],
+                type_names: &[],
+            })
+        );
+        assert_eq!(StepKind::Break.as_import(), None);
     }
 
     #[test]

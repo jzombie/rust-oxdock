@@ -44,7 +44,7 @@ pub use command::{
     Stream,
 };
 pub use commands::{
-    StepImportKind, StepImportParts, all_metadata, all_structural_metadata,
+    StepImport, StepImportKind, StepImportParts, all_metadata, all_structural_metadata,
     is_bare_func_harvest_parts, is_bare_module_parts, is_bare_type_harvest_parts, lower_command,
     visible_step_number,
 };

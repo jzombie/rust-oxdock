@@ -952,6 +952,43 @@ pub struct StepImportParts<'a> {
     pub kind: StepImportKind,
 }
 
+/// Borrowed import payload of one `IMPORT` leaf: whole-file (`Full`)
+/// or harvest (`Harvest`, bare markers included). Single
+/// destructuring owner for the `ImportFile` / `ImportFuncs` payloads,
+/// so core walkers that need alias and name lists never restate the
+/// two-arm match. Probe-free and zero-clone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepImport<'a> {
+    Full {
+        path: &'a str,
+        alias: &'a str,
+    },
+    Harvest {
+        path: &'a str,
+        alias: Option<&'a str>,
+        func_names: &'a [String],
+        type_names: &'a [String],
+    },
+}
+
+impl<'a> StepImport<'a> {
+    /// Thin shape tag plus path over the borrowed payload, so
+    /// [`StepKind::import_parts`] delegates here and the
+    /// which-variants-carry-a-path rule lives once.
+    pub fn parts(self) -> StepImportParts<'a> {
+        match self {
+            StepImport::Full { path, .. } => StepImportParts {
+                path,
+                kind: StepImportKind::Full,
+            },
+            StepImport::Harvest { path, .. } => StepImportParts {
+                path,
+                kind: StepImportKind::Harvest,
+            },
+        }
+    }
+}
+
 impl StepKind {
     define_expr_walkers!(f, walk_arg, walk_opt, walk_target, {
             StepKind::Bind { rhs: BindRhs::Expr(expr), .. } | StepKind::Set { expr, .. } => f(expr),
@@ -1310,23 +1347,38 @@ impl StepKind {
         }
     }
 
-    /// Borrowed path plus full-vs-harvest shape for `IMPORT` leaves
-    /// (`ImportFile` plus every `ImportFuncs` shape, bare markers
-    /// included). Single owner for the which-variants-carry-a-path
-    /// rule, so core walkers never restate the two-arm match to
-    /// probe or compare. Probe-free and zero-clone.
-    pub fn import_parts(&self) -> Option<StepImportParts<'_>> {
+    /// Borrowed import payload of one `IMPORT` leaf (`Full` plus
+    /// every `ImportFuncs` shape, bare markers included). Single
+    /// owner for the `ImportFile` / `ImportFuncs` match, so core
+    /// walkers never restate the discriminant to read payloads.
+    /// Probe-free and zero-clone.
+    pub fn as_import(&self) -> Option<StepImport<'_>> {
         match self {
-            StepKind::ImportFile { path, .. } => Some(StepImportParts {
+            StepKind::ImportFile { path, alias } => Some(StepImport::Full {
                 path: path.as_str(),
-                kind: StepImportKind::Full,
+                alias: alias.as_str(),
             }),
-            StepKind::ImportFuncs { path, .. } => Some(StepImportParts {
+            StepKind::ImportFuncs {
+                path,
+                alias,
+                func_names,
+                type_names,
+            } => Some(StepImport::Harvest {
                 path: path.as_str(),
-                kind: StepImportKind::Harvest,
+                alias: alias.as_deref(),
+                func_names: func_names.as_slice(),
+                type_names: type_names.as_slice(),
             }),
             _ => None,
         }
+    }
+
+    /// Borrowed path plus full-vs-harvest shape for `IMPORT` leaves.
+    /// Thin projection over [`StepKind::as_import`] via
+    /// [`StepImport::parts`], so the which-variants-carry-a-path
+    /// rule lives once. Probe-free and zero-clone.
+    pub fn import_parts(&self) -> Option<StepImportParts<'_>> {
+        self.as_import().map(StepImport::parts)
     }
 
     /// Borrowed import path for `IMPORT` leaves. Thin projection over

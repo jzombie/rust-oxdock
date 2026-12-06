@@ -614,23 +614,26 @@ fn resolve_own_type_harvests_inner<P: ProcessManager>(
     // scope markers, so only `depth == 0` records. The nested-import
     // loop in `import_funcs` shares `walk_live_top_level` below.
     walk_live_top_level(steps, cx, |cx, step| {
-        if let StepKind::ImportFuncs {
-            path: harvest_path,
-            alias: harvest_alias,
-            func_names: harvest_funcs,
-            type_names: harvest_types,
-        } = &step.kind
-        {
-            record_own_harvest_import(
-                cx,
-                owner_unit,
-                harvest_path,
-                harvest_alias.as_deref(),
-                harvest_funcs,
-                harvest_types,
-            )?;
+        // Single payload owner (`StepKind::as_import`, shared with
+        // `import_parts`): the `ImportFile` / `ImportFuncs` match
+        // lives once in the parser, so the pre-pass never restates
+        // the discriminant to read payloads. `Full` records nothing
+        // here (only harvests persist); `Harvest` persists the file's
+        // own type harvests under its defining key. Exhaustive with
+        // no wildcard and zero `unreachable!()`: a future import
+        // shape fails compilation at this match.
+        let Some(import) = step.kind.as_import() else {
+            return Ok(());
+        };
+        match import {
+            oxdock_parser::StepImport::Full { .. } => Ok(()),
+            oxdock_parser::StepImport::Harvest {
+                path,
+                alias,
+                func_names,
+                type_names,
+            } => record_own_harvest_import(cx, owner_unit, path, alias, func_names, type_names),
         }
-        Ok(())
     })
 }
 
