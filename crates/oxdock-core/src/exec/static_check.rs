@@ -6106,11 +6106,12 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// Yield type of a `LET $x: T = <command>` capture, mirroring
     /// runtime `assign_capture`: a `Call` (under `WithIo`/`TIMEOUT`
     /// layers, single-command bodies only) binds the callee's
-    /// `RETURN` type; an `ImportFile` binds a pipeline value the
+    /// `RETURN` type; a whole-file import binds a pipeline value the
     /// checker cannot spell, so it defers (`None`); anything else
-    /// binds captured stdout `TEXT`. `TIMEOUT` peels exactly where
-    /// the runtime peels, so a deadline never changes the checked
-    /// type — only whether the binding happens before it fires.
+    /// (harvests included) binds captured stdout `TEXT`. `TIMEOUT`
+    /// peels exactly where the runtime peels, so a deadline never
+    /// changes the checked type — only whether the binding happens
+    /// before it fires.
     fn capture_yield(
         &mut self,
         cmd: &StepKind,
@@ -6134,8 +6135,24 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         StaticTy::Void => None,
                     });
                 }
-                StepKind::ImportFile { .. } => return Ok(None),
-                _ => return Ok(Some(TypeTag::String)),
+                _ => {
+                    // Only whole-file imports defer (the pipeline value
+                    // the checker cannot spell); harvests check as
+                    // captured stdout `TEXT` like any other command.
+                    // Single payload owner (`StepKind::as_import`,
+                    // shared with dispatch, the static walk, and the
+                    // runtime peel): the `ImportFile` / `ImportFuncs`
+                    // match lives once in the parser. Exhaustive with
+                    // no wildcard, so a future import shape fails
+                    // compilation here instead of silently checking
+                    // as `TEXT`.
+                    match current.as_import() {
+                        Some(oxdock_parser::StepImport::Full { .. }) => return Ok(None),
+                        Some(oxdock_parser::StepImport::Harvest { .. }) | None => {
+                            return Ok(Some(TypeTag::String));
+                        }
+                    }
+                }
             }
         }
     }

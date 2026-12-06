@@ -18,8 +18,8 @@ use oxdock_parser::constants::{
     KEYWORD_READ, KEYWORD_READ_LINE, KEYWORD_RETURN, KEYWORD_WRITE,
 };
 use oxdock_parser::{
-    Arg, Command, Expr, IoBinding, IoStream, PipeTarget, Step, StepImportKind, StepKind, TypeTag,
-    Value, WorkspaceTarget, render_structural, sigil_var, strip_sigil,
+    Arg, Command, Expr, IoBinding, IoStream, PipeTarget, Step, StepKind, TypeTag, Value,
+    WorkspaceTarget, render_structural, sigil_var, strip_sigil,
 };
 use oxdock_process::{
     BackgroundHandle, CommandOptions, CommandResult, CommandStderr, CommandStdin, CommandStdout,
@@ -2424,9 +2424,9 @@ fn resolve_pipe_handle<P: ProcessManager>(
 }
 
 /// Peel a `LET $x: T = <command>` capture body to its value source,
-/// mirroring the runtime binding rule: a `Call` (or single `IMPORT`)
-/// binds its `RETURN` value; anything else binds captured stdout
-/// text. `WITH_IO` layers merge outermost-first (inner wins per
+/// mirroring the runtime binding rule: a `Call` (or whole-file
+/// `IMPORT`) binds its `RETURN` value; anything else binds captured
+/// stdout text. `WITH_IO` layers merge outermost-first (inner wins per
 /// stream); `TIMEOUT` layers peel through single-command bodies with
 /// the tightest deadline winning, so a `TIMEOUT`-wrapped command
 /// captures exactly what the bare command captures — the deadline
@@ -2491,15 +2491,30 @@ fn peel_capture_command<'a, P: ProcessManager>(
                     deadline,
                 });
             }
-            StepKind::ImportFile { path, alias } => {
-                return Ok(PeeledCapture::Import {
-                    bindings: merge_io_layers(&layers),
-                    path,
-                    alias,
-                    deadline,
-                });
+            _ => {
+                // Only whole-file imports capture a pipeline value
+                // (the imported `RETURN`, like `CALL`); harvests bind
+                // captured stdout like any other command. Single
+                // payload owner (`StepKind::as_import`, shared with
+                // dispatch and the static walk): the `ImportFile` /
+                // `ImportFuncs` match lives once in the parser.
+                // Exhaustive with no wildcard, so a future import
+                // shape fails compilation here instead of silently
+                // sinking.
+                match current.as_import() {
+                    Some(oxdock_parser::StepImport::Full { path, alias }) => {
+                        return Ok(PeeledCapture::Import {
+                            bindings: merge_io_layers(&layers),
+                            path,
+                            alias,
+                            deadline,
+                        });
+                    }
+                    Some(oxdock_parser::StepImport::Harvest { .. }) | None => {
+                        return Ok(PeeledCapture::Sink);
+                    }
+                }
             }
-            _ => return Ok(PeeledCapture::Sink),
         }
     }
 }
@@ -4804,51 +4819,32 @@ pub(crate) fn dispatch_func_def<P: ProcessManager>(
     )
 }
 
-pub(crate) fn dispatch_import_file<P: ProcessManager>(
-    step: &StepKind,
-    cx: &mut StepCtx<'_, P>,
-) -> DiagnosticResult<()> {
-    let StepKind::ImportFile { path, alias } = step else {
-        unreachable!()
-    };
-    super::import::import_file(cx, path, alias).map(|_| ())
-}
-
-pub(crate) fn dispatch_import_funcs<P: ProcessManager>(
-    step: &StepKind,
-    cx: &mut StepCtx<'_, P>,
-) -> DiagnosticResult<()> {
-    let StepKind::ImportFuncs {
-        path,
-        alias,
-        func_names,
-        type_names,
-    } = step
-    else {
-        unreachable!()
-    };
-    super::import::import_funcs(cx, path, alias.as_deref(), func_names, type_names)
-}
-
-/// Single import-dispatch owner: routes either `IMPORT` shape to
-/// its per-shape entry above, no-op for every other step. The
-/// shape rule lives once in parser-owned `StepKind::import_parts`
-/// (the same projection Slices 31-33 unified on); the `StepImportKind`
-/// match is exhaustive with no wildcard, so a future import shape
-/// fails compilation here instead of silently no-op-ing in the
-/// pre-pass. The flow executor (`steps.rs`) and the `import_funcs`
-/// nested pre-pass share it; the pipeline table keeps its
-/// per-variant entries.
+/// Single import-dispatch owner: routes either `IMPORT` shape to its
+/// import runner straight from the borrowed payload, no-op for every
+/// other step. The `ImportFile` / `ImportFuncs` match lives once in
+/// parser-owned `StepKind::as_import` (the same owner Slices 39-40
+/// unified on); the `StepImport` match is exhaustive with no wildcard
+/// and zero `unreachable!()`, so a future import shape fails
+/// compilation here instead of panicking at runtime. The flow executor
+/// (`steps.rs`), the `import_funcs` nested pre-pass, and the pipeline
+/// table (both variants map here) share it.
 pub(crate) fn dispatch_import<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
 ) -> DiagnosticResult<()> {
-    let Some(parts) = step.import_parts() else {
+    let Some(import) = step.as_import() else {
         return Ok(());
     };
-    match parts.kind {
-        StepImportKind::Full => dispatch_import_file(step, cx),
-        StepImportKind::Harvest => dispatch_import_funcs(step, cx),
+    match import {
+        oxdock_parser::StepImport::Full { path, alias } => {
+            super::import::import_file(cx, path, alias).map(|_| ())
+        }
+        oxdock_parser::StepImport::Harvest {
+            path,
+            alias,
+            func_names,
+            type_names,
+        } => super::import::import_funcs(cx, path, alias, func_names, type_names),
     }
 }
 

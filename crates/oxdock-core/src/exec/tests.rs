@@ -8001,6 +8001,83 @@ fn file_import_let_capture_binds_top_level_return() {
 }
 
 #[test]
+fn file_import_let_capture_defers_non_string_decl_to_runtime() {
+    // Static capture yield cannot spell a whole-file import's pipeline
+    // value, so it defers: validation passes and the `STRING`-into-
+    // `INT` mismatch surfaces at runtime coercion, never as a static
+    // exact mismatch (mirroring `CALL` returning the wrong type).
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxdock",
+        indoc! {r#"
+            RETURN "lib-value"
+        "#},
+    );
+    let steps = parse_entry("LET $n: INT = IMPORT [\"lib.oxdock\" AS LIB]\n");
+    let err = match run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("string import into int must fail"),
+        Err(err) => err,
+    };
+    assert_eq!(err.key(), diagnostics::KEY_DSL_COERCE_TYPE_MISMATCH);
+}
+
+#[test]
+fn file_import_harvest_capture_checks_text_statically() {
+    // Harvest captures check as captured stdout `TEXT` (never the
+    // deferral whole-file imports get): an `INT` declaration over a
+    // func harvest fails static validation with the capture-mismatch
+    // key instead of reaching runtime coercion. Hand-built: the
+    // parser holds harvests at statement level
+    // (`parse_single_file_import`), so only constructed steps reach
+    // the yield with a harvest payload.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxdock",
+        indoc! {r#"
+            FUNC FOO(): STRING {
+                RETURN "ok"
+            }
+            EXPORT FOO
+        "#},
+    );
+    let steps = vec![Step {
+        guard: None,
+        kind: StepKind::Bind {
+            var: "n".into(),
+            decl_type: "INT".to_string(),
+            is_const: false,
+            rhs: oxdock_parser::BindRhs::Capture(Box::new(StepKind::ImportFuncs {
+                path: "lib.oxdock".to_string(),
+                alias: None,
+                func_names: vec!["FOO".to_string()],
+                type_names: Vec::new(),
+            })),
+        },
+        scope_enter: 0,
+        scope_exit: 0,
+        line: 1,
+        col: 0,
+    }];
+    let err = match run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("harvest capture into int must fail statically"),
+        Err(err) => err,
+    };
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_CAPTURE_MISMATCH);
+}
+
+#[test]
 fn file_import_isolates_bindings_and_env() {
     let fs = MockFs::new();
     seed_lib(
