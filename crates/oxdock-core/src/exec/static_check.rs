@@ -1350,23 +1350,30 @@ pub fn validate_script_closure<P: ProcessManager>(
                     .iter()
                     .map(|f| (f.key.clone(), f.exports.types.clone()))
                     .collect();
+                let file_lets = module_lets_for_unit_with_input(ModuleLetsInput {
+                    exec,
+                    lowered: blocks.get(&unit).map_or(&[][..], Vec::as_slice),
+                    unit: &file.key,
+                    alias_targets: &checker.alias_targets,
+                    type_exports: &checker.module_type_exports,
+                    harvest_bindings: harvest_bindings.get(&file.key),
+                })?;
+                checker.module_lets.insert(file.key.clone(), file_lets);
                 for site in &file.sites {
-                    checker.collect_site(site, file)?;
+                    checker.collect_site_lowered(
+                        site,
+                        file,
+                        blocks.get(&unit).map_or(&[][..], Vec::as_slice),
+                    )?;
                 }
-                checker.collect_home(file)?;
+                checker
+                    .collect_home_lowered(file, blocks.get(&unit).map_or(&[][..], Vec::as_slice))?;
                 extend_funcs_checked(&mut all_funcs, checker.funcs, &file.path)?;
                 home_funcs.extend(checker.home_funcs);
                 harvest_first.extend(checker.harvest_first);
                 all_lets.insert(
                     file.key.clone(),
-                    module_lets_for_unit_with_input(ModuleLetsInput {
-                        exec,
-                        lowered: blocks.get(&unit).map_or(&[][..], Vec::as_slice),
-                        unit: &file.key,
-                        alias_targets: &checker.alias_targets,
-                        type_exports: &checker.module_type_exports,
-                        harvest_bindings: harvest_bindings.get(&file.key),
-                    })?,
+                    checker.module_lets.remove(&file.key).unwrap_or_default(),
                 );
                 all_const_exports.insert(file.key.clone(), file.exports.consts.clone());
                 Ok(())
@@ -1734,7 +1741,8 @@ pub fn validate_script_closure<P: ProcessManager>(
                     .map_or(&[][..], Vec::as_slice),
             )
         })?;
-        for file in files {
+        for (idx, file) in files.iter().enumerate() {
+            let unit = super::closure::UnitId((idx as u32).saturating_add(1));
             let defs: Vec<(String, String)> =
                 super::typing::collect_type_aliases(&file.steps, &exec.type_env)?
                     .into_iter()
@@ -1768,7 +1776,11 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &harvest_bindings,
                     blocks,
                 )
-                .check_import_body(&file.key, &file.steps, Some(&file.key))
+                .check_import_body_lowered(
+                    &file.key,
+                    blocks.get(&unit).map_or(&[][..], Vec::as_slice),
+                    Some(&file.key),
+                )
             })?;
         }
         let mut targets_all = file_targets;
@@ -1816,6 +1828,27 @@ pub(crate) fn check_top_level_lowered_for_test<P: ProcessManager>(
 ) -> DiagnosticResult<()> {
     let mut checker = Checker::new(exec);
     checker.check_top_level_lowered(lowered)
+}
+
+/// Test-only file home walk over a caller-built tree: synthetic
+/// `Block` guards (which the parser never emits) pin harvest
+/// recording directly. Reports whether the named def landed in
+/// `harvest_first` and in `home_funcs` (owned bools, no retention).
+/// Production calls `validate_script_closure`.
+#[cfg(test)]
+pub(crate) fn collect_home_lowered_for_test<P: ProcessManager>(
+    exec: &ExecState<P>,
+    file: &super::import::ClosureFile,
+    lowered: &[super::closure::LoweredStep],
+    name: &str,
+) -> DiagnosticResult<(bool, bool)> {
+    let mut checker = Checker::new(exec);
+    checker.collect_home_lowered(file, lowered)?;
+    let key = (file.key.clone(), name.to_string());
+    Ok((
+        checker.harvest_first.contains_key(&key),
+        checker.home_funcs.contains_key(&key),
+    ))
 }
 
 /// Pointer-identity-aware tag equality. `TypeTag` carries no
@@ -4187,59 +4220,24 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         Ok(())
     }
 
-    /// Index every top-level `FUNC` of one closure file for home-scope
-    /// resolution (#319): exported, harvested, and private alike, keyed
-    /// by (defining file, base name). Separate from `funcs` so
-    /// `LIB::PRIVATE` stays unresolvable externally while home bodies
-    /// still validate against the sibling's declared signature.
-    /// Last definition wins, mirroring `define_collected` overwrite
-    /// and runtime definition order; statically-dead steps never
-    /// index, like collection.
-    fn collect_home(&mut self, file: &super::import::ClosureFile) -> DiagnosticResult<()> {
-        for step in file.steps.iter() {
-            if let StepKind::FuncDef {
-                name,
-                params,
-                return_type,
-                is_async,
-                body,
-                ..
-            } = &step.kind
-            {
-                // Harvests bind the first textual definition
-                // (mirroring `import_funcs`' guard-blind first match),
-                // recorded before the dead-guard skip below so the
-                // harvest arm resolves exactly what the runtime
-                // registers. Dead defs still fail validation here
-                // rather than silently validating: a dead harvest
-                // target is a loud error, never a quiet wrong body.
-                let key = (file.key.clone(), name.clone());
-                if !self.harvest_first.contains_key(&key) {
-                    let info = self.make_func_info(
-                        name,
-                        params,
-                        return_type,
-                        *is_async,
-                        body,
-                        Some(file.key.as_str()),
-                        step.line,
-                        step.col,
-                    )?;
-                    self.harvest_first.insert(key, info);
-                }
-            }
-            if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
-                continue;
-            }
-            if let StepKind::FuncDef {
-                name,
-                params,
-                return_type,
-                is_async,
-                body,
-                ..
-            } = &step.kind
-            {
+    /// Guard-blind first-def record for harvest binding: mirrors
+    /// `import_funcs` first match, so dead targets fail loud.
+    fn record_harvest_first(
+        &mut self,
+        file: &super::import::ClosureFile,
+        step: &Step,
+    ) -> DiagnosticResult<()> {
+        if let StepKind::FuncDef {
+            name,
+            params,
+            return_type,
+            is_async,
+            body,
+            ..
+        } = &step.kind
+        {
+            let key = (file.key.clone(), name.clone());
+            if !self.harvest_first.contains_key(&key) {
                 let info = self.make_func_info(
                     name,
                     params,
@@ -4250,10 +4248,94 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     step.line,
                     step.col,
                 )?;
-                self.home_funcs
-                    .entry((file.key.clone(), name.clone()))
-                    .or_default()
-                    .push((step.guard.clone(), info));
+                self.harvest_first.insert(key, info);
+            }
+        }
+        Ok(())
+    }
+
+    /// Live home-scope index for one leaf under its owner key.
+    fn index_home_leaf(
+        &mut self,
+        owner: &str,
+        module: Option<&str>,
+        step: &Step,
+    ) -> DiagnosticResult<()> {
+        if let StepKind::FuncDef {
+            name,
+            params,
+            return_type,
+            is_async,
+            body,
+            ..
+        } = &step.kind
+        {
+            let info = self.make_func_info(
+                name,
+                params,
+                return_type,
+                *is_async,
+                body,
+                module,
+                step.line,
+                step.col,
+            )?;
+            self.home_funcs
+                .entry((owner.to_string(), name.clone()))
+                .or_default()
+                .push((step.guard.clone(), info));
+        }
+        Ok(())
+    }
+
+    /// Harvest-only subtree walk: records first defs through dead
+    /// blocks without indexing live homes.
+    fn record_harvest_first_tree(
+        &mut self,
+        file: &super::import::ClosureFile,
+        lowered: &[super::closure::LoweredStep],
+    ) -> DiagnosticResult<()> {
+        for node in lowered {
+            match node {
+                super::closure::LoweredStep::Block { body, .. } => {
+                    self.record_harvest_first_tree(file, body)?;
+                }
+                super::closure::LoweredStep::Leaf(step) => {
+                    self.record_harvest_first(file, step)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// File home-frame index over pre-folded blocks: every live leaf
+    /// (including block-nested defs) indexes under the file key.
+    /// Harvest first-defs record guard-blind before the dead skip,
+    /// so dead targets fail loud like the runtime first match.
+    fn collect_home_lowered(
+        &mut self,
+        file: &super::import::ClosureFile,
+        lowered: &[super::closure::LoweredStep],
+    ) -> DiagnosticResult<()> {
+        for node in lowered {
+            match node {
+                super::closure::LoweredStep::Block { body, guard, .. } => {
+                    if guard
+                        .as_ref()
+                        .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                    {
+                        self.record_harvest_first_tree(file, body)?;
+                        continue;
+                    }
+                    self.collect_home_lowered(file, body)?;
+                }
+                super::closure::LoweredStep::Leaf(step) => {
+                    self.record_harvest_first(file, step)?;
+                    if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
+                        continue;
+                    }
+                    self.index_home_leaf(file.key.as_str(), Some(file.key.as_str()), step)?;
+                }
             }
         }
         Ok(())
@@ -4262,7 +4344,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// Entry home-frame index over pre-folded blocks: every live
     /// top-level `FUNC` (including block-nested defs, which the
     /// lowered walk surfaces as leaves) indexes under the entry unit
-    /// key, mirroring `collect_home` for files. Dead guards skip.
+    /// key. Dead guards skip.
     fn collect_home_entry_lowered(
         &mut self,
         lowered: &[super::closure::LoweredStep],
@@ -4282,30 +4364,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
                         continue;
                     }
-                    if let StepKind::FuncDef {
-                        name,
-                        params,
-                        return_type,
-                        is_async,
-                        body,
-                        ..
-                    } = &step.kind
-                    {
-                        let info = self.make_func_info(
-                            name,
-                            params,
-                            return_type,
-                            *is_async,
-                            body,
-                            None,
-                            step.line,
-                            step.col,
-                        )?;
-                        self.home_funcs
-                            .entry((super::import::ENTRY_UNIT.to_string(), name.clone()))
-                            .or_default()
-                            .push((step.guard.clone(), info));
-                    }
+                    self.index_home_leaf(super::import::ENTRY_UNIT, None, step)?;
                 }
             }
         }
@@ -4350,22 +4409,17 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         Ok(())
     }
 
-    /// Collect one import site (#115): every wanted *exported* top-level
-    /// `FUNC` registers under the site's namespace (bare `SCRIPT::` names
-    /// for alias-free harvests), owner-tagged with the module so static
-    /// resolution sees the same shared store as the runtime. Unexported
-    /// means private: full imports skip unexported functions, and
-    /// harvesting one fails upfront. Harvesting a state-touching
-    /// function fails too: the body never runs, so there is no
-    /// initialized state for it to observe. The harvest gate itself
-    /// (exported plus defined, both kinds) lives in
-    /// [`super::import::gate_harvested_name`], shared with the runtime,
-    /// so static and runtime fail identically. Shadowing follows the
-    /// last-wins rule as [`collect_owned`](Self::collect_owned); the
-    /// runtime registry remains the enforcer for true duplicates.
-    /// Types persist bare globally for later `resolve_tag` calls, which
-    /// read the global alias map.
-    fn collect_site(&mut self, site: &ClosureSite, file: &ClosureFile) -> DiagnosticResult<()> {
+    /// Collect one import site over pre-folded blocks (#115): every
+    /// wanted *exported* live leaf registers under the site namespace.
+    /// Block-nested defs surface as leaves through the lowered walk.
+    /// Defined-gate stays on raw steps (single owner with runtime).
+    /// Dead blocks and leaves skip like collection.
+    fn collect_site_lowered(
+        &mut self,
+        site: &ClosureSite,
+        file: &super::import::ClosureFile,
+        lowered: &[super::closure::LoweredStep],
+    ) -> DiagnosticResult<()> {
         let module = file.key.as_str();
         let steps = file.steps.as_ref();
         let alias = site.alias.as_deref();
@@ -4373,11 +4427,6 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         let type_names = site.type_names.as_deref();
         let func_exports = &file.exports.funcs;
         let file_path = file.path.as_str();
-        if !self.module_lets.contains_key(module) {
-            let lets =
-                module_lets_for_unit(steps, self.exec, super::import::unit_key(Some(module)))?;
-            self.module_lets.insert(module.to_string(), lets);
-        }
         if let Some(names) = func_names {
             // Harvest validity lives in `super::import::gate_harvested_name`
             // (single owner, shared with the runtime): export gate first,
@@ -4407,68 +4456,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         }
         let func_exported: std::collections::HashSet<&str> =
             func_exports.iter().map(|e| e.as_str()).collect();
-        for step in steps {
-            if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
-                continue;
-            }
-            if let StepKind::FuncDef {
-                name,
-                params,
-                return_type,
-                is_async,
-                body,
-                ..
-            } = &step.kind
-            {
-                if !func_exported.contains(name.as_str()) {
-                    continue;
-                }
-                if let Some(names) = func_names
-                    && !names.iter().any(|n| n == name)
-                {
-                    continue;
-                }
-                match alias {
-                    Some(_) => {
-                        // Canonical file key, never the importer alias:
-                        // independent units reuse local aliases without
-                        // colliding; resolution maps each unit's alias to
-                        // this key through its own targets.
-                        self.define_collected(
-                            name,
-                            vec![super::native::file_func_key(module, name)],
-                            params,
-                            return_type,
-                            *is_async,
-                            body,
-                            Some(module),
-                            step.line,
-                            step.col,
-                        )?;
-                    }
-                    None => {
-                        self.define_collected(
-                            name,
-                            vec![
-                                name.clone(),
-                                oxdock_parser::qualify(oxdock_parser::SCRIPT_MODULE_NAME, name),
-                            ],
-                            params,
-                            return_type,
-                            *is_async,
-                            body,
-                            Some(module),
-                            step.line,
-                            step.col,
-                        )?;
-                    }
-                }
-            } else {
-                // Control-flow bodies can nest definitions; collect
-                // those under the same module owner.
-                self.collect_step(step, Some(module))?;
-            }
-        }
+        self.collect_site_leaves_lowered(site, file, lowered, &func_exported)?;
         // Harvests never execute the file body: any wanted function
         // that observes module state has nothing to read, so fail the
         // site with the fix attached. Keys are canonical (defining
@@ -4487,16 +4475,108 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         Ok(())
     }
 
-    /// Check an imported file's top-level steps (#115): function-like,
-    /// so `RETURN` is the value channel back and falling off the end
-    /// yields `""` instead of failing. The label names the file for
-    /// error attribution. The walk env carries the module's shared
-    /// bindings beneath the top frame, so nested definitions resolve
-    /// (and owner-tag) exactly like collected ones.
-    fn check_import_body(
+    /// Leaf walk behind `collect_site_lowered`: block recursion plus
+    /// per-leaf exported/wanted registration. Single owner so live
+    /// and nested defs cannot drift.
+    fn collect_site_leaves_lowered(
+        &mut self,
+        site: &ClosureSite,
+        file: &super::import::ClosureFile,
+        lowered: &[super::closure::LoweredStep],
+        func_exported: &std::collections::HashSet<&str>,
+    ) -> DiagnosticResult<()> {
+        let module = file.key.as_str();
+        let alias = site.alias.as_deref();
+        let func_names = site.func_names.as_deref();
+        for node in lowered {
+            match node {
+                super::closure::LoweredStep::Block { body, guard, .. } => {
+                    if guard
+                        .as_ref()
+                        .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                    {
+                        continue;
+                    }
+                    self.collect_site_leaves_lowered(site, file, body, func_exported)?;
+                }
+                super::closure::LoweredStep::Leaf(step) => {
+                    if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
+                        continue;
+                    }
+                    if let StepKind::FuncDef {
+                        name,
+                        params,
+                        return_type,
+                        is_async,
+                        body,
+                        ..
+                    } = &step.kind
+                    {
+                        if !func_exported.contains(name.as_str()) {
+                            continue;
+                        }
+                        if let Some(names) = func_names
+                            && !names.iter().any(|n| n == name)
+                        {
+                            continue;
+                        }
+                        match alias {
+                            Some(_) => {
+                                // Canonical file key, never the importer alias:
+                                // independent units reuse local aliases without
+                                // colliding; resolution maps each unit's alias to
+                                // this key through its own targets.
+                                self.define_collected(
+                                    name,
+                                    vec![super::native::file_func_key(module, name)],
+                                    params,
+                                    return_type,
+                                    *is_async,
+                                    body,
+                                    Some(module),
+                                    step.line,
+                                    step.col,
+                                )?;
+                            }
+                            None => {
+                                self.define_collected(
+                                    name,
+                                    vec![
+                                        name.clone(),
+                                        oxdock_parser::qualify(
+                                            oxdock_parser::SCRIPT_MODULE_NAME,
+                                            name,
+                                        ),
+                                    ],
+                                    params,
+                                    return_type,
+                                    *is_async,
+                                    body,
+                                    Some(module),
+                                    step.line,
+                                    step.col,
+                                )?;
+                            }
+                        }
+                    } else {
+                        // Control-flow bodies can nest definitions; collect
+                        // those under the same module owner.
+                        self.collect_step(step, Some(module))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check an imported file over pre-folded blocks (#115):
+    /// function-like, so `RETURN` is the value channel back and
+    /// falling off the end yields `""`. Block frames push and pop
+    /// like execution, so block-local bindings never leak.
+    fn check_import_body_lowered(
         &mut self,
         label: &str,
-        steps: &[Step],
+        lowered: &[super::closure::LoweredStep],
         module: Option<&str>,
     ) -> DiagnosticResult<()> {
         let unit = super::import::unit_key(module).to_string();
@@ -4528,7 +4608,8 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 col: 0,
                 idx: 0,
             };
-            let out = self.walk_body(steps, &mut env, &scope, 0)?;
+            let mut visible = 0usize;
+            let out = self.walk_body_lowered(lowered, &mut env, &scope, 0, &mut visible)?;
             let _ = out;
             Ok(())
         })();

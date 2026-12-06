@@ -12746,6 +12746,129 @@ fn block_scoped_let_does_not_leak_through_lowered_walk() {
 }
 
 #[test]
+fn file_dead_guarded_func_skipped_through_lowered_home() {
+    // File home dead pin: a dead-guarded broken `FUNC` in an
+    // imported file never executes, so `collect_home_lowered` must
+    // skip it. Unexported and uncalled, only the `Dead` filter
+    // excludes it; indexing it infers the body and fails with
+    // `KEY_DSL_CHECK_UNDEFINED_VAR`.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxdock",
+        indoc! {r#"
+            [os:macos, os:windows] FUNC GHOST(): STRING { RETURN $missing }
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT ["lib.oxdock" AS L]
+    "#});
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    super::validate_closure_for_run(&mut state, &steps)
+        .expect("dead-guarded file FUNC must never infer");
+}
+
+#[test]
+fn file_dead_block_records_harvest_first_without_home_index() {
+    // Synthetic dead-`Block` pin (`lower_blocks` never emits guarded
+    // blocks): `collect_home_lowered` records the first def guard-blind
+    // through `record_harvest_first_tree` while the live `home_funcs`
+    // index skips the dead block. Dropping the record leaves
+    // `harvest_first` empty; indexing the dead leaf leaks home.
+    let dead = GuardExpr::Predicate(Guard::Attr {
+        ns: oxdock_parser::Ns::Bool,
+        key: None,
+        val: Some("false".to_string()),
+    });
+    assert!(!oxdock_parser::guard_satisfiable(&dead));
+    let mut body = parse_entry(indoc! {r#"
+        FUNC GHOST(): STRING { RETURN "hi" }
+    "#});
+    let lowered = vec![super::closure::LoweredStep::Block {
+        body: vec![super::closure::LoweredStep::Leaf(Box::new(body.remove(0)))],
+        guard: Some(dead),
+        line: 3,
+        col: 1,
+    }];
+    let file = super::import::ClosureFile {
+        key: "lib.oxdock".to_string(),
+        path: "lib.oxdock".to_string(),
+        dir: GuardedPath::new_root_from_str(".").unwrap(),
+        steps: Arc::from(Vec::new()),
+        exports: oxdock_parser::Exports::default(),
+        sites: Vec::new(),
+    };
+    let fs = MockFs::new();
+    let state = create_exec_state(fs);
+    let (harvested, homed) =
+        super::static_check::collect_home_lowered_for_test(&state, &file, &lowered, "GHOST")
+            .expect("synthetic dead block must record without indexing");
+    assert!(
+        harvested,
+        "dead-block first def must record in harvest_first"
+    );
+    assert!(!homed, "dead-block def must stay out of home_funcs");
+}
+
+#[test]
+fn file_dead_guarded_func_skipped_through_lowered_site() {
+    // File site dead pin: a dead-guarded exported `FUNC` never
+    // executes, so `collect_site_lowered` must skip it. Uncalled,
+    // its broken body then has no inference pass to fail.
+    // Collecting it infers the body and fails with
+    // `KEY_DSL_CHECK_UNDEFINED_VAR`.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxdock",
+        indoc! {r#"
+            [os:macos, os:windows] FUNC GHOST(): STRING { RETURN $missing }
+            EXPORT [GHOST]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT ["lib.oxdock" AS L]
+    "#});
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    super::validate_closure_for_run(&mut state, &steps)
+        .expect("dead-guarded exported FUNC must never infer");
+}
+
+#[test]
+fn file_block_scoped_env_does_not_leak_through_lowered_check() {
+    // File check scoping pin: an `ENV` inside a braced block pops
+    // with the block frame (mirroring execution), so a later
+    // top-level read in the same file fails closed. Walking the
+    // file flat without pushing a frame per `Block` leaks the
+    // declaration and validation wrongly passes.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxdock",
+        indoc! {r#"
+            [bool:true] {
+                ENV BLOCK_LOCAL=1
+            }
+            ECHO "{{ env:BLOCK_LOCAL }}"
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT ["lib.oxdock" AS L]
+    "#});
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("file block-scoped ENV must not leak past its block");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_UNDECLARED_ENV);
+    assert!(
+        format!("{err:#}").contains("undeclared environment variable `env:BLOCK_LOCAL`"),
+        "file block-scoped ENV must report undeclared variable, got: {err:#}"
+    );
+}
+
+#[test]
 fn deeply_nested_blocks_trip_static_depth_through_lowered_walk() {
     // Lowered-walk depth pin: each nested `Block` recurses one level deeper,
     // so a chain past `MAX_STATIC_DEPTH` fails closed instead of recursing
