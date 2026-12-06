@@ -12,6 +12,13 @@ pub struct UnitId(pub u32);
 
 impl UnitId {
     pub const ENTRY: UnitId = UnitId(0);
+
+    /// Name of this unit in `eval_closure_missing` diagnostics.
+    /// Single owner for the shape shared by retention keying and
+    /// the dry-run target lookup.
+    pub(crate) fn closure_missing_name(self) -> String {
+        format!("unit {}", self.0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1133,7 +1140,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         files
             .get(unit.0 as usize - 1)
             .map(|f| f.key.clone())
-            .ok_or_else(|| super::diagnostics::eval_closure_missing(&format!("unit {}", unit.0)))
+            .ok_or_else(|| super::diagnostics::eval_closure_missing(&unit.closure_missing_name()))
     }
     let mut scopes = HashMap::new();
     let mut calls = HashMap::new();
@@ -1524,13 +1531,13 @@ impl DryRunWalker<'_> {
 
     /// Recursion target for one import leaf: the defining file unit
     /// the compile step recorded, with full nesting for file imports
-    /// and nested-imports-only for harvests. Host directives and
-    /// paths without a defining file yield `None` (leaf only),
-    /// exactly like the host-type preview did, but read from the
-    /// compiled decision instead of re-probing the filesystem.
-    /// A `defining` key with no matching file fails closed: the
-    /// graph is inconsistent and the preview must not silently
-    /// swallow it.
+    /// and nested-imports-only for harvests. Host directives yield
+    /// `None` (leaf only), exactly like the host-type preview did,
+    /// but read from the compiled decision instead of re-probing
+    /// the filesystem. Two graph inconsistencies fail closed: a unit
+    /// with no directive entry, and a matched file site with no
+    /// defining key (validation rejects the latter; the preview
+    /// agrees instead of listing the leaf).
     fn target(
         &self,
         unit: &UnitId,
@@ -1539,7 +1546,9 @@ impl DryRunWalker<'_> {
         let path = parts.path;
         let expected = parts.kind;
         let Some(directives) = self.graph.directives.get(unit) else {
-            return Ok(None);
+            return Err(import_diag::eval_closure_missing(
+                &unit.closure_missing_name(),
+            ));
         };
         for sited in directives {
             let Some(file) = sited.directive.as_file() else {
@@ -1549,7 +1558,7 @@ impl DryRunWalker<'_> {
                 continue;
             }
             let Some(key) = sited.defining.as_deref() else {
-                continue;
+                return Err(import_diag::import_not_in_closure(path));
             };
             let Some(target) = self.unit_for_key(key) else {
                 return Err(import_diag::eval_closure_missing(key));
@@ -2555,6 +2564,113 @@ mod tests {
                 .expect("target ok")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn dry_run_target_fails_closed_on_unknown_unit() {
+        // No directive entry for the walked unit: the graph is
+        // inconsistent, so the preview errors instead of listing
+        // the leaf. Compiled graphs always pair blocks with
+        // directives, so only a hand-built graph reaches this arm.
+        let graph = ClosureGraph {
+            ..Default::default()
+        };
+        let walker = DryRunWalker {
+            graph: &graph,
+            entry_label: "entry",
+            stack: Vec::new(),
+            out: Vec::new(),
+        };
+        let leaf = StepKind::ImportFile {
+            path: "lib.oxfile".to_string(),
+            alias: "L".to_string(),
+        };
+        let err = walker
+            .target(&UnitId::ENTRY, leaf.import_parts().expect("leaf is import"))
+            .err()
+            .expect("unknown unit fails");
+        assert_eq!(err.key(), import_diag::KEY_EVAL_CLOSURE_MISSING);
+    }
+
+    #[test]
+    fn dry_run_target_fails_closed_on_unresolvable_defining() {
+        // A matched file site with no defining key fails with the
+        // same key validation uses: the import cannot resolve, so
+        // the preview must not list the leaf. Both file shapes pin
+        // here, so a future variant-specific branch cannot regress
+        // one of them. Host directives keep their leaf-only `None`
+        // (pinned in the classification test).
+        use oxdock_diagnostics::Span;
+        let mut directives = HashMap::new();
+        directives.insert(
+            UnitId::ENTRY,
+            vec![
+                SitedDirective {
+                    unit: UnitId::ENTRY,
+                    site: ImportSiteId(0),
+                    step_idx: 0,
+                    is_unit_top: true,
+                    guard: None,
+                    directive: ImportDirective::FileFull {
+                        path: "ghost.oxfile".to_string(),
+                        alias: "G".to_string(),
+                        span: Span::default(),
+                    },
+                    defining: None,
+                },
+                SitedDirective {
+                    unit: UnitId::ENTRY,
+                    site: ImportSiteId(1),
+                    step_idx: 1,
+                    is_unit_top: true,
+                    guard: None,
+                    directive: ImportDirective::FileHarvest {
+                        path: "shade.oxfile".to_string(),
+                        alias: None,
+                        funcs: Vec::new(),
+                        types: vec!["T".to_string()],
+                        span: Span::default(),
+                    },
+                    defining: None,
+                },
+            ],
+        );
+        let graph = ClosureGraph {
+            directives,
+            ..Default::default()
+        };
+        let walker = DryRunWalker {
+            graph: &graph,
+            entry_label: "entry",
+            stack: Vec::new(),
+            out: Vec::new(),
+        };
+        let full_leaf = StepKind::ImportFile {
+            path: "ghost.oxfile".to_string(),
+            alias: "G".to_string(),
+        };
+        let err = walker
+            .target(
+                &UnitId::ENTRY,
+                full_leaf.import_parts().expect("leaf is import"),
+            )
+            .err()
+            .expect("unresolvable full defining fails");
+        assert_eq!(err.key(), import_diag::KEY_DSL_IMPORT_NOT_IN_CLOSURE);
+        let harvest_leaf = StepKind::ImportFuncs {
+            path: "shade.oxfile".to_string(),
+            alias: None,
+            func_names: Vec::new(),
+            type_names: vec!["T".to_string()],
+        };
+        let err = walker
+            .target(
+                &UnitId::ENTRY,
+                harvest_leaf.import_parts().expect("leaf is import"),
+            )
+            .err()
+            .expect("unresolvable harvest defining fails");
+        assert_eq!(err.key(), import_diag::KEY_DSL_IMPORT_NOT_IN_CLOSURE);
     }
 
     #[test]
