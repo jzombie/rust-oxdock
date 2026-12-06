@@ -334,39 +334,24 @@ pub(crate) fn import_funcs<P: ProcessManager>(
         // unit-top maps, never in a caller block frame that a later
         // call floor would hide. Block-nested imports run when their
         // block executes at init (with correct scopes), dead guards
-        // never run. Single owner (`pre_pass_live`) shared with
+        // never run. Single owner (`walk_live_top_level`) shared with
         // `resolve_own_type_harvests_inner`, evaluated against the
         // isolated seed envs (never caller ambient).
         cx.state.module_stack.push(Some(key.clone()));
         let saved_scope = std::mem::take(&mut cx.state.scope_stack);
         let saved_calls = std::mem::take(&mut cx.state.call_site_frames);
         let saved_init_depths = std::mem::take(&mut cx.state.init_scope_depths);
-        let mut nested_cause: Option<oxdock_diagnostics::Diagnostic> = None;
-        let mut depth: usize = 0;
-        for step in steps.iter() {
-            depth = depth.saturating_add(step.scope_enter);
-            if depth == 0 && pre_pass_live(cx, step) {
-                // Single dispatch owner (`dispatch_import`): the
-                // file-vs-harvest choice lives once in `handlers`,
-                // shared with the flow executor, so the pre-pass
-                // cannot drift from execution on what each shape runs.
-                if let Err(e) = super::handlers::dispatch_import(&step.kind, cx) {
-                    nested_cause = Some(e);
-                    break;
-                }
-            }
-            depth = depth.saturating_sub(step.scope_exit);
-            if nested_cause.is_some() {
-                break;
-            }
-        }
+        // One shared pass: the file-vs-harvest choice lives once in
+        // `handlers::dispatch_import`, so the pre-pass cannot drift
+        // from execution on what each shape runs.
+        let pass_outcome = walk_live_top_level(&steps, &mut *cx, |cx, step| {
+            super::handlers::dispatch_import(&step.kind, cx)
+        });
         cx.state.scope_stack = saved_scope;
         cx.state.call_site_frames = saved_calls;
         cx.state.init_scope_depths = saved_init_depths;
         let _ = cx.state.module_stack.pop();
-        if let Some(e) = nested_cause {
-            return Err(e);
-        }
+        pass_outcome?;
         for name in func_names {
             // Harvest validity lives in `gate_harvested_name` (single
             // owner): unexported means private, undefined means no such
@@ -627,18 +612,14 @@ fn resolve_own_type_harvests_inner<P: ProcessManager>(
     // (`guard_option_allows` in `steps.rs`) so the pre-pass cannot
     // record what init will never run. Depth rides on the flat
     // scope markers, so only `depth == 0` records. The nested-import
-    // loop in `import_funcs` shares the `pre_pass_live` gate below.
-    let mut depth: usize = 0;
-    for step in steps {
-        depth = depth.saturating_add(step.scope_enter);
-        if depth == 0
-            && pre_pass_live(cx, step)
-            && let StepKind::ImportFuncs {
-                path: harvest_path,
-                alias: harvest_alias,
-                func_names: harvest_funcs,
-                type_names: harvest_types,
-            } = &step.kind
+    // loop in `import_funcs` shares `walk_live_top_level` below.
+    walk_live_top_level(steps, cx, |cx, step| {
+        if let StepKind::ImportFuncs {
+            path: harvest_path,
+            alias: harvest_alias,
+            func_names: harvest_funcs,
+            type_names: harvest_types,
+        } = &step.kind
         {
             record_own_harvest_import(
                 cx,
@@ -649,17 +630,40 @@ fn resolve_own_type_harvests_inner<P: ProcessManager>(
                 harvest_types,
             )?;
         }
+        Ok(())
+    })
+}
+
+/// Lexical top-level pass over flat steps: owns the `scope_enter` /
+/// `scope_exit` depth arithmetic and the `pre_pass_live` liveness
+/// gate, invoking `visit` once per live `depth == 0` step. Single
+/// owner shared by the `import_funcs` nested-import loop and
+/// `resolve_own_type_harvests_inner`, so the pre-pass cannot record
+/// or run what init will never run: block-nested imports run when
+/// their block executes at init, dead guards never execute.
+/// Unit-tested directly (`walk_live_top_level_skips_nested_and_dead_steps`).
+pub(crate) fn walk_live_top_level<P: ProcessManager>(
+    steps: &[Step],
+    cx: &mut StepCtx<'_, P>,
+    mut visit: impl FnMut(&mut StepCtx<'_, P>, &Step) -> DiagnosticResult<()>,
+) -> DiagnosticResult<()> {
+    let mut depth: usize = 0;
+    for step in steps {
+        depth = depth.saturating_add(step.scope_enter);
+        if depth == 0 && pre_pass_live(cx, step) {
+            visit(cx, step)?;
+        }
         depth = depth.saturating_sub(step.scope_exit);
     }
     Ok(())
 }
 
-/// Pre-pass liveness gate shared by `resolve_own_type_harvests_inner`
-/// and the nested-import loop in `import_funcs`: statically dead
-/// guards (`[os:windows]` off-host) never execute, and guards false
-/// against the target module's isolated seed envs skip exactly like
-/// init execution does (`ensure_module_init` resets to the seed before
-/// running the body, so caller ambient never flows in).
+/// Pre-pass liveness gate called once per step by
+/// `walk_live_top_level`: statically dead guards (`[os:windows]`
+/// off-host) never execute, and guards false against the target
+/// module's isolated seed envs skip exactly like init execution
+/// does (`ensure_module_init` resets to the seed before running
+/// the body, so caller ambient never flows in).
 /// Single owner so the pre-pass cannot record what init will never
 /// run, and caller `envs` can never leak into the harvested file's
 /// decisions.

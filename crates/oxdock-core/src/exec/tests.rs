@@ -9185,6 +9185,50 @@ fn harvest_through_nested_harvest_resolves_dependency() {
 }
 
 #[test]
+fn walk_live_top_level_skips_nested_and_dead_steps() {
+    // Direct pin on the extracted pre-pass walker: guard-block
+    // bodies (`depth > 0`) and statically dead guards never reach
+    // `visit`; live top-level steps do, in order. The e2e suites
+    // cannot isolate these gates (static validation shadows them),
+    // so production-parser steps through the owner cover it.
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    let mut proc = MockProcessManager::default();
+    let mut cx = StepCtx {
+        state: &mut state,
+        process: &mut proc,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        tty: None,
+    };
+    let steps = parse_entry(indoc! {r#"
+        RUN a
+        [bool:true] {
+            RUN nested
+        }
+        RUN b
+        [bool:false] RUN skipped
+        RUN c
+    "#});
+    let mut seen: Vec<String> = Vec::new();
+    super::import::walk_live_top_level(&steps, &mut cx, |_, step| {
+        if let StepKind::Run(oxdock_parser::Arg::String(text, _)) = &step.kind {
+            seen.push(text.clone());
+        }
+        Ok(())
+    })
+    .expect("live top-level walk runs");
+    assert_eq!(
+        seen,
+        vec!["a".to_string(), "b".to_string(), "c".to_string()]
+    );
+}
+
+#[test]
 fn file_import_from_cycle_fails_instead_of_recursing() {
     let fs = MockFs::new();
     seed_lib(
