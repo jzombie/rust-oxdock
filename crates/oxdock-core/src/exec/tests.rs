@@ -9804,7 +9804,6 @@ fn func_body_block_local_bare_harvest_stays_invisible() {
     let mut state = create_exec_state(fs);
     let built = super::closure::ClosureBuilder::build(&mut state, &steps).expect("closure builds");
     let err = super::static_check::validate_script_closure(
-        &steps,
         &built.files,
         &built.blocks,
         &built.directives,
@@ -9895,7 +9894,6 @@ fn pre_call_harvest_after_dead_block_stays_visible() {
     let mut state = create_exec_state(fs);
     let built = super::closure::ClosureBuilder::build(&mut state, &steps).expect("closure builds");
     super::static_check::validate_script_closure(
-        &steps,
         &built.files,
         &built.blocks,
         &built.directives,
@@ -11909,7 +11907,6 @@ fn conservative_recording_drives_harvest_validation() {
     let mut built =
         super::closure::ClosureBuilder::build(&mut state, &steps).expect("closure builds");
     super::static_check::validate_script_closure(
-        &steps,
         &built.files,
         &built.blocks,
         &built.directives,
@@ -11932,7 +11929,6 @@ fn conservative_recording_drives_harvest_validation() {
             defining: None,
         });
     let err = super::static_check::validate_script_closure(
-        &steps,
         &built.files,
         &built.blocks,
         &built.directives,
@@ -12071,7 +12067,6 @@ fn block_nested_import_does_not_seed_unit_table() {
     let vbuilt =
         super::closure::ClosureBuilder::build(&mut vstate, &steps).expect("closure rebuilds");
     let targets = super::static_check::validate_script_closure(
-        &steps,
         &vbuilt.files,
         &vbuilt.blocks,
         &vbuilt.directives,
@@ -12866,6 +12861,127 @@ fn file_block_scoped_env_does_not_leak_through_lowered_check() {
         format!("{err:#}").contains("undeclared environment variable `env:BLOCK_LOCAL`"),
         "file block-scoped ENV must report undeclared variable, got: {err:#}"
     );
+}
+
+#[test]
+fn lowered_alias_collect_reports_dead_guarded_duplicate() {
+    // Synthetic dead-leaf pin (the parser rejects guarded and
+    // block-nested `TYPE`, so no source form reaches this walk): a
+    // dead-guarded duplicate still fails closed because the lowered
+    // walk counts dead leaves exactly like the raw flat scan.
+    // Skipping dead leaves misses the duplicate and the collection
+    // wrongly succeeds.
+    let dead = GuardExpr::Predicate(Guard::Attr {
+        ns: oxdock_parser::Ns::Bool,
+        key: None,
+        val: Some("false".to_string()),
+    });
+    assert!(!oxdock_parser::guard_satisfiable(&dead));
+    let lowered = vec![
+        super::closure::LoweredStep::Leaf(Box::new(oxdock_parser::Step {
+            guard: None,
+            kind: StepKind::TypeAlias {
+                name: "A".to_string(),
+                target: "INT".to_string(),
+            },
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 1,
+            col: 1,
+        })),
+        super::closure::LoweredStep::Leaf(Box::new(oxdock_parser::Step {
+            guard: Some(dead),
+            kind: StepKind::TypeAlias {
+                name: "A".to_string(),
+                target: "STRING".to_string(),
+            },
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 2,
+            col: 1,
+        })),
+    ];
+    let snapshot = super::state::TypeSnapshot::new();
+    let err = super::typing::collect_spelled_type_aliases_lowered(&lowered, &snapshot)
+        .expect_err("dead-guarded duplicate alias must fail closed");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_ALIAS_ALREADY_DEFINED);
+}
+
+#[test]
+fn lowered_alias_collect_sees_block_nested_spelling() {
+    // Synthetic block pin (same parser restriction as above): a
+    // `TYPE` inside a `Block` body counts because raw steps hold
+    // block siblings flat under scope markers. Skipping `Block`
+    // bodies drops `B` and the map wrongly holds only `A`.
+    let lowered = vec![
+        super::closure::LoweredStep::Leaf(Box::new(oxdock_parser::Step {
+            guard: None,
+            kind: StepKind::TypeAlias {
+                name: "A".to_string(),
+                target: "INT".to_string(),
+            },
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 1,
+            col: 1,
+        })),
+        super::closure::LoweredStep::Block {
+            guard: None,
+            body: vec![super::closure::LoweredStep::Leaf(Box::new(
+                oxdock_parser::Step {
+                    guard: None,
+                    kind: StepKind::TypeAlias {
+                        name: "B".to_string(),
+                        target: "STRING".to_string(),
+                    },
+                    scope_enter: 0,
+                    scope_exit: 0,
+                    line: 2,
+                    col: 1,
+                },
+            ))],
+            line: 2,
+            col: 1,
+        },
+    ];
+    let snapshot = super::state::TypeSnapshot::new();
+    let map = super::typing::collect_spelled_type_aliases_lowered(&lowered, &snapshot)
+        .expect("block-nested spelling must collect");
+    assert!(map.contains_key("A"), "top-level spelling must collect");
+    assert!(
+        map.contains_key("B"),
+        "block-nested spelling must collect like the flat scan"
+    );
+}
+
+#[test]
+fn file_alias_resolves_in_defining_unit_through_lowered_precompute() {
+    // Per-unit precompute pin: entry and lib define `A` with
+    // different targets, and the lib func body resolves the lib's
+    // own `STRING`, not the entry's `INT`. Serving every unit the
+    // entry map mistypes `"s"` and fails the closure.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxdock",
+        indoc! {r#"
+            TYPE A = STRING
+            FUNC F(): A {
+                LET $x: A = "s"
+                RETURN $x
+            }
+            EXPORT [TYPE A, FUNC F]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        TYPE A = INT
+        IMPORT ["lib.oxdock" AS L]
+        LET $v: STRING = "x"
+    "#});
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    super::validate_closure_for_run(&mut state, &steps)
+        .expect("file alias must resolve in its defining unit");
 }
 
 #[test]
@@ -13907,7 +14023,6 @@ fn workflow_inline_scripts_pass_static_gate() {
             state.validate_function_type_tags().expect("tags");
             let built = super::closure::ClosureBuilder::build(&mut state, &steps).expect("closure");
             super::static_check::validate_script_closure(
-                &steps,
                 &built.files,
                 &built.blocks,
                 &built.directives,

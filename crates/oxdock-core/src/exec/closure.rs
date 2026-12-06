@@ -1109,7 +1109,6 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
 ) -> DiagnosticResult<ClosureGraph> {
     let built = ClosureBuilder::build(state, steps)?;
     let resolved = super::static_check::validate_script_closure(
-        steps,
         &built.files,
         &built.blocks,
         &built.directives,

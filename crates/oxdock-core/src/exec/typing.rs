@@ -24,6 +24,7 @@ use oxdock_parser::{
 };
 use oxdock_process::ProcessManager;
 
+use super::closure::LoweredStep;
 use super::diagnostics as typing_diag;
 use super::native::AliasTargets;
 use super::state::ExecState;
@@ -1127,8 +1128,61 @@ pub fn collect_spelled_type_aliases(
             func_names.insert(name.clone());
         }
     }
+    check_spelled_aliases(type_alias_spellings(steps), &func_names, type_env)
+}
+
+/// Lowered twin of `collect_spelled_type_aliases`: same table from
+/// pre-folded blocks. `Block` bodies recurse guard-blind (raw steps
+/// hold them as flat scope-marked siblings, so the flat scan sees
+/// them); structured interiors stay excluded (the flat scan never
+/// descends into `step.kind`). Dead leaves count exactly like the
+/// raw walk, so dead-guarded duplicates still fail closed.
+pub fn collect_spelled_type_aliases_lowered(
+    lowered: &[LoweredStep],
+    type_env: &TypeSnapshot,
+) -> DiagnosticResult<HashMap<String, SpelledTypeAlias>> {
+    fn walk<'a>(
+        nodes: &'a [LoweredStep],
+        spellings: &mut Vec<TypeAliasSpelling<'a>>,
+        func_names: &mut HashSet<String>,
+    ) {
+        for node in nodes {
+            match node {
+                LoweredStep::Leaf(step) => match &step.kind {
+                    StepKind::FuncDef { name, .. } => {
+                        func_names.insert(name.clone());
+                    }
+                    StepKind::TypeAlias { name, target } => {
+                        spellings.push(TypeAliasSpelling {
+                            name: name.as_str(),
+                            target: target.as_str(),
+                            line: step.line,
+                            col: step.col,
+                        });
+                    }
+                    _ => {}
+                },
+                LoweredStep::Block { body, .. } => walk(body, spellings, func_names),
+            }
+        }
+    }
+    let mut spellings = Vec::new();
+    let mut func_names = HashSet::new();
+    walk(lowered, &mut spellings, &mut func_names);
+    check_spelled_aliases(spellings, &func_names, type_env)
+}
+
+/// Shared alias-table validation for the raw and lowered
+/// collectors: duplicates and builtin, host, and `FUNC`
+/// collisions fail closed with the same keys whichever walk
+/// found the spellings.
+fn check_spelled_aliases<'a>(
+    spellings: impl IntoIterator<Item = TypeAliasSpelling<'a>>,
+    func_names: &HashSet<String>,
+    type_env: &TypeSnapshot,
+) -> DiagnosticResult<HashMap<String, SpelledTypeAlias>> {
     let mut aliases = HashMap::new();
-    for spelling in type_alias_spellings(steps) {
+    for spelling in spellings {
         if aliases.contains_key(spelling.name) {
             return Err(typing_diag::alias_already_defined(spelling.name));
         }
