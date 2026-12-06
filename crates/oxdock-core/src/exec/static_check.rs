@@ -1109,6 +1109,7 @@ pub struct ClosureTargets {
 pub fn validate_script_closure<P: ProcessManager>(
     entry: &[Step],
     files: &[super::import::ClosureFile],
+    directives: &HashMap<super::closure::UnitId, Vec<super::closure::SitedDirective>>,
     exec: &mut ExecState<P>,
 ) -> DiagnosticResult<ClosureTargets> {
     for file in files {
@@ -1163,23 +1164,20 @@ pub fn validate_script_closure<P: ProcessManager>(
         // namespace known. Scoped per unit so sibling modules cannot
         // cross-resolve each other's `AS` aliases.
         let mut entry_targets: super::native::AliasTargets = HashMap::new();
-        unit_imports(
-            entry,
-            files,
-            entry_ctx,
-            &mut entry_targets,
+        unit_imports_from_directives(
+            directives
+                .get(&super::closure::UnitId::ENTRY)
+                .map_or(&[][..], Vec::as_slice),
             &exec.module_table,
+            &mut entry_targets,
+            None,
         );
         let mut file_targets: HashMap<String, super::native::AliasTargets> = HashMap::new();
-        for file in files {
+        for (idx, file) in files.iter().enumerate() {
+            let unit = super::closure::UnitId((idx as u32).saturating_add(1));
+            let unit_directives = directives.get(&unit).map_or(&[][..], Vec::as_slice);
             let mut targets = HashMap::new();
-            unit_imports(
-                &file.steps,
-                files,
-                ImporterCtx::file(&file.dir),
-                &mut targets,
-                &exec.module_table,
-            );
+            unit_imports_from_directives(unit_directives, &exec.module_table, &mut targets, None);
             file_targets.insert(file.key.clone(), targets);
         }
         // Top-level bare-harvest origins per unit, filled alongside
@@ -1550,10 +1548,9 @@ pub fn validate_script_closure<P: ProcessManager>(
         // earlier imports instead of the full unit table.
         patch_body_scopes_earliest_calls(
             entry,
-            &entry_base,
             files,
+            directives,
             &all_funcs,
-            entry_parent.as_ref(),
             &exec.module_table,
             &mut body_scopes,
         );
@@ -2351,73 +2348,54 @@ fn file_env_union(steps: &[Step]) -> HashSet<String> {
 /// block fails closed instead of seeing a binding whose step may
 /// never execute. `FUNC` bodies never land here either (their
 /// overlays in `collect_body_scopes` start from this same table).
-/// The caller supplies the importer-unit resolution context (see
-/// `ImporterCtx`): entry selects entry-first key matching, file units
-/// resolve purely against their own directory. Single owner for the
+/// Consumes compiled `SitedDirective`s: file targets ride `defining`,
+/// host fallback when `defining` is absent. Single owner for the
 /// closure's per-unit import view; dead steps register nowhere. The
 /// target map's key set is the alias set: no parallel `HashSet` is kept.
-fn unit_imports(
-    steps: &[Step],
-    files: &[ClosureFile],
-    ctx: ImporterCtx<'_>,
-    targets: &mut super::native::AliasTargets,
+fn unit_imports_from_directives(
+    directives: &[super::closure::SitedDirective],
     table: &oxdock_parser::ModuleTable,
+    targets: &mut super::native::AliasTargets,
+    cutoff: Option<usize>,
 ) {
-    // Single classification owner: fold scope markers once with
-    // `lower_blocks`, then reuse `lower_imports` (`ImportDirective::lower`
-    // decides file-vs-host-vs-bare, dead guards prune identically).
-    // Only unit-top sites seed the table; block-nested and dead imports
-    // resolve from walk frames instead (or nowhere). Truncation callers
-    // lower the prefix slice itself, so no index mapping is needed.
-    // The caller supplies the importer-unit resolution context (see
-    // `ImporterCtx`): entry-first probing is explicit, never inferred.
-    let lowered = super::closure::lower_blocks(steps);
-    let imported = super::closure::lower_imports(&lowered, table, |path| {
-        super::import::resolve_static_top_level(
-            ctx.entry_parent,
-            ctx.dir,
-            files,
-            path,
-            ctx.is_entry,
-        )
-        .is_some()
-    });
-    for (directive, _, is_unit_top, guard) in imported {
-        if !is_unit_top {
+    // Single consumer of the compiled graph: live unit-top sites seed
+    // the table with their compiled defining keys, never re-resolving
+    // paths or re-lowering blocks. Truncation callers pass the
+    // earliest-call flat index so only imports before the call seed
+    // the overlay; full tables pass `None`.
+    for sited in directives {
+        if !sited.is_unit_top {
             continue;
         }
-        match directive {
+        if cutoff.is_some_and(|at| sited.step_idx >= at) {
+            continue;
+        }
+        match &sited.directive {
             super::closure::ImportDirective::HostModule { host, .. } => {
                 // Opaque (unknown-host) markers are no-ops, never file loads.
-                if !table.modules.contains_key(&host) {
+                if !table.modules.contains_key(host) {
                     continue;
                 }
                 let unit = targets.entry(host.clone()).or_default();
                 unit.push(super::native::AliasTarget {
                     file: None,
-                    host: Some(host),
-                    guard,
+                    host: Some(host.clone()),
+                    guard: sited.guard.clone(),
                     allowed: None,
                 });
             }
             super::closure::ImportDirective::FileFull { path, alias, .. } => {
-                let defining = super::import::resolve_static_top_level(
-                    ctx.entry_parent,
-                    ctx.dir,
-                    files,
-                    &path,
-                    ctx.is_entry,
-                );
-                let host = if defining.is_none() {
+                let file = sited.defining.clone();
+                let host = if file.is_none() {
                     Some(path.clone())
                 } else {
                     None
                 };
-                let unit = targets.entry(alias).or_default();
+                let unit = targets.entry(alias.clone()).or_default();
                 unit.push(super::native::AliasTarget {
-                    file: defining,
+                    file,
                     host,
-                    guard,
+                    guard: sited.guard.clone(),
                     allowed: None,
                 });
             }
@@ -2427,28 +2405,22 @@ fn unit_imports(
                 // Bare harvests (no alias) seed the harvest map, never the
                 // alias table.
                 let Some(alias) = alias else { continue };
-                let defining = super::import::resolve_static_top_level(
-                    ctx.entry_parent,
-                    ctx.dir,
-                    files,
-                    &path,
-                    ctx.is_entry,
-                );
-                let host = if defining.is_none() {
+                let file = sited.defining.clone();
+                let host = if file.is_none() {
                     Some(path.clone())
                 } else {
                     None
                 };
                 let allowed = if host.is_some() && !types.is_empty() {
-                    Some(types)
+                    Some(types.clone())
                 } else {
                     None
                 };
-                let unit = targets.entry(alias).or_default();
+                let unit = targets.entry(alias.clone()).or_default();
                 unit.push(super::native::AliasTarget {
-                    file: defining,
+                    file,
                     host,
-                    guard,
+                    guard: sited.guard.clone(),
                     allowed,
                 });
             }
@@ -2456,12 +2428,16 @@ fn unit_imports(
                 host, alias, types, ..
             } => {
                 let Some(alias) = alias else { continue };
-                let allowed = if types.is_empty() { None } else { Some(types) };
-                let unit = targets.entry(alias).or_default();
+                let allowed = if types.is_empty() {
+                    None
+                } else {
+                    Some(types.clone())
+                };
+                let unit = targets.entry(alias.clone()).or_default();
                 unit.push(super::native::AliasTarget {
                     file: None,
-                    host: Some(host),
-                    guard,
+                    host: Some(host.clone()),
+                    guard: sited.guard.clone(),
                     allowed,
                 });
             }
@@ -2996,15 +2972,13 @@ fn collect_body_scopes_lowered(
 /// truncation (their runtime frame isolates to the unit top
 /// level, never the enclosing function locals), so called nested
 /// bodies observe the same pre-call imports as their caller.
-/// Truncation reuses [`unit_imports`] on the step prefix, so the
+/// Truncation filters the compiled directives by `step_idx`, so the
 /// gated view cannot drift from the full table's rule.
-#[allow(clippy::too_many_arguments)]
 fn patch_body_scopes_earliest_calls(
     entry: &[Step],
-    entry_dir: &GuardedPath,
     files: &[super::import::ClosureFile],
+    directives: &HashMap<super::closure::UnitId, Vec<super::closure::SitedDirective>>,
     all_funcs: &HashMap<String, FuncInfo>,
-    entry_parent: Option<&GuardedPath>,
     table: &oxdock_parser::ModuleTable,
     body_scopes: &mut BodyScopes,
 ) {
@@ -3030,7 +3004,12 @@ fn patch_body_scopes_earliest_calls(
         out
     }
     let entry_earliest = unit_earliest_calls(entry, all_funcs, super::import::ENTRY_UNIT);
-    for file in files {
+    let entry_directives = directives
+        .get(&super::closure::UnitId::ENTRY)
+        .map_or(&[][..], Vec::as_slice);
+    for (idx, file) in files.iter().enumerate() {
+        let unit = super::closure::UnitId((idx as u32).saturating_add(1));
+        let unit_directives = directives.get(&unit).map_or(&[][..], Vec::as_slice);
         let earliest = unit_earliest_calls(&file.steps, all_funcs, &file.key);
         // Nested / block-local defs inherit the caller's earliest
         // truncation (same top-level prefix). Uncalled stay full
@@ -3041,13 +3020,7 @@ fn patch_body_scopes_earliest_calls(
             }
             let at = earliest[&key];
             let mut truncated: super::native::AliasTargets = HashMap::new();
-            unit_imports(
-                &file.steps[..at.min(file.steps.len())],
-                files,
-                ImporterCtx::file(&file.dir),
-                &mut truncated,
-                table,
-            );
+            unit_imports_from_directives(unit_directives, table, &mut truncated, Some(at));
             body_scopes.insert(key.in_unit(file.key.clone()), truncated);
         }
     }
@@ -3059,13 +3032,7 @@ fn patch_body_scopes_earliest_calls(
         // Top-level already patched above; re-inserting is idempotent.
         let at = entry_earliest[&key];
         let mut truncated: super::native::AliasTargets = HashMap::new();
-        unit_imports(
-            &entry[..at.min(entry.len())],
-            files,
-            ImporterCtx::entry(entry_dir, entry_parent),
-            &mut truncated,
-            table,
-        );
+        unit_imports_from_directives(entry_directives, table, &mut truncated, Some(at));
         body_scopes.insert(
             key.in_unit(super::import::ENTRY_UNIT.to_string()),
             truncated,
@@ -8039,6 +8006,90 @@ mod tests {
             checker
                 .check_exact(&void_handle(), &TypeTag::Handle, "ctx")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn unit_imports_from_directives_reads_compiled_defining() {
+        // Single consumer of the compiled graph: targets ride the
+        // compiled `defining` keys, never re-resolve; non-unit-top
+        // sites never seed; truncation filters by `step_idx`.
+        use super::super::closure::{ImportDirective, ImportSiteId, SitedDirective, UnitId};
+        let table = oxdock_parser::ModuleTable::default();
+        let directives = vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                defining: Some("lib.oxfile".to_string()),
+                directive: ImportDirective::FileFull {
+                    path: "lib.oxfile".to_string(),
+                    alias: "L".to_string(),
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 1,
+                is_unit_top: false,
+                guard: None,
+                defining: Some("lib.oxfile".to_string()),
+                directive: ImportDirective::FileFull {
+                    path: "lib.oxfile".to_string(),
+                    alias: "NEST".to_string(),
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(2),
+                step_idx: 2,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::FileFull {
+                    path: "missing.oxfile".to_string(),
+                    alias: "M".to_string(),
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+        ];
+        let mut targets = HashMap::new();
+        unit_imports_from_directives(&directives, &table, &mut targets, None);
+        assert_eq!(
+            targets["L"][0].file.as_deref(),
+            Some("lib.oxfile"),
+            "compiled defining serves the target"
+        );
+        assert!(
+            targets["L"][0].host.is_none(),
+            "resolved file leaves no host fallback"
+        );
+        assert!(
+            !targets.contains_key("NEST"),
+            "non-unit-top sites never seed the table"
+        );
+        assert_eq!(
+            targets["M"][0].file, None,
+            "unresolvable defining falls back, never resolves"
+        );
+        assert_eq!(
+            targets["M"][0].host.as_deref(),
+            Some("missing.oxfile"),
+            "missing file falls back to host"
+        );
+        let mut cut = HashMap::new();
+        unit_imports_from_directives(&directives, &table, &mut cut, Some(2));
+        assert!(
+            cut.contains_key("L"),
+            "pre-call import stays in the truncated overlay"
+        );
+        assert!(
+            !cut.contains_key("M"),
+            "post-call import stays out of the truncated overlay"
         );
     }
 }

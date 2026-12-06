@@ -9802,10 +9802,15 @@ fn func_body_block_local_bare_harvest_stays_invisible() {
         IMPORT [TYPE T FROM "b.oxfile"]
     "#});
     let mut state = create_exec_state(fs);
-    let files = super::import::expand_import_closure(&mut state, &steps).expect("expansion walks");
-    let err = super::static_check::validate_script_closure(&steps, &files, &mut state)
-        .err()
-        .expect("block-local harvest must not satisfy pre-call order");
+    let built = super::closure::ClosureBuilder::build(&mut state, &steps).expect("closure builds");
+    let err = super::static_check::validate_script_closure(
+        &steps,
+        &built.files,
+        &built.directives,
+        &mut state,
+    )
+    .err()
+    .expect("block-local harvest must not satisfy pre-call order");
     assert!(
         format!("{err:#}").contains("unknown type `T`"),
         "pre-call order must hide the later harvest, got: {err:#}"
@@ -9886,9 +9891,14 @@ fn pre_call_harvest_after_dead_block_stays_visible() {
         LET $got: STRING = F()
     "#});
     let mut state = create_exec_state(fs);
-    let files = super::import::expand_import_closure(&mut state, &steps).expect("expansion walks");
-    super::static_check::validate_script_closure(&steps, &files, &mut state)
-        .expect("pre-call harvest stays visible past the dead block");
+    let built = super::closure::ClosureBuilder::build(&mut state, &steps).expect("closure builds");
+    super::static_check::validate_script_closure(
+        &steps,
+        &built.files,
+        &built.directives,
+        &mut state,
+    )
+    .expect("pre-call harvest stays visible past the dead block");
 }
 
 #[test]
@@ -11906,9 +11916,14 @@ fn block_nested_import_does_not_seed_unit_table() {
         "marker-scoped import must stay out of the unit table"
     );
     let mut vstate = create_exec_state(fs);
-    let targets = super::static_check::validate_script_closure(&steps, &graph.files, &mut vstate)
-        .expect("closure validates")
-        .targets_all;
+    let targets = super::static_check::validate_script_closure(
+        &steps,
+        &graph.files,
+        &graph.directives,
+        &mut vstate,
+    )
+    .expect("closure validates")
+    .targets_all;
     let entry_targets = targets
         .get(super::import::ENTRY_UNIT)
         .expect("entry targets");
@@ -13409,10 +13424,14 @@ fn workflow_inline_scripts_pass_static_gate() {
                 super::typing::collect_type_aliases(&steps, &state.type_env).expect("aliases");
             state.set_raw_aliases_for_unit(super::import::ENTRY_UNIT, aliases);
             state.validate_function_type_tags().expect("tags");
-            let closure =
-                super::import::expand_import_closure(&mut state, &steps).expect("closure");
-            super::static_check::validate_script_closure(&steps, &closure, &mut state)
-                .unwrap_or_else(|err| panic!("{label} static gate: {err:#}"));
+            let built = super::closure::ClosureBuilder::build(&mut state, &steps).expect("closure");
+            super::static_check::validate_script_closure(
+                &steps,
+                &built.files,
+                &built.directives,
+                &mut state,
+            )
+            .unwrap_or_else(|err| panic!("{label} static gate: {err:#}"));
         }
     }
 }

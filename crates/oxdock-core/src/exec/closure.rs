@@ -1087,14 +1087,21 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
     steps: &[Step],
 ) -> DiagnosticResult<ClosureGraph> {
     let built = ClosureBuilder::build(state, steps)?;
-    let files = built.files;
-    let resolved = super::static_check::validate_script_closure(steps, &files, state)?;
+    let resolved = super::static_check::validate_script_closure(
+        steps,
+        &built.files,
+        &built.directives,
+        state,
+    )?;
+    let BuiltClosure {
+        files,
+        blocks,
+        directives,
+    } = built;
     let mut exports = Vec::new();
     for file in &files {
         exports.extend(file.exports.types.iter().cloned());
     }
-    let blocks = built.blocks;
-    let directives = built.directives;
     let host_mods = assign_host_mods(&directives);
     /// Single owner for `UnitId` retention keys: entry maps to the
     /// entry sentinel, file units map to their file key. Fails closed
