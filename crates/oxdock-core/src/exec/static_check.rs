@@ -4134,7 +4134,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// Define one collected function under explicit keys: resolve the
     /// param tags now (the same error execution reports), store the
     /// body for return inference, and collect nested definitions.
-    /// `FuncInfo` construction is shared with [`Self::collect_home`]:
+    /// `FuncInfo` construction is shared with [`Self::index_home_leaf`]:
     /// one owner for resolved params, declared returns, and owner
     /// tagging, so home entries check exactly like collected ones.
     #[allow(clippy::too_many_arguments)]
