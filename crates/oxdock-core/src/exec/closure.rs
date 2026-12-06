@@ -630,33 +630,16 @@ fn collect_imports(
                         .guard
                         .as_ref()
                         .is_none_or(oxdock_parser::guard_satisfiable);
-                // Function bodies and structured arms (`IF` / `FOR` /
-                // `WHILE` / `SWITCH` / ...) hold live imports too: they
-                // execute when the body runs, so the closure tracks
-                // them as non-unit-top sites. A throwaway counter keeps
-                // the unit-top leaf sequence aligned with the call
-                // graph; non-unit-top sites never compare step
-                // indices (visibility filters them out).
-                if let StepKind::FuncDef { body, .. } = &step.kind {
+                // Structured interiors (`IF` arms, loops, `FUNC`
+                // bodies) hold live imports too: they execute when
+                // the body runs, so the closure tracks them as
+                // non-unit-top sites. A throwaway counter keeps the
+                // unit-top leaf sequence aligned with the call graph;
+                // non-unit-top sites never compare step indices.
+                for nested_lowered in lowered_children(&step.kind) {
                     let mut nested = 0usize;
                     collect_imports(
-                        &lower_blocks(body),
-                        table,
-                        probe_file,
-                        &mut nested,
-                        true,
-                        live_here,
-                        out,
-                    );
-                    continue;
-                }
-                for child_body in super::import::child_bodies(&step.kind) {
-                    if child_body.is_empty() {
-                        continue;
-                    }
-                    let mut nested = 0usize;
-                    collect_imports(
-                        &lower_blocks(child_body),
+                        &nested_lowered,
                         table,
                         probe_file,
                         &mut nested,
@@ -797,6 +780,18 @@ pub fn lower_blocks(steps: &[Step]) -> Vec<LoweredStep> {
         }
     }
     stack.pop().unwrap_or_default()
+}
+
+/// Folded nested bodies of one leaf: every structured interior
+/// (`IF` arms, loops, `FUNC`) folds markers through `lower_blocks`
+/// here, so collection, body scopes, and dry-run share one lowering.
+/// Lazy with the empty-slice skip, so empty arms never allocate and
+/// sibling arms past a failing `?` never lower.
+pub(crate) fn lowered_children(kind: &StepKind) -> impl Iterator<Item = Vec<LoweredStep>> + '_ {
+    super::import::child_bodies(kind)
+        .into_iter()
+        .filter(|body| !body.is_empty())
+        .map(lower_blocks)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1673,11 +1668,8 @@ impl DryRunWalker<'_> {
                         self.walk_top_imports(target.unit)?;
                     }
                 }
-                for child in super::import::child_bodies(&step.kind) {
-                    if child.is_empty() {
-                        continue;
-                    }
-                    for nested in &lower_blocks(child) {
+                for lowered in lowered_children(&step.kind) {
+                    for nested in &lowered {
                         self.walk_node(unit, label, nested)?;
                     }
                 }
@@ -2870,6 +2862,77 @@ mod tests {
                 ("entry", 3),
             ]
         );
+    }
+
+    #[test]
+    fn dry_run_listing_descends_into_structured_interiors() {
+        use oxdock_diagnostics::Span;
+        use oxdock_fs::GuardedPath;
+        // Imports nested in a leaf body list through the shared
+        // interior lowering, so collection and preview agree.
+        fn file(key: &str) -> super::super::import::ClosureFile {
+            super::super::import::ClosureFile {
+                key: key.to_string(),
+                path: key.to_string(),
+                dir: GuardedPath::new_root_from_str(".").expect("root"),
+                steps: std::sync::Arc::from(Vec::<Step>::new()),
+                exports: oxdock_parser::Exports {
+                    funcs: Vec::new(),
+                    types: Vec::new(),
+                    consts: Vec::new(),
+                },
+                sites: Vec::new(),
+            }
+        }
+        let mut inner = leaf_step(
+            StepKind::ImportFile {
+                path: "lib.oxfile".to_string(),
+                alias: "L".to_string(),
+            },
+            0,
+            0,
+        );
+        inner.line = 2;
+        let mut outer = leaf_step(StepKind::Isolated { body: vec![inner] }, 0, 0);
+        outer.line = 1;
+        let mut target = leaf_step(StepKind::Break, 0, 0);
+        target.line = 10;
+        let mut blocks = HashMap::new();
+        blocks.insert(UnitId::ENTRY, vec![LoweredStep::Leaf(Box::new(outer))]);
+        blocks.insert(UnitId(1), vec![LoweredStep::Leaf(Box::new(target))]);
+        let mut directives = HashMap::new();
+        directives.insert(
+            UnitId::ENTRY,
+            vec![SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: false,
+                guard: None,
+                directive: ImportDirective::FileFull {
+                    path: "lib.oxfile".to_string(),
+                    alias: "L".to_string(),
+                    span: Span::default(),
+                },
+                defining: Some("lib.oxfile".to_string()),
+            }],
+        );
+        let graph = ClosureGraph {
+            files: vec![file("lib.oxfile")],
+            blocks,
+            directives,
+            ..Default::default()
+        };
+        let listing = dry_run_listing(&DryRunInput {
+            graph: &graph,
+            entry_label: "entry",
+        })
+        .expect("listing walks");
+        let got: Vec<(&str, usize)> = listing
+            .iter()
+            .map(|item| (item.file.as_str(), item.step.line))
+            .collect();
+        assert_eq!(got, vec![("entry", 1), ("entry", 2), ("lib.oxfile", 10)]);
     }
 
     #[test]

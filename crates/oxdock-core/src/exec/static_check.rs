@@ -2814,8 +2814,9 @@ fn collect_body_scopes(
 
 /// Lowered walk behind [`collect_body_scopes`]: block recursion plus
 /// per-leaf definition collection. `FUNC` bodies and structured arms
-/// lower through the entry above so marker folding never drifts
-/// between levels. Dead leaves and dead blocks contribute nothing.
+/// lower through the shared [`super::closure::lowered_children`]
+/// owner, so marker folding never drifts between levels. Dead leaves
+/// and dead blocks contribute nothing.
 fn collect_body_scopes_lowered(
     lowered: &[super::closure::LoweredStep],
     module_key: &str,
@@ -2837,7 +2838,7 @@ fn collect_body_scopes_lowered(
                 if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
                     continue;
                 }
-                if let StepKind::FuncDef { name, body, .. } = &step.kind {
+                if let StepKind::FuncDef { name, .. } = &step.kind {
                     out.insert(
                         UnitFuncSite::new(
                             module_key.to_string(),
@@ -2847,14 +2848,12 @@ fn collect_body_scopes_lowered(
                         ),
                         unit_top.clone(),
                     );
-                    // Nested definitions isolate to the unit top-level too:
-                    // at runtime the nested body runs under its own fresh
-                    // frame, never the enclosing function's frame.
-                    collect_body_scopes(body, module_key, unit_top, out);
-                } else {
-                    for nested in super::import::child_bodies(&step.kind) {
-                        collect_body_scopes(nested, module_key, unit_top, out);
-                    }
+                }
+                // Nested definitions isolate to the unit top-level too:
+                // at runtime the nested body runs under its own fresh
+                // frame, never the enclosing function's frame.
+                for nested_lowered in super::closure::lowered_children(&step.kind) {
+                    collect_body_scopes_lowered(&nested_lowered, module_key, unit_top, out);
                 }
             }
         }

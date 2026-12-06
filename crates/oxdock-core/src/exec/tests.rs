@@ -11647,6 +11647,38 @@ fn nested_funcdef_does_not_inherit_enclosing_alias() {
 }
 
 #[test]
+fn nested_funcdef_own_import_resolves_in_own_frame() {
+    // Imports nested in a func body land in that body's frame:
+    // `INNER` declares its own alias, so the static overlay
+    // resolves it even though the enclosing scope never imports.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxdock",
+        indoc! {r#"
+                FUNC FOO(): STRING {
+                 RETURN "a"
+                }
+                EXPORT FOO
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        FUNC OUTER(): STRING {
+         FUNC INNER(): STRING {
+          IMPORT ["a.oxdock" AS LIB]
+          RETURN LIB::FOO()
+         }
+         RETURN INNER()
+        }
+        LET $v: STRING = OUTER()
+    "#});
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    super::validate_closure_for_run(&mut state, &steps)
+        .expect("nested body must see its own import");
+}
+
+#[test]
 fn same_step_let_not_visible_inside_called_func() {
     // `LET $v = F()` binds `$v` after `F` returns, so `F` reading `$v`
     // fails statically even though the declaration shares the call's
