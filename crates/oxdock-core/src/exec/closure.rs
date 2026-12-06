@@ -517,6 +517,18 @@ pub struct SitedDirective {
     pub defining: Option<String>,
 }
 
+/// One lowered import site with explicit liveness: dead-guarded
+/// sites record with `live: false` instead of being pruned during
+/// collection, so live consumers filter and conservative consumers
+/// read every site from one recording.
+pub(crate) struct CollectedSite {
+    pub directive: ImportDirective,
+    pub step_idx: usize,
+    pub is_unit_top: bool,
+    pub guard: Option<GuardExpr>,
+    pub live: bool,
+}
+
 pub fn lower_imports(
     lowered: &[LoweredStep],
     table: &ModuleTable,
@@ -527,6 +539,61 @@ pub fn lower_imports(
     bool,
     Option<oxdock_parser::GuardExpr>,
 )> {
+    let mut out = Vec::new();
+    for site in collect_sites(lowered, table, &mut probe_file) {
+        if site.live {
+            out.push((site.directive, site.step_idx, site.is_unit_top, site.guard));
+        }
+    }
+    out
+}
+
+/// Conservative import enumeration for validation: every `IMPORT`
+/// site in walk order, including dead-guard and nested-body sites
+/// that never execute. Validation is conservative like expansion,
+/// so a broken harvest fails even where it cannot run. Single owner
+/// with `lower_imports`: the leaf classification runs through
+/// `ImportDirective::lower` once; only the dead-guard filter differs.
+pub fn lower_imports_conservative(
+    lowered: &[LoweredStep],
+    table: &ModuleTable,
+    mut probe_file: impl FnMut(&str) -> bool,
+) -> Vec<(
+    ImportDirective,
+    usize,
+    bool,
+    Option<oxdock_parser::GuardExpr>,
+)> {
+    collect_sites(lowered, table, &mut probe_file)
+        .into_iter()
+        .map(|site| (site.directive, site.step_idx, site.is_unit_top, site.guard))
+        .collect()
+}
+
+pub(crate) fn lowered_leaf_count(nodes: &[LoweredStep]) -> usize {
+    nodes
+        .iter()
+        .map(|node| match node {
+            LoweredStep::Leaf(_) => 1,
+            LoweredStep::Block { body, .. } => lowered_leaf_count(body),
+        })
+        .sum()
+}
+
+/// Single recording owner behind `lower_imports` and
+/// `lower_imports_conservative`: every `IMPORT` site in walk order
+/// with its liveness, never pruned. Dead blocks are entered and
+/// their leaves record with `live: false`, so later `step_idx`
+/// values stay aligned with the raw indices
+/// `unit_earliest_calls` compares against. `lower_blocks` never
+/// emits guarded blocks today, so dead-block nesting fires only
+/// for synthetic trees (pinned below); without recording them a
+/// future guarded emission would skew every later index fail-open.
+pub(crate) fn collect_sites(
+    lowered: &[LoweredStep],
+    table: &ModuleTable,
+    mut probe_file: impl FnMut(&str) -> bool,
+) -> Vec<CollectedSite> {
     let mut out = Vec::new();
     let mut idx = 0usize;
     collect_imports(
@@ -541,92 +608,30 @@ pub fn lower_imports(
     out
 }
 
-/// Conservative import enumeration for validation: every `IMPORT`
-/// site in walk order, including dead-guard and nested-body sites
-/// that never execute. Validation is conservative like expansion,
-/// so a broken harvest fails even where it cannot run. Single owner
-/// with `lower_imports`: the leaf classification runs through
-/// `ImportDirective::lower` once; only the dead-guard prune differs.
-pub fn lower_imports_conservative(
-    lowered: &[LoweredStep],
-    table: &ModuleTable,
-    mut probe_file: impl FnMut(&str) -> bool,
-) -> Vec<(
-    ImportDirective,
-    usize,
-    bool,
-    Option<oxdock_parser::GuardExpr>,
-)> {
-    let mut out = Vec::new();
-    let mut idx = 0usize;
-    collect_imports(
-        lowered,
-        table,
-        &mut probe_file,
-        &mut idx,
-        false,
-        false,
-        &mut out,
-    );
-    out
-}
-
-pub(crate) fn lowered_leaf_count(nodes: &[LoweredStep]) -> usize {
-    nodes
-        .iter()
-        .map(|node| match node {
-            LoweredStep::Leaf(_) => 1,
-            LoweredStep::Block { body, .. } => lowered_leaf_count(body),
-        })
-        .sum()
-}
-
 fn collect_imports(
     lowered: &[LoweredStep],
     table: &ModuleTable,
     probe_file: &mut impl FnMut(&str) -> bool,
     idx: &mut usize,
     in_block: bool,
-    prune_dead: bool,
-    out: &mut Vec<(
-        ImportDirective,
-        usize,
-        bool,
-        Option<oxdock_parser::GuardExpr>,
-    )>,
+    live_above: bool,
+    out: &mut Vec<CollectedSite>,
 ) {
     for node in lowered {
         match node {
             LoweredStep::Block { body, guard, .. } => {
-                if prune_dead
-                    && guard
-                        .as_ref()
-                        .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
-                {
-                    // Dead blocks never execute, but their leaves still
-                    // occupy flat `steps` positions: advance past them so
-                    // later `step_idx` values stay aligned with the raw
-                    // indices `unit_earliest_calls` compares against.
-                    // `lower_blocks` never emits guarded blocks today, so
-                    // this fires only for synthetic trees (pinned below);
-                    // without it a future guarded emission would skew
-                    // every later index fail-open.
-                    *idx += lowered_leaf_count(body);
-                    continue;
-                }
-                collect_imports(body, table, probe_file, idx, true, prune_dead, out);
+                let live_below =
+                    live_above && guard.as_ref().is_none_or(oxdock_parser::guard_satisfiable);
+                collect_imports(body, table, probe_file, idx, true, live_below, out);
             }
             LoweredStep::Leaf(step) => {
                 let at = *idx;
                 *idx += 1;
-                if prune_dead
+                let live_here = live_above
                     && step
                         .guard
                         .as_ref()
-                        .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
-                {
-                    continue;
-                }
+                        .is_none_or(oxdock_parser::guard_satisfiable);
                 // Function bodies and structured arms (`IF` / `FOR` /
                 // `WHILE` / `SWITCH` / ...) hold live imports too: they
                 // execute when the body runs, so the closure tracks
@@ -642,7 +647,7 @@ fn collect_imports(
                         probe_file,
                         &mut nested,
                         true,
-                        prune_dead,
+                        live_here,
                         out,
                     );
                     continue;
@@ -658,7 +663,7 @@ fn collect_imports(
                         probe_file,
                         &mut nested,
                         true,
-                        prune_dead,
+                        live_here,
                         out,
                     );
                 }
@@ -675,7 +680,13 @@ fn collect_imports(
                 if let Some(directive) =
                     ImportDirective::lower(&step.kind, step.span(), file_exists, modules_contains)
                 {
-                    out.push((directive, at, !in_block, step.guard.clone()));
+                    out.push(CollectedSite {
+                        directive,
+                        step_idx: at,
+                        is_unit_top: !in_block,
+                        guard: step.guard.clone(),
+                        live: live_here,
+                    });
                 }
             }
         }
@@ -691,6 +702,8 @@ pub(crate) fn with_sites(
         Option<oxdock_parser::GuardExpr>,
     )>,
 ) -> Vec<SitedDirective> {
+    // Every input comes from the live-filtered `lower_imports` walk,
+    // so every emitted site is live by construction.
     directives
         .into_iter()
         .enumerate()
@@ -809,87 +822,279 @@ impl ClosureGraph {
     }
 }
 
+/// What `ClosureBuilder::build` returns: the transitive file closure
+/// plus the folded blocks and live-filtered, defining-resolved
+/// directives every downstream table reads.
+pub(crate) struct BuiltClosure {
+    pub files: Vec<super::import::ClosureFile>,
+    pub blocks: HashMap<UnitId, Vec<LoweredStep>>,
+    pub directives: HashMap<UnitId, Vec<SitedDirective>>,
+}
+
+/// How deep one loaded unit walks for further imports: full units
+/// recurse into nested bodies, harvest-loaded units stay top-level.
+/// Single owner for load reachability now that the expansion walk
+/// lives in the builder.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadMode {
+    Full,
+    TopOnly,
+}
+
+/// Single owner for closure construction: unit loading, block
+/// folding, directive lowering, host-harvest validation, and
+/// defining resolution in one build. The load walk keeps the old
+/// expansion traversal and probe discipline; then every loaded unit
+/// lowers once through `collect_sites`, so live consumers filter
+/// and conservative consumers read the same recording.
+pub(crate) struct ClosureBuilder<'a, P: oxdock_process::ProcessManager> {
+    state: &'a mut super::state::ExecState<P>,
+    table: ModuleTable,
+    base: oxdock_fs::GuardedPath,
+    stack: Vec<oxdock_fs::GuardedPath>,
+    files: Vec<super::import::ClosureFile>,
+    blocks: HashMap<UnitId, Vec<LoweredStep>>,
+    collected: HashMap<UnitId, Vec<CollectedSite>>,
+}
+
+impl<'a, P: oxdock_process::ProcessManager> ClosureBuilder<'a, P> {
+    pub(crate) fn build(
+        state: &'a mut super::state::ExecState<P>,
+        steps: &[Step],
+    ) -> DiagnosticResult<BuiltClosure> {
+        let table = state.module_table.clone();
+        let base = super::import::import_base(state);
+        let mut builder = ClosureBuilder {
+            state,
+            table,
+            base: base.clone(),
+            stack: Vec::new(),
+            files: Vec::new(),
+            blocks: HashMap::new(),
+            collected: HashMap::new(),
+        };
+        builder.load_unit(steps, &base, LoadMode::Full)?;
+        builder.lower_all(steps);
+        check_host_harvests(&builder.collected, &builder.state.type_env)?;
+        Ok(builder.finish())
+    }
+
+    fn load_unit(
+        &mut self,
+        steps: &[Step],
+        dir: &oxdock_fs::GuardedPath,
+        mode: LoadMode,
+    ) -> DiagnosticResult<()> {
+        for step in steps {
+            // Same shape owner and probe discipline as the old
+            // expansion walk: `Full` needs no probe, harvests probe
+            // the live import stack, and every shape classifies
+            // through the single `ImportDirective::lower` owner.
+            if let Some(parts) = step.kind.import_parts() {
+                let (file_exists, modules_contains) = match parts.kind {
+                    StepImportKind::Full => (false, false),
+                    StepImportKind::Harvest => (
+                        super::import::top_level_file_exists(
+                            &*self.state,
+                            dir,
+                            &self.stack,
+                            parts.path,
+                        ),
+                        self.table.modules.contains_key(parts.path),
+                    ),
+                };
+                match ImportDirective::lower(&step.kind, step.span(), file_exists, modules_contains)
+                {
+                    Some(ImportDirective::FileFull { path, alias, .. }) => {
+                        let target =
+                            super::import::expand_load(&mut *self.state, dir, &self.stack, &path)?;
+                        super::import::record_site(
+                            &mut self.files,
+                            &target,
+                            path,
+                            super::import::ClosureSite {
+                                alias: Some(alias),
+                                func_names: None,
+                                type_names: None,
+                            },
+                        );
+                        let body = std::sync::Arc::clone(&target.body);
+                        let nested = target.nested.clone();
+                        self.stack.push(target.resolved);
+                        self.load_unit(&body, &nested, LoadMode::Full)?;
+                        self.stack.pop();
+                    }
+                    Some(ImportDirective::HostModule { .. }) => {}
+                    Some(ImportDirective::HostTypes { host, types, .. }) => {
+                        check_host_harvest_types(&self.state.type_env, &host, &types)?;
+                    }
+                    Some(ImportDirective::FileHarvest {
+                        path,
+                        alias,
+                        funcs,
+                        types,
+                        ..
+                    }) => {
+                        let target =
+                            super::import::expand_load(&mut *self.state, dir, &self.stack, &path)?;
+                        super::import::record_site(
+                            &mut self.files,
+                            &target,
+                            path,
+                            super::import::ClosureSite {
+                                alias,
+                                func_names: Some(funcs),
+                                type_names: Some(types),
+                            },
+                        );
+                        let body = std::sync::Arc::clone(&target.body);
+                        let nested = target.nested.clone();
+                        self.stack.push(target.resolved);
+                        self.load_unit(&body, &nested, LoadMode::TopOnly)?;
+                        self.stack.pop();
+                    }
+                    None => {}
+                }
+            }
+            if mode == LoadMode::Full {
+                for body in super::import::child_bodies(&step.kind) {
+                    self.load_unit(body, dir, LoadMode::Full)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_all(&mut self, steps: &[Step]) {
+        let state = &*self.state;
+        let table = &self.table;
+        let base = &self.base;
+        let entry = lower_blocks(steps);
+        let entry_collected = collect_sites(&entry, table, |path| {
+            super::import::top_level_file_exists(state, base, &[], path)
+        });
+        self.blocks.insert(UnitId::ENTRY, entry);
+        self.collected.insert(UnitId::ENTRY, entry_collected);
+        for (idx, file) in self.files.iter().enumerate() {
+            let unit = UnitId((idx as u32).saturating_add(1));
+            let dir = &file.dir;
+            let lowered = lower_blocks(&file.steps);
+            let collected = collect_sites(&lowered, table, |path| {
+                super::import::top_level_file_exists(state, dir, std::slice::from_ref(dir), path)
+            });
+            self.blocks.insert(unit, lowered);
+            self.collected.insert(unit, collected);
+        }
+    }
+
+    /// Compile-once file-key resolution for alias projection: every
+    /// live `FileFull` / `FileHarvest` site records its defining file
+    /// key now, so runtime never re-resolves paths. Host directives
+    /// and unresolvable paths keep `None` (host fallback at read
+    /// time). Dead sites resolve nothing: the live filter drops them
+    /// first, so numbering stays dense like the old pruned walk.
+    fn finish(mut self) -> BuiltClosure {
+        let entry_parent = self
+            .state
+            .entry_file
+            .as_ref()
+            .and_then(|entry| entry.parent());
+        let mut directives: HashMap<UnitId, Vec<SitedDirective>> = HashMap::new();
+        let mut units: Vec<UnitId> = self.collected.keys().copied().collect();
+        units.sort_by_key(|unit| unit.0);
+        for unit in units {
+            let (dir, is_entry): (&oxdock_fs::GuardedPath, bool) = if unit == UnitId::ENTRY {
+                (&self.base, true)
+            } else {
+                match self.files.get(unit.0 as usize - 1) {
+                    Some(file) => (&file.dir, false),
+                    None => continue,
+                }
+            };
+            let live: Vec<(
+                ImportDirective,
+                usize,
+                bool,
+                Option<oxdock_parser::GuardExpr>,
+            )> = self
+                .collected
+                .remove(&unit)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|site| site.live)
+                .map(|site| (site.directive, site.step_idx, site.is_unit_top, site.guard))
+                .collect();
+            let mut sited = with_sites(unit, live);
+            for directive in sited.iter_mut() {
+                let Some(file) = directive.directive.as_file() else {
+                    continue;
+                };
+                directive.defining = super::import::resolve_static_top_level(
+                    entry_parent.as_ref(),
+                    dir,
+                    &self.files,
+                    file.path,
+                    is_entry,
+                );
+            }
+            directives.insert(unit, sited);
+        }
+        BuiltClosure {
+            files: self.files,
+            blocks: self.blocks,
+            directives,
+        }
+    }
+}
+
+/// Single check for one host harvest: the named types must all be
+/// owned by the host module. Single owner behind the inline load
+/// check and the post-lowering sweep, so both fail with one key.
+fn check_host_harvest_types(
+    type_env: &super::state::TypeSnapshot,
+    host: &str,
+    types: &[String],
+) -> DiagnosticResult<()> {
+    if let Some(missing) = type_env.missing_host_harvest(host, types) {
+        return Err(import_diag::import_unknown_type(host, &missing, None));
+    }
+    Ok(())
+}
+
+/// Single owner for build-time host-harvest validation: every
+/// `HostTypes` site names types its host module must own. Dead and
+/// nested sites check too, like the old expansion walk, so the later
+/// conservative validation can only agree.
+fn check_host_harvests(
+    collected: &HashMap<UnitId, Vec<CollectedSite>>,
+    type_env: &super::state::TypeSnapshot,
+) -> DiagnosticResult<()> {
+    let mut units: Vec<UnitId> = collected.keys().copied().collect();
+    units.sort_by_key(|unit| unit.0);
+    for unit in units {
+        for site in &collected[&unit] {
+            let ImportDirective::HostTypes { host, types, .. } = &site.directive else {
+                continue;
+            };
+            check_host_harvest_types(type_env, host, types)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
     state: &mut super::state::ExecState<P>,
     steps: &[Step],
 ) -> DiagnosticResult<ClosureGraph> {
-    let files = super::import::expand_import_closure(state, steps)?;
+    let built = ClosureBuilder::build(state, steps)?;
+    let files = built.files;
     let resolved = super::static_check::validate_script_closure(steps, &files, state)?;
     let mut exports = Vec::new();
     for file in &files {
         exports.extend(file.exports.types.iter().cloned());
     }
-    let table = state.module_table.clone();
-    let base = super::import::import_base(state);
-    let mut blocks = HashMap::new();
-    blocks.insert(UnitId::ENTRY, lower_blocks(steps));
-    for (idx, file) in files.iter().enumerate() {
-        blocks.insert(
-            UnitId((idx as u32).saturating_add(1)),
-            lower_blocks(&file.steps),
-        );
-    }
-    let mut directives: HashMap<UnitId, Vec<SitedDirective>> = HashMap::new();
-    directives.insert(
-        UnitId::ENTRY,
-        with_sites(
-            UnitId::ENTRY,
-            lower_imports(&blocks[&UnitId::ENTRY], &table, |path| {
-                super::import::top_level_file_exists(state, &base, &[], path)
-            }),
-        ),
-    );
-    for (idx, file) in files.iter().enumerate() {
-        let unit = UnitId((idx as u32).saturating_add(1));
-        let dir = file.dir.clone();
-        directives.insert(
-            unit,
-            with_sites(
-                unit,
-                lower_imports(&blocks[&unit], &table, |path| {
-                    super::import::top_level_file_exists(
-                        state,
-                        &dir,
-                        std::slice::from_ref(&dir),
-                        path,
-                    )
-                }),
-            ),
-        );
-    }
-    // Compile-once file-key resolution for alias projection: every
-    // `FileFull` / `FileHarvest` site records its defining file key
-    // now, so runtime never re-resolves paths. Host directives and
-    // unresolvable paths keep `None` (host fallback at read time).
-    {
-        let entry_parent = state.entry_file.as_ref().and_then(|entry| entry.parent());
-        let mut units: Vec<UnitId> = directives.keys().copied().collect();
-        units.sort_by_key(|unit| unit.0);
-        for unit in units {
-            let (dir, is_entry) = if unit == UnitId::ENTRY {
-                (base.clone(), true)
-            } else {
-                match files.get(unit.0 as usize - 1) {
-                    Some(file) => (file.dir.clone(), false),
-                    None => continue,
-                }
-            };
-            if let Some(list) = directives.get_mut(&unit) {
-                for sited in list.iter_mut() {
-                    let Some(file) = sited.directive.as_file() else {
-                        continue;
-                    };
-                    sited.defining = super::import::resolve_static_top_level(
-                        entry_parent.as_ref(),
-                        &dir,
-                        &files,
-                        file.path,
-                        is_entry,
-                    );
-                }
-            }
-        }
-    }
+    let blocks = built.blocks;
+    let directives = built.directives;
     let host_mods = assign_host_mods(&directives);
     /// Single owner for `UnitId` retention keys: entry maps to the
     /// entry sentinel, file units map to their file key. Fails closed
@@ -2025,6 +2230,171 @@ mod tests {
             "trailing import must keep its flat index, got: {}",
             out[0].1
         );
+    }
+
+    #[test]
+    fn collected_sites_mark_dead_guarded_harvest_not_live() {
+        // Single recording owner: dead-guarded sites record with
+        // `live: false` instead of being pruned, so the live filter
+        // reproduces the old pruned walk while conservative readers
+        // keep every site. Production paths: `lower_imports`
+        // (live-only) and `lower_imports_conservative` (all sites).
+        use oxdock_parser::{Guard, Ns};
+        let dead = GuardExpr::Predicate(Guard::Attr {
+            ns: Ns::Bool,
+            key: None,
+            val: Some("false".to_string()),
+        });
+        assert!(!oxdock_parser::guard_satisfiable(&dead));
+        let mut guarded = leaf_step(
+            StepKind::ImportFuncs {
+                path: "b.oxfile".to_string(),
+                alias: None,
+                func_names: Vec::new(),
+                type_names: vec!["T".to_string()],
+            },
+            0,
+            0,
+        );
+        guarded.guard = Some(dead.clone());
+        let lowered = vec![
+            LoweredStep::Leaf(Box::new(guarded)),
+            LoweredStep::Leaf(Box::new(leaf_step(
+                StepKind::ImportFile {
+                    path: "a.oxfile".to_string(),
+                    alias: "A".to_string(),
+                },
+                0,
+                0,
+            ))),
+        ];
+        let table = oxdock_parser::ModuleTable::default();
+        let all = collect_sites(&lowered, &table, |_| true);
+        assert_eq!(all.len(), 2);
+        assert!(!all[0].live, "dead-guarded harvest records as not live");
+        assert!(all[1].live, "unguarded import stays live");
+        assert_eq!(all[0].step_idx, 0);
+        assert_eq!(all[1].step_idx, 1);
+        let live_only = lower_imports(&lowered, &table, |_| true);
+        assert_eq!(live_only.len(), 1, "live filter reproduces the pruned walk");
+        assert_eq!(live_only[0].1, 1);
+        let conservative = lower_imports_conservative(&lowered, &table, |_| true);
+        assert_eq!(conservative.len(), 2);
+        // Dead-guarded block: entered with `live: false`, so the
+        // trailing flat import keeps its raw index.
+        let block_lowered = vec![
+            LoweredStep::Block {
+                body: vec![LoweredStep::Leaf(Box::new(leaf_step(
+                    StepKind::ImportFile {
+                        path: "dead.oxfile".to_string(),
+                        alias: "D".to_string(),
+                    },
+                    0,
+                    0,
+                )))],
+                guard: Some(dead.clone()),
+                line: 0,
+                col: 0,
+            },
+            LoweredStep::Leaf(Box::new(leaf_step(
+                StepKind::ImportFile {
+                    path: "live.oxfile".to_string(),
+                    alias: "L".to_string(),
+                },
+                0,
+                0,
+            ))),
+        ];
+        let block_all = collect_sites(&block_lowered, &table, |_| true);
+        assert_eq!(block_all.len(), 2);
+        assert!(!block_all[0].live, "dead-block import records as not live");
+        assert!(block_all[1].live, "post-block import stays live");
+        assert_eq!(block_all[1].step_idx, 1);
+        // Dead-guarded `FUNC`: the outer guard flows into the body,
+        // pinning the `live_here` threading.
+        let func_outer = Step {
+            guard: Some(dead.clone()),
+            kind: StepKind::FuncDef {
+                name: "F".to_string(),
+                params: Vec::new(),
+                return_type: "STRING".to_string(),
+                is_async: false,
+                body: vec![leaf_step(
+                    StepKind::ImportFile {
+                        path: "inner.oxfile".to_string(),
+                        alias: "I".to_string(),
+                    },
+                    0,
+                    0,
+                )],
+                docs: None,
+            },
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 0,
+            col: 0,
+        };
+        let func_all = collect_sites(&[LoweredStep::Leaf(Box::new(func_outer))], &table, |_| true);
+        assert_eq!(func_all.len(), 1);
+        assert!(
+            !func_all[0].live,
+            "dead-guarded func body records as not live"
+        );
+        // Dead-guarded `IF`: the outer guard flows into child bodies,
+        // pinning the `child_bodies` threading.
+        let if_outer = Step {
+            guard: Some(dead.clone()),
+            kind: StepKind::If {
+                cond: Box::new(oxdock_parser::Expr::Var {
+                    name: "$flag".to_string(),
+                }),
+                then_body: vec![leaf_step(
+                    StepKind::ImportFile {
+                        path: "branch.oxfile".to_string(),
+                        alias: "B".to_string(),
+                    },
+                    0,
+                    0,
+                )],
+                else_ifs: Vec::new(),
+                else_body: None,
+            },
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 0,
+            col: 0,
+        };
+        let if_all = collect_sites(&[LoweredStep::Leaf(Box::new(if_outer))], &table, |_| true);
+        assert_eq!(if_all.len(), 1);
+        assert!(!if_all[0].live, "dead-guarded branch records as not live");
+    }
+
+    #[test]
+    fn host_harvest_sweep_fails_closed_on_missing_type() {
+        // Single owner for build-time host validation: `ClosureBuilder`
+        // sweeps every collected `HostTypes` site, so a harvest naming
+        // a type its host module does not own fails the build with the
+        // same key the old expansion walk raised.
+        use super::super::diagnostics::KEY_DSL_IMPORT_UNKNOWN_TYPE;
+        use super::super::state::TypeSnapshot;
+        let site = CollectedSite {
+            directive: ImportDirective::HostTypes {
+                host: "STD".to_string(),
+                alias: None,
+                types: vec!["MISSING".to_string()],
+                span: oxdock_diagnostics::Span::default(),
+            },
+            step_idx: 0,
+            is_unit_top: true,
+            guard: None,
+            live: true,
+        };
+        let mut collected = HashMap::new();
+        collected.insert(UnitId::ENTRY, vec![site]);
+        let err = check_host_harvests(&collected, &TypeSnapshot::default())
+            .expect_err("missing host type fails closed");
+        assert_eq!(err.key(), KEY_DSL_IMPORT_UNKNOWN_TYPE);
+        assert!(check_host_harvests(&HashMap::new(), &TypeSnapshot::default()).is_ok());
     }
 
     #[test]

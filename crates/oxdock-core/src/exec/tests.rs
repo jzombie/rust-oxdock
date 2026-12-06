@@ -9221,6 +9221,25 @@ fn expansion_full_walks_conditional_bodies_harvest_stays_top_level() {
 }
 
 #[test]
+fn builder_host_harvest_check_precedes_missing_file() {
+    // Fail-fast order: the inline `HostTypes` check fires at the
+    // earlier step, before the later missing-file load fails.
+    // Production path via `ClosureBuilder::build`; without the
+    // inline arm the build reports the file key instead.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [TYPE MISSING FROM STD]
+        IMPORT ["missing.oxdock" AS M]
+    "#});
+    let mut state = create_exec_state(fs);
+    let err = match super::closure::ClosureBuilder::build(&mut state, &steps) {
+        Err(err) => err,
+        Ok(_) => panic!("broken host harvest before missing file fails"),
+    };
+    assert_eq!(err.key(), diagnostics::KEY_DSL_IMPORT_UNKNOWN_TYPE);
+}
+
+#[test]
 fn harvest_through_nested_harvest_resolves_dependency() {
     // The harvested file's own top-level harvest runs in the
     // `import_funcs` pre-pass through `dispatch_import`: `M`

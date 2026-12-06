@@ -19,7 +19,7 @@ use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{GuardedPath, WorkspaceFs};
 use oxdock_parser::{
     ExportKind, Exports, KEYWORD_BREAK, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_FUNC,
-    KEYWORD_TYPE, MODULE_SEPARATOR, Step, StepImportKind, StepKind, TypeTag, Value, qualify,
+    KEYWORD_TYPE, MODULE_SEPARATOR, Step, StepKind, TypeTag, Value, qualify,
 };
 use oxdock_process::ProcessManager;
 
@@ -1239,162 +1239,14 @@ pub struct ClosureFile {
 /// Cycles and depth overflow fail here, before the first step runs.
 /// Parsed bodies land in the run's module registry, so execution reuses
 /// them instead of re-reading.
+/// Test seam over the builder: the expansion pin path. Production
+/// builds consume `ClosureBuilder::build` directly.
+#[cfg(test)]
 pub(crate) fn expand_import_closure<P: ProcessManager>(
     state: &mut ExecState<P>,
     steps: &[Step],
 ) -> DiagnosticResult<Vec<ClosureFile>> {
-    let base = import_base(state);
-    let mut stack: Vec<GuardedPath> = Vec::new();
-    let mut files: Vec<ClosureFile> = Vec::new();
-    expand_walk(state, steps, &base, &mut stack, &mut files)?;
-    Ok(files)
-}
-
-/// Walk steps collecting import sites. Full imports recurse into the
-/// whole body (conditional nested imports included); harvests recurse
-/// into top-level nested imports only, mirroring [`import_funcs`].
-/// One walker serves both modes (`expand_walk` runs it `Full`,
-/// harvest bodies run `TopOnly`): the file-vs-host-vs-bare
-/// classification lives here once instead of restated per mode.
-/// Conditional bodies join the closure only on the `Full` path;
-/// import steps carry no child bodies (`child_bodies` is empty for
-/// them), so the trailing walk is a proven no-op for import leaves
-/// on either path.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ExpandMode {
-    Full,
-    TopOnly,
-}
-
-fn expand_walk_mode<P: ProcessManager>(
-    state: &mut ExecState<P>,
-    steps: &[Step],
-    dir: &GuardedPath,
-    stack: &mut Vec<GuardedPath>,
-    files: &mut Vec<ClosureFile>,
-    mode: ExpandMode,
-) -> DiagnosticResult<()> {
-    for step in steps {
-        // Single shape owner (`StepKind::import_parts`, shared with
-        // `handlers::dispatch_import` and the dry-run walker): the
-        // which-variants-carry-a-path rule lives once in the parser,
-        // so expansion cannot drift from execution on what counts.
-        // Probes ride `parts.kind` (`Full` needs none: `lower` maps
-        // `ImportFile` to `FileFull` unconditionally); every shape
-        // then dispatches through the single classification owner
-        // (`ImportDirective::lower`), so expansion cannot drift from
-        // `lower_imports` / `unit_imports` on bare-vs-host-vs-file.
-        // Zero `StepKind` destructures, zero `unreachable!()`: a
-        // future import shape compiles everywhere or nowhere.
-        if let Some(parts) = step.kind.import_parts() {
-            let (file_exists, modules_contains) = match parts.kind {
-                StepImportKind::Full => (false, false),
-                StepImportKind::Harvest => (
-                    top_level_file_exists(state, dir, stack, parts.path),
-                    state.module_table.modules.contains_key(parts.path),
-                ),
-            };
-            match super::closure::ImportDirective::lower(
-                &step.kind,
-                step.span(),
-                file_exists,
-                modules_contains,
-            ) {
-                Some(super::closure::ImportDirective::FileFull { path, alias, .. }) => {
-                    let target = expand_load(state, dir, stack, &path)?;
-                    record_site(
-                        files,
-                        &target,
-                        path,
-                        ClosureSite {
-                            alias: Some(alias),
-                            func_names: None,
-                            type_names: None,
-                        },
-                    );
-                    stack.push(target.resolved);
-                    expand_walk_mode(
-                        state,
-                        &target.body,
-                        &target.nested,
-                        stack,
-                        files,
-                        ExpandMode::Full,
-                    )?;
-                    stack.pop();
-                }
-                Some(super::closure::ImportDirective::HostModule { .. }) => {
-                    continue;
-                }
-                Some(super::closure::ImportDirective::HostTypes { host, types, .. }) => {
-                    if let Some(missing) = state.type_env.missing_host_harvest(&host, &types) {
-                        return Err(import_diag::import_unknown_type(&host, &missing, None));
-                    }
-                    continue;
-                }
-                Some(super::closure::ImportDirective::FileHarvest {
-                    path,
-                    alias,
-                    funcs,
-                    types,
-                    ..
-                }) => {
-                    let target = expand_load(state, dir, stack, &path)?;
-                    record_site(
-                        files,
-                        &target,
-                        path,
-                        ClosureSite {
-                            alias,
-                            func_names: Some(funcs),
-                            type_names: Some(types),
-                        },
-                    );
-                    stack.push(target.resolved);
-                    expand_walk_mode(
-                        state,
-                        &target.body,
-                        &target.nested,
-                        stack,
-                        files,
-                        ExpandMode::TopOnly,
-                    )?;
-                    stack.pop();
-                }
-                None => {}
-            }
-        }
-        if mode == ExpandMode::Full {
-            expand_walk_kind(state, &step.kind, dir, stack, files)?;
-        }
-    }
-    Ok(())
-}
-
-fn expand_walk<P: ProcessManager>(
-    state: &mut ExecState<P>,
-    steps: &[Step],
-    dir: &GuardedPath,
-    stack: &mut Vec<GuardedPath>,
-    files: &mut Vec<ClosureFile>,
-) -> DiagnosticResult<()> {
-    expand_walk_mode(state, steps, dir, stack, files, ExpandMode::Full)
-}
-
-/// Recurse into a step's nested bodies so conditional imports join the
-/// closure too (validation is conservative: anything that might load
-/// gets checked).
-fn expand_walk_kind<P: ProcessManager>(
-    state: &mut ExecState<P>,
-    kind: &StepKind,
-    dir: &GuardedPath,
-    stack: &mut Vec<GuardedPath>,
-    files: &mut Vec<ClosureFile>,
-) -> DiagnosticResult<()> {
-    for body in child_bodies(kind) {
-        expand_walk(state, body, dir, stack, files)?;
-    }
-    Ok(())
+    Ok(super::closure::ClosureBuilder::build(state, steps)?.files)
 }
 
 /// Immediate child bodies of a step, shared by expansion and dry-run.
@@ -1490,7 +1342,7 @@ pub(crate) fn child_bodies(kind: &StepKind) -> Vec<&[Step]> {
 /// Record an import site, deduping identical sites (diamonds share one
 /// module record; each alias is a view onto it). `exports` rides
 /// with the first site; every site loads the same parsed body.
-fn record_site(
+pub(crate) fn record_site(
     files: &mut Vec<ClosureFile>,
     target: &ExpandedImport,
     path: String,
@@ -1522,11 +1374,11 @@ fn record_site(
 /// forwarding), and the directory nested imports resolve against.
 /// `body` is `Arc`-shared with the module registry record, never
 /// cloned per expansion site.
-struct ExpandedImport {
-    resolved: GuardedPath,
-    body: Arc<[Step]>,
-    exports: Exports,
-    nested: GuardedPath,
+pub(crate) struct ExpandedImport {
+    pub resolved: GuardedPath,
+    pub body: Arc<[Step]>,
+    pub exports: Exports,
+    pub nested: GuardedPath,
 }
 
 /// Load one import target during expansion. The file must exist when
@@ -1534,7 +1386,7 @@ struct ExpandedImport {
 /// generate-then-import; analysis requires bytes, and bytes that do
 /// not exist yet cannot be checked. Guard, cycle, depth, and absence
 /// failures are all hard, before the first step runs.
-fn expand_load<P: ProcessManager>(
+pub(crate) fn expand_load<P: ProcessManager>(
     state: &mut ExecState<P>,
     dir: &GuardedPath,
     stack: &[GuardedPath],
