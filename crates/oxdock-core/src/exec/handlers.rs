@@ -3314,8 +3314,9 @@ pub(crate) fn while_loop<P: ProcessManager>(
 /// Bound unit-top `LET`/`CONST` tag or spelling fallback: exact
 /// `(line, col)` coordinates select the bound tag through the
 /// unit-top cache gate; misses fall back to spelling resolve and
-/// fail closed there. Single owner for the `assign` and
-/// `assign_capture` tag rule so the two can never disagree.
+/// fail closed there. Single owner for every `Bind` right-hand
+/// side (`assign`, `assign_capture`, async spawn, await join) so
+/// the forms can never disagree.
 fn bound_bind_tag_or_resolve<P: ProcessManager>(
     state: &ExecState<P>,
     clean_var: &str,
@@ -4987,13 +4988,30 @@ fn step_returns_value(kind: &StepKind) -> bool {
 
 /// Dispatch `LET $var: TYPE = ASYNC { ... }` : spawn a background task and store
 /// the handle in the variable scope.
+/// Async-bind inputs bundled so flow and pipeline sites share one
+/// signature: coordinates ride alongside the declaration for the
+/// bound-tag lookup, never as positional extras.
+pub(crate) struct AssignAsync<'a> {
+    pub(crate) var: &'a str,
+    pub(crate) decl_type: &'a str,
+    pub(crate) body: &'a [Step],
+    pub(crate) is_const: bool,
+    pub(crate) line: usize,
+    pub(crate) col: usize,
+}
+
 pub(crate) fn dispatch_assign_async<P: ProcessManager>(
-    var: &str,
-    decl_type: String,
-    body: &[Step],
     cx: &mut StepCtx<'_, P>,
-    is_const: bool,
+    args: AssignAsync<'_>,
 ) -> oxdock_diagnostics::DiagnosticResult<()> {
+    let AssignAsync {
+        var,
+        decl_type,
+        body,
+        is_const,
+        line,
+        col,
+    } = args;
     // Generate a unique task ID. Allocation refuses past the live-task
     // cap, so a spawn storm fails the step loudly instead of wedging
     // the host.
@@ -5126,9 +5144,10 @@ pub(crate) fn dispatch_assign_async<P: ProcessManager>(
     }
 
     // Store the task handle in the variable scope
-    let tag = cx.state.resolve_tag(&decl_type)?;
+    let clean_var = strip_sigil(var).to_string();
+    let tag = bound_bind_tag_or_resolve(cx.state, &clean_var, decl_type, line, col)?;
     cx.state
-        .declare_binding(var.to_string(), tag, Value::handle(task_id), is_const)?;
+        .declare_binding(clean_var, tag, Value::handle(task_id), is_const)?;
     Ok(())
 }
 
@@ -5350,13 +5369,30 @@ pub(crate) fn dispatch_await<P: ProcessManager>(
 /// without one fails loudly, so a missing fallback branch can never
 /// silently bind zero. Failed tasks bail above, so a bound value always
 /// means success. Task stdout streams live and is never sniffed.
+/// Await-bind inputs bundled so flow and pipeline sites share one
+/// signature: coordinates ride alongside the declaration for the
+/// bound-tag lookup, never as positional extras.
+pub(crate) struct AwaitBind<'a> {
+    pub(crate) out_var: &'a str,
+    pub(crate) out_type: &'a str,
+    pub(crate) task_var: &'a str,
+    pub(crate) is_const: bool,
+    pub(crate) line: usize,
+    pub(crate) col: usize,
+}
+
 pub(crate) fn dispatch_await_capture<P: ProcessManager>(
-    out_var: &str,
-    out_type: String,
-    task_var: &str,
     cx: &mut StepCtx<'_, P>,
-    is_const: bool,
+    args: AwaitBind<'_>,
 ) -> oxdock_diagnostics::DiagnosticResult<()> {
+    let AwaitBind {
+        out_var,
+        out_type,
+        task_var,
+        is_const,
+        line,
+        col,
+    } = args;
     let kw = if is_const { KEYWORD_CONST } else { KEYWORD_LET };
     let entry = resolve_task_entry(task_var, cx)?;
     await_task_entry(&entry, &cx.state.cancel_token, task_var)?;
@@ -5364,22 +5400,18 @@ pub(crate) fn dispatch_await_capture<P: ProcessManager>(
         let guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
         (guard.return_value.clone(), guard.returns_value)
     };
-    if let Some(value) = return_value {
-        let tag = cx.state.resolve_tag(&out_type)?;
-        cx.state
-            .declare_binding(strip_sigil(out_var).to_string(), tag, value, is_const)?;
-        return Ok(());
-    }
-    if returns_value {
-        return Err(diag::eval_await_fell_off(kw, out_var, task_var));
-    }
-    let tag = cx.state.resolve_tag(&out_type)?;
-    cx.state.declare_binding(
-        strip_sigil(out_var).to_string(),
-        tag,
-        Value::int(0),
-        is_const,
-    )?;
+    // One tail binds both join outcomes, so the return-value and
+    // zero-value branches can never disagree on the tag rule.
+    let value = match return_value {
+        Some(value) => value,
+        None if returns_value => {
+            return Err(diag::eval_await_fell_off(kw, out_var, task_var));
+        }
+        None => Value::int(0),
+    };
+    let clean_out = strip_sigil(out_var).to_string();
+    let tag = bound_bind_tag_or_resolve(cx.state, &clean_out, out_type, line, col)?;
+    cx.state.declare_binding(clean_out, tag, value, is_const)?;
     Ok(())
 }
 
@@ -5474,18 +5506,26 @@ pub(crate) fn dispatch_bind_step<P: ProcessManager>(
             },
         )?)?),
         BindRhs::Async(body) => Ok(dispatch_assign_async(
-            var,
-            decl_type.clone(),
-            body,
             cx,
-            *is_const,
+            AssignAsync {
+                var,
+                decl_type,
+                body,
+                is_const: *is_const,
+                line: 0,
+                col: 0,
+            },
         )?),
         BindRhs::Await { task_var, .. } => Ok(dispatch_await_capture(
-            var,
-            decl_type.clone(),
-            task_var,
             cx,
-            *is_const,
+            AwaitBind {
+                out_var: var,
+                out_type: decl_type,
+                task_var,
+                is_const: *is_const,
+                line: 0,
+                col: 0,
+            },
         )?),
     }
 }

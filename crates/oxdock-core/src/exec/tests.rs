@@ -17720,6 +17720,259 @@ fn capture_bind_serves_bound_tag_without_spelling() {
 }
 
 #[test]
+fn async_bind_serves_bound_tag_without_spelling() {
+    // Bound-only async pin: the spawn arm serves the retained bound
+    // tag when the spelling cannot resolve, proving
+    // `dispatch_assign_async` reads `bound_bind_tag_or_resolve` (and
+    // the flow path threads real coordinates) instead of spelling
+    // alone.
+    use super::closure::UnitId;
+    use super::import::ENTRY_UNIT;
+    use super::state::RetainedClosure;
+    use super::type_binder::{BoundBind, ScopeGraph, ScopeId, ScopeKind, ScopeNode, SlotId};
+    use oxdock_parser::BindRhs;
+    use std::sync::Arc;
+    const LINE: usize = 11;
+    const COL: usize = 5;
+    const MISSING: &str = "BOUND_ONLY_MISSING_ALIAS";
+    let mut retained = RetainedClosure::default();
+    retained
+        .directives
+        .insert(ENTRY_UNIT.to_string(), Vec::new());
+    retained.scopes.insert(
+        ENTRY_UNIT.to_string(),
+        ScopeGraph {
+            unit: UnitId::ENTRY,
+            scopes: vec![ScopeNode {
+                unit: UnitId::ENTRY,
+                parent: None,
+                kind: ScopeKind::UnitRoot,
+                slots: Vec::new(),
+            }],
+            root: ScopeId(0),
+            slots: Default::default(),
+        },
+    );
+    retained.binds.insert(
+        ENTRY_UNIT.to_string(),
+        vec![BoundBind {
+            slot: SlotId(0),
+            name: "t".to_string(),
+            tag: oxdock_parser::TypeTag::HandleOf(Arc::new(oxdock_parser::TypeTag::Void)),
+            scope: ScopeId(0),
+            is_const: false,
+            line: LINE,
+            col: COL,
+        }],
+    );
+    let mut state = create_exec_state(MockFs::new());
+    state.closure = std::sync::Arc::new(retained);
+    let kind = StepKind::Bind {
+        var: "t".to_string(),
+        decl_type: MISSING.to_string(),
+        is_const: false,
+        rhs: BindRhs::Async(Vec::new()),
+    };
+    // Mismatched coordinates miss the retained bind and fall back
+    // to the spelling, which fails closed on the unknown name.
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+        state: &mut state,
+        process: &mut proc,
+        cmd: &kind,
+        generation: 0,
+        idx: 0,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        tty: None,
+        line: LINE + 100,
+        col: COL + 100,
+    })
+    .expect_err("mismatched coordinates must fall back to spelling");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
+    // Exact coordinates serve the retained handle tag with no
+    // spelling resolution, binding the spawned task handle.
+    let mut proc = MockProcessManager::default();
+    let flow = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+        state: &mut state,
+        process: &mut proc,
+        cmd: &kind,
+        generation: 0,
+        idx: 0,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        tty: None,
+        line: LINE,
+        col: COL,
+    })
+    .expect("bound tag serves the async spawn without spelling");
+    assert!(matches!(flow, super::steps::Flow::Done));
+    let (tag, value) = state.get_var_typed("t").expect("async binds $t");
+    assert!(
+        super::typing::tags_equal(
+            &tag,
+            &oxdock_parser::TypeTag::HandleOf(Arc::new(oxdock_parser::TypeTag::Void))
+        ),
+        "bound tag is HANDLE<VOID>"
+    );
+    assert!(value.as_handle().is_some(), "async binds a task handle");
+}
+
+#[test]
+fn await_bind_serves_bound_tag_without_spelling() {
+    // Bound-only await pin: the join arm serves the retained bound
+    // tag when the spelling cannot resolve, proving
+    // `dispatch_await_capture` reads `bound_bind_tag_or_resolve` (and
+    // the flow path threads real coordinates) instead of spelling
+    // alone. An empty async body never returns, so the join takes
+    // the zero-value branch through the same helper.
+    use super::closure::UnitId;
+    use super::import::ENTRY_UNIT;
+    use super::state::RetainedClosure;
+    use super::type_binder::{BoundBind, ScopeGraph, ScopeId, ScopeKind, ScopeNode, SlotId};
+    use oxdock_parser::BindRhs;
+    use std::sync::Arc;
+    const T_LINE: usize = 21;
+    const T_COL: usize = 7;
+    const O_LINE: usize = 22;
+    const O_COL: usize = 9;
+    const MISSING: &str = "BOUND_ONLY_MISSING_ALIAS";
+    let mut retained = RetainedClosure::default();
+    retained
+        .directives
+        .insert(ENTRY_UNIT.to_string(), Vec::new());
+    retained.scopes.insert(
+        ENTRY_UNIT.to_string(),
+        ScopeGraph {
+            unit: UnitId::ENTRY,
+            scopes: vec![ScopeNode {
+                unit: UnitId::ENTRY,
+                parent: None,
+                kind: ScopeKind::UnitRoot,
+                slots: Vec::new(),
+            }],
+            root: ScopeId(0),
+            slots: Default::default(),
+        },
+    );
+    retained.binds.insert(
+        ENTRY_UNIT.to_string(),
+        vec![
+            BoundBind {
+                slot: SlotId(0),
+                name: "t".to_string(),
+                tag: oxdock_parser::TypeTag::HandleOf(Arc::new(oxdock_parser::TypeTag::Void)),
+                scope: ScopeId(0),
+                is_const: false,
+                line: T_LINE,
+                col: T_COL,
+            },
+            BoundBind {
+                slot: SlotId(1),
+                name: "o".to_string(),
+                tag: oxdock_parser::TypeTag::Int,
+                scope: ScopeId(0),
+                is_const: false,
+                line: O_LINE,
+                col: O_COL,
+            },
+        ],
+    );
+    let retained = std::sync::Arc::new(retained);
+    let spawn = StepKind::Bind {
+        var: "t".to_string(),
+        decl_type: MISSING.to_string(),
+        is_const: false,
+        rhs: BindRhs::Async(Vec::new()),
+    };
+    let join = StepKind::Bind {
+        var: "o".to_string(),
+        decl_type: MISSING.to_string(),
+        is_const: false,
+        rhs: BindRhs::Await {
+            task_var: "t".to_string(),
+        },
+    };
+    // Each join attempt consumes its task, so the miss and hit run
+    // on fresh spawns; otherwise the miss would reap the task and
+    // the hit would fail with task-not-found instead of the tag.
+    let run_join = |line: usize, col: usize, idx: usize| {
+        let mut state = create_exec_state(MockFs::new());
+        state.closure = std::sync::Arc::clone(&retained);
+        let mut proc = MockProcessManager::default();
+        let flow =
+            super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+                state: &mut state,
+                process: &mut proc,
+                cmd: &spawn,
+                generation: 0,
+                idx: 0,
+                stdin: CommandStdin::Null,
+                expose_stdin: false,
+                out: None,
+                err: None,
+                out_pipe: None,
+                stdin_pipe: None,
+                tty: None,
+                line: T_LINE,
+                col: T_COL,
+            })
+            .expect("async spawn binds through the bound tag");
+        assert!(matches!(flow, super::steps::Flow::Done));
+        let mut proc = MockProcessManager::default();
+        match super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+            state: &mut state,
+            process: &mut proc,
+            cmd: &join,
+            generation: 0,
+            idx,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            line,
+            col,
+        }) {
+            Ok(flow) => {
+                assert!(matches!(flow, super::steps::Flow::Done));
+                Ok(state)
+            }
+            Err(err) => Err(err),
+        }
+    };
+    // Mismatched coordinates miss the retained bind and fall back
+    // to the spelling, which fails closed on the unknown name.
+    let err = match run_join(O_LINE + 100, O_COL + 100, 1) {
+        Ok(_) => panic!("mismatched coordinates must fall back to spelling"),
+        Err(err) => err,
+    };
+    assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
+    // Exact coordinates serve the retained `INT` tag with no
+    // spelling resolution, binding the join zero value.
+    let state = match run_join(O_LINE, O_COL, 2) {
+        Ok(state) => state,
+        Err(err) => panic!("bound tag serves the await join: {err:?}"),
+    };
+    let (tag, value) = state.get_var_typed("o").expect("await binds $o");
+    assert!(
+        super::typing::tags_equal(&tag, &oxdock_parser::TypeTag::Int),
+        "bound tag is INT"
+    );
+    assert_eq!(value.as_i64(), Some(0), "empty task joins as INT 0");
+}
+
+#[test]
 fn aliased_harvest_subset_introspection_gates_unharvested() {
     // Type-only aliased harvest introspection serves the harvested
     // subset only: `A::T1` resolves, `A::T2` stays absent even though

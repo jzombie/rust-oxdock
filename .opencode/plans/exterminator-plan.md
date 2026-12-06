@@ -454,6 +454,26 @@ union narrowing and missing-return detection across untaken arms.
    reverted to resolve_tag and with line/col forced to 0/0). Full
    workspace suite re-verified green (EXIT=0, zero failures, 2947
    passed; oxdock-core lib 638 ok).
+   Slice 14 landed (uncommitted): async/await binds share the bound
+   owner. New AssignAsync and AwaitBind structs thread flow
+   coordinates into dispatch_assign_async and dispatch_await_capture;
+   both arms resolve through bound_bind_tag_or_resolve, so every Bind
+   right-hand side serves bound tags. Flow passes real line/col;
+   pipeline passes 0/0 (miss, fallback, still correct). Pins:
+   async_bind_serves_bound_tag_without_spelling and
+   await_bind_serves_bound_tag_without_spelling (hand-seeded retained
+   binds plus unresolvable spelling through the flow path; exact
+   coordinates bind, mismatched fail with KEY_DSL_TYPING_UNKNOWN;
+   each verified to fail with its arm reverted to resolve_tag and
+   with line/col forced to 0/0). Full workspace suite re-verified
+   green (EXIT=0, zero failures, 2949 passed; oxdock-core lib 640
+   ok). Cleanup: dispatch_await_capture collapses the return-value
+   and zero-value arms into one strip plus bound-tag plus bind tail,
+   so the zero-value pin covers the return-value branch by
+   construction (verified to fail with the shared tail reverted to
+   resolve_tag). Full workspace suite re-verified green after the
+   collapse (EXIT=0, zero failures, 2949 passed; oxdock-core lib 640
+   ok).
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 
