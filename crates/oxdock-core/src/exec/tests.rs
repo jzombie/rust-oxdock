@@ -12703,6 +12703,155 @@ fn dead_guarded_env_does_not_seed_entry_func() {
 }
 
 #[test]
+fn dead_guarded_func_body_skipped_through_lowered_collect() {
+    // Lowered-collection dead pin: a dead-guarded top-level `FUNC` never
+    // executes, so `collect_owned_lowered` must skip it like the flat walk.
+    // The def sits at the top level (no enclosing block), so only the `Dead`
+    // filter excludes it; uncalled and unreferenced, its broken body then has
+    // no inference pass to fail. Collecting it infers the body and fails with
+    // `KEY_DSL_CHECK_UNDEFINED_VAR`.
+    let steps = parse_entry(indoc! {r#"
+        [os:macos, os:windows] FUNC GHOST(): STRING { RETURN $missing }
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let exports = super::validate_closure_for_run(&mut state, &steps)
+        .expect("dead-guarded FUNC body must never infer");
+    assert!(exports.is_empty());
+}
+
+#[test]
+fn block_scoped_let_does_not_leak_through_lowered_walk() {
+    // Lowered-walk scoping pin: a `LET` inside a braced block pops with the
+    // block frame (mirroring execution), so a later top-level read fails closed.
+    // Walking leaves flat without pushing a frame per `Block` leaks the binding
+    // and validation wrongly passes.
+    let steps = parse_entry(indoc! {r#"
+        [bool:true] {
+            LET $block_var: STRING = "hi"
+        }
+        LET $got: STRING = $block_var
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("block-scoped LET must not leak past its block");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_UNDEFINED_VAR);
+    assert!(
+        format!("{err:#}").contains("undefined variable `$block_var`"),
+        "block-scoped LET must report undefined variable, got: {err:#}"
+    );
+}
+
+#[test]
+fn deeply_nested_blocks_trip_static_depth_through_lowered_walk() {
+    // Lowered-walk depth pin: each nested `Block` recurses one level deeper,
+    // so a chain past `MAX_STATIC_DEPTH` fails closed instead of recursing
+    // unbounded. Without the increment the same chain walks clean and
+    // validation wrongly passes.
+    let mut script = String::new();
+    for _ in 0..80 {
+        script.push_str("[bool:true] {\n");
+    }
+    script.push_str("LET $deep: STRING = \"hi\"\n");
+    for _ in 0..80 {
+        script.push_str("}\n");
+    }
+    let steps = parse_entry(&script);
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("80-deep block nesting must trip the depth guard");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_DEPTH_SCOPE);
+    assert!(
+        format!("{err:#}").contains("static analysis depth exceeded"),
+        "deep nesting must report depth exceeded, got: {err:#}"
+    );
+}
+
+#[test]
+fn conditional_terminal_block_continues_and_pops_lowered_walk() {
+    // Lowered-walk termination pin over a synthetic conditional-guarded
+    // `Block` (which the parser never emits: `lower_blocks` leaves guards
+    // on the inner leaves). The block terminates via `EXIT` yet the outer
+    // walk must continue past it with the block frame popped, so the
+    // trailing read of the block-local binding fails closed. Ending the
+    // walk on any terminal block (or returning before the pops) leaks the
+    // frame and validation wrongly passes.
+    let gate = Guard::Attr {
+        ns: oxdock_parser::Ns::Env,
+        key: Some("GATE".into()),
+        val: None,
+    };
+    let mut body = parse_entry(indoc! {r#"
+        LET $leaked: STRING = "hi"
+        EXIT 3
+    "#});
+    let mut trailing = parse_entry(indoc! {r#"
+        LET $got: STRING = $leaked
+    "#});
+    let mut prelude = parse_entry(indoc! {r#"
+        ENV GATE=1
+    "#});
+    let first = super::closure::LoweredStep::Leaf(Box::new(body.remove(0)));
+    let second = super::closure::LoweredStep::Leaf(Box::new(body.remove(0)));
+    let nodes = vec![first, second];
+    let trailing_step = trailing.remove(0);
+    let lowered = vec![
+        super::closure::LoweredStep::Leaf(Box::new(prelude.remove(0))),
+        super::closure::LoweredStep::Block {
+            body: nodes,
+            guard: Some(gate.into()),
+            line: 10,
+            col: 1,
+        },
+        super::closure::LoweredStep::Leaf(Box::new(trailing_step)),
+    ];
+    let fs = MockFs::new();
+    let state = create_exec_state(fs);
+    let err = super::static_check::check_top_level_lowered_for_test(&state, &lowered)
+        .expect_err("conditional terminal block must not end the outer walk");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_UNDEFINED_VAR);
+    assert!(
+        format!("{err:#}").contains("undefined variable `$leaked`"),
+        "leaked binding must report undefined variable, got: {err:#}"
+    );
+}
+
+#[test]
+fn block_guard_env_diagnostic_points_at_block() {
+    // Lowered-walk attribution pin: an `env:` name in a `Block` guard reads
+    // through a probe stamped with the block's own line/col, so the
+    // diagnostic names the block's position instead of the bare walk origin.
+    let gate = Guard::Attr {
+        ns: oxdock_parser::Ns::Env,
+        key: Some("NEVER_DECLARED_ANYWHERE".into()),
+        val: None,
+    };
+    let mut body = parse_entry(indoc! {r#"
+        LET $x: STRING = "hi"
+    "#});
+    let lowered = vec![super::closure::LoweredStep::Block {
+        body: vec![super::closure::LoweredStep::Leaf(Box::new(body.remove(0)))],
+        guard: Some(gate.into()),
+        line: 99,
+        col: 7,
+    }];
+    let fs = MockFs::new();
+    let state = create_exec_state(fs);
+    let err = super::static_check::check_top_level_lowered_for_test(&state, &lowered)
+        .expect_err("undeclared block-guard env must fail");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_UNDECLARED_ENV);
+    assert!(
+        format!("{err:#}").contains("line 99"),
+        "block-guard diagnostic must name the block line, got: {err:#}"
+    );
+}
+
+#[test]
 fn branch_scoped_env_does_not_leak() {
     // Adversarial: a declaration inside an IF arm never reaches code
     // after the branch (fork and discard, mirroring execution).

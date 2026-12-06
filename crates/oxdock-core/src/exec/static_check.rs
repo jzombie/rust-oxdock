@@ -1306,40 +1306,19 @@ pub fn validate_script_closure<P: ProcessManager>(
                 .iter()
                 .map(|f| (f.key.clone(), f.exports.types.clone()))
                 .collect();
-            checker.collect(entry)?;
+            checker.collect_lowered(
+                blocks
+                    .get(&super::closure::UnitId::ENTRY)
+                    .map_or(&[][..], Vec::as_slice),
+            )?;
             // Entry file frame (#322): index the entry top-level
             // `FUNC`s under the entry unit key, mirroring
             // `collect_home` for files (dead-guarded defs skipped).
-            for step in entry {
-                if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
-                    continue;
-                }
-                if let StepKind::FuncDef {
-                    name,
-                    params,
-                    return_type,
-                    is_async,
-                    body,
-                    ..
-                } = &step.kind
-                {
-                    let info = checker.make_func_info(
-                        name,
-                        params,
-                        return_type,
-                        *is_async,
-                        body,
-                        None,
-                        step.line,
-                        step.col,
-                    )?;
-                    checker
-                        .home_funcs
-                        .entry((super::import::ENTRY_UNIT.to_string(), name.clone()))
-                        .or_default()
-                        .push((step.guard.clone(), info));
-                }
-            }
+            checker.collect_home_entry_lowered(
+                blocks
+                    .get(&super::closure::UnitId::ENTRY)
+                    .map_or(&[][..], Vec::as_slice),
+            )?;
             extend_funcs_checked(&mut all_funcs, checker.funcs, "entry")?;
             home_funcs.extend(checker.home_funcs);
             entry_lets = module_lets_for_unit_with_input(ModuleLetsInput {
@@ -1749,7 +1728,11 @@ pub fn validate_script_closure<P: ProcessManager>(
                 &harvest_bindings,
                 blocks,
             )
-            .check_top_level(entry)
+            .check_top_level_lowered(
+                blocks
+                    .get(&super::closure::UnitId::ENTRY)
+                    .map_or(&[][..], Vec::as_slice),
+            )
         })?;
         for file in files {
             let defs: Vec<(String, String)> =
@@ -1814,12 +1797,25 @@ pub fn validate_script_types_counted<P: ProcessManager>(
     let mut checker = Checker::new(exec);
     checker.entry_env_union = file_env_union(steps);
     checker.entry_lets = module_lets_for_unit(steps, exec, super::import::ENTRY_UNIT)?;
-    checker.collect(steps)?;
-    checker.check_top_level(steps)?;
+    let lowered = super::closure::lower_blocks(steps);
+    checker.collect_lowered(&lowered)?;
+    checker.check_top_level_lowered(&lowered)?;
     for key in checker.func_keys() {
         checker.func_return(&key, 0)?;
     }
     Ok(checker.visits)
+}
+
+/// Test-only lowered top-level walk over a caller-built tree: synthetic
+/// `Block` guards (which the parser never emits) pin the folded walk
+/// directly. Production calls `validate_script_closure`.
+#[cfg(test)]
+pub(crate) fn check_top_level_lowered_for_test<P: ProcessManager>(
+    exec: &ExecState<P>,
+    lowered: &[super::closure::LoweredStep],
+) -> DiagnosticResult<()> {
+    let mut checker = Checker::new(exec);
+    checker.check_top_level_lowered(lowered)
 }
 
 /// Pointer-identity-aware tag equality. `TypeTag` carries no
@@ -3520,9 +3516,41 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         Ok(())
     }
 
-    /// Entry shorthand: ownerless collection for entry scripts.
-    fn collect(&mut self, steps: &[Step]) -> DiagnosticResult<()> {
-        self.collect_owned(steps, None)
+    /// Lowered collection owner: walks pre-folded blocks and collects
+    /// each live leaf through the shared `collect_step`, so block-nested
+    /// `FUNC` defs register exactly like the flat walk (blocks scope
+    /// execution frames, never definition visibility). Dead blocks
+    /// contribute nothing, like the unit walks.
+    fn collect_owned_lowered(
+        &mut self,
+        lowered: &[super::closure::LoweredStep],
+        module: Option<&str>,
+    ) -> DiagnosticResult<()> {
+        for node in lowered {
+            match node {
+                super::closure::LoweredStep::Block { body, guard, .. } => {
+                    if guard
+                        .as_ref()
+                        .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                    {
+                        continue;
+                    }
+                    self.collect_owned_lowered(body, module)?;
+                }
+                super::closure::LoweredStep::Leaf(step) => {
+                    if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
+                        continue;
+                    }
+                    self.collect_step(step, module)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Entry shorthand over pre-folded blocks.
+    fn collect_lowered(&mut self, lowered: &[super::closure::LoweredStep]) -> DiagnosticResult<()> {
+        self.collect_owned_lowered(lowered, None)
     }
 
     /// Seed env unions for function-body seeding: the entry's union
@@ -4231,6 +4259,59 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         Ok(())
     }
 
+    /// Entry home-frame index over pre-folded blocks: every live
+    /// top-level `FUNC` (including block-nested defs, which the
+    /// lowered walk surfaces as leaves) indexes under the entry unit
+    /// key, mirroring `collect_home` for files. Dead guards skip.
+    fn collect_home_entry_lowered(
+        &mut self,
+        lowered: &[super::closure::LoweredStep],
+    ) -> DiagnosticResult<()> {
+        for node in lowered {
+            match node {
+                super::closure::LoweredStep::Block { body, guard, .. } => {
+                    if guard
+                        .as_ref()
+                        .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                    {
+                        continue;
+                    }
+                    self.collect_home_entry_lowered(body)?;
+                }
+                super::closure::LoweredStep::Leaf(step) => {
+                    if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
+                        continue;
+                    }
+                    if let StepKind::FuncDef {
+                        name,
+                        params,
+                        return_type,
+                        is_async,
+                        body,
+                        ..
+                    } = &step.kind
+                    {
+                        let info = self.make_func_info(
+                            name,
+                            params,
+                            return_type,
+                            *is_async,
+                            body,
+                            None,
+                            step.line,
+                            step.col,
+                        )?;
+                        self.home_funcs
+                            .entry((super::import::ENTRY_UNIT.to_string(), name.clone()))
+                            .or_default()
+                            .push((step.guard.clone(), info));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn collect_step(&mut self, step: &Step, module: Option<&str>) -> DiagnosticResult<()> {
         if let StepKind::FuncDef {
             name,
@@ -4455,10 +4536,13 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         outcome
     }
 
-    /// Top-level steps run with an empty environment: undeclared
-    /// variables, bad arities, and mistyped arguments fail here, the
-    /// same as inside any function.
-    fn check_top_level(&mut self, steps: &[Step]) -> DiagnosticResult<()> {
+    /// Lowered top-level check: walks pre-folded blocks through
+    /// `walk_body_lowered`, so block-scoped frames push and pop
+    /// exactly like execution. Bare markers never shift numbering.
+    fn check_top_level_lowered(
+        &mut self,
+        lowered: &[super::closure::LoweredStep],
+    ) -> DiagnosticResult<()> {
         let mut env = Env::one_frame(Vec::new());
         let scope = Scope {
             label: "top level",
@@ -4470,7 +4554,8 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             col: 0,
             idx: 0,
         };
-        let out = self.walk_body(steps, &mut env, &scope, 0)?;
+        let mut visible = 0usize;
+        let out = self.walk_body_lowered(lowered, &mut env, &scope, 0, &mut visible)?;
         let _ = out;
         Ok(())
     }
@@ -4726,6 +4811,221 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// discard it (arm and loop declarations are scope-local at
     /// runtime); `$var = <expr>` reassignment cannot change types (runtime
     /// coerces), so no merge is needed — discarding is exact.
+    /// Single leaf owner behind `walk_body` and `walk_body_lowered`:
+    /// site conjunction, guard-env gating, classification, and the
+    /// `walk_step` dispatch live here, so the flat and folded walks
+    /// cannot drift. Returns true when the walk terminates here.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_checked_leaf(
+        &mut self,
+        step: &Step,
+        env: &mut Env,
+        scope: &Scope,
+        depth: usize,
+        visible_idx: usize,
+        out: &mut WalkOut,
+    ) -> DiagnosticResult<bool> {
+        let site = match (&scope.site, &step.guard) {
+            (None, None) => None,
+            (Some(rule), None) | (None, Some(rule)) => Some(rule.clone()),
+            (Some(outer), Some(own)) => Some(GuardExpr::all(vec![outer.clone(), own.clone()])),
+        };
+        let scoped = Scope {
+            label: scope.label,
+            ret: scope.ret.clone(),
+            loops: scope.loops,
+            switches: scope.switches,
+            site,
+            line: step.line,
+            col: step.col,
+            idx: visible_idx,
+        };
+        let scope = &scoped;
+        if let Some(guard) = step.guard.as_ref()
+            && !matches!(classify_guard(Some(guard)), GuardClass::Dead)
+        {
+            let mut names = Vec::new();
+            Self::guard_env_names(guard, &mut names);
+            for name in names {
+                self.check_env_name(env, &name, "env:", scope)?;
+            }
+        }
+        match classify_guard(step.guard.as_ref()) {
+            GuardClass::Dead => Ok(false),
+            GuardClass::Conditional => {
+                let inner = self.walk_step(step, env, scope, visible_idx, depth)?;
+                out.has_return |= inner.has_return;
+                out.bare_return |= inner.bare_return;
+                out.types.extend(inner.types);
+                Ok(false)
+            }
+            GuardClass::Unconditional => {
+                let inner = self.walk_step(step, env, scope, visible_idx, depth)?;
+                out.has_return |= inner.has_return;
+                out.bare_return |= inner.bare_return;
+                out.types.extend(inner.types);
+                if !inner.falls_through {
+                    out.falls_through = false;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Count visible top-level leaves under folded blocks: bare module
+    /// markers never count, so dead-block skips advance numbering
+    /// exactly like the live walk.
+    fn visible_leaves_in_lowered(lowered: &[super::closure::LoweredStep]) -> usize {
+        let mut count = 0usize;
+        for node in lowered {
+            match node {
+                super::closure::LoweredStep::Block { body, .. } => {
+                    count += Self::visible_leaves_in_lowered(body);
+                }
+                super::closure::LoweredStep::Leaf(step) => {
+                    if step.kind.bare_module_marker().is_none() {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    /// Folded top-level walk: one `push_frame` per `Block`, which is the
+    /// same count execution pushes (`lower_blocks` nests one `Block` per
+    /// `scope_enter` level; runtime pushes once per level in `steps.rs`).
+    /// Frame mechanics stay owned by `Env::push_frame`, leaves by the
+    /// shared `walk_checked_leaf`, so neither is restated here. Dead
+    /// blocks advance visible numbering and contribute nothing; dead
+    /// leaves behave exactly like the flat walk.
+    fn walk_body_lowered(
+        &mut self,
+        lowered: &[super::closure::LoweredStep],
+        env: &mut Env,
+        scope: &Scope,
+        depth: usize,
+        visible: &mut usize,
+    ) -> DiagnosticResult<WalkOut> {
+        if depth > MAX_STATIC_DEPTH {
+            return Err(check_diag::check_depth_scope(scope.label));
+        }
+        let base_frames = env.frames.len();
+        let base_env_frames = env.env_frames.len();
+        let base_func_frames = env.func_frames.len();
+        let base_import_frames = env.import_frames.len();
+        let base_harvest_frames = env.harvest_frames.len();
+        let mut out = WalkOut {
+            falls_through: true,
+            has_return: false,
+            bare_return: false,
+            types: Vec::new(),
+        };
+        for node in lowered {
+            match node {
+                super::closure::LoweredStep::Block {
+                    body,
+                    guard,
+                    line,
+                    col,
+                } => {
+                    if guard
+                        .as_ref()
+                        .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                    {
+                        *visible += Self::visible_leaves_in_lowered(body);
+                        continue;
+                    }
+                    let site = match (&scope.site, guard) {
+                        (None, None) => None,
+                        (Some(rule), None) | (None, Some(rule)) => Some(rule.clone()),
+                        (Some(outer), Some(own)) => {
+                            Some(GuardExpr::all(vec![outer.clone(), own.clone()]))
+                        }
+                    };
+                    if let Some(block_guard) = guard.as_ref()
+                        && oxdock_parser::guard_satisfiable(block_guard)
+                    {
+                        let mut names = Vec::new();
+                        Self::guard_env_names(block_guard, &mut names);
+                        let probe = Scope {
+                            label: scope.label,
+                            ret: scope.ret.clone(),
+                            loops: scope.loops,
+                            switches: scope.switches,
+                            site: site.clone(),
+                            line: *line,
+                            col: *col,
+                            idx: scope.idx,
+                        };
+                        for name in names {
+                            self.check_env_name(env, &name, "env:", &probe)?;
+                        }
+                    }
+                    env.push_frame();
+                    let inner_scope = Scope {
+                        label: scope.label,
+                        ret: scope.ret.clone(),
+                        loops: scope.loops,
+                        switches: scope.switches,
+                        site,
+                        line: scope.line,
+                        col: scope.col,
+                        idx: scope.idx,
+                    };
+                    let inner =
+                        self.walk_body_lowered(body, env, &inner_scope, depth + 1, visible)?;
+                    out.has_return |= inner.has_return;
+                    out.bare_return |= inner.bare_return;
+                    out.types.extend(inner.types);
+                    // The pushed frame always pops, even on terminal
+                    // blocks, or the bindings leak onto the caller.
+                    if env.frames.len() > base_frames {
+                        env.frames.pop();
+                    }
+                    if env.env_frames.len() > base_env_frames {
+                        env.env_frames.pop();
+                    }
+                    if env.func_frames.len() > base_func_frames {
+                        env.func_frames.pop();
+                    }
+                    if env.import_frames.len() > base_import_frames {
+                        env.import_frames.pop();
+                    }
+                    if env.harvest_frames.len() > base_harvest_frames {
+                        env.harvest_frames.pop();
+                    }
+                    // A conditional block never terminates the enclosing
+                    // walk: some path passes through it. Only an
+                    // unconditional terminal block ends the walk, exactly
+                    // like the flat walk's guard semantics.
+                    if !inner.falls_through
+                        && matches!(classify_guard(guard.as_ref()), GuardClass::Unconditional)
+                    {
+                        out.falls_through = false;
+                        return Ok(out);
+                    }
+                }
+                super::closure::LoweredStep::Leaf(step) => {
+                    self.visits += 1;
+                    let bare = step.kind.bare_module_marker().is_some();
+                    let visible_idx = if bare {
+                        visible.saturating_sub(1)
+                    } else {
+                        *visible
+                    };
+                    if self.walk_checked_leaf(step, env, scope, depth, visible_idx, &mut out)? {
+                        return Ok(out);
+                    }
+                    if !bare {
+                        *visible += 1;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
     #[allow(clippy::too_many_lines)]
     fn walk_body(
         &mut self,
@@ -4750,66 +5050,17 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         };
         for (idx, step) in steps.iter().enumerate() {
             self.visits += 1;
-            // The read site carries the conjunction of every enclosing
-            // guard, not just the step's own: a loop variable declared
-            // under a block guard reads cleanly anywhere beneath it.
-            // A bare step under no guard keeps a bare site, so
-            // top-level coverage is unchanged.
-            let site = match (&scope.site, &step.guard) {
-                (None, None) => None,
-                (Some(rule), None) | (None, Some(rule)) => Some(rule.clone()),
-                (Some(outer), Some(own)) => Some(GuardExpr::all(vec![outer.clone(), own.clone()])),
-            };
             // User-visible numbering skips bare module markers so
             // `IMPORT [MOD]` directives never shift `step N` in errors.
             let visible_idx = oxdock_parser::visible_step_number(steps, idx).saturating_sub(1);
-            let scoped = Scope {
-                label: scope.label,
-                ret: scope.ret.clone(),
-                loops: scope.loops,
-                switches: scope.switches,
-                site,
-                line: step.line,
-                col: step.col,
-                idx: visible_idx,
-            };
-            let scope = &scoped;
             // Positional scopes mirror execution exactly: pushed
             // before the guard check, restored after the step, even
             // for dead steps (net effect zero there).
             for _ in 0..step.scope_enter {
                 env.push_frame();
             }
-            // Guard `[env:KEY]` references read the environment: they
-            // need the same declaration as any other use. Checked
-            // before the step runs, mirroring evaluation order.
-            if let Some(guard) = step.guard.as_ref()
-                && !matches!(classify_guard(Some(guard)), GuardClass::Dead)
-            {
-                let mut names = Vec::new();
-                Self::guard_env_names(guard, &mut names);
-                for name in names {
-                    self.check_env_name(env, &name, "env:", scope)?;
-                }
-            }
-            match classify_guard(step.guard.as_ref()) {
-                GuardClass::Dead => {}
-                GuardClass::Conditional => {
-                    let inner = self.walk_step(step, env, scope, visible_idx, depth)?;
-                    out.has_return |= inner.has_return;
-                    out.bare_return |= inner.bare_return;
-                    out.types.extend(inner.types);
-                }
-                GuardClass::Unconditional => {
-                    let inner = self.walk_step(step, env, scope, visible_idx, depth)?;
-                    out.has_return |= inner.has_return;
-                    out.bare_return |= inner.bare_return;
-                    out.types.extend(inner.types);
-                    if !inner.falls_through {
-                        out.falls_through = false;
-                        return Ok(out);
-                    }
-                }
+            if self.walk_checked_leaf(step, env, scope, depth, visible_idx, &mut out)? {
+                return Ok(out);
             }
             for _ in 0..step.scope_exit {
                 if env.frames.len() > base_frames {
