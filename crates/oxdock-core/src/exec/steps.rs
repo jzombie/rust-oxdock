@@ -807,25 +807,86 @@ fn teardown_tasks_on_error<P: ProcessManager>(state: &mut ExecState<P>) {
     }
 }
 
+/// Single owner for flow-vs-leaf routing. Both dispatch sites
+/// consume this, so a new compound shape updates once.
+macro_rules! compound_step_pat {
+    () => {
+        StepKind::FuncDef { .. }
+            | StepKind::Call { .. }
+            | StepKind::Return { .. }
+            | StepKind::ImportFile { .. }
+            | StepKind::ImportFuncs { .. }
+            | StepKind::While { .. }
+            | StepKind::Break
+            | StepKind::Continue
+            | StepKind::For { .. }
+            | StepKind::If { .. }
+            | StepKind::Switch { .. }
+            | StepKind::Timeout { .. }
+            | StepKind::Fail { .. }
+            | StepKind::Isolated { .. }
+            | StepKind::WithIo { .. }
+            | StepKind::Bind {
+                rhs: oxdock_parser::BindRhs::Capture(_),
+                ..
+            }
+    };
+}
+
+/// Flow-vs-leaf router consuming the single structural pattern.
+/// `execute_steps_inner` branches on this; the single-step leaf
+/// `match cmd` below dispatches through its own `compound_step_pat!`
+/// arm, so both sites share one pattern owner with zero `unreachable!`
+/// branches in the single-step path.
+fn step_routes_to_flow(cmd: &StepKind) -> bool {
+    if let compound_step_pat!() = cmd {
+        return true;
+    }
+    false
+}
+
+/// Bundled inputs for [`execute_single_step_with_generation`]. One
+/// struct parameter keeps the call sites readable without an
+/// argument-count override; `with_io`, capture setup, and the inner
+/// loop all construct it from the same named fields.
+pub(super) struct SingleStepArgs<'a, P: ProcessManager> {
+    pub(super) state: &'a mut ExecState<P>,
+    pub(super) process: &'a mut P,
+    pub(super) cmd: &'a StepKind,
+    pub(super) generation: usize,
+    pub(super) idx: usize,
+    pub(super) stdin: CommandStdin,
+    pub(super) expose_stdin: bool,
+    pub(super) out: Option<StreamHandle>,
+    pub(super) err: Option<StreamHandle>,
+    pub(super) out_pipe: Option<Arc<PipeInner>>,
+    pub(super) stdin_pipe: Option<Arc<PipeInner>>,
+    pub(super) tty: Option<TtyRequest>,
+    pub(super) line: usize,
+    pub(super) col: usize,
+}
+
 /// Execute a single step with an explicit generation and index.
 /// Used by `with_io` to preserve the parent step's index for assertion window keys.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
-    state: &mut ExecState<P>,
-    process: &mut P,
-    cmd: &StepKind,
-    generation: usize,
-    idx: usize,
-    stdin: CommandStdin,
-    expose_stdin: bool,
-    out: Option<StreamHandle>,
-    err: Option<StreamHandle>,
-    out_pipe: Option<Arc<PipeInner>>,
-    stdin_pipe: Option<Arc<PipeInner>>,
-    tty: Option<TtyRequest>,
-    line: usize,
-    col: usize,
+    args: SingleStepArgs<'_, P>,
 ) -> DiagnosticResult<Flow> {
+    let SingleStepArgs {
+        state,
+        process,
+        cmd,
+        generation,
+        idx,
+        stdin,
+        expose_stdin,
+        out,
+        err,
+        out_pipe,
+        stdin_pipe,
+        tty,
+        line,
+        col,
+    } = args;
     let mut cx = StepCtx {
         state,
         process,
@@ -837,34 +898,12 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
         stdin_pipe,
         tty,
     };
-    // Compound steps (loops, functions, scoped wrappers) participate in
-    // Flow and dispatch through the Flow path; every other variant runs
-    // the leaf pipeline below and yields Done. `Bind` captures run
-    // through the flow path; every other `Bind` rhs runs leaf.
-    match cmd {
-        StepKind::FuncDef { .. }
-        | StepKind::Call { .. }
-        | StepKind::Return { .. }
-        | StepKind::ImportFile { .. }
-        | StepKind::ImportFuncs { .. }
-        | StepKind::While { .. }
-        | StepKind::Break
-        | StepKind::Continue
-        | StepKind::For { .. }
-        | StepKind::If { .. }
-        | StepKind::Switch { .. }
-        | StepKind::Timeout { .. }
-        | StepKind::Fail { .. }
-        | StepKind::Isolated { .. }
-        | StepKind::WithIo { .. }
-        | StepKind::Bind {
-            rhs: oxdock_parser::BindRhs::Capture(_),
-            ..
-        } => {
-            return dispatch_flow_step(cmd, &mut cx, generation, idx, line, col);
-        }
-        _ => {}
-    }
+    // Compound steps (loops, functions, imports, scoped wrappers)
+    // participate in Flow and dispatch through the Flow path; every
+    // other variant runs a leaf arm below and yields Done. `Bind`
+    // captures run through the flow path; every other `Bind` rhs
+    // runs leaf. The compound arm lives once in `compound_step_pat!`,
+    // so this `match` stays wildcard-free with zero `unreachable!`.
     match cmd {
         StepKind::Run(arg) => {
             let cmd = super::args::resolve_arg(arg, &mut cx)?;
@@ -1116,26 +1155,11 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
             // resolved at first coercion. Nothing to execute.
             Ok(())
         }
-        StepKind::FuncDef { .. }
-        | StepKind::Call { .. }
-        | StepKind::Return { .. }
-        | StepKind::ImportFile { .. }
-        | StepKind::ImportFuncs { .. }
-        | StepKind::While { .. }
-        | StepKind::Break
-        | StepKind::Continue
-        | StepKind::For { .. }
-        | StepKind::If { .. }
-        | StepKind::Switch { .. }
-        | StepKind::Timeout { .. }
-        | StepKind::Fail { .. }
-        | StepKind::Isolated { .. }
-        | StepKind::WithIo { .. }
-        | StepKind::Bind {
-            rhs: oxdock_parser::BindRhs::Capture(_),
-            ..
-        } => {
-            unreachable!("compound steps dispatch before this match")
+        // Single compound dispatch owner: every flow shape runs the
+        // Flow path straight from its arm, so there is no pre-match
+        // gate and zero `unreachable!()` branches.
+        compound_step_pat!() => {
+            return dispatch_flow_step(cmd, &mut cx, generation, idx, line, col);
         }
     }?;
     Ok(Flow::Done)
@@ -1233,69 +1257,47 @@ fn execute_steps_inner<P: ProcessManager>(args: InnerArgs<'_, P>) -> DiagnosticR
                 // Single dispatch table: compound steps run the Flow path;
                 // every other variant runs the shared leaf pipeline in
                 // `execute_single_step_with_generation`, so the two loops
-                // can never drift.
-                let flow_result: DiagnosticResult<Flow> = match &step.kind {
-                    StepKind::FuncDef { .. }
-                    | StepKind::Call { .. }
-                    | StepKind::Return { .. }
-                    | StepKind::ImportFile { .. }
-                    | StepKind::ImportFuncs { .. }
-                    | StepKind::While { .. }
-                    | StepKind::Break
-                    | StepKind::Continue
-                    | StepKind::For { .. }
-                    | StepKind::If { .. }
-                    | StepKind::Switch { .. }
-                    | StepKind::Timeout { .. }
-                    | StepKind::Fail { .. }
-                    | StepKind::Isolated { .. }
-                    | StepKind::WithIo { .. }
-                    | StepKind::Bind {
-                        rhs: oxdock_parser::BindRhs::Capture(_),
-                        ..
-                    } => {
-                        let mut cx = StepCtx {
-                            state,
-                            process,
-                            stdin: stdin.clone(),
-                            expose_stdin,
-                            out: out.clone(),
-                            err: err.clone(),
-                            out_pipe: out_pipe.clone(),
-                            stdin_pipe: stdin_pipe.clone(),
-                            tty: None,
-                        };
-                        dispatch_flow_step(
-                            &step.kind, &mut cx, generation, idx, step.line, step.col,
-                        )
+                // can never drift. Routing lives once in
+                // `compound_step_pat!()` via `step_routes_to_flow`.
+                let flow_result: DiagnosticResult<Flow> = if step_routes_to_flow(&step.kind) {
+                    let mut cx = StepCtx {
+                        state,
+                        process,
+                        stdin: stdin.clone(),
+                        expose_stdin,
+                        out: out.clone(),
+                        err: err.clone(),
+                        out_pipe: out_pipe.clone(),
+                        stdin_pipe: stdin_pipe.clone(),
+                        tty: None,
+                    };
+                    dispatch_flow_step(&step.kind, &mut cx, generation, idx, step.line, step.col)
+                } else {
+                    let flow = execute_single_step_with_generation(SingleStepArgs {
+                        state,
+                        process,
+                        cmd: &step.kind,
+                        generation,
+                        idx,
+                        stdin: stdin.clone(),
+                        expose_stdin,
+                        out: out.clone(),
+                        err: err.clone(),
+                        out_pipe: out_pipe.clone(),
+                        stdin_pipe: stdin_pipe.clone(),
+                        tty: None,
+                        line: step.line,
+                        col: step.col,
+                    })?;
+                    if matches!(
+                        &step.kind,
+                        StepKind::Env { .. }
+                            | StepKind::InheritEnv { .. }
+                            | StepKind::IsolatedInheritEnv { .. }
+                    ) {
+                        sync_iteration_assert_needles(state, steps, generation)?;
                     }
-                    _ => {
-                        let flow = execute_single_step_with_generation(
-                            state,
-                            process,
-                            &step.kind,
-                            generation,
-                            idx,
-                            stdin.clone(),
-                            expose_stdin,
-                            out.clone(),
-                            err.clone(),
-                            out_pipe.clone(),
-                            stdin_pipe.clone(),
-                            None,
-                            step.line,
-                            step.col,
-                        )?;
-                        if matches!(
-                            &step.kind,
-                            StepKind::Env { .. }
-                                | StepKind::InheritEnv { .. }
-                                | StepKind::IsolatedInheritEnv { .. }
-                        ) {
-                            sync_iteration_assert_needles(state, steps, generation)?;
-                        }
-                        Ok(flow)
-                    }
+                    Ok(flow)
                 };
                 flow_result
             }
@@ -1948,5 +1950,64 @@ mod step_error_tests {
             format!("{err:#}").starts_with("step 1, line 7: "),
             "prefix names the line with no column: {err:#}"
         );
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::step_routes_to_flow;
+    use oxdock_parser::StepKind;
+
+    /// Both import shapes route to Flow through the single
+    /// `compound_step_pat!()` owner. Dropping the macro's import pair
+    /// fails compilation (`E0004`) at
+    /// `execute_single_step_with_generation`.
+    #[test]
+    fn both_import_shapes_route_to_flow() {
+        let full = StepKind::ImportFile {
+            path: "mod.ox".to_string(),
+            alias: "m".to_string(),
+        };
+        assert!(step_routes_to_flow(&full), "full import routes to Flow");
+        let harvest = StepKind::ImportFuncs {
+            path: "mod.ox".to_string(),
+            alias: None,
+            func_names: vec!["f".to_string()],
+            type_names: vec![],
+        };
+        assert!(
+            step_routes_to_flow(&harvest),
+            "harvest import routes to Flow"
+        );
+    }
+
+    #[test]
+    fn leaf_and_compound_sanity() {
+        use oxdock_parser::BindRhs;
+        use oxdock_parser::Expr;
+        let ctrl = StepKind::Break;
+        // Break is compound (loop control), so it routes to Flow.
+        assert!(step_routes_to_flow(&ctrl));
+        let leaf = StepKind::TypeAlias {
+            name: "T".to_string(),
+            target: "TEXT".to_string(),
+        };
+        assert!(!step_routes_to_flow(&leaf), "leaf TYPE stays leaf");
+        // `Bind` splits on payload: `Capture` runs the Flow path,
+        // every other rhs runs leaf.
+        let capture = StepKind::Bind {
+            var: "x".to_string(),
+            decl_type: "TEXT".to_string(),
+            is_const: false,
+            rhs: BindRhs::Capture(Box::new(StepKind::Break)),
+        };
+        assert!(step_routes_to_flow(&capture), "bind capture routes to Flow");
+        let expr = StepKind::Bind {
+            var: "x".to_string(),
+            decl_type: "TEXT".to_string(),
+            is_const: false,
+            rhs: BindRhs::Expr(Expr::FreshPipe),
+        };
+        assert!(!step_routes_to_flow(&expr), "bind expr stays leaf");
     }
 }

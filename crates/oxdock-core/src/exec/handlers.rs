@@ -2204,22 +2204,22 @@ pub(crate) fn with_io<P: ProcessManager>(
         resolve_io_streams(cx, bindings, cmd)?;
     let tty = tty_request(bindings, cmd)?;
 
-    super::steps::execute_single_step_with_generation(
-        cx.state,
-        cx.process,
+    super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+        state: cx.state,
+        process: cx.process,
         cmd,
         generation,
         idx,
-        step_stdin,
-        next_expose_stdin,
-        step_stdout,
-        step_stderr,
+        stdin: step_stdin,
+        expose_stdin: next_expose_stdin,
+        out: step_stdout,
+        err: step_stderr,
         out_pipe,
         stdin_pipe,
         tty,
-        0,
-        0,
-    )
+        line: 0,
+        col: 0,
+    })
 }
 
 /// Extract the pty request from `WITH_IO` bindings, enforcing the
@@ -3485,26 +3485,26 @@ pub(crate) fn assign_capture<P: ProcessManager>(
     }
     let sink = Arc::new(super::capture::new_spill_buffer());
     let capture_out = Some(StreamHandle::Stream(sink.writer()));
-    let flow = super::steps::execute_single_step_with_generation(
-        cx.state,
-        cx.process,
+    let flow = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+        state: cx.state,
+        process: cx.process,
         cmd,
         generation,
         idx,
-        cx.stdin.clone(),
-        cx.expose_stdin,
-        capture_out,
-        cx.err.clone(),
+        stdin: cx.stdin.clone(),
+        expose_stdin: cx.expose_stdin,
+        out: capture_out,
+        err: cx.err.clone(),
         // Capture owns stdout (parse rejects stdout pipes here), so there
         // is no backend to carry.
-        None,
-        None,
+        out_pipe: None,
+        stdin_pipe: None,
         // A `WITH_IO [tty]` capture re-resolves its own request when the
         // inner step runs through `with_io`; ambient carriage stays empty.
-        cx.tty,
-        0,
-        0,
-    )?;
+        tty: cx.tty,
+        line: 0,
+        col: 0,
+    })?;
     match flow {
         Flow::Done => {}
         Flow::Break { idx } => {
