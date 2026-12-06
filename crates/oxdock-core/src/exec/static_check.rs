@@ -5282,6 +5282,83 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             bare_return: false,
             types: Vec::new(),
         };
+        // Single payload owner (`StepKind::as_import`, shared with
+        // the pre-pass record path and dispatch): the `ImportFile` /
+        // `ImportFuncs` match lives once in the parser, so the static
+        // walk never restates the discriminant to read payloads.
+        // `Full` scopes like a file import; `Harvest` scopes an
+        // aliased harvest, self-records a bare module marker, and
+        // accumulates bare `TYPE` harvests. Exhaustive with no
+        // wildcard and zero `unreachable!()`: a future import shape
+        // fails compilation at this match.
+        if let Some(import) = step.kind.as_import() {
+            self.check_step_args(&step.kind, env, scope, idx, depth)?;
+            match import {
+                oxdock_parser::StepImport::Full { path, alias } => {
+                    // Block-scoped linkage: the import resolves here
+                    // (in execution order) and unwinds with the
+                    // enclosing frame, instead of leaking into the
+                    // unit table.
+                    self.record_walk_import(alias, path, step.guard.as_ref(), env, None);
+                }
+                oxdock_parser::StepImport::Harvest {
+                    path,
+                    alias,
+                    type_names,
+                    ..
+                } => {
+                    // Aliased harvests scope like file imports; bare
+                    // module markers (`IMPORT [TEST]`) self-record
+                    // `TEST -> host TEST` so host-type gating sees them.
+                    // Bare `TYPE` harvests accumulate into the walk's
+                    // harvest frames in execution order (file and host
+                    // alike), so a use before its `IMPORT` finds nothing
+                    // visible and fails closed; the frozen table behind
+                    // the gate still validates every name unit-wide.
+                    if let Some(alias) = alias {
+                        let allowed = if type_names.is_empty() {
+                            None
+                        } else {
+                            Some(type_names.to_vec())
+                        };
+                        self.record_walk_import(alias, path, step.guard.as_ref(), env, allowed);
+                    } else if super::closure::ImportDirective::host_module(&step.kind).is_some()
+                        && self.exec.module_table.modules.contains_key(path)
+                    {
+                        // Bare marker binds host-directly without file
+                        // resolution: a sibling file named like the host
+                        // must never hijack `IMPORT [TEST]` here, mirroring
+                        // runtime and `unit_imports`. Single shape owner:
+                        // `host_module` (via parser `bare_module_marker`)
+                        // decides the marker shape, so the walk cannot
+                        // disagree with lowering on what counts.
+                        env.append_import_target(
+                            path.to_string(),
+                            None,
+                            Some(path.to_string()),
+                            step.guard.clone(),
+                            None,
+                        );
+                    }
+                    if oxdock_parser::is_bare_type_harvest_parts(alias, type_names) {
+                        for name in type_names {
+                            // Per-scope shape: defining-namespace tag for
+                            // this branch, so `IF`/`ELSE` siblings reuse
+                            // one bare name with distinct shapes. Same-block
+                            // distinct shapes fail closed in `append_harvest`
+                            // (like the runtime scope-frame collision);
+                            // disjoint siblings never meet (forks discard).
+                            // `None` (builtins, single-file unknowns) gates
+                            // the name and falls back to the frozen table
+                            // and builtin branches.
+                            let tag = self.static_harvest_shape(path, name);
+                            env.append_harvest(name.clone(), tag, path)?;
+                        }
+                    }
+                }
+            }
+            return Ok(live);
+        }
         match &step.kind {
             StepKind::Return { expr, is_bare } => {
                 match &scope.ret {
@@ -5793,71 +5870,6 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 // becomes readable from here on in this scope.
                 self.check_step_args(&step.kind, env, scope, idx, depth)?;
                 env.declare_env(key.clone());
-                Ok(live)
-            }
-            StepKind::ImportFile { path, alias } => {
-                // Block-scoped linkage: the import resolves here (in
-                // execution order) and unwinds with the enclosing
-                // frame, instead of leaking into the unit table.
-                self.check_step_args(&step.kind, env, scope, idx, depth)?;
-                self.record_walk_import(alias, path, step.guard.as_ref(), env, None);
-                Ok(live)
-            }
-            StepKind::ImportFuncs {
-                path,
-                alias,
-                type_names,
-                ..
-            } => {
-                // Aliased harvests scope like file imports; bare
-                // module markers (`IMPORT [TEST]`) self-record
-                // `TEST -> host TEST` so host-type gating sees them.
-                // Bare `TYPE` harvests accumulate into the walk's
-                // harvest frames in execution order (file and host
-                // alike), so a use before its `IMPORT` finds nothing
-                // visible and fails closed; the frozen table behind
-                // the gate still validates every name unit-wide.
-                self.check_step_args(&step.kind, env, scope, idx, depth)?;
-                if let Some(alias) = alias {
-                    let allowed = if type_names.is_empty() {
-                        None
-                    } else {
-                        Some(type_names.clone())
-                    };
-                    self.record_walk_import(alias, path, step.guard.as_ref(), env, allowed);
-                } else if super::closure::ImportDirective::host_module(&step.kind).is_some()
-                    && self.exec.module_table.modules.contains_key(path)
-                {
-                    // Bare marker binds host-directly without file
-                    // resolution: a sibling file named like the host
-                    // must never hijack `IMPORT [TEST]` here, mirroring
-                    // runtime and `unit_imports`. Single shape owner:
-                    // `host_module` (via parser `bare_module_marker`)
-                    // decides the marker shape, so the walk cannot
-                    // disagree with lowering on what counts.
-                    env.append_import_target(
-                        path.clone(),
-                        None,
-                        Some(path.clone()),
-                        step.guard.clone(),
-                        None,
-                    );
-                }
-                if oxdock_parser::is_bare_type_harvest_parts(alias.as_deref(), type_names) {
-                    for name in type_names {
-                        // Per-scope shape: defining-namespace tag for
-                        // this branch, so `IF`/`ELSE` siblings reuse
-                        // one bare name with distinct shapes. Same-block
-                        // distinct shapes fail closed in `append_harvest`
-                        // (like the runtime scope-frame collision);
-                        // disjoint siblings never meet (forks discard).
-                        // `None` (builtins, single-file unknowns) gates
-                        // the name and falls back to the frozen table
-                        // and builtin branches.
-                        let tag = self.static_harvest_shape(path, name);
-                        env.append_harvest(name.clone(), tag, path)?;
-                    }
-                }
                 Ok(live)
             }
             _ => {
