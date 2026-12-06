@@ -1426,12 +1426,14 @@ pub fn validate_script_closure<P: ProcessManager>(
             },
         )?;
         let entry_harvest_scopes = entry_harvest_scopes(
+            directives
+                .get(&super::closure::UnitId::ENTRY)
+                .map_or(&[][..], Vec::as_slice),
             blocks
                 .get(&super::closure::UnitId::ENTRY)
                 .map_or(&[][..], Vec::as_slice),
             &all_funcs,
             &top_harvests,
-            &exec.module_table,
         );
         // Per-file harvest views for module functions called during
         // their own file's init: lexical like the entry. Calls from
@@ -1444,11 +1446,11 @@ pub fn validate_script_closure<P: ProcessManager>(
         for (idx, file) in files.iter().enumerate() {
             let unit = super::closure::UnitId((idx as u32).saturating_add(1));
             for (key, scoped) in unit_harvest_scopes(
+                directives.get(&unit).map_or(&[][..], Vec::as_slice),
                 blocks.get(&unit).map_or(&[][..], Vec::as_slice),
                 &all_funcs,
                 &top_harvests,
                 &file.key,
-                &exec.module_table,
             ) {
                 file_harvest_scopes.insert(key.in_unit(file.key.clone()), scoped);
             }
@@ -2696,38 +2698,28 @@ fn unit_earliest_calls(
     earliest
 }
 
-/// Ordered top-level bare-harvest imports of one unit's steps:
-/// (name, step idx) in textual order. Block-local harvests never
-/// land here: only depth-zero top-level harvests seed functions,
-/// so a block-defined `FUNC` can never observe an enclosing `IF`
-/// block harvest that its runtime call floor would hide.
-fn unit_ordered_harvests(
-    lowered: &[super::closure::LoweredStep],
-    table: &oxdock_parser::ModuleTable,
-) -> Vec<(String, usize)> {
-    // Single enumeration owner: the caller passes pre-folded blocks,
-    // then `lower_imports` reuses them
-    // (`ImportDirective::lower` decides file-vs-host-vs-bare, dead
-    // guards prune identically). Only unit-top sites seed the order;
-    // block-nested and dead imports resolve from walk frames instead
-    // (or nowhere). The probe only selects the `FileHarvest` vs
-    // `HostTypes` variant: both arms feed the same bare-name order,
-    // so positions and names are probe-independent and a closed probe
-    // keeps this helper free of filesystem context.
-    let imported = super::closure::lower_imports(lowered, table, |_| false);
+/// Ordered top-level bare-harvest imports of one unit's compiled
+/// directives: (name, step idx) in walk order. Block-local harvests
+/// never land here: only depth-zero top-level harvests seed
+/// functions, so a block-defined `FUNC` can never observe an
+/// enclosing `IF` block harvest that its runtime call floor would
+/// hide. Reads the compiled `SitedDirective`s directly (live-only,
+/// walk-ordered like `lower_imports`), so the file-vs-host decision
+/// never re-runs through a table or probe.
+fn unit_ordered_harvests(directives: &[super::closure::SitedDirective]) -> Vec<(String, usize)> {
     let mut ordered: Vec<(String, usize)> = Vec::new();
-    for (directive, step_idx, is_unit_top, _) in imported {
-        if !is_unit_top {
+    for sited in directives {
+        if !sited.is_unit_top {
             continue;
         }
         // Single projection owner: file and host bare sites feed the
         // same name order, so positions stay probe-independent.
-        let Some(site) = directive.bare_type_harvest() else {
+        let Some(site) = sited.directive.bare_type_harvest() else {
             continue;
         };
         for t in site.types() {
             if !ordered.iter().any(|(n, _)| n == t) {
-                ordered.push((t.clone(), step_idx));
+                ordered.push((t.clone(), sited.step_idx));
             }
         }
     }
@@ -2740,13 +2732,13 @@ fn unit_ordered_harvests(
 /// (uncalled, single-file probes) fall back to the full union:
 /// dead code stays lenient like the single-file probes.
 fn unit_harvest_scopes(
+    directives: &[super::closure::SitedDirective],
     lowered: &[super::closure::LoweredStep],
     all_funcs: &HashMap<String, FuncInfo>,
     top_harvests: &HashMap<String, HashMap<String, super::state::TypeHarvestOrigin>>,
     unit: &str,
-    table: &oxdock_parser::ModuleTable,
 ) -> HashMap<FuncSite, HashMap<String, super::state::TypeHarvestOrigin>> {
-    let ordered = unit_ordered_harvests(lowered, table);
+    let ordered = unit_ordered_harvests(directives);
     if ordered.is_empty() {
         return HashMap::new();
     }
@@ -2773,17 +2765,17 @@ fn unit_harvest_scopes(
 /// of [`unit_harvest_scopes`]. Single owner for the entry path so
 /// the closure build and the checkers cannot drift.
 fn entry_harvest_scopes(
+    directives: &[super::closure::SitedDirective],
     lowered: &[super::closure::LoweredStep],
     all_funcs: &HashMap<String, FuncInfo>,
     top_harvests: &HashMap<String, HashMap<String, super::state::TypeHarvestOrigin>>,
-    table: &oxdock_parser::ModuleTable,
 ) -> HashMap<FuncSite, HashMap<String, super::state::TypeHarvestOrigin>> {
     unit_harvest_scopes(
+        directives,
         lowered,
         all_funcs,
         top_harvests,
         super::import::ENTRY_UNIT,
-        table,
     )
 }
 

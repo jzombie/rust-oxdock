@@ -11681,6 +11681,39 @@ fn nested_funcdef_own_import_resolves_in_own_frame() {
 }
 
 #[test]
+fn entry_alias_imported_after_call_stays_invisible_in_callee() {
+    // Earliest-call truncation: `F` is called before `LIB` is
+    // imported (func names hoist at parse, so the forward call
+    // parses while the alias still registers at its import line),
+    // so the callee overlay drops the later import and the reference
+    // fails closed instead of resolving through the full table.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxdock",
+        indoc! {r#"
+                FUNC FOO(): STRING {
+                 RETURN "a"
+                }
+                EXPORT FOO
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        LET $v: STRING = F()
+        IMPORT ["a.oxdock" AS LIB]
+        FUNC F(): STRING { RETURN LIB::FOO() }
+    "#});
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("post-call import must stay invisible in the callee");
+    assert!(
+        format!("{err:#}").contains("LIB::FOO"),
+        "callee must fail on the truncated alias, got: {err:#}"
+    );
+}
+
+#[test]
 fn same_step_let_not_visible_inside_called_func() {
     // `LET $v = F()` binds `$v` after `F` returns, so `F` reading `$v`
     // fails statically even though the declaration shares the call's

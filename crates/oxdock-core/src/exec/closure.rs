@@ -549,6 +549,10 @@ pub(crate) struct CollectedSite {
     pub live: bool,
 }
 
+/// Test-only import lowering: production harvest order reads the
+/// compiled `SitedDirective`s through `unit_ordered_harvests`, so
+/// only single-file probes and unit tests lower here.
+#[cfg(test)]
 pub fn lower_imports(
     lowered: &[LoweredStep],
     table: &ModuleTable,
