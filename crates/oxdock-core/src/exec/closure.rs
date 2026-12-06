@@ -517,6 +517,19 @@ pub struct SitedDirective {
     pub defining: Option<String>,
 }
 
+/// One conservative import site: every `IMPORT` the builder recorded,
+/// live or dead, unit-top or nested, with its compile-once defining
+/// file key. Validation-only retention: `merge_harvests_in` and
+/// `collect_func_harvest_edges` check dead and nested harvests like
+/// expansion does, so they read this recording instead of re-walking
+/// blocks. Carries no `ImportSiteId`: live numbering stays dense on
+/// `SitedDirective`, and this vec never feeds bitsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConservativeSite {
+    pub directive: ImportDirective,
+    pub defining: Option<String>,
+}
+
 /// One lowered import site with explicit liveness: dead-guarded
 /// sites record with `live: false` instead of being pruned during
 /// collection, so live consumers filter and conservative consumers
@@ -548,28 +561,6 @@ pub fn lower_imports(
     out
 }
 
-/// Conservative import enumeration for validation: every `IMPORT`
-/// site in walk order, including dead-guard and nested-body sites
-/// that never execute. Validation is conservative like expansion,
-/// so a broken harvest fails even where it cannot run. Single owner
-/// with `lower_imports`: the leaf classification runs through
-/// `ImportDirective::lower` once; only the dead-guard filter differs.
-pub fn lower_imports_conservative(
-    lowered: &[LoweredStep],
-    table: &ModuleTable,
-    mut probe_file: impl FnMut(&str) -> bool,
-) -> Vec<(
-    ImportDirective,
-    usize,
-    bool,
-    Option<oxdock_parser::GuardExpr>,
-)> {
-    collect_sites(lowered, table, &mut probe_file)
-        .into_iter()
-        .map(|site| (site.directive, site.step_idx, site.is_unit_top, site.guard))
-        .collect()
-}
-
 pub(crate) fn lowered_leaf_count(nodes: &[LoweredStep]) -> usize {
     nodes
         .iter()
@@ -580,8 +571,8 @@ pub(crate) fn lowered_leaf_count(nodes: &[LoweredStep]) -> usize {
         .sum()
 }
 
-/// Single recording owner behind `lower_imports` and
-/// `lower_imports_conservative`: every `IMPORT` site in walk order
+/// Single recording owner behind `lower_imports` and the builder's
+/// conservative retention: every `IMPORT` site in walk order
 /// with its liveness, never pruned. Dead blocks are entered and
 /// their leaves record with `live: false`, so later `step_idx`
 /// values stay aligned with the raw indices
@@ -693,6 +684,12 @@ fn collect_imports(
     }
 }
 
+/// Test-only numbering owner: tests compile directives through the
+/// same `lower_imports` owner without a builder (no files exist, so
+/// bare markers stay file-shaped). Production numbering lives
+/// inline in `ClosureBuilder::finish`, which pairs each dense site
+/// with its resolved defining key.
+#[cfg(test)]
 pub(crate) fn with_sites(
     unit: UnitId,
     directives: Vec<(
@@ -823,12 +820,14 @@ impl ClosureGraph {
 }
 
 /// What `ClosureBuilder::build` returns: the transitive file closure
-/// plus the folded blocks and live-filtered, defining-resolved
-/// directives every downstream table reads.
+/// plus the folded blocks, the live-filtered defining-resolved
+/// directives every downstream table reads, and the conservative
+/// recording (live and dead) validation checks.
 pub(crate) struct BuiltClosure {
     pub files: Vec<super::import::ClosureFile>,
     pub blocks: HashMap<UnitId, Vec<LoweredStep>>,
     pub directives: HashMap<UnitId, Vec<SitedDirective>>,
+    pub conservative: HashMap<UnitId, Vec<ConservativeSite>>,
 }
 
 /// How deep one loaded unit walks for further imports: full units
@@ -988,11 +987,12 @@ impl<'a, P: oxdock_process::ProcessManager> ClosureBuilder<'a, P> {
     }
 
     /// Compile-once file-key resolution for alias projection: every
-    /// live `FileFull` / `FileHarvest` site records its defining file
+    /// `FileFull` / `FileHarvest` site records its defining file
     /// key now, so runtime never re-resolves paths. Host directives
     /// and unresolvable paths keep `None` (host fallback at read
-    /// time). Dead sites resolve nothing: the live filter drops them
-    /// first, so numbering stays dense like the old pruned walk.
+    /// time). Live sites feed dense `SitedDirective` numbering like
+    /// the old pruned walk; every site (live and dead) feeds the
+    /// conservative recording validation checks.
     fn finish(mut self) -> BuiltClosure {
         let entry_parent = self
             .state
@@ -1000,6 +1000,7 @@ impl<'a, P: oxdock_process::ProcessManager> ClosureBuilder<'a, P> {
             .as_ref()
             .and_then(|entry| entry.parent());
         let mut directives: HashMap<UnitId, Vec<SitedDirective>> = HashMap::new();
+        let mut conservative: HashMap<UnitId, Vec<ConservativeSite>> = HashMap::new();
         let mut units: Vec<UnitId> = self.collected.keys().copied().collect();
         units.sort_by_key(|unit| unit.0);
         for unit in units {
@@ -1011,46 +1012,60 @@ impl<'a, P: oxdock_process::ProcessManager> ClosureBuilder<'a, P> {
                     None => continue,
                 }
             };
-            let live: Vec<(
-                ImportDirective,
-                usize,
-                bool,
-                Option<oxdock_parser::GuardExpr>,
-            )> = self
-                .collected
-                .remove(&unit)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|site| site.live)
-                .map(|site| (site.directive, site.step_idx, site.is_unit_top, site.guard))
-                .collect();
-            let mut sited = with_sites(unit, live);
-            for directive in sited.iter_mut() {
-                let Some(file) = directive.directive.as_file() else {
-                    continue;
-                };
-                directive.defining = super::import::resolve_static_top_level(
-                    entry_parent.as_ref(),
-                    dir,
-                    &self.files,
-                    file.path,
-                    is_entry,
-                );
+            // Single resolve per site: the conservative recording keeps
+            // every defining key; live sites reuse the same key in
+            // their dense `SitedDirective` (numbered in walk order, no
+            // second probe pass). Dead sites move without cloning.
+            let mut sited: Vec<SitedDirective> = Vec::new();
+            let mut all: Vec<ConservativeSite> = Vec::new();
+            for site in self.collected.remove(&unit).unwrap_or_default() {
+                let defining = site.directive.as_file().and_then(|file| {
+                    super::import::resolve_static_top_level(
+                        entry_parent.as_ref(),
+                        dir,
+                        &self.files,
+                        file.path,
+                        is_entry,
+                    )
+                });
+                if site.live {
+                    all.push(ConservativeSite {
+                        directive: site.directive.clone(),
+                        defining: defining.clone(),
+                    });
+                    sited.push(SitedDirective {
+                        unit,
+                        site: ImportSiteId(sited.len() as u32),
+                        step_idx: site.step_idx,
+                        is_unit_top: site.is_unit_top,
+                        guard: site.guard,
+                        directive: site.directive,
+                        defining,
+                    });
+                } else {
+                    all.push(ConservativeSite {
+                        directive: site.directive,
+                        defining,
+                    });
+                }
             }
             directives.insert(unit, sited);
+            conservative.insert(unit, all);
         }
         BuiltClosure {
             files: self.files,
             blocks: self.blocks,
             directives,
+            conservative,
         }
     }
 }
 
 /// Single check for one host harvest: the named types must all be
 /// owned by the host module. Single owner behind the inline load
-/// check and the post-lowering sweep, so both fail with one key.
-fn check_host_harvest_types(
+/// check, the post-lowering sweep, and static validation, so all
+/// three fail with one key.
+pub(super) fn check_host_harvest_types(
     type_env: &super::state::TypeSnapshot,
     host: &str,
     types: &[String],
@@ -1091,12 +1106,14 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         steps,
         &built.files,
         &built.directives,
+        &built.conservative,
         state,
     )?;
     let BuiltClosure {
         files,
         blocks,
         directives,
+        ..
     } = built;
     let mut exports = Vec::new();
     for file in &files {
@@ -2243,9 +2260,9 @@ mod tests {
     fn collected_sites_mark_dead_guarded_harvest_not_live() {
         // Single recording owner: dead-guarded sites record with
         // `live: false` instead of being pruned, so the live filter
-        // reproduces the old pruned walk while conservative readers
-        // keep every site. Production paths: `lower_imports`
-        // (live-only) and `lower_imports_conservative` (all sites).
+        // reproduces the old pruned walk while the conservative
+        // recording keeps every site. Production paths: `lower_imports`
+        // (live-only) over `collect_sites` (all sites).
         use oxdock_parser::{Guard, Ns};
         let dead = GuardExpr::Predicate(Guard::Attr {
             ns: Ns::Bool,
@@ -2285,8 +2302,7 @@ mod tests {
         let live_only = lower_imports(&lowered, &table, |_| true);
         assert_eq!(live_only.len(), 1, "live filter reproduces the pruned walk");
         assert_eq!(live_only[0].1, 1);
-        let conservative = lower_imports_conservative(&lowered, &table, |_| true);
-        assert_eq!(conservative.len(), 2);
+        assert_eq!(all.len(), 2, "conservative recording keeps every site");
         // Dead-guarded block: entered with `live: false`, so the
         // trailing flat import keeps its raw index.
         let block_lowered = vec![

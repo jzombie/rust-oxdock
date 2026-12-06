@@ -886,65 +886,25 @@ fn with_scope_aliases<P: ProcessManager, R>(
 /// Collision checking lives in `build_unit_tables` (top-level only);
 /// persistence belongs to execution, so this records nothing and
 /// leaves runtime harvest state empty for `execute_steps`.
-/// Importer-unit resolution context: the directory the unit's paths
-/// resolve against, plus the entry-first probe flags. Bundled so the
-/// harvest walk probe and the file resolver read one entry-vs-file
-/// rule instead of restating it.
-#[derive(Clone, Copy)]
-struct ImporterCtx<'a> {
-    dir: &'a GuardedPath,
-    is_entry: bool,
-    entry_parent: Option<&'a GuardedPath>,
-}
-
-impl<'a> ImporterCtx<'a> {
-    /// Entry-unit context: entry-first closure-key probing against
-    /// the live base, with the entry parent for sibling lookup.
-    /// Single owner for the entry combination so call sites cannot
-    /// pair `is_entry: true` with a missing parent by hand.
-    fn entry(dir: &'a GuardedPath, entry_parent: Option<&'a GuardedPath>) -> Self {
-        Self {
-            dir,
-            is_entry: true,
-            entry_parent,
-        }
-    }
-
-    /// File-unit context: resolution purely against the file's own
-    /// directory, never entry-first and never with a parent.
-    fn file(dir: &'a GuardedPath) -> Self {
-        Self {
-            dir,
-            is_entry: false,
-            entry_parent: None,
-        }
-    }
-}
-
 /// Validate one `FileHarvest` site's type names against the defining
-/// file's exports. Strict file resolution: the walk already
-/// classified this site as a file harvest, so resolution failure
-/// fails closed instead of falling back to host.
+/// file's exports. Strict file resolution: the builder already
+/// classified this site as a file harvest and resolved its defining
+/// key, so a missing key fails closed instead of falling back to
+/// host.
 fn merge_file_harvest<P: ProcessManager>(
     exec: &ExecState<P>,
     files: &[ClosureFile],
-    ctx: ImporterCtx<'_>,
     path: &str,
+    defining: Option<&str>,
     type_names: &[String],
 ) -> DiagnosticResult<()> {
-    // Entry-first resolution shared with expansion:
-    // `resolve_static_top_level` probes the entry dir before `dir`
-    // for entry-unit imports, so an outside-workspace entry finds
-    // its sibling lib instead of aborting with "not in the import
-    // closure". Nested file units resolve purely against their own
-    // directory.
-    let Some(key) = super::import::resolve_static_top_level(
-        ctx.entry_parent,
-        ctx.dir,
-        files,
-        path,
-        ctx.is_entry,
-    ) else {
+    // Entry-first resolution ran once in the builder (`finish` probes
+    // the entry dir before the unit dir for entry-unit imports, so an
+    // outside-workspace entry finds its sibling lib instead of
+    // aborting with "not in the import closure"). Nested file units
+    // resolve purely against their own directory. Validation reuses
+    // the recorded key, never re-probes.
+    let Some(key) = defining else {
         return Err(check_diag::import_not_in_closure(path));
     };
     let Some(file) = files.iter().find(|f| f.key == key) else {
@@ -976,112 +936,70 @@ fn merge_file_harvest<P: ProcessManager>(
 /// Validate one `HostTypes` site's type names against the host
 /// module. Strict host check: the walk already classified this site
 /// as a host harvest, so resolution never probes the filesystem.
+/// Delegates to the closure-owned host check, so build-time and
+/// validation-time failures share one key.
 fn merge_host_harvest<P: ProcessManager>(
     exec: &ExecState<P>,
     path: &str,
     type_names: &[String],
 ) -> DiagnosticResult<()> {
     if exec.module_table.modules.contains_key(path) {
-        if let Some(missing) = exec.type_env.missing_host_harvest(path, type_names) {
-            return Err(check_diag::import_unknown_type(path, &missing, None));
-        }
-        return Ok(());
+        return super::closure::check_host_harvest_types(&exec.type_env, path, type_names);
     }
     Err(check_diag::import_not_in_closure(path))
 }
 
 /// Bare-harvest edges (#322): (importing unit, base) to defining
-/// file, walked per importing file (entry keyed `"entry"`). Path
-/// resolution reuses the shared static top-level resolver, so
-/// defining keys match the runtime harvest map exactly. Host paths
-/// are skipped: host funcs resolve through the host map.
-/// Single classification owner: fold markers once with
-/// `lower_blocks`, then enumerate every `IMPORT` site through the
-/// conservative walk (`ImportDirective::lower` decides
-/// file-vs-host-vs-bare). Nested and dead-guard bodies included:
-/// validation is conservative, like expansion; unexecuted
-/// conditional harvests fail loud at runtime.
+/// file, read off the builder's conservative recording (entry keyed
+/// `"entry"`). Host paths are skipped: host funcs resolve through
+/// the host map. Single conservative owner with `merge_harvests_in`:
+/// nested and dead-guard bodies validate like expansion, so
+/// unexecuted conditional harvests fail loud at runtime.
 fn collect_func_harvest_edges<P: ProcessManager>(
     exec: &ExecState<P>,
-    files: &[ClosureFile],
-    steps: &[Step],
-    ctx: ImporterCtx<'_>,
+    site: &super::closure::ConservativeSite,
     unit: &str,
     out: &mut HashMap<(String, String), String>,
 ) -> DiagnosticResult<()> {
-    let lowered = super::closure::lower_blocks(steps);
-    let sites = super::closure::lower_imports_conservative(&lowered, &exec.module_table, |path| {
-        super::import::resolve_static_top_level(
-            ctx.entry_parent,
-            ctx.dir,
-            files,
-            path,
-            ctx.is_entry,
-        )
-        .is_some()
-    });
-    for (directive, ..) in sites {
-        let Some(site) = directive.bare_func_harvest() else {
-            continue;
-        };
-        if exec.module_table.modules.contains_key(site.path) {
-            continue;
-        }
-        let Some(key) = super::import::resolve_static_top_level(
-            ctx.entry_parent,
-            ctx.dir,
-            files,
-            site.path,
-            ctx.is_entry,
-        ) else {
-            return Err(check_diag::import_not_in_closure(site.path));
-        };
-        for name in site.funcs {
-            out.insert((unit.to_string(), name.clone()), key.clone());
-        }
+    let Some(harvest) = site.directive.bare_func_harvest() else {
+        return Ok(());
+    };
+    if exec.module_table.modules.contains_key(harvest.path) {
+        return Ok(());
+    }
+    let Some(key) = site.defining.as_deref() else {
+        return Err(check_diag::import_not_in_closure(harvest.path));
+    };
+    for name in harvest.funcs {
+        out.insert((unit.to_string(), name.clone()), key.to_string());
     }
     Ok(())
 }
 
-/// Validate every `IMPORT [TYPE ...]` harvest in `steps` (including
-/// nested bodies: validation is conservative, like expansion).
-/// The caller supplies the importer-unit resolution context: entry
-/// selects entry-first closure-key resolution, file units resolve
-/// purely against their own directory.
-fn merge_harvests_in<P: ProcessManager>(
+/// Validate every `IMPORT [TYPE ...]` harvest in the conservative
+/// recording (live, dead, and nested bodies alike: validation is
+/// conservative, like expansion). Each arm consumes the compiled
+/// classification without re-arbitrating: file sites resolve strictly
+/// as files, host sites check strictly as hosts.
+fn merge_harvests_from_conservative<P: ProcessManager>(
     exec: &ExecState<P>,
     files: &[ClosureFile],
-    steps: &[Step],
-    ctx: ImporterCtx<'_>,
+    conservative: &HashMap<super::closure::UnitId, Vec<super::closure::ConservativeSite>>,
 ) -> DiagnosticResult<()> {
-    // Single classification owner: fold markers once with
-    // `lower_blocks`, then enumerate every `IMPORT` site through the
-    // conservative walk (`ImportDirective::lower` decides
-    // file-vs-host-vs-bare). Unlike `unit_imports` the walk stays
-    // conservative: dead-guard and nested-body harvests validate like
-    // expansion even though they never execute. Each arm consumes
-    // the classification without re-arbitrating: file sites resolve
-    // strictly as files, host sites check strictly as hosts.
-    let lowered = super::closure::lower_blocks(steps);
-    let sites = super::closure::lower_imports_conservative(&lowered, &exec.module_table, |path| {
-        super::import::resolve_static_top_level(
-            ctx.entry_parent,
-            ctx.dir,
-            files,
-            path,
-            ctx.is_entry,
-        )
-        .is_some()
-    });
-    for (directive, ..) in sites {
-        match directive.type_harvest() {
-            Some(super::closure::TypeHarvestSite::File { path, types, .. }) => {
-                merge_file_harvest(exec, files, ctx, path, types)?;
+    // Sorted for deterministic diagnostics across units.
+    let mut units: Vec<super::closure::UnitId> = conservative.keys().copied().collect();
+    units.sort_by_key(|unit| unit.0);
+    for unit in units {
+        for site in &conservative[&unit] {
+            match site.directive.type_harvest() {
+                Some(super::closure::TypeHarvestSite::File { path, types, .. }) => {
+                    merge_file_harvest(exec, files, path, site.defining.as_deref(), types)?;
+                }
+                Some(super::closure::TypeHarvestSite::Host { host, types, .. }) => {
+                    merge_host_harvest(exec, host, types)?;
+                }
+                None => {}
             }
-            Some(super::closure::TypeHarvestSite::Host { host, types, .. }) => {
-                merge_host_harvest(exec, host, types)?;
-            }
-            None => {}
         }
     }
     Ok(())
@@ -1110,6 +1028,7 @@ pub fn validate_script_closure<P: ProcessManager>(
     entry: &[Step],
     files: &[super::import::ClosureFile],
     directives: &HashMap<super::closure::UnitId, Vec<super::closure::SitedDirective>>,
+    conservative: &HashMap<super::closure::UnitId, Vec<super::closure::ConservativeSite>>,
     exec: &mut ExecState<P>,
 ) -> DiagnosticResult<ClosureTargets> {
     for file in files {
@@ -1131,12 +1050,8 @@ pub fn validate_script_closure<P: ProcessManager>(
     // file-local defs stay per-file, so same-named types coexist.
     let entry_base = super::import::import_base(exec);
     let entry_parent = exec.entry_file.as_ref().and_then(|entry| entry.parent());
-    let entry_ctx = ImporterCtx::entry(&entry_base, entry_parent.as_ref());
     let outcome: DiagnosticResult<ClosureTargets> = (|| {
-        merge_harvests_in(exec, files, entry, entry_ctx)?;
-        for file in files {
-            merge_harvests_in(exec, files, &file.steps, ImporterCtx::file(&file.dir))?;
-        }
+        merge_harvests_from_conservative(exec, files, conservative)?;
         // Collect funcs per unit so params resolve in the defining
         // file's scope. Harvested funcs land under their import alias
         // (bare harvests stay bare); bodies check below.
@@ -1225,44 +1140,34 @@ pub fn validate_script_closure<P: ProcessManager>(
             // fails the closure even when unused.
             let mut to_harvest: Vec<super::typing::HarvestRequest> = Vec::new();
             {
-                // Bare-harvest universe derived from lowered import
-                // directives: one enumeration owner with execution
-                // (`ImportDirective::lower` plus `collect_imports`), so
-                // dead guards prune identically and `is_unit_top`
-                // marks top-level harvests. File harvests resolve to
-                // their defining file key; unresolved paths fall back
-                // to host names exactly like the previous step scan,
-                // failing closed later when no host owns the name.
-                let mut collect_unit = |importer: &str, steps: &[Step], ctx: ImporterCtx<'_>| {
-                    let lowered = super::closure::lower_blocks(steps);
-                    let directives =
-                        super::closure::lower_imports(&lowered, &exec.module_table, |path| {
-                            if ctx.is_entry {
-                                super::import::top_level_file_exists(exec, ctx.dir, &[], path)
-                            } else {
-                                super::import::top_level_file_exists(
-                                    exec,
-                                    ctx.dir,
-                                    std::slice::from_ref(ctx.dir),
-                                    path,
-                                )
-                            }
-                        });
-                    for (directive, _, is_unit_top, _) in directives {
-                        // Single projection owner: the file arm resolves
-                        // its defining key (falling back to host), the
-                        // host arm names its owner directly.
-                        match directive.bare_type_harvest() {
+                // Bare-harvest universe read off the compiled live
+                // directives: every unit-top and nested bare site with
+                // its recorded defining key, never re-lowering blocks
+                // or re-resolving paths. Unresolved file paths fall
+                // back to host names exactly like the previous step
+                // scan, failing closed later when no host owns the
+                // name. `is_unit_top` marks top-level harvests.
+                let mut units: Vec<super::closure::UnitId> = directives.keys().copied().collect();
+                units.sort_by_key(|unit| unit.0);
+                for unit in units {
+                    let importer: &str = if unit == super::closure::UnitId::ENTRY {
+                        super::import::ENTRY_UNIT
+                    } else {
+                        let Some(file) = files.get(unit.0 as usize - 1) else {
+                            continue;
+                        };
+                        file.key.as_str()
+                    };
+                    for sited in &directives[&unit] {
+                        // Single projection owner: the file arm reuses
+                        // the recorded defining key (falling back to
+                        // host), the host arm names its owner directly.
+                        match sited.directive.bare_type_harvest() {
                             Some(super::closure::BareHarvestSite::File { path, types }) => {
-                                let defining = super::import::resolve_static_top_level(
-                                    ctx.entry_parent,
-                                    ctx.dir,
-                                    files,
-                                    path,
-                                    ctx.is_entry,
-                                );
-                                let origin = match defining {
-                                    Some(file) => super::state::TypeHarvestOrigin::File { file },
+                                let origin = match sited.defining.as_deref() {
+                                    Some(file) => super::state::TypeHarvestOrigin::File {
+                                        file: file.to_string(),
+                                    },
                                     None => super::state::TypeHarvestOrigin::Host {
                                         host: path.to_string(),
                                     },
@@ -1272,7 +1177,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                                         importer: importer.to_string(),
                                         origin: origin.clone(),
                                         name: name.clone(),
-                                        top_level: is_unit_top,
+                                        top_level: sited.is_unit_top,
                                     });
                                 }
                             }
@@ -1284,17 +1189,13 @@ pub fn validate_script_closure<P: ProcessManager>(
                                             host: host.to_string(),
                                         },
                                         name: name.clone(),
-                                        top_level: is_unit_top,
+                                        top_level: sited.is_unit_top,
                                     });
                                 }
                             }
                             None => {}
                         }
                     }
-                };
-                collect_unit(super::import::ENTRY_UNIT, entry, entry_ctx);
-                for file in files {
-                    collect_unit(&file.key, &file.steps, ImporterCtx::file(&file.dir));
                 }
             }
             // Top-level harvest origins per unit for body seeding:
@@ -1480,26 +1381,24 @@ pub fn validate_script_closure<P: ProcessManager>(
                 }
             }
         }
-        // Bare-harvest edges (#322): walk the entry and every file for
-        // unaliased harvests, attributed to the file holding the step.
+        // Bare-harvest edges (#322): every conservative site for the
+        // entry and every file, attributed to the importing unit.
         // Entry imports key under the entry unit.
-        collect_func_harvest_edges(
-            exec,
-            files,
-            entry,
-            entry_ctx,
-            super::import::ENTRY_UNIT,
-            &mut harvested,
-        )?;
-        for file in files {
-            collect_func_harvest_edges(
-                exec,
-                files,
-                &file.steps,
-                ImporterCtx::file(&file.dir),
-                &file.key,
-                &mut harvested,
-            )?;
+        {
+            let entry_sites: &[super::closure::ConservativeSite] = conservative
+                .get(&super::closure::UnitId::ENTRY)
+                .map_or(&[][..], Vec::as_slice);
+            for site in entry_sites {
+                collect_func_harvest_edges(exec, site, super::import::ENTRY_UNIT, &mut harvested)?;
+            }
+            for (idx, file) in files.iter().enumerate() {
+                let unit = super::closure::UnitId((idx as u32).saturating_add(1));
+                let unit_sites: &[super::closure::ConservativeSite] =
+                    conservative.get(&unit).map_or(&[][..], Vec::as_slice);
+                for site in unit_sites {
+                    collect_func_harvest_edges(exec, site, &file.key, &mut harvested)?;
+                }
+            }
         }
         // Earliest-call LET views for entry functions (entry runs
         // top level sequentially, so calls only observe earlier

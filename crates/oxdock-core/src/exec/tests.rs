@@ -9807,6 +9807,7 @@ fn func_body_block_local_bare_harvest_stays_invisible() {
         &steps,
         &built.files,
         &built.directives,
+        &built.conservative,
         &mut state,
     )
     .err()
@@ -9896,6 +9897,7 @@ fn pre_call_harvest_after_dead_block_stays_visible() {
         &steps,
         &built.files,
         &built.directives,
+        &built.conservative,
         &mut state,
     )
     .expect("pre-call harvest stays visible past the dead block");
@@ -11793,6 +11795,62 @@ fn nested_dead_guarded_broken_func_harvest_still_fails_validation() {
 }
 
 #[test]
+fn conservative_recording_drives_harvest_validation() {
+    // `merge_harvests_from_conservative` reads the builder's
+    // conservative recording, never the steps: a broken harvest
+    // present only in the recording still fails the gate, while the
+    // same steps without it validate.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "b.oxfile",
+        indoc! {r#"
+                TYPE T = STRING
+                EXPORT TYPE T
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT ["b.oxfile" AS B]
+        LET $v: STRING = "x"
+    "#});
+    let mut state = create_exec_state(fs);
+    let mut built =
+        super::closure::ClosureBuilder::build(&mut state, &steps).expect("closure builds");
+    super::static_check::validate_script_closure(
+        &steps,
+        &built.files,
+        &built.directives,
+        &built.conservative,
+        &mut state,
+    )
+    .expect("clean closure validates");
+    built
+        .conservative
+        .get_mut(&super::closure::UnitId::ENTRY)
+        .expect("entry recording")
+        .push(super::closure::ConservativeSite {
+            directive: super::closure::ImportDirective::FileHarvest {
+                path: "ghost.oxfile".to_string(),
+                alias: None,
+                funcs: Vec::new(),
+                types: vec!["T".to_string()],
+                span: oxdock_diagnostics::Span::default(),
+            },
+            defining: None,
+        });
+    let err = super::static_check::validate_script_closure(
+        &steps,
+        &built.files,
+        &built.directives,
+        &built.conservative,
+        &mut state,
+    )
+    .err()
+    .expect("ghost harvest in the recording must fail validation");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_IMPORT_NOT_IN_CLOSURE);
+}
+
+#[test]
 fn host_func_harvest_skips_bare_edges() {
     // `FileHarvest` carries both file and host func harvests: there is
     // no `HostFuncs` variant, so host paths are filtered via
@@ -11916,10 +11974,13 @@ fn block_nested_import_does_not_seed_unit_table() {
         "marker-scoped import must stay out of the unit table"
     );
     let mut vstate = create_exec_state(fs);
+    let vbuilt =
+        super::closure::ClosureBuilder::build(&mut vstate, &steps).expect("closure rebuilds");
     let targets = super::static_check::validate_script_closure(
         &steps,
-        &graph.files,
-        &graph.directives,
+        &vbuilt.files,
+        &vbuilt.directives,
+        &vbuilt.conservative,
         &mut vstate,
     )
     .expect("closure validates")
@@ -13429,6 +13490,7 @@ fn workflow_inline_scripts_pass_static_gate() {
                 &steps,
                 &built.files,
                 &built.directives,
+                &built.conservative,
                 &mut state,
             )
             .unwrap_or_else(|err| panic!("{label} static gate: {err:#}"));
