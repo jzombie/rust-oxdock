@@ -1553,7 +1553,6 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &all_const_exports,
                     &entry_lets,
                     &inferred,
-                    entry,
                     files,
                     &owner_targets,
                     &body_scopes,
@@ -1564,6 +1563,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                     import_ctx,
                     &top_harvests,
                     &harvest_bindings,
+                    blocks,
                 );
                 checker.active_unit = super::import::unit_key(owner.as_deref()).to_string();
                 let ty = checker.func_return(&key, 0)?;
@@ -1629,7 +1629,6 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &all_const_exports,
                     &entry_lets,
                     &inferred,
-                    entry,
                     files,
                     &owner_targets,
                     &body_scopes,
@@ -1640,6 +1639,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                     import_ctx,
                     &top_harvests,
                     &harvest_bindings,
+                    blocks,
                 );
                 checker.active_unit = module.clone();
                 let ty = checker.func_return_owned(&info, &canonical, 0)?;
@@ -1666,7 +1666,6 @@ pub fn validate_script_closure<P: ProcessManager>(
             const_exports: &HashMap<String, Vec<String>>,
             entry_lets: &[GuardedLet],
             inferred: &HashMap<String, StaticTy>,
-            entry: &[Step],
             files: &'a [ClosureFile],
             alias_targets: &super::native::AliasTargets,
             body_scopes: &BodyScopes,
@@ -1683,6 +1682,7 @@ pub fn validate_script_closure<P: ProcessManager>(
             import_ctx: Option<ImportResolveCtx<'a>>,
             top_harvests: &HashMap<String, HashMap<String, super::state::TypeHarvestOrigin>>,
             harvest_bindings: &HashMap<String, super::state::HarvestBindings>,
+            blocks: &HashMap<super::closure::UnitId, Vec<super::closure::LoweredStep>>,
         ) -> Checker<'a, P> {
             let mut checker = Checker::new(exec);
             checker.funcs = funcs.clone();
@@ -1711,7 +1711,7 @@ pub fn validate_script_closure<P: ProcessManager>(
             checker.body_scopes = body_scopes.clone();
             checker.top_harvests = top_harvests.clone();
             checker.harvest_bindings = harvest_bindings.clone();
-            checker.build_env_unions(entry, files);
+            checker.build_env_unions(files, blocks);
             checker
         }
         with_scope_aliases(exec, super::import::ENTRY_UNIT, &entry_defs, |exec| {
@@ -1732,7 +1732,6 @@ pub fn validate_script_closure<P: ProcessManager>(
                 &all_const_exports,
                 &entry_lets,
                 &inferred,
-                entry,
                 files,
                 &empty_targets,
                 &body_scopes,
@@ -1748,6 +1747,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                 }),
                 &top_harvests,
                 &harvest_bindings,
+                blocks,
             )
             .check_top_level(entry)
         })?;
@@ -1768,7 +1768,6 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &all_const_exports,
                     &entry_lets,
                     &inferred,
-                    entry,
                     files,
                     &empty_targets,
                     &body_scopes,
@@ -1784,6 +1783,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                     }),
                     &top_harvests,
                     &harvest_bindings,
+                    blocks,
                 )
                 .check_import_body(&file.key, &file.steps, Some(&file.key))
             })?;
@@ -2256,27 +2256,50 @@ struct WalkOut {
     types: Vec<(TypeTag, usize, usize)>,
 }
 
-/// Union of env names declared by direct top-level steps (never
+/// Union of env names declared by direct top-level leaves (never
 /// descending into bodies): `FUNC` bodies are function-local,
 /// branch/loop/block/`ISOLATED` interiors are scope-local at
 /// runtime, so only linear top-level `ENV` / `INHERIT_ENV` names
 /// seed the file's functions. Order-free by design: a function
 /// may run after any top-level step, so the union over-approximates
-/// visibility instead of tracking call sites.
-fn file_env_union(steps: &[Step]) -> HashSet<String> {
+/// visibility instead of tracking call sites. Consumes pre-folded
+/// blocks: `Block` bodies are scope-local (pushed/popped like
+/// execution), so their `ENV`s never seed; dead leaves never
+/// execute, so they contribute nothing either.
+fn file_env_union_lowered(lowered: &[super::closure::LoweredStep]) -> HashSet<String> {
     let mut union = HashSet::new();
-    for step in steps {
-        match &step.kind {
-            StepKind::Env { key, .. } => {
-                union.insert(key.clone());
+    for node in lowered {
+        match node {
+            super::closure::LoweredStep::Block { .. } => {
+                // Scope-local interior: runtime pushes a scope for
+                // the block and pops it after, so declarations
+                // inside never reach later functions.
+                continue;
             }
-            StepKind::InheritEnv { keys } | StepKind::IsolatedInheritEnv { keys } => {
-                union.extend(keys.iter().cloned());
+            super::closure::LoweredStep::Leaf(step) => {
+                if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
+                    continue;
+                }
+                match &step.kind {
+                    StepKind::Env { key, .. } => {
+                        union.insert(key.clone());
+                    }
+                    StepKind::InheritEnv { keys } | StepKind::IsolatedInheritEnv { keys } => {
+                        union.extend(keys.iter().cloned());
+                    }
+                    _ => {}
+                }
             }
-            _ => {}
         }
     }
     union
+}
+
+fn file_env_union(steps: &[Step]) -> HashSet<String> {
+    // Single-file / runtime seam: fold once here so the core below
+    // only ever walks lowered blocks.
+    let lowered = super::closure::lower_blocks(steps);
+    file_env_union_lowered(&lowered)
 }
 
 /// Outbound imports of one unit's top-level steps: each visible
@@ -3507,11 +3530,24 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// on their own file's prelude declarations (textual, per-file);
     /// at runtime those calls execute isolated (seed plus init
     /// contributions), so declarations are load-bearing, not advisory.
-    fn build_env_unions(&mut self, entry: &[Step], files: &[super::import::ClosureFile]) {
-        self.entry_env_union = file_env_union(entry);
-        for file in files {
-            self.module_env_unions
-                .insert(file.key.clone(), file_env_union(&file.steps));
+    /// Consumes pre-folded blocks so block-nested declarations stay
+    /// scope-local exactly like execution.
+    fn build_env_unions(
+        &mut self,
+        files: &[super::import::ClosureFile],
+        blocks: &HashMap<super::closure::UnitId, Vec<super::closure::LoweredStep>>,
+    ) {
+        self.entry_env_union = file_env_union_lowered(
+            blocks
+                .get(&super::closure::UnitId::ENTRY)
+                .map_or(&[][..], Vec::as_slice),
+        );
+        for (idx, file) in files.iter().enumerate() {
+            let unit = super::closure::UnitId((idx as u32).saturating_add(1));
+            self.module_env_unions.insert(
+                file.key.clone(),
+                file_env_union_lowered(blocks.get(&unit).map_or(&[][..], Vec::as_slice)),
+            );
         }
     }
 

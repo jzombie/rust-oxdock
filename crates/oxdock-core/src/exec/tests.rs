@@ -12650,6 +12650,59 @@ fn block_scoped_env_does_not_leak() {
 }
 
 #[test]
+fn block_nested_env_does_not_seed_entry_func() {
+    // Function-seeding analogue of `block_scoped_env_does_not_leak`:
+    // a braced-block `ENV` is scope-local (pushed/popped like
+    // execution), so it must not seed entry function bodies. The
+    // union walks pre-folded blocks and skips `Block` bodies; the
+    // raw walk counted every flat step and seeded the block name.
+    let steps = parse_entry(indoc! {r#"
+        [bool:true] {
+            ENV BLOCK_LOCAL=1
+        }
+        FUNC F(): STRING {
+            RETURN "{{ env:BLOCK_LOCAL }}"
+        }
+        LET $got: STRING = F()
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("block-nested ENV must not seed entry func bodies");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_UNDECLARED_ENV);
+    assert!(
+        format!("{err:#}").contains("undeclared environment variable `env:BLOCK_LOCAL`"),
+        "{err:#}"
+    );
+}
+
+#[test]
+fn dead_guarded_env_does_not_seed_entry_func() {
+    // Dead leaves never execute, so a dead-guarded top-level `ENV`
+    // must not seed entry function bodies. The leaf sits at the
+    // top level (no enclosing block), so only the `Dead` filter
+    // excludes it; the raw walk counted every flat step.
+    let steps = parse_entry(indoc! {r#"
+        [os:macos, os:windows] ENV DEAD_ENV=1
+        FUNC F(): STRING {
+            RETURN "{{ env:DEAD_ENV }}"
+        }
+        LET $got: STRING = F()
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("dead-guarded ENV must not seed entry func bodies");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_UNDECLARED_ENV);
+    assert!(
+        format!("{err:#}").contains("undeclared environment variable `env:DEAD_ENV`"),
+        "{err:#}"
+    );
+}
+
+#[test]
 fn branch_scoped_env_does_not_leak() {
     // Adversarial: a declaration inside an IF arm never reaches code
     // after the branch (fork and discard, mirroring execution).
