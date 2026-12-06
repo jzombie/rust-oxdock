@@ -11707,6 +11707,7 @@ fn entry_alias_imported_after_call_stays_invisible_in_callee() {
     state.push_var_scope();
     let err = super::validate_closure_for_run(&mut state, &steps)
         .expect_err("post-call import must stay invisible in the callee");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_UNKNOWN_FUNCTION);
     assert!(
         format!("{err:#}").contains("LIB::FOO"),
         "callee must fail on the truncated alias, got: {err:#}"

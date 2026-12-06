@@ -553,7 +553,7 @@ pub(crate) struct CollectedSite {
 /// compiled `SitedDirective`s through `unit_ordered_harvests`, so
 /// only single-file probes and unit tests lower here.
 #[cfg(test)]
-pub fn lower_imports(
+pub(crate) fn lower_imports(
     lowered: &[LoweredStep],
     table: &ModuleTable,
     mut probe_file: impl FnMut(&str) -> bool,
