@@ -11715,6 +11715,30 @@ fn entry_alias_imported_after_call_stays_invisible_in_callee() {
 }
 
 #[test]
+fn dead_guarded_call_does_not_truncate_entry_lets() {
+    // Dead calls never execute, so they must not pin earliest-call
+    // truncation: `F` reads the `CONST $X` bound after a
+    // dead-guarded `F()` but before the live call, and validation
+    // passes (only `CONST`s seed callee bodies, so the pin uses one;
+    // a mutable `LET` stays invisible by hard isolation). The lets
+    // walk and the call walk share flat positions over the same
+    // folded blocks, so the truncation observes the live call only.
+    let steps = parse_entry(indoc! {r#"
+        [os:macos, os:windows] {
+            LET $dead: STRING = F()
+        }
+        CONST $X: STRING = "ok"
+        FUNC F(): STRING { RETURN $X }
+        LET $got: STRING = F()
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    super::validate_closure_for_run(&mut state, &steps)
+        .expect("dead call must not truncate entry lets");
+}
+
+#[test]
 fn same_step_let_not_visible_inside_called_func() {
     // `LET $v = F()` binds `$v` after `F` returns, so `F` reading `$v`
     // fails statically even though the declaration shares the call's

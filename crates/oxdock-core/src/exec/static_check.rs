@@ -737,14 +737,15 @@ fn build_harvest_bindings(
     out
 }
 
-/// Input bundle for indexed top-level `LET` collection: the steps to
-/// scan plus the namespace they resolve against. `harvest_bindings`
-/// carries the unit's precomputed top-level leaf bindings (`None` on
-/// single-file probes, which fail closed for harvests); when present,
-/// they serve harvested shapes exactly like execution does.
+/// Input bundle for indexed top-level `LET` collection: the folded
+/// blocks to scan plus the namespace they resolve against.
+/// `harvest_bindings` carries the unit's precomputed top-level leaf
+/// bindings (`None` on single-file probes, which fail closed for
+/// harvests); when present, they serve harvested shapes exactly like
+/// execution does.
 struct ModuleLetsInput<'a, P: ProcessManager> {
     exec: &'a ExecState<P>,
-    steps: &'a [Step],
+    lowered: &'a [super::closure::LoweredStep],
     unit: &'a str,
     alias_targets: &'a super::native::AliasTargets,
     type_exports: &'a HashMap<String, Vec<String>>,
@@ -763,10 +764,21 @@ fn module_lets_for_unit<P: ProcessManager>(
     exec: &ExecState<P>,
     unit: &str,
 ) -> DiagnosticResult<Vec<GuardedLet>> {
-    Ok(module_lets_indexed_for_unit(steps, exec, unit)?
-        .into_iter()
-        .map(|(binding, _)| binding)
-        .collect())
+    // Single-file / runtime path: live `AliasTargets` for the unit.
+    // Harvests fail closed on probes (no origins), so unimported and
+    // unexecuted names fail per file exactly like closure validation.
+    // Fold once here so the core below only ever walks lowered blocks.
+    let lowered = super::closure::lower_blocks(steps);
+    let alias_targets = super::import::unit_alias_targets(exec, unit);
+    let exports = super::typing::module_type_exports_map(exec);
+    module_lets_for_unit_with_input(ModuleLetsInput {
+        exec,
+        lowered: &lowered,
+        unit,
+        alias_targets: &alias_targets,
+        type_exports: &exports,
+        harvest_bindings: None,
+    })
 }
 
 fn module_lets_for_unit_with_input<P: ProcessManager>(
@@ -778,91 +790,104 @@ fn module_lets_for_unit_with_input<P: ProcessManager>(
         .collect())
 }
 
-fn module_lets_indexed_for_unit<P: ProcessManager>(
-    steps: &[Step],
-    exec: &ExecState<P>,
-    unit: &str,
-) -> DiagnosticResult<Vec<(GuardedLet, usize)>> {
-    // Single-file / runtime path: live `AliasTargets` for the unit.
-    // Harvests fail closed on probes (no origins), so unimported and
-    // unexecuted names fail per file exactly like closure validation.
-    let alias_targets = super::import::unit_alias_targets(exec, unit);
-    let exports = super::typing::module_type_exports_map(exec);
-    module_lets_indexed_for_unit_with_input(ModuleLetsInput {
-        exec,
-        steps,
-        unit,
-        alias_targets: &alias_targets,
-        type_exports: &exports,
-        harvest_bindings: None,
-    })
-}
-
 fn module_lets_indexed_for_unit_with_input<P: ProcessManager>(
     input: ModuleLetsInput<'_, P>,
 ) -> DiagnosticResult<Vec<(GuardedLet, usize)>> {
-    let ModuleLetsInput {
-        exec,
-        steps,
-        unit,
-        alias_targets,
-        type_exports,
-        harvest_bindings,
-    } = input;
     let mut out = Vec::new();
-    for (idx, step) in steps.iter().enumerate() {
-        if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
-            continue;
-        }
-        // Every top-level binding counts, whatever its right-hand
-        // side, so capture/async/readline initializers resolve
-        // exactly like plain `LET`/`CONST`.
-        match &step.kind {
-            StepKind::Bind {
-                var,
-                decl_type,
-                is_const,
-                ..
-            } => {
-                // Snapshot-pure on both paths: `None` bindings fail
-                // closed for harvests exactly like unresolvable names,
-                // so single-file probes never observe live runtime state.
-                let tag = exec
-                    .type_env
-                    .resolve_tag_with_targets_visible(
-                        unit,
-                        alias_targets,
-                        type_exports,
+    let mut idx = 0usize;
+    collect_module_lets_lowered(&input, input.lowered, &mut idx, &mut out)?;
+    Ok(out)
+}
+
+/// One lowered walk behind `module_lets_indexed_for_unit_with_input`:
+/// block recursion plus per-leaf binding collection. Flat positions
+/// advance past every leaf (definitions included, dead guards
+/// skipped) via the shared `lowered_leaf_count` owner, so the
+/// indices stay aligned with the `step_idx` values the import and
+/// call lowerers record for the same unit. Dead blocks contribute
+/// nothing, like the unit walks.
+fn collect_module_lets_lowered<P: ProcessManager>(
+    input: &ModuleLetsInput<'_, P>,
+    lowered: &[super::closure::LoweredStep],
+    idx: &mut usize,
+    out: &mut Vec<(GuardedLet, usize)>,
+) -> DiagnosticResult<()> {
+    for node in lowered {
+        match node {
+            super::closure::LoweredStep::Block { body, guard, .. } => {
+                if guard
+                    .as_ref()
+                    .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                {
+                    // Dead blocks never execute, but their leaves still
+                    // occupy flat `steps` positions: advance past them
+                    // so later indices stay aligned. `lower_blocks`
+                    // never emits guarded blocks today, so this fires
+                    // only for synthetic trees.
+                    *idx += super::closure::lowered_leaf_count(body);
+                    continue;
+                }
+                collect_module_lets_lowered(input, body, idx, out)?;
+            }
+            super::closure::LoweredStep::Leaf(step) => {
+                let pos = *idx;
+                *idx += 1;
+                if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
+                    continue;
+                }
+                // Every top-level binding counts, whatever its
+                // right-hand side, so capture/async/readline
+                // initializers resolve exactly like plain `LET`/`CONST`.
+                match &step.kind {
+                    StepKind::Bind {
+                        var,
                         decl_type,
-                        None,
-                        harvest_bindings,
-                    )
-                    .map_err(|err| check_diag::check_var_tag(var, err))?;
-                out.push((
-                    GuardedLet {
-                        name: clean_var(var),
-                        tag,
-                        guard: step.guard.clone(),
-                        is_const: *is_const,
-                    },
-                    idx,
-                ));
+                        is_const,
+                        ..
+                    } => {
+                        // Snapshot-pure on both paths: `None` bindings
+                        // fail closed for harvests exactly like
+                        // unresolvable names, so single-file probes
+                        // never observe live runtime state.
+                        let tag = input
+                            .exec
+                            .type_env
+                            .resolve_tag_with_targets_visible(
+                                input.unit,
+                                input.alias_targets,
+                                input.type_exports,
+                                decl_type,
+                                None,
+                                input.harvest_bindings,
+                            )
+                            .map_err(|err| check_diag::check_var_tag(var, err))?;
+                        out.push((
+                            GuardedLet {
+                                name: clean_var(var),
+                                tag,
+                                guard: step.guard.clone(),
+                                is_const: *is_const,
+                            },
+                            pos,
+                        ));
+                    }
+                    StepKind::ReadLine { var } | StepKind::Prompt { var, .. } => {
+                        out.push((
+                            GuardedLet {
+                                name: clean_var(var),
+                                tag: TypeTag::String,
+                                guard: step.guard.clone(),
+                                is_const: false,
+                            },
+                            pos,
+                        ));
+                    }
+                    _ => {}
+                }
             }
-            StepKind::ReadLine { var } | StepKind::Prompt { var, .. } => {
-                out.push((
-                    GuardedLet {
-                        name: clean_var(var),
-                        tag: TypeTag::String,
-                        guard: step.guard.clone(),
-                        is_const: false,
-                    },
-                    idx,
-                ));
-            }
-            _ => {}
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Run `f` with `aliases` recorded under `unit` in the per-unit raw
@@ -1319,7 +1344,9 @@ pub fn validate_script_closure<P: ProcessManager>(
             home_funcs.extend(checker.home_funcs);
             entry_lets = module_lets_for_unit_with_input(ModuleLetsInput {
                 exec,
-                steps: entry,
+                lowered: blocks
+                    .get(&super::closure::UnitId::ENTRY)
+                    .map_or(&[][..], Vec::as_slice),
                 unit: super::import::ENTRY_UNIT,
                 alias_targets: &entry_targets,
                 type_exports: &checker.module_type_exports,
@@ -1327,7 +1354,8 @@ pub fn validate_script_closure<P: ProcessManager>(
             })?;
             Ok(())
         })?;
-        for file in files {
+        for (idx, file) in files.iter().enumerate() {
+            let unit = super::closure::UnitId((idx as u32).saturating_add(1));
             let defs: Vec<(String, String)> =
                 super::typing::collect_type_aliases(&file.steps, &exec.type_env)?
                     .into_iter()
@@ -1354,7 +1382,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                     file.key.clone(),
                     module_lets_for_unit_with_input(ModuleLetsInput {
                         exec,
-                        steps: &file.steps,
+                        lowered: blocks.get(&unit).map_or(&[][..], Vec::as_slice),
                         unit: &file.key,
                         alias_targets: &checker.alias_targets,
                         type_exports: &checker.module_type_exports,
@@ -1411,20 +1439,19 @@ pub fn validate_script_closure<P: ProcessManager>(
             .iter()
             .map(|f| (f.key.clone(), f.exports.types.clone()))
             .collect();
-        let entry_let_scopes = entry_let_scopes(
-            entry,
-            EntryLetScopesInput {
-                all_funcs: &all_funcs,
-                lets: ModuleLetsInput {
-                    exec,
-                    steps: entry,
-                    unit: super::import::ENTRY_UNIT,
-                    alias_targets: &entry_targets,
-                    type_exports: &type_exports_for_scopes,
-                    harvest_bindings: harvest_bindings.get(super::import::ENTRY_UNIT),
-                },
+        let entry_let_scopes = entry_let_scopes(EntryLetScopesInput {
+            all_funcs: &all_funcs,
+            lets: ModuleLetsInput {
+                exec,
+                lowered: blocks
+                    .get(&super::closure::UnitId::ENTRY)
+                    .map_or(&[][..], Vec::as_slice),
+                unit: super::import::ENTRY_UNIT,
+                alias_targets: &entry_targets,
+                type_exports: &type_exports_for_scopes,
+                harvest_bindings: harvest_bindings.get(super::import::ENTRY_UNIT),
             },
-        )?;
+        })?;
         let entry_harvest_scopes = entry_harvest_scopes(
             directives
                 .get(&super::closure::UnitId::ENTRY)
@@ -2489,82 +2516,21 @@ struct EntryLetScopesInput<'a, P: ProcessManager> {
 }
 
 fn entry_let_scopes<P: ProcessManager>(
-    entry: &[Step],
     input: EntryLetScopesInput<'_, P>,
 ) -> DiagnosticResult<HashMap<FuncSite, Vec<GuardedLet>>> {
     let EntryLetScopesInput { all_funcs, lets } = input;
+    // Earliest reachable call per entry function shares the single
+    // fixpoint owner with harvest scoping and alias truncation
+    // (`unit_earliest_calls` over the same folded blocks), so
+    // dead-guarded calls pin neither view and the indices stay
+    // aligned with the lets below by construction.
+    let earliest = unit_earliest_calls(lets.lowered, all_funcs, super::import::ENTRY_UNIT);
     let indexed = module_lets_indexed_for_unit_with_input(lets)?;
-    // Direct top-level mentions per bare name (definitions excluded:
-    // their bodies run at call time, not at their step).
-    let mut top_direct: HashMap<String, usize> = HashMap::new();
-    for (idx, step) in entry.iter().enumerate() {
-        if matches!(step.kind, StepKind::FuncDef { .. }) {
-            continue;
-        }
-        let mut names = Vec::new();
-        step_call_names(&step.kind, false, &mut names);
-        for name in names {
-            top_direct
-                .entry(name)
-                .and_modify(|at| *at = (*at).min(idx))
-                .or_insert(idx);
-        }
-    }
-    // Caller edges among entry functions (module-owned bodies belong
-    // to other units and never read entry lets).
-    let mut funcs: Vec<FuncSite> = Vec::new();
-    let mut callees: HashMap<FuncSite, Vec<String>> = HashMap::new();
-    for info in all_funcs.values() {
-        if info.module.is_some() {
-            continue;
-        }
-        let key = FuncSite::new(info.name.clone(), info.line, info.col);
-        if callees.contains_key(&key) {
-            continue;
-        }
-        let mut names = Vec::new();
-        for step in &info.body {
-            step_call_names(&step.kind, true, &mut names);
-        }
-        funcs.push(key.clone());
-        callees.insert(key, names);
-    }
-    // Least fixpoint: a callee runs no later than its earliest caller.
-    let mut earliest: HashMap<FuncSite, usize> = HashMap::new();
-    for key in &funcs {
-        earliest.insert(
-            key.clone(),
-            top_direct.get(&key.name).copied().unwrap_or(usize::MAX),
-        );
-    }
-    for _ in 0..funcs.len() {
-        let mut changed = false;
-        for caller in &funcs {
-            let at = earliest[caller];
-            if at == usize::MAX {
-                continue;
-            }
-            for callee_name in callees[caller].clone() {
-                for callee in funcs.iter().filter(|key| key.name == callee_name) {
-                    if earliest[callee] > at {
-                        earliest.insert(callee.clone(), at);
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
     // Seed each reachable function with the bindings declared before
     // its earliest call; the `LET $v = F()` step's own `$v` is
     // excluded (it binds after the call returns), matching execution.
     let mut out = HashMap::new();
-    for key in &funcs {
-        let Some(&at) = earliest.get(key) else {
-            continue;
-        };
+    for (key, &at) in &earliest {
         if at == usize::MAX {
             continue;
         }
@@ -7342,6 +7308,68 @@ mod tests {
             dead_out.is_empty(),
             "dead-guarded block must seed no overlays"
         );
+    }
+
+    #[test]
+    fn module_lets_lowered_dead_block_advances_index() {
+        // Pruned dead-guarded blocks still occupy flat positions:
+        // `collect_module_lets_lowered` advances past their leaves
+        // via the shared `lowered_leaf_count` owner, so a trailing
+        // let's index stays aligned with the call indices
+        // `collect_unit_top_calls` records for the same unit.
+        // `lower_blocks` never emits guarded blocks today, so the
+        // tree is synthetic; without the advance the trailing let
+        // stamps 0 instead of 2, collapsing the `idx < at`
+        // truncation window against the call order.
+        use oxdock_fs::MockFs;
+        fn bind_leaf(var: &str) -> super::super::closure::LoweredStep {
+            super::super::closure::LoweredStep::Leaf(Box::new(Step {
+                guard: None,
+                kind: StepKind::Bind {
+                    var: var.to_string(),
+                    decl_type: "STRING".to_string(),
+                    is_const: false,
+                    rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Var {
+                        name: "$other".to_string(),
+                    }),
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 0,
+                col: 0,
+            }))
+        }
+        let fs = MockFs::new();
+        let state: ExecState<MockProcessManager> =
+            crate::exec::new_state(Box::new(fs), crate::exec::ExecIo::new()).expect("state");
+        let dead = static_bool("false");
+        let lowered = vec![
+            super::super::closure::LoweredStep::Block {
+                body: vec![bind_leaf("$a"), bind_leaf("$b")],
+                guard: Some(dead),
+                line: 0,
+                col: 0,
+            },
+            bind_leaf("$c"),
+        ];
+        let targets: super::super::native::AliasTargets = Default::default();
+        let exports: HashMap<String, Vec<String>> = HashMap::new();
+        let input = ModuleLetsInput {
+            exec: &state,
+            lowered: &lowered,
+            unit: super::super::import::ENTRY_UNIT,
+            alias_targets: &targets,
+            type_exports: &exports,
+            harvest_bindings: None,
+        };
+        let indexed = module_lets_indexed_for_unit_with_input(input).expect("lets collect");
+        assert_eq!(
+            indexed.len(),
+            1,
+            "dead-block lets stay invisible, trailing let only"
+        );
+        assert_eq!(indexed[0].0.name, "c");
+        assert_eq!(indexed[0].1, 2, "trailing let keeps its flat index");
     }
 
     #[test]
