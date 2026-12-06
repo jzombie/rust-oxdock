@@ -1675,17 +1675,12 @@ fn dispatch_flow_step<P: ProcessManager>(
             Ok(Flow::Done)
         }
         StepKind::Return { expr, .. } => handlers::handle_return(cx, idx, expr),
-        StepKind::ImportFile { path, alias } => {
-            let _ = super::import::import_file(cx, path, alias)?;
+        StepKind::ImportFile { .. } => {
+            handlers::dispatch_import_file(cmd, cx)?;
             Ok(Flow::Done)
         }
-        StepKind::ImportFuncs {
-            path,
-            alias,
-            func_names,
-            type_names,
-        } => {
-            super::import::import_funcs(cx, path, alias.as_deref(), func_names, type_names)?;
+        StepKind::ImportFuncs { .. } => {
+            handlers::dispatch_import_funcs(cmd, cx)?;
             Ok(Flow::Done)
         }
         StepKind::While { cond, body } => handlers::while_loop(cx, cond, body),
