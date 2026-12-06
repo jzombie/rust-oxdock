@@ -1027,6 +1027,7 @@ pub struct ClosureTargets {
 pub fn validate_script_closure<P: ProcessManager>(
     entry: &[Step],
     files: &[super::import::ClosureFile],
+    blocks: &HashMap<super::closure::UnitId, Vec<super::closure::LoweredStep>>,
     directives: &HashMap<super::closure::UnitId, Vec<super::closure::SitedDirective>>,
     conservative: &HashMap<super::closure::UnitId, Vec<super::closure::ConservativeSite>>,
     exec: &mut ExecState<P>,
@@ -1247,15 +1248,18 @@ pub fn validate_script_closure<P: ProcessManager>(
         // function without leaking into sibling functions or the
         // top level (mirroring the runtime dynamic scope).
         let mut body_scopes: BodyScopes = HashMap::new();
-        collect_body_scopes(
-            entry,
+        collect_body_scopes_lowered(
+            blocks
+                .get(&super::closure::UnitId::ENTRY)
+                .map_or(&[][..], Vec::as_slice),
             super::import::ENTRY_UNIT,
             &entry_targets,
             &mut body_scopes,
         );
-        for file in files {
-            collect_body_scopes(
-                &file.steps,
+        for (idx, file) in files.iter().enumerate() {
+            let unit = super::closure::UnitId((idx as u32).saturating_add(1));
+            collect_body_scopes_lowered(
+                blocks.get(&unit).map_or(&[][..], Vec::as_slice),
                 &file.key,
                 &file_targets.get(&file.key).cloned().unwrap_or_default(),
                 &mut body_scopes,
@@ -1421,8 +1425,14 @@ pub fn validate_script_closure<P: ProcessManager>(
                 },
             },
         )?;
-        let entry_harvest_scopes =
-            entry_harvest_scopes(entry, &all_funcs, &top_harvests, &exec.module_table);
+        let entry_harvest_scopes = entry_harvest_scopes(
+            blocks
+                .get(&super::closure::UnitId::ENTRY)
+                .map_or(&[][..], Vec::as_slice),
+            &all_funcs,
+            &top_harvests,
+            &exec.module_table,
+        );
         // Per-file harvest views for module functions called during
         // their own file's init: lexical like the entry. Calls from
         // outside observe the whole file (init already ran), so
@@ -1431,9 +1441,10 @@ pub fn validate_script_closure<P: ProcessManager>(
             UnitFuncSite,
             HashMap<String, super::state::TypeHarvestOrigin>,
         > = HashMap::new();
-        for file in files {
+        for (idx, file) in files.iter().enumerate() {
+            let unit = super::closure::UnitId((idx as u32).saturating_add(1));
             for (key, scoped) in unit_harvest_scopes(
-                &file.steps,
+                blocks.get(&unit).map_or(&[][..], Vec::as_slice),
                 &all_funcs,
                 &top_harvests,
                 &file.key,
@@ -1446,7 +1457,7 @@ pub fn validate_script_closure<P: ProcessManager>(
         // import fails at runtime, so called bodies observe only
         // earlier imports instead of the full unit table.
         patch_body_scopes_earliest_calls(
-            entry,
+            blocks,
             files,
             directives,
             &all_funcs,
@@ -2246,7 +2257,7 @@ fn file_env_union(steps: &[Step]) -> HashSet<String> {
 /// resolve from the walk's lexical frames instead — a read past the
 /// block fails closed instead of seeing a binding whose step may
 /// never execute. `FUNC` bodies never land here either (their
-/// overlays in `collect_body_scopes` start from this same table).
+/// overlays in `collect_body_scopes_lowered` start from this same table).
 /// Consumes compiled `SitedDirective`s: file targets ride `defining`,
 /// host fallback when `defining` is absent. Single owner for the
 /// closure's per-unit import view; dead steps register nowhere. The
@@ -2625,20 +2636,19 @@ fn collect_unit_top_calls(
 }
 
 fn unit_earliest_calls(
-    steps: &[Step],
+    lowered: &[super::closure::LoweredStep],
     all_funcs: &HashMap<String, FuncInfo>,
     unit: &str,
 ) -> HashMap<FuncSite, usize> {
-    // Single enumeration owner: fold scope markers once with
-    // `lower_blocks`, then reuse `step_call_names` per live leaf
-    // (definitions excluded, dead guards skipped, flat positions
-    // preserved across pruned sites exactly like the import lowerer).
+    // Single enumeration owner: the caller passes pre-folded blocks,
+    // then `step_call_names` runs per live leaf (definitions
+    // excluded, dead guards skipped, flat positions preserved
+    // across pruned sites exactly like the import lowerer).
     // Dead-guarded steps never execute, so their calls must not pin
     // `earliest` before a later import.
-    let lowered = super::closure::lower_blocks(steps);
     let mut top_direct: HashMap<String, usize> = HashMap::new();
     let mut idx = 0usize;
-    collect_unit_top_calls(&lowered, &mut idx, &mut top_direct);
+    collect_unit_top_calls(lowered, &mut idx, &mut top_direct);
     let mut funcs: Vec<FuncSite> = Vec::new();
     let mut callees: HashMap<FuncSite, Vec<String>> = HashMap::new();
     for info in all_funcs.values() {
@@ -2692,11 +2702,11 @@ fn unit_earliest_calls(
 /// so a block-defined `FUNC` can never observe an enclosing `IF`
 /// block harvest that its runtime call floor would hide.
 fn unit_ordered_harvests(
-    steps: &[Step],
+    lowered: &[super::closure::LoweredStep],
     table: &oxdock_parser::ModuleTable,
 ) -> Vec<(String, usize)> {
-    // Single enumeration owner: fold scope markers once with
-    // `lower_blocks`, then reuse `lower_imports`
+    // Single enumeration owner: the caller passes pre-folded blocks,
+    // then `lower_imports` reuses them
     // (`ImportDirective::lower` decides file-vs-host-vs-bare, dead
     // guards prune identically). Only unit-top sites seed the order;
     // block-nested and dead imports resolve from walk frames instead
@@ -2704,8 +2714,7 @@ fn unit_ordered_harvests(
     // `HostTypes` variant: both arms feed the same bare-name order,
     // so positions and names are probe-independent and a closed probe
     // keeps this helper free of filesystem context.
-    let lowered = super::closure::lower_blocks(steps);
-    let imported = super::closure::lower_imports(&lowered, table, |_| false);
+    let imported = super::closure::lower_imports(lowered, table, |_| false);
     let mut ordered: Vec<(String, usize)> = Vec::new();
     for (directive, step_idx, is_unit_top, _) in imported {
         if !is_unit_top {
@@ -2731,17 +2740,17 @@ fn unit_ordered_harvests(
 /// (uncalled, single-file probes) fall back to the full union:
 /// dead code stays lenient like the single-file probes.
 fn unit_harvest_scopes(
-    steps: &[Step],
+    lowered: &[super::closure::LoweredStep],
     all_funcs: &HashMap<String, FuncInfo>,
     top_harvests: &HashMap<String, HashMap<String, super::state::TypeHarvestOrigin>>,
     unit: &str,
     table: &oxdock_parser::ModuleTable,
 ) -> HashMap<FuncSite, HashMap<String, super::state::TypeHarvestOrigin>> {
-    let ordered = unit_ordered_harvests(steps, table);
+    let ordered = unit_ordered_harvests(lowered, table);
     if ordered.is_empty() {
         return HashMap::new();
     }
-    let earliest = unit_earliest_calls(steps, all_funcs, unit);
+    let earliest = unit_earliest_calls(lowered, all_funcs, unit);
     let unit_top: HashMap<String, super::state::TypeHarvestOrigin> =
         top_harvests.get(unit).cloned().unwrap_or_default();
     let mut out = HashMap::new();
@@ -2764,13 +2773,13 @@ fn unit_harvest_scopes(
 /// of [`unit_harvest_scopes`]. Single owner for the entry path so
 /// the closure build and the checkers cannot drift.
 fn entry_harvest_scopes(
-    entry: &[Step],
+    lowered: &[super::closure::LoweredStep],
     all_funcs: &HashMap<String, FuncInfo>,
     top_harvests: &HashMap<String, HashMap<String, super::state::TypeHarvestOrigin>>,
     table: &oxdock_parser::ModuleTable,
 ) -> HashMap<FuncSite, HashMap<String, super::state::TypeHarvestOrigin>> {
     unit_harvest_scopes(
-        entry,
+        lowered,
         all_funcs,
         top_harvests,
         super::import::ENTRY_UNIT,
@@ -2791,32 +2800,11 @@ fn entry_harvest_scopes(
 /// swaps it in while checking that body.
 type BodyScopes = HashMap<UnitFuncSite, super::native::AliasTargets>;
 
-/// Collect one overlay per `FUNC` definition under `steps`: the unit
-/// top-level, cloned (the earliest-call patch narrows called bodies
-/// to pre-call imports afterwards). The walk records each body's own
-/// imports into its frame as it checks the body, so overlays stay
-/// order-free while reads observe execution order. `unit_top` is the
-/// unit's own table (never an enclosing function's overlay), so
-/// nested definitions stay isolated exactly like the runtime frames.
-/// Dead steps contribute nothing, like the unit walk.
-/// Single folding owner: scope markers fold once with `lower_blocks`,
-/// then the lowered walk below collects every definition (block,
-/// conditional, and nested-function bodies included).
-fn collect_body_scopes(
-    steps: &[Step],
-    module_key: &str,
-    unit_top: &super::native::AliasTargets,
-    out: &mut BodyScopes,
-) {
-    let lowered = super::closure::lower_blocks(steps);
-    collect_body_scopes_lowered(&lowered, module_key, unit_top, out);
-}
-
-/// Lowered walk behind [`collect_body_scopes`]: block recursion plus
-/// per-leaf definition collection. `FUNC` bodies and structured arms
-/// lower through the shared [`super::closure::lowered_children`]
-/// owner, so marker folding never drifts between levels. Dead leaves
-/// and dead blocks contribute nothing.
+/// Collect one overlay per `FUNC` definition over pre-folded blocks:
+/// block recursion plus per-leaf definition collection. `FUNC` bodies
+/// and structured arms lower through the shared
+/// [`super::closure::lowered_children`] owner, so marker folding never
+/// drifts between levels. Dead leaves and dead blocks contribute nothing.
 fn collect_body_scopes_lowered(
     lowered: &[super::closure::LoweredStep],
     module_key: &str,
@@ -2873,7 +2861,7 @@ fn collect_body_scopes_lowered(
 /// Truncation filters the compiled directives by `step_idx`, so the
 /// gated view cannot drift from the full table's rule.
 fn patch_body_scopes_earliest_calls(
-    entry: &[Step],
+    blocks: &HashMap<super::closure::UnitId, Vec<super::closure::LoweredStep>>,
     files: &[super::import::ClosureFile],
     directives: &HashMap<super::closure::UnitId, Vec<super::closure::SitedDirective>>,
     all_funcs: &HashMap<String, FuncInfo>,
@@ -2901,14 +2889,24 @@ fn patch_body_scopes_earliest_calls(
         }
         out
     }
-    let entry_earliest = unit_earliest_calls(entry, all_funcs, super::import::ENTRY_UNIT);
+    let entry_earliest = unit_earliest_calls(
+        blocks
+            .get(&super::closure::UnitId::ENTRY)
+            .map_or(&[][..], Vec::as_slice),
+        all_funcs,
+        super::import::ENTRY_UNIT,
+    );
     let entry_directives = directives
         .get(&super::closure::UnitId::ENTRY)
         .map_or(&[][..], Vec::as_slice);
     for (idx, file) in files.iter().enumerate() {
         let unit = super::closure::UnitId((idx as u32).saturating_add(1));
         let unit_directives = directives.get(&unit).map_or(&[][..], Vec::as_slice);
-        let earliest = unit_earliest_calls(&file.steps, all_funcs, &file.key);
+        let earliest = unit_earliest_calls(
+            blocks.get(&unit).map_or(&[][..], Vec::as_slice),
+            all_funcs,
+            &file.key,
+        );
         // Nested / block-local defs inherit the caller's earliest
         // truncation (same top-level prefix). Uncalled stay full
         // (lenient).
@@ -7224,12 +7222,11 @@ mod tests {
 
     #[test]
     fn body_scopes_find_block_and_conditional_nested_defs() {
-        // `collect_body_scopes` folds scope markers once with
-        // `lower_blocks`, then walks blocks, conditional arms, and
-        // nested function bodies: a `FUNC` inside a braced block, one
-        // inside an `IF` arm, and one nested in another `FUNC` body
-        // all keep overlays, while a dead-guarded `FUNC` contributes
-        // nothing like the unit walk. Dropping the block recursion
+        // `collect_body_scopes_lowered` walks pre-folded blocks,
+        // conditional arms, and nested function bodies: a `FUNC` inside
+        // a braced block, one inside an `IF` arm, and one nested in
+        // another `FUNC` body all keep overlays, while a dead-guarded
+        // `FUNC` contributes nothing like the unit walk. Dropping the block recursion
         // misses the block-nested def; dropping the dead filter leaks
         // the dead def; dropping the child-bodies walk misses the
         // conditional def; dropping the `FuncDef`-body recursion
@@ -7315,7 +7312,12 @@ mod tests {
             },
         ];
         let mut out: BodyScopes = HashMap::new();
-        collect_body_scopes(&steps, "entry", &HashMap::new(), &mut out);
+        collect_body_scopes_lowered(
+            &super::super::closure::lower_blocks(&steps),
+            "entry",
+            &HashMap::new(),
+            &mut out,
+        );
         assert_eq!(
             out.len(),
             4,

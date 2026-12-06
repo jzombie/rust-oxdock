@@ -9806,6 +9806,7 @@ fn func_body_block_local_bare_harvest_stays_invisible() {
     let err = super::static_check::validate_script_closure(
         &steps,
         &built.files,
+        &built.blocks,
         &built.directives,
         &built.conservative,
         &mut state,
@@ -9896,6 +9897,7 @@ fn pre_call_harvest_after_dead_block_stays_visible() {
     super::static_check::validate_script_closure(
         &steps,
         &built.files,
+        &built.blocks,
         &built.directives,
         &built.conservative,
         &mut state,
@@ -11851,6 +11853,7 @@ fn conservative_recording_drives_harvest_validation() {
     super::static_check::validate_script_closure(
         &steps,
         &built.files,
+        &built.blocks,
         &built.directives,
         &built.conservative,
         &mut state,
@@ -11873,6 +11876,7 @@ fn conservative_recording_drives_harvest_validation() {
     let err = super::static_check::validate_script_closure(
         &steps,
         &built.files,
+        &built.blocks,
         &built.directives,
         &built.conservative,
         &mut state,
@@ -12011,6 +12015,7 @@ fn block_nested_import_does_not_seed_unit_table() {
     let targets = super::static_check::validate_script_closure(
         &steps,
         &vbuilt.files,
+        &vbuilt.blocks,
         &vbuilt.directives,
         &vbuilt.conservative,
         &mut vstate,
@@ -13521,6 +13526,7 @@ fn workflow_inline_scripts_pass_static_gate() {
             super::static_check::validate_script_closure(
                 &steps,
                 &built.files,
+                &built.blocks,
                 &built.directives,
                 &built.conservative,
                 &mut state,
