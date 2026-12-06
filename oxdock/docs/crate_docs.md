@@ -216,14 +216,12 @@ fn word_count(summary: Value) -> DiagnosticResult<Value> {
 
 fn main() -> anyhow::Result<()> {
     let mut engine = Engine::new();
-    engine.register_type::<Stats>();
     engine.register_module(HostModule {
         name: "DEMO".to_string(),
         funcs: vec![Summarize::registration(), WordCount::registration()],
         // Opaque custom types (`#[oxdock_type]` descriptors) this module's
-        // functions mint or accept. Empty: the examples register types on
-        // the engine directly, or use none.
-        types: vec![],
+        // functions mint or accept.
+        types: vec![Stats::descriptor()],
         // Named MAP shapes for functions returning structured bundles
         // (field tables like `NET_LISTEN_INFO`). These return scalars and
         // opaque tags only, so none.
@@ -374,14 +372,12 @@ use std::fmt;
 
 fn main() -> anyhow::Result<()> {
     let mut engine = Engine::new();
-    engine.register_type::<Tag>();
     engine.register_module(HostModule {
         name: "DEMO".to_string(),
         funcs: vec![MakeTag::registration(), ReadTag::registration()],
         // Opaque custom types (`#[oxdock_type]` descriptors) this module's
-        // functions mint or accept. Empty: the examples register types on
-        // the engine directly, or use none.
-        types: vec![],
+        // functions mint or accept.
+        types: vec![Tag::descriptor()],
         // Named MAP shapes for functions returning structured bundles
         // (field tables like `NET_LISTEN_INFO`). These return scalars and
         // opaque tags only, so none.
@@ -526,7 +522,7 @@ is the same derivation the startup integer, float, boolean, and handle
 types use:
 
 ```rust
-use oxdock::{OxDockType, oxdock_type};
+use oxdock::{HostModule, OxDockType, oxdock_type};
 use std::fmt;
 
 /// Entity handle.
@@ -542,7 +538,14 @@ impl fmt::Display for EntityId {
 
 fn main() {
     let mut engine = oxdock::Engine::new();
-    engine.register_type::<EntityId>();
+    engine.register_module(HostModule {
+        name: "DEMO".to_string(),
+        funcs: vec![],
+        // Inline payload registered on its owning module.
+        types: vec![EntityId::descriptor()],
+        record_schemas: vec![],
+        states: vec![],
+    });
     let val = oxdock::Value::mint_inline(EntityId::descriptor(), EntityId(7));
     assert_eq!(val.inline_bits(), 7);
     assert_eq!(format!("{val}"), "entity#7");
@@ -630,7 +633,6 @@ fn main() -> anyhow::Result<()> {
     assert_eq!(cell.as_i64(), Some(2));
 
     let mut engine = oxdock::Engine::new();
-    engine.register_type::<Matrix>();
     engine.register_module(HostModule {
         name: "DEMO".to_string(),
         funcs: vec![
@@ -638,9 +640,8 @@ fn main() -> anyhow::Result<()> {
             MatrixGet::registration(),
         ],
         // Opaque custom types (`#[oxdock_type]` descriptors) this module's
-        // functions mint or accept. Empty: the examples register types on
-        // the engine directly, or use none.
-        types: vec![],
+        // functions mint or accept.
+        types: vec![Matrix::descriptor()],
         // Named MAP shapes for functions returning structured bundles
         // (field tables like `NET_LISTEN_INFO`). These return scalars and
         // opaque tags only, so none.

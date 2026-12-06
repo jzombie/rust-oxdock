@@ -17,7 +17,7 @@ use std::fmt;
 
 use crate::ast::{
     Arg, ArgPart, ArithOp, Command, CompareOp, Expr, GuardExpr, IoBinding, IoStream, MathOp,
-    ModuleTable, PipeTarget, Step, Value, WorkspaceTarget,
+    ModuleTable, PipeTarget, SpelledParam, Step, Value, WorkspaceTarget,
 };
 use crate::command::{
     ArgSpec, ArgType, CommandMeta, Example, FlagSpec, FlagValueType, IoDirection, Stream,
@@ -934,6 +934,61 @@ macro_rules! define_expr_walkers {
     };
 }
 
+/// Full-vs-harvest shape of an `IMPORT` leaf: whole-file inline
+/// (`ImportFile`) or nested-harvests-only (`ImportFuncs`). Single
+/// owner for the `StepKind` side of the file-kind split, so core
+/// readers never restate the discriminant to derive it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepImportKind {
+    Full,
+    Harvest,
+}
+
+/// Borrowed path plus full-vs-harvest shape of one `IMPORT` leaf.
+/// Named struct, never a tuple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepImportParts<'a> {
+    pub path: &'a str,
+    pub kind: StepImportKind,
+}
+
+/// Borrowed import payload of one `IMPORT` leaf: whole-file (`Full`)
+/// or harvest (`Harvest`, bare markers included). Single
+/// destructuring owner for the `ImportFile` / `ImportFuncs` payloads,
+/// so core walkers that need alias and name lists never restate the
+/// two-arm match. Probe-free and zero-clone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepImport<'a> {
+    Full {
+        path: &'a str,
+        alias: &'a str,
+    },
+    Harvest {
+        path: &'a str,
+        alias: Option<&'a str>,
+        func_names: &'a [String],
+        type_names: &'a [String],
+    },
+}
+
+impl<'a> StepImport<'a> {
+    /// Thin shape tag plus path over the borrowed payload, so
+    /// [`StepKind::import_parts`] delegates here and the
+    /// which-variants-carry-a-path rule lives once.
+    pub fn parts(self) -> StepImportParts<'a> {
+        match self {
+            StepImport::Full { path, .. } => StepImportParts {
+                path,
+                kind: StepImportKind::Full,
+            },
+            StepImport::Harvest { path, .. } => StepImportParts {
+                path,
+                kind: StepImportKind::Harvest,
+            },
+        }
+    }
+}
+
 impl StepKind {
     define_expr_walkers!(f, walk_arg, walk_opt, walk_target, {
             StepKind::Bind { rhs: BindRhs::Expr(expr), .. } | StepKind::Set { expr, .. } => f(expr),
@@ -1291,6 +1346,46 @@ impl StepKind {
             _ => None,
         }
     }
+
+    /// Borrowed import payload of one `IMPORT` leaf (`Full` plus
+    /// every `ImportFuncs` shape, bare markers included). Single
+    /// owner for the `ImportFile` / `ImportFuncs` match, so core
+    /// walkers never restate the discriminant to read payloads.
+    /// Probe-free and zero-clone.
+    pub fn as_import(&self) -> Option<StepImport<'_>> {
+        match self {
+            StepKind::ImportFile { path, alias } => Some(StepImport::Full {
+                path: path.as_str(),
+                alias: alias.as_str(),
+            }),
+            StepKind::ImportFuncs {
+                path,
+                alias,
+                func_names,
+                type_names,
+            } => Some(StepImport::Harvest {
+                path: path.as_str(),
+                alias: alias.as_deref(),
+                func_names: func_names.as_slice(),
+                type_names: type_names.as_slice(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Borrowed path plus full-vs-harvest shape for `IMPORT` leaves.
+    /// Thin projection over [`StepKind::as_import`] via
+    /// [`StepImport::parts`], so the which-variants-carry-a-path
+    /// rule lives once. Probe-free and zero-clone.
+    pub fn import_parts(&self) -> Option<StepImportParts<'_>> {
+        self.as_import().map(StepImport::parts)
+    }
+
+    /// Borrowed import path for `IMPORT` leaves. Thin projection over
+    /// [`StepKind::import_parts`], so the variant rule lives once.
+    pub fn import_path(&self) -> Option<&str> {
+        self.import_parts().map(|parts| parts.path)
+    }
 }
 
 /// Parts-level owner for [`StepKind::bare_module_marker`]: true when
@@ -1314,6 +1409,16 @@ pub fn is_bare_module_parts(
 /// cannot disagree on what counts.
 pub fn is_bare_type_harvest_parts(alias: Option<&str>, type_names: &[String]) -> bool {
     alias.is_none() && !type_names.is_empty()
+}
+
+/// Parts-level owner for unaliased `FUNC` harvests (`IMPORT [F FROM
+/// ...]`, mixed func+type harvests included): true when the harvest
+/// binds bare names into the importing unit. Mirrors
+/// [`is_bare_type_harvest_parts`]: the static func-edge scan and the
+/// retained-closure func recording both run here instead of restating
+/// the shape, so collection and retention cannot disagree on what counts.
+pub fn is_bare_func_harvest_parts(alias: Option<&str>, func_names: &[String]) -> bool {
+    alias.is_none() && !func_names.is_empty()
 }
 
 /// User-visible step number for `steps[idx]`: bare module markers
@@ -1498,7 +1603,7 @@ declare_commands! {
         IsolatedInheritEnv { keys: Vec<String> },
         RemoteBlock { target: String, vars: Vec<String>, env: Vec<String>, body: Vec<Step> },
         RunExec { argv: Vec<Arg> },
-        FuncDef { name: String, params: Vec<(String, String, bool)>, return_type: String, is_async: bool, body: Vec<Step>, docs: Option<(String, String)> },
+        FuncDef { name: String, params: Vec<SpelledParam>, return_type: String, is_async: bool, body: Vec<Step>, docs: Option<(String, String)> },
         Call { name: String, args: Vec<Expr> },
         Return { expr: Box<Expr>, is_bare: bool },
         ImportFile { path: String, alias: String },
@@ -6163,12 +6268,12 @@ impl fmt::Display for StepKind {
                 }
                 let ps: Vec<String> = params
                     .iter()
-                    .map(|(p, t, optional)| {
+                    .map(|param| {
                         format!(
                             "{}{}: {}",
-                            sigil_var(p),
-                            if *optional { "?" } else { "" },
-                            t
+                            sigil_var(&param.name),
+                            if param.optional { "?" } else { "" },
+                            param.type_spelling
                         )
                     })
                     .collect();
@@ -7884,7 +7989,11 @@ mod tests {
         assert_eq!(name, "GREET");
         assert_eq!(
             params,
-            &vec![("name".to_string(), "STRING".to_string(), false)],
+            &vec![SpelledParam {
+                name: "name".to_string(),
+                type_spelling: "STRING".to_string(),
+                optional: false,
+            }],
             "{params:?}"
         );
         assert_eq!(return_type, "STRING", "{return_type:?}");
@@ -7912,8 +8021,16 @@ mod tests {
         assert_eq!(
             params,
             &vec![
-                ("a".to_string(), "STRING".to_string(), false),
-                ("b".to_string(), "INT".to_string(), true),
+                SpelledParam {
+                    name: "a".to_string(),
+                    type_spelling: "STRING".to_string(),
+                    optional: false,
+                },
+                SpelledParam {
+                    name: "b".to_string(),
+                    type_spelling: "INT".to_string(),
+                    optional: true,
+                },
             ],
             "{params:?}"
         );

@@ -50,6 +50,18 @@ impl ModuleTable {
     }
 }
 
+/// One `FUNC` parameter as spelled in source: the parameter name
+/// (unsigiled), the declared type spelling, and whether the
+/// parameter is optional (`$flag?: BOOL`). Single AST owner for the
+/// spelling triple: `StepKind::FuncDef.params` stores this struct,
+/// so exec call sites read named fields instead of tuple positions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpelledParam {
+    pub name: String,
+    pub type_spelling: String,
+    pub optional: bool,
+}
+
 /// Core command vocabulary: every statement keyword the grammar accepts.
 /// Multi-word commands group by domain prefix (`CATEGORY_ACTION`):
 /// `LIST_APPEND`, `READ_LINE`, `ASSERT_EQ`, `COPY_GIT`. The first

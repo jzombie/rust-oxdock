@@ -1095,7 +1095,9 @@ pub(super) struct FuncDefData {
     pub(super) return_type: TypeTag,
     pub(super) return_spelling: String,
     pub(super) is_async: bool,
-    pub(super) body: Vec<Step>,
+    /// Shared body: one allocation per registration, cloned by `Arc`
+    /// on dispatch, fork, and frame-walk materialization.
+    pub(super) body: Arc<[Step]>,
     /// Owning file module (#115, resolved display path): module-owned
     /// `FUNC`s resolve names against the module's shared store after
     /// lexical frames miss. `None` for entry/REPL definitions, which
@@ -1148,7 +1150,7 @@ pub fn optional_zero_value(tag: &TypeTag) -> DiagnosticResult<Value> {
 pub fn resolve_script_params<P: ProcessManager>(
     state: &ExecState<P>,
     func_name: &str,
-    params: &[(String, String, bool)],
+    params: &[oxdock_parser::SpelledParam],
 ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
     let unit = super::import::active_unit_key(state);
     let alias_targets = super::import::unit_alias_targets(state, &unit);
@@ -1182,7 +1184,7 @@ impl TypeSnapshot {
         alias_targets: &AliasTargets,
         type_exports: &HashMap<String, Vec<String>>,
         func_name: &str,
-        params: &[(String, String, bool)],
+        params: &[oxdock_parser::SpelledParam],
         harvest_entries: Option<&super::state::HarvestBindings>,
     ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
         self.resolve_script_params_visible(
@@ -1208,30 +1210,30 @@ impl TypeSnapshot {
         alias_targets: &AliasTargets,
         type_exports: &HashMap<String, Vec<String>>,
         func_name: &str,
-        params: &[(String, String, bool)],
+        params: &[oxdock_parser::SpelledParam],
         harvest_visible: Option<&HashSet<String>>,
         harvest_entries: Option<&super::state::HarvestBindings>,
     ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
         let mut resolved = Vec::with_capacity(params.len());
-        for (pname, ptype, optional) in params {
-            let clean = strip_sigil(pname).to_string();
+        for param in params {
+            let clean = strip_sigil(&param.name).to_string();
             let tag = self
                 .resolve_tag_with_targets_visible(
                     unit,
                     alias_targets,
                     type_exports,
-                    ptype,
+                    &param.type_spelling,
                     harvest_visible,
                     harvest_entries,
                 )
                 .map_err(|err| std_diag::func_param_type(func_name, err))?;
             self.check_declaration_tag(&format!("function `{func_name}` param `${clean}`"), &tag)?;
-            if *optional {
+            if param.optional {
                 optional_zero_value(&tag)
                     .map(|_| ())
                     .map_err(|err| std_diag::func_optional_param(func_name, &clean, err))?;
             }
-            resolved.push((clean, tag, *optional));
+            resolved.push((clean, tag, param.optional));
         }
         Ok(resolved)
     }
@@ -1243,7 +1245,7 @@ pub fn resolve_script_params_with_targets<P: ProcessManager>(
     alias_targets: &AliasTargets,
     type_exports: &HashMap<String, Vec<String>>,
     func_name: &str,
-    params: &[(String, String, bool)],
+    params: &[oxdock_parser::SpelledParam],
 ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
     let entries = state.visible_harvest_entries_for_unit(unit);
     state.type_env.resolve_script_params(
@@ -1266,7 +1268,7 @@ pub fn resolve_script_params_with_targets_visible<P: ProcessManager>(
     alias_targets: &AliasTargets,
     type_exports: &HashMap<String, Vec<String>>,
     func_name: &str,
-    params: &[(String, String, bool)],
+    params: &[oxdock_parser::SpelledParam],
     harvest_visible: Option<&HashSet<String>>,
 ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
     let entries = state.visible_harvest_entries_for_unit(unit);
@@ -1287,7 +1289,7 @@ pub fn resolve_script_params_for_unit<P: ProcessManager>(
     state: &ExecState<P>,
     unit: &str,
     func_name: &str,
-    params: &[(String, String, bool)],
+    params: &[oxdock_parser::SpelledParam],
 ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
     let alias_targets = super::import::unit_alias_targets(state, unit);
     let type_exports = ExecState::<P>::module_type_exports(state);
@@ -1321,8 +1323,51 @@ pub fn check_script_param_tags(
 /// pure scalar function, a stateful function with step context, or a
 /// dual entry whose pure arm serves `{{ }}` placeholders while the ctx
 /// arm serves every context that carries step IO.
+/// Reference-shared script definition payload: the `Arc` allocates
+/// once at registration and clones in O(1) on every call dispatch
+/// (`get` / `get_scoped`), `fork`, and frame-walk materialization,
+/// instead of deep-cloning `Vec<Step>` bodies per call. Reads deref
+/// to `FuncDefData` with no boilerplate; the only post-construction
+/// mutation (definition-site jail sealing) goes through `seal_jail`,
+/// which runs before alias/harvest fan-out so `make_mut` mutates in
+/// place instead of cloning.
+#[derive(Debug, Clone)]
+pub(super) struct SharedFuncDef(Arc<FuncDefData>);
+
+impl SharedFuncDef {
+    pub(super) fn new(data: FuncDefData) -> Self {
+        Self(Arc::new(data))
+    }
+
+    /// Seal the definition-site jail exactly once. Runs before
+    /// alias/harvest fan-out, so the strong count is one and
+    /// `make_mut` mutates in place.
+    fn seal_jail(&mut self, jail: (WorkspaceSelection, GuardedPath)) {
+        if self.def_jail.is_none() {
+            Arc::make_mut(&mut self.0).def_jail = Some(jail);
+        }
+    }
+
+    /// Pointer identity of the shared payload: two handles name the
+    /// same `FuncDefData` allocation. Test seam proving dispatch,
+    /// fork, and frame-walk materialization clone the `Arc`, never
+    /// the definition.
+    #[cfg(test)]
+    pub(super) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::ops::Deref for SharedFuncDef {
+    type Target = FuncDefData;
+
+    fn deref(&self) -> &FuncDefData {
+        &self.0
+    }
+}
+
 pub(super) enum FuncBody<P: ProcessManager> {
-    Script(FuncDefData),
+    Script(SharedFuncDef),
     Pure(PureFn),
     Ctx(NativeFn<P>),
     Both { pure: PureFn, ctx: NativeFn<P> },
@@ -1345,17 +1390,20 @@ impl<P: ProcessManager> Clone for FuncBody<P> {
 
 /// One entry in the unified function registry: introspectable metadata
 /// (mandatory for every entry, backing the pre-evaluation arity gate)
-/// plus the executable body.
+/// plus the executable body. `meta` is `Arc`-shared: per-dispatch `get`
+/// bumps the pointer instead of cloning name/module strings plus the
+/// param vector.
 pub(super) struct FuncEntry<P: ProcessManager> {
-    pub(super) meta: FuncMeta,
+    pub(super) meta: Arc<FuncMeta>,
     pub(super) body: FuncBody<P>,
 }
 
-// Manual `Clone` (a derive would demand `P: Clone`).
+// Manual `Clone` (a derive would demand `P: Clone`): entries share
+// their metadata and bodies through the `Arc`s.
 impl<P: ProcessManager> Clone for FuncEntry<P> {
     fn clone(&self) -> Self {
         Self {
-            meta: self.meta.clone(),
+            meta: Arc::clone(&self.meta),
             body: self.body.clone(),
         }
     }
@@ -1482,7 +1530,12 @@ impl PlaceholderClasses {
 }
 
 pub struct FunctionRegistry<P: ProcessManager> {
-    entries: HashMap<String, FuncEntry<P>>,
+    /// Shared entry map: `fork` (every `ASYNC` spawn) clones the `Arc`
+    /// instead of the map keys, while definitions detach through
+    /// `entries_mut` copy-on-write. Sealed before fan-out, so the
+    /// strong count is one on the write path and `make_mut` mutates
+    /// in place.
+    entries: Arc<HashMap<String, FuncEntry<P>>>,
     scopes: Vec<ScopeFrame<P>>,
     pure_shared: Arc<PureTable>,
     /// Script `#` doc comments keyed by qualified `SCRIPT::NAME`.
@@ -1494,7 +1547,7 @@ pub struct FunctionRegistry<P: ProcessManager> {
 impl<P: ProcessManager> FunctionRegistry<P> {
     pub(super) fn with_builtins() -> Self {
         let mut reg = Self {
-            entries: HashMap::new(),
+            entries: Arc::new(HashMap::new()),
             pure_shared: Arc::new(HashMap::new()),
             script_docs: HashMap::new(),
             scopes: vec![ScopeFrame {
@@ -1783,8 +1836,30 @@ impl<P: ProcessManager> FunctionRegistry<P> {
     }
 
     fn insert_native(&mut self, name: String, meta: FuncMeta, body: FuncBody<P>) {
-        self.entries.insert(name, FuncEntry { meta, body });
+        self.entries_mut().insert(
+            name,
+            FuncEntry {
+                meta: Arc::new(meta),
+                body,
+            },
+        );
         self.rebuild_pure_shared();
+    }
+
+    /// Copy-on-write mutation gate for the shared entry map. Single
+    /// owner: every write path (native insert, script definitions,
+    /// jail seals, scope pops) routes here, so a shared fork detaches
+    /// with a full map clone instead of disturbing the parent, while
+    /// uniquely-owned registries mutate in place.
+    fn entries_mut(&mut self) -> &mut HashMap<String, FuncEntry<P>> {
+        Arc::make_mut(&mut self.entries)
+    }
+
+    /// Pointer identity of the shared entry map. Test seam proving
+    /// `fork` shares the allocation and mutation detaches.
+    #[cfg(test)]
+    pub(super) fn shares_entries_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.entries, &other.entries)
     }
 
     /// Rebuild the shared pure table. Runs only on native insertion:
@@ -1794,7 +1869,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
     /// `{{ }}` placeholder expansion resolves.
     fn rebuild_pure_shared(&mut self) {
         let mut table: PureTable = HashMap::new();
-        for (name, entry) in &self.entries {
+        for (name, entry) in self.entries.iter() {
             let func = match &entry.body {
                 FuncBody::Pure(func) => func,
                 FuncBody::Both { pure, .. } => pure,
@@ -1886,7 +1961,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         return_type: TypeTag,
         return_spelling: &str,
         is_async: bool,
-        body: &[Step],
+        body: Arc<[Step]>,
         module: Option<&str>,
         def_jail: Option<(WorkspaceSelection, GuardedPath)>,
     ) -> DiagnosticResult<()> {
@@ -1914,10 +1989,10 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             return Err(std_diag::func_duplicate_in_scope(name));
         }
         check_script_param_tags(name, params)?;
-        let old = self.entries.insert(
+        let old = self.entries_mut().insert(
             qualified.clone(),
             FuncEntry {
-                meta: FuncMeta {
+                meta: Arc::new(FuncMeta {
                     name: qualified.clone(),
                     module: SCRIPT_MODULE_NAME.to_string(),
                     kind: FuncKind::Script,
@@ -1943,16 +2018,16 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                     summary: "DSL-defined function.",
                     docs: "Defined via FUNC in script.",
                     examples: &[],
-                },
-                body: FuncBody::Script(FuncDefData {
+                }),
+                body: FuncBody::Script(SharedFuncDef::new(FuncDefData {
                     params: params.to_vec(),
                     return_type,
                     return_spelling: return_spelling.to_string(),
                     is_async,
-                    body: body.to_vec(),
+                    body,
                     module: module.map(|m| m.to_string()),
                     def_jail,
-                }),
+                })),
             },
         );
         if let Some(frame) = self.scopes.last_mut() {
@@ -1977,7 +2052,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         return_type: TypeTag,
         return_spelling: &str,
         is_async: bool,
-        body: &[Step],
+        body: Arc<[Step]>,
         defining: &str,
     ) -> DiagnosticResult<()> {
         // The importer alias selects the defining file at dispatch;
@@ -2010,10 +2085,10 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             return Err(std_diag::func_duplicate_in_scope(name));
         }
         check_script_param_tags(name, params)?;
-        let old = self.entries.insert(
+        let old = self.entries_mut().insert(
             qualified.clone(),
             FuncEntry {
-                meta: FuncMeta {
+                meta: Arc::new(FuncMeta {
                     name: qualified.clone(),
                     module: defining.to_string(),
                     kind: FuncKind::Script,
@@ -2037,20 +2112,20 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                     summary: "DSL-defined function.",
                     docs: "Defined via FUNC in an imported script.",
                     examples: &[],
-                },
-                body: FuncBody::Script(FuncDefData {
+                }),
+                body: FuncBody::Script(SharedFuncDef::new(FuncDefData {
                     params: params.to_vec(),
                     return_type,
                     return_spelling: return_spelling.to_string(),
                     is_async,
-                    body: body.to_vec(),
+                    body,
                     module: Some(defining.to_string()),
                     // Harvest registration never captures a jail: it
                     // runs in the importer context, so capturing here
                     // would leak caller ambient into the defining
                     // file. The file fallback applies at call time.
                     def_jail: None,
-                }),
+                })),
             },
         );
         if let Some(frame) = self.scopes.get_mut(frame_idx) {
@@ -2074,11 +2149,25 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         canonical: &str,
         jail: (WorkspaceSelection, GuardedPath),
     ) {
-        if let Some(entry) = self.entries.get_mut(canonical)
+        // Read-only pre-check first: sealing an already-sealed entry
+        // (cached re-imports repeat this call) or a missing/non-script
+        // key is a no-op that must never detach a fork-shared map via
+        // `entries_mut`. Only a present, unsealed script entry pays
+        // for copy-on-write.
+        let needs_seal = matches!(
+            self.entries.get(canonical),
+            Some(FuncEntry {
+                body: FuncBody::Script(def),
+                ..
+            }) if def.def_jail.is_none()
+        );
+        if !needs_seal {
+            return;
+        }
+        if let Some(entry) = self.entries_mut().get_mut(canonical)
             && let FuncBody::Script(def) = &mut entry.body
-            && def.def_jail.is_none()
         {
-            def.def_jail = Some(jail);
+            def.seal_jail(jail);
         }
     }
 
@@ -2098,10 +2187,10 @@ impl<P: ProcessManager> FunctionRegistry<P> {
             return;
         };
         for name in frame.defined {
-            self.entries.remove(&name);
+            self.entries_mut().remove(&name);
         }
         for (name, old) in frame.shadowed {
-            self.entries.insert(name, old);
+            self.entries_mut().insert(name, old);
         }
     }
 
@@ -2136,15 +2225,15 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         self.entries_metas()
     }
 
-    fn meta(&self, name: &str) -> Option<FuncMeta> {
-        self.entries.get(name).map(|entry| entry.meta.clone())
+    fn meta(&self, name: &str) -> Option<Arc<FuncMeta>> {
+        self.entries.get(name).map(|entry| Arc::clone(&entry.meta))
     }
 
     fn native_metas(&self) -> Vec<FuncMeta> {
         let mut out: Vec<FuncMeta> = Vec::new();
         for entry in self.entries.values() {
             if !matches!(entry.body, FuncBody::Script(_)) {
-                out.push(entry.meta.clone());
+                out.push((*entry.meta).clone());
             }
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2159,7 +2248,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         let mut out: Vec<FuncMeta> = Vec::new();
         for entry in self.entries.values() {
             if matches!(entry.body, FuncBody::Pure(_) | FuncBody::Both { .. }) {
-                out.push(entry.meta.clone());
+                out.push((*entry.meta).clone());
             }
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2172,7 +2261,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         let mut out: Vec<FuncMeta> = self
             .entries
             .values()
-            .map(|entry| entry.meta.clone())
+            .map(|entry| (*entry.meta).clone())
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
@@ -2214,7 +2303,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                 .resolve_file_call_key(unit_targets, &qualified)?
                 .unwrap_or_else(|| qualified.clone());
             if let Some(entry) = self.entries.get(&lookup) {
-                let mut meta = entry.meta.clone();
+                let mut meta = (*entry.meta).clone();
                 if lookup != qualified {
                     meta.name = name.clone();
                 }
@@ -2230,7 +2319,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
 impl<P: ProcessManager> Clone for FunctionRegistry<P> {
     fn clone(&self) -> Self {
         Self {
-            entries: self.entries.clone(),
+            entries: Arc::clone(&self.entries),
             scopes: self.scopes.clone(),
             pure_shared: Arc::clone(&self.pure_shared),
             script_docs: self.script_docs.clone(),
@@ -3887,29 +3976,45 @@ fn types<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
     // Scoped to the calling unit: startup plus unambiguous bare host
     // names plus local aliases plus currently visible bare harvests.
     // Ambiguous cross-module names are suppressed (bare use would
-    // fail), and `ALIAS::TYPE` keys never list. Single owner with
-    // `resolve_tag` for visibility: listed names resolve.
+    // fail), and `ALIAS::TYPE` keys never list. Host names resolve
+    // through the unit's executed `ImportSiteSet` over its
+    // `SitedDirective`s; listed names resolve by construction.
     use oxdock_parser::startup_descriptors;
     let unit = super::import::active_unit_key(cx.state);
-    let targets = super::import::unit_alias_targets(cx.state, &unit);
-    let imported = super::state::TypeSnapshot::imported_host_modules(&targets);
     let mut names: Vec<String> = startup_descriptors()
         .into_iter()
         .map(|(name, _)| name.to_string())
         .collect();
-    for module in &imported {
-        if let Some(owned) = cx.state.type_env.host_modules.get(module) {
-            let mut bare: Vec<&String> = owned.types.keys().collect();
-            bare.sort();
-            for name in bare {
-                if names.contains(name) {
-                    continue;
-                }
-                // Only list bare host names that resolve unambiguously
-                // from this unit; conflicting EMP-style duplicates stay
-                // qualified-only.
-                if cx.state.resolve_tag(name).is_ok() {
-                    names.push((*name).clone());
+    if let Some(directives) = cx.state.closure.directives.get(&unit) {
+        let executed = super::import::executed_import_sites_for_unit(cx.state, &unit);
+        for name in super::type_binder::visible_host_types_through_sites(
+            directives,
+            &executed,
+            &cx.state.type_env,
+        ) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    } else {
+        // No closure ran (direct execution paths in tests): fall back
+        // to the live-target view so introspection keeps working.
+        let targets = super::import::unit_alias_targets(cx.state, &unit);
+        let imported = super::state::TypeSnapshot::imported_host_modules(&targets);
+        for module in &imported {
+            if let Some(owned) = cx.state.type_env.host_modules.get(module) {
+                let mut bare: Vec<&String> = owned.types.keys().collect();
+                bare.sort();
+                for name in bare {
+                    if names.contains(name) {
+                        continue;
+                    }
+                    // Only list bare host names that resolve unambiguously
+                    // from this unit; conflicting EMP-style duplicates stay
+                    // qualified-only.
+                    if cx.state.resolve_tag(name).is_ok() {
+                        names.push((*name).clone());
+                    }
                 }
             }
         }
@@ -3992,6 +4097,259 @@ fn script_alias_docs(name: &str, target: &str) -> String {
     )
 }
 
+/// Whether a qualified `(alias, base)` has an executed import site
+/// for the unit: the same `ScopeGraph` view `TYPES()` filters
+/// through, so `TYPE_DESCRIBE("ALIAS::T")` never resolves through an
+/// unexecuted import. Harvest directives expose only their listed
+/// `types`; bare harvests expose no qualifier.
+fn alias_executed_through_sites(
+    directives: &[super::closure::SitedDirective],
+    executed: &super::closure::ImportSiteSet,
+    alias: &str,
+    base: &str,
+) -> bool {
+    use super::closure::ImportDirective;
+    for sited in directives {
+        if !executed.contains(&sited.site) {
+            continue;
+        }
+        let provides = match &sited.directive {
+            ImportDirective::HostModule { host, .. } => host == alias,
+            ImportDirective::FileFull { alias: bind, .. } => bind == alias,
+            ImportDirective::FileHarvest { .. } | ImportDirective::HostTypes { .. } => {
+                // Single any-types owner like the bare gate below:
+                // the alias plus non-empty-`types` shape lives once
+                // in `type_harvest`, so this gate cannot disagree
+                // with the merge scans. Bare harvests expose no
+                // qualifier; empty harvests expose no name.
+                matches!(sited.directive.type_harvest(), Some(site)
+                    if site.alias() == Some(alias)
+                        && site.types().iter().any(|t| t == base))
+            }
+        };
+        if provides {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a bare harvested name has an executed site: aliased
+/// harvests expose no bare name.
+fn bare_harvest_executed_through_sites(
+    directives: &[super::closure::SitedDirective],
+    executed: &super::closure::ImportSiteSet,
+    base: &str,
+) -> bool {
+    for sited in directives {
+        if !executed.contains(&sited.site) {
+            continue;
+        }
+        // Single bare-type owner like retention and binder
+        // visibility: the bare shape (`alias: None` plus
+        // non-empty `types`) lives once in `bare_type_harvest`,
+        // so this gate cannot disagree with either scan.
+        // Aliased harvests expose no bare name.
+        if let Some(site) = sited.directive.bare_type_harvest()
+            && site.types().iter().any(|t| t == base)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// One-pass visibility check over a spelling: every qualified
+/// and bare leaf gates against executed sites, so compounds and
+/// unions fail closed when any leaf was skipped.
+struct SpelledGate<'a, P: ProcessManager> {
+    state: &'a ExecState<P>,
+    unit: &'a str,
+    directives: &'a [super::closure::SitedDirective],
+    executed: &'a super::closure::ImportSiteSet,
+    cached: Option<Vec<String>>,
+    name: &'a str,
+}
+
+impl<P: ProcessManager> SpelledGate<'_, P> {
+    fn visible(&mut self) -> &[String] {
+        self.cached
+            .get_or_insert_with(|| {
+                super::type_binder::visible_host_types_through_sites(
+                    self.directives,
+                    self.executed,
+                    &self.state.type_env,
+                )
+            })
+            .as_slice()
+    }
+
+    fn check_qualified(&self, alias: &str, base: &str) -> DiagnosticResult<()> {
+        if alias == SCRIPT_MODULE_NAME {
+            if self
+                .state
+                .type_env
+                .raw_alias_target_for_unit(self.unit, base)
+                .is_none()
+            {
+                return Err(std_diag::std_unknown_type(self.name));
+            }
+            return Ok(());
+        }
+        if !alias_executed_through_sites(self.directives, self.executed, alias, base) {
+            return Err(std_diag::std_unknown_type(self.name));
+        }
+        Ok(())
+    }
+
+    fn check_bare(&mut self, base: &str) -> DiagnosticResult<()> {
+        if oxdock_parser::TypeTag::builtin(base).is_some() {
+            return Ok(());
+        }
+        if oxdock_parser::startup_descriptors()
+            .iter()
+            .any(|(known, _)| *known == base)
+        {
+            return Ok(());
+        }
+        if self
+            .state
+            .type_env
+            .raw_alias_target_for_unit(self.unit, base)
+            .is_some()
+        {
+            return Ok(());
+        }
+        if self.visible().iter().any(|known| known == base) {
+            return Ok(());
+        }
+        if bare_harvest_executed_through_sites(self.directives, self.executed, base) {
+            return Ok(());
+        }
+        Err(std_diag::std_unknown_type(self.name))
+    }
+
+    fn walk(&mut self, spelled: &oxdock_parser::Spelled) -> DiagnosticResult<()> {
+        use oxdock_parser::Spelled;
+        match spelled {
+            Spelled::Named(leaf) => {
+                if let Some((alias, base)) = split_qualified(leaf) {
+                    self.check_qualified(alias, base)
+                } else {
+                    self.check_bare(leaf)
+                }
+            }
+            Spelled::Generic { name: head, args } => {
+                if let Some((alias, base)) = split_qualified(head) {
+                    self.check_qualified(alias, base)?;
+                } else if head != oxdock_parser::LIST_TYPE_NAME
+                    && head != oxdock_parser::MAP_TYPE_NAME
+                    && head != oxdock_parser::HANDLE_TYPE_NAME
+                {
+                    self.check_bare(head)?;
+                }
+                for arg in args {
+                    self.walk(&arg.ty)?;
+                }
+                Ok(())
+            }
+            Spelled::Union(members) => {
+                for member in members {
+                    self.walk(member)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn check_spelled_visible<P: ProcessManager>(
+    state: &ExecState<P>,
+    unit: &str,
+    directives: &[super::closure::SitedDirective],
+    executed: &super::closure::ImportSiteSet,
+    spelled: &oxdock_parser::Spelled,
+    name: &str,
+) -> DiagnosticResult<()> {
+    SpelledGate {
+        state,
+        unit,
+        directives,
+        executed,
+        cached: None,
+        name,
+    }
+    .walk(spelled)
+}
+
+/// Resolve spelling with `SCRIPT::BASE` qualifiers stripped on
+/// the parsed tree: only a qualifier that splits to exactly
+/// `SCRIPT` and names a unit-local alias is removed, so
+/// `MYSCRIPT::T` never corrupts and `SCRIPT::STRING` never leaks.
+fn render_resolve_target<P: ProcessManager>(
+    state: &ExecState<P>,
+    unit: &str,
+    spelled: &oxdock_parser::Spelled,
+) -> String {
+    use oxdock_parser::Spelled;
+    match spelled {
+        Spelled::Named(leaf) => match split_qualified(leaf) {
+            Some((alias, base))
+                if alias == SCRIPT_MODULE_NAME
+                    && state
+                        .type_env
+                        .raw_alias_target_for_unit(unit, base)
+                        .is_some() =>
+            {
+                base.to_string()
+            }
+            _ => leaf.clone(),
+        },
+        Spelled::Generic { name: head, args } => {
+            let head = match split_qualified(head) {
+                Some((alias, base))
+                    if alias == SCRIPT_MODULE_NAME
+                        && state
+                            .type_env
+                            .raw_alias_target_for_unit(unit, base)
+                            .is_some() =>
+                {
+                    base.to_string()
+                }
+                _ => head.clone(),
+            };
+            let rendered: Vec<String> = args
+                .iter()
+                .map(|field| match &field.name {
+                    Some(field_name) => format!(
+                        "{}{}: {}{}{}",
+                        field_name,
+                        if field.optional { "?" } else { "" },
+                        render_resolve_target(state, unit, &field.ty),
+                        field
+                            .alias
+                            .as_ref()
+                            .map(|a| format!(" {} {a}", oxdock_parser::tag::ALIAS_KEYWORD))
+                            .unwrap_or_default(),
+                        field
+                            .default
+                            .as_ref()
+                            .map(|d| format!(" = {}", d.render()))
+                            .unwrap_or_default(),
+                    ),
+                    None => render_resolve_target(state, unit, &field.ty),
+                })
+                .collect();
+            format!("{head}<{}>", rendered.join(", "))
+        }
+        Spelled::Union(members) => members
+            .iter()
+            .map(|m| render_resolve_target(state, unit, m))
+            .collect::<Vec<_>>()
+            .join("|"),
+    }
+}
+
 /// Describe one type by name.
 ///
 /// Returns a MAP with name, summary, and docs. Errors on unknown type.
@@ -4037,8 +4395,34 @@ fn type_describe<P: ProcessManager>(
     // describe from their own descriptor, so bare `TAG` after
     // `IMPORT [TEST]` works with no `TEST::` prefix; builtins fall
     // back to the gated startup entries. Aliases are checked after
-    // (they introspect under their own name).
-    if let Ok(tag) = cx.state.resolve_tag(&name) {
+    // (they introspect under their own name). `SCRIPT::BASE`
+    // normalizes to the unit-local alias: script types never need a
+    // qualifier to resolve.
+    let unit = super::import::active_unit_key(cx.state);
+    let trimmed = name.trim().to_string();
+    let name = match split_qualified(trimmed.as_str()) {
+        Some((alias, base))
+            if alias == SCRIPT_MODULE_NAME
+                && is_schema_identifier(trimmed.as_str())
+                && cx
+                    .state
+                    .type_env
+                    .raw_alias_target_for_unit(&unit, base)
+                    .is_some() =>
+        {
+            base.to_string()
+        }
+        _ => trimmed,
+    };
+    let canonical = oxdock_parser::canonicalize_spelling(&name);
+    let spelled =
+        oxdock_parser::parse_spelling(&canonical).map_err(|_| std_diag::std_unknown_type(&name))?;
+    let resolve_target = render_resolve_target(cx.state, &unit, &spelled);
+    if let Some(directives) = cx.state.closure.directives.get(&unit) {
+        let executed = super::import::executed_import_sites_for_unit(cx.state, &unit);
+        check_spelled_visible(cx.state, &unit, directives, &executed, &spelled, &name)?;
+    }
+    if let Ok(tag) = cx.state.resolve_tag(&resolve_target) {
         // Record schemas have no static descriptor: describe from the
         // resolved shape so every name TYPES() lists also describes.
         // Only identifier spellings (`NAME` or `ALIAS::NAME`) qualify:
@@ -4088,6 +4472,15 @@ fn type_describe<P: ProcessManager>(
                     docs: descriptor.docs.to_string(),
                 }));
             }
+        }
+        // Compound spellings describe structurally once the site
+        // gate allows them: the resolved tag renders canonically.
+        if !is_schema_identifier(&name) {
+            return Ok(type_describe_map(TypeDescribeParts {
+                name: name.clone(),
+                summary: render_structural(&tag),
+                docs: String::new(),
+            }));
         }
     }
     // Script aliases have no descriptor but introspect the same way:
@@ -6369,6 +6762,179 @@ mod tests {
     }
 
     #[test]
+    fn bare_harvest_gate_opens_bare_name_only_when_executed() {
+        // Single-owner check: bare `TYPE` harvests gate bare names
+        // through `bare_type_harvest`, gated on executed sites.
+        // Each bare variant opens only its own name when executed.
+        use super::super::closure::{
+            ImportDirective, ImportSiteId, ImportSiteSet, SitedDirective, UnitId,
+        };
+        let directives = vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::FileHarvest {
+                    path: "lib.oxfile".to_string(),
+                    alias: None,
+                    funcs: Vec::new(),
+                    types: vec!["TAG".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 1,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::HostTypes {
+                    host: "MOD_A".to_string(),
+                    alias: None,
+                    types: vec!["HTAG".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(2),
+                step_idx: 2,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::FileHarvest {
+                    path: "lib.oxfile".to_string(),
+                    alias: Some("A".to_string()),
+                    funcs: Vec::new(),
+                    types: vec!["TAG".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+        ];
+        let mut executed = ImportSiteSet::new();
+        executed.insert(ImportSiteId(0));
+        assert!(
+            bare_harvest_executed_through_sites(&directives, &executed, "TAG"),
+            "executed bare file harvest opens its bare name"
+        );
+        assert!(
+            !bare_harvest_executed_through_sites(&directives, &executed, "HTAG"),
+            "unexecuted bare host harvest opens no bare name"
+        );
+        // The host variant opens its own name when executed.
+        let mut executed = ImportSiteSet::new();
+        executed.insert(ImportSiteId(1));
+        assert!(
+            bare_harvest_executed_through_sites(&directives, &executed, "HTAG"),
+            "executed bare host harvest opens its bare name"
+        );
+        // An executed aliased harvest opens no bare name: this pins
+        // `bare_type_harvest` against `type_harvest`, which would
+        // project the aliased site too.
+        let mut executed = ImportSiteSet::new();
+        executed.insert(ImportSiteId(2));
+        assert!(
+            !bare_harvest_executed_through_sites(&directives, &executed, "TAG"),
+            "executed aliased harvest opens no bare name"
+        );
+        assert!(
+            !bare_harvest_executed_through_sites(&directives, &ImportSiteSet::new(), "TAG"),
+            "unexecuted harvest opens no bare name"
+        );
+    }
+
+    #[test]
+    fn qualified_harvest_gate_opens_qualified_name_only_when_executed() {
+        // Single-owner check: qualified `ALIAS::T` names gate through
+        // `type_harvest`, gated on executed sites. Harvest arms share
+        // one projection read, so file and host sites agree by
+        // construction; full and module imports keep their own arms.
+        use super::super::closure::{
+            ImportDirective, ImportSiteId, ImportSiteSet, SitedDirective, UnitId,
+        };
+        let directives = vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::FileHarvest {
+                    path: "lib.oxfile".to_string(),
+                    alias: Some("A".to_string()),
+                    funcs: Vec::new(),
+                    types: vec!["TAG".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 1,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::HostTypes {
+                    host: "MOD_A".to_string(),
+                    alias: Some("H".to_string()),
+                    types: vec!["HTAG".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(2),
+                step_idx: 2,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::FileHarvest {
+                    path: "lib.oxfile".to_string(),
+                    alias: None,
+                    funcs: Vec::new(),
+                    types: vec!["TAG".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+        ];
+        let mut executed = ImportSiteSet::new();
+        executed.insert(ImportSiteId(0));
+        assert!(
+            alias_executed_through_sites(&directives, &executed, "A", "TAG"),
+            "executed aliased file harvest opens its qualified name"
+        );
+        assert!(
+            !alias_executed_through_sites(&directives, &executed, "H", "HTAG"),
+            "unexecuted aliased host harvest opens no qualified name"
+        );
+        // The host variant opens its own qualified name when executed.
+        let mut executed = ImportSiteSet::new();
+        executed.insert(ImportSiteId(1));
+        assert!(
+            alias_executed_through_sites(&directives, &executed, "H", "HTAG"),
+            "executed aliased host harvest opens its qualified name"
+        );
+        assert!(
+            !alias_executed_through_sites(&directives, &executed, "H", "MISSING"),
+            "unlisted type opens no qualified name"
+        );
+        // An executed bare harvest opens no qualified name: it binds
+        // no alias. The aliased asserts above pin `type_harvest`
+        // against `bare_type_harvest`, which projects no aliased site.
+        let mut executed = ImportSiteSet::new();
+        executed.insert(ImportSiteId(2));
+        assert!(
+            !alias_executed_through_sites(&directives, &executed, "A", "TAG"),
+            "executed bare harvest opens no qualified name"
+        );
+    }
+
+    #[test]
     fn describe_entry_renders_union_spellings() {
         // Union params and returns render through the same structural
         // renderer every other tag uses: `DESCRIBE` (and the generated
@@ -6868,5 +7434,169 @@ mod tests {
             ConstHolders::Found(files) => assert_eq!(files, vec!["b".to_string()]),
             other => panic!("single holder must be found, got {other:?}"),
         }
+    }
+
+    fn test_script_body() -> Arc<[Step]> {
+        Arc::from(crate::parse_script("RETURN 1").expect("test body parses"))
+    }
+
+    fn test_shared_def(body: Arc<[Step]>) -> SharedFuncDef {
+        SharedFuncDef::new(FuncDefData {
+            params: Vec::new(),
+            return_type: TypeTag::Void,
+            return_spelling: "VOID".to_string(),
+            is_async: false,
+            body,
+            module: None,
+            def_jail: None,
+        })
+    }
+
+    #[test]
+    fn registry_get_shares_script_def_by_pointer() {
+        // Per-call dispatch clones the `Arc` handle, never the step
+        // vector: two lookups of one entry name the same payload.
+        let body = test_script_body();
+        let mut reg = FunctionRegistry::<DefaultProcessManager>::with_builtins();
+        reg.define_script(
+            "F",
+            &[],
+            TypeTag::Void,
+            "VOID",
+            false,
+            Arc::clone(&body),
+            None,
+            None,
+        )
+        .expect("define test func");
+        let first = reg.get("SCRIPT::F").expect("registered");
+        let second = reg.get("SCRIPT::F").expect("registered");
+        let (FuncBody::Script(a), FuncBody::Script(b)) = (&first.body, &second.body) else {
+            panic!("script body expected");
+        };
+        assert!(a.ptr_eq(b), "get() must share the FuncDefData Arc");
+        assert!(
+            Arc::ptr_eq(&a.body, &body),
+            "registry must keep the registered body Arc"
+        );
+        assert!(
+            Arc::ptr_eq(&first.meta, &second.meta),
+            "get() must share the FuncMeta Arc"
+        );
+    }
+
+    #[test]
+    fn seal_jail_mutates_in_place_when_uniquely_owned() {
+        // Unique owners seal without allocating: the payload pointer
+        // is unchanged and a second seal keeps the first value.
+        let mut def = test_shared_def(test_script_body());
+        let before: *const FuncDefData = &*def;
+        let first = (
+            WorkspaceSelection::Snapshot,
+            GuardedPath::new_root_from_str(".").expect("test root"),
+        );
+        def.seal_jail(first.clone());
+        assert_eq!(def.def_jail, Some(first.clone()), "seal stores the jail");
+        let after: *const FuncDefData = &*def;
+        assert_eq!(before, after, "unique seal must not reallocate");
+        def.seal_jail((
+            WorkspaceSelection::Local,
+            GuardedPath::new_root_from_str(".").expect("test root"),
+        ));
+        assert_eq!(def.def_jail, Some(first), "second seal is a no-op");
+    }
+
+    #[test]
+    fn fork_shares_entries_and_mutation_detaches() {
+        // `fork` (every `ASYNC` spawn) shares the entry map
+        // allocation instead of cloning keys; a definition inside the
+        // fork detaches copy-on-write, leaving the parent intact.
+        let body = test_script_body();
+        let mut reg = FunctionRegistry::<DefaultProcessManager>::with_builtins();
+        reg.define_script(
+            "A",
+            &[],
+            TypeTag::Void,
+            "VOID",
+            false,
+            Arc::clone(&body),
+            None,
+            None,
+        )
+        .expect("define test func");
+        reg.define_script(
+            "SEALED",
+            &[],
+            TypeTag::Void,
+            "VOID",
+            false,
+            Arc::clone(&body),
+            None,
+            Some((
+                WorkspaceSelection::Snapshot,
+                GuardedPath::new_root_from_str(".").expect("test root"),
+            )),
+        )
+        .expect("define sealed test func");
+        let mut forked = reg.clone();
+        assert!(
+            reg.shares_entries_with(&forked),
+            "fork must share the entries map Arc"
+        );
+        // No-op seals while shared must not detach: missing keys and
+        // already-sealed entries pay no copy-on-write.
+        let jail = (
+            WorkspaceSelection::Snapshot,
+            GuardedPath::new_root_from_str(".").expect("test root"),
+        );
+        forked.seal_canonical_jail("NOPE::MISSING", jail.clone());
+        assert!(
+            reg.shares_entries_with(&forked),
+            "missing-key seal must not detach the shared map"
+        );
+        forked.seal_canonical_jail("SCRIPT::SEALED", jail);
+        assert!(
+            reg.shares_entries_with(&forked),
+            "already-sealed entry must not detach the shared map"
+        );
+        forked
+            .define_script("B", &[], TypeTag::Void, "VOID", false, body, None, None)
+            .expect("define fork func");
+        assert!(
+            !reg.shares_entries_with(&forked),
+            "fork mutation must detach copy-on-write"
+        );
+        assert!(
+            reg.get("SCRIPT::B").is_none(),
+            "parent must not observe the fork's definition"
+        );
+        assert!(
+            forked.get("SCRIPT::B").is_some(),
+            "fork keeps its own definition"
+        );
+        assert!(
+            forked.get("SCRIPT::A").is_some(),
+            "fork keeps the shared definitions"
+        );
+    }
+
+    #[test]
+    fn seal_jail_copies_on_write_when_shared() {
+        // Shared handles detach on seal: the original keeps no jail
+        // while the sealed handle gains one, and the step vector
+        // stays one allocation across the copy.
+        let mut def = test_shared_def(test_script_body());
+        let snapshot = def.clone();
+        def.seal_jail((
+            WorkspaceSelection::Snapshot,
+            GuardedPath::new_root_from_str(".").expect("test root"),
+        ));
+        assert!(snapshot.def_jail.is_none(), "original keeps no jail");
+        assert!(def.def_jail.is_some(), "sealed handle gains the jail");
+        assert!(!def.ptr_eq(&snapshot), "seal must detach the payload");
+        assert!(
+            Arc::ptr_eq(&def.body, &snapshot.body),
+            "body steps stay shared across the copy"
+        );
     }
 }

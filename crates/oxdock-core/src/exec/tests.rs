@@ -600,11 +600,13 @@ fn symlink_errors_report_underlying_cause() {
 #[test]
 fn scoped_bare_harvest_unwinds_on_pop() {
     // Runtime mirror of the static harvest frames: a bare harvest
-    // recorded inside a lexical scope is visible there (unit-top
-    // raws plus live scope frames), then unwound by the same
-    // `pop_scope` retain that reaps alias frames. Unit-top records
+    // recorded inside a lexical scope is visible there (retained
+    // edges filtered by executed sites), then unwound by the same
+    // `pop_scope` retain that reaps site frames. Unit-top records
     // persist across the pop.
-    use super::import::{HarvestImport, harvest_visible_for_unit, insert_imported_type_for_unit};
+    use super::closure::{ImportDirective, ImportSiteId, ImportSiteKey, SitedDirective, UnitId};
+    use super::import::{harvest_visible_for_unit, record_executed_import_site};
+    use super::state::{RetainedClosure, RetainedTypeHarvest, TypeHarvestOrigin};
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
     let unit = "entry";
@@ -612,35 +614,87 @@ fn scoped_bare_harvest_unwinds_on_pop() {
         !harvest_visible_for_unit(&state, unit).contains("BAR"),
         "starts invisible"
     );
+    // Compile-once retention: one unit-top edge (TOP) and one
+    // block-local edge (BAR), each with its own site.
+    let mut retained = RetainedClosure::default();
+    retained.directives.insert(
+        unit.to_string(),
+        vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::HostTypes {
+                    host: "STD".to_string(),
+                    alias: None,
+                    types: vec!["TOP".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+                defining: None,
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 1,
+                is_unit_top: false,
+                guard: None,
+                directive: ImportDirective::HostTypes {
+                    host: "STD".to_string(),
+                    alias: None,
+                    types: vec!["BAR".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+                defining: None,
+            },
+        ],
+    );
+    retained.type_harvests.insert(
+        unit.to_string(),
+        vec![
+            RetainedTypeHarvest {
+                site: ImportSiteId(0),
+                is_unit_top: true,
+                name: "TOP".to_string(),
+                origin: TypeHarvestOrigin::Host {
+                    host: "STD".to_string(),
+                },
+            },
+            RetainedTypeHarvest {
+                site: ImportSiteId(1),
+                is_unit_top: false,
+                name: "BAR".to_string(),
+                origin: TypeHarvestOrigin::Host {
+                    host: "STD".to_string(),
+                },
+            },
+        ],
+    );
+    state.closure = std::sync::Arc::new(retained);
     // Unit-top record persists.
-    insert_imported_type_for_unit(
+    record_executed_import_site(
         &mut state,
-        &HarvestImport {
-            importer_unit: unit,
-            name: "TOP",
-            target: "MAP<x: STRING>",
+        unit,
+        Some(ImportSiteKey::HostTypes {
+            host: "STD".to_string(),
             alias: None,
-            path: "lib.oxfile",
-            defining: None,
-            host: None,
-        },
+            types: vec!["TOP".to_string()],
+        }),
     )
-    .expect("unit-top harvest records");
+    .expect("unit-top site records");
     // Scoped record inside a pushed scope.
     state.push_scope();
-    insert_imported_type_for_unit(
+    record_executed_import_site(
         &mut state,
-        &HarvestImport {
-            importer_unit: unit,
-            name: "BAR",
-            target: "MAP<x: STRING>",
+        unit,
+        Some(ImportSiteKey::HostTypes {
+            host: "STD".to_string(),
             alias: None,
-            path: "lib.oxfile",
-            defining: None,
-            host: None,
-        },
+            types: vec!["BAR".to_string()],
+        }),
     )
-    .expect("scoped harvest records");
+    .expect("scoped site records");
     let visible = harvest_visible_for_unit(&state, unit);
     assert!(visible.contains("BAR"), "scoped harvest visible inside");
     assert!(visible.contains("TOP"), "unit-top harvest visible inside");
@@ -651,14 +705,224 @@ fn scoped_bare_harvest_unwinds_on_pop() {
         "scoped harvest unwinds with its block"
     );
     assert!(visible.contains("TOP"), "unit-top harvest survives the pop");
-    // The unit-top raw map never held the scoped name: only the
-    // frame did, so nothing leaks into later introspection.
+    // Single-name projection agrees with the full bindings map:
+    // every visible name serves the identical entry, and the
+    // unwound name misses on both paths. Pins the per-lookup
+    // fast path to the full projection through production reads.
+    // Shapes compare structurally (`TypeTag` has no `PartialEq`).
+    let entries = state.visible_harvest_entries_for_unit(unit);
+    for name in harvest_visible_for_unit(&state, unit) {
+        let single = state.harvest_entry_for_unit(unit, &name);
+        let full = entries.get(&name).cloned();
+        match (single, full) {
+            (Some(left), Some(right)) => {
+                assert_eq!(left.raw, right.raw, "raw agrees for {name}");
+                assert_eq!(left.from_host, right.from_host, "origin agrees for {name}");
+                match (left.shape, right.shape) {
+                    (Some(a), Some(b)) => {
+                        assert!(super::typing::tags_equal(&a, &b), "shape agrees for {name}")
+                    }
+                    (None, None) => {}
+                    (a, b) => panic!("shape presence disagrees for {name}: {a:?} vs {b:?}"),
+                }
+            }
+            (left, right) => panic!("presence disagrees for {name}: {left:?} vs {right:?}"),
+        }
+    }
+    assert!(state.harvest_entry_for_unit(unit, "BAR").is_none());
+    assert!(!entries.contains_key("BAR"));
+}
+
+#[test]
+fn qualified_harvest_projections_agree_with_full_bindings() {
+    // Parity across the three harvest projections for qualified
+    // `ALIAS::TYPE` names: the single-name read, the keys-only
+    // read, and the full bindings map. Covers `FileFull`, an
+    // aliased `FileHarvest`, block-local shadowing of a unit-top
+    // `ALIAS::T` from a different defining file (same shape so the
+    // record stays idempotent at the collision gate, distinct raw
+    // so the winner stays observable), host-fallback exclusion
+    // (`defining: None`), and multi-separator rejection. Every
+    // site executes through `record_executed_import_site`, the
+    // production record path.
+    use super::closure::{ImportDirective, ImportSiteId, ImportSiteKey, SitedDirective, UnitId};
+    use super::import::{harvest_visible_for_unit, record_executed_import_site};
+    use super::state::RetainedClosure;
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    let unit = "entry";
+    let mut retained = RetainedClosure::default();
+    retained.directives.insert(
+        unit.to_string(),
+        vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::FileFull {
+                    path: "lib/one".to_string(),
+                    alias: "A".to_string(),
+                    span: oxdock_diagnostics::Span::default(),
+                },
+                defining: Some("lib/one".to_string()),
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 1,
+                is_unit_top: false,
+                guard: None,
+                directive: ImportDirective::FileHarvest {
+                    path: "lib/two".to_string(),
+                    alias: Some("A".to_string()),
+                    funcs: Vec::new(),
+                    types: vec!["WIDGET".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+                defining: Some("lib/two".to_string()),
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(2),
+                step_idx: 2,
+                is_unit_top: true,
+                guard: None,
+                directive: ImportDirective::FileHarvest {
+                    path: "missing".to_string(),
+                    alias: Some("H".to_string()),
+                    funcs: Vec::new(),
+                    types: vec!["GHOST".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+                defining: None,
+            },
+        ],
+    );
+    retained
+        .file_exports
+        .insert("lib/one".to_string(), vec!["WIDGET".to_string()]);
+    retained
+        .file_exports
+        .insert("lib/two".to_string(), vec!["WIDGET".to_string()]);
+    state.type_env.type_registry.units.insert(
+        "lib/one".to_string(),
+        HashMap::from([("WIDGET".to_string(), TypeTag::String)]),
+    );
+    state.type_env.type_registry.units.insert(
+        "lib/two".to_string(),
+        HashMap::from([("WIDGET".to_string(), TypeTag::String)]),
+    );
+    state.set_raw_aliases_for_unit(
+        "lib/one",
+        HashMap::from([("WIDGET".to_string(), "ONE_RAW".to_string())]),
+    );
+    state.set_raw_aliases_for_unit(
+        "lib/two",
+        HashMap::from([("WIDGET".to_string(), "TWO_RAW".to_string())]),
+    );
+    state.closure = std::sync::Arc::new(retained);
+    // Unit-top `FileFull` alone: the qualified name serves lib/one.
+    record_executed_import_site(
+        &mut state,
+        unit,
+        Some(ImportSiteKey::FileFull {
+            path: "lib/one".to_string(),
+            alias: "A".to_string(),
+        }),
+    )
+    .expect("unit-top site records");
+    assert_eq!(
+        harvest_visible_for_unit(&state, unit),
+        std::collections::HashSet::from(["A::WIDGET".to_string()]),
+        "unit-top FileFull publishes its qualified name",
+    );
+    let entry = state
+        .harvest_entry_for_unit(unit, "A::WIDGET")
+        .expect("unit-top entry serves");
+    assert_eq!(entry.raw.0, "ONE_RAW");
+    // Block-local aliased harvest shadows the unit-top file: same
+    // shape keeps the record idempotent, the raw proves the scope
+    // file won on every projection.
+    state.push_scope();
+    record_executed_import_site(
+        &mut state,
+        unit,
+        Some(ImportSiteKey::FileHarvest {
+            path: "lib/two".to_string(),
+            alias: Some("A".to_string()),
+            funcs: Vec::new(),
+            types: vec!["WIDGET".to_string()],
+        }),
+    )
+    .expect("scoped harvest records");
+    let names = harvest_visible_for_unit(&state, unit);
+    assert_eq!(
+        names,
+        std::collections::HashSet::from(["A::WIDGET".to_string()]),
+        "shadowed alias publishes one key",
+    );
+    let single = state
+        .harvest_entry_for_unit(unit, "A::WIDGET")
+        .expect("scoped entry serves");
+    assert_eq!(single.raw.0, "TWO_RAW", "block-local shadows unit-top");
+    assert!(!single.from_host);
+    let full = state.visible_harvest_entries_for_unit(unit);
+    assert_eq!(full.len(), 1);
+    let bound = full.get("A::WIDGET").expect("full map serves");
+    assert_eq!(bound.raw.0, "TWO_RAW");
+    assert_eq!(bound.from_host, single.from_host);
     assert!(
-        state
-            .type_env
-            .raw_alias_target_for_unit(unit, "BAR")
-            .is_none(),
-        "scoped harvest never touches unit-top raws"
+        single
+            .shape
+            .as_ref()
+            .zip(bound.shape.as_ref())
+            .is_some_and(|(a, b)| super::typing::tags_equal(a, b)),
+        "single-name and full-map shapes agree",
+    );
+    assert_eq!(
+        full.keys()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>(),
+        names,
+        "keys-only and full-map key sets agree",
+    );
+    state.pop_scope().expect("pop unwinds");
+    // Host-fallback aliased harvest projects nothing: absent from
+    // the keys set, the single-name read, and the full map alike.
+    // The pop restores the unit-top winner.
+    record_executed_import_site(
+        &mut state,
+        unit,
+        Some(ImportSiteKey::FileHarvest {
+            path: "missing".to_string(),
+            alias: Some("H".to_string()),
+            funcs: Vec::new(),
+            types: vec!["GHOST".to_string()],
+        }),
+    )
+    .expect("host-fallback site records");
+    let names = harvest_visible_for_unit(&state, unit);
+    assert_eq!(
+        names,
+        std::collections::HashSet::from(["A::WIDGET".to_string()]),
+        "host-fallback harvest stays absent",
+    );
+    let entry = state
+        .harvest_entry_for_unit(unit, "A::WIDGET")
+        .expect("entry serves after pop");
+    assert_eq!(entry.raw.0, "ONE_RAW");
+    assert!(state.harvest_entry_for_unit(unit, "H::GHOST").is_none());
+    assert!(state.harvest_entry_for_unit(unit, "A::B::C").is_none());
+    let full = state.visible_harvest_entries_for_unit(unit);
+    assert!(!full.contains_key("H::GHOST"));
+    assert_eq!(
+        full.keys()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>(),
+        names,
+        "keys-only and full-map key sets agree after pop",
     );
 }
 
@@ -1050,14 +1314,12 @@ fn create_exec_state(fs: MockFs) -> ExecState<MockProcessManager> {
         functions: super::native::FunctionRegistry::with_builtins(),
         entry_file: None,
         import_stack: Vec::new(),
-        executed_alias_targets: std::collections::HashMap::new(),
-        call_alias_frames: Vec::new(),
-        scope_alias_frames: Vec::new(),
-        scope_harvest_frames: Vec::new(),
+        closure: std::sync::Arc::default(),
+        executed_import_sites: std::collections::HashMap::new(),
+        call_site_frames: Vec::new(),
+        scope_site_frames: Vec::new(),
         init_scope_depths: Vec::new(),
         func_floors: Vec::new(),
-        harvest_map: std::collections::HashMap::new(),
-        unit_top_harvests: std::collections::HashMap::new(),
         modules: std::collections::HashMap::from([(
             super::import::ENTRY_UNIT.to_string(),
             super::state::ModuleRecord::entry_record(
@@ -1065,7 +1327,6 @@ fn create_exec_state(fs: MockFs) -> ExecState<MockProcessManager> {
                 fs.root().clone(),
             ),
         )]),
-        validated_modules: std::collections::HashSet::new(),
         module_stack: Vec::new(),
         module_table: super::native::std_module_table(),
         type_env: super::state::TypeSnapshot::new(),
@@ -1090,16 +1351,36 @@ fn try_build_test_tables(
     state: &mut ExecState<MockProcessManager>,
     aliases: HashMap<String, String>,
 ) -> oxdock_diagnostics::DiagnosticResult<()> {
-    let raw = HashMap::from([(super::import::ENTRY_UNIT.to_string(), aliases)]);
-    super::typing::build_unit_tables(
+    let spelled: HashMap<String, super::typing::SpelledTypeAlias> = aliases
+        .iter()
+        .map(|(name, target)| {
+            (
+                name.clone(),
+                super::typing::SpelledTypeAlias {
+                    target: target.clone(),
+                    line: 0,
+                    col: 0,
+                },
+            )
+        })
+        .collect();
+    let raw = HashMap::from([(super::import::ENTRY_UNIT.to_string(), spelled)]);
+    let _bound = super::typing::build_unit_tables(
         &mut state.type_env,
-        &raw,
-        &HashMap::new(),
-        &HashMap::new(),
-        &[],
+        &super::typing::BuildUnitTablesInput {
+            raw_bare: &raw,
+            targets: &HashMap::new(),
+            exports: &HashMap::new(),
+            harvests: &[],
+        },
     )?;
     for (unit, map) in &raw {
-        state.set_raw_aliases_for_unit(unit, map.clone());
+        state.set_raw_aliases_for_unit(
+            unit,
+            map.iter()
+                .map(|(name, spelled)| (name.clone(), spelled.target.clone()))
+                .collect(),
+        );
     }
     Ok(())
 }
@@ -1107,6 +1388,7 @@ fn try_build_test_tables(
 fn run_with_mock_fs(steps: &[Step]) -> (GuardedPath, HashMap<String, Vec<u8>>) {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, steps).expect("closure compiles");
     let mut proc = MockProcessManager::default();
     execute_steps(
         &mut state,
@@ -1429,6 +1711,61 @@ fn bool_converter_is_strict() {
             "{raw}: unexpected error: {err:#}"
         );
     }
+}
+
+#[test]
+fn planned_coercions_run_end_to_end() {
+    // Production path: scripts through `run_steps_with_manager`
+    // coerce by value exactly where the planned table admits, and
+    // fail with the same keyed diagnostics where it refuses.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $s: STRING = 7
+        LET $f: FLOAT = 7
+        LET $t: BOOL = "yes"
+        LET $flag: BOOL = 1
+        ASSERT_EQ $s "7"
+        ASSERT_EQ $f 7.0
+        ASSERT_EQ $t true
+        ASSERT_EQ $flag true
+    "#})
+    .expect("parses");
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("planned coercions run");
+    assert_eq!(bindings.get("s").and_then(|v| v.as_str()), Some("7"));
+    assert_eq!(bindings.get("f").and_then(|v| v.as_f64()), Some(7.0));
+    // Static refusal: strings never parse into int slots, so the
+    // binder fails closed before execution with the exact-mismatch
+    // key, never the runtime coercion key.
+    let steps = crate::parse_script(r#"LET $x: INT = "123""#).expect("parses");
+    let err = match run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("string into int must fail"),
+        Err(err) => err,
+    };
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_EXACT_MISMATCH);
+    // Runtime refusal: the pair plans but the value decides, so a
+    // garbage bool spelling fails at execution with the coercion
+    // mismatch key.
+    let steps = crate::parse_script(r#"LET $b: BOOL = "maybe""#).expect("parses");
+    let err = match run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("garbage bool must fail"),
+        Err(err) => err,
+    };
+    assert_eq!(err.key(), diagnostics::KEY_DSL_COERCE_TYPE_MISMATCH);
 }
 
 #[test]
@@ -3703,6 +4040,28 @@ fn timeout_body_error_passes_through_without_firing() {
     );
 }
 
+#[test]
+fn timeout_nested_func_body_validates_end_to_end() {
+    // `collect_step` routes through the shared `child_bodies` owner,
+    // so a `FUNC` inside a `TIMEOUT` block is discovered and its body
+    // validates through the production gate. With the manual arms
+    // restored the func is missed and validation wrongly passes.
+    let steps = parse_entry(indoc! {r#"
+        TIMEOUT 30s {
+            FUNC BROKEN(): STRING { RETURN $missing }
+        }
+    "#});
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("timeout-nested broken body must fail statically");
+    assert!(
+        format!("{err:#}").contains("undefined variable"),
+        "timeout-nested body must report undefined variable, got: {err:#}"
+    );
+}
+
 /// ProcessManager double whose background commands block until killed,
 /// modelling a hung OS process deterministically (no sleeps in the test:
 ///
@@ -4400,6 +4759,197 @@ fn spill_buffer_drain_string_strict_round_trips_and_rejects_non_utf8() {
 /// must fail on a hang, never freeze the suite. `env` seeds `{{ env:... }}`
 /// lookups (fresh `ExecIo` is bypassed here, so entries go straight into
 /// the run state, which is uniquely owned at this point).
+#[test]
+fn aliased_file_imports_share_top_funcs_body_arc() {
+    // PR 3 slice 1: the step vector allocates once in
+    // `collect_top_funcs`; the canonical registry entry, repeated
+    // lookups, and forks all clone the `Arc`, never the steps. The
+    // script proves behavior is preserved; the pointer assertions
+    // prove the sharing (a deep clone would keep behavior identical
+    // while breaking every `ptr_eq` below).
+    let lib =
+        "IMPORT [STD]\nEXPORT [FUNC DOUBLE]\nFUNC DOUBLE($x: INT): INT {\n    RETURN $x * 2\n}\n";
+    let fs = MockFs::new();
+    // Phase 1: materialize the lib (closure compile resolves imports
+    // statically, so generated imports are unsupported: the file must
+    // exist before the importing closure compiles). `MockFs::clone`
+    // shares the underlying files, so phase 2 observes this write.
+    {
+        let write = Step {
+            guard: None,
+            kind: StepKind::Write {
+                path: oxdock_parser::Arg::String("lib.oxdock".to_string(), true),
+                contents: Some(oxdock_parser::Arg::String(lib.to_string(), true)),
+            },
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 0,
+            col: 0,
+        };
+        let steps = vec![write];
+        let mut state = create_exec_state(fs.clone());
+        super::closure::compile_closure(&mut state, &steps).expect("write compiles");
+        let mut proc = MockProcessManager::default();
+        execute_steps(
+            &mut state,
+            &mut proc,
+            &steps,
+            CommandStdin::Null,
+            false,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .expect("lib materializes");
+    }
+    // Phase 2: import the same file twice; the script proves behavior
+    // is preserved while the pointer assertions below prove sharing.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        IMPORT ["lib.oxdock" AS A1]
+        IMPORT ["lib.oxdock" AS A2]
+        LET $v: INT = A1::DOUBLE(21)
+        ASSERT_EQ $v 42
+        LET $w: INT = A2::DOUBLE(21)
+        ASSERT_EQ $w 42
+    "#})
+    .expect("entry parses");
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    execute_steps(
+        &mut state,
+        &mut proc,
+        &steps,
+        CommandStdin::Null,
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("aliased imports run");
+    let lib_key = state
+        .modules
+        .keys()
+        .find(|k| k.as_str() != super::import::ENTRY_UNIT)
+        .cloned()
+        .expect("lib module recorded");
+    let raw = state.modules[&lib_key]
+        .top_funcs
+        .get("DOUBLE")
+        .and_then(|defs| defs.first())
+        .expect("top funcs recorded");
+    let canonical = super::native::file_func_key(&lib_key, "DOUBLE");
+    let entry = state
+        .functions
+        .get(&canonical)
+        .expect("canonical registered");
+    let super::native::FuncBody::Script(def) = &entry.body else {
+        panic!("script body expected");
+    };
+    assert!(
+        Arc::ptr_eq(&raw.body, &def.body),
+        "canonical entry must share the top_funcs body Arc"
+    );
+    let again = state.functions.get(&canonical).expect("registered");
+    let super::native::FuncBody::Script(again_def) = &again.body else {
+        panic!("script body expected");
+    };
+    assert!(
+        def.ptr_eq(again_def),
+        "get() must share the FuncDefData Arc"
+    );
+    assert!(
+        Arc::ptr_eq(&entry.meta, &again.meta),
+        "get() must share the FuncMeta Arc"
+    );
+    let forked = state.fork();
+    let fork_entry = forked.functions.get(&canonical).expect("registered");
+    let super::native::FuncBody::Script(fork_def) = &fork_entry.body else {
+        panic!("script body expected");
+    };
+    assert!(
+        def.ptr_eq(fork_def),
+        "fork() must share the FuncDefData Arc"
+    );
+    assert!(
+        Arc::ptr_eq(&entry.meta, &fork_entry.meta),
+        "fork() must share the FuncMeta Arc"
+    );
+    assert!(
+        state.functions.shares_entries_with(&forked.functions),
+        "fork() must share the entries map Arc"
+    );
+}
+
+#[test]
+fn cached_imports_share_module_steps_arc() {
+    // PR 3 slice 3: the file body allocates once at load; a cached
+    // re-import clones the `Arc`, never the step vector. Drives the
+    // production loader twice (miss then hit) and pins pointer
+    // identity across both loads and the registry record.
+    let lib =
+        "IMPORT [STD]\nEXPORT [FUNC DOUBLE]\nFUNC DOUBLE($x: INT): INT {\n    RETURN $x * 2\n}\n";
+    let fs = MockFs::new();
+    // Phase 1: materialize the lib (closure compile resolves imports
+    // statically, so the file must exist before loading).
+    // `MockFs::clone` shares the underlying files, so phase 2
+    // observes this write.
+    {
+        let write = Step {
+            guard: None,
+            kind: StepKind::Write {
+                path: oxdock_parser::Arg::String("lib.oxdock".to_string(), true),
+                contents: Some(oxdock_parser::Arg::String(lib.to_string(), true)),
+            },
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 0,
+            col: 0,
+        };
+        let steps = vec![write];
+        let mut state = create_exec_state(fs.clone());
+        super::closure::compile_closure(&mut state, &steps).expect("write compiles");
+        let mut proc = MockProcessManager::default();
+        execute_steps(
+            &mut state,
+            &mut proc,
+            &steps,
+            CommandStdin::Null,
+            false,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .expect("lib materializes");
+    }
+    // Phase 2: load twice through the production loader; the second
+    // load is the cache-hit path.
+    let mut state = create_exec_state(fs.clone());
+    let first = super::import::load_import(&mut state, "lib.oxdock").expect("first load");
+    let second = super::import::load_import(&mut state, "lib.oxdock").expect("cached load");
+    assert!(
+        Arc::ptr_eq(&first.steps, &second.steps),
+        "cache-hit load must share the steps Arc, never re-clone"
+    );
+    let lib_key = state
+        .modules
+        .keys()
+        .find(|k| k.as_str() != super::import::ENTRY_UNIT)
+        .cloned()
+        .expect("lib module recorded");
+    assert!(
+        Arc::ptr_eq(&first.steps, &state.modules[&lib_key].steps),
+        "loader must share the registry record's steps Arc"
+    );
+}
+
 fn run_mock_steps(
     steps: &[Step],
     env: Vec<(String, String)>,
@@ -4410,6 +4960,7 @@ fn run_mock_steps(
     for (key, value) in env {
         state_envs.insert(key, value);
     }
+    super::closure::compile_closure(&mut state, steps).expect("closure compiles");
     let mut proc = MockProcessManager::default();
     execute_steps(
         &mut state,
@@ -4674,18 +5225,18 @@ fn eof_drain_loop_reads_to_end_without_sentinel() {
 
 #[test]
 fn eof_rejects_non_pipe() {
-    // A non-pipe argument bails at the boundary extractor naming the
-    // expected type, mirroring the other typed builtins. (The static
-    // pass rejects it even earlier; see `static_pipe_param_*`.)
     let steps = crate::parse_script(indoc! {r#"
         IMPORT [STD]
         LET $bad: BOOL = EOF("nope")
     "#})
     .expect("parse ok");
-    let err = run_mock_steps(&steps, vec![]).expect_err("non-pipe EOF must fail");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    let err =
+        super::closure::compile_closure(&mut state, &steps).expect_err("non-pipe EOF must fail");
     assert!(
-        format!("{err:#}").contains("must be a PIPE"),
-        "boundary must name PIPE: {err:#}"
+        format!("{err:#}").contains("PIPE"),
+        "static check must name PIPE: {err:#}"
     );
 }
 
@@ -7450,6 +8001,83 @@ fn file_import_let_capture_binds_top_level_return() {
 }
 
 #[test]
+fn file_import_let_capture_defers_non_string_decl_to_runtime() {
+    // Static capture yield cannot spell a whole-file import's pipeline
+    // value, so it defers: validation passes and the `STRING`-into-
+    // `INT` mismatch surfaces at runtime coercion, never as a static
+    // exact mismatch (mirroring `CALL` returning the wrong type).
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxdock",
+        indoc! {r#"
+            RETURN "lib-value"
+        "#},
+    );
+    let steps = parse_entry("LET $n: INT = IMPORT [\"lib.oxdock\" AS LIB]\n");
+    let err = match run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("string import into int must fail"),
+        Err(err) => err,
+    };
+    assert_eq!(err.key(), diagnostics::KEY_DSL_COERCE_TYPE_MISMATCH);
+}
+
+#[test]
+fn file_import_harvest_capture_checks_text_statically() {
+    // Harvest captures check as captured stdout `TEXT` (never the
+    // deferral whole-file imports get): an `INT` declaration over a
+    // func harvest fails static validation with the capture-mismatch
+    // key instead of reaching runtime coercion. Hand-built: the
+    // parser holds harvests at statement level
+    // (`parse_single_file_import`), so only constructed steps reach
+    // the yield with a harvest payload.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxdock",
+        indoc! {r#"
+            FUNC FOO(): STRING {
+                RETURN "ok"
+            }
+            EXPORT FOO
+        "#},
+    );
+    let steps = vec![Step {
+        guard: None,
+        kind: StepKind::Bind {
+            var: "n".into(),
+            decl_type: "INT".to_string(),
+            is_const: false,
+            rhs: oxdock_parser::BindRhs::Capture(Box::new(StepKind::ImportFuncs {
+                path: "lib.oxdock".to_string(),
+                alias: None,
+                func_names: vec!["FOO".to_string()],
+                type_names: Vec::new(),
+            })),
+        },
+        scope_enter: 0,
+        scope_exit: 0,
+        line: 1,
+        col: 0,
+    }];
+    let err = match run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("harvest capture into int must fail statically"),
+        Err(err) => err,
+    };
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_CAPTURE_MISMATCH);
+}
+
+#[test]
 fn file_import_isolates_bindings_and_env() {
     let fs = MockFs::new();
     seed_lib(
@@ -8511,6 +9139,173 @@ fn file_import_from_runs_nested_imports() {
 }
 
 #[test]
+fn expansion_full_walks_conditional_bodies_harvest_stays_top_level() {
+    // One expansion walker serves both modes: the entry (`Full`)
+    // collects conditional-body file imports (validation is
+    // conservative), while a harvested file (`TopOnly`) contributes
+    // top-level nested imports only, mirroring `import_funcs`.
+    // Bare markers record no file on either path.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "top.oxdock",
+        indoc! {r#"
+                FUNC T(): STRING {
+                 RETURN "t"
+                }
+                EXPORT T
+            "#},
+    );
+    seed_lib(
+        &fs,
+        "entrycond.oxdock",
+        indoc! {r#"
+                FUNC E(): STRING {
+                 RETURN "e"
+                }
+                EXPORT E
+            "#},
+    );
+    seed_lib(
+        &fs,
+        "midcond.oxdock",
+        indoc! {r#"
+                FUNC MC(): STRING {
+                 RETURN "mc"
+                }
+                EXPORT MC
+            "#},
+    );
+    seed_lib(
+        &fs,
+        "mid.oxdock",
+        indoc! {r#"
+                IMPORT ["top.oxdock" AS T]
+                LET $flag: BOOL = true
+                IF $flag {
+                    IMPORT ["midcond.oxdock" AS MC]
+                }
+                FUNC M(): STRING {
+                 RETURN "m"
+                }
+                EXPORT M
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        IMPORT [M FROM "mid.oxdock"]
+        LET $flag: BOOL = true
+        IF $flag {
+            IMPORT ["entrycond.oxdock" AS E]
+        }
+    "#});
+    let mut state = create_exec_state(fs);
+    let files = super::import::expand_import_closure(&mut state, &steps).expect("expansion walks");
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    assert!(
+        paths.contains(&"top.oxdock"),
+        "harvest contributes top-level nested imports, got: {paths:?}"
+    );
+    assert!(
+        paths.contains(&"entrycond.oxdock"),
+        "full mode walks conditional bodies, got: {paths:?}"
+    );
+    assert!(
+        !paths.contains(&"midcond.oxdock"),
+        "harvest skips conditional bodies, got: {paths:?}"
+    );
+    assert!(
+        !paths.contains(&"STD"),
+        "bare markers record no file, got: {paths:?}"
+    );
+}
+
+#[test]
+fn harvest_through_nested_harvest_resolves_dependency() {
+    // The harvested file's own top-level harvest runs in the
+    // `import_funcs` pre-pass through `dispatch_import`: `M`
+    // resolves only when the nested `T` harvest executes first.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "top.oxdock",
+        indoc! {r#"
+                FUNC T(): STRING {
+                 RETURN "t"
+                }
+                EXPORT T
+            "#},
+    );
+    seed_lib(
+        &fs,
+        "mid.oxdock",
+        indoc! {r#"
+                IMPORT [T FROM "top.oxdock"]
+                FUNC M(): STRING {
+                 RETURN T()
+                }
+                EXPORT M
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [M FROM "mid.oxdock"]
+        LET $m: STRING = M()
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("nested harvest resolves the dependency");
+    assert_eq!(bindings.get("m").and_then(|v| v.as_str()), Some("t"));
+}
+
+#[test]
+fn walk_live_top_level_skips_nested_and_dead_steps() {
+    // Direct pin on the extracted pre-pass walker: guard-block
+    // bodies (`depth > 0`) and statically dead guards never reach
+    // `visit`; live top-level steps do, in order. The e2e suites
+    // cannot isolate these gates (static validation shadows them),
+    // so production-parser steps through the owner cover it.
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    let mut proc = MockProcessManager::default();
+    let mut cx = StepCtx {
+        state: &mut state,
+        process: &mut proc,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        tty: None,
+    };
+    let steps = parse_entry(indoc! {r#"
+        RUN a
+        [bool:true] {
+            RUN nested
+        }
+        RUN b
+        [bool:false] RUN skipped
+        RUN c
+    "#});
+    let mut seen: Vec<String> = Vec::new();
+    super::import::walk_live_top_level(&steps, &mut cx, |_, step| {
+        if let StepKind::Run(oxdock_parser::Arg::String(text, _)) = &step.kind {
+            seen.push(text.clone());
+        }
+        Ok(())
+    })
+    .expect("live top-level walk runs");
+    assert_eq!(
+        seen,
+        vec!["a".to_string(), "b".to_string(), "c".to_string()]
+    );
+}
+
+#[test]
 fn file_import_from_cycle_fails_instead_of_recursing() {
     let fs = MockFs::new();
     seed_lib(
@@ -8579,6 +9374,1189 @@ fn file_import_from_nested_import_resolves_against_harvested_dir() {
 }
 
 #[test]
+fn sited_harvest_taken_branch_resolves_executed_file() {
+    // A bare harvest inside the taken `IF` branch resolves through
+    // its sited edge filtered by executed sites. Same-name harvests
+    // from different files collide statically even across sibling
+    // scopes, so the retained edges here carry one defining file;
+    // site identity still matters for execution gating.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "b.oxfile",
+        indoc! {r#"
+                FUNC F(): STRING {
+                 RETURN "from-b"
+                }
+                EXPORT F
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        LET $cond: BOOL = true
+        LET $v: STRING = "unset"
+        IF $cond {
+            IMPORT [F FROM "b.oxfile"]
+            $v = F()
+        } ELSE {
+            LET $w: STRING = "else"
+        }
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("executed branch harvest resolves");
+    assert_eq!(bindings.get("v").and_then(|v| v.as_str()), Some("from-b"));
+}
+
+#[test]
+fn sited_harvest_skipped_guard_fails_closed() {
+    // The only bare harvest is skipped, but the file is loaded under
+    // an alias: a flat retained edge would resolve the unimported
+    // bare name to the skipped file. Execution gating must fail
+    // closed as unknown.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxfile",
+        indoc! {r#"
+                FUNC F(): STRING {
+                 RETURN "from-a"
+                }
+                EXPORT F
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        ENV SKIP = ""
+        [env:SKIP] IMPORT [F FROM "a.oxfile"]
+        IMPORT ["a.oxfile" AS A]
+        LET $v: STRING = F()
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("unknown function"),
+        "skipped harvest must fail closed, got: {err:#}"
+    );
+}
+
+#[test]
+fn sited_harvest_block_shadow_resolves_inner_file() {
+    // Unit-top harvest plus a block-local harvest of one name from
+    // the same file: the call before the block sees the unit-top
+    // edge, the call inside the block sees the shadowing block edge.
+    // Both edges carry one defining file (cross-file duplicates
+    // collide statically), so this pins multi-edge retention and
+    // the block-shadows-unit-top preference.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxfile",
+        indoc! {r#"
+                FUNC F(): STRING {
+                 RETURN "from-a"
+                }
+                EXPORT F
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [F FROM "a.oxfile"]
+        LET $cond: BOOL = true
+        LET $before: STRING = F()
+        LET $inner: STRING = "unset"
+        IF $cond {
+            IMPORT [F FROM "a.oxfile"]
+            $inner = F()
+        }
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("block shadow harvest resolves");
+    assert_eq!(
+        bindings.get("before").and_then(|v| v.as_str()),
+        Some("from-a")
+    );
+    assert_eq!(
+        bindings.get("inner").and_then(|v| v.as_str()),
+        Some("from-a")
+    );
+}
+
+#[test]
+fn retained_type_alias_resolves_via_verified_fast_path() {
+    // Retained bound `TYPE` aliases serve unit-top reads without
+    // re-resolving spellings: the verified fast path hits once the
+    // unit-top imports have executed, and builtins short-circuit
+    // without touching harvest state.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        TYPE T = MAP<x: STRING>
+        LET $v: T = {x: "hi"}
+    "#});
+    let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let unit = super::import::ENTRY_UNIT;
+    assert!(
+        state
+            .closure
+            .type_aliases
+            .get(unit)
+            .is_some_and(|v| !v.is_empty()),
+        "bound TYPE aliases must be retained"
+    );
+    assert!(
+        state.closure.unit_top_alias_tag(unit, "T").is_some(),
+        "ungated retained alias must exist straight after compile"
+    );
+    // Simulate executed unit-top imports: mark every unit-top site
+    // executed so the cache gate passes, mirroring post-`IMPORT`
+    // runtime state.
+    let mut executed = super::closure::ImportSiteSet::new();
+    if let Some(directives) = state.closure.directives.get(unit) {
+        for sited in directives.iter().filter(|s| s.is_unit_top) {
+            executed.insert(sited.site);
+        }
+    }
+    state
+        .executed_import_sites
+        .insert(unit.to_string(), executed);
+    let tag = state
+        .closure
+        .verified_unit_top_alias_tag(unit, &state.executed_import_sites, "T")
+        .expect("verified alias hits once imports execute")
+        .clone();
+    let expected = state
+        .resolve_tag_for_unit(unit, "T")
+        .expect("retained alias resolves");
+    assert!(
+        super::typing::tags_equal(&tag, &expected),
+        "retained and snapshot reads must agree"
+    );
+    assert!(
+        state.resolve_tag_for_unit(unit, "STRING").is_ok(),
+        "builtin fast path must resolve without harvest state"
+    );
+    assert!(
+        state.resolve_tag_for_unit(unit, "NOPE").is_err(),
+        "unknown bare names still fail closed"
+    );
+}
+
+#[test]
+fn sited_type_harvest_skipped_guard_fails_closed() {
+    // Skipped `[env:SKIP]` bare type harvest with the file loaded
+    // under an alias: execution fails closed as unknown type, while
+    // the retained sited edge exists but resolves through no
+    // executed site.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxfile",
+        indoc! {r#"
+                TYPE T = STRING
+                EXPORT TYPE T
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        ENV SKIP = ""
+        [env:SKIP] IMPORT [TYPE T FROM "a.oxfile"]
+        IMPORT ["a.oxfile" AS A]
+        LET $v: T = "x"
+    "#});
+    let err = run_expect_err(Box::new(fs.clone()), &steps, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("unknown type"),
+        "skipped type harvest must fail closed, got: {err:#}"
+    );
+    let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let unit = super::import::ENTRY_UNIT;
+    let edges = state
+        .closure
+        .type_harvests
+        .get(unit)
+        .expect("skipped harvest still retains its sited edge");
+    let edge = edges
+        .iter()
+        .find(|e| e.name == "T")
+        .expect("retained edges must name the skipped harvest");
+    let empty = super::closure::ImportSiteSet::new();
+    assert!(
+        state
+            .closure
+            .find_executed_type_harvest(unit, &empty, "T")
+            .is_none(),
+        "no executed site must resolve"
+    );
+    assert!(
+        state
+            .closure
+            .executed_type_harvest_tag(&state.type_env, unit, &empty, "T")
+            .is_none(),
+        "unexecuted harvest serves no tag"
+    );
+    let mut with_site = super::closure::ImportSiteSet::new();
+    with_site.insert(edge.site);
+    assert!(
+        state
+            .closure
+            .executed_type_harvest_tag(&state.type_env, unit, &with_site, "T")
+            .is_some(),
+        "the same edge resolves once its site executes"
+    );
+}
+
+#[test]
+fn retained_bare_file_harvest_records_compiled_defining() {
+    // Retention consumes the compiled `defining` key instead of
+    // re-resolving the path: a bare file harvest retains `File`
+    // type edges and func edges keyed by the same defining the
+    // compiled site carries, so the retention loop cannot disagree
+    // with `compile_closure` on file-vs-host. Production path via
+    // `compile_closure` (no hardcoded keys: the edge origin must
+    // equal the retained site's own defining).
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxfile",
+        indoc! {r#"
+                TYPE T = STRING
+                FUNC F(): STRING {
+                    RETURN "hi"
+                }
+                EXPORT [TYPE T, FUNC F]
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [FUNC F, TYPE T FROM "a.oxfile"]
+    "#});
+    let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let unit = super::import::ENTRY_UNIT;
+    let type_edge = state
+        .closure
+        .type_harvests
+        .get(unit)
+        .expect("type edges retained")
+        .iter()
+        .find(|e| e.name == "T")
+        .expect("T edge retained");
+    let func_edge = state
+        .closure
+        .func_harvests
+        .get(unit)
+        .expect("func edges retained")
+        .iter()
+        .find(|e| e.name == "F")
+        .expect("F edge retained");
+    let sited = state
+        .closure
+        .directives
+        .get(unit)
+        .expect("entry directives retained")
+        .iter()
+        .find(|s| s.site == type_edge.site)
+        .expect("type edge site retained");
+    assert_eq!(
+        sited.site, func_edge.site,
+        "one bare harvest retains one shared site"
+    );
+    let defining = sited.defining.clone().expect("file harvest defines");
+    assert_eq!(
+        type_edge.origin,
+        super::state::TypeHarvestOrigin::File {
+            file: defining.clone()
+        },
+        "type edge rides the compiled defining"
+    );
+    assert_eq!(
+        func_edge.defining, defining,
+        "func edge rides the compiled defining"
+    );
+}
+
+#[test]
+fn sited_type_harvest_block_local_resolves_inside_and_fails_after() {
+    // Block-local `IMPORT [TYPE T ...]` resolves inside its block
+    // through the executed sited edge and fails closed after scope
+    // exit, when the scope site frame is reaped.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "b.oxfile",
+        indoc! {r#"
+                TYPE T = STRING
+                EXPORT TYPE T
+            "#},
+    );
+    let inside = parse_entry(indoc! {r#"
+        LET $cond: BOOL = true
+        LET $v: STRING = "unset"
+        IF $cond {
+            IMPORT [TYPE T FROM "b.oxfile"]
+            LET $w: T = "hi"
+            $v = $w
+        }
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs.clone()),
+        &inside,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("block-local type harvest resolves inside");
+    assert_eq!(bindings.get("v").and_then(|v| v.as_str()), Some("hi"));
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &inside).expect("closure compiles");
+    let unit = super::import::ENTRY_UNIT;
+    assert!(
+        state
+            .closure
+            .type_harvests
+            .get(unit)
+            .is_some_and(|edges| edges.iter().any(|e| e.name == "T" && !e.is_unit_top)),
+        "block harvest must retain a non-unit-top edge"
+    );
+    let after = parse_entry(indoc! {r#"
+        LET $cond: BOOL = true
+        IF $cond {
+            IMPORT [TYPE T FROM "b.oxfile"]
+            LET $w: T = "hi"
+        }
+        LET $v: T = "late"
+    "#});
+    let err = run_expect_err(Box::new(fs), &after, MockProcessManager::default());
+    assert!(
+        format!("{err:#}").contains("unknown type"),
+        "use after block exit must fail closed, got: {err:#}"
+    );
+}
+
+#[test]
+fn func_body_block_local_bare_harvest_stays_invisible() {
+    // Block-local bare `TYPE` harvests never seed the harvest order:
+    // `unit_ordered_harvests` enumerates only unit-top sites via
+    // `lower_blocks` + `lower_imports`, so an early block-local
+    // harvest of `T` cannot stand in for the later top-level harvest
+    // when an expression call lands between them: the `FUNC` body
+    // observes only pre-call top-level harvests and fails closed.
+    // Direct `validate_script_closure` path (the legacy harvest-scope
+    // gate in isolation: the bound binder would fail this script too,
+    // on its own dominance gate, so only the direct path
+    // discriminates the order); dropping the unit-top filter lets
+    // validation pass.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "b.oxfile",
+        indoc! {r#"
+                TYPE T = STRING
+                EXPORT TYPE T
+            "#},
+    );
+    // Flat indices: IF=0, dead LETs=1..2, FUNCDEF=3, call=4,
+    // trailing harvest=5. The dead block never executes, but its
+    // leaves still occupy positions: without the alignment the
+    // trailing harvest would stamp `step_idx = 3`, compare before
+    // the call at 4, and leak into `F`'s scope (fail open).
+    let steps = parse_entry(indoc! {r#"
+        IF true {
+            IMPORT [TYPE T FROM "b.oxfile"]
+        }
+        [os:macos, os:windows] {
+            LET $a: INT = 1
+            LET $b: INT = 2
+        }
+        FUNC F(): STRING {
+            LET $x: T = "hi"
+            RETURN $x
+        }
+        LET $got: STRING = F()
+        IMPORT [TYPE T FROM "b.oxfile"]
+    "#});
+    let mut state = create_exec_state(fs);
+    let files = super::import::expand_import_closure(&mut state, &steps).expect("expansion walks");
+    let err = super::static_check::validate_script_closure(&steps, &files, &mut state)
+        .err()
+        .expect("block-local harvest must not satisfy pre-call order");
+    assert!(
+        format!("{err:#}").contains("unknown type `T`"),
+        "pre-call order must hide the later harvest, got: {err:#}"
+    );
+}
+
+#[test]
+fn directives_step_idx_skips_dead_block_leaves() {
+    // Dead leaves still advance `step_idx`: the harvest keeps
+    // its flat index (2) via `compile_closure`.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "b.oxfile",
+        indoc! {r#"
+                TYPE T = STRING
+                EXPORT TYPE T
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        [os:macos, os:windows] {
+            LET $a: INT = 1
+            LET $b: INT = 2
+        }
+        IMPORT [TYPE T FROM "b.oxfile"]
+        FUNC F(): STRING {
+            LET $x: T = "hi"
+            RETURN $x
+        }
+        LET $got: STRING = F()
+    "#});
+    let mut state = create_exec_state(fs);
+    let graph = super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let entry_dirs = graph
+        .directives
+        .get(&super::closure::UnitId::ENTRY)
+        .expect("entry directives");
+    let harvest = entry_dirs
+        .iter()
+        .find(
+            |sited| matches!(&sited.directive, super::closure::ImportDirective::FileHarvest { types, .. } if types.iter().any(|t| t == "T")),
+        )
+        .expect("top-level harvest directive");
+    assert!(harvest.is_unit_top, "trailing harvest is unit-top");
+    assert_eq!(
+        harvest.step_idx, 2,
+        "harvest must record its flat steps index, got: {}",
+        harvest.step_idx
+    );
+}
+
+#[test]
+fn pre_call_harvest_after_dead_block_stays_visible() {
+    // Dead leaves still advance the call index: the pre-call harvest
+    // keeps its flat index (2) and the call keeps its own (4), so the
+    // harvest compares before the call and stays visible to `F`.
+    // Without the advance the call stamps 2, the order hides the only
+    // harvest, and validation rejects `T`.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "b.oxfile",
+        indoc! {r#"
+                TYPE T = STRING
+                EXPORT TYPE T
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        [os:macos, os:windows] {
+            LET $a: INT = 1
+            LET $b: INT = 2
+        }
+        IMPORT [TYPE T FROM "b.oxfile"]
+        FUNC F(): STRING {
+            LET $x: T = "hi"
+            RETURN $x
+        }
+        LET $got: STRING = F()
+    "#});
+    let mut state = create_exec_state(fs);
+    let files = super::import::expand_import_closure(&mut state, &steps).expect("expansion walks");
+    super::static_check::validate_script_closure(&steps, &files, &mut state)
+        .expect("pre-call harvest stays visible past the dead block");
+}
+
+#[test]
+fn sited_host_type_harvest_resolves_when_executed() {
+    // Bare host harvests retain `Host` origin edges
+    // and serve defining-namespace tags only through executed sites:
+    // present sites resolve, absent sites fail closed.
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    let fields: std::sync::Arc<[oxdock_parser::Field]> =
+        std::sync::Arc::from([oxdock_parser::Field {
+            name: "x".to_string(),
+            ty: oxdock_parser::TypeTag::Int,
+            docs: "",
+            optional: false,
+            default: None,
+            alias: None,
+        }]);
+    state
+        .type_env
+        .insert_host_type("HOST_X", "HTYPE", oxdock_parser::TypeTag::Record(fields));
+    state
+        .module_table
+        .modules
+        .insert("HOST_X".to_string(), None);
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [TYPE HTYPE FROM "HOST_X"]
+        LET $v: HTYPE = {x: 1}
+    "#});
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let unit = super::import::ENTRY_UNIT;
+    let edges = state
+        .closure
+        .type_harvests
+        .get(unit)
+        .expect("host harvest retains its sited edge");
+    let edge = edges
+        .iter()
+        .find(|e| e.name == "HTYPE")
+        .expect("HTYPE edge retained");
+    assert_eq!(
+        edge.origin,
+        super::state::TypeHarvestOrigin::Host {
+            host: "HOST_X".to_string()
+        }
+    );
+    let mut executed = super::closure::ImportSiteSet::new();
+    executed.insert(edge.site);
+    let tag = state
+        .closure
+        .executed_type_harvest_tag(&state.type_env, unit, &executed, "HTYPE")
+        .expect("executed host harvest serves its tag");
+    let expected = state
+        .type_env
+        .host_owned_tag_free("HOST_X", "HTYPE")
+        .expect("host owns HTYPE");
+    assert!(super::typing::tags_equal(&tag, &expected));
+    assert!(
+        state
+            .closure
+            .executed_type_harvest_tag(
+                &state.type_env,
+                unit,
+                &super::closure::ImportSiteSet::new(),
+                "HTYPE"
+            )
+            .is_none(),
+        "guarded-out host harvest must miss"
+    );
+    state
+        .executed_import_sites
+        .insert(unit.to_string(), executed);
+    assert!(
+        state.resolve_tag_for_unit(unit, "HTYPE").is_ok(),
+        "executed host harvest resolves via the retained fast path"
+    );
+    let mut cold = create_exec_state(MockFs::new());
+    cold.type_env.insert_host_type(
+        "HOST_X",
+        "HTYPE",
+        oxdock_parser::TypeTag::Record(std::sync::Arc::from([oxdock_parser::Field {
+            name: "x".to_string(),
+            ty: oxdock_parser::TypeTag::Int,
+            docs: "",
+            optional: false,
+            default: None,
+            alias: None,
+        }])),
+    );
+    cold.module_table.modules.insert("HOST_X".to_string(), None);
+    let guarded = parse_entry(indoc! {r#"
+        ENV SKIP = ""
+        [env:SKIP] IMPORT [TYPE HTYPE FROM "HOST_X"]
+        LET $v: HTYPE = {x: 1}
+    "#});
+    super::closure::compile_closure(&mut cold, &guarded).expect("guarded compiles");
+    assert!(
+        cold.closure
+            .type_harvests
+            .get(unit)
+            .is_some_and(|edges| edges.iter().any(|e| e.name == "HTYPE")),
+        "guarded host harvest still retains its edge"
+    );
+    assert!(
+        cold.closure
+            .executed_type_harvest_tag(
+                &cold.type_env,
+                unit,
+                &super::closure::ImportSiteSet::new(),
+                "HTYPE"
+            )
+            .is_none(),
+        "guarded-out host harvest must fail closed"
+    );
+}
+
+#[test]
+fn closure_binds_unit_top_lets_consts_and_readline() {
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        CONST $C: STRING = "k"
+        LET $n: INT = 1
+        READ_LINE $line
+    "#});
+    let mut state = create_exec_state(fs);
+    let graph = super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let entry = super::closure::UnitId::ENTRY;
+    let binds = &graph.binds[&entry];
+    assert_eq!(binds.len(), 3);
+    assert_eq!(binds[0].name, "C");
+    assert!(binds[0].is_const);
+    assert!(super::typing::tags_equal(
+        &binds[0].tag,
+        &oxdock_parser::TypeTag::String
+    ));
+    assert_eq!(binds[1].name, "n");
+    assert!(!binds[1].is_const);
+    assert!(super::typing::tags_equal(
+        &binds[1].tag,
+        &oxdock_parser::TypeTag::Int
+    ));
+    assert_eq!(binds[2].name, "line");
+    assert!(!binds[2].is_const);
+    assert!(super::typing::tags_equal(
+        &binds[2].tag,
+        &oxdock_parser::TypeTag::String
+    ));
+    let scopes = &graph.scopes[&entry];
+    let root_slots = &scopes.scopes[scopes.root.0 as usize].slots;
+    assert_eq!(binds.len(), root_slots.len());
+    for (bind, slot) in binds.iter().zip(root_slots.iter()) {
+        assert_eq!(bind.scope, scopes.root);
+        assert_eq!(bind.slot, *slot);
+    }
+}
+
+#[test]
+fn retained_closure_populates_and_fork_shares() {
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        TYPE T = MAP<x: STRING>
+        FUNC F($x: STRING): STRING {
+            RETURN $x
+        }
+        LET $v: STRING = "hi"
+    "#});
+    let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let unit = super::import::ENTRY_UNIT;
+    assert!(state.closure.directives.contains_key(unit));
+    assert!(state.closure.scopes.contains_key(unit));
+    assert!(!state.closure.binds[unit].is_empty());
+    assert!(!state.closure.func_sigs[unit].is_empty());
+    assert!(!state.closure.return_proofs[unit].is_empty());
+    let v_bind = state.closure.binds[unit]
+        .iter()
+        .find(|b| b.name == "v")
+        .expect("v bound");
+    let (v_line, v_col) = (v_bind.line, v_bind.col);
+    let tag = state
+        .closure
+        .unit_top_bind_tag(unit, "v", v_line, v_col)
+        .expect("unit-top bind retained");
+    assert!(super::typing::tags_equal(
+        tag,
+        &oxdock_parser::TypeTag::String
+    ));
+    let f_sig = state.closure.func_sigs[unit]
+        .iter()
+        .find(|s| s.name == "F")
+        .expect("F sig bound");
+    let (f_line, f_col) = (f_sig.line, f_sig.col);
+    let (f_sym, f_name) = (f_sig.sym, f_sig.name.clone());
+    let sig = state
+        .closure
+        .func_sig(unit, "F", f_line, f_col)
+        .expect("func sig retained");
+    assert_eq!(sig.name, "F");
+    assert_eq!(sig.name, f_name);
+    assert!(state.closure.has_return_proof(unit, f_sym));
+    assert!(state.closure.has_return_proof(unit, sig.sym));
+    // Exact identity: wrong coordinates miss.
+    assert!(state.closure.func_sig(unit, "F", 0, 0).is_none());
+    let forked = state.fork();
+    assert!(Arc::ptr_eq(&state.closure, &forked.closure));
+}
+
+#[test]
+fn retained_closure_failed_compile_keeps_prior_arc() {
+    let fs = MockFs::new();
+    let good = parse_entry("IMPORT [STD]\nLET $v: STRING = \"hi\"\n");
+    let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &good).expect("good compiles");
+    let before = Arc::clone(&state.closure);
+    let bad = parse_entry("IMPORT [STD]\nLET $a: VOID = \"x\"\n");
+    let _ = super::closure::compile_closure(&mut state, &bad).expect_err("bad fails");
+    assert!(Arc::ptr_eq(&before, &state.closure));
+}
+
+#[test]
+fn retained_closure_nested_func_shadow_falls_back() {
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        FUNC OUTER(): STRING {
+            FUNC F($x: INT): INT {
+                RETURN $x
+            }
+            LET $r: INT = F(1)
+            RETURN "outer"
+        }
+        FUNC F($x: STRING): STRING {
+            RETURN $x
+        }
+    "#});
+    let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let unit = super::import::ENTRY_UNIT;
+    // Unit-top sig matches at its own coordinates.
+    let top = state.closure.func_sigs[unit]
+        .iter()
+        .find(|s| s.name == "F")
+        .expect("unit-top F sig");
+    let (top_line, top_col) = (top.line, top.col);
+    assert!(
+        state
+            .closure
+            .func_sig(unit, "F", top_line, top_col)
+            .is_some()
+    );
+    // Zero coordinates never match a parsed definition.
+    assert!(state.closure.func_sig(unit, "F", 0, 0).is_none());
+}
+
+#[test]
+fn retained_closure_sibling_block_shadowing_needs_scopes() {
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        LET $c: STRING = "1"
+        LET $v: STRING = "top"
+        IF $c == "1" {
+            LET $x: STRING = "a"
+        } ELSE {
+            LET $x: INT = 1
+        }
+    "#});
+    let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let unit = super::import::ENTRY_UNIT;
+    // Unit-top $v resolves at its own coordinates; block-local $x
+    // never masquerades as unit-top at any coordinates.
+    let v_bind = state.closure.binds[unit]
+        .iter()
+        .find(|b| b.name == "v")
+        .expect("v bound");
+    assert!(
+        state
+            .closure
+            .unit_top_bind_tag(unit, "v", v_bind.line, v_bind.col)
+            .is_some()
+    );
+    assert!(state.closure.unit_top_bind_tag(unit, "v", 0, 0).is_none());
+    assert!(state.closure.unit_top_bind_tag(unit, "x", 0, 0).is_none());
+    let root = state.closure.scopes[unit].root;
+    let xs: Vec<_> = state.closure.binds[unit]
+        .iter()
+        .filter(|b| b.name == "x")
+        .collect();
+    assert_eq!(xs.len(), 2);
+    assert!(xs.iter().all(|b| b.scope != root));
+}
+
+#[test]
+fn retained_closure_skipped_import_let_fails_closed() {
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE PUBLIC_T = MAP<y: STRING>
+            EXPORT [TYPE PUBLIC_T]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        ENV SKIP = ""
+        ENV RUN = "1"
+        [env:SKIP] IMPORT ["lib.oxfile" AS L]
+        [env:RUN] LET $v: L::PUBLIC_T = {y: "a"}
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("unknown type"),
+        "skipped import must fail closed: {rendered}"
+    );
+}
+
+#[test]
+fn retained_closure_narrowed_union_set_fails_closed() {
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "b.oxfile",
+        indoc! {r#"
+            TYPE T = INT
+            EXPORT [TYPE T]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        ENV USE_A = "1"
+        ENV USE_B = ""
+        [env:USE_A] IMPORT ["a.oxfile" AS L]
+        [env:USE_B] IMPORT ["b.oxfile" AS L]
+        [env:USE_A] LET $x: L::T = "hi"
+        [env:USE_A] $x = 42
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("ambiguous") || rendered.contains("unknown type"),
+        "narrowed guard must fail closed, never admit the union shape: {rendered}"
+    );
+}
+
+#[test]
+fn retained_closure_guarded_same_name_lets_bind_in_order() {
+    // Same-name `LET`s with disjoint types execute in sibling scopes
+    // without colliding: each binds its own shape, and the outer
+    // observers see their own branch's value.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        LET $go: BOOL = true
+        LET $out: STRING = "init"
+        LET $n: INT = 0
+        IF $go {
+            LET $x: STRING = "ok"
+            $out = $x
+        }
+        IF $go {
+            LET $x: INT = 7
+            $n = $x
+        }
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("sibling same-name LETs bind");
+    assert_eq!(bindings.get("out").and_then(|v| v.as_str()), Some("ok"));
+    assert_eq!(bindings.get("n").and_then(|v| v.as_i64()), Some(7));
+}
+
+#[test]
+fn retained_closure_skipped_import_func_fails_closed() {
+    // `define_func` gates on unconditional executed unit-top imports
+    // exactly like `assign`: a unit-top `FUNC` referencing a skipped
+    // `[env:...]` import fails closed instead of stamping the stale
+    // compile-time tag.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        ENV SKIP = ""
+        ENV RUN = "1"
+        [env:SKIP] IMPORT ["lib.oxfile" AS L]
+        [env:RUN] FUNC F($x: L::T): L::T {
+            RETURN $x
+        }
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("unknown type"),
+        "skipped import must fail func definition closed: {rendered}"
+    );
+}
+
+#[test]
+fn retained_closure_unconditional_imports_serve_exact_tags() {
+    // Positive control: unconditional executed imports keep the
+    // retained path exact for both `LET` and `FUNC` site reuse.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        IMPORT ["lib.oxfile" AS L]
+        FUNC F($x: L::T): L::T {
+            RETURN $x
+        }
+        LET $v: L::T = "hi"
+        LET $w: STRING = F($v)
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("unconditional imports serve exact tags");
+    assert_eq!(bindings.get("v").and_then(|v| v.as_str()), Some("hi"));
+    assert_eq!(bindings.get("w").and_then(|v| v.as_str()), Some("hi"));
+}
+
+#[test]
+fn closure_bind_void_failure_keeps_single_sigil() {
+    let fs = MockFs::new();
+    let steps = parse_entry("IMPORT [STD]\nLET $a: VOID = \"x\"\n");
+    let mut state = create_exec_state(fs);
+    let err =
+        super::closure::compile_closure(&mut state, &steps).expect_err("VOID LET must fail closed");
+    let msg = format!("{err:#}");
+    assert!(!msg.contains("$$"), "single sigil only: {msg}");
+}
+
+#[test]
+fn closure_bind_tag_gate_names_stripped_var_once() {
+    // The bind-layer gate itself, minus validation: the binder strips
+    // sigils before resolving, so the production callback receives
+    // `"a"` and formats `"binding `$a` declares"` exactly once. A raw
+    // `"$a"` here would render `"binding `$$a`"`. Routes through
+    // `bind_program` (not a hardcoded gate string) so a double-sigil
+    // regression in the binder fails here.
+    let fs = MockFs::new();
+    let state = create_exec_state(fs.clone());
+    let steps = parse_entry("IMPORT [STD]\nLET $a: VOID = 1\n");
+    let lowered = super::closure::lower_blocks(&steps);
+    let scopes = super::type_binder::build_scope_graph(super::closure::UnitId::ENTRY, &lowered);
+    let targets = super::native::AliasTargets::new();
+    let all_targets: HashMap<String, super::native::AliasTargets> = HashMap::new();
+    let type_exports: HashMap<String, Vec<String>> = HashMap::new();
+    let ctx = super::type_binder::BindImportCtx {
+        unit_key: super::import::ENTRY_UNIT,
+        unit_targets: &targets,
+        all_targets: &all_targets,
+        type_exports: &type_exports,
+        snapshot: &state.type_env,
+    };
+    let entries = HarvestBindings::new();
+    let err = super::type_binder::bind_program(super::type_binder::BindProgramInput {
+        lowered: &lowered,
+        scopes: &scopes,
+        calls: &super::type_binder::CallGraph::default(),
+        directives: &[],
+        ctx: &ctx,
+        unit_top_entries: &entries,
+    })
+    .expect_err("VOID must fail the declaration gate");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("$a"), "names the binding: {msg}");
+    assert!(!msg.contains("$$"), "single sigil only: {msg}");
+}
+
+#[test]
+fn closure_proves_func_returns_and_reuses_validated_targets() {
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        FUNC GREET($who: STRING): STRING {
+            RETURN $who
+        }
+        FUNC NO_RET(): STRING {
+            LET $x: STRING = "dropped"
+        }
+    "#});
+    let mut state = create_exec_state(fs);
+    let err =
+        super::closure::compile_closure(&mut state, &steps).expect_err("missing return fails");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("NO_RET"), "names the falling function: {msg}");
+
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        FUNC GREET($who: STRING): STRING {
+            RETURN $who
+        }
+    "#});
+    let mut state = create_exec_state(fs);
+    let graph = super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let entry = super::closure::UnitId::ENTRY;
+    let proofs = &graph.return_proofs[&entry];
+    assert_eq!(proofs.len(), 1);
+    assert!(proofs[0].has_return);
+    assert!(!proofs[0].falls_through);
+    assert_eq!(proofs[0].sym, graph.func_sigs[&entry][0].sym);
+}
+
+#[test]
+fn closure_binds_disjoint_sibling_harvests_per_scope() {
+    // Disjoint sibling blocks harvesting the same bare name with
+    // distinct shapes: each arm's `BoundBind` carries its own
+    // defining file's shape (unit-wide first-wins would stamp the
+    // wrong tag on the second arm; a merged alias map would fail
+    // the qualified arm as ambiguous).
+    for aliased in [false, true] {
+        let fs = MockFs::new();
+        seed_lib(
+            &fs,
+            "a.oxfile",
+            indoc! {r#"
+                TYPE T = STRING
+                EXPORT [TYPE T]
+            "#},
+        );
+        seed_lib(
+            &fs,
+            "b.oxfile",
+            indoc! {r#"
+                TYPE T = INT
+                EXPORT [TYPE T]
+            "#},
+        );
+        let (import_a, import_b, use_a, use_b) = if !aliased {
+            (
+                "IMPORT [TYPE T FROM \"a.oxfile\"]".to_string(),
+                "IMPORT [TYPE T FROM \"b.oxfile\"]".to_string(),
+                "LET $x: T = \"s\"".to_string(),
+                "LET $y: T = 1".to_string(),
+            )
+        } else {
+            (
+                "IMPORT [\"a.oxfile\" AS L]".to_string(),
+                "IMPORT [\"b.oxfile\" AS L]".to_string(),
+                "LET $x: L::T = \"s\"".to_string(),
+                "LET $y: L::T = 1".to_string(),
+            )
+        };
+        let steps = parse_entry(&format!(
+            "IMPORT [STD]\nLET $flag: BOOL = true\nIF $flag {{\n    {import_a}\n    {use_a}\n}} ELSE {{\n    {import_b}\n    {use_b}\n}}\n"
+        ));
+        let mut state = create_exec_state(fs);
+        let graph =
+            super::closure::compile_closure(&mut state, &steps).expect("sibling scopes bind");
+        let entry = super::closure::UnitId::ENTRY;
+        let binds = &graph.binds[&entry];
+        let tag_of = |name: &str| {
+            binds
+                .iter()
+                .find(|b| b.name == name)
+                .unwrap_or_else(|| panic!("bind {name} present"))
+                .tag
+                .clone()
+        };
+        assert!(
+            super::typing::tags_equal(&tag_of("x"), &TypeTag::String),
+            "then-arm harvest resolves in a.oxfile (aliased: {aliased})"
+        );
+        assert!(
+            super::typing::tags_equal(&tag_of("y"), &TypeTag::Int),
+            "else-arm harvest resolves in b.oxfile (aliased: {aliased})"
+        );
+    }
+}
+
+#[test]
+fn closure_binds_type_aliases_matching_built_tables() {
+    // Bound `TYPE` aliases cover the built unit tables exactly:
+    // local aliases project with coordinates and tags, harvested
+    // names stay out (they live in the harvested map, not the unit
+    // table). Fails closed on any collector/table divergence.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    let steps = parse_entry("TYPE A = INT\nIMPORT [TYPE T FROM \"lib.oxfile\"]\nLET $x: A = 1\n");
+    let mut state = create_exec_state(fs);
+    let graph = super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let entry = super::closure::UnitId::ENTRY;
+    let aliases = &graph.type_aliases[&entry];
+    assert_eq!(aliases.len(), 1);
+    assert_eq!(aliases[0].name, "A");
+    assert!(super::typing::tags_equal(&aliases[0].tag, &TypeTag::Int));
+    assert_eq!(
+        (aliases[0].line, aliases[0].col),
+        (steps[0].line, steps[0].col)
+    );
+    let table = state
+        .type_env
+        .type_registry
+        .units
+        .get("entry")
+        .expect("entry table");
+    assert_eq!(table.len(), aliases.len());
+    assert!(
+        table
+            .get("A")
+            .is_some_and(|tag| super::typing::tags_equal(tag, &aliases[0].tag))
+    );
+}
+
+#[test]
+fn closure_init_called_func_cannot_see_post_call_imports() {
+    // Call-site dominance end to end: `F` runs before the late
+    // import, so its body cannot see the late alias or bare harvest.
+    // Here the failure surfaces in the static walk (checking the
+    // early call's return type re-checks the body before the late
+    // import is recorded). The companion unit test in `type_binder`
+    // pins the binder layer directly, where the dominance-filtered
+    // seed is the gate for bodies checked after their imports.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "late.oxfile",
+        indoc! {r#"
+                TYPE T = STRING
+                EXPORT [TYPE T]
+            "#},
+    );
+    // Positive control: calling after the import binds fine.
+    let steps = parse_entry(
+        "IMPORT [STD]\nIMPORT [\"late.oxfile\" AS L]\nFUNC F(): STRING {\n    LET $x: L::T = \"s\"\n    RETURN $x\n}\nLET $r: STRING = F()\n",
+    );
+    let mut state = create_exec_state(fs.clone());
+    if let Err(err) = super::closure::compile_closure(&mut state, &steps) {
+        panic!("positive control must bind, got: {err:#}");
+    }
+    for (import_line, body_decl) in [
+        ("IMPORT [\"late.oxfile\" AS L]", "LET $x: L::T = \"s\""),
+        ("IMPORT [TYPE T FROM \"late.oxfile\"]", "LET $x: T = \"s\""),
+    ] {
+        let steps = parse_entry(&format!(
+            "IMPORT [STD]\nLET $r: STRING = F()\n{import_line}\nFUNC F(): STRING {{\n    {body_decl}\n    RETURN $x\n}}\n"
+        ));
+        let mut state = create_exec_state(fs.clone());
+        let err = super::closure::compile_closure(&mut state, &steps)
+            .expect_err("post-call import must stay invisible in init-called body");
+        let msg = format!("{err:#}");
+        assert!(msg.contains('T'), "names the late type, got: {msg}");
+    }
+}
+
+#[test]
 fn file_import_from_leaves_no_stack_or_frame_behind() {
     let fs = MockFs::new();
     seed_lib(
@@ -8597,6 +10575,7 @@ fn file_import_from_leaves_no_stack_or_frame_behind() {
         LET $v: STRING = LIB::F("ok")
     "#});
     let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
     let mut proc = MockProcessManager::default();
     execute_steps(
         &mut state,
@@ -9032,7 +11011,7 @@ fn file_import_outside_entry_type_harvest_prefers_sibling() {
 
 #[test]
 fn dry_run_in_workspace_subdir_does_not_fall_back_to_root() {
-    // `dry_run_resolve` falls back to the workspace root only for
+    // `import_base` falls back to the workspace root only for
     // outside-workspace dirs. An in-workspace subdirectory script
     // importing a root-only sibling must fail the preview exactly
     // like validation and execution, not silently inherit it.
@@ -9052,8 +11031,9 @@ fn dry_run_in_workspace_subdir_does_not_fall_back_to_root() {
         LET $v: STRING = LIB::F()
     "#});
     let sub = fs.root().join("sub").expect("subdir");
-    let table = oxdock_parser::ModuleTable::default();
-    let result = crate::exec::dry_run_closure(&steps, "sub/main.oxdock", &sub, &fs, &table);
+    let mut state = create_exec_state(fs);
+    state.entry_file = Some(sub.join("main.oxdock").expect("entry"));
+    let result = super::closure::compile_closure(&mut state, &steps);
     assert!(
         result.is_err(),
         "in-workspace subdir must not inherit root lib, got: {result:?}"
@@ -9716,6 +11696,221 @@ fn dead_alias_call_fails_in_static_gate() {
 }
 
 #[test]
+fn nested_dead_guarded_broken_host_harvest_still_fails_validation() {
+    // `merge_harvests_in` validates conservatively: a broken host
+    // harvest nested in a harvested file's conditional body still
+    // fails the static gate. Expansion walks harvested files
+    // `TopOnly`, so it never sees that body, and the dead guard
+    // never fires: the conservative walk is the only check.
+    // Production path via `validate_closure_for_run`; swapping the
+    // walk for the pruned one lets this pass.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxdock",
+        indoc! {r#"
+                FUNC H(): STRING {
+                    RETURN "h"
+                }
+                EXPORT H
+                IF true {
+                    [os:macos, os:windows] IMPORT [TYPE NOPE FROM STD]
+                }
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [H FROM "a.oxdock"]
+        LET $v: STRING = H()
+    "#});
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("nested dead-guarded broken host harvest must fail validation");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_IMPORT_UNKNOWN_TYPE);
+}
+
+#[test]
+fn nested_dead_guarded_broken_func_harvest_still_fails_validation() {
+    // `collect_func_harvest_edges` validates conservatively: a broken
+    // func harvest nested in a harvested file's conditional body still
+    // fails the static gate. Expansion walks harvested files
+    // `TopOnly`, so it never sees that body, and the dead guard
+    // never fires: the conservative walk is the only check.
+    // Production path via `validate_closure_for_run`; swapping the
+    // walk for the pruned one lets this pass.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxdock",
+        indoc! {r#"
+                FUNC H(): STRING {
+                    RETURN "h"
+                }
+                EXPORT H
+                IF true {
+                    [os:macos, os:windows] IMPORT [NOPE FROM "missing.oxdock"]
+                }
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [H FROM "a.oxdock"]
+        LET $v: STRING = H()
+    "#});
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("nested dead-guarded broken func harvest must fail validation");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_IMPORT_NOT_IN_CLOSURE);
+}
+
+#[test]
+fn host_func_harvest_skips_bare_edges() {
+    // `FileHarvest` carries both file and host func harvests: there is
+    // no `HostFuncs` variant, so host paths are filtered via
+    // `module_table.modules.contains_key`. A host func harvest nested
+    // in a harvested file's conditional body is invisible to expansion
+    // (harvested bodies walk `TopOnly`) but visible to the
+    // conservative edge walk: without the host filter it would fail
+    // with `not_in_closure`, but host funcs resolve through the host
+    // map, so no bare edge is recorded. Production path via
+    // `validate_closure_for_run`.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxdock",
+        indoc! {r#"
+                FUNC H(): STRING {
+                    RETURN "h"
+                }
+                EXPORT H
+                IF true {
+                    IMPORT [FOO FROM "HOST_X"]
+                }
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [H FROM "a.oxdock"]
+        LET $v: STRING = H()
+    "#});
+    let mut state = create_exec_state(fs);
+    state
+        .module_table
+        .modules
+        .insert("HOST_X".to_string(), None);
+    state.push_var_scope();
+    let outcome = super::validate_closure_for_run(&mut state, &steps);
+    assert!(
+        outcome.is_ok(),
+        "host func harvest must skip bare edges, got: {:#?}",
+        outcome.err()
+    );
+}
+
+#[test]
+fn block_nested_import_does_not_seed_unit_table() {
+    // `unit_imports` seeds from unit-top sites only: conditional-body
+    // imports lower to non-unit-top sites, so only the top-level
+    // import seeds the unit table. Production paths via
+    // `compile_closure` (directive flags) and `validate_script_closure`
+    // (alias targets): both share `lower_blocks` + `ImportDirective::lower`.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "h.oxdock",
+        indoc! {r#"
+                FUNC F($x: STRING): STRING {
+                    RETURN $x
+                }
+                EXPORT F
+            "#},
+    );
+    // Marker-scoped (bare-guard-block) imports lower to non-unit-top
+    // sites too, pinning `lower_blocks` marker folding alongside the
+    // `IF` child-body path. Production path via `compile_closure`:
+    // the graph carries all three directives with their unit-top flags.
+    seed_lib(
+        &fs,
+        "nested.oxdock",
+        indoc! {r#"
+                FUNC N($x: STRING): STRING {
+                    RETURN $x
+                }
+                EXPORT N
+            "#},
+    );
+    seed_lib(
+        &fs,
+        "marker.oxdock",
+        indoc! {r#"
+                FUNC M($x: STRING): STRING {
+                    RETURN $x
+                }
+                EXPORT M
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT ["h.oxdock" AS ALIAS]
+        ENV FOO = ""
+        IF true {
+            IMPORT ["nested.oxdock" AS NEST]
+        }
+        [env:FOO] {
+            IMPORT ["marker.oxdock" AS MARK]
+        }
+        LET $v: STRING = ALIAS::F("v")
+    "#});
+    let mut state = create_exec_state(fs.clone());
+    let graph = super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let entry_dirs = graph
+        .directives
+        .get(&super::closure::UnitId::ENTRY)
+        .expect("entry directives");
+    let top = entry_dirs
+        .iter()
+        .find(|s| matches!(&s.directive, super::closure::ImportDirective::FileFull { alias, .. } if alias == "ALIAS"))
+        .expect("top-level import directive");
+    let nested = entry_dirs
+        .iter()
+        .find(|s| matches!(&s.directive, super::closure::ImportDirective::FileFull { alias, .. } if alias == "NEST"))
+        .expect("nested import directive");
+    let marker = entry_dirs
+        .iter()
+        .find(|s| matches!(&s.directive, super::closure::ImportDirective::FileFull { alias, .. } if alias == "MARK"))
+        .expect("marker-scoped import directive");
+    assert!(top.is_unit_top, "top-level import must seed the unit table");
+    assert!(
+        !nested.is_unit_top,
+        "IF-nested import must stay out of the unit table"
+    );
+    assert!(
+        !marker.is_unit_top,
+        "marker-scoped import must stay out of the unit table"
+    );
+    let mut vstate = create_exec_state(fs);
+    let targets = super::static_check::validate_script_closure(&steps, &graph.files, &mut vstate)
+        .expect("closure validates")
+        .targets_all;
+    let entry_targets = targets
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry targets");
+    assert!(
+        entry_targets.contains_key("ALIAS"),
+        "top-level import must seed targets, got: {:?}",
+        entry_targets.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !entry_targets.contains_key("NEST"),
+        "nested import must not seed targets, got: {:?}",
+        entry_targets.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !entry_targets.contains_key("MARK"),
+        "marker-scoped import must not seed targets, got: {:?}",
+        entry_targets.keys().collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn template_disjoint_host_branch_does_not_suggest_let() {
     // `check_template_call` agrees with `resolve_call` on disjoint
     // aliases: with a host-harvest branch competing, `{{ LIB::FOO() }}`
@@ -10013,6 +12208,83 @@ fn file_import_module_env_ignores_caller_values() {
     assert_eq!(
         bindings.get("w").and_then(|v| v.as_str()),
         Some("module-val")
+    );
+}
+
+/// Module-init env sharing (PR 3 slice 11): per-call
+/// `callee_file_ctx` bumps the init envs `Arc` instead of cloning
+/// the map, so repeated module calls share one allocation. The
+/// script proves behavior is preserved (caller `ENV` never leaks
+/// in); the pointer assertions prove the sharing.
+#[test]
+fn module_init_envs_share_arc_across_calls() {
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "helper.oxdock",
+        indoc! {r#"
+            ENV SHARED=module-val
+            FUNC WHICH(): STRING {
+                RETURN "{{ env:SHARED }}"
+            }
+            EXPORT WHICH
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT ["helper.oxdock" AS H]
+        ENV SHARED=caller-val
+        LET $a: STRING = H::WHICH()
+        ASSERT_EQ $a "module-val"
+        LET $b: STRING = H::WHICH()
+        ASSERT_EQ $b "module-val"
+    "#});
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    execute_steps(
+        &mut state,
+        &mut proc,
+        &steps,
+        CommandStdin::Null,
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("isolated module calls run");
+    let lib_key = state
+        .modules
+        .keys()
+        .find(|k| k.as_str() != super::import::ENTRY_UNIT)
+        .cloned()
+        .expect("lib module recorded");
+    let init = state.modules[&lib_key]
+        .init
+        .as_ref()
+        .expect("lib init recorded");
+    let ctx1 = state
+        .callee_file_ctx(Some(lib_key.as_str()), None)
+        .expect("callee ctx resolves");
+    let ctx2 = state
+        .callee_file_ctx(Some(lib_key.as_str()), None)
+        .expect("callee ctx resolves again");
+    assert!(
+        Arc::ptr_eq(&init.envs, &ctx1.0),
+        "callee ctx must share the init envs Arc"
+    );
+    assert!(
+        Arc::ptr_eq(&init.inherit_names, &ctx1.1),
+        "callee ctx must share the init inherit-names Arc"
+    );
+    assert!(
+        Arc::ptr_eq(&ctx1.0, &ctx2.0),
+        "repeated callee ctx must share one envs allocation"
+    );
+    assert!(
+        Arc::ptr_eq(&ctx1.1, &ctx2.1),
+        "repeated callee ctx must share one inherit-names allocation"
     );
 }
 
@@ -11090,14 +13362,12 @@ fn workflow_inline_scripts_pass_static_gate() {
                 functions: super::native::FunctionRegistry::with_builtins(),
                 entry_file: None,
                 import_stack: Vec::new(),
-                executed_alias_targets: std::collections::HashMap::new(),
-                call_alias_frames: Vec::new(),
-                scope_alias_frames: Vec::new(),
-                scope_harvest_frames: Vec::new(),
+                closure: std::sync::Arc::default(),
+                executed_import_sites: std::collections::HashMap::new(),
+                call_site_frames: Vec::new(),
+                scope_site_frames: Vec::new(),
                 init_scope_depths: Vec::new(),
                 func_floors: Vec::new(),
-                harvest_map: std::collections::HashMap::new(),
-                unit_top_harvests: std::collections::HashMap::new(),
                 modules: std::collections::HashMap::from([(
                     super::import::ENTRY_UNIT.to_string(),
                     super::state::ModuleRecord::entry_record(
@@ -11105,7 +13375,6 @@ fn workflow_inline_scripts_pass_static_gate() {
                         root.clone(),
                     ),
                 )]),
-                validated_modules: std::collections::HashSet::new(),
                 module_stack: Vec::new(),
                 module_table: super::native::std_module_table(),
                 type_env: super::state::TypeSnapshot::new(),
@@ -11965,7 +14234,7 @@ fn snapshot_outer_preserves_keyed_exit_and_text() {
     let snapshot = "filesystem snapshot: never materialized (no snapshot directory was created)";
     let out = error_with_snapshot(diag, snapshot.to_string());
     assert_eq!(exit::exit_code_of_diag(&out), Some(3));
-    assert_eq!(out.key(), "dsl.eval.exit_requested");
+    assert_eq!(out.key(), diagnostics::KEY_EVAL_EXIT_REQUESTED);
     assert_eq!(out.snapshot(), Some(snapshot));
     let span = out.span().expect("span survives on the head");
     assert_eq!((span.line, span.col_start), (9, Some(1)));
@@ -13899,14 +16168,768 @@ fn nested_reordered_records_deduplicate() {
     // type itself is exercised by
     // `structural_tags_equal_is_recursively_order_free` in
     // static_check::tests. This pins precise end-to-end projection.
+    // The refusal reads the deduplicated `.a: INT` leaf into a slot
+    // `INT` never coerces to: the projection stays precise and the
+    // failure stays strict. (`BOOL` would admit `1`/`0` by value.)
     let steps = parse_entry(
         r#"LET $xs: LIST<MAP<nested: MAP<a: INT, b: INT>>> = [{nested: {a: 1, b: 2}}, {nested: {b: 2, a: 1}}]
-LET $bad: BOOL = $xs.0.nested.a"#,
+LET $bad: DURATION = $xs.0.nested.a"#,
     );
     let fs = MockFs::new();
     let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
     assert!(
         format!("{err:#}").contains("TypeMismatch"),
         "nested reordered records must stay precise: {err:#}"
+    );
+}
+
+#[test]
+fn zero_bare_harvest_qualified_collision_fails_closed() {
+    // Zero bare harvests: the qualified projection must still observe
+    // both imports, so a second `A::T` with a different shape fails
+    // at the second `IMPORT` even with no `A::T` use site. Routes
+    // through `run_steps_with_manager` (compile plus `bind_program`)
+    // so a projection bypass fails here.
+    for second in [
+        "IMPORT [\"b.oxfile\" AS A]",
+        "IMPORT [TYPE T FROM \"b.oxfile\" AS A]",
+    ] {
+        let fs = MockFs::new();
+        seed_lib(
+            &fs,
+            "a.oxfile",
+            indoc! {r#"
+                TYPE T = INT
+                EXPORT [TYPE T]
+            "#},
+        );
+        seed_lib(
+            &fs,
+            "b.oxfile",
+            indoc! {r#"
+                TYPE T = STRING
+                EXPORT [TYPE T]
+            "#},
+        );
+        // Both imports guard-gated (parser rejects an unguarded
+        // duplicate): with both flags set both sites execute and the
+        // second `A::T` collides despite zero bare harvests.
+        let steps = parse_entry(&format!(
+            "IMPORT [STD]\nENV USE_A = \"1\"\nENV USE_B = \"1\"\n[env:USE_A] IMPORT [\"a.oxfile\" AS A]\n[env:USE_B] {second}\n"
+        ));
+        let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("collides"),
+            "second import ({second}) must collide: {rendered}"
+        );
+    }
+}
+
+#[test]
+fn distinct_bare_host_harvests_collide_on_record() {
+    // Collision collection reads bare host harvests through
+    // `bare_type_harvest`: recording a second bare harvest of the
+    // same name with a distinct shape fails closed with the keyed
+    // collision diagnostic. Production path via
+    // `record_executed_import_site` on a manually retained closure
+    // (static collection would reject the duplicate first, so the
+    // record path is pinned directly).
+    use super::closure::{ImportDirective, ImportSiteId, ImportSiteKey, SitedDirective, UnitId};
+    use super::import::{ENTRY_UNIT, record_executed_import_site};
+    use super::state::{RetainedClosure, RetainedTypeHarvest, TypeHarvestOrigin};
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state
+        .type_env
+        .insert_host_type("HOST_A", "T", oxdock_parser::TypeTag::Int);
+    state
+        .type_env
+        .insert_host_type("HOST_B", "T", oxdock_parser::TypeTag::String);
+    let mut retained = RetainedClosure::default();
+    retained.directives.insert(
+        ENTRY_UNIT.to_string(),
+        vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::HostTypes {
+                    host: "HOST_A".to_string(),
+                    alias: None,
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 1,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::HostTypes {
+                    host: "HOST_B".to_string(),
+                    alias: None,
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(2),
+                step_idx: 2,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::HostTypes {
+                    host: "HOST_B".to_string(),
+                    alias: Some("B".to_string()),
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+        ],
+    );
+    // Retained edges mirror what `compile_closure` would persist:
+    // the single-name lookup serves pre-insert entries from these
+    // (the aliased site retains no edge, like the retention path).
+    retained.type_harvests.insert(
+        ENTRY_UNIT.to_string(),
+        vec![
+            RetainedTypeHarvest {
+                site: ImportSiteId(0),
+                is_unit_top: true,
+                name: "T".to_string(),
+                origin: TypeHarvestOrigin::Host {
+                    host: "HOST_A".to_string(),
+                },
+            },
+            RetainedTypeHarvest {
+                site: ImportSiteId(1),
+                is_unit_top: true,
+                name: "T".to_string(),
+                origin: TypeHarvestOrigin::Host {
+                    host: "HOST_B".to_string(),
+                },
+            },
+        ],
+    );
+    state.closure = std::sync::Arc::new(retained);
+    record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::HostTypes {
+            host: "HOST_A".to_string(),
+            alias: None,
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect("first bare host harvest records");
+    // An aliased harvest records cleanly: it contributes no bare
+    // bindings. This pins `bare_type_harvest` against `type_harvest`,
+    // which would project the aliased site and collide below.
+    record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::HostTypes {
+            host: "HOST_B".to_string(),
+            alias: Some("B".to_string()),
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect("aliased host harvest records without colliding");
+    let err = record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::HostTypes {
+            host: "HOST_B".to_string(),
+            alias: None,
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect_err("distinct bare host shape must collide");
+    assert!(
+        format!("{err:#}").contains("collides"),
+        "second bare host harvest must collide: {err:#}"
+    );
+}
+
+#[test]
+fn distinct_bare_file_harvests_collide_on_record() {
+    // Collision collection reads file harvests through the shared
+    // `type_harvest` projection, branching once on its alias:
+    // bare names bind bare keys, qualified names bind qualified
+    // keys. Production path via
+    // `record_executed_import_site` on a manually retained closure
+    // (static collection would reject the duplicate first, so the
+    // record path is pinned directly).
+    use super::closure::{ImportDirective, ImportSiteId, ImportSiteKey, SitedDirective, UnitId};
+    use super::import::{ENTRY_UNIT, record_executed_import_site};
+    use super::state::{RetainedClosure, RetainedTypeHarvest, TypeHarvestOrigin};
+    use std::collections::HashMap;
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.type_env.type_registry.units.insert(
+        "lib/a".to_string(),
+        HashMap::from([("T".to_string(), oxdock_parser::TypeTag::Int)]),
+    );
+    state.type_env.type_registry.units.insert(
+        "lib/b".to_string(),
+        HashMap::from([("T".to_string(), oxdock_parser::TypeTag::String)]),
+    );
+    state.type_env.type_registry.units.insert(
+        "lib/c".to_string(),
+        HashMap::from([("T".to_string(), oxdock_parser::TypeTag::Int)]),
+    );
+    state.set_raw_aliases_for_unit(
+        "lib/a",
+        HashMap::from([("T".to_string(), "A_RAW".to_string())]),
+    );
+    state.set_raw_aliases_for_unit(
+        "lib/b",
+        HashMap::from([("T".to_string(), "B_RAW".to_string())]),
+    );
+    state.set_raw_aliases_for_unit(
+        "lib/c",
+        HashMap::from([("T".to_string(), "C_RAW".to_string())]),
+    );
+    let mut retained = RetainedClosure::default();
+    retained.directives.insert(
+        ENTRY_UNIT.to_string(),
+        vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                defining: Some("lib/a".to_string()),
+                directive: ImportDirective::FileHarvest {
+                    path: "lib/a".to_string(),
+                    alias: None,
+                    funcs: Vec::new(),
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 1,
+                is_unit_top: true,
+                guard: None,
+                defining: Some("lib/b".to_string()),
+                directive: ImportDirective::FileHarvest {
+                    path: "lib/b".to_string(),
+                    alias: None,
+                    funcs: Vec::new(),
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(2),
+                step_idx: 2,
+                is_unit_top: true,
+                guard: None,
+                defining: Some("lib/b".to_string()),
+                directive: ImportDirective::FileHarvest {
+                    path: "lib/b".to_string(),
+                    alias: Some("B".to_string()),
+                    funcs: Vec::new(),
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(3),
+                step_idx: 3,
+                is_unit_top: true,
+                guard: None,
+                defining: Some("lib/c".to_string()),
+                directive: ImportDirective::FileHarvest {
+                    path: "lib/c".to_string(),
+                    alias: Some("B".to_string()),
+                    funcs: Vec::new(),
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+        ],
+    );
+    // Retained edges mirror what `compile_closure` would persist:
+    // bare sites retain File-origin edges, aliased sites retain
+    // none, like the retention path.
+    retained.type_harvests.insert(
+        ENTRY_UNIT.to_string(),
+        vec![
+            RetainedTypeHarvest {
+                site: ImportSiteId(0),
+                is_unit_top: true,
+                name: "T".to_string(),
+                origin: TypeHarvestOrigin::File {
+                    file: "lib/a".to_string(),
+                },
+            },
+            RetainedTypeHarvest {
+                site: ImportSiteId(1),
+                is_unit_top: true,
+                name: "T".to_string(),
+                origin: TypeHarvestOrigin::File {
+                    file: "lib/b".to_string(),
+                },
+            },
+        ],
+    );
+    state.closure = std::sync::Arc::new(retained);
+    record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::FileHarvest {
+            path: "lib/a".to_string(),
+            alias: None,
+            funcs: Vec::new(),
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect("first bare file harvest records");
+    // An aliased harvest binds a qualified name only, so it records
+    // cleanly beside the bare harvest. This pins the bare branch to
+    // the alias-None arm: binding it as a bare key would collide
+    // below.
+    record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::FileHarvest {
+            path: "lib/b".to_string(),
+            alias: Some("B".to_string()),
+            funcs: Vec::new(),
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect("aliased file harvest records without colliding");
+    let err = record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::FileHarvest {
+            path: "lib/b".to_string(),
+            alias: None,
+            funcs: Vec::new(),
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect_err("distinct bare file shape must collide");
+    assert!(
+        format!("{err:#}").contains("collides"),
+        "second bare file harvest must collide: {err:#}"
+    );
+    // Same qualified name with a distinct shape collides through the
+    // `type_harvest` branch, pinning qualified collection against
+    // accidental deletion.
+    let err = record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::FileHarvest {
+            path: "lib/c".to_string(),
+            alias: Some("B".to_string()),
+            funcs: Vec::new(),
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect_err("distinct qualified file shape must collide");
+    assert!(
+        format!("{err:#}").contains("collides"),
+        "second qualified file harvest must collide: {err:#}"
+    );
+}
+
+#[test]
+fn qualified_harvest_entry_serves_executed_aliased_site() {
+    // Single-name qualified reads route through the shared
+    // `type_harvest` projection: an executed aliased harvest serves
+    // its `ALIAS::TYPE` entry with the defining unit's raw and shape,
+    // while nothing executed serves nothing. Production path via
+    // `harvest_entry_for_unit` on a manually retained closure (the
+    // record path populates the executed set, like execution would).
+    use super::closure::{ImportDirective, ImportSiteId, ImportSiteKey, SitedDirective, UnitId};
+    use super::import::{ENTRY_UNIT, record_executed_import_site};
+    use super::state::RetainedClosure;
+    use std::collections::HashMap;
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.type_env.type_registry.units.insert(
+        "lib/a".to_string(),
+        HashMap::from([("T".to_string(), oxdock_parser::TypeTag::String)]),
+    );
+    state.set_raw_aliases_for_unit(
+        "lib/a",
+        HashMap::from([("T".to_string(), "A_RAW".to_string())]),
+    );
+    let mut retained = RetainedClosure::default();
+    retained.directives.insert(
+        ENTRY_UNIT.to_string(),
+        vec![SitedDirective {
+            unit: UnitId::ENTRY,
+            site: ImportSiteId(0),
+            step_idx: 0,
+            is_unit_top: true,
+            guard: None,
+            defining: Some("lib/a".to_string()),
+            directive: ImportDirective::FileHarvest {
+                path: "lib/a".to_string(),
+                alias: Some("A".to_string()),
+                funcs: Vec::new(),
+                types: vec!["T".to_string()],
+                span: oxdock_diagnostics::Span::default(),
+            },
+        }],
+    );
+    state.closure = std::sync::Arc::new(retained);
+    assert!(
+        state.harvest_entry_for_unit(ENTRY_UNIT, "A::T").is_none(),
+        "unexecuted aliased harvest serves nothing"
+    );
+    record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::FileHarvest {
+            path: "lib/a".to_string(),
+            alias: Some("A".to_string()),
+            funcs: Vec::new(),
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect("aliased file harvest records");
+    let entry = state
+        .harvest_entry_for_unit(ENTRY_UNIT, "A::T")
+        .expect("executed aliased harvest serves its qualified entry");
+    assert_eq!(entry.raw.0, "A_RAW");
+    assert!(
+        state
+            .harvest_entry_for_unit(ENTRY_UNIT, "A::MISSING")
+            .is_none(),
+        "unlisted qualified names stay absent"
+    );
+    assert!(
+        state.harvest_entry_for_unit(ENTRY_UNIT, "T").is_none(),
+        "aliased harvests open no bare name"
+    );
+}
+
+#[test]
+fn harvest_visible_names_serve_executed_qualified_harvests() {
+    // Names-only projection reads qualified names through the shared
+    // `type_harvest` projection: executed aliased harvests publish
+    // their `ALIAS::TYPE` keys, while unresolvable sites and bare
+    // harvests publish none. Production path via
+    // `harvest_visible_for_unit` on a manually retained closure (the
+    // record path populates the executed set, like execution would).
+    use super::closure::{ImportDirective, ImportSiteId, ImportSiteKey, SitedDirective, UnitId};
+    use super::import::{ENTRY_UNIT, harvest_visible_for_unit, record_executed_import_site};
+    use super::state::RetainedClosure;
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    let mut retained = RetainedClosure::default();
+    retained.directives.insert(
+        ENTRY_UNIT.to_string(),
+        vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                defining: Some("lib/a".to_string()),
+                directive: ImportDirective::FileHarvest {
+                    path: "lib/a".to_string(),
+                    alias: Some("A".to_string()),
+                    funcs: Vec::new(),
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 1,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::FileHarvest {
+                    path: "lib/b".to_string(),
+                    alias: Some("B".to_string()),
+                    funcs: Vec::new(),
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(2),
+                step_idx: 2,
+                is_unit_top: true,
+                guard: None,
+                defining: Some("lib/c".to_string()),
+                directive: ImportDirective::FileHarvest {
+                    path: "lib/c".to_string(),
+                    alias: None,
+                    funcs: Vec::new(),
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+        ],
+    );
+    state.closure = std::sync::Arc::new(retained);
+    assert!(
+        !harvest_visible_for_unit(&state, ENTRY_UNIT).contains("A::T"),
+        "unexecuted aliased harvest publishes nothing"
+    );
+    record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::FileHarvest {
+            path: "lib/a".to_string(),
+            alias: Some("A".to_string()),
+            funcs: Vec::new(),
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect("aliased file harvest records");
+    assert!(
+        harvest_visible_for_unit(&state, ENTRY_UNIT).contains("A::T"),
+        "executed aliased harvest publishes its qualified name"
+    );
+    // Unresolvable sites record cleanly but publish no name,
+    // pinning the defining gate against deletion.
+    record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::FileHarvest {
+            path: "lib/b".to_string(),
+            alias: Some("B".to_string()),
+            funcs: Vec::new(),
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect("unresolvable aliased harvest records");
+    assert!(
+        !harvest_visible_for_unit(&state, ENTRY_UNIT).contains("B::T"),
+        "unresolvable sites publish no qualified name"
+    );
+    // Bare harvests publish no qualifier, pinning the alias-Some
+    // arm against a bare-reading substitution.
+    record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::FileHarvest {
+            path: "lib/c".to_string(),
+            alias: None,
+            funcs: Vec::new(),
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect("bare file harvest records");
+    assert_eq!(
+        harvest_visible_for_unit(&state, ENTRY_UNIT),
+        std::collections::HashSet::from(["A::T".to_string()]),
+        "only the resolved qualified name is visible"
+    );
+}
+
+#[test]
+fn harvest_bindings_serve_executed_qualified_harvest() {
+    // Full bindings map reads qualified entries through the shared
+    // `type_harvest` projection: an executed aliased harvest serves
+    // its `ALIAS::TYPE` entry with the defining unit's raw, while
+    // unresolvable sites and bare harvests serve nothing. Production
+    // path via `visible_harvest_entries_for_unit` on a manually
+    // retained closure (the record path populates the executed set,
+    // like execution would).
+    use super::closure::{ImportDirective, ImportSiteId, ImportSiteKey, SitedDirective, UnitId};
+    use super::import::{ENTRY_UNIT, record_executed_import_site};
+    use super::state::RetainedClosure;
+    use std::collections::HashMap;
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.type_env.type_registry.units.insert(
+        "lib/a".to_string(),
+        HashMap::from([("T".to_string(), oxdock_parser::TypeTag::String)]),
+    );
+    state.set_raw_aliases_for_unit(
+        "lib/a",
+        HashMap::from([("T".to_string(), "A_RAW".to_string())]),
+    );
+    let mut retained = RetainedClosure::default();
+    retained.directives.insert(
+        ENTRY_UNIT.to_string(),
+        vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                defining: Some("lib/a".to_string()),
+                directive: ImportDirective::FileHarvest {
+                    path: "lib/a".to_string(),
+                    alias: Some("A".to_string()),
+                    funcs: Vec::new(),
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 1,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::FileHarvest {
+                    path: "lib/b".to_string(),
+                    alias: Some("B".to_string()),
+                    funcs: Vec::new(),
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(2),
+                step_idx: 2,
+                is_unit_top: true,
+                guard: None,
+                defining: Some("lib/c".to_string()),
+                directive: ImportDirective::FileHarvest {
+                    path: "lib/c".to_string(),
+                    alias: None,
+                    funcs: Vec::new(),
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+        ],
+    );
+    state.closure = std::sync::Arc::new(retained);
+    assert!(
+        !state
+            .visible_harvest_entries_for_unit(ENTRY_UNIT)
+            .contains_key("A::T"),
+        "unexecuted aliased harvest binds nothing"
+    );
+    record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::FileHarvest {
+            path: "lib/a".to_string(),
+            alias: Some("A".to_string()),
+            funcs: Vec::new(),
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect("aliased file harvest records");
+    let entry = state
+        .visible_harvest_entries_for_unit(ENTRY_UNIT)
+        .remove("A::T")
+        .expect("executed aliased harvest binds its qualified entry");
+    assert_eq!(entry.raw.0, "A_RAW");
+    assert!(!entry.from_host, "file harvests bind file-owned");
+    // Unresolvable sites record cleanly but bind nothing, pinning
+    // the defining gate against deletion.
+    record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::FileHarvest {
+            path: "lib/b".to_string(),
+            alias: Some("B".to_string()),
+            funcs: Vec::new(),
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect("unresolvable aliased harvest records");
+    assert!(
+        !state
+            .visible_harvest_entries_for_unit(ENTRY_UNIT)
+            .contains_key("B::T"),
+        "unresolvable sites bind no qualified entry"
+    );
+    // Bare harvests bind no qualifier, pinning the alias-Some arm
+    // against a bare-reading substitution.
+    record_executed_import_site(
+        &mut state,
+        ENTRY_UNIT,
+        Some(ImportSiteKey::FileHarvest {
+            path: "lib/c".to_string(),
+            alias: None,
+            funcs: Vec::new(),
+            types: vec!["T".to_string()],
+        }),
+    )
+    .expect("bare file harvest records");
+    let bindings = state.visible_harvest_entries_for_unit(ENTRY_UNIT);
+    let keys: std::collections::HashSet<&str> = bindings.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        std::collections::HashSet::from(["A::T"]),
+        "only the resolved qualified entry is bound"
+    );
+}
+
+#[test]
+fn aliased_harvest_subset_introspection_gates_unharvested() {
+    // Type-only aliased harvest introspection serves the harvested
+    // subset only: `A::T1` resolves, `A::T2` stays absent even though
+    // the defining file exports both and no module record exists.
+    // Runs compile plus execution, then reads through the single
+    // retained projection owner.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxfile",
+        indoc! {r#"
+            TYPE T1 = STRING
+            TYPE T2 = INT
+            EXPORT [TYPE T1, TYPE T2]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        IMPORT [TYPE T1 FROM "a.oxfile" AS A]
+        LET $x: A::T1 = "hi"
+    "#});
+    let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    execute_steps(
+        &mut state,
+        &mut proc,
+        &steps,
+        CommandStdin::Null,
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("subset harvest executes");
+    assert!(
+        state
+            .alias_target_for_unit(super::import::ENTRY_UNIT, "A::T1")
+            .is_some(),
+        "harvested subset stays visible"
+    );
+    assert!(
+        state
+            .alias_target_for_unit(super::import::ENTRY_UNIT, "A::T2")
+            .is_none(),
+        "unharvested export stays invisible"
     );
 }

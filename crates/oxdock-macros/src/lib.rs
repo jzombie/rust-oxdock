@@ -1560,9 +1560,11 @@ fn emit_stepkind(
             let steps: Vec<_> = body.iter().map(|s| emit_step(s, interp)).collect();
             let ps: Vec<_> = params
                 .iter()
-                .map(|(p, t, optional)| {
-                    let tt = emit_typekind(t);
-                    quote! { (#p.to_string(), #tt, #optional) }
+                .map(|param| {
+                    let tt = emit_typekind(&param.type_spelling);
+                    let p = &param.name;
+                    let optional = param.optional;
+                    quote! { oxdock_parser::SpelledParam { name: #p.to_string(), type_spelling: #tt, optional: #optional } }
                 })
                 .collect();
             let docs = match docs {

@@ -807,23 +807,86 @@ fn teardown_tasks_on_error<P: ProcessManager>(state: &mut ExecState<P>) {
     }
 }
 
+/// Single owner for flow-vs-leaf routing. The single-step `match cmd`
+/// dispatches through this; `routing_tests` pins it via the test-only
+/// `step_routes_to_flow`, so a new compound shape updates once.
+macro_rules! compound_step_pat {
+    () => {
+        StepKind::FuncDef { .. }
+            | StepKind::Call { .. }
+            | StepKind::Return { .. }
+            | StepKind::ImportFile { .. }
+            | StepKind::ImportFuncs { .. }
+            | StepKind::While { .. }
+            | StepKind::Break
+            | StepKind::Continue
+            | StepKind::For { .. }
+            | StepKind::If { .. }
+            | StepKind::Switch { .. }
+            | StepKind::Timeout { .. }
+            | StepKind::Fail { .. }
+            | StepKind::Isolated { .. }
+            | StepKind::WithIo { .. }
+            | StepKind::Bind {
+                rhs: oxdock_parser::BindRhs::Capture(_),
+                ..
+            }
+    };
+}
+
+/// Test-only router consuming the single structural pattern. Production
+/// needs no router: the single-step `match cmd` below dispatches through
+/// its own `compound_step_pat!` arm.
+#[cfg(test)]
+fn step_routes_to_flow(cmd: &StepKind) -> bool {
+    if let compound_step_pat!() = cmd {
+        return true;
+    }
+    false
+}
+
+/// Bundled inputs for [`execute_single_step_with_generation`]. One
+/// struct parameter keeps the call sites readable without an
+/// argument-count override; `with_io`, capture setup, and the inner
+/// loop all construct it from the same named fields.
+pub(super) struct SingleStepArgs<'a, P: ProcessManager> {
+    pub(super) state: &'a mut ExecState<P>,
+    pub(super) process: &'a mut P,
+    pub(super) cmd: &'a StepKind,
+    pub(super) generation: usize,
+    pub(super) idx: usize,
+    pub(super) stdin: CommandStdin,
+    pub(super) expose_stdin: bool,
+    pub(super) out: Option<StreamHandle>,
+    pub(super) err: Option<StreamHandle>,
+    pub(super) out_pipe: Option<Arc<PipeInner>>,
+    pub(super) stdin_pipe: Option<Arc<PipeInner>>,
+    pub(super) tty: Option<TtyRequest>,
+    pub(super) line: usize,
+    pub(super) col: usize,
+}
+
 /// Execute a single step with an explicit generation and index.
 /// Used by `with_io` to preserve the parent step's index for assertion window keys.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
-    state: &mut ExecState<P>,
-    process: &mut P,
-    cmd: &StepKind,
-    generation: usize,
-    idx: usize,
-    stdin: CommandStdin,
-    expose_stdin: bool,
-    out: Option<StreamHandle>,
-    err: Option<StreamHandle>,
-    out_pipe: Option<Arc<PipeInner>>,
-    stdin_pipe: Option<Arc<PipeInner>>,
-    tty: Option<TtyRequest>,
+    args: SingleStepArgs<'_, P>,
 ) -> DiagnosticResult<Flow> {
+    let SingleStepArgs {
+        state,
+        process,
+        cmd,
+        generation,
+        idx,
+        stdin,
+        expose_stdin,
+        out,
+        err,
+        out_pipe,
+        stdin_pipe,
+        tty,
+        line,
+        col,
+    } = args;
     let mut cx = StepCtx {
         state,
         process,
@@ -835,34 +898,12 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
         stdin_pipe,
         tty,
     };
-    // Compound steps (loops, functions, scoped wrappers) participate in
-    // Flow and dispatch through the Flow path; every other variant runs
-    // the leaf pipeline below and yields Done. `Bind` captures run
-    // through the flow path; every other `Bind` rhs runs leaf.
-    match cmd {
-        StepKind::FuncDef { .. }
-        | StepKind::Call { .. }
-        | StepKind::Return { .. }
-        | StepKind::ImportFile { .. }
-        | StepKind::ImportFuncs { .. }
-        | StepKind::While { .. }
-        | StepKind::Break
-        | StepKind::Continue
-        | StepKind::For { .. }
-        | StepKind::If { .. }
-        | StepKind::Switch { .. }
-        | StepKind::Timeout { .. }
-        | StepKind::Fail { .. }
-        | StepKind::Isolated { .. }
-        | StepKind::WithIo { .. }
-        | StepKind::Bind {
-            rhs: oxdock_parser::BindRhs::Capture(_),
-            ..
-        } => {
-            return dispatch_flow_step(cmd, &mut cx, generation, idx);
-        }
-        _ => {}
-    }
+    // Compound steps (loops, functions, imports, scoped wrappers)
+    // participate in Flow and dispatch through the Flow path; every
+    // other variant runs a leaf arm below and yields Done. `Bind`
+    // captures run through the flow path; every other `Bind` rhs
+    // runs leaf. The compound arm lives once in `compound_step_pat!`,
+    // so this `match` stays wildcard-free with zero `unreachable!`.
     match cmd {
         StepKind::Run(arg) => {
             let cmd = super::args::resolve_arg(arg, &mut cx)?;
@@ -1089,7 +1130,7 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
             decl_type,
             is_const,
             rhs: oxdock_parser::BindRhs::Expr(expr),
-        } => handlers::assign(&mut cx, var, decl_type.clone(), expr, *is_const),
+        } => handlers::assign(&mut cx, var, decl_type.clone(), expr, *is_const, line, col),
         StepKind::Bind {
             var,
             decl_type,
@@ -1114,26 +1155,11 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
             // resolved at first coercion. Nothing to execute.
             Ok(())
         }
-        StepKind::FuncDef { .. }
-        | StepKind::Call { .. }
-        | StepKind::Return { .. }
-        | StepKind::ImportFile { .. }
-        | StepKind::ImportFuncs { .. }
-        | StepKind::While { .. }
-        | StepKind::Break
-        | StepKind::Continue
-        | StepKind::For { .. }
-        | StepKind::If { .. }
-        | StepKind::Switch { .. }
-        | StepKind::Timeout { .. }
-        | StepKind::Fail { .. }
-        | StepKind::Isolated { .. }
-        | StepKind::WithIo { .. }
-        | StepKind::Bind {
-            rhs: oxdock_parser::BindRhs::Capture(_),
-            ..
-        } => {
-            unreachable!("compound steps dispatch before this match")
+        // Single compound dispatch owner: every flow shape runs the
+        // Flow path straight from its arm, so there is no pre-match
+        // gate and zero `unreachable!()` branches.
+        compound_step_pat!() => {
+            return dispatch_flow_step(cmd, &mut cx, generation, idx, line, col);
         }
     }?;
     Ok(Flow::Done)
@@ -1228,70 +1254,35 @@ fn execute_steps_inner<P: ProcessManager>(args: InnerArgs<'_, P>) -> DiagnosticR
             if !should_run {
                 Ok(Flow::Done)
             } else {
-                // Single dispatch table: compound steps run the Flow path;
-                // every other variant runs the shared leaf pipeline in
-                // `execute_single_step_with_generation`, so the two loops
-                // can never drift.
-                let flow_result: DiagnosticResult<Flow> = match &step.kind {
-                    StepKind::FuncDef { .. }
-                    | StepKind::Call { .. }
-                    | StepKind::Return { .. }
-                    | StepKind::ImportFile { .. }
-                    | StepKind::ImportFuncs { .. }
-                    | StepKind::While { .. }
-                    | StepKind::Break
-                    | StepKind::Continue
-                    | StepKind::For { .. }
-                    | StepKind::If { .. }
-                    | StepKind::Switch { .. }
-                    | StepKind::Timeout { .. }
-                    | StepKind::Fail { .. }
-                    | StepKind::Isolated { .. }
-                    | StepKind::WithIo { .. }
-                    | StepKind::Bind {
-                        rhs: oxdock_parser::BindRhs::Capture(_),
-                        ..
-                    } => {
-                        let mut cx = StepCtx {
-                            state,
-                            process,
-                            stdin: stdin.clone(),
-                            expose_stdin,
-                            out: out.clone(),
-                            err: err.clone(),
-                            out_pipe: out_pipe.clone(),
-                            stdin_pipe: stdin_pipe.clone(),
-                            tty: None,
-                        };
-                        dispatch_flow_step(&step.kind, &mut cx, generation, idx)
-                    }
-                    _ => {
-                        let flow = execute_single_step_with_generation(
-                            state,
-                            process,
-                            &step.kind,
-                            generation,
-                            idx,
-                            stdin.clone(),
-                            expose_stdin,
-                            out.clone(),
-                            err.clone(),
-                            out_pipe.clone(),
-                            stdin_pipe.clone(),
-                            None,
-                        )?;
-                        if matches!(
-                            &step.kind,
-                            StepKind::Env { .. }
-                                | StepKind::InheritEnv { .. }
-                                | StepKind::IsolatedInheritEnv { .. }
-                        ) {
-                            sync_iteration_assert_needles(state, steps, generation)?;
-                        }
-                        Ok(flow)
-                    }
-                };
-                flow_result
+                // Every step runs the shared single-step pipeline in
+                // `execute_single_step_with_generation`, whose trailing
+                // `compound_step_pat!` arm runs the Flow path, so the two
+                // loops can never drift.
+                let flow = execute_single_step_with_generation(SingleStepArgs {
+                    state,
+                    process,
+                    cmd: &step.kind,
+                    generation,
+                    idx,
+                    stdin: stdin.clone(),
+                    expose_stdin,
+                    out: out.clone(),
+                    err: err.clone(),
+                    out_pipe: out_pipe.clone(),
+                    stdin_pipe: stdin_pipe.clone(),
+                    tty: None,
+                    line: step.line,
+                    col: step.col,
+                })?;
+                if matches!(
+                    &step.kind,
+                    StepKind::Env { .. }
+                        | StepKind::InheritEnv { .. }
+                        | StepKind::IsolatedInheritEnv { .. }
+                ) {
+                    sync_iteration_assert_needles(state, steps, generation)?;
+                }
+                Ok(flow)
             }
         })()
         .map_err(|err| step_error(steps, step, idx, err));
@@ -1638,7 +1629,20 @@ fn dispatch_flow_step<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     generation: usize,
     idx: usize,
+    line: usize,
+    col: usize,
 ) -> DiagnosticResult<Flow> {
+    // Single import-dispatch owner (`handlers::run_import`, shared
+    // with the pipeline table via `dispatch_import` and the pre-pass):
+    // the `ImportFile` / `ImportFuncs` match lives once in parser-owned
+    // `StepKind::as_import`, so the flow table never restates the
+    // discriminant. Any import shape runs here; everything else falls
+    // through to the compound match. The gated payload passes straight
+    // to `run_import`, so `as_import()` evaluates once per import.
+    if let Some(import) = cmd.as_import() {
+        handlers::run_import(import, cx)?;
+        return Ok(Flow::Done);
+    }
     match cmd {
         StepKind::FuncDef {
             name,
@@ -1648,7 +1652,18 @@ fn dispatch_flow_step<P: ProcessManager>(
             body,
             ..
         } => {
-            handlers::define_func(cx, name, params, return_type, *is_async, body)?;
+            handlers::define_func(
+                cx,
+                handlers::DefineFunc {
+                    name,
+                    params,
+                    return_type,
+                    is_async: *is_async,
+                    body,
+                    line,
+                    col,
+                },
+            )?;
             Ok(Flow::Done)
         }
         StepKind::Call { name, args } => {
@@ -1656,19 +1671,6 @@ fn dispatch_flow_step<P: ProcessManager>(
             Ok(Flow::Done)
         }
         StepKind::Return { expr, .. } => handlers::handle_return(cx, idx, expr),
-        StepKind::ImportFile { path, alias } => {
-            let _ = super::import::import_file(cx, path, alias)?;
-            Ok(Flow::Done)
-        }
-        StepKind::ImportFuncs {
-            path,
-            alias,
-            func_names,
-            type_names,
-        } => {
-            super::import::import_funcs(cx, path, alias.as_deref(), func_names, type_names)?;
-            Ok(Flow::Done)
-        }
         StepKind::While { cond, body } => handlers::while_loop(cx, cond, body),
         StepKind::Break => Ok(Flow::Break { idx }),
         StepKind::Continue => Ok(Flow::Continue { idx }),
@@ -1749,7 +1751,7 @@ mod thread_handle_tests {
         });
         let mut handle = bare_handle(Some(join));
         let diag = handle.wait().expect_err("panic must surface");
-        assert_eq!(diag.key(), "dsl.eval.async_thread_panicked");
+        assert_eq!(diag.key(), step_diag::KEY_EVAL_ASYNC_THREAD_PANICKED);
         assert!(diag.message().contains("boom-payload"));
     }
 
@@ -1761,7 +1763,7 @@ mod thread_handle_tests {
         });
         let mut handle = bare_handle(Some(join));
         let diag = handle.wait().expect_err("wrapped failure must surface");
-        assert_eq!(diag.key(), "dsl.eval.async_cancelled");
+        assert_eq!(diag.key(), step_diag::KEY_EVAL_ASYNC_CANCELLED);
         assert_eq!(
             diag.contexts(),
             &["step 1".to_string(), "step 2".to_string()],
@@ -1777,7 +1779,7 @@ mod thread_handle_tests {
         handle.thread_exit_code = Some(7);
         let diag = handle.reemit_error();
         assert_eq!(exit_code_of_diag(&diag), Some(7));
-        assert_eq!(diag.key(), "dsl.eval.async_cancelled");
+        assert_eq!(diag.key(), step_diag::KEY_EVAL_ASYNC_CANCELLED);
     }
 
     #[test]
@@ -1796,7 +1798,7 @@ mod thread_handle_tests {
         let diag = handle.reemit_error();
         let err = anyhow::Error::new(diag.clone());
         assert_eq!(exit_code_of_diag(&diag), Some(7));
-        assert_eq!(diag.key(), "dsl.eval.async_cancelled");
+        assert_eq!(diag.key(), step_diag::KEY_EVAL_ASYNC_CANCELLED);
         let io = err
             .chain()
             .find_map(|cause| cause.downcast_ref::<std::io::Error>())
@@ -1819,8 +1821,11 @@ mod thread_handle_tests {
         let mut handle = bare_handle(Some(join));
         let diag = handle.wait().expect_err("exit request must surface");
         assert_eq!(exit_code_of_diag(&diag), Some(7));
-        assert_eq!(diag.key(), "dsl.eval.exit_requested");
-        assert_eq!(diag.fields().get("code"), Some(&"7".to_string()));
+        assert_eq!(diag.key(), step_diag::KEY_EVAL_EXIT_REQUESTED);
+        assert_eq!(
+            diag.fields().get(step_diag::FIELD_CODE),
+            Some(&"7".to_string())
+        );
         assert_eq!(format!("{diag:#}"), "step 2: EXIT requested with code 7");
     }
 
@@ -1832,8 +1837,11 @@ mod thread_handle_tests {
         handle.thread_exit_code = Some(7);
         let diag = handle.reemit_error();
         assert_eq!(exit_code_of_diag(&diag), Some(7));
-        assert_eq!(diag.key(), "dsl.eval.exit_requested");
-        assert_eq!(diag.fields().get("code"), Some(&"7".to_string()));
+        assert_eq!(diag.key(), step_diag::KEY_EVAL_EXIT_REQUESTED);
+        assert_eq!(
+            diag.fields().get(step_diag::FIELD_CODE),
+            Some(&"7".to_string())
+        );
     }
 }
 
@@ -1925,5 +1933,64 @@ mod step_error_tests {
             format!("{err:#}").starts_with("step 1, line 7: "),
             "prefix names the line with no column: {err:#}"
         );
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::step_routes_to_flow;
+    use oxdock_parser::StepKind;
+
+    /// Both import shapes route to Flow through the single
+    /// `compound_step_pat!()` owner. Dropping the macro's import pair
+    /// fails compilation (`E0004`) at
+    /// `execute_single_step_with_generation`.
+    #[test]
+    fn both_import_shapes_route_to_flow() {
+        let full = StepKind::ImportFile {
+            path: "mod.ox".to_string(),
+            alias: "m".to_string(),
+        };
+        assert!(step_routes_to_flow(&full), "full import routes to Flow");
+        let harvest = StepKind::ImportFuncs {
+            path: "mod.ox".to_string(),
+            alias: None,
+            func_names: vec!["f".to_string()],
+            type_names: vec![],
+        };
+        assert!(
+            step_routes_to_flow(&harvest),
+            "harvest import routes to Flow"
+        );
+    }
+
+    #[test]
+    fn leaf_and_compound_sanity() {
+        use oxdock_parser::BindRhs;
+        use oxdock_parser::Expr;
+        let ctrl = StepKind::Break;
+        // Break is compound (loop control), so it routes to Flow.
+        assert!(step_routes_to_flow(&ctrl));
+        let leaf = StepKind::TypeAlias {
+            name: "T".to_string(),
+            target: "TEXT".to_string(),
+        };
+        assert!(!step_routes_to_flow(&leaf), "leaf TYPE stays leaf");
+        // `Bind` splits on payload: `Capture` runs the Flow path,
+        // every other rhs runs leaf.
+        let capture = StepKind::Bind {
+            var: "x".to_string(),
+            decl_type: "TEXT".to_string(),
+            is_const: false,
+            rhs: BindRhs::Capture(Box::new(StepKind::Break)),
+        };
+        assert!(step_routes_to_flow(&capture), "bind capture routes to Flow");
+        let expr = StepKind::Bind {
+            var: "x".to_string(),
+            decl_type: "TEXT".to_string(),
+            is_const: false,
+            rhs: BindRhs::Expr(Expr::FreshPipe),
+        };
+        assert!(!step_routes_to_flow(&expr), "bind expr stays leaf");
     }
 }
