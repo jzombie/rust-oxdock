@@ -157,41 +157,54 @@ pub(super) fn resolve_top_level_with(
 /// defined check, with the exact historical messages, so all stages
 /// fail identically on the same input. A second copy of either scan
 /// anywhere else is piecemealing: route it here instead.
-pub(crate) fn gate_harvested_name(
-    kind: ExportKind,
-    steps: &[Step],
-    exports: &Exports,
-    name: &str,
-    path: &str,
-) -> DiagnosticResult<()> {
-    let (exported, kind, noun, defined) = match kind {
-        ExportKind::Func => (
-            &exports.funcs,
-            KEYWORD_FUNC,
-            "function",
-            steps.iter().any(|step| {
-                matches!(&step.kind, StepKind::FuncDef { name: def, .. } if def.as_str() == name)
-            }),
-        ),
-        ExportKind::Type => (
-            &exports.types,
-            KEYWORD_TYPE,
-            KEYWORD_TYPE,
-            steps.iter().any(|step| {
-                matches!(&step.kind, StepKind::TypeAlias { name: alias, .. } if alias.as_str() == name)
-            }),
-        ),
+/// Defined-ness rides the input: the runtime scans its raw steps
+/// through `harvest_defined_in_steps`, the static pass passes its
+/// precomputed lowered sets, so neither side restates the other.
+pub(crate) struct HarvestGateInput<'a> {
+    pub kind: ExportKind,
+    pub exports: &'a Exports,
+    pub name: &'a str,
+    pub path: &'a str,
+    pub defined: bool,
+}
+
+/// Raw-step defined check behind the runtime gate: top-level defs
+/// only (block-nested defs ride flat scope-marked siblings, dead
+/// leaves count), mirroring the lowered precompute exactly.
+pub(crate) fn harvest_defined_in_steps(kind: ExportKind, steps: &[Step], name: &str) -> bool {
+    match kind {
+        ExportKind::Func => steps.iter().any(|step| {
+            matches!(&step.kind, StepKind::FuncDef { name: def, .. } if def.as_str() == name)
+        }),
+        ExportKind::Type => steps.iter().any(|step| {
+            matches!(&step.kind, StepKind::TypeAlias { name: alias, .. } if alias.as_str() == name)
+        }),
         // `CONST` harvests do not exist: reads arrive as `ALIAS::NAME`
         // expressions through the forward chase, never as harvest
-        // requests. The arm exists so callers never restate the kind
-        // split; the export scan still applies if one ever arrives.
-        ExportKind::Const => (&exports.consts, KEYWORD_CONST, KEYWORD_CONST, true),
-    };
-    if !exported.iter().any(|e| e == name) {
-        return Err(import_diag::import_missing_export(path, kind, name));
+        // requests. The defined check stays vacuous so callers never
+        // restate the kind split; the export scan still applies if
+        // one ever arrives.
+        ExportKind::Const => true,
     }
-    if !defined {
-        return Err(import_diag::import_unknown_member(path, noun, name));
+}
+
+/// Run the harvest gate: export membership first, then the
+/// caller-supplied defined flag, with the historical messages.
+pub(crate) fn gate_harvested_name(input: &HarvestGateInput<'_>) -> DiagnosticResult<()> {
+    let (exported, kind, noun) = match input.kind {
+        ExportKind::Func => (&input.exports.funcs, KEYWORD_FUNC, "function"),
+        ExportKind::Type => (&input.exports.types, KEYWORD_TYPE, KEYWORD_TYPE),
+        ExportKind::Const => (&input.exports.consts, KEYWORD_CONST, KEYWORD_CONST),
+    };
+    if !exported.iter().any(|e| e == input.name) {
+        return Err(import_diag::import_missing_export(
+            input.path, kind, input.name,
+        ));
+    }
+    if !input.defined && !matches!(input.kind, ExportKind::Const) {
+        return Err(import_diag::import_unknown_member(
+            input.path, noun, input.name,
+        ));
     }
     Ok(())
 }
@@ -356,7 +369,13 @@ pub(crate) fn import_funcs<P: ProcessManager>(
             // Harvest validity lives in `gate_harvested_name` (single
             // owner): unexported means private, undefined means no such
             // function. Both fail here, before anything registers.
-            gate_harvested_name(ExportKind::Func, steps.as_ref(), &exports, name, path)?;
+            gate_harvested_name(&HarvestGateInput {
+                kind: ExportKind::Func,
+                exports: &exports,
+                name,
+                path,
+                defined: harvest_defined_in_steps(ExportKind::Func, steps.as_ref(), name),
+            })?;
             // Share the defining file's `top_funcs` body (allocated once
             // at load): harvesting clones the `Arc`, never the steps,
             // and borrows the spellings (no params/return clone per
@@ -446,7 +465,13 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                 // Same single owner as funcs above: gate first. The
                 // alias fetch below cannot miss (gated), but keeps loud
                 // failure instead of restating the scan.
-                gate_harvested_name(ExportKind::Type, steps.as_ref(), &exports, name, path)?;
+                gate_harvested_name(&HarvestGateInput {
+                    kind: ExportKind::Type,
+                    exports: &exports,
+                    name,
+                    path,
+                    defined: harvest_defined_in_steps(ExportKind::Type, steps.as_ref(), name),
+                })?;
                 if !aliases.contains_key(name) {
                     return Err(import_diag::import_unknown_type(path, name, None));
                 }
@@ -763,13 +788,13 @@ fn record_own_harvest_import<P: ProcessManager>(
         // Same single owner as `import_funcs`: gate first, persist
         // after. The fetch below cannot miss (gated), but keeps loud
         // failure instead of restating the scan.
-        gate_harvested_name(
-            ExportKind::Type,
-            harvested.steps.as_ref(),
-            &harvested.exports,
+        gate_harvested_name(&HarvestGateInput {
+            kind: ExportKind::Type,
+            exports: &harvested.exports,
             name,
-            harvest_path,
-        )?;
+            path: harvest_path,
+            defined: harvest_defined_in_steps(ExportKind::Type, harvested.steps.as_ref(), name),
+        })?;
         if !file_aliases.contains_key(name) {
             return Err(import_diag::import_unknown_type(harvest_path, name, None));
         }

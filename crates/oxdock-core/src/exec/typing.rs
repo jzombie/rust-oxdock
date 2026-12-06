@@ -1131,45 +1131,64 @@ pub fn collect_spelled_type_aliases(
     check_spelled_aliases(type_alias_spellings(steps), &func_names, type_env)
 }
 
+/// One unit's harvest-gate inputs over pre-folded blocks: the
+/// validated spelled alias table plus every guard-blind top-level
+/// `FUNC` name. One walk serves both projections, so the alias
+/// table and the func gate can never disagree on coverage.
+#[derive(Debug, Clone)]
+pub struct LoweredUnitDefined {
+    pub aliases: HashMap<String, SpelledTypeAlias>,
+    pub funcs: HashSet<String>,
+}
+
 /// Lowered twin of `collect_spelled_type_aliases`: same table from
-/// pre-folded blocks. `Block` bodies recurse guard-blind (raw steps
-/// hold them as flat scope-marked siblings, so the flat scan sees
-/// them); structured interiors stay excluded (the flat scan never
-/// descends into `step.kind`). Dead leaves count exactly like the
-/// raw walk, so dead-guarded duplicates still fail closed.
-pub fn collect_spelled_type_aliases_lowered(
+/// pre-folded blocks, plus the func-name projection the static
+/// harvest gates consume instead of re-walking raw steps.
+/// `Block` bodies recurse guard-blind (raw steps hold them as flat
+/// scope-marked siblings, so the flat scan sees them); structured
+/// interiors stay excluded (the flat scan never descends into
+/// `step.kind`). Dead leaves count exactly like the raw walk, so
+/// dead-guarded duplicates still fail closed and dead-guarded defs
+/// still satisfy harvest gates.
+pub fn collect_unit_defined_lowered(
     lowered: &[LoweredStep],
     type_env: &TypeSnapshot,
-) -> DiagnosticResult<HashMap<String, SpelledTypeAlias>> {
-    fn walk<'a>(
-        nodes: &'a [LoweredStep],
-        spellings: &mut Vec<TypeAliasSpelling<'a>>,
-        func_names: &mut HashSet<String>,
-    ) {
-        for node in nodes {
-            match node {
-                LoweredStep::Leaf(step) => match &step.kind {
-                    StepKind::FuncDef { name, .. } => {
-                        func_names.insert(name.clone());
-                    }
-                    StepKind::TypeAlias { name, target } => {
-                        spellings.push(TypeAliasSpelling {
-                            name: name.as_str(),
-                            target: target.as_str(),
-                            line: step.line,
-                            col: step.col,
-                        });
-                    }
-                    _ => {}
-                },
-                LoweredStep::Block { body, .. } => walk(body, spellings, func_names),
-            }
-        }
-    }
+) -> DiagnosticResult<LoweredUnitDefined> {
     let mut spellings = Vec::new();
     let mut func_names = HashSet::new();
-    walk(lowered, &mut spellings, &mut func_names);
-    check_spelled_aliases(spellings, &func_names, type_env)
+    walk_defined_lowered(lowered, &mut spellings, &mut func_names);
+    Ok(LoweredUnitDefined {
+        aliases: check_spelled_aliases(spellings, &func_names, type_env)?,
+        funcs: func_names,
+    })
+}
+
+/// Shared lowered enumeration for the alias table and the func
+/// gate: top-level leaves plus guard-blind `Block` bodies.
+fn walk_defined_lowered<'a>(
+    nodes: &'a [LoweredStep],
+    spellings: &mut Vec<TypeAliasSpelling<'a>>,
+    func_names: &mut HashSet<String>,
+) {
+    for node in nodes {
+        match node {
+            LoweredStep::Leaf(step) => match &step.kind {
+                StepKind::FuncDef { name, .. } => {
+                    func_names.insert(name.clone());
+                }
+                StepKind::TypeAlias { name, target } => {
+                    spellings.push(TypeAliasSpelling {
+                        name: name.as_str(),
+                        target: target.as_str(),
+                        line: step.line,
+                        col: step.col,
+                    });
+                }
+                _ => {}
+            },
+            LoweredStep::Block { body, .. } => walk_defined_lowered(body, spellings, func_names),
+        }
+    }
 }
 
 /// Shared alias-table validation for the raw and lowered

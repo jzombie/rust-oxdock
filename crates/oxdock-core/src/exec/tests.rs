@@ -12902,7 +12902,7 @@ fn lowered_alias_collect_reports_dead_guarded_duplicate() {
         })),
     ];
     let snapshot = super::state::TypeSnapshot::new();
-    let err = super::typing::collect_spelled_type_aliases_lowered(&lowered, &snapshot)
+    let err = super::typing::collect_unit_defined_lowered(&lowered, &snapshot)
         .expect_err("dead-guarded duplicate alias must fail closed");
     assert_eq!(err.key(), diagnostics::KEY_DSL_ALIAS_ALREADY_DEFINED);
 }
@@ -12945,11 +12945,14 @@ fn lowered_alias_collect_sees_block_nested_spelling() {
         },
     ];
     let snapshot = super::state::TypeSnapshot::new();
-    let map = super::typing::collect_spelled_type_aliases_lowered(&lowered, &snapshot)
+    let defined = super::typing::collect_unit_defined_lowered(&lowered, &snapshot)
         .expect("block-nested spelling must collect");
-    assert!(map.contains_key("A"), "top-level spelling must collect");
     assert!(
-        map.contains_key("B"),
+        defined.aliases.contains_key("A"),
+        "top-level spelling must collect"
+    );
+    assert!(
+        defined.aliases.contains_key("B"),
         "block-nested spelling must collect like the flat scan"
     );
 }
@@ -12982,6 +12985,96 @@ fn file_alias_resolves_in_defining_unit_through_lowered_precompute() {
     state.push_var_scope();
     super::validate_closure_for_run(&mut state, &steps)
         .expect("file alias must resolve in its defining unit");
+}
+
+#[test]
+fn lowered_func_gate_counts_dead_guarded_harvest() {
+    // Dead-guard gate parity pin: a dead-guarded exported `FUNC`
+    // still satisfies the harvest gate (raw steps hold guarded
+    // leaves flat, so the runtime raw scan counts it too), while
+    // the live-leaves walk skips registration. Uncalled, its broken
+    // body never infers. Dropping dead leaves from the precomputed
+    // func set fails the gate with
+    // `KEY_DSL_IMPORT_UNKNOWN_MEMBER`.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxdock",
+        indoc! {r#"
+            [os:macos, os:windows] FUNC GHOST(): STRING { RETURN $missing }
+            EXPORT [GHOST]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [FUNC GHOST FROM "lib.oxdock"]
+    "#});
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    super::validate_closure_for_run(&mut state, &steps)
+        .expect("dead-guarded exported harvest must pass the gate");
+}
+
+#[test]
+fn lowered_func_gate_sees_block_nested_def() {
+    // Synthetic block pin (the parser rejects exports of
+    // block-nested `FUNC`s, so no source form reaches this walk): a
+    // `FUNC` inside a `Block` body counts because raw steps hold
+    // block siblings flat under scope markers. Skipping `Block`
+    // bodies drops `NESTED` and a harvest gate would fail closed.
+    let lowered = vec![super::closure::LoweredStep::Block {
+        guard: None,
+        body: vec![super::closure::LoweredStep::Leaf(Box::new(
+            oxdock_parser::Step {
+                guard: None,
+                kind: StepKind::FuncDef {
+                    name: "NESTED".to_string(),
+                    params: Vec::new(),
+                    return_type: "STRING".to_string(),
+                    is_async: false,
+                    body: Vec::new(),
+                    docs: None,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 2,
+                col: 1,
+            },
+        ))],
+        line: 2,
+        col: 1,
+    }];
+    let snapshot = super::state::TypeSnapshot::new();
+    let defined = super::typing::collect_unit_defined_lowered(&lowered, &snapshot)
+        .expect("block-nested func must collect");
+    assert!(
+        defined.funcs.contains("NESTED"),
+        "block-nested func must count like the flat scan"
+    );
+}
+
+#[test]
+fn lowered_func_gate_reports_missing_export_first() {
+    // Gate-order pin through the struct input: a harvested name
+    // neither defined nor exported reports the export fault on the
+    // static path, exactly like runtime. Checking defined first
+    // would report `KEY_DSL_IMPORT_UNKNOWN_MEMBER` instead.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxdock",
+        indoc! {r#"
+            FUNC FOO(): STRING { RETURN "hi" }
+            EXPORT [FOO]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [FUNC NOPE FROM "lib.oxdock"]
+    "#});
+    let mut state = create_exec_state(fs);
+    state.push_var_scope();
+    let err = super::validate_closure_for_run(&mut state, &steps)
+        .expect_err("unexported harvest must fail closed");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_IMPORT_MISSING_EXPORT);
 }
 
 #[test]

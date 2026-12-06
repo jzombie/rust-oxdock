@@ -940,22 +940,25 @@ fn merge_file_harvest(
     };
     for name in type_names {
         // Harvest validity lives in `super::import::gate_harvested_name`
-        // (single owner, shared with the runtime): gate only here.
+        // (single owner, shared with the runtime): export gate first,
+        // then the defined check, so static and runtime fail
+        // identically. Defined-ness reads the precomputed lowered set
+        // (same guard-blind coverage as the runtime raw scan).
         // Persistence belongs to execution (`insert_imported_type_*`)
         // and the unit-table build (`build_unit_tables` collision
         // check), so validation never pre-populates runtime harvest
         // state that would leak unexecuted or function-local names
         // into `TYPES()` or sibling scopes.
-        super::import::gate_harvested_name(
-            ExportKind::Type,
-            &file.steps,
-            &file.exports,
+        super::import::gate_harvested_name(&super::import::HarvestGateInput {
+            kind: ExportKind::Type,
+            exports: &file.exports,
             name,
             path,
-        )?;
-        if !aliases.contains_key(name) {
-            return Err(check_diag::import_unknown_type(path, name, None));
-        }
+            defined: aliases.contains_key(name),
+        })?;
+        // No second presence check: the gate already failed closed
+        // above on the same predicate, so reaching here proves the
+        // alias present.
     }
     Ok(())
 }
@@ -1059,32 +1062,32 @@ pub fn validate_script_closure<P: ProcessManager>(
     conservative: &HashMap<super::closure::UnitId, Vec<super::closure::ConservativeSite>>,
     exec: &mut ExecState<P>,
 ) -> DiagnosticResult<ClosureTargets> {
-    // Single-pass per-unit alias harvest: every unit's spelled
+    // Single-pass per-unit defined harvest: every unit's spelled
     // aliases collected once from its pre-folded blocks (entry under
-    // `UnitId::ENTRY`, files under their index units), serving the
-    // export check, harvest gating, and every scope below. Block
-    // bodies count guard-blind (raw steps hold them as flat
-    // scope-marked siblings); structured interiors stay excluded.
+    // `UnitId::ENTRY`, files under their index units), plus
+    // guard-blind func names for file units only (only file sites
+    // pass through `collect_site_lowered`), serving the export
+    // check, harvest gating, and every scope below. Block bodies
+    // count guard-blind (raw steps hold them as flat scope-marked
+    // siblings); structured interiors stay excluded.
     let mut raw_bare: HashMap<String, HashMap<String, super::typing::SpelledTypeAlias>> =
         HashMap::new();
-    raw_bare.insert(
-        super::import::ENTRY_UNIT.to_string(),
-        super::typing::collect_spelled_type_aliases_lowered(
-            blocks
-                .get(&super::closure::UnitId::ENTRY)
-                .map_or(&[][..], Vec::as_slice),
-            &exec.type_env,
-        )?,
-    );
+    let mut func_defined: HashMap<String, HashSet<String>> = HashMap::new();
+    let entry_defined = super::typing::collect_unit_defined_lowered(
+        blocks
+            .get(&super::closure::UnitId::ENTRY)
+            .map_or(&[][..], Vec::as_slice),
+        &exec.type_env,
+    )?;
+    raw_bare.insert(super::import::ENTRY_UNIT.to_string(), entry_defined.aliases);
     for (idx, file) in files.iter().enumerate() {
         let unit = super::closure::UnitId((idx as u32).saturating_add(1));
-        raw_bare.insert(
-            file.key.clone(),
-            super::typing::collect_spelled_type_aliases_lowered(
-                blocks.get(&unit).map_or(&[][..], Vec::as_slice),
-                &exec.type_env,
-            )?,
-        );
+        let file_defined = super::typing::collect_unit_defined_lowered(
+            blocks.get(&unit).map_or(&[][..], Vec::as_slice),
+            &exec.type_env,
+        )?;
+        raw_bare.insert(file.key.clone(), file_defined.aliases);
+        func_defined.insert(file.key.clone(), file_defined.funcs);
     }
     for file in files {
         let local = raw_bare.get(&file.key);
@@ -1381,11 +1384,22 @@ pub fn validate_script_closure<P: ProcessManager>(
                     harvest_bindings: harvest_bindings.get(&file.key),
                 })?;
                 checker.module_lets.insert(file.key.clone(), file_lets);
+                // Site-invariant gate inputs resolve once per file:
+                // neither the defined sets nor the defs slice moves
+                // across sites.
+                let Some(gate_funcs) = func_defined.get(&file.key) else {
+                    return Err(check_diag::import_not_in_closure(&file.path));
+                };
+                let gates = SiteGateSets {
+                    funcs: gate_funcs,
+                    aliases: defs,
+                };
                 for site in &file.sites {
                     checker.collect_site_lowered(
                         site,
                         file,
                         blocks.get(&unit).map_or(&[][..], Vec::as_slice),
+                        &gates,
                     )?;
                 }
                 checker
@@ -3379,6 +3393,16 @@ impl Env {
     }
 }
 
+/// Per-file precomputed harvest-gate inputs: guard-blind defined
+/// func and alias names, borrowed per site so the static gates never
+/// re-walk raw steps or lowered blocks. `aliases` borrows the
+/// `unit_defs` projection (names only); `merge_file_harvest` reads
+/// the same precompute via the map directly.
+struct SiteGateSets<'a> {
+    funcs: &'a HashSet<String>,
+    aliases: &'a [(String, String)],
+}
+
 impl<'a, P: ProcessManager> Checker<'a, P> {
     fn new(exec: &'a ExecState<P>) -> Self {
         let mut hosts = HashMap::new();
@@ -4414,16 +4438,18 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// Collect one import site over pre-folded blocks (#115): every
     /// wanted *exported* live leaf registers under the site namespace.
     /// Block-nested defs surface as leaves through the lowered walk.
-    /// Defined-gate stays on raw steps (single owner with runtime).
-    /// Dead blocks and leaves skip like collection.
+    /// Defined-ness rides the precomputed `gates` (same guard-blind
+    /// coverage as the runtime raw scan); messages stay on the
+    /// shared runtime-owned gate. Dead blocks and leaves skip like
+    /// collection.
     fn collect_site_lowered(
         &mut self,
         site: &ClosureSite,
         file: &super::import::ClosureFile,
         lowered: &[super::closure::LoweredStep],
+        gates: &SiteGateSets<'_>,
     ) -> DiagnosticResult<()> {
         let module = file.key.as_str();
-        let steps = file.steps.as_ref();
         let alias = site.alias.as_deref();
         let func_names = site.func_names.as_deref();
         let type_names = site.type_names.as_deref();
@@ -4436,24 +4462,24 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             // identically. This also fixes the old order here
             // (defined-first) to match every other site.
             for name in names {
-                super::import::gate_harvested_name(
-                    ExportKind::Func,
-                    steps,
-                    &file.exports,
+                super::import::gate_harvested_name(&super::import::HarvestGateInput {
+                    kind: ExportKind::Func,
+                    exports: &file.exports,
                     name,
-                    file_path,
-                )?;
+                    path: file_path,
+                    defined: gates.funcs.contains(name),
+                })?;
             }
         }
         if let Some(type_names) = type_names {
             for name in type_names {
-                super::import::gate_harvested_name(
-                    ExportKind::Type,
-                    steps,
-                    &file.exports,
+                super::import::gate_harvested_name(&super::import::HarvestGateInput {
+                    kind: ExportKind::Type,
+                    exports: &file.exports,
                     name,
-                    file_path,
-                )?;
+                    path: file_path,
+                    defined: gates.aliases.iter().any(|(alias, _)| alias == name),
+                })?;
             }
         }
         let func_exported: std::collections::HashSet<&str> =
