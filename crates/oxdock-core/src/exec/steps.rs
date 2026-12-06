@@ -1647,6 +1647,17 @@ fn dispatch_flow_step<P: ProcessManager>(
     line: usize,
     col: usize,
 ) -> DiagnosticResult<Flow> {
+    // Single import-dispatch owner (`handlers::run_import`, shared
+    // with the pipeline table via `dispatch_import` and the pre-pass):
+    // the `ImportFile` / `ImportFuncs` match lives once in parser-owned
+    // `StepKind::as_import`, so the flow table never restates the
+    // discriminant. Any import shape runs here; everything else falls
+    // through to the compound match. The gated payload passes straight
+    // to `run_import`, so `as_import()` evaluates once per import.
+    if let Some(import) = cmd.as_import() {
+        handlers::run_import(import, cx)?;
+        return Ok(Flow::Done);
+    }
     match cmd {
         StepKind::FuncDef {
             name,
@@ -1675,10 +1686,6 @@ fn dispatch_flow_step<P: ProcessManager>(
             Ok(Flow::Done)
         }
         StepKind::Return { expr, .. } => handlers::handle_return(cx, idx, expr),
-        StepKind::ImportFile { .. } | StepKind::ImportFuncs { .. } => {
-            handlers::dispatch_import(cmd, cx)?;
-            Ok(Flow::Done)
-        }
         StepKind::While { cond, body } => handlers::while_loop(cx, cond, body),
         StepKind::Break => Ok(Flow::Break { idx }),
         StepKind::Continue => Ok(Flow::Continue { idx }),

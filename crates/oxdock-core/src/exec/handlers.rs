@@ -4835,6 +4835,17 @@ pub(crate) fn dispatch_import<P: ProcessManager>(
     let Some(import) = step.as_import() else {
         return Ok(());
     };
+    run_import(import, cx)
+}
+
+/// Payload-accepting import runner: executes one borrowed `StepImport`
+/// with zero re-matching. `dispatch_import` adapts `&StepKind` for the
+/// pipeline table; `dispatch_flow_step` passes the payload straight
+/// from its gate, so `as_import()` evaluates once per import.
+pub(crate) fn run_import<P: ProcessManager>(
+    import: oxdock_parser::StepImport<'_>,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<()> {
     match import {
         oxdock_parser::StepImport::Full { path, alias } => {
             super::import::import_file(cx, path, alias).map(|_| ())
