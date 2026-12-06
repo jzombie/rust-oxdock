@@ -1675,12 +1675,8 @@ fn dispatch_flow_step<P: ProcessManager>(
             Ok(Flow::Done)
         }
         StepKind::Return { expr, .. } => handlers::handle_return(cx, idx, expr),
-        StepKind::ImportFile { .. } => {
-            handlers::dispatch_import_file(cmd, cx)?;
-            Ok(Flow::Done)
-        }
-        StepKind::ImportFuncs { .. } => {
-            handlers::dispatch_import_funcs(cmd, cx)?;
+        StepKind::ImportFile { .. } | StepKind::ImportFuncs { .. } => {
+            handlers::dispatch_import(cmd, cx)?;
             Ok(Flow::Done)
         }
         StepKind::While { cond, body } => handlers::while_loop(cx, cond, body),

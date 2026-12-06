@@ -18,8 +18,8 @@ use oxdock_parser::constants::{
     KEYWORD_READ, KEYWORD_READ_LINE, KEYWORD_RETURN, KEYWORD_WRITE,
 };
 use oxdock_parser::{
-    Arg, Command, Expr, IoBinding, IoStream, PipeTarget, Step, StepKind, TypeTag, Value,
-    WorkspaceTarget, render_structural, sigil_var, strip_sigil,
+    Arg, Command, Expr, IoBinding, IoStream, PipeTarget, Step, StepImportKind, StepKind, TypeTag,
+    Value, WorkspaceTarget, render_structural, sigil_var, strip_sigil,
 };
 use oxdock_process::{
     BackgroundHandle, CommandOptions, CommandResult, CommandStderr, CommandStdin, CommandStdout,
@@ -4828,6 +4828,28 @@ pub(crate) fn dispatch_import_funcs<P: ProcessManager>(
         unreachable!()
     };
     super::import::import_funcs(cx, path, alias.as_deref(), func_names, type_names)
+}
+
+/// Single import-dispatch owner: routes either `IMPORT` shape to
+/// its per-shape entry above, no-op for every other step. The
+/// shape rule lives once in parser-owned `StepKind::import_parts`
+/// (the same projection Slices 31-33 unified on); the `StepImportKind`
+/// match is exhaustive with no wildcard, so a future import shape
+/// fails compilation here instead of silently no-op-ing in the
+/// pre-pass. The flow executor (`steps.rs`) and the `import_funcs`
+/// nested pre-pass share it; the pipeline table keeps its
+/// per-variant entries.
+pub(crate) fn dispatch_import<P: ProcessManager>(
+    step: &StepKind,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<()> {
+    let Some(parts) = step.import_parts() else {
+        return Ok(());
+    };
+    match parts.kind {
+        StepImportKind::Full => dispatch_import_file(step, cx),
+        StepImportKind::Harvest => dispatch_import_funcs(step, cx),
+    }
 }
 
 pub(crate) fn dispatch_call<P: ProcessManager>(

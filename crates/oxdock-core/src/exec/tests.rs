@@ -9144,6 +9144,47 @@ fn expansion_full_walks_conditional_bodies_harvest_stays_top_level() {
 }
 
 #[test]
+fn harvest_through_nested_harvest_resolves_dependency() {
+    // The harvested file's own top-level harvest runs in the
+    // `import_funcs` pre-pass through `dispatch_import`: `M`
+    // resolves only when the nested `T` harvest executes first.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "top.oxdock",
+        indoc! {r#"
+                FUNC T(): STRING {
+                 RETURN "t"
+                }
+                EXPORT T
+            "#},
+    );
+    seed_lib(
+        &fs,
+        "mid.oxdock",
+        indoc! {r#"
+                IMPORT [T FROM "top.oxdock"]
+                FUNC M(): STRING {
+                 RETURN T()
+                }
+                EXPORT M
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [M FROM "mid.oxdock"]
+        LET $m: STRING = M()
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("nested harvest resolves the dependency");
+    assert_eq!(bindings.get("m").and_then(|v| v.as_str()), Some("t"));
+}
+
+#[test]
 fn file_import_from_cycle_fails_instead_of_recursing() {
     let fs = MockFs::new();
     seed_lib(

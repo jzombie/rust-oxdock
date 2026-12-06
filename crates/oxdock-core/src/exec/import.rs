@@ -346,27 +346,13 @@ pub(crate) fn import_funcs<P: ProcessManager>(
         for step in steps.iter() {
             depth = depth.saturating_add(step.scope_enter);
             if depth == 0 && pre_pass_live(cx, step) {
-                match &step.kind {
-                    StepKind::ImportFile { path, alias } => {
-                        if let Err(e) = import_file(cx, path, alias) {
-                            nested_cause = Some(e);
-                            break;
-                        }
-                    }
-                    StepKind::ImportFuncs {
-                        path,
-                        alias,
-                        func_names,
-                        type_names: nested_types,
-                    } => {
-                        if let Err(e) =
-                            import_funcs(cx, path, alias.as_deref(), func_names, nested_types)
-                        {
-                            nested_cause = Some(e);
-                            break;
-                        }
-                    }
-                    _ => {}
+                // Single dispatch owner (`dispatch_import`): the
+                // file-vs-harvest choice lives once in `handlers`,
+                // shared with the flow executor, so the pre-pass
+                // cannot drift from execution on what each shape runs.
+                if let Err(e) = super::handlers::dispatch_import(&step.kind, cx) {
+                    nested_cause = Some(e);
+                    break;
                 }
             }
             depth = depth.saturating_sub(step.scope_exit);
