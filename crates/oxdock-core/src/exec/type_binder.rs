@@ -152,12 +152,8 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
     if let Some((var, _, is_const)) = step_decl_binding(&step.kind) {
         declare(graph, current, var.to_string(), is_const);
     }
-    for child_body in super::import::child_bodies(&step.kind) {
-        if child_body.is_empty() {
-            continue;
-        }
+    for lowered_body in super::closure::lowered_children(&step.kind) {
         let child = push_scope(graph, graph.unit, Some(current), ScopeKind::Block);
-        let lowered_body = super::closure::lower_blocks(child_body);
         walk_lowered(graph, root, &lowered_body, child);
     }
 }
@@ -1580,13 +1576,9 @@ fn walk_program_leaf(
     if let Some((var, spelling, is_const)) = step_decl_binding(&step.kind) {
         // `ASYNC` / capture / inline-block bodies bind before the LHS
         // inserts, so an `ASYNC` body never sees its own handle.
-        for child_body in super::import::child_bodies(&step.kind) {
-            if child_body.is_empty() {
-                continue;
-            }
+        for lowered_body in super::closure::lowered_children(&step.kind) {
             let child = state.consume(current)?;
             state.push_paired(child, Vec::new());
-            let lowered_body = super::closure::lower_blocks(child_body);
             walk_program_lowered(&lowered_body, state, child)?;
             state.pop_paired();
         }
@@ -1617,13 +1609,9 @@ fn walk_program_leaf(
     if current != root {
         record_walk_import(step, state)?;
     }
-    for child_body in super::import::child_bodies(&step.kind) {
-        if child_body.is_empty() {
-            continue;
-        }
+    for lowered_body in super::closure::lowered_children(&step.kind) {
         let child = state.consume(current)?;
         state.push_paired(child, Vec::new());
-        let lowered_body = super::closure::lower_blocks(child_body);
         walk_program_lowered(&lowered_body, state, child)?;
         state.pop_paired();
     }
