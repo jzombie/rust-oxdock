@@ -441,6 +441,19 @@ union narrowing and missing-return detection across untaken arms.
    ops into `BoundBind` now would duplicate `static_check`
    expression inference in the binder or build a throwaway side
    table between the passes.
+   Slice 13 landed (uncommitted): capture-bind tag shares the bound
+   owner. New AssignCapture struct threads flow coordinates into
+   assign_capture; new bound_bind_tag_or_resolve helper owns the
+   verified-unit-top-bind-tag plus spelling-fallback rule once for
+   assign and all three assign_capture arms, so capture binds serve
+   bound tags exactly like expression binds. Pin:
+   capture_bind_serves_bound_tag_without_spelling (hand-seeded
+   retained bind plus unresolvable spelling through the flow path:
+   exact coordinates bind stdout, mismatched coordinates fail with
+   KEY_DSL_TYPING_UNKNOWN; verified to fail with the sink arm
+   reverted to resolve_tag and with line/col forced to 0/0). Full
+   workspace suite re-verified green (EXIT=0, zero failures, 2947
+   passed; oxdock-core lib 638 ok).
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 

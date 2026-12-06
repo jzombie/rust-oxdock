@@ -1717,7 +1717,19 @@ fn dispatch_flow_step<P: ProcessManager>(
             decl_type,
             is_const,
             rhs: oxdock_parser::BindRhs::Capture(cmd),
-        } => handlers::assign_capture(cx, generation, idx, var, decl_type.clone(), cmd, *is_const),
+        } => handlers::assign_capture(
+            cx,
+            handlers::AssignCapture {
+                generation,
+                idx,
+                var,
+                decl_type,
+                cmd,
+                is_const: *is_const,
+                line,
+                col,
+            },
+        ),
         _ => {
             unreachable!("dispatch_flow_step handles only compound steps")
         }

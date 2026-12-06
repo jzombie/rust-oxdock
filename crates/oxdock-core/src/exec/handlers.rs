@@ -3311,6 +3311,26 @@ pub(crate) fn while_loop<P: ProcessManager>(
     }
 }
 
+/// Bound unit-top `LET`/`CONST` tag or spelling fallback: exact
+/// `(line, col)` coordinates select the bound tag through the
+/// unit-top cache gate; misses fall back to spelling resolve and
+/// fail closed there. Single owner for the `assign` and
+/// `assign_capture` tag rule so the two can never disagree.
+fn bound_bind_tag_or_resolve<P: ProcessManager>(
+    state: &ExecState<P>,
+    clean_var: &str,
+    decl_type: &str,
+    line: usize,
+    col: usize,
+) -> DiagnosticResult<TypeTag> {
+    let unit = super::import::active_unit_key(state);
+    state
+        .closure
+        .verified_unit_top_bind_tag(&unit, &state.executed_import_sites, clean_var, line, col)
+        .cloned()
+        .map_or_else(|| state.resolve_tag(decl_type), Ok)
+}
+
 pub(crate) fn assign<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     var: &str,
@@ -3322,22 +3342,7 @@ pub(crate) fn assign<P: ProcessManager>(
 ) -> DiagnosticResult<()> {
     let value = super::args::evaluate_expr(expr, cx)?;
     let clean_var = strip_sigil(var).to_string();
-    // Exact `(line, col)` coordinates select the bound tag; the
-    // unit-top cache gate enforces unconditional executed imports.
-    // Misses fall back to spelling resolve and fail closed there.
-    let unit = super::import::active_unit_key(cx.state);
-    let tag = cx
-        .state
-        .closure
-        .verified_unit_top_bind_tag(
-            &unit,
-            &cx.state.executed_import_sites,
-            &clean_var,
-            line,
-            col,
-        )
-        .cloned()
-        .map_or_else(|| cx.state.resolve_tag(&decl_type), Ok)?;
+    let tag = bound_bind_tag_or_resolve(cx.state, &clean_var, &decl_type, line, col)?;
     cx.state.declare_binding(clean_var, tag, value, is_const)?;
     Ok(())
 }
@@ -3373,17 +3378,36 @@ pub(crate) fn set_var_value<P: ProcessManager>(
 /// payload (or `""` on fallthrough), coerced to the declared type.
 /// A `TIMEOUT`-wrapped single command captures exactly what the bare
 /// command captures, with the tightest deadline enforced around it.
+/// Capture-bind inputs bundled so the flow and pipeline call sites
+/// share one signature: coordinates ride alongside the declaration
+/// for the bound-tag lookup, never as positional extras.
+pub(crate) struct AssignCapture<'a> {
+    pub(crate) generation: usize,
+    pub(crate) idx: usize,
+    pub(crate) var: &'a str,
+    pub(crate) decl_type: &'a str,
+    pub(crate) cmd: &'a StepKind,
+    pub(crate) is_const: bool,
+    pub(crate) line: usize,
+    pub(crate) col: usize,
+}
+
 pub(crate) fn assign_capture<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
-    generation: usize,
-    idx: usize,
-    var: &str,
-    decl_type: String,
-    cmd: &StepKind,
-    is_const: bool,
+    args: AssignCapture<'_>,
 ) -> oxdock_diagnostics::DiagnosticResult<Flow> {
     use std::sync::Arc;
 
+    let AssignCapture {
+        generation,
+        idx,
+        var,
+        decl_type,
+        cmd,
+        is_const,
+        line,
+        col,
+    } = args;
     let kw = if is_const { KEYWORD_CONST } else { KEYWORD_LET };
     match peel_capture_command(cx, cmd)? {
         PeeledCapture::Import {
@@ -3429,7 +3453,7 @@ pub(crate) fn assign_capture<P: ProcessManager>(
             };
             let value = disarm_deadline(cx, guard, deadline, result)?;
             let clean_var = strip_sigil(var).to_string();
-            let tag = cx.state.resolve_tag(&decl_type)?;
+            let tag = bound_bind_tag_or_resolve(cx.state, &clean_var, decl_type, line, col)?;
             cx.state.declare_binding(clean_var, tag, value, is_const)?;
             return Ok(Flow::Done);
         }
@@ -3477,7 +3501,7 @@ pub(crate) fn assign_capture<P: ProcessManager>(
             };
             let value = disarm_deadline(cx, guard, deadline, result)?;
             let clean_var = strip_sigil(var).to_string();
-            let tag = cx.state.resolve_tag(&decl_type)?;
+            let tag = bound_bind_tag_or_resolve(cx.state, &clean_var, decl_type, line, col)?;
             cx.state.declare_binding(clean_var, tag, value, is_const)?;
             return Ok(Flow::Done);
         }
@@ -3524,7 +3548,7 @@ pub(crate) fn assign_capture<P: ProcessManager>(
         .drain_string_strict()
         .map_err(|err| diag::eval_capture_not_utf8(kw, var, err))?;
     let clean_var = strip_sigil(var).to_string();
-    let tag = cx.state.resolve_tag(&decl_type)?;
+    let tag = bound_bind_tag_or_resolve(cx.state, &clean_var, decl_type, line, col)?;
     cx.state
         .declare_binding(clean_var, tag, Value::string(text), is_const)?;
     Ok(Flow::Done)
@@ -5438,12 +5462,16 @@ pub(crate) fn dispatch_bind_step<P: ProcessManager>(
         BindRhs::Expr(expr) => assign(cx, var, decl_type.clone(), expr, *is_const, 0, 0),
         BindRhs::Capture(cmd) => Ok(top_level_flow(assign_capture(
             cx,
-            super::steps::allocate_assert_generation(),
-            0,
-            var,
-            decl_type.clone(),
-            cmd,
-            *is_const,
+            AssignCapture {
+                generation: super::steps::allocate_assert_generation(),
+                idx: 0,
+                var,
+                decl_type,
+                cmd,
+                is_const: *is_const,
+                line: 0,
+                col: 0,
+            },
         )?)?),
         BindRhs::Async(body) => Ok(dispatch_assign_async(
             var,

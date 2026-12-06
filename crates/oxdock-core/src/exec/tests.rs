@@ -17612,6 +17612,114 @@ fn harvest_bindings_serve_executed_qualified_harvest() {
 }
 
 #[test]
+fn capture_bind_serves_bound_tag_without_spelling() {
+    // Bound-only capture pin: the `Sink` capture arm serves the
+    // retained bound tag when the spelling cannot resolve, proving
+    // `assign_capture` reads `bound_bind_tag_or_resolve` (and the
+    // flow path threads real coordinates) instead of spelling
+    // alone. The `Import` arm rides the same helper (covered by
+    // `file_import_let_capture_binds_top_level_return`); the `Call`
+    // arm shares it by construction.
+    use super::closure::UnitId;
+    use super::import::ENTRY_UNIT;
+    use super::state::RetainedClosure;
+    use super::type_binder::{BoundBind, ScopeGraph, ScopeId, ScopeKind, ScopeNode, SlotId};
+    use oxdock_parser::BindRhs;
+    const LINE: usize = 7;
+    const COL: usize = 3;
+    const MISSING: &str = "BOUND_ONLY_MISSING_ALIAS";
+    let mut retained = RetainedClosure::default();
+    retained
+        .directives
+        .insert(ENTRY_UNIT.to_string(), Vec::new());
+    retained.scopes.insert(
+        ENTRY_UNIT.to_string(),
+        ScopeGraph {
+            unit: UnitId::ENTRY,
+            scopes: vec![ScopeNode {
+                unit: UnitId::ENTRY,
+                parent: None,
+                kind: ScopeKind::UnitRoot,
+                slots: Vec::new(),
+            }],
+            root: ScopeId(0),
+            slots: Default::default(),
+        },
+    );
+    retained.binds.insert(
+        ENTRY_UNIT.to_string(),
+        vec![BoundBind {
+            slot: SlotId(0),
+            name: "s".to_string(),
+            tag: oxdock_parser::TypeTag::String,
+            scope: ScopeId(0),
+            is_const: false,
+            line: LINE,
+            col: COL,
+        }],
+    );
+    let mut state = create_exec_state(MockFs::new());
+    state.closure = std::sync::Arc::new(retained);
+    let kind = StepKind::Bind {
+        var: "$s".to_string(),
+        decl_type: MISSING.to_string(),
+        is_const: false,
+        rhs: BindRhs::Capture(Box::new(StepKind::Echo("hi".into()))),
+    };
+    // Mismatched coordinates miss the retained bind and fall back
+    // to the spelling, which fails closed on the unknown name.
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+        state: &mut state,
+        process: &mut proc,
+        cmd: &kind,
+        generation: 0,
+        idx: 0,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        tty: None,
+        line: LINE + 100,
+        col: COL + 100,
+    })
+    .expect_err("mismatched coordinates must fall back to spelling");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
+    // Exact coordinates serve the retained `STRING` tag with no
+    // spelling resolution, binding the captured stdout.
+    let mut proc = MockProcessManager::default();
+    let flow = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+        state: &mut state,
+        process: &mut proc,
+        cmd: &kind,
+        generation: 0,
+        idx: 0,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        tty: None,
+        line: LINE,
+        col: COL,
+    })
+    .expect("bound tag serves the capture without spelling");
+    assert!(matches!(flow, super::steps::Flow::Done));
+    let (tag, value) = state.get_var_typed("s").expect("capture binds $s");
+    assert!(
+        super::typing::tags_equal(&tag, &oxdock_parser::TypeTag::String),
+        "bound tag is STRING"
+    );
+    assert!(
+        value.as_str().is_some_and(|s| s.contains("hi")),
+        "sink capture binds stdout through the bound tag"
+    );
+}
+
+#[test]
 fn aliased_harvest_subset_introspection_gates_unharvested() {
     // Type-only aliased harvest introspection serves the harvested
     // subset only: `A::T1` resolves, `A::T2` stays absent even though
