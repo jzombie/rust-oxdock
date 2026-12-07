@@ -59,9 +59,9 @@ pub use self::mcp::{McpCallOutput, McpSession};
 pub use self::native::{
     AliasTarget, AliasTargets, FuncKind, FuncMeta, FuncParam, FunctionRegistry, HostModule,
     HostRegistration, NativeFn, OxDockFn, ParamOption, PreRunCheck, PureFn, PureTable,
-    RecordSchema, TemplateCallResolver, builtin_function_metas, builtin_function_names,
-    check_script_param_tags, fill_optional_args, optional_zero_value, placeholder_resolver,
-    required_arity, resolve_script_params_for_unit, std_module_table,
+    RecordSchema, StreamingResolveInput, TemplateCallResolver, builtin_function_metas,
+    builtin_function_names, check_script_param_tags, fill_optional_args, optional_zero_value,
+    placeholder_resolver, required_arity, resolve_script_params_for_unit, std_module_table,
     streaming_placeholder_resolver,
 };
 pub use self::state::{

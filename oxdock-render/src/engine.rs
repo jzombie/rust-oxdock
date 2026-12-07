@@ -105,7 +105,12 @@ pub(crate) fn render_fragment(
     // Single owner: classification plus dispatch live in
     // `oxdock_core`; the writer only scans delimiters.
     let resolver =
-        oxdock_core::streaming_placeholder_resolver(HashMap::new(), inherit, scope, call_resolver);
+        oxdock_core::streaming_placeholder_resolver(oxdock_core::StreamingResolveInput {
+            overrides: HashMap::new(),
+            env: inherit,
+            vars: scope,
+            calls: call_resolver,
+        });
     let mut expander = oxdock_process::StreamingExpand::writer(
         oxdock_process::TemplateDelimiters::default(),
         resolver,

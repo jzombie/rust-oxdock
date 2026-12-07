@@ -1017,6 +1017,44 @@ union narrowing and missing-return detection across untaken arms.
     --all-targets --all-features -- -D warnings` clean,
     `cargo fmt --check` clean (re-verified after the amend and the
     zero-clone `into_iter` cleanup).
+    Slice PR4-9 landed (uncommitted, locked Option 1 binder-share
+    preserve-keys): `native::streaming_placeholder_resolver` now
+    matches once on `type_binder::lower_placeholder(key)` (single
+    binder; zero `classify_placeholder_key` / `parse_var_path` /
+    `split_placeholder_args` / `split_var_path` remain in the
+    streaming path by grep, doc mentions only). Call args arrive
+    pre-split from the binder; the reader never re-splits.
+    `proc.expand.*` parity byte-identical by construction:
+    `Env { script_only: true }` rejects (`script_env:` stays
+    invalid, empty stays `undefined_env_var`); `Env`
+    miss errors (never reads empty on this path);
+    `Dollar { base, keys }` reuses the binder split with the
+    streaming traverse plus `ScriptSuggest` hints;
+    `DollarQualified` / `Invalid` stay `invalid_placeholder_format`;
+    `BareSigil` / `Bare` keep the identifier gate
+    (`missing_step_override` vs `invalid_placeholder_format`), so
+    module-less `FUNC()` heads (binder `Bare`, no arg split) fail as
+    invalid; the unreachable `Lit` arm fails closed. Positional
+    bundle collapsed: new `native::StreamingResolveInput`
+    `{ overrides, env, vars, calls }` (all fields live-read),
+    re-exported via `exec` with public callers on both sides
+    (`handlers::replace`, `oxdock-render::engine`). Pin:
+    `native::streaming_resolver_rides_lower_placeholder` (env-miss
+    key, `script_env:` rejection plus empty bail, pre-split
+    `T::SHOUT($who)`, `BareSigil` / `Invalid` / bare-head parity);
+    neuter verified (reading env on `script_only` fails the pin;
+    byte-clean restore green). Known narrow convergence:
+    malformed bare-`$` tails with empty segments (e.g. `{{ $a. }}`)
+    now fail as `invalid_placeholder_format` via the binder's
+    `Invalid` instead of the old traverse `key_path_*` error (still
+    fail-closed `proc.expand.*`, no prior pin covered it).
+    `ScopeViewId` threading deferred to the evaluator /
+    `BoundStep::Expand` slice where a live reader consumes both
+    fields. Gates: `cargo test --workspace --tests --no-fail-fast`
+    2995/0 across 69 suites, `cargo clippy --workspace
+    --all-targets --all-features -- -D warnings` clean,
+    `cargo fmt --check` clean, `cargo deny check` green
+    (advisories ok, bans ok, licenses ok, sources ok).
 
 ## 7. Acceptance
 

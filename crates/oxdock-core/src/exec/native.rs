@@ -1476,137 +1476,190 @@ pub fn placeholder_resolver(table: Arc<PureTable>) -> TemplateCallResolver {
     })
 }
 
+/// Named bundle for streaming placeholder resolution: every snapshot
+/// the `'static` writer callback needs, threaded as one struct (never
+/// positional) so override, environment, variable, and dispatch sites
+/// cannot transpose. All fields have live readers in the resolver
+/// below; the writer only scans delimiters.
+pub struct StreamingResolveInput {
+    pub overrides: HashMap<String, String>,
+    pub env: HashMap<String, String>,
+    pub vars: HashMap<String, Value>,
+    pub calls: Option<TemplateCallResolver>,
+}
+
 /// Single streaming placeholder resolver for every `StreamingExpand`
 /// writer path (script `EXPAND`, host-driven fragment expansion).
 /// Replicates the `oxdock-process` streaming lookup contract exactly
 /// (same order, same `proc.expand.*` diagnostics) so migrating
-/// callers onto the pure-writer hook is behavior-identical. Owns key
-/// classification, `env:` / `var:` / override sourcing, and
-/// `TemplateCallResolver` dispatch; the writer only scans delimiters.
+/// callers onto the pure-writer hook is behavior-identical. Key
+/// classification runs once through the shared
+/// `type_binder::lower_placeholder` binder (no second
+/// `classify_placeholder_key`, `parse_var_path`, or
+/// `split_placeholder_args` pass here); call args arrive pre-split
+/// from the binder. `env:` / `var:` / override sourcing and
+/// `TemplateCallResolver` dispatch keep their streaming semantics
+/// (`env:` miss errors, `script_env:` rejects, bare sigils gate
+/// through the override check); the writer only scans delimiters.
 pub fn streaming_placeholder_resolver(
-    overrides: HashMap<String, String>,
-    env: HashMap<String, String>,
-    vars: HashMap<String, Value>,
-    calls: Option<TemplateCallResolver>,
+    input: StreamingResolveInput,
 ) -> oxdock_process::RawPlaceholderResolver {
-    use oxdock_parser::template::{PlaceholderKey, classify_placeholder_key, split_var_path};
+    let StreamingResolveInput {
+        overrides,
+        env,
+        vars,
+        calls,
+    } = input;
     Arc::new(move |raw_key: &str| {
         let key = raw_key.trim();
         if let Some(val) = overrides.get(key) {
             return Ok(val.clone());
         }
-        match classify_placeholder_key(key) {
-            PlaceholderKey::Env(env_key) => {
-                let env_key = env_key.trim();
+        // Single binder: one `classify_placeholder_key` call per key
+        // inside `lower_placeholder`; this match never re-scans the
+        // source string and never re-splits call args.
+        match super::type_binder::lower_placeholder(key) {
+            // `lower_placeholder` never emits `Lit` (literals only
+            // come from `lower_inline_template` text spans); reaching
+            // this arm means a hand-built part bypassed lowering.
+            // Fail closed with the streaming invalid key.
+            super::type_binder::BoundTemplatePart::Lit { .. } => {
+                Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
+            }
+            super::type_binder::BoundTemplatePart::Env {
+                key: env_key,
+                script_only,
+            } => {
+                if script_only {
+                    if env_key.is_empty() {
+                        return Err(oxdock_process::diagnostics::undefined_env_var("", false));
+                    }
+                    return Err(oxdock_process::diagnostics::invalid_placeholder_format(key));
+                }
                 if env_key.is_empty() {
                     return Err(oxdock_process::diagnostics::undefined_env_var("", false));
                 }
-                if let Some(val) = overrides.get(env_key).or_else(|| env.get(env_key)) {
+                if let Some(val) = overrides
+                    .get(env_key.as_str())
+                    .or_else(|| env.get(env_key.as_str()))
+                {
                     return Ok(val.clone());
                 }
-                let suggest_script_var = vars.contains_key(env_key);
+                let suggest_script_var = vars.contains_key(env_key.as_str());
                 Err(oxdock_process::diagnostics::undefined_env_var(
-                    env_key,
+                    env_key.as_str(),
                     suggest_script_var,
                 ))
             }
-            PlaceholderKey::Dollar(rest) => {
-                let parts = split_var_path(rest);
-                if parts.len() == 1 {
-                    if let Some(val) = vars.get(&parts[0]) {
-                        return oxdock_process::format_value_for_string(val);
+            super::type_binder::BoundTemplatePart::Expr { expr } => match expr {
+                super::type_binder::BoundExpr::Empty => {
+                    Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
+                }
+                super::type_binder::BoundExpr::Dollar { base, keys } => {
+                    if keys.is_empty() {
+                        if let Some(val) = vars.get(base.as_str()) {
+                            return oxdock_process::format_value_for_string(val);
+                        }
+                        let suggest = if env.contains_key(base.as_str()) {
+                            Some(oxdock_process::diagnostics::ScriptSuggest::Env)
+                        } else if overrides.contains_key(base.as_str()) {
+                            Some(oxdock_process::diagnostics::ScriptSuggest::StepOverride)
+                        } else {
+                            None
+                        };
+                        return Err(oxdock_process::diagnostics::undefined_script_var(
+                            base.as_str(),
+                            suggest,
+                        ));
                     }
-                    let suggest = if env.contains_key(rest) {
-                        Some(oxdock_process::diagnostics::ScriptSuggest::Env)
-                    } else if overrides.contains_key(rest) {
-                        Some(oxdock_process::diagnostics::ScriptSuggest::StepOverride)
-                    } else {
-                        None
-                    };
-                    return Err(oxdock_process::diagnostics::undefined_script_var(
-                        rest, suggest,
-                    ));
+                    let root = vars.get(base.as_str()).ok_or_else(|| {
+                        oxdock_process::diagnostics::undefined_script_var(base.as_str(), None)
+                    })?;
+                    let reached = Value::traverse_key_path(root, &keys).map_err(|err| {
+                        use oxdock_parser::value::TraverseError;
+                        match err {
+                            TraverseError::MissingKey { key } => {
+                                oxdock_process::diagnostics::key_path_missing_property(
+                                    base.as_str(),
+                                    &key,
+                                )
+                            }
+                            TraverseError::BadIndex { segment } => {
+                                oxdock_process::diagnostics::key_path_bad_index(
+                                    base.as_str(),
+                                    &segment,
+                                )
+                            }
+                            TraverseError::IndexOutOfBounds { index, len } => {
+                                oxdock_process::diagnostics::key_path_index_out_of_bounds(
+                                    base.as_str(),
+                                    index,
+                                    len,
+                                )
+                            }
+                            TraverseError::OnPrimitive { segment } => {
+                                oxdock_process::diagnostics::key_path_on_primitive(
+                                    base.as_str(),
+                                    &segment,
+                                )
+                            }
+                        }
+                    })?;
+                    oxdock_process::format_value_for_string(reached)
                 }
-                let root_key = parts[0].as_str();
-                let root = vars.get(root_key).ok_or_else(|| {
-                    oxdock_process::diagnostics::undefined_script_var(root_key, None)
-                })?;
-                let reached = Value::traverse_key_path(root, &parts[1..]).map_err(|err| {
-                    use oxdock_parser::value::TraverseError;
-                    match err {
-                        TraverseError::MissingKey { key } => {
-                            oxdock_process::diagnostics::key_path_missing_property(root_key, &key)
-                        }
-                        TraverseError::BadIndex { segment } => {
-                            oxdock_process::diagnostics::key_path_bad_index(root_key, &segment)
-                        }
-                        TraverseError::IndexOutOfBounds { index, len } => {
-                            oxdock_process::diagnostics::key_path_index_out_of_bounds(
-                                root_key, index, len,
-                            )
-                        }
-                        TraverseError::OnPrimitive { segment } => {
-                            oxdock_process::diagnostics::key_path_on_primitive(root_key, &segment)
-                        }
+                super::type_binder::BoundExpr::DollarQualified { .. } => {
+                    Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
+                }
+                // Malformed `$` tails land here from the binder (the
+                // binder owns `$` validity); the streaming contract
+                // rejects every invalid shape with the same key.
+                super::type_binder::BoundExpr::Invalid { .. } => {
+                    Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
+                }
+                // Bare-sigil spellings (`NAME`, `a.b`, `LIB::X`) and
+                // anything else verbatim (including module-less
+                // `FUNC(...)` heads, which the binder lands as `Bare`
+                // with no arg split) share one override gate:
+                // identifier-only names miss through the override
+                // check, everything else is an invalid placeholder.
+                super::type_binder::BoundExpr::BareSigil { key: sigil }
+                | super::type_binder::BoundExpr::Bare { key: sigil } => {
+                    if !sigil.is_empty()
+                        && sigil
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+                    {
+                        let suggest = if vars.contains_key(sigil.as_str()) {
+                            Some(oxdock_process::diagnostics::OverrideSuggest::ScriptVar)
+                        } else if env.contains_key(sigil.as_str()) {
+                            Some(oxdock_process::diagnostics::OverrideSuggest::EnvVar)
+                        } else {
+                            None
+                        };
+                        return Err(oxdock_process::diagnostics::missing_step_override(
+                            sigil.as_str(),
+                            suggest,
+                        ));
                     }
-                })?;
-                oxdock_process::format_value_for_string(reached)
-            }
-            PlaceholderKey::Call(call) => {
-                let Some(module) = call.module else {
-                    return Err(oxdock_process::diagnostics::invalid_placeholder_format(key));
-                };
-                let (name, args_raw) = (call.name, call.args_raw);
-                let Some(resolver) = calls.as_ref() else {
-                    return Err(oxdock_process::diagnostics::call_without_registry(
-                        module, name,
-                    ));
-                };
-                let args_src = oxdock_parser::template::split_placeholder_args(args_raw);
-                let mut args = Vec::with_capacity(args_src.len());
-                for src in args_src {
-                    args.push(oxdock_process::resolve_placeholder_arg(&src, &vars)?);
+                    Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
                 }
-                let result = resolver(module, name, args)?;
-                oxdock_process::format_value_for_string(&result)
-            }
-            PlaceholderKey::DollarQualified { .. } => {
-                Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
-            }
-            PlaceholderKey::ConstRef { .. } | PlaceholderKey::KeyPath { .. } => {
-                Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
-            }
-            PlaceholderKey::Invalid(_) => {
-                Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
-            }
-            PlaceholderKey::Var(name) | PlaceholderKey::Bare(name) => {
-                if !name.is_empty()
-                    && name
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-                {
-                    let suggest = if vars.contains_key(name) {
-                        Some(oxdock_process::diagnostics::OverrideSuggest::ScriptVar)
-                    } else if env.contains_key(name) {
-                        Some(oxdock_process::diagnostics::OverrideSuggest::EnvVar)
-                    } else {
-                        None
+                super::type_binder::BoundExpr::Call { module, name, args } => {
+                    let Some(resolver) = calls.as_ref() else {
+                        return Err(oxdock_process::diagnostics::call_without_registry(
+                            module.as_str(),
+                            name.as_str(),
+                        ));
                     };
-                    return Err(oxdock_process::diagnostics::missing_step_override(
-                        name, suggest,
-                    ));
+                    // Args arrive pre-split from the binder; the reader
+                    // never re-splits.
+                    let mut resolved = Vec::with_capacity(args.len());
+                    for src in args {
+                        resolved.push(oxdock_process::resolve_placeholder_arg(&src, &vars)?);
+                    }
+                    let result = resolver(module.as_str(), name.as_str(), resolved)?;
+                    oxdock_process::format_value_for_string(&result)
                 }
-                Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
-            }
-            PlaceholderKey::ScriptEnv(name) => {
-                if name.trim().is_empty() {
-                    return Err(oxdock_process::diagnostics::undefined_env_var("", false));
-                }
-                Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
-            }
-            PlaceholderKey::Empty => {
-                Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
-            }
+            },
         }
     })
 }
@@ -6901,7 +6954,12 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_string(), v.clone()))
             .collect();
-        let raw = streaming_placeholder_resolver(overrides, env, vars, calls);
+        let raw = streaming_placeholder_resolver(StreamingResolveInput {
+            overrides,
+            env,
+            vars,
+            calls,
+        });
         let expander = oxdock_process::StreamingExpand::writer(
             oxdock_process::TemplateDelimiters::default(),
             raw,
@@ -7105,6 +7163,51 @@ mod tests {
             let err = expand_streaming(&[], &[], &[], None, bad).expect_err("must fail");
             assert_eq!(err.key(), "proc.expand.invalid_placeholder_format", "{bad}");
         }
+    }
+
+    #[test]
+    fn streaming_resolver_rides_lower_placeholder() {
+        // Single-binder pin: the streaming resolver classifies once
+        // through `lower_placeholder`, so every bound shape preserves
+        // the streaming `proc.expand.*` contract with no second
+        // scan and no re-split of call args.
+        // `env:` miss errors (never reads empty on this path).
+        let err =
+            expand_streaming(&[], &[], &[], None, "{{ env:MISSING }}").expect_err("must fail");
+        assert_eq!(err.key(), "proc.expand.undefined_env_var");
+        // `script_env:` rejects on this path (inline reads it; streaming stays invalid).
+        let err = expand_streaming(&[], &[("ONLY", "x")], &[], None, "{{ script_env:ONLY }}")
+            .expect_err("must fail");
+        assert_eq!(err.key(), "proc.expand.invalid_placeholder_format");
+        // Empty `script_env:` names bail like empty `env:` names.
+        let err =
+            expand_streaming(&[], &[], &[], None, "{{ script_env: }}").expect_err("must fail");
+        assert_eq!(err.key(), "proc.expand.undefined_env_var");
+        // Call args arrive pre-split from the binder: one `$who`
+        // source string resolves through the vars snapshot.
+        let who = Value::string("bob".to_string());
+        let out = expand_streaming(
+            &[],
+            &[],
+            &[("who", who)],
+            Some(shout_resolver()),
+            "{{ T::SHOUT($who) }}",
+        )
+        .unwrap();
+        assert_eq!(out, "BOB");
+        // Bare-sigil parity: identifier-only misses through the
+        // override gate, dotted shapes are invalid.
+        let err = expand_streaming(&[], &[], &[], None, "{{ bare_word }}").expect_err("must fail");
+        assert_eq!(err.key(), "proc.expand.missing_step_override");
+        let err = expand_streaming(&[], &[], &[], None, "{{ a.b }}").expect_err("must fail");
+        assert_eq!(err.key(), "proc.expand.invalid_placeholder_format");
+        // Generic invalid shapes stay invalid.
+        let err = expand_streaming(&[], &[], &[], None, "{{ @invalid! }}").expect_err("must fail");
+        assert_eq!(err.key(), "proc.expand.invalid_placeholder_format");
+        // Module-less call heads land as `Bare` with no arg split and
+        // fail as invalid placeholders (parens fail the gate check).
+        let err = expand_streaming(&[], &[], &[], None, "{{ MISSING() }}").expect_err("must fail");
+        assert_eq!(err.key(), "proc.expand.invalid_placeholder_format");
     }
 
     #[test]

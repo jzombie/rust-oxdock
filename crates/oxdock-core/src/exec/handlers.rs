@@ -1748,12 +1748,12 @@ pub(super) fn replace<P: ProcessManager>(
             }
         });
 
-    let raw = super::native::streaming_placeholder_resolver(
-        overrides.iter().cloned().collect(),
-        ctx.envs().as_ref().clone(),
+    let raw = super::native::streaming_placeholder_resolver(super::native::StreamingResolveInput {
+        overrides: overrides.iter().cloned().collect(),
+        env: ctx.envs().as_ref().clone(),
         vars,
-        Some(calls),
-    );
+        calls: Some(calls),
+    });
     let mut expander =
         oxdock_process::StreamingExpand::writer(oxdock_process::TemplateDelimiters::default(), raw);
     let mut out_buf = Vec::with_capacity(super::io::CHUNK_SIZE);
