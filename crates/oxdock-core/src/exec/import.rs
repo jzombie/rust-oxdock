@@ -2464,22 +2464,17 @@ fn check_site_harvest_collision<P: ProcessManager>(
         let Some(existing_entry) = state.closure.harvest_entry_for_name(query, &new.key) else {
             continue;
         };
-        let fallback = |a: &str, b: &str| {
-            state
-                .resolve_tag_for_unit(query.unit, a)
-                .ok()
-                .zip(state.resolve_tag_for_unit(query.unit, b).ok())
-                .is_some_and(|(x, y)| super::typing::tags_equal(&x, &y))
-        };
         // Reuse the single harvest-collision owner; the site record
         // carries the same path/name context the old per-name inserts
-        // did, so messages cannot drift.
+        // did, so messages cannot drift. The spelling fallback lives
+        // with the resolution owner in `typing.rs`, so this gate
+        // never restates the resolve-plus-compare pair.
         collide_harvest(
             &existing_entry.raw.0,
             existing_entry.shape.as_ref(),
             &new.raw,
             new.shape.as_ref(),
-            fallback,
+            |a, b| state.harvest_fallback_shapes_equal(query.unit, a, b),
             &new.path,
             &new.name,
         )?;

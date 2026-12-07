@@ -1567,6 +1567,18 @@ impl<P: ProcessManager> ExecState<P> {
         )
     }
 
+    /// Harvest-collision spelling fallback: distinct raw spellings
+    /// that resolve to equal tags in `unit` stay idempotent. Single
+    /// owner so the site-record collision gate never restates the
+    /// resolve-plus-compare pair; unresolvable spellings compare
+    /// unequal and fail closed at the gate.
+    pub(crate) fn harvest_fallback_shapes_equal(&self, unit: &str, a: &str, b: &str) -> bool {
+        self.resolve_tag_for_unit(unit, a)
+            .ok()
+            .zip(self.resolve_tag_for_unit(unit, b).ok())
+            .is_some_and(|(x, y)| tags_equal(&x, &y))
+    }
+
     /// Type exports per file key from live modules.
     pub(crate) fn module_type_exports(state: &ExecState<P>) -> HashMap<String, Vec<String>> {
         module_type_exports_map(state)

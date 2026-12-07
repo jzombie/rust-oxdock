@@ -659,7 +659,32 @@ union narrowing and missing-return detection across untaken arms.
    fail-closed arm). Full workspace suite re-verified green after
    the slice (EXIT=0, zero failures, 2962 passed; oxdock-core lib
    652 ok; `cargo clippy --workspace --all-targets --all-features
-   -- -D warnings` green; `cargo fmt --check` clean).
+   -- -D warnings` green; `cargo fmt --check` clean). Committed as
+   `18cd405d`.
+   Slice 22 landed (uncommitted): harvest-collision spelling
+   fallback moves to the resolution owner. `ExecState::
+   harvest_fallback_shapes_equal` lives once in `typing.rs`
+   beside `resolve_tag_for_unit` (resolve both raws in the unit,
+   compare with `tags_equal`); `check_site_harvest_collision` in
+   `import.rs` delegates inline, deleting its restated closure.
+   `import.rs` is now grep-clean for `resolve_tag|parse_spelling`.
+   No behavior change (identical arguments down the same owners).
+   Pins: `zero_bare_harvest_qualified_collision_fails_closed`
+   (distinct shapes fail closed) plus
+   `disjoint_imported_same_shape_coexists` (same shapes coexist),
+   both through `run_steps_with_manager`. Neuter notes: forcing
+   the delegate true leaves the fail-closed pin green (its
+   `Some(INT)` vs `Some(STRING)` shapes decide before the
+   fallback); forcing the owner false keeps all 652 lib tests
+   green, so the fallback-true arm (a shape `None` with equal
+   resolutions) rides the moved-identical logic with no dedicated
+   true-path pin in the suite. Amend: narrowed to `pub(crate) fn`
+   (single crate-internal caller; no public API expansion).
+   Full workspace suite re-verified
+   green after the slice (EXIT=0, zero failures, 2962 passed;
+   oxdock-core lib 652 ok; `cargo clippy --workspace
+   --all-targets --all-features -- -D warnings` green;
+   `cargo fmt --check` clean).
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 
