@@ -258,7 +258,7 @@ union narrowing and missing-return detection across untaken arms.
   (`dsl.eval.closure_missing`) on scope/slot misalignment. Targets collapsed: validate returns ClosureTargets; compile reuses them, no recompute. Return proofs landed: FuncReturnProof in return_proofs with effective_return payload unwrap, proof_kind dispatch (no clone), WithIoBlock arm, diverging EXIT/FAIL accepted.
      `ImportSiteSet` landed: dense bit set over `ImportSiteId`; `visible` maps per func to bit sets; `ExecState::closure_directives` carries per-unit directives plus `executed_import_sites` / `scope_site_frames` recorded at every import execution (unit-top, call-frame, and block routes share one routing owner); `TYPES()` filters directives through the merged executed set (aliased `HostTypes` never leak bare names, same-shape duplicates collapse, distinct shapes stay qualified-only). `FrozenLookup` deleted: `TargetScope` owns the snapshot and impls `SpelledLookup`. Single-pass binder landed: `bind_program` builds `BoundBind`s + `BoundVarRef`s in one lexical walk (lockstep scope cursor propagates via `?`, env resolves reads against already-walked declarations, RHS and `ASYNC` bodies before LHS inserts, `FUNC` bodies see dominance-filtered unit roots, params inserted into the func env, `For` key/value types bound to loop scopes, `VOID`/syntax/unknown fail closed on both paths with no `Any` fallback); expression coverage rides the parser-owned `walk_exprs` walker plus boxed `WithIo`/`Capture` sub-commands (with their string-carried names), `Await` payloads, `Expr::Block` nests, and string-carried step names; nested `LET`s resolve against per-scope lexical import frames seeded from dominance-filtered unit-top imports (sibling scopes never merge, aliased file harvests carry `allowed`). `binds` is single; `bind_unit_binds` / `bind_all_binds` / `bind_expr_refs` / `last_child` / `resolve_var` / `ScopedImports` / `nested_harvest_shapes` / `find_bare_harvest_site` deleted. Binder dominance hardened: inside FUNC bodies the frame seed is the whole unit-top view (no unfiltered unit_targets clone, harvests gated to seed names, no unit-top fallback masking block ambiguity); SitedDirective carries guard onto every emitted alias target and same-frame distinct bare harvests fail closed like the static and runtime owners; empty FOR bodies still bind loop scopes/vars/tags; record_executed_import_site and compile_closure borrow instead of cloning per step/unit.
    Known gaps (deferred): same-named block-local `FUNC` definitions share one name-keyed entry; nested-position tag over-approximation (static walk gates precision); untyped `FOR` keys bind `Any`.
-- [ ] PR 3 — `FuncSymId`, `VarSlotId`, explicit `CoercionOp`. Delete
+- [x] PR 3 — `FuncSymId`, `VarSlotId`, explicit `CoercionOp`. Delete
   string registry cloning and `harvest_map`.
   Slice 1 landed (uncommitted): script FUNC bodies reference-shared.
   `RawFuncDef.body` / `CollectedFuncDef.body` / `FuncDefData.body` are
@@ -700,6 +700,28 @@ union narrowing and missing-return detection across untaken arms.
    the moved fallback to `Ok(Bool)` fails the capture and
    for-loop pins, so the fallback executes through the moved
    owner. Full workspace suite re-verified green after the slice (EXIT=0, zero failures, 2962 passed; oxdock-core lib 652 ok; `cargo clippy --workspace --all-targets --all-features -- -D warnings` green; `cargo fmt --check` clean).
+    PR 3 closeout (tree `e317991c`): every element is landed.
+    `FuncSymId`/`BoundFuncSig` bound per unit-top `FUNC`; per-var
+    slot identity bound at compile time via `SlotId`/`SlotTable`
+    plus `BoundBind`/`BoundVarRef` (the `VarSlotId` concept under
+    the landed names); explicit `CoercionOp` with single
+    `plan_coercion` (`typing`) plus `apply_coercion` (`args`) owners
+    (Slice 12); string registry cloning deleted (registry entries
+    `Arc`-shared, Slices 1-4); registry-level `harvest_map`
+    deleted (`920f9e9d`; the surviving `harvest_map` is a
+    `bind_type_aliases` local threading harvest requests, not a
+    registry). Remaining `type_registry.units` readers are pinned
+    boundaries, not leftovers: runtime serves retention first and
+    falls back to tables only for unseeded units
+    (`unseeded_unit_falls_back_to_registry_tables`) and
+    bind/static/test-table phases (`defining_aliases: None`,
+    `local_aliases: None` phase isolation, e.g. the poisoned-table
+    asserts in `qualified_file_targets_prefer_retention_over_registry_tables`,
+    `script_params_prefer_retention_over_registry_tables`,
+    `diagnostics_prefer_retention_over_registry_tables`).
+    No further subtractive registry slice exists without behavior
+    change (see BitSet-13 verdict); dynamic tracking already rides
+    `BitSet<ImportSiteId>` over the `ScopeGraph`.
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 
@@ -720,6 +742,24 @@ union narrowing and missing-return detection across untaken arms.
   `BitSet<ImportSiteId>` over the `ScopeGraph`.
 - `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo fmt --check`, `cargo test --workspace --tests` green.
+
+  Verification (tree `e317991c`, post BitSet-14 + 7d):
+  `resolve_tag|parse_spelling` hits only the two owner files
+  (`type_binder.rs` 5: `parse_spelling` spelling owner,
+  `resolve_tag_with_targets*` delegation, one test name;
+  `typing.rs` 24) with zero code hits in `handlers.rs`,
+  `steps.rs`, `import.rs`, `args.rs` — the single `handlers.rs`
+  hit is the deliberate `execute_call_entry` comment naming the
+  fallback (kept verbatim per Slice 23, no grep-gaming renames).
+  `ExecState` carries no `AliasTargets`, `HarvestEntry`,
+  alias/harvest frames, or `validated_modules` fields
+  (value scopes, `TypeSnapshot`, and the parser-owned
+  `module_table` remain). Outstanding, BoundProgram-scoped:
+  `steps::execute_steps` over raw `&[Step]` still executes (no
+  bound executor yet), and `scope_enter`/`scope_exit` markers are
+  still read outside `closure.rs` (`steps`, `state`, `import`,
+  `static_check`, `type_binder`, plus tests) — the single
+  lowering path lands with the bound executor, not here.
 
 ## 7b. Diagnostic magic-string cleanup (deferred)
 Audit found 619 unique `dsl.*` keys with 90 raw `Diagnostic::new`
