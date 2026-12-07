@@ -30,6 +30,7 @@ use super::function_names::{
     FUNC_PARSE_POSITIONALS, FUNC_PARSE_TOML, FUNC_PATH_BASE, FUNC_PATH_REL, FUNC_PATH_TYPE,
     FUNC_PATH_WRITABLE, FUNC_SEMAPHORE_NEW, FUNC_SHELL_SPLIT_ARGS, FUNC_TO_JSON,
 };
+use super::type_binder::DefSite;
 
 /// Structured field keys. Single spelling for the whole module:
 /// constructors reference these, never literals, so a field rename is
@@ -7103,9 +7104,10 @@ pub fn check_async_bare_return(step: usize, var: &str, tag: &TypeTag) -> Diagnos
 pub const KEY_DSL_CHECK_ASYNC_VOID_YIELD: &str = "dsl.check.async_void_yield";
 
 /// Static `HANDLE<VOID>` task with a value `RETURN`. Takes the 1-based
-/// step number, the return line, and the yielded tag.
-pub fn check_async_void_yield(step: usize, line: usize, ty: &TypeTag) -> Diagnostic {
+/// step number, the return site, and the yielded tag.
+pub fn check_async_void_yield(step: usize, site: DefSite, ty: &TypeTag) -> Diagnostic {
     let t = render_structural(ty);
+    let line = site.line;
     let message = format!(
         "step {step}: {HANDLE_TYPE_NAME}<{VOID_TYPE_NAME}> task {KEYWORD_RETURN} at line {line} yields {t}"
     );
@@ -7144,16 +7146,17 @@ pub const KEY_DSL_CHECK_ASYNC_RETURN_MISMATCH: &str = "dsl.check.async_return_mi
 
 /// Static `ASYNC` task `RETURN` mismatching the payload. Takes the
 /// 1-based step number, the variable, the declared tag, the return
-/// line, and the yielded tag.
+/// site, and the yielded tag.
 pub fn check_async_return_mismatch(
     step: usize,
     var: &str,
     tag: &TypeTag,
-    line: usize,
+    site: DefSite,
     ty: &TypeTag,
 ) -> Diagnostic {
     let t = render_structural(tag);
     let y = render_structural(ty);
+    let line = site.line;
     let message = format!(
         "step {step}: {KEYWORD_ASYNC} `${var}` declares {t} but task {KEYWORD_RETURN} at line {line} yields {y}"
     );
@@ -7511,9 +7514,10 @@ pub fn check_func_bare_return(key: &str, declared: &TypeTag) -> Diagnostic {
 pub const KEY_DSL_CHECK_FUNC_VOID_YIELD: &str = "dsl.check.func_void_yield";
 
 /// Static `VOID` function with a value `RETURN`. Takes the function
-/// key, the return line, and the yielded tag.
-pub fn check_func_void_yield(key: &str, line: usize, ty: &TypeTag) -> Diagnostic {
+/// key, the return site, and the yielded tag.
+pub fn check_func_void_yield(key: &str, site: DefSite, ty: &TypeTag) -> Diagnostic {
     let t = render_structural(ty);
+    let line = site.line;
     let message = format!(
         "function `{key}` declares {VOID_TYPE_NAME} but {KEYWORD_RETURN} at line {line} yields {t}"
     );
@@ -7546,16 +7550,17 @@ pub fn check_func_no_value_return(key: &str, declared: &TypeTag) -> Diagnostic {
 pub const KEY_DSL_CHECK_FUNC_RETURN_MISMATCH: &str = "dsl.check.func_return_mismatch";
 
 /// Static function `RETURN` mismatching the declaration. Takes the
-/// function key, the declared tag, the return line, and the yielded
+/// function key, the declared tag, the return site, and the yielded
 /// tag.
 pub fn check_func_return_mismatch(
     key: &str,
     declared: &TypeTag,
-    line: usize,
+    site: DefSite,
     ty: &TypeTag,
 ) -> Diagnostic {
     let d = render_structural(declared);
     let t = render_structural(ty);
+    let line = site.line;
     let message =
         format!("function `{key}` declares {d} but {KEYWORD_RETURN} at line {line} yields {t}");
     Diagnostic::new(
@@ -8116,9 +8121,16 @@ mod tests {
             check_await_yield_mismatch(1, "t", &TypeTag::String, "x", &TypeTag::Int).key(),
             check_async_not_handle(1, "x", &TypeTag::Int).key(),
             check_async_bare_return(1, "x", &TypeTag::Int).key(),
-            check_async_void_yield(1, 3, &TypeTag::Int).key(),
+            check_async_void_yield(1, DefSite::new(3, 0), &TypeTag::Int).key(),
             check_async_no_return(1, "x", &TypeTag::Int).key(),
-            check_async_return_mismatch(1, "x", &TypeTag::Int, 3, &TypeTag::String).key(),
+            check_async_return_mismatch(
+                1,
+                "x",
+                &TypeTag::Int,
+                DefSite::new(3, 0),
+                &TypeTag::String,
+            )
+            .key(),
             check_return_outside(1).key(),
             check_return_crosses_async(1).key(),
             check_undeclared_set(1, "x").key(),
@@ -8142,9 +8154,10 @@ mod tests {
             check_func_fallthrough("F", &TypeTag::Int).key(),
             check_func_no_return("F", &TypeTag::Int).key(),
             check_func_bare_return("F", &TypeTag::Int).key(),
-            check_func_void_yield("F", 3, &TypeTag::Int).key(),
+            check_func_void_yield("F", DefSite::new(3, 0), &TypeTag::Int).key(),
             check_func_no_value_return("F", &TypeTag::Int).key(),
-            check_func_return_mismatch("F", &TypeTag::Int, 3, &TypeTag::String).key(),
+            check_func_return_mismatch("F", &TypeTag::Int, DefSite::new(3, 0), &TypeTag::String)
+                .key(),
             check_unknown_function("F", "").key(),
             check_const_no_alias_at("step 1", "A::C", "A").key(),
             check_const_ambiguous_at("step 1", "A", "C", &std::collections::HashSet::new()).key(),

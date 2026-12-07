@@ -1233,7 +1233,7 @@ stores a single `TypeHarvestOrigin` enum (`File { file }` |
 enum, `executed_type_harvest_tag` matches on it, tests assert the
 `Host` variant.
 
-## 7d. DefSite unification (Slices 7d-1 and 7d-2 landed, uncommitted)
+## 7d. DefSite unification (Slices 7d-1 through 7d-3 landed, uncommitted)
 
 Slice 7d-1 defines the canonical `DefSite` in
 `crates/oxdock-core/src/exec/type_binder.rs` (`new`, `unknown`,
@@ -1282,11 +1282,33 @@ Remaining `line: usize` hits in `crates/oxdock-core/src/exec/`
 are the `DefSite` definition itself, the `static_check` owners
 (Slice 7d-3), and test helpers constructing parser `Step`s.
 
+Slice 7d-3 migrates the `static_check` owners plus the yielding
+diagnostics: `FuncSite.site`, `UnitFuncSite.site`,
+`FuncInfo.site`, `Scope.pos` (named `pos` beside the existing
+guard `site`), `step_pos(site, idx)`, the named `YieldedTy { tag,
+site }` bundle replacing the bare `(TypeTag, usize, usize)` tuple
+in `WalkOut.types`, the `nested:` key rendering
+`info.site.line`/`info.site.col`, `CollectedProbe.site`,
+`make_func_info`/`define_collected` taking `site: DefSite` with
+callers passing `DefSite::from_step(step)`, and the four
+yield-line diagnostics (`check_async_void_yield`,
+`check_async_return_mismatch`, `check_func_void_yield`,
+`check_func_return_mismatch`) taking `site: DefSite` and rendering
+`site.line`. Parser `Step` construction (`walk_wrapped`, test
+`func_step`/`step_at`/`lined`/`alias_step`/`funcdef_at` helpers)
+keeps its `line`/`col` fields. Pin: return-mismatch, void-yield,
+and async-yield tests cover the renamed paths with byte-identical
+messages. Gates: `cargo test --workspace --tests --no-fail-fast`
+2979 passed, 0 failed across 69 suites, `cargo clippy --workspace
+--all-targets --all-features -- -D warnings` clean, `cargo
+fmt --check` clean, fuzz seed file untouched. Acceptance grep
+`line: usize` in `crates/oxdock-core/src/exec/` hits only the
+`DefSite` definition and parser-`Step` test constructors.
+
 Replace every `line: usize, col: usize` field pair (about 41 sites
 in `oxdock-core`, including `FuncDefData` and call-site bundles)
 with the single `DefSite { line, col }` owner now canonical in
-`crates/oxdock-core/src/exec/type_binder.rs` (remaining owners
-land in Slices 7d-2 and 7d-3). One struct so coordinate
+`crates/oxdock-core/src/exec/type_binder.rs`. One struct so coordinate
 pairs can never transpose at a call site and the key rule
 (`func_scope_id`, `alias_decl_scope`, registration lookups) lives
 once. Land as a subtractive slice after the BitSet registry

@@ -77,20 +77,18 @@ use std::collections::{HashMap, HashSet};
 /// overloads. Single alias so the complex type appears once.
 type HomeFuncs = HashMap<(String, String), Vec<(Option<GuardExpr>, FuncInfo)>>;
 
-/// Function definition site: base name plus definition coordinates.
-/// A struct (not a `(name, line, col)` tuple) so call sites cannot
-/// swap the fields: `line` and `col` share a type and would mix
-/// silently in a tuple.
+/// Function definition site: base name plus definition site.
+/// A struct (not a `(name, DefSite)` tuple) so call sites cannot
+/// swap the fields: the bundle carries the name with its site.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct FuncSite {
     name: String,
-    line: usize,
-    col: usize,
+    site: super::type_binder::DefSite,
 }
 
 impl FuncSite {
-    fn new(name: String, line: usize, col: usize) -> Self {
-        Self { name, line, col }
+    fn new(name: String, site: super::type_binder::DefSite) -> Self {
+        Self { name, site }
     }
 
     /// Lift this site into its owning unit.
@@ -98,31 +96,24 @@ impl FuncSite {
         UnitFuncSite {
             unit,
             name: self.name.clone(),
-            line: self.line,
-            col: self.col,
+            site: self.site,
         }
     }
 }
 
 /// Unit-scoped function definition site: owning unit plus definition
-/// site. A struct (not a `(unit, name, line, col)` tuple) so the two
+/// site. A struct (not a `(unit, name, DefSite)` tuple) so the two
 /// `String` fields (`unit`, `name`) cannot be swapped silently.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct UnitFuncSite {
     unit: String,
     name: String,
-    line: usize,
-    col: usize,
+    site: super::type_binder::DefSite,
 }
 
 impl UnitFuncSite {
-    fn new(unit: String, name: String, line: usize, col: usize) -> Self {
-        Self {
-            unit,
-            name,
-            line,
-            col,
-        }
+    fn new(unit: String, name: String, site: super::type_binder::DefSite) -> Self {
+        Self { unit, name, site }
     }
 }
 
@@ -144,6 +135,7 @@ use super::{
     ExecState, FuncMeta, FuncParam, diagnostics as check_diag,
     import::{ClosureFile, ClosureSite},
     required_arity,
+    type_binder::DefSite,
 };
 
 /// Maximum expression nesting and nested-body descent. Parser-bounded
@@ -170,13 +162,15 @@ enum StaticTy {
 }
 
 /// One probed `FUNC` definition as collected: owned spellings plus
-/// return spelling, async flag, and body. Single owner for the probe
-/// shape, so the module-touch walk never indexes tuple positions.
+/// return spelling, async flag, body, and definition site. Single owner
+/// for the probe shape, so the module-touch walk never indexes tuple
+/// positions.
 struct CollectedProbe {
     params: Vec<oxdock_parser::SpelledParam>,
     return_type: String,
     is_async: bool,
     body: Vec<Step>,
+    site: super::type_binder::DefSite,
 }
 
 /// One collected script function: resolved params, body, and owning
@@ -195,8 +189,7 @@ struct FuncInfo {
     name: String,
     /// Definition site: distinguishes same-named block-local
     /// functions in different blocks of one unit.
-    line: usize,
-    col: usize,
+    site: super::type_binder::DefSite,
 }
 
 /// One top-level binding with its guard and constness. Guards ride along
@@ -340,13 +333,12 @@ struct Scope<'x> {
     loops: usize,
     switches: usize,
     site: Option<GuardExpr>,
-    /// Position of the current step for error attribution: source
-    /// line/column plus the walk index. Set per step by the body
+    /// Position of the current step for error attribution: the
+    /// definition site plus the walk index. Set per step by the body
     /// walk; nested walks overwrite it for their steps. Rendered only
     /// at the error site via [`step_pos`], exactly like the runtime
     /// `step_error` context.
-    line: usize,
-    col: usize,
+    pos: super::type_binder::DefSite,
     idx: usize,
 }
 
@@ -356,7 +348,7 @@ struct Scope<'x> {
 fn template_arg_ctx(scope: &Scope, qualified: &str, param: &str) -> String {
     format!(
         "{} in {}: {}() argument `${param}`",
-        step_pos(scope.line, scope.col, scope.idx),
+        step_pos(scope.pos, scope.idx),
         scope.label,
         qualified,
     )
@@ -379,12 +371,12 @@ fn step_ctx(idx: usize) -> String {
 /// rendering one for one: `step N` plus `line L` / `col C` when the
 /// step carries coordinates (parsed scripts do; hand-built steps keep
 /// the historical bare rendering).
-fn step_pos(line: usize, col: usize, idx: usize) -> String {
+fn step_pos(site: super::type_binder::DefSite, idx: usize) -> String {
     let mut loc = format!("step {}", idx + 1);
-    if line > 0 {
-        loc.push_str(&format!(", line {line}"));
-        if col > 0 {
-            loc.push_str(&format!(", col {col}"));
+    if site.line > 0 {
+        loc.push_str(&format!(", line {}", site.line));
+        if site.col > 0 {
+            loc.push_str(&format!(", col {}", site.col));
         }
     }
     loc
@@ -634,6 +626,7 @@ pub(crate) fn harvest_touches_module<P: ProcessManager>(
                 return_type: return_type.clone(),
                 is_async: *is_async,
                 body: body.clone(),
+                site: DefSite::from_step(step),
             }),
             _ => None,
         }) else {
@@ -648,8 +641,7 @@ pub(crate) fn harvest_touches_module<P: ProcessManager>(
             probe.is_async,
             &probe.body,
             Some(module),
-            0,
-            0,
+            probe.site,
         )?;
         if checker.func_touches_module(&probe_key)? {
             return Ok(Some(name.clone()));
@@ -2268,6 +2260,15 @@ struct Callee {
     host_params: Option<Vec<FuncParam>>,
 }
 
+/// One yielded value `RETURN`: its tag plus the definition site of
+/// the yielding step. A struct (never a bare `(TypeTag, usize,
+/// usize)` tuple) so the tag cannot transpose with the coordinates.
+#[derive(Clone, Debug)]
+struct YieldedTy {
+    tag: TypeTag,
+    site: super::type_binder::DefSite,
+}
+
 /// Outcome of walking one body: whether fallthrough is reachable,
 /// whether a live `RETURN` exists on some path, and the collected
 /// terminal types.
@@ -2275,7 +2276,7 @@ struct WalkOut {
     falls_through: bool,
     has_return: bool,
     bare_return: bool,
-    types: Vec<(TypeTag, usize, usize)>,
+    types: Vec<YieldedTy>,
 }
 
 /// Union of env names declared by direct top-level leaves (never
@@ -2668,7 +2669,7 @@ fn unit_earliest_calls(
         if super::import::unit_key(info.module.as_deref()) != unit {
             continue;
         }
-        let key = FuncSite::new(info.name.clone(), info.line, info.col);
+        let key = FuncSite::new(info.name.clone(), info.site);
         if callees.contains_key(&key) {
             continue;
         }
@@ -2834,8 +2835,7 @@ fn collect_body_scopes_lowered(
                         UnitFuncSite::new(
                             module_key.to_string(),
                             name.clone(),
-                            step.line,
-                            step.col,
+                            DefSite::from_step(step),
                         ),
                         unit_top.clone(),
                     );
@@ -2885,7 +2885,7 @@ fn patch_body_scopes_earliest_calls(
             if super::import::unit_key(info.module.as_deref()) != unit {
                 continue;
             }
-            let key = FuncSite::new(info.name.clone(), info.line, info.col);
+            let key = FuncSite::new(info.name.clone(), info.site);
             if seen.insert(key.clone()) {
                 out.push(key);
             }
@@ -3651,7 +3651,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     ) -> DiagnosticResult<()> {
         if !self.env_declared(env, name) {
             return Err(check_diag::check_undeclared_env(
-                &step_pos(scope.line, scope.col, scope.idx),
+                &step_pos(scope.pos, scope.idx),
                 scope.label,
                 prefix,
                 name,
@@ -3893,7 +3893,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             if args_src.len() < required || args_src.len() > total {
                 if required == total {
                     return Err(check_diag::check_template_arity_exact(
-                        &step_pos(scope.line, scope.col, scope.idx),
+                        &step_pos(scope.pos, scope.idx),
                         scope.label,
                         &qualified,
                         total,
@@ -3901,7 +3901,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     ));
                 }
                 return Err(check_diag::check_template_arity_range(
-                    &step_pos(scope.line, scope.col, scope.idx),
+                    &step_pos(scope.pos, scope.idx),
                     scope.label,
                     &qualified,
                     required,
@@ -3925,7 +3925,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         && !allowed.contains(&s.as_str())
                     {
                         return Err(check_diag::check_template_arg_allowed(
-                            &step_pos(scope.line, scope.col, scope.idx),
+                            &step_pos(scope.pos, scope.idx),
                             scope.label,
                             &qualified,
                             &param.name,
@@ -4113,8 +4113,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         is_async: bool,
         body: &[Step],
         module: Option<&str>,
-        line: usize,
-        col: usize,
+        site: super::type_binder::DefSite,
     ) -> DiagnosticResult<FuncInfo> {
         let resolved = Self::resolve_params_with_targets(
             self.exec,
@@ -4139,8 +4138,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             body: body.to_vec(),
             module: module.map(|m| m.to_string()),
             name: name.to_string(),
-            line,
-            col,
+            site,
         })
     }
 
@@ -4205,11 +4203,9 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         is_async: bool,
         body: &[Step],
         module: Option<&str>,
-        line: usize,
-        col: usize,
+        site: super::type_binder::DefSite,
     ) -> DiagnosticResult<()> {
-        let info =
-            self.make_func_info(name, params, return_type, is_async, body, module, line, col)?;
+        let info = self.make_func_info(name, params, return_type, is_async, body, module, site)?;
         for key in keys {
             self.funcs.insert(key, info.clone());
         }
@@ -4243,8 +4239,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     *is_async,
                     body,
                     Some(file.key.as_str()),
-                    step.line,
-                    step.col,
+                    DefSite::from_step(step),
                 )?;
                 self.harvest_first.insert(key, info);
             }
@@ -4275,8 +4270,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 *is_async,
                 body,
                 module,
-                step.line,
-                step.col,
+                DefSite::from_step(step),
             )?;
             self.home_funcs
                 .entry((owner.to_string(), name.clone()))
@@ -4390,8 +4384,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 *is_async,
                 body,
                 module,
-                step.line,
-                step.col,
+                DefSite::from_step(step),
             )?;
             return Ok(());
         }
@@ -4534,8 +4527,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                                     *is_async,
                                     body,
                                     Some(module),
-                                    step.line,
-                                    step.col,
+                                    DefSite::from_step(step),
                                 )?;
                             }
                             None => {
@@ -4553,8 +4545,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                                     *is_async,
                                     body,
                                     Some(module),
-                                    step.line,
-                                    step.col,
+                                    DefSite::from_step(step),
                                 )?;
                             }
                         }
@@ -4604,8 +4595,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 loops: 0,
                 switches: 0,
                 site: None,
-                line: 0,
-                col: 0,
+                pos: DefSite::unknown(),
                 idx: 0,
             };
             let mut visible = 0usize;
@@ -4631,8 +4621,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             loops: 0,
             switches: 0,
             site: None,
-            line: 0,
-            col: 0,
+            pos: DefSite::unknown(),
             idx: 0,
         };
         let mut visible = 0usize;
@@ -4731,9 +4720,9 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             // cases. Uncalled bodies keep the full union (dead code
             // stays lenient). The runtime seeds the same view from the
             // caller bottom const frame; keep the two in lockstep.
-            let scoped =
-                self.entry_let_scopes
-                    .get(&FuncSite::new(info.name.clone(), info.line, info.col));
+            let scoped = self
+                .entry_let_scopes
+                .get(&FuncSite::new(info.name.clone(), info.site));
             let source: &[GuardedLet] = match scoped {
                 Some(scope) => scope,
                 None => &self.entry_lets,
@@ -4755,8 +4744,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             loops: 0,
             switches: 0,
             site: None,
-            line: 0,
-            col: 0,
+            pos: DefSite::unknown(),
             idx: 0,
         };
         // Function-local imports scope to this body (mirroring the
@@ -4784,11 +4772,10 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         let unit = super::import::unit_key(info.module.as_deref());
         let mut own_shapes: Option<HashMap<String, Option<TypeTag>>> = None;
         if info.module.is_none() {
-            if let Some(scoped) = self.entry_harvest_scopes.get(&FuncSite::new(
-                info.name.clone(),
-                info.line,
-                info.col,
-            )) {
+            if let Some(scoped) = self
+                .entry_harvest_scopes
+                .get(&FuncSite::new(info.name.clone(), info.site))
+            {
                 own_shapes = Some(self.harvest_shapes_for_names(scoped));
             } else if let Some(top) = self.top_harvests.get(unit) {
                 own_shapes = Some(self.harvest_shapes_for_names(top));
@@ -4796,8 +4783,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         } else if let Some(scoped) = self.file_harvest_scopes.get(&UnitFuncSite::new(
             unit.to_string(),
             info.name.clone(),
-            info.line,
-            info.col,
+            info.site,
         )) {
             // Called during the file's own init: observe only
             // harvests executed before the earliest in-file call.
@@ -4830,8 +4816,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             .get(&UnitFuncSite::new(
                 unit.to_string(),
                 info.name.clone(),
-                info.line,
-                info.col,
+                info.site,
             ))
             .cloned();
         let saved = overlay.map(|targets| std::mem::replace(&mut self.alias_targets, targets));
@@ -4868,18 +4853,25 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             return Err(check_diag::check_func_bare_return(key, declared));
         }
         if is_void {
-            if let Some((ty, line, _col)) = out.types.first() {
-                return Err(check_diag::check_func_void_yield(key, *line, ty));
+            if let Some(yielded) = out.types.first() {
+                return Err(check_diag::check_func_void_yield(
+                    key,
+                    yielded.site,
+                    &yielded.tag,
+                ));
             }
             return Ok(StaticTy::Void);
         }
         if out.types.is_empty() {
             return Err(check_diag::check_func_no_value_return(key, declared));
         }
-        for (ty, line, _col) in &out.types {
-            if !is_compatible(ty, declared) {
+        for yielded in &out.types {
+            if !is_compatible(&yielded.tag, declared) {
                 return Err(check_diag::check_func_return_mismatch(
-                    key, declared, *line, ty,
+                    key,
+                    declared,
+                    yielded.site,
+                    &yielded.tag,
                 ));
             }
         }
@@ -4917,8 +4909,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             loops: scope.loops,
             switches: scope.switches,
             site,
-            line: step.line,
-            col: step.col,
+            pos: DefSite::from_step(step),
             idx: visible_idx,
         };
         let scope = &scoped;
@@ -5035,8 +5026,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                             loops: scope.loops,
                             switches: scope.switches,
                             site: site.clone(),
-                            line: block_site.line,
-                            col: block_site.col,
+                            pos: *block_site,
                             idx: scope.idx,
                         };
                         for name in names {
@@ -5050,8 +5040,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         loops: scope.loops,
                         switches: scope.switches,
                         site,
-                        line: scope.line,
-                        col: scope.col,
+                        pos: scope.pos,
                         idx: scope.idx,
                     };
                     let inner =
@@ -5348,8 +5337,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             loops: 0,
             switches: 0,
             site: scope.site.clone(),
-            line: scope.line,
-            col: scope.col,
+            pos: scope.pos,
             idx: scope.idx,
         };
         let inner = self.walk_body(body, &mut fork, &task, depth + 1)?;
@@ -5375,8 +5363,12 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             ));
         }
         if matches!(payload, TypeTag::Void) {
-            if let Some((ty, line, _col)) = inner.types.first() {
-                return Err(check_diag::check_async_void_yield(idx + 1, *line, ty));
+            if let Some(yielded) = inner.types.first() {
+                return Err(check_diag::check_async_void_yield(
+                    idx + 1,
+                    yielded.site,
+                    &yielded.tag,
+                ));
             }
         } else if inner.types.is_empty() {
             if !matches!(payload, TypeTag::Any) {
@@ -5387,14 +5379,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 ));
             }
         } else {
-            for (ty, line, _col) in &inner.types {
-                if !is_compatible(ty, &payload) {
+            for yielded in &inner.types {
+                if !is_compatible(&yielded.tag, &payload) {
                     return Err(check_diag::check_async_return_mismatch(
                         idx + 1,
                         &clean_var(var),
                         tag,
-                        *line,
-                        ty,
+                        yielded.site,
+                        &yielded.tag,
                     ));
                 }
             }
@@ -5572,7 +5564,10 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 out.has_return = true;
                 out.falls_through = false;
                 if let StaticTy::Ty(tag) = ty {
-                    out.types.push((tag, scope.line, scope.col));
+                    out.types.push(YieldedTy {
+                        tag,
+                        site: scope.pos,
+                    });
                 }
                 Ok(out)
             }
@@ -5747,8 +5742,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     body: body.clone(),
                     module: env.module.as_ref().map(|scope| scope.key.clone()),
                     name: name.clone(),
-                    line: step.line,
-                    col: step.col,
+                    site: DefSite::from_step(step),
                 };
                 // Register before validating the body: later steps in
                 // this walk resolve the nested def (mirroring runtime
@@ -5845,8 +5839,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     loops: 0,
                     switches: 0,
                     site: scope.site.clone(),
-                    line: scope.line,
-                    col: scope.col,
+                    pos: scope.pos,
                     idx: scope.idx,
                 };
                 self.walk_body(body, &mut fork, &task, depth + 1)?;
@@ -5998,7 +5991,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 for name in header_env {
                     self.check_env_name(env, name, "env:", scope).map_err(|_| {
                         check_diag::check_remote_undeclared_env(
-                            &step_pos(scope.line, scope.col, scope.idx),
+                            &step_pos(scope.pos, scope.idx),
                             scope.label,
                             target,
                             name,
@@ -6015,8 +6008,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     loops: 0,
                     switches: 0,
                     site: None,
-                    line: scope.line,
-                    col: scope.col,
+                    pos: scope.pos,
                     idx: scope.idx,
                 };
                 self.walk_body(body, &mut sealed, &remote, depth + 1)?;
@@ -6511,7 +6503,10 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 for frame in self.nested.iter().rev() {
                     if let Some(info) = frame.get(base) {
                         let info = info.clone();
-                        let key = format!("nested:{}:{base}:{}:{}", self.unit, info.line, info.col);
+                        let key = format!(
+                            "nested:{}:{base}:{}:{}",
+                            self.unit, info.site.line, info.site.col
+                        );
                         return Some((info, key));
                     }
                 }
@@ -6789,7 +6784,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         use super::native::{
             ConstWalkError, const_terminal_files, missing_const_hint, unified_const_tag,
         };
-        let at = || step_pos(scope.line, scope.col, scope.idx);
+        let at = || step_pos(scope.pos, scope.idx);
         let qualified = oxdock_parser::qualify(alias, name);
         let view = CheckerConstView {
             exports: &self.module_const_exports,
@@ -7271,8 +7266,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         loops: 0,
                         switches: 0,
                         site: scope.site.clone(),
-                        line: scope.line,
-                        col: scope.col,
+                        pos: scope.pos,
                         idx: scope.idx,
                     },
                     depth + 1,
@@ -7287,10 +7281,10 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     return Ok(StaticTy::Void);
                 }
                 let mut unified: Option<TypeTag> = None;
-                for (ty, _, _) in out.types {
+                for yielded in out.types {
                     unified = Some(match unified {
-                        None => ty,
-                        Some(acc) => unify(acc, ty, &at())?,
+                        None => yielded.tag,
+                        Some(acc) => unify(acc, yielded.tag, &at())?,
                     });
                 }
                 Ok(StaticTy::Ty(unified.expect("has_return implies a type")))
