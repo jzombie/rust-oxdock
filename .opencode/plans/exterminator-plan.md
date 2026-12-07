@@ -749,6 +749,29 @@ deletion, so the binder error paths have stable owners.
    2962 passed; oxdock-core lib 652 ok; `cargo clippy --workspace
    --all-targets --all-features -- -D warnings` green; `cargo fmt
    --check` clean).
+   Slice 7b-2 landed (uncommitted): CLI keys live once.
+   `oxdock-cli/src/errors.rs` gains 58 `KEY_CLI_*` consts
+   (one per distinct `cli.*` key, directly above its owning
+   constructor, carrying the constructor `#[cfg]` so lean/net/mcp/
+   windows builds keep the const and its owner in sync);
+   every constructor body routes through its const; the two
+   production `err.key() == "cli..."` guards in `lib.rs` cite
+   `errors::KEY_*`; every literal key assertion cites the const
+   (`errors.rs` tests bare via `super::*`, `endpoints.rs` and
+   `lib.rs` tests via `crate::errors::`). Zero `"cli.` literals
+   remain outside const definitions in the CLI crate (verified by
+   grep). No behavior change (identical key strings; constructor
+   signatures untouched). Pin: the key tables in `errors.rs` tests
+   plus the `endpoints.rs`/`lib.rs` assertions execute the const
+   path on both sides (cli suite 50 plus 12 green, lean
+   `cargo check --no-default-features` plus both-cfg clippy clean).
+   Neuter verified: reverting `listen_port_zero` to a typo literal
+   fails `endpoints::tests::listen_forms` and
+   `errors::tests::net_shape_errors_carry_stable_keys`. Full workspace
+   suite re-verified green after the slice (EXIT=0, zero failures,
+   2962 passed; oxdock-core lib 652 ok; `cargo clippy --workspace
+   --all-targets --all-features -- -D warnings` green; `cargo fmt
+   --check` clean).
 
 ## 7c. RetainedTypeHarvest origin enum (done)
 

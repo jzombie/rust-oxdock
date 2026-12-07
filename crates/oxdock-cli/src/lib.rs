@@ -292,11 +292,11 @@ pub fn run() -> DiagnosticResult<()> {
     // binary exits 0.
     let opts = match Options::parse(&mut args, &workspace_root) {
         Ok(opts) => opts,
-        Err(err) if err.key() == "cli.version_requested" => {
+        Err(err) if err.key() == errors::KEY_CLI_VERSION_REQUESTED => {
             println!("{err}");
             return Ok(());
         }
-        Err(err) if err.key() == "cli.help_requested" => {
+        Err(err) if err.key() == errors::KEY_CLI_HELP_REQUESTED => {
             print!("{err}");
             return Ok(());
         }
@@ -1697,7 +1697,7 @@ mod tests {
             let mut args = vec![flag.to_string()].into_iter();
             let err = Options::parse(&mut args, workspace.as_guarded_path())
                 .expect_err("version flag must not parse as options");
-            assert_eq!(err.key(), "cli.version_requested");
+            assert_eq!(err.key(), crate::errors::KEY_CLI_VERSION_REQUESTED);
             assert_eq!(err.to_string(), version());
         }
     }
@@ -1715,7 +1715,7 @@ mod tests {
             let mut args = vec![flag.to_string()].into_iter();
             let err = Options::parse(&mut args, workspace.as_guarded_path())
                 .expect_err("help flag must not parse as options");
-            assert_eq!(err.key(), "cli.help_requested");
+            assert_eq!(err.key(), crate::errors::KEY_CLI_HELP_REQUESTED);
             assert_eq!(err.to_string(), usage());
         }
     }
@@ -2111,7 +2111,7 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.to_string().contains("SSH"), "{err}");
-        assert_eq!(err.key(), "cli.module_unlinked", "{err}");
+        assert_eq!(err.key(), crate::errors::KEY_CLI_MODULE_UNLINKED, "{err}");
         Ok(())
     }
 
@@ -2136,7 +2136,7 @@ mod tests {
                 .expect_err("endpoint flag must fail without net");
             assert!(err.to_string().contains("`net` feature"), "{err:?}");
             // Typed path: stable key survives rewording.
-            assert_eq!(err.key(), "cli.feature_required");
+            assert_eq!(err.key(), crate::errors::KEY_CLI_FEATURE_REQUIRED);
         }
         let mut args = vec!["--offline".to_string(), "-".to_string()].into_iter();
         let opts = Options::parse(&mut args, workspace.as_guarded_path()).expect("parse");
@@ -2179,7 +2179,7 @@ mod tests {
         };
         assert!(err.to_string().contains("NET"), "{err}");
         // Known-but-unlinked: the failure names the module and the key.
-        assert_eq!(err.key(), "cli.module_unlinked", "{err}");
+        assert_eq!(err.key(), crate::errors::KEY_CLI_MODULE_UNLINKED, "{err}");
         Ok(())
     }
 
@@ -2215,7 +2215,7 @@ mod tests {
     fn unlinked_module_error_needs_a_real_import() {
         let err =
             super::unlinked_module_error("IMPORT [STD, NET]\n").expect("real import must map");
-        assert_eq!(err.key(), "cli.module_unlinked");
+        assert_eq!(err.key(), crate::errors::KEY_CLI_MODULE_UNLINKED);
         assert!(super::unlinked_module_error("// IMPORT [NET]\nECHO hi\n").is_none());
         assert!(super::unlinked_module_error("ECHO \"IMPORT [NET]\"\n").is_none());
         assert!(super::unlinked_module_error("ECHO hi\n").is_none());

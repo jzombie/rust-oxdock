@@ -156,11 +156,11 @@ mod tests {
             SocketAddr::from(([0, 0, 0, 0], 2251))
         );
         for (bad, key) in [
-            ("", "cli.listen_requires_address"),
-            ("0", "cli.listen_port_zero"),
-            ("0.0.0.0:0", "cli.listen_port_zero"),
-            ("not-an-addr", "cli.listen_address_invalid"),
-            ("2251:0", "cli.listen_address_invalid"),
+            ("", crate::errors::KEY_CLI_LISTEN_REQUIRES_ADDRESS),
+            ("0", crate::errors::KEY_CLI_LISTEN_PORT_ZERO),
+            ("0.0.0.0:0", crate::errors::KEY_CLI_LISTEN_PORT_ZERO),
+            ("not-an-addr", crate::errors::KEY_CLI_LISTEN_ADDRESS_INVALID),
+            ("2251:0", crate::errors::KEY_CLI_LISTEN_ADDRESS_INVALID),
         ] {
             let err = parse_listen_arg(bad).expect_err("bad listen must fail");
             assert_eq!(err.key(), key, "{bad}: {err}");
@@ -181,10 +181,13 @@ mod tests {
             )
         );
         for (bad, key) in [
-            ("", "cli.publish_requires_shape"),
-            ("2251", "cli.publish_requires_shape"),
-            ("abc:2251", "cli.publish_outer_invalid"),
-            ("2222:127.0.0.1:2251", "cli.publish_outer_invalid"),
+            ("", crate::errors::KEY_CLI_PUBLISH_REQUIRES_SHAPE),
+            ("2251", crate::errors::KEY_CLI_PUBLISH_REQUIRES_SHAPE),
+            ("abc:2251", crate::errors::KEY_CLI_PUBLISH_OUTER_INVALID),
+            (
+                "2222:127.0.0.1:2251",
+                crate::errors::KEY_CLI_PUBLISH_OUTER_INVALID,
+            ),
         ] {
             let err = parse_publish_arg(bad).expect_err("bad publish must fail");
             assert_eq!(err.key(), key, "{bad}: {err}");
@@ -194,7 +197,7 @@ mod tests {
         #[cfg(feature = "net")]
         {
             let err = parse_publish_arg("2222:0").expect_err("bad inner must fail");
-            assert_eq!(err.key(), "cli.publish_inner_invalid");
+            assert_eq!(err.key(), crate::errors::KEY_CLI_PUBLISH_INNER_INVALID);
         }
     }
 
@@ -228,7 +231,7 @@ mod tests {
             ..EndpointFlags::default()
         };
         let err = build_registry(&flags).expect_err("offline plus listen must fail");
-        assert_eq!(err.key(), "cli.offline_conflict");
+        assert_eq!(err.key(), crate::errors::KEY_CLI_OFFLINE_CONFLICT);
         let flags = EndpointFlags {
             publishes: vec![
                 (SocketAddr::from(([0, 0, 0, 0], 2222)), "2251".to_string()),
@@ -237,7 +240,7 @@ mod tests {
             ..EndpointFlags::default()
         };
         let err = build_registry(&flags).expect_err("duplicate inner must fail");
-        assert_eq!(err.key(), "cli.endpoint_duplicate_inner");
+        assert_eq!(err.key(), crate::errors::KEY_CLI_ENDPOINT_DUPLICATE_INNER);
         let flags = EndpointFlags {
             publishes: vec![
                 (SocketAddr::from(([0, 0, 0, 0], 2222)), "2251".to_string()),
@@ -246,7 +249,7 @@ mod tests {
             ..EndpointFlags::default()
         };
         let err = build_registry(&flags).expect_err("duplicate outer must fail");
-        assert_eq!(err.key(), "cli.endpoint_duplicate_outer");
+        assert_eq!(err.key(), crate::errors::KEY_CLI_ENDPOINT_DUPLICATE_OUTER);
     }
 
     #[cfg(feature = "net")]
@@ -257,6 +260,6 @@ mod tests {
             ..EndpointFlags::default()
         };
         let err = build_registry(&flags).expect_err("bad inner must fail");
-        assert_eq!(err.key(), "cli.publish_inner_invalid");
+        assert_eq!(err.key(), crate::errors::KEY_CLI_PUBLISH_INNER_INVALID);
     }
 }

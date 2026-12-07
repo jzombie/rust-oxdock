@@ -84,23 +84,33 @@ pub fn usage() -> String {
         .to_string()
 }
 
+pub const KEY_CLI_HELP_REQUESTED: &str = "cli.help_requested";
+
 /// `--help`/`-h`: not a failure, but surfaces through the parse
 /// result so `run()` can print usage and exit 0 without the parser
 /// exiting the process itself (public library API). Message is the
 /// full usage text byte for byte.
 pub fn help_requested() -> Diagnostic {
-    Diagnostic::new("cli.help_requested", usage(), Diagnostic::make_fields(&[]))
+    Diagnostic::new(
+        KEY_CLI_HELP_REQUESTED,
+        usage(),
+        Diagnostic::make_fields(&[]),
+    )
 }
+
+pub const KEY_CLI_VERSION_REQUESTED: &str = "cli.version_requested";
 
 /// `--version`/`-V`/`-v`: same contract as `--help`. Message is the
 /// version line byte for byte.
 pub fn version_requested() -> Diagnostic {
     Diagnostic::new(
-        "cli.version_requested",
+        KEY_CLI_VERSION_REQUESTED,
         super::version(),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_CLI_FEATURE_REQUIRED: &str = "cli.feature_required";
 
 /// A flag needing a Cargo feature this build lacks. Takes the flag and
 /// the feature that would provide it; both ride as structured fields.
@@ -108,80 +118,96 @@ pub fn feature_required(flag: &str, feature: &str) -> Diagnostic {
     let message =
         format!("{flag} requires the `{feature}` feature (rebuild with --features {feature})");
     Diagnostic::new(
-        "cli.feature_required",
+        KEY_CLI_FEATURE_REQUIRED,
         message,
         Diagnostic::make_fields(&[("flag", flag), ("feature", feature)]),
     )
 }
 
+pub const KEY_CLI_OFFLINE_CONFLICT: &str = "cli.offline_conflict";
+
 /// `--offline` combined with socket flags.
 pub fn offline_conflict() -> Diagnostic {
     Diagnostic::new(
-        "cli.offline_conflict",
+        KEY_CLI_OFFLINE_CONFLICT,
         "--offline conflicts with --listen/-p (offline runs open no sockets)".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
 
+pub const KEY_CLI_ENDPOINT_DUPLICATE_INNER: &str = "cli.endpoint_duplicate_inner";
+
 /// Same virtual endpoint mapped twice.
 pub fn endpoint_duplicate_inner(endpoint: &str) -> Diagnostic {
     let message = format!("virtual endpoint '{endpoint}' is mapped twice");
     Diagnostic::new(
-        "cli.endpoint_duplicate_inner",
+        KEY_CLI_ENDPOINT_DUPLICATE_INNER,
         message,
         Diagnostic::make_fields(&[("endpoint", endpoint)]),
     )
 }
 
+pub const KEY_CLI_ENDPOINT_DUPLICATE_OUTER: &str = "cli.endpoint_duplicate_outer";
+
 /// Same outer socket address mapped twice.
 pub fn endpoint_duplicate_outer(addr: &str) -> Diagnostic {
     let message = format!("outer socket address {addr} is mapped twice");
     Diagnostic::new(
-        "cli.endpoint_duplicate_outer",
+        KEY_CLI_ENDPOINT_DUPLICATE_OUTER,
         message,
         Diagnostic::make_fields(&[("address", addr)]),
     )
 }
 
+pub const KEY_CLI_LISTEN_REQUIRES_ADDRESS: &str = "cli.listen_requires_address";
+
 /// `--listen` without a value: an address is required.
 pub fn listen_requires_address() -> Diagnostic {
     Diagnostic::new(
-        "cli.listen_requires_address",
+        KEY_CLI_LISTEN_REQUIRES_ADDRESS,
         "--listen requires an address ([host:]port)".to_string(),
         Diagnostic::make_fields(&[("flag", "--listen")]),
     )
 }
 
+pub const KEY_CLI_LISTEN_PORT_NUMERIC: &str = "cli.listen_port_numeric";
+
 /// `--listen` with a non-numeric bare port.
 pub fn listen_port_numeric(raw: &str) -> Diagnostic {
     let message = format!("--listen port must be numeric 1-65535, got {raw:?}");
     Diagnostic::new(
-        "cli.listen_port_numeric",
+        KEY_CLI_LISTEN_PORT_NUMERIC,
         message,
         Diagnostic::make_fields(&[("flag", "--listen"), ("got", raw)]),
     )
 }
 
+pub const KEY_CLI_LISTEN_PORT_ZERO: &str = "cli.listen_port_zero";
+
 /// `--listen` port `0`: an exposed ephemeral port has no stable
 /// service key (that shape belongs to `-p 0:<endpoint>`).
 pub fn listen_port_zero() -> Diagnostic {
     Diagnostic::new(
-        "cli.listen_port_zero",
+        KEY_CLI_LISTEN_PORT_ZERO,
         "--listen port 0 has no stable service key (use -p 0:<endpoint> for an ephemeral outer port)"
             .to_string(),
         Diagnostic::make_fields(&[("flag", "--listen")]),
     )
 }
 
+pub const KEY_CLI_LISTEN_ADDRESS_INVALID: &str = "cli.listen_address_invalid";
+
 /// `--listen` with an unparsable socket address.
 pub fn listen_address_invalid(raw: &str) -> Diagnostic {
     let message = format!("--listen address must be [host:]port (try 0.0.0.0:2251), got {raw:?}");
     Diagnostic::new(
-        "cli.listen_address_invalid",
+        KEY_CLI_LISTEN_ADDRESS_INVALID,
         message,
         Diagnostic::make_fields(&[("flag", "--listen"), ("got", raw)]),
     )
 }
+
+pub const KEY_CLI_PUBLISH_REQUIRES_SHAPE: &str = "cli.publish_requires_shape";
 
 /// `-p` without the `outer:inner` shape, or with an empty inner.
 pub fn publish_requires_shape(raw: &str) -> Diagnostic {
@@ -189,11 +215,13 @@ pub fn publish_requires_shape(raw: &str) -> Diagnostic {
         "-p requires [host:]outer:inner (try -p 2222:2251 or -p 127.0.0.1:1234:ssh-server), got {raw:?}"
     );
     Diagnostic::new(
-        "cli.publish_requires_shape",
+        KEY_CLI_PUBLISH_REQUIRES_SHAPE,
         message,
         Diagnostic::make_fields(&[("flag", "-p"), ("got", raw)]),
     )
 }
+
+pub const KEY_CLI_PUBLISH_OUTER_INVALID: &str = "cli.publish_outer_invalid";
 
 /// `-p` with an unparsable outer address.
 pub fn publish_outer_invalid(raw: &str) -> Diagnostic {
@@ -201,11 +229,14 @@ pub fn publish_outer_invalid(raw: &str) -> Diagnostic {
         "-p outer address invalid in {raw:?} (expected a port 0-65535 or a [host:]port address)"
     );
     Diagnostic::new(
-        "cli.publish_outer_invalid",
+        KEY_CLI_PUBLISH_OUTER_INVALID,
         message,
         Diagnostic::make_fields(&[("flag", "-p"), ("got", raw)]),
     )
 }
+
+#[cfg(feature = "net")]
+pub const KEY_CLI_PUBLISH_INNER_INVALID: &str = "cli.publish_inner_invalid";
 
 /// `-p` inner endpoint rejected by the endpoint grammar. Takes the
 /// underlying `Diagnostic` and inlines its `flatten_chain` text so
@@ -219,11 +250,13 @@ pub fn publish_inner_invalid(raw: &str, reason: Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(&reason);
     let message = format!("-p inner endpoint invalid in {raw:?}: {reason_text}");
     Diagnostic::new(
-        "cli.publish_inner_invalid",
+        KEY_CLI_PUBLISH_INNER_INVALID,
         message,
         Diagnostic::make_fields(&[("flag", "-p"), ("got", raw), ("reason", &reason_text)]),
     )
 }
+
+pub const KEY_CLI_MODULE_UNLINKED: &str = "cli.module_unlinked";
 
 /// Script imports a module the CLI knows but this build did not link.
 /// Takes the module name and the Cargo feature that would link it.
@@ -231,11 +264,13 @@ pub fn module_unlinked(module: &str, feature: &str) -> Diagnostic {
     let message =
         format!("module `{module}` is known but not linked (rebuild with --features {feature})");
     Diagnostic::new(
-        "cli.module_unlinked",
+        KEY_CLI_MODULE_UNLINKED,
         message,
         Diagnostic::make_fields(&[("module", module), ("feature", feature)]),
     )
 }
+
+pub const KEY_CLI_UNEXPECTED_FLAG: &str = "cli.unexpected_flag";
 
 /// Unknown `--long` / `-s` flag. Takes the bare name plus whether it
 /// was long (`--name`) or short (`-n`); the template owns the dashes.
@@ -243,39 +278,47 @@ pub fn unexpected_flag(name: &str, long: bool) -> Diagnostic {
     let prefix = if long { "--" } else { "-" };
     let message = format!("unexpected flag: {prefix}{name}");
     Diagnostic::new(
-        "cli.unexpected_flag",
+        KEY_CLI_UNEXPECTED_FLAG,
         message,
         Diagnostic::make_fields(&[("flag", name)]),
     )
 }
 
+pub const KEY_CLI_SCRIPT_FLAG_NEEDS_PATH: &str = "cli.script_flag_needs_path";
+
 /// `--script` without a value.
 pub fn script_flag_needs_path() -> Diagnostic {
     Diagnostic::new(
-        "cli.script_flag_needs_path",
+        KEY_CLI_SCRIPT_FLAG_NEEDS_PATH,
         "--script requires a path".to_string(),
         Diagnostic::make_fields(&[("flag", "--script")]),
     )
 }
 
+pub const KEY_CLI_SCRIPT_NOT_LOCAL: &str = "cli.script_not_local";
+
 /// SCRIPT positional that is a URL, not a workspace path.
 pub fn script_not_local(text: &str) -> Diagnostic {
     let message = format!("not a local path: {text:?} (pass a workspace path or `-` for stdin)");
     Diagnostic::new(
-        "cli.script_not_local",
+        KEY_CLI_SCRIPT_NOT_LOCAL,
         message,
         Diagnostic::make_fields(&[("got", text)]),
     )
 }
 
+pub const KEY_CLI_ARG_NOT_UTF8: &str = "cli.arg_not_utf8";
+
 /// OS argument that is not valid UTF-8.
 pub fn arg_not_utf8() -> Diagnostic {
     Diagnostic::new(
-        "cli.arg_not_utf8",
+        KEY_CLI_ARG_NOT_UTF8,
         "argument must be UTF-8".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_CLI_ARG_LEX_ERROR: &str = "cli.arg_lex_error";
 
 /// lexopt plumbing failure. Takes the underlying failure;
 /// `{reason:#}` formatting lives here so call sites stay
@@ -283,20 +326,25 @@ pub fn arg_not_utf8() -> Diagnostic {
 pub fn arg_lex_error(reason: &lexopt::Error) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     Diagnostic::new(
-        "cli.arg_lex_error",
+        KEY_CLI_ARG_LEX_ERROR,
         reason_text.clone(),
         Diagnostic::make_fields(&[("reason", &reason_text)]),
     )
 }
 
+pub const KEY_CLI_REMOTE_REQUIRES_VALUE: &str = "cli.remote_requires_value";
+
 /// `--remote` without a value.
 pub fn remote_requires_value() -> Diagnostic {
     Diagnostic::new(
-        "cli.remote_requires_value",
+        KEY_CLI_REMOTE_REQUIRES_VALUE,
         "--remote requires <target>=\"<command>\"".to_string(),
         Diagnostic::make_fields(&[("flag", "--remote")]),
     )
 }
+
+#[cfg(not(feature = "net"))]
+pub const KEY_CLI_REMOTE_REQUIRES_SHAPE: &str = "cli.remote_requires_shape";
 
 /// `--remote` without the `<target>="<command>"` shape (lean pure
 /// validator, kept live so the flag stays diagnosed without `net`).
@@ -304,21 +352,25 @@ pub fn remote_requires_value() -> Diagnostic {
 pub fn remote_requires_shape(raw: &str) -> Diagnostic {
     let message = format!("invalid --remote {raw:?}: expected <target>=\"<command>\"");
     Diagnostic::new(
-        "cli.remote_requires_shape",
+        KEY_CLI_REMOTE_REQUIRES_SHAPE,
         message,
         Diagnostic::make_fields(&[("flag", "--remote"), ("got", raw)]),
     )
 }
 
+pub const KEY_CLI_SCRIPT_STDIN_MISSING: &str = "cli.script_stdin_missing";
+
 /// No piped script on stdin and no `--shell` to justify emptiness.
 pub fn script_stdin_missing() -> Diagnostic {
     Diagnostic::new(
-        "cli.script_stdin_missing",
+        KEY_CLI_SCRIPT_STDIN_MISSING,
         "no stdin detected; pass --script <file> or pipe a script into stdin (use --script - if explicit)"
             .to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_CLI_GUARD_WORKSPACE_ROOT: &str = "cli.guard_workspace_root";
 
 /// Workspace root discovery failed. Takes the underlying failure;
 /// the outer text matches the retired bare context byte for byte.
@@ -326,11 +378,13 @@ pub fn guard_workspace_root(reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("guard workspace root: {reason_text}");
     Diagnostic::new(
-        "cli.guard_workspace_root",
+        KEY_CLI_GUARD_WORKSPACE_ROOT,
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
     )
 }
+
+pub const KEY_CLI_GUARD_SCRIPT_PATH: &str = "cli.guard_script_path";
 
 /// Script path rejected by the workspace guard. Takes the path and
 /// the underlying failure; shared by both parse sites (one key).
@@ -338,11 +392,13 @@ pub fn guard_script_path(path: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("guard script path {path}: {reason_text}");
     Diagnostic::new(
-        "cli.guard_script_path",
+        KEY_CLI_GUARD_SCRIPT_PATH,
         message,
         Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
     )
 }
+
+pub const KEY_CLI_READ_SCRIPT_AT: &str = "cli.read_script_at";
 
 /// Script file unreadable. Takes the display path and the underlying
 /// failure; the outer text matches the retired bare context byte
@@ -351,11 +407,13 @@ pub fn read_script_at(path: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("failed to read script at {path}: {reason_text}");
     Diagnostic::new(
-        "cli.read_script_at",
+        KEY_CLI_READ_SCRIPT_AT,
         message,
         Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
     )
 }
+
+pub const KEY_CLI_READ_SCRIPT_STDIN: &str = "cli.read_script_stdin";
 
 /// Piped script unreadable from stdin. Takes the underlying I/O
 /// failure; the text is inlined, so no source rides along. Shared
@@ -364,11 +422,13 @@ pub fn read_script_stdin(reason: &std::io::Error) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("failed to read script from stdin: {reason_text}");
     Diagnostic::new(
-        "cli.read_script_stdin",
+        KEY_CLI_READ_SCRIPT_STDIN,
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
     )
 }
+
+pub const KEY_CLI_CREATE_SHELL_TEMP_DIR: &str = "cli.create_shell_temp_dir";
 
 /// Shell snapshot directory failed to materialize. Takes the
 /// underlying failure; shared by both snapshot arms (one key).
@@ -376,41 +436,51 @@ pub fn create_shell_temp_dir(reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("failed to create shell temp dir: {reason_text}");
     Diagnostic::new(
-        "cli.create_shell_temp_dir",
+        KEY_CLI_CREATE_SHELL_TEMP_DIR,
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
     )
 }
 
+pub const KEY_CLI_SHELL_NEEDS_TTY: &str = "cli.shell_needs_tty";
+
 /// `--shell` without a controlling terminal.
 pub fn shell_needs_tty() -> Diagnostic {
     Diagnostic::new(
-        "cli.shell_needs_tty",
+        KEY_CLI_SHELL_NEEDS_TTY,
         "--shell requires a tty (no controlling tty available)".to_string(),
         Diagnostic::make_fields(&[("flag", "--shell")]),
     )
 }
 
+pub const KEY_CLI_SHELL_UNSUPPORTED_IN_RESULT: &str = "cli.shell_unsupported_in_result";
+
 /// `--shell` through `execute_with_result`, which never supports it
 /// (embedder API misuse, not user input).
 pub fn shell_unsupported_in_result() -> Diagnostic {
     Diagnostic::new(
-        "cli.shell_unsupported_in_result",
+        KEY_CLI_SHELL_UNSUPPORTED_IN_RESULT,
         "execute_with_result does not support --shell".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
+
+#[cfg(windows)]
+pub const KEY_CLI_SHELL_TEMP_MISSING_PARENT: &str = "cli.shell_temp_missing_parent";
 
 /// Windows shell re-exec staging hit a temp path without a parent
 /// (internal invariant, not user input).
 #[cfg(windows)]
 pub fn shell_temp_missing_parent() -> Diagnostic {
     Diagnostic::new(
-        "cli.shell_temp_missing_parent",
+        KEY_CLI_SHELL_TEMP_MISSING_PARENT,
         "temp path unexpectedly missing parent".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
+
+#[cfg(windows)]
+pub const KEY_CLI_DETERMINE_CURRENT_EXE: &str = "cli.determine_current_exe";
 
 /// Windows shell re-exec could not locate the running executable.
 /// Takes the underlying I/O failure; the text is inlined, so no
@@ -420,11 +490,14 @@ pub fn determine_current_exe(reason: &std::io::Error) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("determine current executable: {reason_text}");
     Diagnostic::new(
-        "cli.determine_current_exe",
+        KEY_CLI_DETERMINE_CURRENT_EXE,
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
     )
 }
+
+#[cfg(windows)]
+pub const KEY_CLI_GUARD_SYSTEM_TEMP_DIR: &str = "cli.guard_system_temp_dir";
 
 /// Windows shell re-exec could not guard the system temp dir.
 /// Takes the underlying failure.
@@ -433,11 +506,14 @@ pub fn guard_system_temp_dir(reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("guard system temp dir: {reason_text}");
     Diagnostic::new(
-        "cli.guard_system_temp_dir",
+        KEY_CLI_GUARD_SYSTEM_TEMP_DIR,
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
     )
 }
+
+#[cfg(windows)]
+pub const KEY_CLI_CONSTRUCT_TEMP_SHELL_PATH: &str = "cli.construct_temp_shell_path";
 
 /// Windows shell re-exec could not build the temp shell path.
 /// Takes the underlying failure.
@@ -446,11 +522,14 @@ pub fn construct_temp_shell_path(reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("construct temp shell path: {reason_text}");
     Diagnostic::new(
-        "cli.construct_temp_shell_path",
+        KEY_CLI_CONSTRUCT_TEMP_SHELL_PATH,
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
     )
 }
+
+#[cfg(windows)]
+pub const KEY_CLI_COPY_SHELL_RUNNER: &str = "cli.copy_shell_runner";
 
 /// Windows shell re-exec could not copy the runner binary. Takes
 /// the destination display path and the underlying failure.
@@ -459,11 +538,14 @@ pub fn copy_shell_runner(dest: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("failed to copy shell runner to {dest}: {reason_text}");
     Diagnostic::new(
-        "cli.copy_shell_runner",
+        KEY_CLI_COPY_SHELL_RUNNER,
         message,
         Diagnostic::make_fields(&[("dest", dest), ("reason", &reason_text)]),
     )
 }
+
+#[cfg(windows)]
+pub const KEY_CLI_SPAWN_SHELL_FROM: &str = "cli.spawn_shell_from";
 
 /// Windows shell re-exec could not spawn the staged runner. Takes
 /// the destination display path and the spawn failure, which rides
@@ -473,42 +555,54 @@ pub fn spawn_shell_from(dest: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("failed to spawn shell from {dest}: {reason_text}");
     Diagnostic::new(
-        "cli.spawn_shell_from",
+        KEY_CLI_SPAWN_SHELL_FROM,
         message,
         Diagnostic::make_fields(&[("dest", dest), ("reason", &reason_text)]),
     )
 }
 
+#[cfg(feature = "net")]
+pub const KEY_CLI_REMOTE_SERVE_RUNS_ALONE: &str = "cli.remote_serve_runs_alone";
+
 /// `--remote-serve` combined with script/shell/remote inputs.
 #[cfg(feature = "net")]
 pub fn remote_serve_runs_alone() -> Diagnostic {
     Diagnostic::new(
-        "cli.remote_serve_runs_alone",
+        KEY_CLI_REMOTE_SERVE_RUNS_ALONE,
         "--remote-serve runs alone (no --script, --shell, --remote, or script args)".to_string(),
         Diagnostic::make_fields(&[("flag", "--remote-serve")]),
     )
 }
 
+#[cfg(feature = "net")]
+pub const KEY_CLI_REMOTE_SERVE_NEEDS_STDIO: &str = "cli.remote_serve_needs_stdio";
+
 /// `--remote-serve` without piped stdio.
 #[cfg(feature = "net")]
 pub fn remote_serve_needs_stdio() -> Diagnostic {
     Diagnostic::new(
-        "cli.remote_serve_needs_stdio",
+        KEY_CLI_REMOTE_SERVE_NEEDS_STDIO,
         "--remote-serve requires piped stdio (no TTY)".to_string(),
         Diagnostic::make_fields(&[("flag", "--remote-serve")]),
     )
 }
+
+#[cfg(feature = "net")]
+pub const KEY_CLI_SERVE_FETCH_TAR_NO_STAGE: &str = "cli.serve_fetch_tar_no_stage";
 
 /// Fetch tar arrived with no staging section (guest protocol
 /// invariant, not user input).
 #[cfg(feature = "net")]
 pub fn fetch_tar_no_stage() -> Diagnostic {
     Diagnostic::new(
-        "cli.serve_fetch_tar_no_stage",
+        KEY_CLI_SERVE_FETCH_TAR_NO_STAGE,
         "serve fetch tar arrived with no stage".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
+
+#[cfg(feature = "net")]
+pub const KEY_CLI_SERVE_FETCH_DIR_ESCAPES: &str = "cli.serve_fetch_dir_escapes";
 
 /// Fetch tar dir member escapes staging. Takes the member path and the
 /// underlying failure; `flatten_chain` rendering lives here so call
@@ -518,11 +612,14 @@ pub fn fetch_dir_escapes(path: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("fetch dir {path:?} escapes staging: {reason_text}");
     Diagnostic::new(
-        "cli.serve_fetch_dir_escapes",
+        KEY_CLI_SERVE_FETCH_DIR_ESCAPES,
         message,
         Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
     )
 }
+
+#[cfg(feature = "net")]
+pub const KEY_CLI_SERVE_FETCH_FILE_ESCAPES: &str = "cli.serve_fetch_file_escapes";
 
 /// Fetch tar file member escapes staging.
 #[cfg(feature = "net")]
@@ -530,11 +627,14 @@ pub fn fetch_file_escapes(path: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("fetch file {path:?} escapes staging: {reason_text}");
     Diagnostic::new(
-        "cli.serve_fetch_file_escapes",
+        KEY_CLI_SERVE_FETCH_FILE_ESCAPES,
         message,
         Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
     )
 }
+
+#[cfg(feature = "net")]
+pub const KEY_CLI_SERVE_FETCH_PARENT_ESCAPES: &str = "cli.serve_fetch_parent_escapes";
 
 /// Fetch tar parent directory escapes staging.
 #[cfg(feature = "net")]
@@ -542,11 +642,14 @@ pub fn fetch_parent_escapes(path: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("fetch parent {path:?} escapes staging: {reason_text}");
     Diagnostic::new(
-        "cli.serve_fetch_parent_escapes",
+        KEY_CLI_SERVE_FETCH_PARENT_ESCAPES,
         message,
         Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
     )
 }
+
+#[cfg(feature = "net")]
+pub const KEY_CLI_SERVE_FETCH_SYMLINK_REFUSED: &str = "cli.serve_fetch_symlink_refused";
 
 /// Fetch tar symlink member refused (content arrives resolved
 /// host-side; symlinks are never served).
@@ -554,11 +657,14 @@ pub fn fetch_parent_escapes(path: &str, reason: &Diagnostic) -> Diagnostic {
 pub fn fetch_symlink_refused(path: &str, target: &str) -> Diagnostic {
     let message = format!("fetch symlink {path:?} -> {target:?} refused: fetch entries are files");
     Diagnostic::new(
-        "cli.serve_fetch_symlink_refused",
+        KEY_CLI_SERVE_FETCH_SYMLINK_REFUSED,
         message,
         Diagnostic::make_fields(&[("path", path), ("target", target)]),
     )
 }
+
+#[cfg(feature = "net")]
+pub const KEY_CLI_SERVE_FETCH_SPILL_WRITE_FAILED: &str = "cli.serve_fetch_spill_write_failed";
 
 /// Fetch spill write failure. Takes the underlying I/O failure; the
 /// text is inlined, so no source rides along. Sibling of
@@ -569,11 +675,14 @@ pub fn serve_fetch_spill_write_failed(reason: &std::io::Error) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("serve fetch spill write failed: {reason_text}");
     Diagnostic::new(
-        "cli.serve_fetch_spill_write_failed",
+        KEY_CLI_SERVE_FETCH_SPILL_WRITE_FAILED,
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
     )
 }
+
+#[cfg(feature = "net")]
+pub const KEY_CLI_SERVE_FETCH_MEMBER_FAILED: &str = "cli.serve_fetch_member_failed";
 
 /// Fetch member streaming I/O failure. Takes the member path and the
 /// underlying I/O failure; the text is inlined, so no source rides
@@ -584,21 +693,27 @@ pub fn serve_fetch_member_failed(path: &str, reason: &std::io::Error) -> Diagnos
     let reason_text = format!("{reason:#}");
     let message = format!("fetch member {path:?} failed: {reason_text}");
     Diagnostic::new(
-        "cli.serve_fetch_member_failed",
+        KEY_CLI_SERVE_FETCH_MEMBER_FAILED,
         message,
         Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
     )
 }
 
+#[cfg(feature = "net")]
+pub const KEY_CLI_SERVE_ENGINE_PANICKED: &str = "cli.serve_engine_panicked";
+
 /// Serve engine worker thread panicked (internal invariant).
 #[cfg(feature = "net")]
 pub fn serve_engine_panicked() -> Diagnostic {
     Diagnostic::new(
-        "cli.serve_engine_panicked",
+        KEY_CLI_SERVE_ENGINE_PANICKED,
         "serve engine thread panicked".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
+
+#[cfg(feature = "net")]
+pub const KEY_CLI_SERVE_HANDLER_REGISTER_FAILED: &str = "cli.serve_handler_register_failed";
 
 /// Serve stream-handler registration failed. Takes the method name and
 /// the foreign endpoint failure; the text is inlined, so no source
@@ -612,11 +727,14 @@ pub fn serve_handler_register_failed(
     let reason_text = format!("{reason:#}");
     let message = format!("serve handler registration for {method} failed: {reason_text}");
     Diagnostic::new(
-        "cli.serve_handler_register_failed",
+        KEY_CLI_SERVE_HANDLER_REGISTER_FAILED,
         message,
         Diagnostic::make_fields(&[("method", method), ("reason", &reason_text)]),
     )
 }
+
+#[cfg(feature = "net")]
+pub const KEY_CLI_SERVE_TRANSFER_TEMPDIR_FAILED: &str = "cli.serve_transfer_tempdir_failed";
 
 /// Transfer staging tempdir failed. Takes the wrapped failure;
 /// `flatten_chain` rendering lives here.
@@ -625,11 +743,15 @@ pub fn serve_transfer_tempdir_failed(reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("serve transfer tempdir failed: {reason_text}");
     Diagnostic::new(
-        "cli.serve_transfer_tempdir_failed",
+        KEY_CLI_SERVE_TRANSFER_TEMPDIR_FAILED,
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
     )
 }
+
+#[cfg(feature = "net")]
+pub const KEY_CLI_SERVE_FETCH_DESCRIPTOR_DECODE_FAILED: &str =
+    "cli.serve_fetch_descriptor_decode_failed";
 
 /// Fetch descriptor decode failed. Takes the concrete serialization
 /// failure; rendering lives here.
@@ -638,11 +760,14 @@ pub fn serve_fetch_descriptor_decode_failed(reason: &serde_json::Error) -> Diagn
     let reason_text = reason.to_string();
     let message = format!("serve fetch descriptor decode failed: {reason_text}");
     Diagnostic::new(
-        "cli.serve_fetch_descriptor_decode_failed",
+        KEY_CLI_SERVE_FETCH_DESCRIPTOR_DECODE_FAILED,
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
     )
 }
+
+#[cfg(feature = "net")]
+pub const KEY_CLI_SERVE_STAGING_TEMPDIR_FAILED: &str = "cli.serve_staging_tempdir_failed";
 
 /// Unpack staging tempdir failed. Takes the wrapped failure;
 /// `flatten_chain` rendering lives here.
@@ -651,11 +776,14 @@ pub fn serve_staging_tempdir_failed(reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("serve staging tempdir failed: {reason_text}");
     Diagnostic::new(
-        "cli.serve_staging_tempdir_failed",
+        KEY_CLI_SERVE_STAGING_TEMPDIR_FAILED,
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
     )
 }
+
+#[cfg(feature = "net")]
+pub const KEY_CLI_SERVE_PUSH_TEMPDIR_FAILED: &str = "cli.serve_push_tempdir_failed";
 
 /// Push staging tempdir failed. Takes the wrapped failure;
 /// `flatten_chain` rendering lives here.
@@ -664,11 +792,14 @@ pub fn serve_push_tempdir_failed(reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("serve push tempdir failed: {reason_text}");
     Diagnostic::new(
-        "cli.serve_push_tempdir_failed",
+        KEY_CLI_SERVE_PUSH_TEMPDIR_FAILED,
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
     )
 }
+
+#[cfg(feature = "net")]
+pub const KEY_CLI_SERVE_PUSH_SPILL_FLUSH_FAILED: &str = "cli.serve_push_spill_flush_failed";
 
 /// Push spill flush failure. Takes the underlying I/O failure; the
 /// text is inlined, so no source rides along. Covers the packed-tar
@@ -678,11 +809,14 @@ pub fn serve_push_spill_flush_failed(reason: &std::io::Error) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("serve push spill flush failed: {reason_text}");
     Diagnostic::new(
-        "cli.serve_push_spill_flush_failed",
+        KEY_CLI_SERVE_PUSH_SPILL_FLUSH_FAILED,
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
     )
 }
+
+#[cfg(feature = "net")]
+pub const KEY_CLI_SERVE_PUSH_SPILL_HASH_FAILED: &str = "cli.serve_push_spill_hash_failed";
 
 /// Push spill hash failure. Takes the underlying I/O failure; the
 /// text is inlined, so no source rides along. Covers the re-read
@@ -692,11 +826,14 @@ pub fn serve_push_spill_hash_failed(reason: &std::io::Error) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("serve push spill hash failed: {reason_text}");
     Diagnostic::new(
-        "cli.serve_push_spill_hash_failed",
+        KEY_CLI_SERVE_PUSH_SPILL_HASH_FAILED,
         message,
         Diagnostic::make_fields(&[("reason", &reason_text)]),
     )
 }
+
+#[cfg(feature = "net")]
+pub const KEY_CLI_SERVE_PUSH_SOURCE_ESCAPES: &str = "cli.serve_push_source_escapes";
 
 /// Guest push source escapes staging. Takes the underlying failure;
 /// `flatten_chain` rendering lives here.
@@ -705,11 +842,14 @@ pub fn push_source_escapes(guest_src: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("guest push source {guest_src:?} escapes staging: {reason_text}");
     Diagnostic::new(
-        "cli.serve_push_source_escapes",
+        KEY_CLI_SERVE_PUSH_SOURCE_ESCAPES,
         message,
         Diagnostic::make_fields(&[("source", guest_src), ("reason", &reason_text)]),
     )
 }
+
+#[cfg(feature = "net")]
+pub const KEY_CLI_SERVE_PUSH_SOURCE_UNREADABLE: &str = "cli.serve_push_source_unreadable";
 
 /// Guest push source unreadable. Takes the underlying failure;
 /// `flatten_chain` rendering lives here.
@@ -718,11 +858,14 @@ pub fn push_source_unreadable(path: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("guest push source {path:?} unreadable: {reason_text}");
     Diagnostic::new(
-        "cli.serve_push_source_unreadable",
+        KEY_CLI_SERVE_PUSH_SOURCE_UNREADABLE,
         message,
         Diagnostic::make_fields(&[("source", path), ("reason", &reason_text)]),
     )
 }
+
+#[cfg(feature = "net")]
+pub const KEY_CLI_SERVE_PUSH_SOURCE_MISSING: &str = "cli.serve_push_source_missing";
 
 /// Guest push source missing from staging.
 #[cfg(feature = "net")]
@@ -730,31 +873,40 @@ pub fn push_source_missing(guest_src: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("guest push source {guest_src:?} missing: {reason_text}");
     Diagnostic::new(
-        "cli.serve_push_source_missing",
+        KEY_CLI_SERVE_PUSH_SOURCE_MISSING,
         message,
         Diagnostic::make_fields(&[("source", guest_src), ("reason", &reason_text)]),
     )
 }
 
+#[cfg(feature = "mcp")]
+pub const KEY_CLI_MCP_NEEDS_STDIO: &str = "cli.mcp_needs_stdio";
+
 /// `--mcp` without piped stdio.
 #[cfg(feature = "mcp")]
 pub fn mcp_needs_stdio() -> Diagnostic {
     Diagnostic::new(
-        "cli.mcp_needs_stdio",
+        KEY_CLI_MCP_NEEDS_STDIO,
         "--mcp requires piped stdio transport".to_string(),
         Diagnostic::make_fields(&[("flag", "--mcp")]),
     )
 }
 
+#[cfg(feature = "mcp")]
+pub const KEY_CLI_MCP_NEEDS_SCRIPT_FILE: &str = "cli.mcp_needs_script_file";
+
 /// `--mcp` reading the script from stdin (stdin carries JSON-RPC).
 #[cfg(feature = "mcp")]
 pub fn mcp_needs_script_file() -> Diagnostic {
     Diagnostic::new(
-        "cli.mcp_needs_script_file",
+        KEY_CLI_MCP_NEEDS_SCRIPT_FILE,
         "--mcp requires a script file (stdin carries the JSON-RPC stream)".to_string(),
         Diagnostic::make_fields(&[("flag", "--mcp")]),
     )
 }
+
+#[cfg(feature = "mcp")]
+pub const KEY_CLI_MCP_RUNS_ALONE: &str = "cli.mcp_runs_alone";
 
 /// `--mcp` combined with other run inputs. Takes the conflicting
 /// inputs as structured items; joining lives here.
@@ -763,7 +915,7 @@ pub fn mcp_runs_alone(conflicts: &[&str]) -> Diagnostic {
     let joined = conflicts.join(", ");
     let message = format!("--mcp runs alone (no {joined})");
     Diagnostic::new(
-        "cli.mcp_runs_alone",
+        KEY_CLI_MCP_RUNS_ALONE,
         message,
         Diagnostic::make_fields(&[("flag", "--mcp"), ("conflicts", &joined)]),
     )
@@ -802,7 +954,7 @@ mod tests {
             ("--mcp", "mcp"),
         ] {
             let diag = feature_required(flag, feature);
-            assert_eq!(diag.key(), "cli.feature_required");
+            assert_eq!(diag.key(), KEY_CLI_FEATURE_REQUIRED);
             assert!(diag.message().contains(flag), "{diag}");
             assert!(diag.message().contains(feature), "{diag}");
         }
@@ -820,10 +972,10 @@ mod tests {
     #[test]
     fn endpoint_duplicates_name_the_key() {
         let inner = endpoint_duplicate_inner("2251");
-        assert_eq!(inner.key(), "cli.endpoint_duplicate_inner");
+        assert_eq!(inner.key(), KEY_CLI_ENDPOINT_DUPLICATE_INNER);
 
         let outer = endpoint_duplicate_outer("127.0.0.1:2222");
-        assert_eq!(outer.key(), "cli.endpoint_duplicate_outer");
+        assert_eq!(outer.key(), KEY_CLI_ENDPOINT_DUPLICATE_OUTER);
     }
 
     #[test]
@@ -837,34 +989,34 @@ mod tests {
     fn net_shape_errors_carry_stable_keys() {
         let cases: &[(&str, anyhow::Error)] = &[
             (
-                "cli.listen_requires_address",
+                KEY_CLI_LISTEN_REQUIRES_ADDRESS,
                 anyhow::Error::from(listen_requires_address()),
             ),
             (
-                "cli.listen_port_numeric",
+                KEY_CLI_LISTEN_PORT_NUMERIC,
                 anyhow::Error::from(listen_port_numeric("abc")),
             ),
             (
-                "cli.listen_port_zero",
+                KEY_CLI_LISTEN_PORT_ZERO,
                 anyhow::Error::from(listen_port_zero()),
             ),
             (
-                "cli.listen_address_invalid",
+                KEY_CLI_LISTEN_ADDRESS_INVALID,
                 anyhow::Error::from(listen_address_invalid("0.0.0.0:99999")),
             ),
             (
-                "cli.publish_requires_shape",
+                KEY_CLI_PUBLISH_REQUIRES_SHAPE,
                 anyhow::Error::from(publish_requires_shape("2251")),
             ),
             (
-                "cli.publish_outer_invalid",
+                KEY_CLI_PUBLISH_OUTER_INVALID,
                 anyhow::Error::from(publish_outer_invalid("abc:2251")),
             ),
             // Net-only: lean builds store the raw inner and reject with
             // the feature error instead.
             #[cfg(feature = "net")]
             (
-                "cli.publish_inner_invalid",
+                KEY_CLI_PUBLISH_INNER_INVALID,
                 anyhow::Error::from(publish_inner_invalid(
                     "2222:0",
                     Diagnostic::new(
@@ -875,107 +1027,107 @@ mod tests {
                 )),
             ),
             (
-                "cli.module_unlinked",
+                KEY_CLI_MODULE_UNLINKED,
                 anyhow::Error::from(module_unlinked("NET", "net")),
             ),
             (
-                "cli.unexpected_flag",
+                KEY_CLI_UNEXPECTED_FLAG,
                 anyhow::Error::from(unexpected_flag("frobnicate", true)),
             ),
             (
-                "cli.script_flag_needs_path",
+                KEY_CLI_SCRIPT_FLAG_NEEDS_PATH,
                 anyhow::Error::from(script_flag_needs_path()),
             ),
             (
-                "cli.script_not_local",
+                KEY_CLI_SCRIPT_NOT_LOCAL,
                 anyhow::Error::from(script_not_local("https://x")),
             ),
-            ("cli.arg_not_utf8", anyhow::Error::from(arg_not_utf8())),
+            (KEY_CLI_ARG_NOT_UTF8, anyhow::Error::from(arg_not_utf8())),
             (
-                "cli.arg_lex_error",
+                KEY_CLI_ARG_LEX_ERROR,
                 anyhow::Error::from(arg_lex_error(&lexopt::Error::UnexpectedOption(
                     "--nope".to_string(),
                 ))),
             ),
             (
-                "cli.remote_requires_value",
+                KEY_CLI_REMOTE_REQUIRES_VALUE,
                 anyhow::Error::from(remote_requires_value()),
             ),
             #[cfg(not(feature = "net"))]
             (
-                "cli.remote_requires_shape",
+                KEY_CLI_REMOTE_REQUIRES_SHAPE,
                 anyhow::Error::from(remote_requires_shape("prod")),
             ),
             (
-                "cli.script_stdin_missing",
+                KEY_CLI_SCRIPT_STDIN_MISSING,
                 anyhow::Error::from(script_stdin_missing()),
             ),
             (
-                "cli.shell_needs_tty",
+                KEY_CLI_SHELL_NEEDS_TTY,
                 anyhow::Error::from(shell_needs_tty()),
             ),
             (
-                "cli.shell_unsupported_in_result",
+                KEY_CLI_SHELL_UNSUPPORTED_IN_RESULT,
                 anyhow::Error::from(shell_unsupported_in_result()),
             ),
             #[cfg(windows)]
             (
-                "cli.shell_temp_missing_parent",
+                KEY_CLI_SHELL_TEMP_MISSING_PARENT,
                 anyhow::Error::from(shell_temp_missing_parent()),
             ),
             #[cfg(feature = "net")]
             (
-                "cli.remote_serve_runs_alone",
+                KEY_CLI_REMOTE_SERVE_RUNS_ALONE,
                 anyhow::Error::from(remote_serve_runs_alone()),
             ),
             #[cfg(feature = "net")]
             (
-                "cli.remote_serve_needs_stdio",
+                KEY_CLI_REMOTE_SERVE_NEEDS_STDIO,
                 anyhow::Error::from(remote_serve_needs_stdio()),
             ),
             #[cfg(feature = "net")]
             (
-                "cli.serve_fetch_tar_no_stage",
+                KEY_CLI_SERVE_FETCH_TAR_NO_STAGE,
                 anyhow::Error::from(fetch_tar_no_stage()),
             ),
             #[cfg(feature = "net")]
             (
-                "cli.serve_fetch_dir_escapes",
+                KEY_CLI_SERVE_FETCH_DIR_ESCAPES,
                 anyhow::Error::from(fetch_dir_escapes("a", &sample_reason("root"))),
             ),
             #[cfg(feature = "net")]
             (
-                "cli.serve_fetch_file_escapes",
+                KEY_CLI_SERVE_FETCH_FILE_ESCAPES,
                 anyhow::Error::from(fetch_file_escapes("a", &sample_reason("root"))),
             ),
             #[cfg(feature = "net")]
             (
-                "cli.serve_fetch_parent_escapes",
+                KEY_CLI_SERVE_FETCH_PARENT_ESCAPES,
                 anyhow::Error::from(fetch_parent_escapes("a", &sample_reason("root"))),
             ),
             #[cfg(feature = "net")]
             (
-                "cli.serve_fetch_symlink_refused",
+                KEY_CLI_SERVE_FETCH_SYMLINK_REFUSED,
                 anyhow::Error::from(fetch_symlink_refused("a", "b")),
             ),
             #[cfg(feature = "net")]
             (
-                "cli.serve_fetch_spill_write_failed",
+                KEY_CLI_SERVE_FETCH_SPILL_WRITE_FAILED,
                 anyhow::Error::from(serve_fetch_spill_write_failed(&io_err())),
             ),
             #[cfg(feature = "net")]
             (
-                "cli.serve_fetch_member_failed",
+                KEY_CLI_SERVE_FETCH_MEMBER_FAILED,
                 anyhow::Error::from(serve_fetch_member_failed("a", &io_err())),
             ),
             #[cfg(feature = "net")]
             (
-                "cli.serve_engine_panicked",
+                KEY_CLI_SERVE_ENGINE_PANICKED,
                 anyhow::Error::from(serve_engine_panicked()),
             ),
             #[cfg(feature = "net")]
             (
-                "cli.serve_handler_register_failed",
+                KEY_CLI_SERVE_HANDLER_REGISTER_FAILED,
                 anyhow::Error::from(serve_handler_register_failed(
                     "exec",
                     &muxio_rpc_service_endpoint::error::RpcServiceEndpointError::Handler(Box::new(
@@ -985,112 +1137,115 @@ mod tests {
             ),
             #[cfg(feature = "net")]
             (
-                "cli.serve_transfer_tempdir_failed",
+                KEY_CLI_SERVE_TRANSFER_TEMPDIR_FAILED,
                 anyhow::Error::from(serve_transfer_tempdir_failed(&sample_reason("boom"))),
             ),
             #[cfg(feature = "net")]
             (
-                "cli.serve_fetch_descriptor_decode_failed",
+                KEY_CLI_SERVE_FETCH_DESCRIPTOR_DECODE_FAILED,
                 anyhow::Error::from(serve_fetch_descriptor_decode_failed(&serde_err())),
             ),
             #[cfg(feature = "net")]
             (
-                "cli.serve_staging_tempdir_failed",
+                KEY_CLI_SERVE_STAGING_TEMPDIR_FAILED,
                 anyhow::Error::from(serve_staging_tempdir_failed(&sample_reason("boom"))),
             ),
             #[cfg(feature = "net")]
             (
-                "cli.serve_push_tempdir_failed",
+                KEY_CLI_SERVE_PUSH_TEMPDIR_FAILED,
                 anyhow::Error::from(serve_push_tempdir_failed(&sample_reason("boom"))),
             ),
             #[cfg(feature = "net")]
             (
-                "cli.serve_push_spill_flush_failed",
+                KEY_CLI_SERVE_PUSH_SPILL_FLUSH_FAILED,
                 anyhow::Error::from(serve_push_spill_flush_failed(&io_err())),
             ),
             #[cfg(feature = "net")]
             (
-                "cli.serve_push_spill_hash_failed",
+                KEY_CLI_SERVE_PUSH_SPILL_HASH_FAILED,
                 anyhow::Error::from(serve_push_spill_hash_failed(&io_err())),
             ),
             #[cfg(feature = "net")]
             (
-                "cli.serve_push_source_escapes",
+                KEY_CLI_SERVE_PUSH_SOURCE_ESCAPES,
                 anyhow::Error::from(push_source_escapes("a", &sample_reason("root"))),
             ),
             #[cfg(feature = "net")]
             (
-                "cli.serve_push_source_unreadable",
+                KEY_CLI_SERVE_PUSH_SOURCE_UNREADABLE,
                 anyhow::Error::from(push_source_unreadable("a", &sample_reason("root"))),
             ),
             #[cfg(feature = "net")]
             (
-                "cli.serve_push_source_missing",
+                KEY_CLI_SERVE_PUSH_SOURCE_MISSING,
                 anyhow::Error::from(push_source_missing("a", &sample_reason("root"))),
             ),
             #[cfg(feature = "mcp")]
             (
-                "cli.mcp_needs_stdio",
+                KEY_CLI_MCP_NEEDS_STDIO,
                 anyhow::Error::from(mcp_needs_stdio()),
             ),
             #[cfg(feature = "mcp")]
             (
-                "cli.mcp_needs_script_file",
+                KEY_CLI_MCP_NEEDS_SCRIPT_FILE,
                 anyhow::Error::from(mcp_needs_script_file()),
             ),
             #[cfg(feature = "mcp")]
             (
-                "cli.mcp_runs_alone",
+                KEY_CLI_MCP_RUNS_ALONE,
                 anyhow::Error::from(mcp_runs_alone(&["--shell"])),
             ),
             (
-                "cli.guard_workspace_root",
+                KEY_CLI_GUARD_WORKSPACE_ROOT,
                 anyhow::Error::from(guard_workspace_root(&sample_reason("boom"))),
             ),
             (
-                "cli.guard_script_path",
+                KEY_CLI_GUARD_SCRIPT_PATH,
                 anyhow::Error::from(guard_script_path("s.ox", &sample_reason("boom"))),
             ),
             (
-                "cli.read_script_at",
+                KEY_CLI_READ_SCRIPT_AT,
                 anyhow::Error::from(read_script_at("s.ox", &sample_reason("boom"))),
             ),
             (
-                "cli.read_script_stdin",
+                KEY_CLI_READ_SCRIPT_STDIN,
                 anyhow::Error::from(read_script_stdin(&io_err())),
             ),
             (
-                "cli.create_shell_temp_dir",
+                KEY_CLI_CREATE_SHELL_TEMP_DIR,
                 anyhow::Error::from(create_shell_temp_dir(&sample_reason("boom"))),
             ),
             #[cfg(windows)]
             (
-                "cli.determine_current_exe",
+                KEY_CLI_DETERMINE_CURRENT_EXE,
                 anyhow::Error::from(determine_current_exe(&io_err())),
             ),
             #[cfg(windows)]
             (
-                "cli.guard_system_temp_dir",
+                KEY_CLI_GUARD_SYSTEM_TEMP_DIR,
                 anyhow::Error::from(guard_system_temp_dir(&sample_reason("boom"))),
             ),
             #[cfg(windows)]
             (
-                "cli.construct_temp_shell_path",
+                KEY_CLI_CONSTRUCT_TEMP_SHELL_PATH,
                 anyhow::Error::from(construct_temp_shell_path(&sample_reason("boom"))),
             ),
             #[cfg(windows)]
             (
-                "cli.copy_shell_runner",
+                KEY_CLI_COPY_SHELL_RUNNER,
                 anyhow::Error::from(copy_shell_runner("d.exe", &sample_reason("boom"))),
             ),
             #[cfg(windows)]
             (
-                "cli.spawn_shell_from",
+                KEY_CLI_SPAWN_SHELL_FROM,
                 anyhow::Error::from(spawn_shell_from("d.exe", &sample_reason("boom"))),
             ),
-            ("cli.help_requested", anyhow::Error::from(help_requested())),
             (
-                "cli.version_requested",
+                KEY_CLI_HELP_REQUESTED,
+                anyhow::Error::from(help_requested()),
+            ),
+            (
+                KEY_CLI_VERSION_REQUESTED,
                 anyhow::Error::from(version_requested()),
             ),
         ];
