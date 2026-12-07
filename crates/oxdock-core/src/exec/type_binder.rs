@@ -516,6 +516,22 @@ pub fn alias_decl_scope(graph: &ScopeGraph, line: usize, col: usize) -> Option<S
     graph.type_decl_scopes.get(&(line, col)).copied()
 }
 
+/// Single owner for the live unit-top alias lookup: the bound row
+/// with this name declared at the unit root. Dead (`scope: None`)
+/// and block-nested rows never match, so a declaration invisible
+/// in its defining unit never serves cross-unit reads. Both the
+/// retained defining-namespace reader and the frozen qualified
+/// file-target branch project from here, never restating the
+/// `name && is_unit_top` pair.
+pub fn unit_top_alias_entry<'a>(
+    bound: &'a [BoundTypeAlias],
+    name: &str,
+) -> Option<&'a BoundTypeAlias> {
+    bound
+        .iter()
+        .find(|alias| alias.name == name && alias.is_unit_top)
+}
+
 /// Single owner for bound-alias to unit-map projection: name to
 /// resolved tag, cloning once per entry. `bind_type_aliases` inserts
 /// through here so the table and the bound vector can never drift.
@@ -1234,6 +1250,7 @@ fn resolve_sig_return(
                 harvest_entries: Some(seed.unit_top_entries),
                 // Bind time predates retention: the tables stay.
                 local_aliases: None,
+                defining_aliases: None,
             },
         )
         .map_err(|err| super::diagnostics::check_func_tag(name, err))
@@ -1940,6 +1957,7 @@ fn resolve_nested(state: &BindState<'_>, var: &str, spelling: &str) -> Diagnosti
                 harvest_entries: Some(&state.merged_entries),
                 // Bind time predates retention: the tables stay.
                 local_aliases: None,
+                defining_aliases: None,
             },
         )
         .map_err(|err| super::diagnostics::check_var_tag(var, err))

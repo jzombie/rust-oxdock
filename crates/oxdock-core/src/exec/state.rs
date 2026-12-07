@@ -541,24 +541,20 @@ impl RetainedClosure {
     /// single-name harvest reads, qualified harvest reads, import-time
     /// collision collection), so retention and the registry cannot
     /// disagree: callers never touch `raw_aliases` or
-    /// `type_registry.units` for defining-file shapes. Filters on
-    /// `alias.is_unit_top` (`compile_closure` sets `is_unit_top =
-    /// scope == Some(graph.root)`): dead (`scope: None`) and
-    /// block-nested rows fail closed here exactly like the unit-local
-    /// live gate, so a declaration invisible in its defining unit
-    /// never serves cross-unit harvests. `None` when the unit has no
-    /// retained vectors or no live unit-top row; callers fall back to
-    /// empty raw / absent shape and fail closed downstream, exactly
-    /// like the old table miss.
+    /// `type_registry.units` for defining-file shapes. Projects from
+    /// `type_binder::unit_top_alias_entry`, so dead (`scope: None`)
+    /// and block-nested rows fail closed here exactly like the
+    /// unit-local live gate. `None` when the unit has no retained
+    /// vectors or no live unit-top row; callers fall back to empty
+    /// raw / absent shape and fail closed downstream, exactly like
+    /// the old table miss.
     pub(super) fn defining_alias_entry(&self, unit: &str, name: &str) -> Option<DefiningAlias<'_>> {
-        self.type_aliases
-            .get(unit)?
-            .iter()
-            .find(|alias| alias.name == name && alias.is_unit_top)
-            .map(|alias| DefiningAlias {
+        super::type_binder::unit_top_alias_entry(self.type_aliases.get(unit)?.as_slice(), name).map(
+            |alias| DefiningAlias {
                 target: alias.target.as_str(),
                 tag: &alias.tag,
-            })
+            },
+        )
     }
 
     pub(super) fn defining_harvest_shape(&self, unit: &str, name: &str) -> DefiningHarvestShape {

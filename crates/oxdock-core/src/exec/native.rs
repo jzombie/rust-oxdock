@@ -1181,6 +1181,7 @@ impl TypeSnapshot {
                         harvest_entries,
                         // Param resolution keeps the table read this slice.
                         local_aliases: None,
+                        defining_aliases: None,
                     },
                 )
                 .map_err(|err| std_diag::func_param_type(func_name, err))?;

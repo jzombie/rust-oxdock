@@ -318,6 +318,12 @@ pub(crate) fn module_type_exports_map<P: ProcessManager>(
 /// instead of the projected registry table; when absent (bind,
 /// static walk, hand-built test tables, unseeded units), the
 /// legacy table read stays.
+/// `defining_aliases` carries the retained bound vectors for every
+/// unit (`RetainedClosure::type_aliases`): when present
+/// (post-compile execution), the qualified file-target branch
+/// serves the defining file's live unit-top tag instead of the
+/// projected registry table; when absent (bind, static walk,
+/// hand-built test tables), the legacy table read stays.
 struct TargetScope<'a> {
     snapshot: &'a TypeSnapshot,
     unit: &'a str,
@@ -326,6 +332,7 @@ struct TargetScope<'a> {
     harvest_visible: Option<&'a HashSet<String>>,
     harvest_entries: Option<&'a super::state::HarvestBindings>,
     local_aliases: Option<LiveLocalAliases<'a>>,
+    defining_aliases: Option<&'a HashMap<String, Vec<super::type_binder::BoundTypeAlias>>>,
 }
 
 impl SpelledLookup for TargetScope<'_> {
@@ -391,12 +398,18 @@ pub struct LiveLocalAliases<'a> {
 /// alias view (`LiveLocalAliases` above): `Some` (post-compile
 /// execution) serves bound tags instead of the projected registry
 /// table, `None` (bind, static walk, hand-built test tables,
-/// unseeded units) keeps the legacy table read.
+/// unseeded units) keeps the legacy table read; `defining_aliases`
+/// carries the retained bound vectors for every unit: `Some`
+/// (post-compile execution) serves the defining file's live
+/// unit-top tag on the qualified file-target branch, `None`
+/// (bind, static walk, hand-built test tables) keeps the legacy
+/// table read.
 #[derive(Default)]
 pub struct ResolveVisibility<'a> {
     pub harvest_visible: Option<&'a HashSet<String>>,
     pub harvest_entries: Option<&'a super::state::HarvestBindings>,
     pub local_aliases: Option<LiveLocalAliases<'a>>,
+    pub defining_aliases: Option<&'a HashMap<String, Vec<super::type_binder::BoundTypeAlias>>>,
 }
 
 impl TypeSnapshot {
@@ -594,6 +607,7 @@ impl TypeSnapshot {
             harvest_visible,
             harvest_entries,
             local_aliases,
+            defining_aliases,
         } = visibility;
         let mut scope = TargetScope {
             snapshot: self,
@@ -603,6 +617,7 @@ impl TypeSnapshot {
             harvest_visible,
             harvest_entries,
             local_aliases,
+            defining_aliases,
         };
         if canonical.contains('<') || canonical.contains('|') {
             let spelled = parse_spelling(&canonical)?;
@@ -744,6 +759,28 @@ impl TypeSnapshot {
                         .get(fkey)
                         .is_some_and(|v| v.iter().any(|e| e == base));
                     if !is_exported {
+                        continue;
+                    }
+                    // Retained bound vectors first when the caller
+                    // proves retention authoritative: the defining
+                    // file's live unit-top tag, so a poisoned table
+                    // cannot change the answer. Projects from the
+                    // single `unit_top_alias_entry` owner, so dead and
+                    // block-nested rows never match. `continue` keeps
+                    // multi-target scanning: a non-live row in one
+                    // target simply contributes no match while later
+                    // targets still bind; an empty match set fails
+                    // closed below. No retained vectors for this file
+                    // (bind, static walk, hand-built tables) keeps the
+                    // legacy table read.
+                    if let Some(defining) = scope.defining_aliases
+                        && let Some(bound) = defining.get(fkey)
+                    {
+                        if let Some(alias) =
+                            super::type_binder::unit_top_alias_entry(bound.as_slice(), base)
+                        {
+                            matches.push((alias.tag.clone(), target.guard.clone()));
+                        }
                         continue;
                     }
                     if let Some(tag) = self
@@ -1575,6 +1612,7 @@ impl<P: ProcessManager> ExecState<P> {
                 harvest_visible: Some(&visible),
                 harvest_entries: Some(&entries),
                 local_aliases: locals,
+                defining_aliases: Some(&self.closure.type_aliases),
             },
         )
     }
@@ -1639,6 +1677,7 @@ impl<P: ProcessManager> ExecState<P> {
                 harvest_visible: None,
                 harvest_entries: Some(&entries),
                 local_aliases: locals,
+                defining_aliases: Some(&self.closure.type_aliases),
             },
         )
     }
@@ -1836,7 +1875,10 @@ impl<P: ProcessManager> ExecState<P> {
     /// bindings for leaf-level shapes. The static top-level
     /// walk passes its accumulated walk-order set; every other path
     /// keeps the unrestricted query above. No retained projection:
-    /// same bind/static reason as above.
+    /// target-explicit callers serve bind/static/test-table phases,
+    /// so both `resolve_tag_with_targets*` methods keep the legacy
+    /// table read; `resolve_tag` and `resolve_tag_for_unit` are the
+    /// authoritative runtime retention readers.
     pub fn resolve_tag_with_targets_visible(
         &self,
         unit: &str,
@@ -1855,6 +1897,7 @@ impl<P: ProcessManager> ExecState<P> {
                 harvest_visible,
                 harvest_entries: Some(&entries),
                 local_aliases: None,
+                defining_aliases: None,
             },
         )
     }

@@ -6642,6 +6642,243 @@ fn harvest_bindings_prefer_retention_over_registry_tables() {
 }
 
 #[test]
+fn qualified_file_targets_prefer_retention_over_registry_tables() {
+    // Disagreement pin for the qualified file-target cutover: a
+    // compiled lib retains `T = STRING`; the test executes the
+    // import (recording sites and module exports), then poisons the
+    // tables to `INT`. `L::T` through both execution entry points
+    // serves retention, proving `resolve_qualified_frozen` projects
+    // the defining file's live unit-top tag. (`LET $v: L::T`
+    // cannot pin this: the bound fast path serves the bind-time tag
+    // without re-resolving the spelling, so the test resolves after
+    // execution instead.) The isolated snapshot block passes
+    // `harvest_entries: None`, so the BitSet-6 harvest projection
+    // cannot shadow the `alias_targets` + `defining_aliases` path;
+    // the multi-target block pins loop continuation past a dead
+    // first target. The shared `unit_top_alias_entry` owner (dead
+    // rows fail closed) is pinned by the unit test below.
+    use super::import::ENTRY_UNIT;
+    use super::native::{AliasTarget, AliasTargets};
+    use super::typing::ResolveVisibility;
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT TYPE T
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        IMPORT ["lib.oxfile" AS L]
+        LET $v: L::T = "x"
+    "#});
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    execute_steps(
+        &mut state,
+        &mut proc,
+        &steps,
+        CommandStdin::Null,
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("import executes");
+    let unit = ENTRY_UNIT;
+    let lib_key = state
+        .closure
+        .type_aliases
+        .keys()
+        .find(|k| *k != unit)
+        .expect("lib unit retained")
+        .clone();
+    if let Some(map) = state.type_env.type_registry.units.get_mut(&lib_key) {
+        map.insert("T".to_string(), TypeTag::Int);
+    }
+    state.set_raw_aliases_for_unit(
+        &lib_key,
+        HashMap::from([("T".to_string(), "INT".to_string())]),
+    );
+    assert!(
+        matches!(
+            state.resolve_tag_for_unit(unit, "L::T"),
+            Ok(TypeTag::String)
+        ),
+        "qualified file target serves retention, not poisoned INT"
+    );
+    assert!(
+        matches!(state.resolve_tag("L::T"), Ok(TypeTag::String)),
+        "active-unit qualified path agrees"
+    );
+    // Isolated snapshot read: no harvest entries, so only
+    // `alias_targets` + `defining_aliases` can answer. Retention
+    // says STRING while the poisoned table says INT.
+    let targets: AliasTargets = HashMap::from([(
+        "L".to_string(),
+        vec![AliasTarget {
+            file: Some(lib_key.clone()),
+            host: None,
+            guard: None,
+            allowed: None,
+        }],
+    )]);
+    let exports = HashMap::from([(lib_key.clone(), vec!["T".to_string()])]);
+    let isolated = state.type_env.resolve_tag_with_targets_visible(
+        unit,
+        &targets,
+        &exports,
+        "L::T",
+        ResolveVisibility {
+            harvest_visible: None,
+            harvest_entries: None,
+            local_aliases: None,
+            defining_aliases: Some(&state.closure.type_aliases),
+        },
+    );
+    assert!(
+        matches!(isolated, Ok(TypeTag::String)),
+        "isolated defining_aliases read serves retention"
+    );
+    let tabled = state.type_env.resolve_tag_with_targets_visible(
+        unit,
+        &targets,
+        &exports,
+        "L::T",
+        ResolveVisibility {
+            harvest_visible: None,
+            harvest_entries: None,
+            local_aliases: None,
+            defining_aliases: None,
+        },
+    );
+    assert!(
+        matches!(tabled, Ok(TypeTag::Int)),
+        "table fallback still reads the poisoned INT"
+    );
+    // Multi-target continuation: a dead first target contributes no
+    // match while the live second target still binds, instead of
+    // aborting the loop early.
+    let mut multi = (*state.closure).clone();
+    multi.type_aliases.insert(
+        "dead_lib".to_string(),
+        vec![super::type_binder::BoundTypeAlias {
+            name: "T".to_string(),
+            tag: TypeTag::String,
+            target: "STRING".to_string(),
+            line: 9,
+            col: 1,
+            scope: None,
+            is_unit_top: false,
+        }],
+    );
+    let multi_targets: AliasTargets = HashMap::from([(
+        "L".to_string(),
+        vec![
+            AliasTarget {
+                file: Some("dead_lib".to_string()),
+                host: None,
+                guard: None,
+                allowed: None,
+            },
+            AliasTarget {
+                file: Some(lib_key.clone()),
+                host: None,
+                guard: None,
+                allowed: None,
+            },
+        ],
+    )]);
+    let multi_exports = HashMap::from([
+        ("dead_lib".to_string(), vec!["T".to_string()]),
+        (lib_key.clone(), vec!["T".to_string()]),
+    ]);
+    let multi_resolved = state.type_env.resolve_tag_with_targets_visible(
+        unit,
+        &multi_targets,
+        &multi_exports,
+        "L::T",
+        ResolveVisibility {
+            harvest_visible: None,
+            harvest_entries: None,
+            local_aliases: None,
+            defining_aliases: Some(&multi.type_aliases),
+        },
+    );
+    assert!(
+        matches!(multi_resolved, Ok(TypeTag::String)),
+        "dead first target does not abort live second target"
+    );
+    // Single dead target with retention present fails closed (empty
+    // match set), never the poisoned table.
+    let mut dead = (*state.closure).clone();
+    dead.type_aliases.get_mut(&lib_key).expect("lib retained")[0].is_unit_top = false;
+    state.closure = std::sync::Arc::new(dead);
+    assert!(
+        state.resolve_tag_for_unit(unit, "L::T").is_err(),
+        "dead defining rows fail closed on qualified reads"
+    );
+}
+
+#[test]
+fn unit_top_alias_entry_fails_closed_on_dead_rows() {
+    // Single-owner pin for the qualified/harvest gate: live
+    // unit-top rows serve, dead (`scope: None`) and block-nested
+    // (`is_unit_top: false`) rows never match, so a declaration
+    // invisible in its defining unit never serves cross-unit reads.
+    use super::type_binder::{BoundTypeAlias, ScopeId};
+    let live = BoundTypeAlias {
+        name: "T".to_string(),
+        tag: TypeTag::String,
+        target: "STRING".to_string(),
+        line: 1,
+        col: 1,
+        scope: Some(ScopeId(0)),
+        is_unit_top: true,
+    };
+    let dead = BoundTypeAlias {
+        name: "DEAD".to_string(),
+        tag: TypeTag::String,
+        target: "STRING".to_string(),
+        line: 9,
+        col: 1,
+        scope: None,
+        is_unit_top: false,
+    };
+    let nested = BoundTypeAlias {
+        name: "NESTED".to_string(),
+        tag: TypeTag::String,
+        target: "STRING".to_string(),
+        line: 5,
+        col: 3,
+        scope: Some(ScopeId(1)),
+        is_unit_top: false,
+    };
+    let bound = vec![live, dead, nested];
+    assert!(
+        super::type_binder::unit_top_alias_entry(&bound, "T").is_some(),
+        "live unit-top rows serve"
+    );
+    assert!(
+        super::type_binder::unit_top_alias_entry(&bound, "DEAD").is_none(),
+        "dead rows fail closed"
+    );
+    assert!(
+        super::type_binder::unit_top_alias_entry(&bound, "NESTED").is_none(),
+        "block-nested rows fail closed"
+    );
+    assert!(
+        super::type_binder::unit_top_alias_entry(&bound, "MISSING").is_none(),
+        "unbound names miss"
+    );
+}
+
+#[test]
 fn retained_alias_projection_isolates_units() {
     // Per-unit bound vectors isolate by construction: same bare name
     // in different units coexists, and one unit never observes

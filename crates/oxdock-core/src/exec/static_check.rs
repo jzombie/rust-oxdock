@@ -862,6 +862,7 @@ fn collect_module_lets_lowered<P: ProcessManager>(
                                     harvest_entries: input.harvest_bindings,
                                     // Static collection stays snapshot-pure.
                                     local_aliases: None,
+                                    defining_aliases: None,
                                 },
                             )
                             .map_err(|err| check_diag::check_var_tag(var, err))?;
@@ -3478,6 +3479,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 harvest_entries: self.harvest_bindings.get(&self.active_unit),
                 // Static walk stays snapshot-pure: tables stay.
                 local_aliases: None,
+                defining_aliases: None,
             },
         )
     }
@@ -3507,6 +3509,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 harvest_entries: Some(&entries),
                 // Static walk stays snapshot-pure: tables stay.
                 local_aliases: None,
+                defining_aliases: None,
             },
         )
     }

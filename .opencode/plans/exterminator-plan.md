@@ -1024,6 +1024,45 @@ deletion, so the binder error paths have stable owners.
     (First full run caught two `frame_walk` failures from the
     unseeded manual helper; fixed before stamping. AMEND round:
     unit-top gate, named structs, record-path pin.)
+    Slice BitSet-7 landed (uncommitted): qualified file-target
+    branch retention-sourced. New single owner
+    `type_binder::unit_top_alias_entry` for the `name &&
+    is_unit_top` gate; `RetainedClosure::defining_alias_entry`
+    projects from it, so the harvest cutover and the qualified
+    branch share one fail-closed rule. `ResolveVisibility` plus
+    `TargetScope` gain `defining_aliases:
+    Option<&HashMap<String, Vec<BoundTypeAlias>>>`: `resolve_tag`
+    and `resolve_tag_for_unit` pass `Some(&closure.type_aliases)`;
+    both target-explicit `ExecState::resolve_tag_with_targets*`
+    methods plus bind/static/param/test phases pass `None` and keep
+    the legacy table read (phase isolation: a reused `ExecState`
+    never leaks a prior run's retention into caller-supplied
+    targets). The frozen file branch serves the defining file's
+    live unit-top tag when retention owns the file, `continue`s
+    past non-live rows so later targets under the same qualifier
+    still bind (empty match set fails closed below), and falls back
+    to the table only for files with no retained vectors. Pins:
+    `qualified_file_targets_prefer_retention_over_registry_tables`
+    (execute the import, poison tables `INT`: both execution entry
+    points serve `STRING`; isolated snapshot block with
+    `harvest_entries: None` proves `defining_aliases` alone reads
+    retention while `None` reads poisoned `INT`; dead-first plus
+    live-second targets under one qualifier bind `STRING`;
+    single dead target fails closed) plus
+    `unit_top_alias_entry_fails_closed_on_dead_rows` (live serves;
+    dead, block-nested, and missing all miss). Neuters: defining
+    gate `&& false` fails the retention assert; restoring the
+    early `return Err(unknown())` fails exactly the multi-target
+    assert; owner gate `&& false` fails both pins; restores
+    byte-clean. (First pin draft resolved pre-execution with no
+    sites/exports and post-compile poisoning missed the bound fast
+    path; reworked to resolve-after-execution. AMEND round:
+    continue semantics, table-pure target-explicit visible method,
+    isolated plus multi-target pin.) Gates: `cargo test
+    --workspace --tests --no-fail-fast` 2977/0 across 69 suites,
+    `cargo clippy --workspace --all-targets --all-features
+    -- -D warnings` clean, `cargo fmt --check` clean, fuzz seed
+    file untouched.
 
 ## 7c. RetainedTypeHarvest origin enum (done)
 
