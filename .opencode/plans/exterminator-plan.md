@@ -640,6 +640,26 @@ union narrowing and missing-return detection across untaken arms.
    zero failures, 2962 passed; oxdock-core lib 652 ok;
    `cargo clippy --workspace --all-targets --all-features --
    -D warnings` green; `cargo fmt --check` clean).
+   Slice 21 landed (uncommitted): binder owns its signature
+   resolvers. `SigResolveSeed` bundles the shared `BindImportCtx`
+   plus the precomputed unit-top harvest view; `resolve_sig_params`
+   and `resolve_sig_return` live once in `type_binder.rs`, and
+   `bind_unit_func_sigs_for_seed` serves them to
+   `bind_unit_func_sigs`. `closure.rs` builds the seed and calls
+   the wrapper, so it holds no `resolve_tag` /
+   `resolve_script_params` / `check_*_tag` calls (verified by
+   grep). No behavior change (identical arguments down the same
+   owners). Private `resolve_sig_params` / `resolve_sig_return`
+   keep `bind_unit_func_sigs_for_seed` as the single crate-internal
+   entry point. Production-path pins execute the seed through
+   `compile_closure` (`retained_closure_unconditional_imports_serve_exact_tags`
+   defines and calls `FUNC F($x: L::T): L::T` end to end;
+   `closure_proves_func_returns_and_reuses_validated_targets`
+   binds `FUNC GREET($who: STRING): STRING` plus the missing-return
+   fail-closed arm). Full workspace suite re-verified green after
+   the slice (EXIT=0, zero failures, 2962 passed; oxdock-core lib
+   652 ok; `cargo clippy --workspace --all-targets --all-features
+   -- -D warnings` green; `cargo fmt --check` clean).
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 

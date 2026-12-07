@@ -982,6 +982,76 @@ pub(crate) fn unit_top_harvest_view(
     Ok(acc.entries)
 }
 
+/// Seed for unit-top `FUNC` signature resolution: the shared import
+/// context plus the precomputed unit-top harvest view. Bundles the
+/// five resolver arguments so `closure.rs` never restates them.
+pub(crate) struct SigResolveSeed<'a> {
+    pub ctx: &'a BindImportCtx<'a>,
+    pub unit_top_entries: &'a super::state::HarvestBindings,
+}
+
+/// Param half of the signature resolvers: thread the seed through
+/// the snapshot owner with unrestricted harvest visibility.
+fn resolve_sig_params(
+    seed: &SigResolveSeed<'_>,
+    name: &str,
+    params: &[oxdock_parser::SpelledParam],
+) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
+    seed.ctx.snapshot.resolve_script_params_visible(
+        seed.ctx.unit_key,
+        seed.ctx.unit_targets,
+        seed.ctx.type_exports,
+        name,
+        params,
+        None,
+        Some(seed.unit_top_entries),
+    )
+}
+
+/// Return half of the signature resolvers: resolve the spelling
+/// through the seed, then gate `VOID` to return position. Both
+/// failures name the function via the shared constructor.
+fn resolve_sig_return(
+    seed: &SigResolveSeed<'_>,
+    name: &str,
+    spelling: &str,
+) -> DiagnosticResult<TypeTag> {
+    seed.ctx
+        .snapshot
+        .resolve_tag_with_targets_visible(
+            seed.ctx.unit_key,
+            seed.ctx.unit_targets,
+            seed.ctx.type_exports,
+            spelling,
+            None,
+            Some(seed.unit_top_entries),
+        )
+        .map_err(|err| super::diagnostics::check_func_tag(name, err))
+        .and_then(|tag| {
+            seed.ctx
+                .snapshot
+                .check_return_tag(&format!("function `{name}` returns"), &tag)
+                .map_err(|err| super::diagnostics::check_func_tag(name, err))?;
+            Ok(tag)
+        })
+}
+
+/// Bind every unit-top `FUNC` signature through the seed: the two
+/// named resolvers above serve `bind_unit_func_sigs`, so the
+/// closure builder owns no spelling logic.
+pub(crate) fn bind_unit_func_sigs_for_seed(
+    lowered: &[LoweredStep],
+    scopes: &ScopeGraph,
+    seed: &SigResolveSeed<'_>,
+) -> DiagnosticResult<Vec<BoundFuncSig>> {
+    bind_unit_func_sigs(
+        lowered,
+        scopes,
+        &mut |name, params| resolve_sig_params(seed, name, params),
+        &mut |name, spelling| resolve_sig_return(seed, name, spelling),
+    )
+}
+
 /// One bound variable reference: source name plus the resolved
 /// `SlotId`. `None` slot means unresolvable in the walked lexical
 /// scope (use-before-declaration or unknown name): kept for

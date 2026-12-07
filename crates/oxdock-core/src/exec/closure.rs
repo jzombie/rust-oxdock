@@ -1206,37 +1206,12 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         })?;
         func_sigs.insert(
             unit,
-            super::type_binder::bind_unit_func_sigs(
+            super::type_binder::bind_unit_func_sigs_for_seed(
                 lowered,
                 unit_scopes,
-                &mut |name, params| {
-                    snapshot.resolve_script_params_visible(
-                        key,
-                        targets,
-                        &type_exports,
-                        name,
-                        params,
-                        None,
-                        Some(&unit_entries),
-                    )
-                },
-                &mut |name, spelling| {
-                    snapshot
-                        .resolve_tag_with_targets_visible(
-                            key,
-                            targets,
-                            &type_exports,
-                            spelling,
-                            None,
-                            Some(&unit_entries),
-                        )
-                        .map_err(|err| super::diagnostics::check_func_tag(name, err))
-                        .and_then(|tag| {
-                            snapshot
-                                .check_return_tag(&format!("function `{name}` returns"), &tag)
-                                .map_err(|err| super::diagnostics::check_func_tag(name, err))?;
-                            Ok(tag)
-                        })
+                &super::type_binder::SigResolveSeed {
+                    ctx: &bind_ctx,
+                    unit_top_entries: &unit_entries,
                 },
             )?,
         );
