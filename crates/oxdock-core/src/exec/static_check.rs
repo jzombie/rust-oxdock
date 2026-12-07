@@ -895,21 +895,6 @@ fn collect_module_lets_lowered<P: ProcessManager>(
     Ok(())
 }
 
-/// Run `f` with `aliases` recorded under `unit` in the per-unit raw
-/// map. No save/restore: units isolate by construction, so nested
-/// scopes never combine. The closure pass checks every file with
-/// exactly its own aliases, never another file's defs.
-fn with_scope_aliases<P: ProcessManager, R>(
-    exec: &mut ExecState<P>,
-    unit: &str,
-    aliases: &[(String, String)],
-    f: impl FnOnce(&mut ExecState<P>) -> DiagnosticResult<R>,
-) -> DiagnosticResult<R> {
-    let map: std::collections::HashMap<String, String> = aliases.iter().cloned().collect();
-    exec.set_raw_aliases_for_unit(unit, map);
-    f(&mut *exec)
-}
-
 /// Validate one `IMPORT [TYPE ...]` harvest: resolve the path against
 /// the importing file's directory through the closure (no filesystem;
 /// expansion already loaded everything) and EXPORT-gate each name.
@@ -1324,11 +1309,8 @@ pub fn validate_script_closure<P: ProcessManager>(
                 &mut body_scopes,
             );
         }
-        let entry_defs = unit_defs
-            .get(super::import::ENTRY_UNIT)
-            .map_or(&[][..], Vec::as_slice);
-        let mut entry_lets: Vec<GuardedLet> = Vec::new();
-        with_scope_aliases(exec, super::import::ENTRY_UNIT, entry_defs, |exec| {
+        let entry_lets: Vec<GuardedLet>;
+        {
             let mut checker = Checker::new(exec);
             checker.active_unit = super::import::ENTRY_UNIT.to_string();
             checker.alias_targets = entry_targets.clone();
@@ -1364,12 +1346,11 @@ pub fn validate_script_closure<P: ProcessManager>(
                 type_exports: &checker.module_type_exports,
                 harvest_bindings: harvest_bindings.get(super::import::ENTRY_UNIT),
             })?;
-            Ok(())
-        })?;
+        }
         for (idx, file) in files.iter().enumerate() {
             let unit = super::closure::UnitId((idx as u32).saturating_add(1));
             let defs = unit_defs.get(&file.key).map_or(&[][..], Vec::as_slice);
-            with_scope_aliases(exec, &file.key, defs, |exec| {
+            {
                 let mut checker = Checker::new(exec);
                 checker.active_unit = file.key.clone();
                 checker.alias_targets = file_targets.get(&file.key).cloned().unwrap_or_default();
@@ -1417,8 +1398,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                     checker.module_lets.remove(&file.key).unwrap_or_default(),
                 );
                 all_const_exports.insert(file.key.clone(), file.exports.consts.clone());
-                Ok(())
-            })?;
+            }
         }
         // Eager forward check: every qualified `EXPORT CONST
         // ALIAS::NAME` must resolve through the shared walk now, even
@@ -1530,9 +1510,6 @@ pub fn validate_script_closure<P: ProcessManager>(
         keys.sort();
         for key in keys {
             let owner = all_funcs.get(&key).and_then(|info| info.module.clone());
-            let defs = unit_defs
-                .get(owner.as_deref().unwrap_or(super::import::ENTRY_UNIT))
-                .map_or(&[][..], Vec::as_slice);
             // Inference runs under the owner's own alias scope, so a
             // sibling module's alias never makes an unknown callee look
             // known while inferring.
@@ -1540,8 +1517,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                 None => entry_targets.clone(),
                 Some(module) => file_targets.get(module).cloned().unwrap_or_default(),
             };
-            let owner_unit = super::import::unit_key(owner.as_deref());
-            with_scope_aliases(exec, owner_unit, defs, |exec| {
+            {
                 let import_ctx = match &owner {
                     None => Some(ImportResolveCtx {
                         files,
@@ -1586,8 +1562,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                 checker.active_unit = super::import::unit_key(owner.as_deref()).to_string();
                 let ty = checker.func_return(&key, 0)?;
                 inferred.insert(key.clone(), ty);
-                Ok(())
-            })?;
+            }
         }
         // Infer private home entries under the same owner scope, so a
         // broken unexported helper fails here like any collected
@@ -1607,10 +1582,9 @@ pub fn validate_script_closure<P: ProcessManager>(
             let Some((_, info)) = overloads.last().cloned() else {
                 continue;
             };
-            let defs = unit_defs.get(&module).map_or(&[][..], Vec::as_slice);
             let owner_targets: super::native::AliasTargets =
                 file_targets.get(&module).cloned().unwrap_or_default();
-            with_scope_aliases(exec, &module, defs, |exec| {
+            {
                 let import_ctx = if module == super::import::ENTRY_UNIT {
                     Some(ImportResolveCtx {
                         files,
@@ -1654,8 +1628,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                 checker.active_unit = module.clone();
                 let ty = checker.func_return_owned(&info, &canonical, 0)?;
                 inferred.insert(canonical.clone(), ty);
-                Ok(())
-            })?;
+            }
         }
         // Check every body with exactly its own scope visible: entry
         // defs for the entry, file defs for each file. Calls resolve
@@ -1724,7 +1697,7 @@ pub fn validate_script_closure<P: ProcessManager>(
             checker.build_env_unions(files, blocks);
             checker
         }
-        with_scope_aliases(exec, super::import::ENTRY_UNIT, entry_defs, |exec| {
+        {
             // Lexical order: top-level walks start from an empty base
             // and accumulate imports in walk order (`record_walk_import`
             // appends as steps are visited), so a use before its
@@ -1763,12 +1736,11 @@ pub fn validate_script_closure<P: ProcessManager>(
                 blocks
                     .get(&super::closure::UnitId::ENTRY)
                     .map_or(&[][..], Vec::as_slice),
-            )
-        })?;
+            )?;
+        }
         for (idx, file) in files.iter().enumerate() {
             let unit = super::closure::UnitId((idx as u32).saturating_add(1));
-            let defs = unit_defs.get(&file.key).map_or(&[][..], Vec::as_slice);
-            with_scope_aliases(exec, &file.key, defs, |exec| {
+            {
                 let empty_targets: super::native::AliasTargets = HashMap::new();
                 seeded_checker(
                     exec,
@@ -1801,8 +1773,8 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &file.key,
                     blocks.get(&unit).map_or(&[][..], Vec::as_slice),
                     Some(&file.key),
-                )
-            })?;
+                )?;
+            }
         }
         let mut targets_all = file_targets;
         targets_all.insert(super::import::ENTRY_UNIT.to_string(), entry_targets);

@@ -1161,6 +1161,33 @@ deletion, so the binder error paths have stable owners.
     2979/0 across 69 suites, `cargo clippy --workspace
     --all-targets --all-features -- -D warnings` clean, `cargo fmt
     --check` clean, fuzz seed file untouched.
+    Slice BitSet-11 landed (uncommitted): `with_scope_aliases`
+    deleted with all six call sites. The persist loop after
+    `build_unit_tables` is now the single bind-time writer of
+    `raw_aliases` during validation: every deleted call rewrote
+    one unit's map with byte-identical content (`unit_defs` is
+    projected 1:1 from `raw_bare`, same keys and targets the
+    persist loop wrote, and the persist loop strictly precedes
+    all six sites inside `validate_script_closure`), so the
+    overwrites were pure redundancy. Each site is now a plain
+    block over the outer `exec` directly (standard auto-reborrow
+    at `&mut`/`&` call sites, so no shadowing is needed and the
+    outer binding stays live for later sites); the four
+    unit-returning blocks end as bare `}` with no trailing
+    `Ok(())`, and the two call-returning blocks carry `?` on the
+    inner call expressions. `unit_defs` survives as the
+    `SiteGateSets.aliases` borrow source (file site); the
+    wrapper-only `defs`/`entry_defs` bindings are gone and
+    `entry_lets` is declaration-only (`Vec::new()` never read).
+    No behavior change: resolution still reads the same maps.
+    Pin: full suite (every checker path executes the spliced
+    blocks); no new test (deleted code wrote identical bytes).
+    (AMEND round: shadow-lets removed, `Ok(()) }?;` residue
+    stripped, `?` moved onto the inner calls.) Gates: `cargo
+    test --workspace --tests --no-fail-fast` 2979/0 across 69
+    suites, `cargo clippy --workspace --all-targets --all-features
+    -- -D warnings` clean, `cargo fmt --check` clean, fuzz seed
+    file untouched.
 
 ## 7c. RetainedTypeHarvest origin enum (done)
 
