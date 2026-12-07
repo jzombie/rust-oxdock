@@ -47,6 +47,7 @@ const FIELD_CAP: &str = "cap";
 const FIELD_CHAIN: &str = "chain";
 const FIELD_CHILD: &str = "child";
 pub(crate) const FIELD_CODE: &str = "code";
+const FIELD_COL: &str = "col";
 const FIELD_COMMAND: &str = "command";
 const FIELD_COMPUTED: &str = "computed";
 const FIELD_COUNT: &str = "count";
@@ -5275,6 +5276,28 @@ pub fn eval_template_empty_env() -> Diagnostic {
         KEY_DSL_EVAL_TEMPLATE_EMPTY_ENV,
         "undefined environment variable: ''".to_string(),
         Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_TEMPLATE_UNBOUND_SITE: &str = "dsl.eval.template_unbound_site";
+
+/// Static template with no retained lowering: the unit compiled but
+/// the executing step's site holds no such source text, so the run
+/// bypassed template binding. Takes the unit key plus the step site.
+/// Fail-closed: the caller never silently re-lowers.
+pub fn eval_template_unbound_site(unit: &str, site: DefSite) -> Diagnostic {
+    let message = format!(
+        "static template at {unit}:{}:{} has no retained lowering; the run bypassed template binding",
+        site.line, site.col
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_TEMPLATE_UNBOUND_SITE,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_UNIT, unit),
+            (FIELD_LINE, &site.line.to_string()),
+            (FIELD_COL, &site.col.to_string()),
+        ]),
     )
 }
 

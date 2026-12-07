@@ -1224,20 +1224,101 @@ impl StepKind {
     });
 
     /// Visit every immediate child kind: boxed sub-commands and the kinds
-    /// of every body step. Exhaustive like [`walk_exprs`](Self::walk_exprs):
-    /// new block shapes fail compilation here.
+    /// of every body step. Delegates to the partition visitors so the
+    /// two traversals can never disagree: [`walk_boxed_kinds`](Self::walk_boxed_kinds)
+    /// first (payloads execute in place), then [`walk_child_steps`](Self::walk_child_steps)
+    /// projected back to kinds (bodies dispatch under their own sites).
     pub fn walk_child_kinds(&self, f: &mut impl FnMut(&StepKind)) {
-        fn walk_body(body: &[Step], f: &mut impl FnMut(&StepKind)) {
-            for step in body {
-                f(&step.kind);
-            }
-        }
+        self.walk_boxed_kinds(f);
+        self.walk_child_steps(&mut |step| f(&step.kind));
+    }
+
+    /// Visit every immediate boxed sub-command: unsited `Box<StepKind>`
+    /// payloads that execute in place under the enclosing dispatch
+    /// site (`WithIo` commands, `Bind` captures). Sited child steps
+    /// are NOT visited here; [`walk_child_steps`](Self::walk_child_steps)
+    /// owns those. Exhaustive like
+    /// [`walk_child_kinds`](Self::walk_child_kinds): a new boxed
+    /// wrapper fails compilation here instead of silently skipping
+    /// bind-time lowering.
+    pub fn walk_boxed_kinds(&self, f: &mut impl FnMut(&StepKind)) {
         match self {
             StepKind::WithIo { cmd, .. } => f(cmd),
             StepKind::Bind { rhs, .. } => match rhs {
                 BindRhs::Capture(cmd) => f(cmd),
+                BindRhs::Async(_) | BindRhs::Expr(_) | BindRhs::Await { .. } => {}
+            },
+            StepKind::For { .. }
+            | StepKind::While { .. }
+            | StepKind::FuncDef { .. }
+            | StepKind::Timeout { .. }
+            | StepKind::Fail { .. }
+            | StepKind::Isolated { .. }
+            | StepKind::AsyncBlock { .. }
+            | StepKind::RemoteBlock { .. }
+            | StepKind::If { .. }
+            | StepKind::Switch { .. }
+            | StepKind::InheritEnv { .. }
+            | StepKind::IsolatedInheritEnv { .. }
+            | StepKind::TypeAlias { .. }
+            | StepKind::Workdir(_)
+            | StepKind::Workspace(_)
+            | StepKind::Env { .. }
+            | StepKind::Echo(_)
+            | StepKind::Run(_)
+            | StepKind::RunExec { .. }
+            | StepKind::Copy { .. }
+            | StepKind::CopyGit { .. }
+            | StepKind::Symlink { .. }
+            | StepKind::Archive { .. }
+            | StepKind::Unarchive { .. }
+            | StepKind::Install { .. }
+            | StepKind::SetExecutable { .. }
+            | StepKind::Mkdir(_)
+            | StepKind::Ls(_)
+            | StepKind::Read(_)
+            | StepKind::ReadLine { .. }
+            | StepKind::Prompt { .. }
+            | StepKind::Write { .. }
+            | StepKind::Append { .. }
+            | StepKind::AppendLine { .. }
+            | StepKind::Remove { .. }
+            | StepKind::Expand { .. }
+            | StepKind::AssertEq { .. }
+            | StepKind::AssertNe { .. }
+            | StepKind::AssertContains { .. }
+            | StepKind::Exit(_)
+            | StepKind::WithIoBlock { .. }
+            | StepKind::Set { .. }
+            | StepKind::Await { .. }
+            | StepKind::Cancel { .. }
+            | StepKind::Sleep { .. }
+            | StepKind::ListAppend { .. }
+            | StepKind::Call { .. }
+            | StepKind::ImportFile { .. }
+            | StepKind::ImportFuncs { .. }
+            | StepKind::Return { .. }
+            | StepKind::Break
+            | StepKind::Continue => {}
+        }
+    }
+
+    /// Visit every immediate child step: sited `&[Step]` bodies whose
+    /// coordinates the runtime dispatches under. Boxed sub-commands
+    /// are NOT visited here; [`walk_boxed_kinds`](Self::walk_boxed_kinds)
+    /// owns those. Exhaustive: a new block shape fails compilation
+    /// here instead of silently skipping traversal.
+    pub fn walk_child_steps(&self, f: &mut impl FnMut(&Step)) {
+        fn walk_body(body: &[Step], f: &mut impl FnMut(&Step)) {
+            for step in body {
+                f(step);
+            }
+        }
+        match self {
+            StepKind::WithIo { .. } => {}
+            StepKind::Bind { rhs, .. } => match rhs {
                 BindRhs::Async(body) => walk_body(body, f),
-                BindRhs::Expr(_) | BindRhs::Await { .. } => {}
+                BindRhs::Capture(_) | BindRhs::Expr(_) | BindRhs::Await { .. } => {}
             },
             StepKind::For { body, .. }
             | StepKind::While { body, .. }

@@ -85,7 +85,9 @@ pub(super) fn copy_transfer<P: ProcessManager>(
 }
 
 /// One collected transfer declaration: direction flags plus cloned paths.
-/// Resolution against live scope happens at interception.
+/// Resolution against live scope happens at interception, under the
+/// declaring body step's site (retention keys templates per static
+/// site, so resolving under the `REMOTE` wrapper's site would miss).
 struct TransferDecl {
     from_host: bool,
     /// False under guards or control flow: missing sources skip silently
@@ -94,6 +96,7 @@ struct TransferDecl {
     from: oxdock_parser::Arg,
     to: oxdock_parser::Arg,
     from_workspace: Option<oxdock_parser::WorkspaceTarget>,
+    site: super::type_binder::DefSite,
 }
 
 /// Staging for one transfer tarball: memory below, spill file on disk
@@ -186,6 +189,7 @@ fn collect_transfer_decls(body: &[Step]) -> Vec<TransferDecl> {
     let mut out = Vec::new();
     fn visit(
         kind: &oxdock_parser::StepKind,
+        site: super::type_binder::DefSite,
         guarded: bool,
         dead: bool,
         out: &mut Vec<TransferDecl>,
@@ -208,6 +212,7 @@ fn collect_transfer_decls(body: &[Step]) -> Vec<TransferDecl> {
                 from: from.clone(),
                 to: to.clone(),
                 from_workspace: from_workspace.clone(),
+                site,
             });
         }
         // Control flow nests conditionally; a constant-false position
@@ -243,14 +248,22 @@ fn collect_transfer_decls(body: &[Step]) -> Vec<TransferDecl> {
                     }
                 }
             }
-            _ => kind.walk_child_kinds(&mut |child| {
-                visit(child, true, dead, out);
-            }),
+            _ => {
+                // Boxed payloads inherit the enclosing site (they carry
+                // no coordinates of their own, exactly like runtime
+                // resolution under the dispatch site); sited child
+                // steps keep theirs, matching the binder's per-step
+                // recording. Single owners each, so a future block
+                // shape fails compilation instead of mis-stamping.
+                kind.walk_boxed_kinds(&mut |boxed| visit(boxed, site, true, dead, out));
+                kind.walk_child_steps(&mut |step| visit_step(step, true, dead, out));
+            }
         }
     }
     fn visit_step(step: &Step, guarded: bool, dead: bool, out: &mut Vec<TransferDecl>) {
         visit(
             &step.kind,
+            super::type_binder::DefSite::from_step(step),
             guarded || step.guard.is_some() || statically_false_guard(step.guard.as_ref()),
             dead,
             out,
@@ -683,8 +696,8 @@ pub(super) fn run_remote_block<P: ProcessManager>(
     let mut fetch_decls = Vec::new();
     let mut push_decls = Vec::new();
     for decl in &raw_decls {
-        let from_resolved = super::args::resolve_arg(&decl.from, cx)?;
-        let to_resolved = super::args::resolve_arg(&decl.to, cx)?;
+        let from_resolved = super::args::resolve_arg_at(&decl.from, decl.site, cx)?;
+        let to_resolved = super::args::resolve_arg_at(&decl.to, decl.site, cx)?;
         if decl.from_host {
             // `COPY --from-host <host-path> <guest-path>`.
             fetch_decls.push(ResolvedFetch {

@@ -1176,6 +1176,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
     }
     let mut func_sigs: HashMap<UnitId, Vec<super::type_binder::BoundFuncSig>> = HashMap::new();
     let mut binds = HashMap::new();
+    let mut templates = HashMap::new();
     let mut type_aliases: HashMap<UnitId, Vec<super::type_binder::BoundTypeAlias>> = HashMap::new();
     let mut bound_exprs = HashMap::new();
     let mut return_proofs = HashMap::new();
@@ -1233,6 +1234,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         );
         binds.insert(unit, program.binds);
         bound_exprs.insert(unit, program.refs);
+        templates.insert(unit, program.templates);
         return_proofs.insert(
             unit,
             super::type_binder::prove_unit_func_returns(lowered, &func_sigs[&unit], unit_scopes)?,
@@ -1299,6 +1301,11 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         for (unit, list) in &binds {
             retained
                 .binds
+                .insert(retention_key(unit, &files)?, list.clone());
+        }
+        for (unit, list) in &templates {
+            retained
+                .templates
                 .insert(retention_key(unit, &files)?, list.clone());
         }
         for (unit, list) in &func_sigs {

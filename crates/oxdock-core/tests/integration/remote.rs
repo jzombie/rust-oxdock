@@ -478,6 +478,32 @@ fn remote_body_let_shadows_injected_name() {
 }
 
 #[test]
+fn remote_transfer_in_compound_body_resolves_declaring_site() {
+    // Transfer declarations nested in non-`If` compound bodies and
+    // under statically-false guards resolve under the declaring
+    // `COPY` step's own site: collection stamps each declaration with
+    // its own step's coordinates instead of the enclosing block's,
+    // matching the binder's per-step recording.
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    run_with_runner(
+        &root,
+        indoc! {r#"
+            WRITE orig.txt "deep"
+            REMOTE prod {
+                TIMEOUT 30s {
+                    COPY --from-host ./orig.txt ./fetched.txt
+                }
+                [bool:false] COPY --from-host ./missing.txt ./skipped.txt
+                COPY --to-host ./fetched.txt back.txt
+            }
+        "#},
+    )
+    .expect("compound and guarded transfers resolve");
+    assert_eq!(read_trimmed(&root, "back.txt"), "deep");
+}
+
+#[test]
 fn remote_shipped_const_arrives_as_mutable_snapshot() {
     // The ship boundary renders header vars to `LET` source lines, so
     // a `CONST` arrives on the guest as an ordinary mutable snapshot:

@@ -847,7 +847,7 @@ union narrowing and missing-return detection across untaken arms.
     69 suites, `cargo clippy --workspace --all-targets
     --all-features -- -D warnings` clean, `cargo fmt --check`
     clean.
-    Slice PR4-5 landed (uncommitted, locked Option 3 type-plus-reader):
+    Slice PR4-5 landed (committed as cf272aad, locked Option 3 type-plus-reader):
     `type_binder::BoundTemplate` plus `BoundTemplatePart::{Lit, Placeholder}`
     with `lower_inline_template(text: &str)` single owner (segments via
     shared `TemplateSegments`, literals via parser
@@ -876,7 +876,7 @@ union narrowing and missing-return detection across untaken arms.
     `fuzz_parity` ENV-parity seed surfaced mid-gates (string accepts
     `LS-`, token rejects; parser-only, zero shared code with this
     diff), seed side-effect reverted, green on the clean re-run.
-    Slice PR4-6 landed (uncommitted, locked Option 1 Env-only split):
+    Slice PR4-6 landed (committed as 50efff15, locked Option 1 Env-only split):
     `BoundTemplatePart::{Lit, Env, Expr}` replaces `Placeholder`;
     `lower_inline_template` classifies once via the shared parser
     `classify_placeholder_key` owner, routing `Env`/`ScriptEnv` to
@@ -903,6 +903,70 @@ union narrowing and missing-return detection across untaken arms.
     pending-anchor assertion under parallel load; zero shared code
     with this diff), green on the isolated re-run and the clean
     full re-run.
+    Slice PR4-7 landed (uncommitted, locked Option 1 precompute per-unit):
+    `type_binder::SitedTemplate { site, source, template }` collected
+    by a syntactic pass over the lowered tree (no liveness filter;
+    infallible lowering keeps dead steps byte-identical) through the
+    shared parser `walk_raw_strings` visitor; `BoundProgramData.templates`
+    retained per unit into `RetainedClosure.templates` via the closure
+    retention loop; `ExecState::bound_template` is the single retention
+    reader. `StepCtx.site` stamps each dispatch (re-dispatches forward
+    the parent site; synthetic contexts stamp unknown); `resolve_arg`
+    plus `resolve_arg_state` funnel through the single
+    `resolve_static_template` policy owner: unknown sites and
+    uncompiled units re-lower via `expand_string`, compiled units
+    read retention and fail closed with the new
+    `dsl.eval.template_unbound_site` key on a miss. Parser-owned
+    exhaustive `walk_boxed_kinds` (unsited payloads: `WithIo`,
+    `BindRhs::Capture`) plus `walk_child_steps` (sited bodies) route
+    collection and remote transfer collection with no wildcard, so a
+    future wrapper or block shape fails compilation instead of
+    mis-stamping sites; boxed payloads inherit the enclosing site
+    while child steps keep theirs. Remote transfer declarations
+    resolve body-step args under their declaring step's site
+    (`TransferDecl.site` threaded through collection; new
+    `resolve_arg_at` owner beside `resolve_arg` so the two share one
+    match). Repeated `(site, source)` fragments dedupe to one entry.
+    Expression-internal literals (`evaluate_expr`,
+    `resolve_run_exec_argv`) stay on `expand_string` for the future
+    `BoundExpr` slice. Pins:
+    `tests::bound_templates_prefer_retention_over_relowering`
+    (tampered retained literal serves end-to-end through `WRITE`),
+    `tests::bound_template_miss_fails_closed_without_silent_fallback`
+    (cleared table fails with the unbound key; unknown site falls
+    back with the legacy empty-placeholder key),
+    `tests::dead_assertion_needle_expands_without_retention_miss`
+    (guarded assert needle pre-registers cleanly),
+    `remote::remote_transfer_in_compound_body_resolves_declaring_site`
+    (TIMEOUT-nested plus `[bool:false]`-guarded transfers resolve),
+    `type_binder::collect_unit_templates_dedupes_repeated_source`;
+    neuters verified (forced fallback fails the first two pins;
+    wrapper-site stamping fails the remote pin; guarded skip fails
+    the needle pin; byte-clean restores green).
+    Amend (review, SEV-1/2): collection left the scope walk for a
+    liveness-blind syntactic pass (dead needles and guarded transfers
+    resolve without `step_live` filtering); `walk_child_kinds`
+    misuse replaced by the two exhaustive visitors; repeats dedupe.
+    `walk_wrapped` left untouched (out of reach: it threads check
+    context, not just enumeration).
+    Amend 2 (review, SEV-1/2): `walk_child_steps` recursion moved
+    inside `collect_kind_templates` so `Box<StepKind> -> &[Step]`
+    composes (`WithIo`/`Capture` over block kinds no longer drop
+    nested bodies); `collect_step_templates` is now a one-line
+    site-stamping wrapper. `walk_child_kinds` collapsed onto the two
+    partition visitors (delegation, order-identical, table deleted).
+    `BoundProgramData` doc fixed (binds/refs lexical, templates
+    syntactic). New pin
+    `type_binder::collect_unit_templates_descends_boxed_into_child_steps`
+    (`WithIo` over `Timeout`: body under child site, duration under
+    enclosing site); neuter verified (dropped child recursion fails
+    it; byte-clean restore green). Also covered: expression-inline
+    `Expr::Block` bodies (`LET $a = { ... }` runs via `block_value`
+    under body sites) collected through `walk_step_exprs`.
+    Gates: `cargo test --workspace --tests --no-fail-fast`
+    2992/0 across 69 suites, `cargo clippy --workspace
+    --all-targets --all-features -- -D warnings` clean,
+    `cargo fmt --check` clean.
 
 ## 7. Acceptance
 

@@ -2223,7 +2223,7 @@ pub(crate) fn with_io<P: ProcessManager>(
         out_pipe,
         stdin_pipe,
         tty,
-        site: DefSite::unknown(),
+        site: cx.site,
     })
 }
 
@@ -3488,6 +3488,9 @@ pub(crate) fn assign_capture<P: ProcessManager>(
                         // `IMPORT` layers never carry a terminal: lowering rejects
                         // `tty` outside `RUN` before execution reaches them.
                         tty: None,
+                        // Same step under IO layers: the sub-context
+                        // resolves the step's own site, never unknown.
+                        site: cx.site,
                     };
                     super::import::import_file(&mut sub_cx, path, alias)
                 })()
@@ -3538,6 +3541,9 @@ pub(crate) fn assign_capture<P: ProcessManager>(
                         // `CALL` layers never carry a terminal: lowering rejects
                         // `tty` outside `RUN` before execution reaches them.
                         tty: None,
+                        // Same step under IO layers: the sub-context
+                        // resolves the step's own site, never unknown.
+                        site: cx.site,
                     };
                     call_func_value(&mut sub_cx, name, args)
                 })()
@@ -3571,7 +3577,9 @@ pub(crate) fn assign_capture<P: ProcessManager>(
         // A `WITH_IO [tty]` capture re-resolves its own request when the
         // inner step runs through `with_io`; ambient carriage stays empty.
         tty: cx.tty,
-        site: DefSite::unknown(),
+        // Same step under capture: the inner dispatch resolves the
+        // step's own site, never unknown.
+        site: cx.site,
     })?;
     match flow {
         Flow::Done => {}

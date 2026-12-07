@@ -4255,6 +4255,7 @@ fn timeout_preserves_preexisting_cancellation() {
         out_pipe: None,
         stdin_pipe: None,
         tty: None,
+        site: super::type_binder::DefSite::unknown(),
     };
     super::handlers::timeout(&mut cx, &std::time::Duration::from_secs(30), &[])
         .expect("empty body must succeed");
@@ -7056,6 +7057,132 @@ fn diagnostics_prefer_retention_over_registry_tables() {
         !tabled.iter().any(|i| i == "U"),
         "snapshot never serves retention: {tabled:?}"
     );
+}
+
+#[test]
+fn bound_templates_prefer_retention_over_relowering() {
+    // Retention-preference pin for the precompute cutover: the entry
+    // unit lowers `WRITE` templates once at bind; the test tampers the
+    // retained literal and executes, proving runtime expansion serves
+    // retention rather than re-lowering the step source.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $who: STRING = "world"
+        WRITE out.txt "hi {{ $who }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Tamper the retained entry: re-lowering the step source would
+    // render "hi world", retention serves "tampered world".
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let entries = retained
+        .templates
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry templates retained");
+    let entry = entries
+        .iter_mut()
+        .find(|entry| entry.source == "hi {{ $who }}")
+        .expect("write template retained");
+    let super::type_binder::BoundTemplatePart::Lit { text } = &mut entry.template.parts[0] else {
+        panic!("first part is the greeting literal");
+    };
+    *text = "tampered ".to_string();
+    let mut proc = MockProcessManager::default();
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("run succeeds");
+    assert_eq!(
+        file_content(&fs.snapshot(), "out.txt"),
+        b"tampered world",
+        "runtime expansion serves the retained template"
+    );
+}
+
+#[test]
+fn bound_template_miss_fails_closed_without_silent_fallback() {
+    // No-silent-fallback pin for the precompute cutover: a compiled
+    // unit whose site has no retained entry fails with the unbound
+    // key instead of re-lowering the source. Unknown sites (synthetic
+    // steps with no static identity) keep the dynamic fallback with
+    // byte-identical diagnostics.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $who: STRING = "world"
+        WRITE out.txt "hi {{ $who }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    retained
+        .templates
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry templates retained")
+        .clear();
+    let mut proc = MockProcessManager::default();
+    let err = execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("missing retention must fail closed");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_TEMPLATE_UNBOUND_SITE,
+        "compiled-unit miss never silently re-lowers: {err:?}"
+    );
+    let fallback = super::args::resolve_static_template(super::args::ResolveStaticTemplate {
+        text: "{{ }}",
+        site: super::type_binder::DefSite::unknown(),
+        env: &state.envs,
+        state: &state,
+    })
+    .expect_err("unknown site re-lowers, and empty placeholders still fail");
+    assert_eq!(
+        fallback.key(),
+        super::diagnostics::KEY_DSL_EVAL_TEMPLATE_EMPTY_PLACEHOLDER,
+        "dynamic fallback rides expand_string byte-for-byte"
+    );
+}
+
+#[test]
+fn dead_assertion_needle_expands_without_retention_miss() {
+    // Liveness-blind pre-registration pin: `pre_register_assertions`
+    // resolves needles on every syntactic step without `step_live`
+    // filtering, so a statically-dead assertion's template must have
+    // a retained lowering. The syntactic template pass records it;
+    // the dead step never checks, and the run stays green.
+    let steps = crate::parse_script(indoc! {r#"
+        INHERIT_ENV [PIN_NEEDLE]
+        [bool:false] ASSERT_CONTAINS stdout "needle-{{ env:PIN_NEEDLE }}"
+        ECHO "needle-VALUE"
+    "#})
+    .expect("parse ok");
+    run_mock_steps(
+        &steps,
+        vec![("PIN_NEEDLE".to_string(), "VALUE".to_string())],
+    )
+    .expect("dead needle expands without failing closed");
 }
 
 #[test]
@@ -10181,6 +10308,7 @@ fn walk_live_top_level_skips_nested_and_dead_steps() {
         out_pipe: None,
         stdin_pipe: None,
         tty: None,
+        site: super::type_binder::DefSite::unknown(),
     };
     let steps = parse_entry(indoc! {r#"
         RUN a

@@ -361,6 +361,50 @@ fn coerce_scalar(value: &Value, expected: &TypeTag) -> DiagnosticResult<Value> {
     }
 }
 
+/// Bundled static-template resolution input: the verbatim source
+/// text plus the executing step's site, the script env snapshot,
+/// and the executing state. Threaded as one struct (never
+/// positional) so a future scope parameter cannot transpose the
+/// group.
+pub(crate) struct ResolveStaticTemplate<'a, P: ProcessManager> {
+    pub text: &'a str,
+    pub site: super::type_binder::DefSite,
+    pub env: &'a std::collections::HashMap<String, String>,
+    pub state: &'a ExecState<P>,
+}
+
+/// Resolve one static template text through retention when the unit
+/// compiled, else through the dynamic lower-then-expand path.
+/// Single owner for the retention-or-fallback policy, so every
+/// static arg evaluation agrees: unknown sites (synthetic steps with
+/// no static identity) and uncompiled units re-lower via
+/// `expand_string`; compiled units read the retained `BoundTemplate`
+/// and fail closed on a miss instead of silently re-scanning.
+pub(crate) fn resolve_static_template<P: ProcessManager>(
+    input: ResolveStaticTemplate<'_, P>,
+) -> DiagnosticResult<String> {
+    let site = input.site;
+    if site == super::type_binder::DefSite::unknown() {
+        return expand_string(input.text, input.env, input.state);
+    }
+    let state = input.state;
+    let unit = super::import::active_unit_key(state);
+    if !state.closure.templates.contains_key(&unit) {
+        return expand_string(input.text, input.env, state);
+    }
+    let Some(bound) = state.bound_template(&unit, site, input.text) else {
+        // Compiled unit with no entry for this site plus text: the
+        // bind walk never saw this template, so the run bypassed
+        // template binding. Fail closed, never silently re-lower.
+        return Err(args_diag::eval_template_unbound_site(&unit, site));
+    };
+    expand_bound_template(ExpandBoundTemplate {
+        template: bound,
+        env: input.env,
+        state,
+    })
+}
+
 /// Resolve an [`Arg`] using an [`ExecState`] directly (no [`StepCtx`] needed).
 /// Handles `Arg::String` and all-`Text` `Arg::Parts` : `Arg::Expr` requires a
 /// `StepCtx` and must go through `resolve_arg`. Filesystem-free by design
@@ -370,11 +414,16 @@ fn coerce_scalar(value: &Value, expected: &TypeTag) -> DiagnosticResult<Value> {
 pub(crate) fn resolve_arg_state<P: ProcessManager>(
     arg: &Arg,
     state: &ExecState<P>,
+    site: super::type_binder::DefSite,
 ) -> DiagnosticResult<String> {
     match arg {
-        Arg::String(s, _) => {
-            Ok(expand_string(s, &state.envs, state).map_err(args_diag::eval_arg_expand_failed)?)
-        }
+        Arg::String(s, _) => Ok(resolve_static_template(ResolveStaticTemplate {
+            text: s,
+            site,
+            env: &state.envs,
+            state,
+        })
+        .map_err(args_diag::eval_arg_expand_failed)?),
         Arg::Expr(e) => Err(args_diag::eval_arg_expr_needs_step_ctx(e)),
         Arg::Parts(parts) => {
             let mut out = String::new();
@@ -382,8 +431,13 @@ pub(crate) fn resolve_arg_state<P: ProcessManager>(
                 match part {
                     ArgPart::Text(s, _) => {
                         out.push_str(
-                            &expand_string(s, &state.envs, state)
-                                .map_err(args_diag::eval_arg_expand_failed)?,
+                            &resolve_static_template(ResolveStaticTemplate {
+                                text: s,
+                                site,
+                                env: &state.envs,
+                                state,
+                            })
+                            .map_err(args_diag::eval_arg_expand_failed)?,
                         );
                     }
                     ArgPart::Expr(e) => {
@@ -401,8 +455,28 @@ pub(crate) fn resolve_arg<P: ProcessManager>(
     arg: &Arg,
     cx: &mut StepCtx<'_, P>,
 ) -> DiagnosticResult<String> {
+    let site = cx.site;
+    resolve_arg_at(arg, site, cx)
+}
+
+/// Resolve an [`Arg`] as if executing at `site`: single owner for
+/// site-override resolution alongside [`resolve_arg`], so the two
+/// can never disagree on variant handling. Remote transfer
+/// declarations evaluate body-step args under their declaring
+/// step's site while the dispatch site names the `REMOTE` wrapper;
+/// every other caller resolves under its own dispatch site.
+pub(crate) fn resolve_arg_at<P: ProcessManager>(
+    arg: &Arg,
+    site: super::type_binder::DefSite,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<String> {
     match arg {
-        Arg::String(s, _) => Ok(expand_string(s, &cx.state.envs, cx.state)?),
+        Arg::String(s, _) => resolve_static_template(ResolveStaticTemplate {
+            text: s,
+            site,
+            env: &cx.state.envs,
+            state: cx.state,
+        }),
         Arg::Expr(e) => {
             let val = evaluate_expr(e, cx)?;
             Ok(format_value_for_string(&val)?)
@@ -412,7 +486,12 @@ pub(crate) fn resolve_arg<P: ProcessManager>(
             for part in parts {
                 match part {
                     ArgPart::Text(s, _) => {
-                        out.push_str(&expand_string(s, &cx.state.envs, cx.state)?);
+                        out.push_str(&resolve_static_template(ResolveStaticTemplate {
+                            text: s,
+                            site,
+                            env: &cx.state.envs,
+                            state: cx.state,
+                        })?);
                     }
                     ArgPart::Expr(e) => {
                         let val = evaluate_expr(e, cx)?;
@@ -1927,9 +2006,11 @@ pub(crate) fn expand_bound_template<P: ProcessManager>(
 
 /// Single-pass string expansion: thin wrapper over the bound path.
 /// Lowers via the single `lower_inline_template` owner (segmentation
-/// plus DSL unescape) then expands via `expand_bound_template`, so
-/// every `Arg::String` reader rides the pre-segmented representation
-/// with byte-identical diagnostics.
+/// plus DSL unescape) then expands via `expand_bound_template`.
+/// Dynamic fallback only: static step-bound readers resolve through
+/// retention (`resolve_static_template`) without re-scanning; this
+/// stays for genuinely dynamic text (expression-internal literals,
+/// streaming paths) and unbound test phases.
 ///
 /// `{{ $var }}` : interpolates script variable (supports key-paths:
 /// `{{ $d.name.0 }}`); unknown names are a hard error.

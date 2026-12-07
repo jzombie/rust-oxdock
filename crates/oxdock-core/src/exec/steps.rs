@@ -358,7 +358,11 @@ pub(super) fn pre_register_assertions<P: ProcessManager>(
     };
     for (idx, step) in steps.iter().enumerate() {
         if let Some((stream, arg)) = extract_stream_needle(&step.kind) {
-            let resolved = super::args::resolve_arg_state(arg, state)?;
+            let resolved = super::args::resolve_arg_state(
+                arg,
+                state,
+                super::type_binder::DefSite::from_step(step),
+            )?;
             let map = match stream {
                 AssertStream::Stdout => &mut windows,
                 AssertStream::Stderr => &mut stderr_windows,
@@ -406,7 +410,11 @@ pub(super) fn sync_iteration_assert_needles<P: ProcessManager>(
                 AssertStream::Stderr => &mut stderr_windows,
             };
             if let Some(w) = map.get_mut(&(generation, idx)) {
-                let resolved = super::args::resolve_arg_state(arg, state)?;
+                let resolved = super::args::resolve_arg_state(
+                    arg,
+                    state,
+                    super::type_binder::DefSite::from_step(step),
+                )?;
                 w.update_needle(resolved.into_bytes());
             }
         }
@@ -464,6 +472,14 @@ pub struct StepCtx<'a, P: ProcessManager> {
     /// this is `Some`; every other command ignores it (lowering rejects
     /// `tty` outside `RUN` before execution reaches them).
     pub(super) tty: Option<TtyRequest>,
+    /// Static site of the step being executed: the dispatch stamps
+    /// the step's own coordinates here, so arg evaluation resolves
+    /// pre-lowered templates from retention without re-scanning.
+    /// Re-dispatches of the same step (`WITH_IO`, capture) forward
+    /// the parent's site; synthetic contexts (MCP, tests) stamp
+    /// `DefSite::unknown()`, selecting the dynamic fallback. Fresh
+    /// per dispatch, so nested executions never observe a stale site.
+    pub(super) site: super::type_binder::DefSite,
 }
 
 impl<'a, P: ProcessManager> StepCtx<'a, P> {
@@ -487,6 +503,7 @@ impl<'a, P: ProcessManager> StepCtx<'a, P> {
             out_pipe: None,
             stdin_pipe: None,
             tty: None,
+            site: super::type_binder::DefSite::unknown(),
         }
     }
 
@@ -914,6 +931,7 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
         out_pipe,
         stdin_pipe,
         tty,
+        site,
     };
     // Compound steps (loops, functions, imports, scoped wrappers)
     // participate in Flow and dispatch through the Flow path; every

@@ -101,6 +101,20 @@ pub(crate) fn lower_inline_template(text: &str) -> BoundTemplate {
     BoundTemplate { parts }
 }
 
+/// One pre-lowered inline template at its static site: the verbatim
+/// source text plus the bound parts. Site-addressed, never
+/// text-keyed: two identical literals in different lexical scopes
+/// stay distinct entries, so when `Expr` binds against its scope the
+/// entries already have per-site identity. Same site plus same text
+/// means the same static scope, so one entry serves every
+/// occurrence, including repeats within one step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SitedTemplate {
+    pub site: DefSite,
+    pub source: String,
+    pub template: BoundTemplate,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScopeId(pub u32);
 
@@ -1376,14 +1390,18 @@ pub struct BoundVarRef {
 }
 
 /// One bound program fragment per unit: every variable binding with
-/// its tag plus every variable read with its slot. Produced by one
-/// lexical pass so sibling scopes, shadowing, and
-/// use-before-declaration can never disagree between binds and
-/// refs.
+/// its tag, every variable read with its slot, plus every inline
+/// template pre-lowered at its static site. Binds and refs come from
+/// the lexical scope pass (dead steps bind nothing); templates come
+/// from a separate liveness-blind syntactic pass (`collect_unit_templates`),
+/// so liveness-filtered readers (needles, guarded transfers) keep
+/// entries the bind walk skips. Both passes share the parser-owned
+/// enumeration, so coverage agrees by construction.
 #[derive(Debug, Default)]
 pub struct BoundProgramData {
     pub binds: Vec<BoundBind>,
     pub refs: Vec<BoundVarRef>,
+    pub templates: Vec<SitedTemplate>,
 }
 
 struct BindState<'a> {
@@ -1747,9 +1765,15 @@ pub fn bind_program(input: BindProgramInput<'_>) -> DiagnosticResult<BoundProgra
     {
         return Err(super::diagnostics::eval_closure_missing_scope_diverged());
     }
+    // Template precompute rides a syntactic pass, not the scope walk:
+    // infallible lowering needs no env, and dead steps keep entries
+    // for liveness-blind readers (needles, guarded transfers).
+    let mut templates = Vec::new();
+    collect_unit_templates(lowered, &mut templates);
     Ok(BoundProgramData {
         binds: state.binds,
         refs: state.refs,
+        templates,
     })
 }
 
@@ -1836,6 +1860,74 @@ fn walk_program_lowered(
         }
     }
     Ok(())
+}
+
+/// Collect every inline template in the unit through a syntactic
+/// pass over the lowered tree: no guard checks, no scopes, no env.
+/// `lower_inline_template` is infallible and scope-free, so dead and
+/// other-platform steps lower safely with zero diagnostic drift,
+/// while pre-registration needles and guarded remote transfers (which
+/// resolve without liveness filtering) find their entries. Body
+/// steps arrive through `walk_child_steps`, boxed payloads through
+/// `walk_boxed_kinds`, immediates through `walk_raw_strings`: the
+/// same parser-owned enumeration the static gate checks, so coverage
+/// agrees fragment for fragment by construction.
+fn collect_unit_templates(lowered: &[LoweredStep], out: &mut Vec<SitedTemplate>) {
+    for node in lowered {
+        match node {
+            LoweredStep::Block { body, .. } => collect_unit_templates(body, out),
+            LoweredStep::Leaf(step) => collect_step_templates(step, out),
+        }
+    }
+}
+
+/// Collect one step plus its full subtree under the step's site.
+/// One-line wrapper: the kind visitor below owns immediates, boxed
+/// payloads, child steps, and expression-inline blocks, so a future
+/// nesting shape lands in exactly one place.
+fn collect_step_templates(step: &oxdock_parser::Step, out: &mut Vec<SitedTemplate>) {
+    collect_kind_templates(&step.kind, DefSite::from_step(step), out);
+}
+
+/// Collect one kind's templates: immediates through the shared
+/// parser `walk_raw_strings`, boxed payloads (which execute in place
+/// under the enclosing dispatch site) through `walk_boxed_kinds`,
+/// child steps (which dispatch under their own coordinates) through
+/// `walk_child_steps`, and expression-inline blocks (which execute
+/// as steps at runtime through `block_value`) through the
+/// full-subtree `walk_step_exprs`. Boxed payloads inherit the site;
+/// every other subtree keeps its own coordinates. Skips entries
+/// already recorded for the site, so one entry serves every repeat
+/// within the step, upholding the documented invariant.
+fn collect_kind_templates(kind: &StepKind, site: DefSite, out: &mut Vec<SitedTemplate>) {
+    kind.walk_raw_strings(&mut |text: &str| {
+        if !out
+            .iter()
+            .any(|entry| entry.site == site && entry.source == text)
+        {
+            out.push(SitedTemplate {
+                site,
+                source: text.to_string(),
+                template: lower_inline_template(text),
+            });
+        }
+    });
+    kind.walk_boxed_kinds(&mut |boxed| {
+        collect_kind_templates(boxed, site, out);
+    });
+    kind.walk_child_steps(&mut |child| {
+        collect_step_templates(child, out);
+    });
+    // Expression-inline blocks run as steps, so their templates
+    // pre-lower here too. The parser-owned full-subtree visitor finds
+    // every `Expr::Block` once; repeats dedupe by (site, source).
+    kind.walk_step_exprs(&mut |expr| {
+        if let oxdock_parser::Expr::Block(body) = expr {
+            for step in body.iter() {
+                collect_step_templates(step, out);
+            }
+        }
+    });
 }
 
 fn walk_program_leaf(
@@ -5054,6 +5146,86 @@ mod tests {
             super::BoundTemplatePart::Lit {
                 text: "e{{f{{ unclosed".to_string()
             }
+        );
+    }
+
+    #[test]
+    fn collect_unit_templates_dedupes_repeated_source() {
+        // One entry per `(site, source)`: repeats within a step share
+        // the pre-lowered template instead of cloning entries.
+        let step = oxdock_parser::Step {
+            guard: None,
+            kind: oxdock_parser::StepKind::Write {
+                path: oxdock_parser::Arg::String("{{ $x }}".to_string(), false),
+                contents: Some(oxdock_parser::Arg::String("{{ $x }}".to_string(), false)),
+            },
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 3,
+            col: 1,
+        };
+        let lowered = super::super::closure::lower_blocks(std::slice::from_ref(&step));
+        let mut out = Vec::new();
+        super::collect_unit_templates(&lowered, &mut out);
+        assert_eq!(out.len(), 1, "repeats share one entry: {out:?}");
+        assert_eq!(out[0].site, super::DefSite::new(3, 1));
+        assert_eq!(out[0].source, "{{ $x }}");
+    }
+
+    #[test]
+    fn collect_unit_templates_descends_boxed_into_child_steps() {
+        // `Box<StepKind> -> &[Step]` composition pin: a `WithIo`
+        // wrapping a `Timeout` block records the inner step's
+        // template under the child's site (not the wrapper's) while
+        // the wrapper's own immediate (`duration`) stays under the
+        // enclosing site.
+        let inner = oxdock_parser::Step {
+            guard: None,
+            kind: oxdock_parser::StepKind::Write {
+                path: oxdock_parser::Arg::String("out.txt".to_string(), false),
+                contents: Some(oxdock_parser::Arg::String(
+                    "hi {{ $who }}".to_string(),
+                    false,
+                )),
+            },
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 5,
+            col: 9,
+        };
+        let outer = oxdock_parser::Step {
+            guard: None,
+            kind: oxdock_parser::StepKind::WithIo {
+                bindings: Vec::new(),
+                cmd: Box::new(oxdock_parser::StepKind::Timeout {
+                    duration: oxdock_parser::Arg::String("30s".to_string(), false),
+                    body: vec![inner],
+                }),
+            },
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 2,
+            col: 1,
+        };
+        let lowered = super::super::closure::lower_blocks(std::slice::from_ref(&outer));
+        let mut out = Vec::new();
+        super::collect_unit_templates(&lowered, &mut out);
+        assert!(
+            out.iter()
+                .any(|entry| entry.site == super::DefSite::new(5, 9)
+                    && entry.source == "hi {{ $who }}"),
+            "boxed block body keeps its own site: {out:?}"
+        );
+        assert!(
+            out.iter()
+                .any(|entry| entry.site == super::DefSite::new(2, 1) && entry.source == "30s"),
+            "wrapper immediates stay under the enclosing site: {out:?}"
+        );
+        assert!(
+            !out.iter()
+                .any(|entry| entry.site == super::DefSite::new(2, 1)
+                    && entry.source == "hi {{ $who }}"),
+            "child text never aliases the wrapper site: {out:?}"
         );
     }
 }

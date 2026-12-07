@@ -346,6 +346,12 @@ pub(super) struct RetainedClosure {
     /// `ClosureGraph` vectors so runtime reads bound tags without
     /// re-parsing or re-resolving spellings.
     pub(super) type_aliases: HashMap<String, Vec<super::type_binder::BoundTypeAlias>>,
+    /// Retained pre-lowered inline templates per unit key, cloned
+    /// from the bound program so runtime expands retained parts
+    /// without re-scanning source text. Site-addressed entries (see
+    /// [`super::type_binder::SitedTemplate`]); the reader matches
+    /// the executing step's site plus the verbatim source text.
+    pub(super) templates: HashMap<String, Vec<super::type_binder::SitedTemplate>>,
     /// Retained bare type-harvest edges per importer unit in source
     /// site order. Runtime filters by executed sites, mirroring
     /// `func_harvests`, so skipped guards never resolve.

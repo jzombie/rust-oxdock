@@ -190,6 +190,7 @@ fn invoke_sample<P: ProcessManager + Send + 'static>(
                     out_pipe: None,
                     stdin_pipe: None,
                     tty: None,
+                    site: super::type_binder::DefSite::unknown(),
                 };
                 let _ = done_tx.send(match func(&mut cx, args) {
                     Ok(value) => SampleOutcome::Ok(value),
