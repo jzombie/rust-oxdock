@@ -2590,18 +2590,18 @@ pub(crate) fn for_loop<P: ProcessManager>(
                 super::args::coerce_value(item.clone(), &val_tag)?,
             )?;
 
-            let res = super::steps::execute_steps(
-                cx.state,
-                cx.process,
-                body,
-                cx.stdin.clone(),
-                false,
-                cx.out.clone(),
-                cx.err.clone(),
-                cx.out_pipe.clone(),
-                cx.stdin_pipe.clone(),
-                false,
-            );
+            let res = super::steps::execute_steps(super::steps::ExecuteSteps {
+                state: cx.state,
+                process: cx.process,
+                steps: body,
+                stdin: cx.stdin.clone(),
+                expose_stdin: false,
+                out: cx.out.clone(),
+                err: cx.err.clone(),
+                out_pipe: cx.out_pipe.clone(),
+                stdin_pipe: cx.stdin_pipe.clone(),
+                wait_at_end: false,
+            });
             let pop_res = cx.state.pop_scope();
             let flow = match (res, pop_res) {
                 (Ok(flow), Ok(())) => flow,
@@ -2645,18 +2645,18 @@ pub(crate) fn for_loop<P: ProcessManager>(
                 super::args::coerce_value(v, &val_tag)?,
             )?;
 
-            let res = super::steps::execute_steps(
-                cx.state,
-                cx.process,
-                body,
-                cx.stdin.clone(),
-                false,
-                cx.out.clone(),
-                cx.err.clone(),
-                cx.out_pipe.clone(),
-                cx.stdin_pipe.clone(),
-                false,
-            );
+            let res = super::steps::execute_steps(super::steps::ExecuteSteps {
+                state: cx.state,
+                process: cx.process,
+                steps: body,
+                stdin: cx.stdin.clone(),
+                expose_stdin: false,
+                out: cx.out.clone(),
+                err: cx.err.clone(),
+                out_pipe: cx.out_pipe.clone(),
+                stdin_pipe: cx.stdin_pipe.clone(),
+                wait_at_end: false,
+            });
             let pop_res = cx.state.pop_scope();
             let flow = match (res, pop_res) {
                 (Ok(flow), Ok(())) => flow,
@@ -3162,18 +3162,18 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                     for ((pname, ptype, _), pval) in def.params.iter().zip(arg_vals) {
                         cx.state.declare_var(pname.clone(), ptype.clone(), pval)?;
                     }
-                    super::steps::execute_steps(
-                        cx.state,
-                        cx.process,
-                        &def.body,
-                        cx.stdin.clone(),
-                        false,
-                        cx.out.clone(),
-                        cx.err.clone(),
-                        cx.out_pipe.clone(),
-                        cx.stdin_pipe.clone(),
-                        false,
-                    )
+                    super::steps::execute_steps(super::steps::ExecuteSteps {
+                        state: cx.state,
+                        process: cx.process,
+                        steps: &def.body,
+                        stdin: cx.stdin.clone(),
+                        expose_stdin: false,
+                        out: cx.out.clone(),
+                        err: cx.err.clone(),
+                        out_pipe: cx.out_pipe.clone(),
+                        stdin_pipe: cx.stdin_pipe.clone(),
+                        wait_at_end: false,
+                    })
                 })();
                 // Unconditional pops before `?` propagates: errors and
                 // early boundary exits never leak frames, matching
@@ -3264,18 +3264,18 @@ pub(crate) fn block_value<P: ProcessManager>(
 ) -> oxdock_diagnostics::DiagnosticResult<Value> {
     cx.state.push_scope();
     let outcome: oxdock_diagnostics::DiagnosticResult<Value> = (|| {
-        let flow = super::steps::execute_steps(
-            cx.state,
-            cx.process,
-            body,
-            cx.stdin.clone(),
-            false,
-            cx.out.clone(),
-            cx.err.clone(),
-            cx.out_pipe.clone(),
-            cx.stdin_pipe.clone(),
-            false,
-        )?;
+        let flow = super::steps::execute_steps(super::steps::ExecuteSteps {
+            state: cx.state,
+            process: cx.process,
+            steps: body,
+            stdin: cx.stdin.clone(),
+            expose_stdin: false,
+            out: cx.out.clone(),
+            err: cx.err.clone(),
+            out_pipe: cx.out_pipe.clone(),
+            stdin_pipe: cx.stdin_pipe.clone(),
+            wait_at_end: false,
+        })?;
         match flow {
             Flow::Done => Ok(Value::string(String::new())),
             Flow::Return { value, .. } => Ok(value),
@@ -3336,18 +3336,18 @@ pub(crate) fn while_loop<P: ProcessManager>(
             }
             None => cx.state.push_scope(),
         }
-        let res = super::steps::execute_steps(
-            cx.state,
-            cx.process,
-            body,
-            cx.stdin.clone(),
-            false,
-            cx.out.clone(),
-            cx.err.clone(),
-            cx.out_pipe.clone(),
-            cx.stdin_pipe.clone(),
-            false,
-        );
+        let res = super::steps::execute_steps(super::steps::ExecuteSteps {
+            state: cx.state,
+            process: cx.process,
+            steps: body,
+            stdin: cx.stdin.clone(),
+            expose_stdin: false,
+            out: cx.out.clone(),
+            err: cx.err.clone(),
+            out_pipe: cx.out_pipe.clone(),
+            stdin_pipe: cx.stdin_pipe.clone(),
+            wait_at_end: false,
+        });
         let pop_res = cx.state.pop_scope();
         let flow = match (res, pop_res) {
             (Ok(flow), Ok(())) => flow,
@@ -4009,18 +4009,18 @@ pub(crate) fn dispatch_async_block<P: ProcessManager>(
         let _out_keepalive = out_keepalive;
         let mut child_state = forked_state;
         let mut child_process = forked_process;
-        let flow = super::steps::execute_steps(
-            &mut child_state,
-            &mut child_process,
-            &body,
+        let flow = super::steps::execute_steps(super::steps::ExecuteSteps {
+            state: &mut child_state,
+            process: &mut child_process,
+            steps: &body,
             stdin,
             expose_stdin,
             out,
             err,
             out_pipe,
             stdin_pipe,
-            true, // wait_at_end: child waits for its own bg_children
-        )?;
+            wait_at_end: true,
+        })?;
         match flow {
             Flow::Done => Ok(()),
             Flow::Break { idx } => Err(diag::eval_async_flow_crosses_async(idx + 1, KEYWORD_BREAK)),
@@ -5144,18 +5144,18 @@ pub(crate) fn dispatch_assign_async<P: ProcessManager>(
         let entry = entry_rx
             .recv()
             .map_err(|_| diag::eval_async_entry_unavailable())?;
-        let flow = super::steps::execute_steps(
-            &mut child_state,
-            &mut child_process,
-            &body,
+        let flow = super::steps::execute_steps(super::steps::ExecuteSteps {
+            state: &mut child_state,
+            process: &mut child_process,
+            steps: &body,
             stdin,
             expose_stdin,
             out,
             err,
             out_pipe,
             stdin_pipe,
-            true,
-        )?;
+            wait_at_end: true,
+        })?;
         match flow {
             Flow::Done => Ok(()),
             Flow::Break { idx } => Err(diag::eval_async_flow_crosses_async(idx + 1, KEYWORD_BREAK)),

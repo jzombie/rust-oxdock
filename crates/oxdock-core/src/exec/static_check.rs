@@ -4202,8 +4202,13 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 type_exports,
                 func_name,
                 params,
-                harvest_visible,
-                Some(entries),
+                super::typing::ResolveVisibility {
+                    harvest_visible,
+                    harvest_entries: Some(entries),
+                    // Static collection stays snapshot-pure.
+                    local_aliases: None,
+                    defining_aliases: None,
+                },
             )
         } else {
             super::native::resolve_script_params_with_targets_visible(

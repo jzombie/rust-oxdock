@@ -1154,9 +1154,14 @@ impl TypeSnapshot {
     /// for hover/completion. `harvest_visible` names the
     /// order-sensitive bare file-harvest set (`None` keeps every
     /// harvest visible); `harvest_entries` carries the live scoped
-    /// bindings for leaf-level shapes. The gate itself lives in
-    /// `resolve_bare_frozen`; this entry point only threads it.
-    #[allow(clippy::too_many_arguments)]
+    /// bindings for leaf-level shapes; `local_aliases` carries the
+    /// live unit-local alias view and `defining_aliases` the
+    /// retained bound vectors for every unit. Post-compile execution
+    /// serves bound tags instead of the projected registry table;
+    /// bind and static paths pass `None` and keep the tables. The
+    /// gate itself lives in `resolve_bare_frozen` (bare) and the
+    /// qualified file-target branch; this entry point only threads
+    /// the bundle.
     pub fn resolve_script_params_visible(
         &self,
         unit: &str,
@@ -1164,8 +1169,7 @@ impl TypeSnapshot {
         type_exports: &HashMap<String, Vec<String>>,
         func_name: &str,
         params: &[oxdock_parser::SpelledParam],
-        harvest_visible: Option<&HashSet<String>>,
-        harvest_entries: Option<&super::state::HarvestBindings>,
+        visibility: super::typing::ResolveVisibility<'_>,
     ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
         let mut resolved = Vec::with_capacity(params.len());
         for param in params {
@@ -1176,13 +1180,7 @@ impl TypeSnapshot {
                     alias_targets,
                     type_exports,
                     &param.type_spelling,
-                    super::typing::ResolveVisibility {
-                        harvest_visible,
-                        harvest_entries,
-                        // Param resolution keeps the table read this slice.
-                        local_aliases: None,
-                        defining_aliases: None,
-                    },
+                    visibility,
                 )
                 .map_err(|err| std_diag::func_param_type(func_name, err))?;
             self.check_declaration_tag(&format!("function `{func_name}` param `${clean}`"), &tag)?;
@@ -1197,8 +1195,13 @@ impl TypeSnapshot {
     }
 }
 
-/// Unit-scoped param resolution: `ptype` resolves in `unit`'s tables,
-/// so unimported qualified param types fail per defining file.
+/// Unit-scoped param resolution: `ptype` resolves against the
+/// unit's retained bound vectors, so unimported qualified param
+/// types fail per defining file. State-owned runtime entry point
+/// (symmetric with `ExecState::resolve_tag_for_unit`): threads
+/// `live_local_aliases` plus `defining_aliases` from state; the
+/// target-explicit `resolve_script_params_with_targets_visible`
+/// below stays table-pure for bind/static/test-table callers.
 pub fn resolve_script_params_for_unit<P: ProcessManager>(
     state: &ExecState<P>,
     unit: &str,
@@ -1207,21 +1210,31 @@ pub fn resolve_script_params_for_unit<P: ProcessManager>(
 ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
     let alias_targets = super::import::unit_alias_targets(state, unit);
     let type_exports = ExecState::<P>::module_type_exports(state);
-    resolve_script_params_with_targets_visible(
-        state,
+    let entries = state.visible_harvest_entries_for_unit(unit);
+    let locals = state.live_local_aliases(unit);
+    state.type_env.resolve_script_params_visible(
         unit,
         &alias_targets,
         &type_exports,
         func_name,
         params,
-        None,
+        super::typing::ResolveVisibility {
+            harvest_visible: None,
+            harvest_entries: Some(&entries),
+            local_aliases: locals,
+            defining_aliases: Some(&state.closure.type_aliases),
+        },
     )
 }
 
-/// Order-sensitive param resolution for walk-time signatures: the
-/// static top-level walk passes its accumulated walk-order set, so a
-/// `FUNC` declared before its harvest import fails closed. Import
-/// and call time keep the unrestricted form above.
+/// Order-sensitive target-explicit param resolution for walk-time
+/// signatures: the static top-level walk passes its accumulated
+/// walk-order set, so a `FUNC` declared before its harvest import
+/// fails closed. Table-pure (symmetric with
+/// `ExecState::resolve_tag_with_targets_visible`): `None` /
+/// `None`, so caller-supplied targets never collide with a prior
+/// run's retention on a reused `ExecState`. Runtime callers use
+/// `resolve_script_params_for_unit` above.
 pub fn resolve_script_params_with_targets_visible<P: ProcessManager>(
     state: &ExecState<P>,
     unit: &str,
@@ -1238,8 +1251,12 @@ pub fn resolve_script_params_with_targets_visible<P: ProcessManager>(
         type_exports,
         func_name,
         params,
-        harvest_visible,
-        Some(&entries),
+        super::typing::ResolveVisibility {
+            harvest_visible,
+            harvest_entries: Some(&entries),
+            local_aliases: None,
+            defining_aliases: None,
+        },
     )
 }
 

@@ -20,7 +20,7 @@ use super::handlers::call_func_value;
 use super::io::{ExecIo, StreamHandle, StreamHook, teed_stderr, teed_stdout};
 use super::native::{FuncMeta, HostModule};
 use super::state::ExecState;
-use super::steps::Flow;
+use super::steps::{ExecuteSteps, Flow};
 use super::{Value, execute_steps};
 use oxdock_fs::WorkspaceFs;
 
@@ -127,18 +127,18 @@ impl<P: ProcessManager> McpSession<P> {
             .map(|sink| StreamHandle::Stream(teed_stderr(Some(sink), assert_windows_stderr, None)));
         let mut process = process;
         let stdin = state.io.stdin().into();
-        let flow = execute_steps(
-            &mut state,
-            &mut process,
-            &parsed.steps,
+        let flow = execute_steps(ExecuteSteps {
+            state: &mut state,
+            process: &mut process,
+            steps: &parsed.steps,
             stdin,
-            false,
-            stdout,
-            stderr,
-            None,
-            None,
-            true,
-        )?;
+            expose_stdin: false,
+            out: stdout,
+            err: stderr,
+            out_pipe: None,
+            stdin_pipe: None,
+            wait_at_end: true,
+        })?;
         match flow {
             Flow::Done => {}
             Flow::Break { idx } => {

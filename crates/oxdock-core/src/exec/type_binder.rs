@@ -1225,8 +1225,13 @@ fn resolve_sig_params(
         seed.ctx.type_exports,
         name,
         params,
-        None,
-        Some(seed.unit_top_entries),
+        super::typing::ResolveVisibility {
+            harvest_visible: None,
+            harvest_entries: Some(seed.unit_top_entries),
+            // Bind time predates retention: the tables stay.
+            local_aliases: None,
+            defining_aliases: None,
+        },
     )
 }
 

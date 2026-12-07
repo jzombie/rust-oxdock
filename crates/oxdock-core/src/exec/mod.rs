@@ -95,7 +95,7 @@ use std::sync::Arc;
 
 use self::fs_ops::describe_dir;
 use self::io::{StreamHandle, assemble_default_io, teed_stderr, teed_stdout};
-use self::steps::execute_steps;
+use self::steps::{ExecuteSteps, execute_steps};
 
 /// Display text emitted by `CWD` while the snapshot root is selected but not
 /// yet materialized (issue #131). Single source of truth: the `cwd` handler
@@ -592,18 +592,18 @@ fn finish_run<P: ProcessManager>(
         .stderr()
         .map(|sink| StreamHandle::Stream(teed_stderr(Some(sink), assert_windows_stderr, None)));
     let mut proc_mgr = process;
-    let flow = execute_steps(
-        &mut state,
-        &mut proc_mgr,
+    let flow = execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc_mgr,
         steps,
         stdin,
-        false,
-        stdout,
-        stderr,
-        None,
-        None,
-        true,
-    )?;
+        expose_stdin: false,
+        out: stdout,
+        err: stderr,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })?;
     match flow {
         // Concretize on the way out so a bare pending anchor never escapes as
         // the reported final directory (shell entry / OUT_DIR sync need real

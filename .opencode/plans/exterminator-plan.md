@@ -1063,6 +1063,46 @@ deletion, so the binder error paths have stable owners.
     `cargo clippy --workspace --all-targets --all-features
     -- -D warnings` clean, `cargo fmt --check` clean, fuzz seed
     file untouched.
+    Slice BitSet-8 landed (uncommitted): script param resolution
+    retention-sourced. `TypeSnapshot::resolve_script_params_visible`
+    takes the `ResolveVisibility` bundle instead of separate
+    `harvest_visible` / `harvest_entries` params (dropping the
+    `too_many_arguments` allow; `ResolveVisibility` derives
+    `Clone, Copy` so the per-param forward is a direct pass).
+    Retention wiring lives in the state-owned
+    `resolve_script_params_for_unit` (symmetric with
+    `ExecState::resolve_tag_for_unit`); the target-explicit
+    `resolve_script_params_with_targets_visible` stays table-pure
+    (`None` / `None`, symmetric with
+    `ExecState::resolve_tag_with_targets_visible`), so both
+    `static_check` branches keep the tables and a reused `ExecState`
+    never leaks a prior run's retention into caller-supplied
+    targets. `live_local_aliases` is `pub(crate)` for the native
+    free fn. Pin:
+    `script_params_prefer_retention_over_registry_tables` (execute
+    the import, poison entry `U` and lib `T` tables `INT`:
+    synthetic `$a: U` serves retention via locals, `$b: L::T`
+    via defining, through `resolve_script_params_for_unit`; the
+    same spellings through the target-explicit entry point read
+    the poisoned `INT`, pinning phase isolation). Neuters:
+    `for_unit` delegated to table-pure fails the local retention
+    assert; retention re-injected into `with_targets` fails exactly
+    the table-pure assert; restores byte-clean. (AMEND round: wiring
+    moved from `with_targets` to `for_unit`, `Copy` bundle,
+    isolation assert.) Gates: `cargo test --workspace --tests
+    --no-fail-fast` 2978/0 across 69 suites, `cargo clippy
+    --workspace --all-targets --all-features -- -D warnings` clean,
+    `cargo fmt --check` clean, fuzz seed file untouched.
+    Structural follow-up (uncommitted, user-requested):
+    `execute_steps` takes the `ExecuteSteps` bundle instead of ten
+    positionals (mirroring the existing `InnerArgs` /
+    `SingleStepArgs` pattern; `too_many_arguments` allow dropped).
+    All fifty call sites (`steps`, `mod`, `import`, `mcp`,
+    `handlers` x7, `tests` x39) construct the struct; no behavior
+    change. Gates: `cargo test --workspace --tests --no-fail-fast`
+    2978/0 across 69 suites, `cargo clippy --workspace
+    --all-targets --all-features -- -D warnings` clean, `cargo fmt
+    --check` clean, fuzz seed file untouched.
 
 ## 7c. RetainedTypeHarvest origin enum (done)
 

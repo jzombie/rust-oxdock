@@ -696,19 +696,38 @@ impl<'a, P: ProcessManager> StepCtx<'a, P> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Bundled inputs for [`execute_steps`]. One struct parameter keeps
+/// the entry point under the argument-count lint without an
+/// override; `generation` is allocated inside and threaded to
+/// [`execute_steps_inner`] with the rest.
+pub(super) struct ExecuteSteps<'a, P: ProcessManager> {
+    pub(super) state: &'a mut ExecState<P>,
+    pub(super) process: &'a mut P,
+    pub(super) steps: &'a [Step],
+    pub(super) stdin: CommandStdin,
+    pub(super) expose_stdin: bool,
+    pub(super) out: Option<StreamHandle>,
+    pub(super) err: Option<StreamHandle>,
+    pub(super) out_pipe: Option<Arc<PipeInner>>,
+    pub(super) stdin_pipe: Option<Arc<PipeInner>>,
+    pub(super) wait_at_end: bool,
+}
+
 pub(super) fn execute_steps<P: ProcessManager>(
-    state: &mut ExecState<P>,
-    process: &mut P,
-    steps: &[Step],
-    stdin: CommandStdin,
-    expose_stdin: bool,
-    out: Option<StreamHandle>,
-    err: Option<StreamHandle>,
-    out_pipe: Option<Arc<PipeInner>>,
-    stdin_pipe: Option<Arc<PipeInner>>,
-    wait_at_end: bool,
+    args: ExecuteSteps<'_, P>,
 ) -> DiagnosticResult<Flow> {
+    let ExecuteSteps {
+        state,
+        process,
+        steps,
+        stdin,
+        expose_stdin,
+        out,
+        err,
+        out_pipe,
+        stdin_pipe,
+        wait_at_end,
+    } = args;
     let generation = allocate_assert_generation();
     let flow = match execute_steps_inner(InnerArgs {
         state,
@@ -1641,7 +1660,7 @@ pub(super) fn execute_scoped_steps<P: ProcessManager>(
         }
         None => state.push_scope(),
     }
-    let res = execute_steps(
+    let res = execute_steps(ExecuteSteps {
         state,
         process,
         steps,
@@ -1652,7 +1671,7 @@ pub(super) fn execute_scoped_steps<P: ProcessManager>(
         out_pipe,
         stdin_pipe,
         wait_at_end,
-    );
+    });
     // Restore the scope even when the body failed, but never let an
     // unwinding failure mask the body's own error.
     let pop_res = state.pop_scope();

@@ -24,7 +24,7 @@ use oxdock_parser::{
 use oxdock_process::ProcessManager;
 
 use super::state::{ExecState, RawFuncDef, ScopeSiteFrame};
-use super::steps::{Flow, StepCtx, execute_steps};
+use super::steps::{ExecuteSteps, Flow, StepCtx, execute_steps};
 
 /// Import-only read exemption (#310.1): the entry tree stays readable
 /// for `IMPORT` loads when the script file was explicitly named, even
@@ -1010,18 +1010,18 @@ fn ensure_module_init<P: ProcessManager>(
         // nested definitions owner-tag correctly; lexical reads still
         // resolve through the pushed frames first.
         cx.state.module_stack.push(Some(key.to_string()));
-        let flow = execute_steps(
-            cx.state,
-            cx.process,
+        let flow = execute_steps(ExecuteSteps {
+            state: cx.state,
+            process: cx.process,
             steps,
-            cx.stdin.clone(),
-            false,
-            cx.out.clone(),
-            cx.err.clone(),
-            cx.out_pipe.clone(),
-            cx.stdin_pipe.clone(),
-            false,
-        );
+            stdin: cx.stdin.clone(),
+            expose_stdin: false,
+            out: cx.out.clone(),
+            err: cx.err.clone(),
+            out_pipe: cx.out_pipe.clone(),
+            stdin_pipe: cx.stdin_pipe.clone(),
+            wait_at_end: false,
+        });
         // Unwind the module context on every path: nested definitions
         // below already owner-tagged while it was up. Restore the
         // caller call depth and drain executed `INHERIT_ENV` keys

@@ -1077,18 +1077,18 @@ fn with_io_pipe_routes_stdout_to_run_stdin() {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("pipeline executes");
 
     let runs = proc.recorded_runs();
@@ -1400,18 +1400,18 @@ fn run_with_mock_fs(steps: &[Step]) -> (GuardedPath, HashMap<String, Vec<u8>>) {
     let mut state = create_exec_state(fs.clone());
     super::closure::compile_closure(&mut state, steps).expect("closure compiles");
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
         steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .unwrap();
     (state.cwd, fs.snapshot())
 }
@@ -1569,18 +1569,18 @@ fn for_int_key_binds_list_indices() {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs.clone());
     let mut proc = MockProcessManager::default();
-    let err = execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    let err = execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect_err("INT key over MAP must fail");
     assert!(
         format!("{err:#}").contains("requires a STRING key"),
@@ -1627,18 +1627,18 @@ fn declared_bool_vs_string_treatment_differs() {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs.clone());
     let mut proc = MockProcessManager::default();
-    let err = execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    let err = execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect_err("STRING condition must fail");
     assert!(
         format!("{err:#}").contains("must be a Bool"),
@@ -2154,18 +2154,18 @@ fn mock_fs_rejects_absolute_windows_paths() {
     let mut state = create_exec_state(fs);
     let mut proc = MockProcessManager::default();
     let sink = Arc::new(Mutex::new(Vec::new()));
-    let err = execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        Some(StreamHandle::Stream(sink.clone())),
-        Some(StreamHandle::Stream(sink)),
-        None,
-        None,
-        false,
-    )
+    let err = execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink.clone())),
+        err: Some(StreamHandle::Stream(sink)),
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: false,
+    })
     .unwrap_err();
     let msg = oxdock_diagnostics::flatten_chain(&err);
     assert!(
@@ -2520,18 +2520,18 @@ fn with_io_rejects_duplicate_stdout_binding() {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
     let mut proc = MockProcessManager::default();
-    let err = execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    let err = execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect_err("duplicate stdout binding");
     assert!(
         format!("{err:#}").contains("declared stdout more than once"),
@@ -2581,18 +2581,18 @@ fn with_io_rejects_duplicate_stdin_and_stderr_bindings() {
         let fs = MockFs::new();
         let mut state = create_exec_state(fs);
         let mut proc = MockProcessManager::default();
-        let err = execute_steps(
-            &mut state,
-            &mut proc,
-            &steps,
-            CommandStdin::Null,
-            false,
-            None,
-            None,
-            None,
-            None,
-            true,
-        )
+        let err = execute_steps(ExecuteSteps {
+            state: &mut state,
+            process: &mut proc,
+            steps: &steps,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            wait_at_end: true,
+        })
         .expect_err("duplicate binding");
         assert!(
             format!("{err:#}").contains(fragment),
@@ -2644,18 +2644,18 @@ fn with_io_async_outer_pipe_stays_script() {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("run");
     let handle = state
         .get_var("live")
@@ -2700,18 +2700,18 @@ fn with_io_async_guarded_and_exec_form_outer_pipe_stays_script() {
         let fs = MockFs::new();
         let mut state = create_exec_state(fs);
         let mut proc = MockProcessManager::default();
-        execute_steps(
-            &mut state,
-            &mut proc,
-            &steps,
-            CommandStdin::Null,
-            false,
-            None,
-            None,
-            None,
-            None,
-            true,
-        )
+        execute_steps(ExecuteSteps {
+            state: &mut state,
+            process: &mut proc,
+            steps: &steps,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            wait_at_end: true,
+        })
         .expect("run");
         let handle = state
             .get_var(var)
@@ -2766,18 +2766,18 @@ fn with_io_async_dsl_body_stays_script_pipe() {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("run");
     let handle = state
         .get_var("plain")
@@ -2805,18 +2805,18 @@ fn with_io_block_form_bails_unexpanded() {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
     let mut proc = MockProcessManager::default();
-    let err = execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    let err = execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect_err("unexpanded WITH_IO block");
     assert!(format!("{err:#}").contains("expanded during parsing"));
 }
@@ -2830,18 +2830,18 @@ fn write_without_contents_or_stdin_bails() {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
     let mut proc = MockProcessManager::default();
-    let err = execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    let err = execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect_err("write without source");
     assert!(
         format!("{err:#}").contains("requires stdin"),
@@ -2856,18 +2856,18 @@ fn stderr_stream_handle_reaches_manager() {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        Some(StreamHandle::Stream(sink)),
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: Some(StreamHandle::Stream(sink)),
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("run");
 
     let runs = proc.recorded_runs();
@@ -2893,18 +2893,18 @@ fn inherit_stdout_override_forces_inherit_modes() {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        Some(StreamHandle::Stream(out_sink)),
-        Some(StreamHandle::Stream(err_sink)),
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(out_sink)),
+        err: Some(StreamHandle::Stream(err_sink)),
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("run");
 
     let runs = proc.recorded_runs();
@@ -4215,18 +4215,18 @@ fn cancelled_end_poll_reaps_and_bails() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     proc.push_bg_plan(usize::MAX, success_status());
     let steps = vec![async_step("stuck")];
-    let err = execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    let err = execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .unwrap_err();
     assert!(
         err.to_string().contains("cancelled"),
@@ -4800,18 +4800,18 @@ fn aliased_file_imports_share_top_funcs_body_arc() {
         let mut state = create_exec_state(fs.clone());
         super::closure::compile_closure(&mut state, &steps).expect("write compiles");
         let mut proc = MockProcessManager::default();
-        execute_steps(
-            &mut state,
-            &mut proc,
-            &steps,
-            CommandStdin::Null,
-            false,
-            None,
-            None,
-            None,
-            None,
-            true,
-        )
+        execute_steps(ExecuteSteps {
+            state: &mut state,
+            process: &mut proc,
+            steps: &steps,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            wait_at_end: true,
+        })
         .expect("lib materializes");
     }
     // Phase 2: import the same file twice; the script proves behavior
@@ -4829,18 +4829,18 @@ fn aliased_file_imports_share_top_funcs_body_arc() {
     let mut state = create_exec_state(fs.clone());
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("aliased imports run");
     let lib_key = state
         .modules
@@ -4925,18 +4925,18 @@ fn cached_imports_share_module_steps_arc() {
         let mut state = create_exec_state(fs.clone());
         super::closure::compile_closure(&mut state, &steps).expect("write compiles");
         let mut proc = MockProcessManager::default();
-        execute_steps(
-            &mut state,
-            &mut proc,
-            &steps,
-            CommandStdin::Null,
-            false,
-            None,
-            None,
-            None,
-            None,
-            true,
-        )
+        execute_steps(ExecuteSteps {
+            state: &mut state,
+            process: &mut proc,
+            steps: &steps,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            wait_at_end: true,
+        })
         .expect("lib materializes");
     }
     // Phase 2: load twice through the production loader; the second
@@ -4972,18 +4972,18 @@ fn run_mock_steps(
     }
     super::closure::compile_closure(&mut state, steps).expect("closure compiles");
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
         steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )?;
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })?;
     Ok(fs.snapshot())
 }
 
@@ -5374,18 +5374,18 @@ fn host_round_trip_through_adapters() {
     let mut state = create_exec_state(fs.clone());
     state.register_module(module);
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("host round-trip runs");
     let files = fs.snapshot();
     assert_eq!(file_content(&files, "out.txt"), b"hello host-seed");
@@ -5500,18 +5500,18 @@ fn expand_placeholder_calls_pure_host_function() {
     let mut state = create_exec_state(fs.clone());
     state.register_module(module);
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("placeholder call runs");
     let files = fs.snapshot();
     assert_eq!(file_content(&files, "out.txt"), b"hi BOB!");
@@ -6677,18 +6677,18 @@ fn qualified_file_targets_prefer_retention_over_registry_tables() {
     let mut state = create_exec_state(fs.clone());
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("import executes");
     let unit = ENTRY_UNIT;
     let lib_key = state
@@ -6822,6 +6822,114 @@ fn qualified_file_targets_prefer_retention_over_registry_tables() {
     assert!(
         state.resolve_tag_for_unit(unit, "L::T").is_err(),
         "dead defining rows fail closed on qualified reads"
+    );
+}
+
+#[test]
+fn script_params_prefer_retention_over_registry_tables() {
+    // Disagreement pin for the param cutover: a compiled lib
+    // retains `T = STRING` and the entry retains `U = STRING`; the
+    // test executes the import, then poisons both tables to `INT`.
+    // Resolving synthetic params `$a: U` (unit-local, via
+    // `local_aliases`) and `$b: L::T` (qualified, via
+    // `defining_aliases`) serves retention through
+    // `resolve_script_params_for_unit`.
+    use super::import::ENTRY_UNIT;
+    use super::native::{
+        resolve_script_params_for_unit, resolve_script_params_with_targets_visible,
+    };
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT TYPE T
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        IMPORT ["lib.oxfile" AS L]
+        TYPE U = STRING
+        LET $v: U = "x"
+    "#});
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("import executes");
+    let unit = ENTRY_UNIT;
+    let lib_key = state
+        .closure
+        .type_aliases
+        .keys()
+        .find(|k| *k != unit)
+        .expect("lib unit retained")
+        .clone();
+    if let Some(map) = state.type_env.type_registry.units.get_mut(&lib_key) {
+        map.insert("T".to_string(), TypeTag::Int);
+    }
+    if let Some(map) = state.type_env.type_registry.units.get_mut(unit) {
+        map.insert("U".to_string(), TypeTag::Int);
+    }
+    state.set_raw_aliases_for_unit(
+        &lib_key,
+        HashMap::from([("T".to_string(), "INT".to_string())]),
+    );
+    state.set_raw_aliases_for_unit(unit, HashMap::from([("U".to_string(), "INT".to_string())]));
+    let params = vec![
+        oxdock_parser::SpelledParam {
+            name: "$a".to_string(),
+            type_spelling: "U".to_string(),
+            optional: false,
+        },
+        oxdock_parser::SpelledParam {
+            name: "$b".to_string(),
+            type_spelling: "L::T".to_string(),
+            optional: false,
+        },
+    ];
+    let resolved =
+        resolve_script_params_for_unit(&state, unit, "F", &params).expect("params resolve");
+    assert_eq!(resolved.len(), 2, "both params resolve");
+    assert_eq!(resolved[0].0, "a", "sigil stripped");
+    assert!(
+        matches!(resolved[0].1, TypeTag::String),
+        "local param serves retention, not poisoned INT"
+    );
+    assert_eq!(resolved[1].0, "b", "sigil stripped");
+    assert!(
+        matches!(resolved[1].1, TypeTag::String),
+        "qualified param serves retention, not poisoned INT"
+    );
+    // Phase isolation: the target-explicit entry point stays
+    // table-pure, so the same spellings read the poisoned `INT`
+    // instead of a prior run's retention.
+    let targets = super::import::unit_alias_targets(&state, unit);
+    let exports = super::typing::module_type_exports_map(&state);
+    let tabled = resolve_script_params_with_targets_visible(
+        &state, unit, &targets, &exports, "F", &params, None,
+    )
+    .expect("table-pure params resolve");
+    assert_eq!(tabled.len(), 2, "both table params resolve");
+    assert!(
+        matches!(tabled[0].1, TypeTag::Int),
+        "target-explicit local param reads the table"
+    );
+    assert!(
+        matches!(tabled[1].1, TypeTag::Int),
+        "target-explicit qualified param reads the table"
     );
 }
 
@@ -7454,18 +7562,18 @@ fn host_take_twice_on_os_bails() {
     let mut state = create_exec_state(fs.clone());
     state.register_module(module);
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("host take-twice probe runs");
     let files = fs.snapshot();
     let report = String::from_utf8(file_content(&files, "out.txt")).expect("utf8");
@@ -7492,18 +7600,18 @@ fn bare_let_pipe_mints_distinct_unspellable_names() {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs.clone());
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("bare declarations run");
     let handle_a = state
         .get_var("a")
@@ -8747,18 +8855,18 @@ fn file_import_isolates_bindings_and_env() {
     "#});
     let mut state = create_exec_state(fs);
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("import runs");
     // Caller's bindings survive; the import's do not leak.
     assert!(
@@ -9247,18 +9355,18 @@ fn file_import_reverts_workdir() {
     let mut state = create_exec_state(fs);
     let before = state.cwd.clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("import runs");
     assert_eq!(state.cwd, before);
 }
@@ -9369,18 +9477,18 @@ fn file_import_pipe_names_do_not_cross_talk() {
     "#});
     let mut state = create_exec_state(fs);
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("same pipe names stay isolated");
 }
 
@@ -11395,18 +11503,18 @@ fn file_import_from_leaves_no_stack_or_frame_behind() {
     let mut state = create_exec_state(fs);
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("harvest then full import runs");
     assert!(state.import_stack.is_empty());
     assert_eq!(
@@ -13213,18 +13321,18 @@ fn module_init_envs_share_arc_across_calls() {
     let mut state = create_exec_state(fs.clone());
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("isolated module calls run");
     let lib_key = state
         .modules
@@ -19947,18 +20055,18 @@ fn aliased_harvest_subset_introspection_gates_unharvested() {
     let mut state = create_exec_state(fs);
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("subset harvest executes");
     assert!(
         state
@@ -20102,18 +20210,18 @@ fn active_scopes_mark_taken_guarded_blocks() {
         .find_child_scope(root, openers[2].0, openers[2].1)
         .expect("untaken scope bound");
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("probe run ok");
     let snaps = snapshots
         .lock()
@@ -20207,18 +20315,18 @@ fn active_scopes_mark_call_arm_and_clear_on_return() {
         .find_child_scope(func_scope, arm_first.0, arm_first.1)
         .expect("arm scope bound");
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("call run ok");
     let snaps = snapshots
         .lock()
@@ -20292,18 +20400,18 @@ fn active_scopes_leave_dark_subtree_unmarked() {
         .find_child_scope(entry_root, openers[0].0, openers[0].1)
         .expect("skipped scope bound");
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("skipped blocks run clean");
     let snaps = snapshots
         .lock()
@@ -20367,18 +20475,18 @@ fn active_scopes_mark_live_block_with_guarded_first_step() {
         .find_child_scope(root, openers[0].0, openers[0].1)
         .expect("live block scope bound");
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("guarded-first-step run ok");
     let snaps = snapshots
         .lock()
@@ -20452,18 +20560,18 @@ fn active_scopes_keep_outer_call_marked_across_recursion() {
         .find_child_scope(func_scope, arm_first.0, arm_first.1)
         .expect("arm scope bound");
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("recursive run ok");
     let snaps = snapshots
         .lock()
@@ -20566,18 +20674,18 @@ fn active_scopes_track_cross_unit_markers() {
         .find_child_scope(lib_root, init_opener.0, init_opener.1)
         .expect("init marker bound");
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("cross-unit probe run ok");
     let snaps = snapshots
         .lock()
@@ -20710,18 +20818,18 @@ fn introspection_exact_parity_for_lists_and_describes() {
     let mut state = create_exec_state(fs);
     super::validate_closure_for_run(&mut state, &steps).expect("validate ok");
     let mut proc = MockProcessManager::default();
-    execute_steps(
-        &mut state,
-        &mut proc,
-        &steps,
-        CommandStdin::Null,
-        false,
-        None,
-        None,
-        None,
-        None,
-        true,
-    )
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
     .expect("introspection parity run ok");
     // Unknown names fail closed on both describe paths.
     for probe in [
@@ -20733,18 +20841,18 @@ fn introspection_exact_parity_for_lists_and_describes() {
         let mut state = create_exec_state(MockFs::new());
         super::validate_closure_for_run(&mut state, &steps).expect("probe validates");
         let mut proc = MockProcessManager::default();
-        let err = execute_steps(
-            &mut state,
-            &mut proc,
-            &steps,
-            CommandStdin::Null,
-            false,
-            None,
-            None,
-            None,
-            None,
-            true,
-        )
+        let err = execute_steps(ExecuteSteps {
+            state: &mut state,
+            process: &mut proc,
+            steps: &steps,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            wait_at_end: true,
+        })
         .expect_err("unknown describe must fail");
         assert!(
             format!("{err:?}").contains("NOPE"),

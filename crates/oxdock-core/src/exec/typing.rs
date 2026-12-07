@@ -404,7 +404,7 @@ pub struct LiveLocalAliases<'a> {
 /// unit-top tag on the qualified file-target branch, `None`
 /// (bind, static walk, hand-built test tables) keeps the legacy
 /// table read.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct ResolveVisibility<'a> {
     pub harvest_visible: Option<&'a HashSet<String>>,
     pub harvest_entries: Option<&'a super::state::HarvestBindings>,
@@ -1836,9 +1836,10 @@ impl<P: ProcessManager> ExecState<P> {
     /// libraries): an unseeded module is not a module with zero
     /// live scopes, so the frozen leaf falls back to the tables
     /// instead of serving an authoritative empty map. Single owner
-    /// for the authoritative-projection probe; both execution
-    /// entry points project from here.
-    fn live_local_aliases(&self, unit: &str) -> Option<LiveLocalAliases<'_>> {
+    /// for the authoritative-projection probe; all three runtime
+    /// entry points (`resolve_tag`, `resolve_tag_for_unit`,
+    /// `resolve_script_params_for_unit`) project from here.
+    pub(crate) fn live_local_aliases(&self, unit: &str) -> Option<LiveLocalAliases<'_>> {
         let bound = self.closure.type_aliases.get(unit)?.as_slice();
         let live = self.active_scopes.get(unit)?;
         Some(LiveLocalAliases { bound, live })
