@@ -6975,20 +6975,20 @@ fn diagnostics_prefer_retention_over_registry_tables() {
     );
     let aliases = state.alias_names_for_unit(unit);
     assert!(
-        aliases.contains(&"U".to_string()),
+        aliases.iter().any(|i| i == "U"),
         "runtime aliases serve retention, not poisoned tables: {aliases:?}"
     );
     assert!(
-        !aliases.contains(&"BOGUS".to_string()),
+        !aliases.iter().any(|i| i == "BOGUS"),
         "poisoned table name never lists at runtime: {aliases:?}"
     );
     let types = state.type_names_for_unit(unit);
     assert!(
-        types.contains(&"U".to_string()),
+        types.iter().any(|i| i == "U"),
         "runtime types serve retention: {types:?}"
     );
     assert!(
-        !types.contains(&"BOGUS".to_string()),
+        !types.iter().any(|i| i == "BOGUS"),
         "poisoned table name never lists as type: {types:?}"
     );
     let err = state.resolve_tag("NOPE").expect_err("unknown fails");
@@ -7049,11 +7049,11 @@ fn diagnostics_prefer_retention_over_registry_tables() {
     // bind/static callers.
     let tabled = state.type_env.alias_names_for_unit(unit);
     assert!(
-        tabled.contains(&"BOGUS".to_string()),
+        tabled.iter().any(|i| i == "BOGUS"),
         "snapshot keeps the table: {tabled:?}"
     );
     assert!(
-        !tabled.contains(&"U".to_string()),
+        !tabled.iter().any(|i| i == "U"),
         "snapshot never serves retention: {tabled:?}"
     );
 }

@@ -816,11 +816,14 @@ union narrowing and missing-return detection across untaken arms.
     (`expand_streaming`, `shout_resolver`, 24 `streaming_*`
     tests); `resolve_placeholder_arg` edge coverage restored
     in-process (10 pins) and `expand::nested_braces` restored;
-    dead `fn_writer` helper deleted. Gates:
+    dead `fn_writer` helper deleted. Follow-up (uncommitted):
+    `cargo +nightly clippy` clean via test-only
+    `exec::tests` `contains(&..to_string())` to `iter().any`
+    rewrite (6 sites, zero behavior change). Gates:
     `cargo test --workspace --tests --no-fail-fast` 2982/0 across
     69 suites, `cargo clippy --workspace --all-targets
-    --all-features -- -D warnings` clean, `cargo fmt --check`
-    clean, fuzz seed untouched.
+    --all-features -- -D warnings` clean (stable and nightly),
+    `cargo fmt --check` clean, fuzz seed untouched.
     Escape-lowering owner (single canonical): add a canonical
     unescape primitive in `oxdock-parser::template` (current
     `TemplateSegments` yields escapes verbatim, so the two
