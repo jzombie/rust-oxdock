@@ -806,21 +806,29 @@ fn qualified_harvest_projections_agree_with_full_bindings() {
     retained
         .file_exports
         .insert("lib/two".to_string(), vec!["WIDGET".to_string()]);
-    state.type_env.type_registry.units.insert(
+    retained.type_aliases.insert(
         "lib/one".to_string(),
-        HashMap::from([("WIDGET".to_string(), TypeTag::String)]),
+        vec![super::type_binder::BoundTypeAlias {
+            name: "WIDGET".to_string(),
+            tag: TypeTag::String,
+            target: "ONE_RAW".to_string(),
+            line: 1,
+            col: 1,
+            scope: Some(super::type_binder::ScopeId(0)),
+            is_unit_top: true,
+        }],
     );
-    state.type_env.type_registry.units.insert(
+    retained.type_aliases.insert(
         "lib/two".to_string(),
-        HashMap::from([("WIDGET".to_string(), TypeTag::String)]),
-    );
-    state.set_raw_aliases_for_unit(
-        "lib/one",
-        HashMap::from([("WIDGET".to_string(), "ONE_RAW".to_string())]),
-    );
-    state.set_raw_aliases_for_unit(
-        "lib/two",
-        HashMap::from([("WIDGET".to_string(), "TWO_RAW".to_string())]),
+        vec![super::type_binder::BoundTypeAlias {
+            name: "WIDGET".to_string(),
+            tag: TypeTag::String,
+            target: "TWO_RAW".to_string(),
+            line: 1,
+            col: 1,
+            scope: Some(super::type_binder::ScopeId(0)),
+            is_unit_top: true,
+        }],
     );
     state.closure = std::sync::Arc::new(retained);
     // Unit-top `FileFull` alone: the qualified name serves lib/one.
@@ -6332,6 +6340,305 @@ fn unseeded_unit_falls_back_to_registry_tables() {
         state.resolve_tag_for_unit(unit, "T").is_err(),
         "non-live scopes fail closed"
     );
+}
+
+#[test]
+fn harvest_bindings_prefer_retention_over_registry_tables() {
+    // Disagreement pin for the harvest retention cutover: two
+    // same-shape libraries retain `T = STRING`; lib2's registry
+    // tables are poisoned to `INT`. Recording the second same-key
+    // site through `record_executed_import_site` exercises
+    // `check_site_harvest_collision` on every file arm (bare, whole
+    // file, aliased harvest): retention-shaped news stays idempotent,
+    // while a table-reading arm would newly collide. Bindings then
+    // serve retention through `visible_harvest_entries_for_unit`
+    // plus the bare and qualified single-name reads. Manual
+    // retention like the other record-path pins (the parser rejects
+    // duplicate `AS` aliases, so same-key doubles cannot compile).
+    use super::closure::{ImportDirective, ImportSiteId, ImportSiteKey, SitedDirective, UnitId};
+    use super::import::{ENTRY_UNIT, record_executed_import_site};
+    use super::state::{RetainedClosure, RetainedTypeHarvest, TypeHarvestOrigin};
+    use super::type_binder::ScopeId;
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    let unit = ENTRY_UNIT;
+    // Registry tables: lib1 correct, lib2 poisoned to INT.
+    state.type_env.type_registry.units.insert(
+        "lib1".to_string(),
+        HashMap::from([("T".to_string(), TypeTag::String)]),
+    );
+    state.type_env.type_registry.units.insert(
+        "lib2".to_string(),
+        HashMap::from([("T".to_string(), TypeTag::Int)]),
+    );
+    state.set_raw_aliases_for_unit(
+        "lib1",
+        HashMap::from([("T".to_string(), "STRING".to_string())]),
+    );
+    state.set_raw_aliases_for_unit(
+        "lib2",
+        HashMap::from([("T".to_string(), "INT".to_string())]),
+    );
+    // Retention: both libs hold live unit-top `T = STRING`.
+    let live_alias = |target: &str| super::type_binder::BoundTypeAlias {
+        name: "T".to_string(),
+        tag: TypeTag::String,
+        target: target.to_string(),
+        line: 1,
+        col: 1,
+        scope: Some(ScopeId(0)),
+        is_unit_top: true,
+    };
+    let mut retained = RetainedClosure::default();
+    retained
+        .type_aliases
+        .insert("lib1".to_string(), vec![live_alias("STRING")]);
+    retained
+        .type_aliases
+        .insert("lib2".to_string(), vec![live_alias("STRING")]);
+    retained
+        .file_exports
+        .insert("lib1".to_string(), vec!["T".to_string()]);
+    retained
+        .file_exports
+        .insert("lib2".to_string(), vec!["T".to_string()]);
+    retained.directives.insert(
+        ENTRY_UNIT.to_string(),
+        vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                defining: Some("lib1".to_string()),
+                directive: ImportDirective::FileHarvest {
+                    path: "lib1".to_string(),
+                    alias: None,
+                    funcs: Vec::new(),
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 1,
+                is_unit_top: true,
+                guard: None,
+                defining: Some("lib2".to_string()),
+                directive: ImportDirective::FileHarvest {
+                    path: "lib2".to_string(),
+                    alias: None,
+                    funcs: Vec::new(),
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(2),
+                step_idx: 2,
+                is_unit_top: true,
+                guard: None,
+                defining: Some("lib1".to_string()),
+                directive: ImportDirective::FileFull {
+                    path: "lib1".to_string(),
+                    alias: "L".to_string(),
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(3),
+                step_idx: 3,
+                is_unit_top: true,
+                guard: None,
+                defining: Some("lib2".to_string()),
+                directive: ImportDirective::FileFull {
+                    path: "lib2".to_string(),
+                    alias: "L".to_string(),
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(4),
+                step_idx: 4,
+                is_unit_top: true,
+                guard: None,
+                defining: Some("lib1".to_string()),
+                directive: ImportDirective::FileHarvest {
+                    path: "lib1".to_string(),
+                    alias: Some("M".to_string()),
+                    funcs: Vec::new(),
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(5),
+                step_idx: 5,
+                is_unit_top: true,
+                guard: None,
+                defining: Some("lib2".to_string()),
+                directive: ImportDirective::FileHarvest {
+                    path: "lib2".to_string(),
+                    alias: Some("M".to_string()),
+                    funcs: Vec::new(),
+                    types: vec!["T".to_string()],
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+        ],
+    );
+    // Bare edges mirror what `compile_closure` would persist; aliased
+    // and whole-file sites retain no bare edges, like retention.
+    retained.type_harvests.insert(
+        ENTRY_UNIT.to_string(),
+        vec![
+            RetainedTypeHarvest {
+                site: ImportSiteId(0),
+                is_unit_top: true,
+                name: "T".to_string(),
+                origin: TypeHarvestOrigin::File {
+                    file: "lib1".to_string(),
+                },
+            },
+            RetainedTypeHarvest {
+                site: ImportSiteId(1),
+                is_unit_top: true,
+                name: "T".to_string(),
+                origin: TypeHarvestOrigin::File {
+                    file: "lib2".to_string(),
+                },
+            },
+        ],
+    );
+    state.closure = std::sync::Arc::new(retained);
+    assert!(
+        state
+            .closure
+            .defining_alias_entry("lib2", "T")
+            .is_some_and(|entry| entry.target == "STRING" && matches!(entry.tag, TypeTag::String)),
+        "retention keeps STRING after poisoning"
+    );
+    // Dead (`scope: None`) and block-nested (`is_unit_top: false`)
+    // rows never serve cross-unit harvests, even when named.
+    let mut dead = (*state.closure).clone();
+    dead.type_aliases
+        .get_mut("lib1")
+        .expect("lib1 retained")
+        .push(super::type_binder::BoundTypeAlias {
+            name: "DEAD".to_string(),
+            tag: TypeTag::String,
+            target: "STRING".to_string(),
+            line: 9,
+            col: 1,
+            scope: None,
+            is_unit_top: false,
+        });
+    assert!(
+        dead.defining_alias_entry("lib1", "DEAD").is_none(),
+        "dead rows fail closed in the defining-namespace read"
+    );
+    assert!(
+        dead.defining_harvest_shape("lib1", "DEAD").shape.is_none(),
+        "dead rows carry no harvest shape"
+    );
+    assert!(
+        dead.defining_alias_entry("lib1", "T").is_some(),
+        "live unit-top rows still serve"
+    );
+    // Record through the production record path: firsts bind,
+    // seconds stay idempotent on retention shapes (a table-reading
+    // collision arm would newly collide instead).
+    for key in [
+        ImportSiteKey::FileHarvest {
+            path: "lib1".to_string(),
+            alias: None,
+            funcs: Vec::new(),
+            types: vec!["T".to_string()],
+        },
+        ImportSiteKey::FileHarvest {
+            path: "lib2".to_string(),
+            alias: None,
+            funcs: Vec::new(),
+            types: vec!["T".to_string()],
+        },
+        ImportSiteKey::FileFull {
+            path: "lib1".to_string(),
+            alias: "L".to_string(),
+        },
+        ImportSiteKey::FileFull {
+            path: "lib2".to_string(),
+            alias: "L".to_string(),
+        },
+        ImportSiteKey::FileHarvest {
+            path: "lib1".to_string(),
+            alias: Some("M".to_string()),
+            funcs: Vec::new(),
+            types: vec!["T".to_string()],
+        },
+        ImportSiteKey::FileHarvest {
+            path: "lib2".to_string(),
+            alias: Some("M".to_string()),
+            funcs: Vec::new(),
+            types: vec!["T".to_string()],
+        },
+    ] {
+        record_executed_import_site(&mut state, unit, Some(key))
+            .expect("same-shape harvest records idempotently");
+    }
+    let entries = state.visible_harvest_entries_for_unit(unit);
+    let bare = entries.get("T").expect("bare harvest binds");
+    assert!(
+        bare.shape
+            .as_ref()
+            .is_some_and(|tag| matches!(tag, TypeTag::String)),
+        "bare harvest shape serves retention, not poisoned INT"
+    );
+    assert_eq!(bare.raw.0, "STRING", "bare harvest raw serves retention");
+    let qualified = entries.get("L::T").expect("whole-file harvest binds");
+    assert!(
+        qualified
+            .shape
+            .as_ref()
+            .is_some_and(|tag| matches!(tag, TypeTag::String)),
+        "whole-file harvest shape serves retention"
+    );
+    assert_eq!(
+        qualified.raw.0, "STRING",
+        "whole-file harvest raw serves retention"
+    );
+    let aliased = entries.get("M::T").expect("aliased harvest binds");
+    assert!(
+        aliased
+            .shape
+            .as_ref()
+            .is_some_and(|tag| matches!(tag, TypeTag::String)),
+        "aliased harvest shape serves retention"
+    );
+    assert_eq!(
+        aliased.raw.0, "STRING",
+        "aliased harvest raw serves retention"
+    );
+    let single_bare = state
+        .harvest_entry_for_unit(unit, "T")
+        .expect("single-name bare read serves");
+    assert_eq!(single_bare.raw.0, "STRING", "bare single-name read agrees");
+    assert!(
+        single_bare
+            .shape
+            .as_ref()
+            .is_some_and(|tag| matches!(tag, TypeTag::String)),
+        "bare single-name shape serves retention"
+    );
+    let single = state
+        .harvest_entry_for_unit(unit, "L::T")
+        .expect("single-name qualified read serves");
+    assert_eq!(single.raw.0, "STRING", "single-name read agrees");
 }
 
 #[test]
@@ -17344,34 +17651,45 @@ fn distinct_bare_file_harvests_collide_on_record() {
     use super::closure::{ImportDirective, ImportSiteId, ImportSiteKey, SitedDirective, UnitId};
     use super::import::{ENTRY_UNIT, record_executed_import_site};
     use super::state::{RetainedClosure, RetainedTypeHarvest, TypeHarvestOrigin};
-    use std::collections::HashMap;
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
-    state.type_env.type_registry.units.insert(
-        "lib/a".to_string(),
-        HashMap::from([("T".to_string(), oxdock_parser::TypeTag::Int)]),
-    );
-    state.type_env.type_registry.units.insert(
-        "lib/b".to_string(),
-        HashMap::from([("T".to_string(), oxdock_parser::TypeTag::String)]),
-    );
-    state.type_env.type_registry.units.insert(
-        "lib/c".to_string(),
-        HashMap::from([("T".to_string(), oxdock_parser::TypeTag::Int)]),
-    );
-    state.set_raw_aliases_for_unit(
-        "lib/a",
-        HashMap::from([("T".to_string(), "A_RAW".to_string())]),
-    );
-    state.set_raw_aliases_for_unit(
-        "lib/b",
-        HashMap::from([("T".to_string(), "B_RAW".to_string())]),
-    );
-    state.set_raw_aliases_for_unit(
-        "lib/c",
-        HashMap::from([("T".to_string(), "C_RAW".to_string())]),
-    );
     let mut retained = RetainedClosure::default();
+    retained.type_aliases.insert(
+        "lib/a".to_string(),
+        vec![super::type_binder::BoundTypeAlias {
+            name: "T".to_string(),
+            tag: oxdock_parser::TypeTag::Int,
+            target: "A_RAW".to_string(),
+            line: 1,
+            col: 1,
+            scope: Some(super::type_binder::ScopeId(0)),
+            is_unit_top: true,
+        }],
+    );
+    retained.type_aliases.insert(
+        "lib/b".to_string(),
+        vec![super::type_binder::BoundTypeAlias {
+            name: "T".to_string(),
+            tag: oxdock_parser::TypeTag::String,
+            target: "B_RAW".to_string(),
+            line: 1,
+            col: 1,
+            scope: Some(super::type_binder::ScopeId(0)),
+            is_unit_top: true,
+        }],
+    );
+    retained.type_aliases.insert(
+        "lib/c".to_string(),
+        vec![super::type_binder::BoundTypeAlias {
+            name: "T".to_string(),
+            tag: oxdock_parser::TypeTag::Int,
+            target: "C_RAW".to_string(),
+            line: 1,
+            col: 1,
+            scope: Some(super::type_binder::ScopeId(0)),
+            is_unit_top: true,
+        }],
+    );
     retained.directives.insert(
         ENTRY_UNIT.to_string(),
         vec![
@@ -17534,18 +17852,21 @@ fn qualified_harvest_entry_serves_executed_aliased_site() {
     use super::closure::{ImportDirective, ImportSiteId, ImportSiteKey, SitedDirective, UnitId};
     use super::import::{ENTRY_UNIT, record_executed_import_site};
     use super::state::RetainedClosure;
-    use std::collections::HashMap;
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
-    state.type_env.type_registry.units.insert(
-        "lib/a".to_string(),
-        HashMap::from([("T".to_string(), oxdock_parser::TypeTag::String)]),
-    );
-    state.set_raw_aliases_for_unit(
-        "lib/a",
-        HashMap::from([("T".to_string(), "A_RAW".to_string())]),
-    );
     let mut retained = RetainedClosure::default();
+    retained.type_aliases.insert(
+        "lib/a".to_string(),
+        vec![super::type_binder::BoundTypeAlias {
+            name: "T".to_string(),
+            tag: oxdock_parser::TypeTag::String,
+            target: "A_RAW".to_string(),
+            line: 1,
+            col: 1,
+            scope: Some(super::type_binder::ScopeId(0)),
+            is_unit_top: true,
+        }],
+    );
     retained.directives.insert(
         ENTRY_UNIT.to_string(),
         vec![SitedDirective {
@@ -17729,18 +18050,21 @@ fn harvest_bindings_serve_executed_qualified_harvest() {
     use super::closure::{ImportDirective, ImportSiteId, ImportSiteKey, SitedDirective, UnitId};
     use super::import::{ENTRY_UNIT, record_executed_import_site};
     use super::state::RetainedClosure;
-    use std::collections::HashMap;
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
-    state.type_env.type_registry.units.insert(
-        "lib/a".to_string(),
-        HashMap::from([("T".to_string(), oxdock_parser::TypeTag::String)]),
-    );
-    state.set_raw_aliases_for_unit(
-        "lib/a",
-        HashMap::from([("T".to_string(), "A_RAW".to_string())]),
-    );
     let mut retained = RetainedClosure::default();
+    retained.type_aliases.insert(
+        "lib/a".to_string(),
+        vec![super::type_binder::BoundTypeAlias {
+            name: "T".to_string(),
+            tag: oxdock_parser::TypeTag::String,
+            target: "A_RAW".to_string(),
+            line: 1,
+            col: 1,
+            scope: Some(super::type_binder::ScopeId(0)),
+            is_unit_top: true,
+        }],
+    );
     retained.directives.insert(
         ENTRY_UNIT.to_string(),
         vec![
@@ -18610,6 +18934,14 @@ fn seeded_cross_unit_frame(seed: CrossUnitFrameSeed<'_>) -> ExecState<MockProces
         }],
     );
     retained.directives.insert(LIB.to_string(), Vec::new());
+    // Owner-unit gate reads retention now: every compiled unit owns a
+    // bound vector (possibly empty), so the manual seed mirrors
+    // production with empty vectors. Types themselves still come
+    // from the built tables on these bound-only paths.
+    retained
+        .type_aliases
+        .insert(ENTRY_UNIT.to_string(), Vec::new());
+    retained.type_aliases.insert(LIB.to_string(), Vec::new());
     retained.func_harvests.insert(
         ENTRY_UNIT.to_string(),
         vec![RetainedFuncHarvest {

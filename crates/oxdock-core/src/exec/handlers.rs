@@ -3093,13 +3093,7 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
             // `IMPORT`s work for types exactly like `FUNC` calls.
             // (`owner_unit` resolved once at the call-frame push
             // above; the frozen namespace reads the same key.)
-            if !cx
-                .state
-                .type_env
-                .type_registry
-                .units
-                .contains_key(&owner_unit)
-            {
+            if !cx.state.closure.type_aliases.contains_key(&owner_unit) {
                 return Err(diag::eval_closure_missing(&owner_unit));
             }
             // Module-owned bodies execute with their module on the

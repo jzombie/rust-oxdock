@@ -358,6 +358,23 @@ pub(super) struct RetainedClosure {
     pub(super) file_exports: HashMap<String, Vec<String>>,
 }
 
+/// Borrowed defining-file alias entry: the live unit-top
+/// declaration's canonical target plus resolved tag. Named struct so
+/// defining-namespace call sites never restate tuple positions.
+pub(super) struct DefiningAlias<'a> {
+    pub target: &'a str,
+    pub tag: &'a TypeTag,
+}
+
+/// Owned defining-file harvest payload: canonical raw plus resolved
+/// shape, cloned once per hit. Single owner for the
+/// entry-to-payload projection so the seven `state.rs` / `import.rs`
+/// call sites never restate the clone-or-default pair.
+pub(super) struct DefiningHarvestShape {
+    pub raw: String,
+    pub shape: Option<TypeTag>,
+}
+
 impl RetainedClosure {
     /// Unit-top cache gate: every unit-top directive must be
     /// unconditional and executed with the same target. Skipped
@@ -518,6 +535,44 @@ impl RetainedClosure {
             .map(|alias| &alias.tag)
     }
 
+    /// Defining-file alias entry by bare name: the live unit-top
+    /// declaration, projected from the retained bound vectors. Single
+    /// owner for every defining-namespace read (bare harvest bindings,
+    /// single-name harvest reads, qualified harvest reads, import-time
+    /// collision collection), so retention and the registry cannot
+    /// disagree: callers never touch `raw_aliases` or
+    /// `type_registry.units` for defining-file shapes. Filters on
+    /// `alias.is_unit_top` (`compile_closure` sets `is_unit_top =
+    /// scope == Some(graph.root)`): dead (`scope: None`) and
+    /// block-nested rows fail closed here exactly like the unit-local
+    /// live gate, so a declaration invisible in its defining unit
+    /// never serves cross-unit harvests. `None` when the unit has no
+    /// retained vectors or no live unit-top row; callers fall back to
+    /// empty raw / absent shape and fail closed downstream, exactly
+    /// like the old table miss.
+    pub(super) fn defining_alias_entry(&self, unit: &str, name: &str) -> Option<DefiningAlias<'_>> {
+        self.type_aliases
+            .get(unit)?
+            .iter()
+            .find(|alias| alias.name == name && alias.is_unit_top)
+            .map(|alias| DefiningAlias {
+                target: alias.target.as_str(),
+                tag: &alias.tag,
+            })
+    }
+
+    pub(super) fn defining_harvest_shape(&self, unit: &str, name: &str) -> DefiningHarvestShape {
+        self.defining_alias_entry(unit, name)
+            .map(|entry| DefiningHarvestShape {
+                raw: entry.target.to_string(),
+                shape: Some(entry.tag.clone()),
+            })
+            .unwrap_or(DefiningHarvestShape {
+                raw: String::new(),
+                shape: None,
+            })
+    }
+
     /// Bare `TYPE` alias names whose declaring scope is live in the
     /// executing unit: direct projection over the retained bound
     /// vectors through the execution `ScopeSet`, never the runtime
@@ -662,19 +717,8 @@ impl RetainedClosure {
             for (name, edge) in best {
                 let (raw, shape, from_host) = match &edge.origin {
                     TypeHarvestOrigin::File { file } => {
-                        let raw = snapshot
-                            .raw_aliases
-                            .get(file)
-                            .and_then(|m| m.get(&name))
-                            .cloned()
-                            .unwrap_or_default();
-                        let shape = snapshot
-                            .type_registry
-                            .units
-                            .get(file)
-                            .and_then(|m| m.get(&name))
-                            .cloned();
-                        (raw, shape, false)
+                        let harvest = self.defining_harvest_shape(file, &name);
+                        (harvest.raw, harvest.shape, false)
                     }
                     TypeHarvestOrigin::Host { host } => {
                         let raw = oxdock_parser::qualify(host, &name);
@@ -745,25 +789,16 @@ impl RetainedClosure {
                         continue;
                     }
                     let key = oxdock_parser::qualify(alias, ty);
-                    let raw = snapshot
-                        .raw_aliases
-                        .get(&defining)
-                        .and_then(|m| m.get(ty))
-                        .cloned()
-                        .unwrap_or_default();
-                    let shape = snapshot
-                        .type_registry
-                        .units
-                        .get(&defining)
-                        .and_then(|m| m.get(ty))
-                        .cloned();
+                    let harvest = self.defining_harvest_shape(&defining, ty);
                     match qualified_best.get(&key) {
                         None => {
-                            qualified_best.insert(key, (sited.is_unit_top, raw, shape));
+                            qualified_best
+                                .insert(key, (sited.is_unit_top, harvest.raw, harvest.shape));
                         }
                         Some((current_top, _, _)) => {
                             if !sited.is_unit_top || *current_top {
-                                qualified_best.insert(key, (sited.is_unit_top, raw, shape));
+                                qualified_best
+                                    .insert(key, (sited.is_unit_top, harvest.raw, harvest.shape));
                             }
                         }
                     }
@@ -823,21 +858,8 @@ impl RetainedClosure {
         let edge = self.find_executed_type_harvest(query.unit, query.executed, name)?;
         let (raw, shape, from_host) = match &edge.origin {
             TypeHarvestOrigin::File { file } => {
-                let raw = query
-                    .snapshot
-                    .raw_aliases
-                    .get(file)
-                    .and_then(|m| m.get(name))
-                    .cloned()
-                    .unwrap_or_default();
-                let shape = query
-                    .snapshot
-                    .type_registry
-                    .units
-                    .get(file)
-                    .and_then(|m| m.get(name))
-                    .cloned();
-                (raw, shape, false)
+                let harvest = self.defining_harvest_shape(file, name);
+                (harvest.raw, harvest.shape, false)
             }
             TypeHarvestOrigin::Host { host } => {
                 let raw = oxdock_parser::qualify(host, name);
@@ -927,23 +949,10 @@ impl RetainedClosure {
             }
         }
         let (_, defining) = best?;
-        let raw = query
-            .snapshot
-            .raw_aliases
-            .get(defining)
-            .and_then(|m| m.get(base))
-            .cloned()
-            .unwrap_or_default();
-        let shape = query
-            .snapshot
-            .type_registry
-            .units
-            .get(defining)
-            .and_then(|m| m.get(base))
-            .cloned();
+        let harvest = self.defining_harvest_shape(defining, base);
         Some(HarvestEntry {
-            raw: RawTarget(raw),
-            shape,
+            raw: RawTarget(harvest.raw),
+            shape: harvest.shape,
             from_host: false,
         })
     }

@@ -989,6 +989,41 @@ deletion, so the binder error paths have stable owners.
     ENV-parity failure surfaced mid-slice on a newly generated
     random input; parser-only path with zero shared code, seed
     side-effect reverted, green on the clean re-run.)
+    Slice BitSet-6 landed (uncommitted): runtime harvest bindings
+    retention-sourced. New single owner
+    `RetainedClosure::defining_alias_entry` returning the named
+    `DefiningAlias { target, tag }` (never a bare tuple), gated on
+    `alias.is_unit_top` so dead (`scope: None`) and block-nested
+    rows fail closed cross-unit exactly like the unit-local live
+    gate; `defining_harvest_shape` is the single clone-or-default
+    projection all seven `state.rs` / `import.rs` call sites use in
+    one call. `harvest_bindings_for_executed` (bare plus qualified
+    loops), `harvest_entry_for_name` (bare), and
+    `qualified_harvest_entry_for_name` project from it, never
+    `raw_aliases` / `type_registry.units` (`snapshot` stays only
+    for host-owned tags). Import-time collision collection
+    (`FileFull`, bare and aliased `FileHarvest`) and the callee
+    owner-unit gate (`handlers.rs`: `closure.type_aliases`
+    instead of `type_registry.units`) read the same owner. Pins:
+    `harvest_bindings_prefer_retention_over_registry_tables`
+    (manual retention, two same-shape libs `T = STRING`, lib2
+    tables poisoned `INT`: all six sites recorded through
+    `record_executed_import_site`, so every file arm stays
+    idempotent on retention; bare `T` plus `L::T` plus `M::T`
+    plus both single-name reads serve `STRING`; dead-row absent
+    plus live-row present asserted); seven manual-retention
+    fixtures carry live unit-top rows; `seeded_cross_unit_frame`
+    seeds empty bound vectors for both units (production shape).
+    Neuters: gate forced false fails the retention assert; bare
+    import arm reverted to tables fails at record with
+    `import.type_collision` (`INT` vs `STRING`); restores
+    byte-clean. Gates: `cargo test --workspace --tests
+    --no-fail-fast` 2975/0 across 69 suites, `cargo clippy
+    --workspace --all-targets --all-features -- -D warnings` clean,
+    `cargo fmt --check` clean, fuzz seed file untouched.
+    (First full run caught two `frame_walk` failures from the
+    unseeded manual helper; fixed before stamping. AMEND round:
+    unit-top gate, named structs, record-path pin.)
 
 ## 7c. RetainedTypeHarvest origin enum (done)
 

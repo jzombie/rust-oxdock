@@ -2346,24 +2346,11 @@ fn check_site_harvest_collision<P: ProcessManager>(
                 if TypeTag::builtin(name).is_some() {
                     continue;
                 }
-                let raw = state
-                    .type_env
-                    .raw_aliases
-                    .get(&defining)
-                    .and_then(|m| m.get(name))
-                    .cloned()
-                    .unwrap_or_default();
-                let shape = state
-                    .type_env
-                    .type_registry
-                    .units
-                    .get(&defining)
-                    .and_then(|m| m.get(name))
-                    .cloned();
+                let harvest = state.closure.defining_harvest_shape(&defining, name);
                 news.push(NewHarvest {
                     key: qualify(alias, name),
-                    raw,
-                    shape,
+                    raw: harvest.raw,
+                    shape: harvest.shape,
                     name: name.clone(),
                     path: path.clone(),
                 });
@@ -2418,24 +2405,11 @@ fn check_site_harvest_collision<P: ProcessManager>(
                         }
                         match defining {
                             Some(file) => {
-                                let raw = state
-                                    .type_env
-                                    .raw_aliases
-                                    .get(file)
-                                    .and_then(|m| m.get(name))
-                                    .cloned()
-                                    .unwrap_or_default();
-                                let shape = state
-                                    .type_env
-                                    .type_registry
-                                    .units
-                                    .get(file)
-                                    .and_then(|m| m.get(name))
-                                    .cloned();
+                                let harvest = state.closure.defining_harvest_shape(file, name);
                                 news.push(NewHarvest {
                                     key: name.clone(),
-                                    raw,
-                                    shape,
+                                    raw: harvest.raw,
+                                    shape: harvest.shape,
                                     name: name.clone(),
                                     path: path.to_string(),
                                 });
@@ -2462,24 +2436,11 @@ fn check_site_harvest_collision<P: ProcessManager>(
                         if TypeTag::builtin(name).is_some() {
                             continue;
                         }
-                        let raw = state
-                            .type_env
-                            .raw_aliases
-                            .get(defining)
-                            .and_then(|m| m.get(name))
-                            .cloned()
-                            .unwrap_or_default();
-                        let shape = state
-                            .type_env
-                            .type_registry
-                            .units
-                            .get(defining)
-                            .and_then(|m| m.get(name))
-                            .cloned();
+                        let harvest = state.closure.defining_harvest_shape(defining, name);
                         news.push(NewHarvest {
                             key: qualify(alias, name),
-                            raw,
-                            shape,
+                            raw: harvest.raw,
+                            shape: harvest.shape,
                             name: name.clone(),
                             path: path.to_string(),
                         });
