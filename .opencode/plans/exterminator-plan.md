@@ -598,6 +598,47 @@ union narrowing and missing-return detection across untaken arms.
    path. Full workspace suite re-verified green after the slice
    (EXIT=0, zero failures, 2961 passed; oxdock-core lib 652 ok;
    `cargo clippy --workspace --all-targets --all-features --
+   -D warnings` green; `cargo fmt --check` clean). Committed as
+   `19e759f1`.
+   Slice 19 landed (uncommitted): parser-owned guard traversal.
+   `visit_guard_attrs` plus `guard_env_names` live once in
+   `oxdock-parser/src/ast.rs` beside `guard_satisfiable`, so the
+   `All`/`Or`/`Not` walk has one owner. `static_check` deletes its
+   hand-matching `guard_env_names` (both call sites route through
+   the parser owner) and `oxdock-build/track.rs` `walk_guard` rides
+   the visitor while keeping its deliberate `KEY=VAL` pair rule.
+   Pin: `guard_env_names_collects_through_every_branch`
+   (`All`/`Or`/`Not` yield names, other namespaces and keyless
+   attrs yield nothing; verified to fail with the `Not` arm
+   dropped). Amend applied: both visitors are
+   lifetime-parameterized and borrow-only (`Vec<&str>`, no
+   per-step clone), the predicate filter is an exhaustive `match`
+   on `Guard` in both `ast.rs` and `track.rs`, the doc states
+   keyless (not valueless) attributes name nothing, the
+   `resolve_script_params_visible` docs sit on the method, and
+   both `static_check` call sites pass the borrow directly.
+   Full workspace suite re-verified green after the amend
+   (EXIT=0, zero failures, 2962 passed; oxdock-core lib 652 ok;
+   `cargo clippy --workspace --all-targets --all-features --
+   -D warnings` green; `cargo fmt --check` clean).
+   Slice 20 landed (uncommitted): collapse `None`-only
+   param-resolution wrappers. `TypeSnapshot::resolve_script_params`
+   and free `resolve_script_params_with_targets` only forwarded
+   `harvest_visible = None` into the `visible` variants, so both
+   are deleted: the bound-signature fallback
+   (`resolve_script_params_for_unit`) calls
+   `resolve_script_params_with_targets_visible` with `None`
+   directly, and the `mod.rs` re-export goes with it. No behavior
+   change (identical arguments); the `visible` variants are the
+   single owners. Existing bound-sig pins cover the fallback
+   (`define_func`, `frame_walk` pair). No cross-crate callers:
+   workspace-wide grep shows only `oxdock-core` references (no
+   `oxdock-lsp` crate exists in the workspace); the stale `LSP`
+   doc line moved onto the surviving `visible` method, which
+   keeps the documented hover/completion entry shape. Full
+   workspace suite re-verified green after the slice (EXIT=0,
+   zero failures, 2962 passed; oxdock-core lib 652 ok;
+   `cargo clippy --workspace --all-targets --all-features --
    -D warnings` green; `cargo fmt --check` clean).
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.

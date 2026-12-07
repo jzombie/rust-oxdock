@@ -1139,40 +1139,16 @@ pub fn optional_zero_value(tag: &TypeTag) -> DiagnosticResult<Value> {
     }
 }
 
-/// Unit-scoped param resolution: `ptype` resolves in `unit`'s tables,
-/// so unimported qualified param types fail per defining file.
-/// Single owner for param loops: static and runtime funnel here with
-/// explicit targets, so arity and zero-value gates cannot drift.
-/// LSP calls this directly with effective targets for hover/completion.
-/// ProcessManager-free query on a closure snapshot; `ExecState`
-/// wrappers delegate here so logic lives once. Bare harvests stay
-/// unrestricted here; order-sensitive paths run through
-/// `resolve_script_params_visible` instead.
 impl TypeSnapshot {
-    pub fn resolve_script_params(
-        &self,
-        unit: &str,
-        alias_targets: &AliasTargets,
-        type_exports: &HashMap<String, Vec<String>>,
-        func_name: &str,
-        params: &[oxdock_parser::SpelledParam],
-        harvest_entries: Option<&super::state::HarvestBindings>,
-    ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
-        self.resolve_script_params_visible(
-            unit,
-            alias_targets,
-            type_exports,
-            func_name,
-            params,
-            None,
-            harvest_entries,
-        )
-    }
-
-    /// Order-sensitive param resolution: `harvest_visible` names the
-    /// bare file-harvest names visible at this position (`None` keeps
-    /// every harvest visible), and `harvest_entries` carries the live
-    /// scoped bindings for leaf-level shapes. The gate itself lives in
+    /// Unit-scoped param resolution: `ptype` resolves in `unit`'s
+    /// tables, so unimported qualified param types fail per defining
+    /// file. Single owner for param loops: static and runtime funnel
+    /// here with explicit targets, so arity and zero-value gates
+    /// cannot drift. LSP calls this directly with effective targets
+    /// for hover/completion. `harvest_visible` names the
+    /// order-sensitive bare file-harvest set (`None` keeps every
+    /// harvest visible); `harvest_entries` carries the live scoped
+    /// bindings for leaf-level shapes. The gate itself lives in
     /// `resolve_bare_frozen`; this entry point only threads it.
     #[allow(clippy::too_many_arguments)]
     pub fn resolve_script_params_visible(
@@ -1210,22 +1186,24 @@ impl TypeSnapshot {
     }
 }
 
-pub fn resolve_script_params_with_targets<P: ProcessManager>(
+/// Unit-scoped param resolution: `ptype` resolves in `unit`'s tables,
+/// so unimported qualified param types fail per defining file.
+pub fn resolve_script_params_for_unit<P: ProcessManager>(
     state: &ExecState<P>,
     unit: &str,
-    alias_targets: &AliasTargets,
-    type_exports: &HashMap<String, Vec<String>>,
     func_name: &str,
     params: &[oxdock_parser::SpelledParam],
 ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
-    let entries = state.visible_harvest_entries_for_unit(unit);
-    state.type_env.resolve_script_params(
+    let alias_targets = super::import::unit_alias_targets(state, unit);
+    let type_exports = ExecState::<P>::module_type_exports(state);
+    resolve_script_params_with_targets_visible(
+        state,
         unit,
-        alias_targets,
-        type_exports,
+        &alias_targets,
+        &type_exports,
         func_name,
         params,
-        Some(&entries),
+        None,
     )
 }
 
@@ -1251,26 +1229,6 @@ pub fn resolve_script_params_with_targets_visible<P: ProcessManager>(
         params,
         harvest_visible,
         Some(&entries),
-    )
-}
-
-/// Unit-scoped param resolution: `ptype` resolves in `unit`'s tables,
-/// so unimported qualified param types fail per defining file.
-pub fn resolve_script_params_for_unit<P: ProcessManager>(
-    state: &ExecState<P>,
-    unit: &str,
-    func_name: &str,
-    params: &[oxdock_parser::SpelledParam],
-) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
-    let alias_targets = super::import::unit_alias_targets(state, unit);
-    let type_exports = ExecState::<P>::module_type_exports(state);
-    resolve_script_params_with_targets(
-        state,
-        unit,
-        &alias_targets,
-        &type_exports,
-        func_name,
-        params,
     )
 }
 

@@ -1281,6 +1281,34 @@ pub fn guard_valid(expr: &GuardExpr) -> bool {
     }
 }
 
+/// Visit every attribute predicate in a guard tree, pre-order.
+/// Single owner for guard-tree traversal so collectors never
+/// restate the `All`/`Or`/`Not` walk.
+pub fn visit_guard_attrs<'a>(expr: &'a GuardExpr, visit: &mut impl FnMut(&'a Guard)) {
+    match expr {
+        GuardExpr::Predicate(pred) => visit(pred),
+        GuardExpr::All(children) | GuardExpr::Or(children) => {
+            for child in children {
+                visit_guard_attrs(child, visit);
+            }
+        }
+        GuardExpr::Not(inner) => visit_guard_attrs(inner, visit),
+    }
+}
+
+/// Collect every `[env:KEY]` name in a guard tree. Rides the
+/// single traversal owner; keyless attributes name nothing.
+pub fn guard_env_names<'a>(expr: &'a GuardExpr, out: &mut Vec<&'a str>) {
+    visit_guard_attrs(expr, &mut |pred| match pred {
+        Guard::Attr {
+            ns: Ns::Env,
+            key: Some(name),
+            ..
+        } => out.push(name.as_str()),
+        Guard::Attr { .. } => {}
+    });
+}
+
 /// True when two declaration guards can fire together. Absent guards
 /// are unconditional; anything without a provable conflict overlaps.
 pub fn guards_overlap(a: Option<&GuardExpr>, b: Option<&GuardExpr>) -> bool {
@@ -1901,6 +1929,24 @@ mod guard_analysis_tests {
         // cover every host, so their joint negation is dead.
         let covered = GuardExpr::All(vec![GuardExpr::Not(Box::new(unix())), not(windows())]);
         assert!(!guard_satisfiable(&covered));
+    }
+
+    #[test]
+    fn guard_env_names_collects_through_every_branch() {
+        // Visitor pin: `All`/`Or`/`Not` all yield `env:` names, while
+        // other namespaces and keyless attrs name nothing. Verified
+        // to fail with the `Not` arm dropped from the traversal.
+        let guard = GuardExpr::All(vec![
+            env_eq("A", "1"),
+            GuardExpr::Or(vec![
+                os("linux"),
+                not(attr(Ns::Env, Some("B"), None)),
+                attr(Ns::Env, None, None),
+            ]),
+        ]);
+        let mut names = Vec::new();
+        guard_env_names(&guard, &mut names);
+        assert_eq!(names, vec!["A", "B"]);
     }
 
     /// `arch:` decides by value like every namespace; it overlaps

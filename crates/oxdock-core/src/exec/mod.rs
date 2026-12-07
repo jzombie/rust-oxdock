@@ -61,7 +61,7 @@ pub use self::native::{
     HostRegistration, NativeFn, OxDockFn, ParamOption, PreRunCheck, PureFn, PureTable,
     RecordSchema, builtin_function_metas, builtin_function_names, check_script_param_tags,
     fill_optional_args, optional_zero_value, placeholder_resolver, required_arity,
-    resolve_script_params_for_unit, resolve_script_params_with_targets, std_module_table,
+    resolve_script_params_for_unit, std_module_table,
 };
 pub use self::state::{
     ExecState, HarvestBindings, HarvestEntry, MAX_RUNNING_TASKS, RegisteredType, TypeHarvestOrigin,

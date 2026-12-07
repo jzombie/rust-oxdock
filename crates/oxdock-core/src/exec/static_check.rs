@@ -4111,26 +4111,6 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         parse_string_literal(src)?.ok()
     }
 
-    /// Collect every `[env:KEY]` guard reference in a guard tree.
-    fn guard_env_names(guard: &GuardExpr, out: &mut Vec<String>) {
-        match guard {
-            GuardExpr::Predicate(pred) => {
-                if let oxdock_parser::Guard::Attr { ns, key, .. } = pred
-                    && matches!(ns, oxdock_parser::Ns::Env)
-                    && let Some(name) = key
-                {
-                    out.push(name.clone());
-                }
-            }
-            GuardExpr::All(children) | GuardExpr::Or(children) => {
-                for child in children {
-                    Self::guard_env_names(child, out);
-                }
-            }
-            GuardExpr::Not(inner) => Self::guard_env_names(inner, out),
-        }
-    }
-
     /// Define one collected function under explicit keys: resolve the
     /// param tags now (the same error execution reports), store the
     /// body for return inference, and collect nested definitions.
@@ -4954,9 +4934,9 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             && !matches!(classify_guard(Some(guard)), GuardClass::Dead)
         {
             let mut names = Vec::new();
-            Self::guard_env_names(guard, &mut names);
+            oxdock_parser::guard_env_names(guard, &mut names);
             for name in names {
-                self.check_env_name(env, &name, "env:", scope)?;
+                self.check_env_name(env, name, "env:", scope)?;
             }
         }
         match classify_guard(step.guard.as_ref()) {
@@ -5057,7 +5037,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         && oxdock_parser::guard_satisfiable(block_guard)
                     {
                         let mut names = Vec::new();
-                        Self::guard_env_names(block_guard, &mut names);
+                        oxdock_parser::guard_env_names(block_guard, &mut names);
                         let probe = Scope {
                             label: scope.label,
                             ret: scope.ret.clone(),
@@ -5069,7 +5049,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                             idx: scope.idx,
                         };
                         for name in names {
-                            self.check_env_name(env, &name, "env:", &probe)?;
+                            self.check_env_name(env, name, "env:", &probe)?;
                         }
                     }
                     env.push_frame();
