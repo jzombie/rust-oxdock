@@ -519,6 +519,9 @@ impl TypeSnapshot {
     /// frames, so they never appear here; callers union this with
     /// `harvest_visible_for_unit` for the live view. Qualified
     /// `ALIAS::TYPE` keys are excluded: `TYPES()` lists bare names.
+    /// Single source is the raw directory: the persist loop writes
+    /// the same `raw_bare` keys the table builder projects, so the
+    /// table union could only restate it.
     pub fn alias_names_for_unit(&self, unit: &str) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         if let Some(map) = self.raw_aliases.get(unit) {
@@ -527,14 +530,6 @@ impl TypeSnapshot {
                     .filter(|k| !k.contains(MODULE_SEPARATOR))
                     .cloned(),
             );
-        }
-        if let Some(map) = self.type_registry.units.get(unit) {
-            for name in map.keys() {
-                if name.contains(MODULE_SEPARATOR) || names.contains(name) {
-                    continue;
-                }
-                names.push(name.clone());
-            }
         }
         names.sort();
         names

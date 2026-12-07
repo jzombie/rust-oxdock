@@ -1188,6 +1188,25 @@ deletion, so the binder error paths have stable owners.
     suites, `cargo clippy --workspace --all-targets --all-features
     -- -D warnings` clean, `cargo fmt --check` clean, fuzz seed
     file untouched.
+    Slice BitSet-12 landed (uncommitted):
+    `TypeSnapshot::alias_names_for_unit` is raw-only. The deleted
+    table union restated the same key set: the persist loop after
+    `build_unit_tables` writes `raw_bare` keys while
+    `bind_type_aliases` projects the same `raw_bare` names through
+    `unit_map_from_bound_aliases`, so listings agree by
+    construction and the second loop could only duplicate. No
+    behavior change: bind/static diagnostics list the same names.
+    Pin: full suite (every `unknown_type_diag` path executes the
+    edited listing); no new test (deleted loop wrote identical
+    bytes on populated units, empty on empty ones). (AMEND round:
+    full workspace gates executed; green proves no table-only
+    seeder remains: every `type_registry.units` writer in tests
+    pairs with `set_raw_aliases_for_unit`, and the poison pin still
+    passes since both were poisoned to `BOGUS`.) Gates: `cargo
+    test --workspace --tests --no-fail-fast` 2979/0 across 69
+    suites, `cargo clippy --workspace --all-targets --all-features
+    -- -D warnings` clean, `cargo fmt --check` clean, fuzz seed
+    file untouched.
 
 ## 7c. RetainedTypeHarvest origin enum (done)
 
