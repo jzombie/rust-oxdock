@@ -312,6 +312,12 @@ pub(crate) fn module_type_exports_map<P: ProcessManager>(
 /// their defining-namespace shapes directly, so `LIST<T>`,
 /// `MAP<k: T>`, unions, and `FUNC` params resolve on direct
 /// execution and lazy-rebuild paths exactly like bare uses do.
+/// `local_aliases` carries the live unit-local alias view
+/// (`LiveLocalAliases` in `typing.rs`): when present
+/// (post-compile execution), the frozen leaf serves bound tags
+/// instead of the projected registry table; when absent (bind,
+/// static walk, hand-built test tables, unseeded units), the
+/// legacy table read stays.
 struct TargetScope<'a> {
     snapshot: &'a TypeSnapshot,
     unit: &'a str,
@@ -319,6 +325,7 @@ struct TargetScope<'a> {
     exports: &'a HashMap<String, Vec<String>>,
     harvest_visible: Option<&'a HashSet<String>>,
     harvest_entries: Option<&'a super::state::HarvestBindings>,
+    local_aliases: Option<LiveLocalAliases<'a>>,
 }
 
 impl SpelledLookup for TargetScope<'_> {
@@ -359,6 +366,37 @@ impl SpelledLookup for TargetScope<'_> {
             self.harvest_visible,
         ))
     }
+}
+
+/// Borrowed view of a unit's live unit-local aliases: the retained
+/// bound vector plus the execution live set. Zero-allocation: the
+/// frozen leaf scans for its one name and clones only on a hit, so
+/// builtins and qualified spellings never pay for the projection.
+#[derive(Clone, Copy)]
+pub struct LiveLocalAliases<'a> {
+    pub bound: &'a [super::type_binder::BoundTypeAlias],
+    pub live: &'a super::type_binder::ScopeSet,
+}
+
+/// Visibility inputs for target-explicit type resolution: which
+/// names the frozen leaf may serve. One bundle for the whole
+/// `*_with_targets` family instead of three restated `Option`
+/// params at every hop, so the signatures stay under the
+/// argument-count lint without an `allow`.
+/// `harvest_visible` gates bare file-harvest names (`None` keeps
+/// every harvest visible; build phase, body checking, LSP,
+/// import-time validation); `harvest_entries` carries the live
+/// scoped bindings whose defining-namespace shapes the frozen leaf
+/// serves directly; `local_aliases` carries the live unit-local
+/// alias view (`LiveLocalAliases` above): `Some` (post-compile
+/// execution) serves bound tags instead of the projected registry
+/// table, `None` (bind, static walk, hand-built test tables,
+/// unseeded units) keeps the legacy table read.
+#[derive(Default)]
+pub struct ResolveVisibility<'a> {
+    pub harvest_visible: Option<&'a HashSet<String>>,
+    pub harvest_entries: Option<&'a super::state::HarvestBindings>,
+    pub local_aliases: Option<LiveLocalAliases<'a>>,
 }
 
 impl TypeSnapshot {
@@ -528,26 +566,35 @@ impl TypeSnapshot {
         exports: &HashMap<String, Vec<String>>,
         name: &str,
     ) -> DiagnosticResult<TypeTag> {
-        self.resolve_tag_with_targets_visible(unit, alias_targets, exports, name, None, None)
+        self.resolve_tag_with_targets_visible(
+            unit,
+            alias_targets,
+            exports,
+            name,
+            ResolveVisibility::default(),
+        )
     }
 
-    /// Order-sensitive resolution: `harvest_visible` names the bare
-    /// file-harvest names visible at this execution/walk position
-    /// (`None` keeps every harvest visible), and `harvest_entries`
-    /// carries the live scoped bindings whose defining-namespace
-    /// shapes the frozen leaf serves directly. The visibility rule
-    /// itself lives in `resolve_bare_frozen`, so both layers share
-    /// one owner; this entry point only threads the position.
+    /// Order-sensitive resolution: the visibility bundle names the
+    /// bare file-harvest set visible at this execution/walk position
+    /// plus the live scoped bindings and (on post-compile paths)
+    /// the live unit-local alias tags. The visibility rule itself
+    /// lives in `resolve_bare_frozen`, so both layers share one
+    /// owner; this entry point only threads the position.
     pub fn resolve_tag_with_targets_visible(
         &self,
         unit: &str,
         alias_targets: &AliasTargets,
         exports: &HashMap<String, Vec<String>>,
         name: &str,
-        harvest_visible: Option<&HashSet<String>>,
-        harvest_entries: Option<&super::state::HarvestBindings>,
+        visibility: ResolveVisibility<'_>,
     ) -> DiagnosticResult<TypeTag> {
         let canonical = canonicalize_spelling(name);
+        let ResolveVisibility {
+            harvest_visible,
+            harvest_entries,
+            local_aliases,
+        } = visibility;
         let mut scope = TargetScope {
             snapshot: self,
             unit,
@@ -555,6 +602,7 @@ impl TypeSnapshot {
             exports,
             harvest_visible,
             harvest_entries,
+            local_aliases,
         };
         if canonical.contains('<') || canonical.contains('|') {
             let spelled = parse_spelling(&canonical)?;
@@ -726,17 +774,18 @@ impl TypeSnapshot {
         }
     }
 
-    /// Resolve one bare name through the frozen registry: unit table,
-    /// live harvest entries, imported host modules (never
-    /// first-winner: distinct shapes across imports are ambiguous),
-    /// then builtins. One rule for every unit, table or not: host
-    /// shapes need an import and file aliases live per unit, so a
-    /// unit without a table fails closed exactly like one with it.
-    /// Direct-API callers build tables like every other path.
-    /// Harvested names additionally gate on `harvest_visible`: when
-    /// the scope restricts visibility, a harvest not yet imported at
-    /// this position falls through to unknown instead of resolving
-    /// from live bindings. Single owner for the gate, so
+    /// Resolve one bare name through the frozen registry: retained
+    /// live unit-top aliases (when the caller proves retention
+    /// authoritative), live harvest entries, imported host modules
+    /// (never first-winner: distinct shapes across imports are
+    /// ambiguous), then builtins. One rule for every unit, table or
+    /// not: host shapes need an import and file aliases live per
+    /// unit, so a unit without a table fails closed exactly like one
+    /// with it. Direct-API callers build tables like every other
+    /// path. Harvested names additionally gate on `harvest_visible`:
+    /// when the scope restricts visibility, a harvest not yet
+    /// imported at this position falls through to unknown instead of
+    /// resolving from live bindings. Single owner for the gate, so
     /// static walk order and runtime execution order cannot disagree.
     fn resolve_bare_frozen(
         &self,
@@ -748,7 +797,30 @@ impl TypeSnapshot {
             return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
         }
         check_bare_payload(name)?;
-        if let Some(tag) = self
+        // Retained live unit-top aliases first when authoritative:
+        // post-compile execution serves bound tags without
+        // re-resolving spellings. The borrowed view scans for the
+        // one name and clones only on a hit. Misses fall through to
+        // harvests, hosts, and builtins exactly like a table miss,
+        // never back to the projected table, so retention and
+        // registry cannot disagree silently. `None` (bind, static
+        // walk, hand-built test tables, unseeded units) keeps the
+        // legacy projected-table read.
+        if let Some(locals) = scope.local_aliases {
+            if let Some(tag) = locals
+                .bound
+                .iter()
+                .find(|alias| {
+                    alias.name == name && alias.scope.is_some_and(|s| locals.live.contains(s))
+                })
+                .map(|alias| alias.tag.clone())
+            {
+                if depth.saturating_add(tag_nesting_depth(&tag)) > MAX_GENERIC_DEPTH {
+                    return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
+                }
+                return Ok(tag);
+            }
+        } else if let Some(tag) = self
             .type_registry
             .units
             .get(scope.unit)
@@ -1490,13 +1562,20 @@ impl<P: ProcessManager> ExecState<P> {
         // snapshot query, so composite spellings (`LIST<T>`,
         // `MAP<k: T>`, unions) and `FUNC` params serve harvested
         // shapes on every path with no verbatim-only fallback.
+        // Live unit-local aliases ride the same query when the unit
+        // is execution-ready (retained vectors plus a seeded live
+        // set); otherwise the legacy table read stays.
+        let locals = self.live_local_aliases(&unit);
         self.type_env.resolve_tag_with_targets_visible(
             &unit,
             &alias_targets,
             &exports,
             name,
-            Some(&visible),
-            Some(&entries),
+            ResolveVisibility {
+                harvest_visible: Some(&visible),
+                harvest_entries: Some(&entries),
+                local_aliases: locals,
+            },
         )
     }
 
@@ -1550,13 +1629,17 @@ impl<P: ProcessManager> ExecState<P> {
         let alias_targets = super::import::unit_alias_targets(self, unit);
         let exports = Self::module_type_exports(self);
         let entries = self.visible_harvest_entries_for_unit(unit);
+        let locals = self.live_local_aliases(unit);
         self.type_env.resolve_tag_with_targets_visible(
             unit,
             &alias_targets,
             &exports,
             name,
-            None,
-            Some(&entries),
+            ResolveVisibility {
+                harvest_visible: None,
+                harvest_entries: Some(&entries),
+                local_aliases: locals,
+            },
         )
     }
 
@@ -1706,6 +1789,22 @@ impl<P: ProcessManager> ExecState<P> {
         })
     }
 
+    /// Borrowed view of `unit`'s live unit-local aliases for the
+    /// resolution query: retained bound vectors plus the execution
+    /// live set, with no heap allocation. `None` when the unit has
+    /// no retained vectors (bind, hand-built test tables) or no
+    /// seeded `active_scopes` entry (uninitialized harvested
+    /// libraries): an unseeded module is not a module with zero
+    /// live scopes, so the frozen leaf falls back to the tables
+    /// instead of serving an authoritative empty map. Single owner
+    /// for the authoritative-projection probe; both execution
+    /// entry points project from here.
+    fn live_local_aliases(&self, unit: &str) -> Option<LiveLocalAliases<'_>> {
+        let bound = self.closure.type_aliases.get(unit)?.as_slice();
+        let live = self.active_scopes.get(unit)?;
+        Some(LiveLocalAliases { bound, live })
+    }
+
     /// Whether the visible harvest entry for `(unit, name)` came from
     /// a host module. Checks live scope frames (at/above the call
     /// floor) first, then unit-top harvests: a bare-harvested host
@@ -1724,6 +1823,9 @@ impl<P: ProcessManager> ExecState<P> {
         exports: &HashMap<String, Vec<String>>,
         name: &str,
     ) -> DiagnosticResult<TypeTag> {
+        // No retained projection: target-explicit callers serve
+        // bind/static/test-table phases; the legacy table read stays
+        // until those phases source retention.
         self.type_env
             .resolve_tag_with_targets(unit, alias_targets, exports, name)
     }
@@ -1733,7 +1835,8 @@ impl<P: ProcessManager> ExecState<P> {
     /// (`None` keeps every harvest visible), plus the live scoped
     /// bindings for leaf-level shapes. The static top-level
     /// walk passes its accumulated walk-order set; every other path
-    /// keeps the unrestricted query above.
+    /// keeps the unrestricted query above. No retained projection:
+    /// same bind/static reason as above.
     pub fn resolve_tag_with_targets_visible(
         &self,
         unit: &str,
@@ -1748,8 +1851,11 @@ impl<P: ProcessManager> ExecState<P> {
             alias_targets,
             exports,
             name,
-            harvest_visible,
-            Some(&entries),
+            ResolveVisibility {
+                harvest_visible,
+                harvest_entries: Some(&entries),
+                local_aliases: None,
+            },
         )
     }
 

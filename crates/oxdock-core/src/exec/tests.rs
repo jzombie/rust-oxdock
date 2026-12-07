@@ -6211,6 +6211,130 @@ fn resolve_spelling_never_shares_across_alias_scopes() {
 }
 
 #[test]
+fn retained_local_aliases_shadow_registry_tables() {
+    // Precedence pin for the resolution cutover: when a unit has
+    // retained bound vectors plus a seeded live set,
+    // `ExecState::live_local_aliases` yields `Some` (authoritative)
+    // and `resolve_tag` serves retention instead of the projected
+    // registry tables. Tables say `T = INT`; retention says
+    // `T = STRING` on a live scope: `STRING` must win, including
+    // inside the composite walker (`LIST<T>`).
+    use super::type_binder::{BoundTypeAlias, ScopeId, ScopeSet};
+    let mut state = create_exec_state(MockFs::new());
+    try_build_test_tables(
+        &mut state,
+        HashMap::from([("T".to_string(), "INT".to_string())]),
+    )
+    .expect("test tables build");
+    assert!(
+        matches!(
+            state.resolve_tag("T").expect("table resolves"),
+            TypeTag::Int
+        ),
+        "tables alone serve INT"
+    );
+    let unit = super::import::ENTRY_UNIT;
+    let mut retained = (*state.closure).clone();
+    retained.type_aliases.insert(
+        unit.to_string(),
+        vec![BoundTypeAlias {
+            name: "T".to_string(),
+            tag: TypeTag::String,
+            target: "STRING".to_string(),
+            line: 1,
+            col: 1,
+            scope: Some(ScopeId(0)),
+            is_unit_top: true,
+        }],
+    );
+    state.closure = std::sync::Arc::new(retained);
+    let mut live = ScopeSet::new();
+    live.insert(ScopeId(0));
+    state.active_scopes.insert(unit.to_string(), live);
+    let tag = state.resolve_tag("T").expect("retained resolves");
+    assert!(
+        matches!(tag, TypeTag::String),
+        "retention shadows tables: {tag:?}"
+    );
+    let list = state.resolve_tag("LIST<T>").expect("composite resolves");
+    assert_eq!(
+        oxdock_parser::render_structural(&list),
+        "LIST<STRING>",
+        "composite leaves serve retention too"
+    );
+}
+
+#[test]
+fn unseeded_unit_falls_back_to_registry_tables() {
+    // Unseeded-unit pin for the resolution cutover: a retained unit
+    // with no `active_scopes` entry (an uninitialized harvested
+    // library, whose root seeds only at module init) is not a unit
+    // with zero live scopes, so the projection is absent and the
+    // frozen leaf falls back to the projected registry tables.
+    // Seeded units keep retention precedence; a seeded live set
+    // missing the alias scope fails closed instead of reviving
+    // the tables.
+    use super::type_binder::{BoundTypeAlias, ScopeId, ScopeSet};
+    let mut state = create_exec_state(MockFs::new());
+    try_build_test_tables(
+        &mut state,
+        HashMap::from([("T".to_string(), "INT".to_string())]),
+    )
+    .expect("test tables build");
+    let unit = super::import::ENTRY_UNIT;
+    let mut retained = (*state.closure).clone();
+    retained.type_aliases.insert(
+        unit.to_string(),
+        vec![BoundTypeAlias {
+            name: "T".to_string(),
+            tag: TypeTag::String,
+            target: "STRING".to_string(),
+            line: 1,
+            col: 1,
+            scope: Some(ScopeId(0)),
+            is_unit_top: true,
+        }],
+    );
+    state.closure = std::sync::Arc::new(retained);
+    // No `active_scopes` entry: tables serve.
+    assert!(
+        !state.active_scopes.contains_key(unit),
+        "unit starts unseeded"
+    );
+    assert!(
+        matches!(
+            state
+                .resolve_tag_for_unit(unit, "T")
+                .expect("tables resolve"),
+            TypeTag::Int
+        ),
+        "unseeded units fall back to tables"
+    );
+    // Seeded root scope: retention shadows tables.
+    let mut root = ScopeSet::new();
+    root.insert(ScopeId(0));
+    state.active_scopes.insert(unit.to_string(), root);
+    assert!(
+        matches!(
+            state
+                .resolve_tag_for_unit(unit, "T")
+                .expect("retained resolves"),
+            TypeTag::String
+        ),
+        "seeded units serve retention"
+    );
+    // Seeded live set missing the alias scope: fail closed, never
+    // revive the tables through the authoritative miss.
+    let mut foreign = ScopeSet::new();
+    foreign.insert(ScopeId(1));
+    state.active_scopes.insert(unit.to_string(), foreign);
+    assert!(
+        state.resolve_tag_for_unit(unit, "T").is_err(),
+        "non-live scopes fail closed"
+    );
+}
+
+#[test]
 fn retained_alias_projection_isolates_units() {
     // Per-unit bound vectors isolate by construction: same bare name
     // in different units coexists, and one unit never observes
@@ -19995,6 +20119,8 @@ fn introspection_exact_parity_for_lists_and_describes() {
             ASSERT_CONTAINS $scripted.summary "MAP<name: STRING>"
             LET $compound: MAP<ANY> = TYPE_DESCRIBE("LIST<TAKEN>")
             ASSERT_CONTAINS $compound.summary "LIST"
+            LET $w: TAKEN = {name: "w"}
+            LET $wl: LIST<TAKEN> = [{name: "v"}]
             IMPORT ["lib.oxfile" AS LIB]
             LET $qw: MAP<ANY> = TYPE_DESCRIBE("LIB::WIDGET")
             ASSERT_EQ $qw.name "LIB::WIDGET"

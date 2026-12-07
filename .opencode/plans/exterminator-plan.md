@@ -950,6 +950,45 @@ deletion, so the binder error paths have stable owners.
     2972/0 across 69 suites, `cargo clippy --workspace
     --all-targets --all-features -- -D warnings` clean, `cargo fmt
     --check` clean, fuzz seed file untouched.
+    Slice BitSet-5 landed (uncommitted): runtime declaration
+    resolution prefers retention, tables as fallback. New
+    `LiveLocalAliases<'a>` borrowed view (`typing.rs`: retained
+    bound slice plus execution live set, `Clone`+`Copy`,
+    zero-allocation with clone-on-hit) replaces the per-call
+    `HashMap` projection; single owner
+    `ExecState::live_local_aliases` yields `Some` exactly when the
+    unit has retained vectors *and* a seeded `active_scopes` entry,
+    so uninitialized harvested libraries (retained but unseeded)
+    fall back to the tables instead of serving an authoritative
+    empty map. New `ResolveVisibility` bundle threads
+    `harvest_visible` + `harvest_entries` + `local_aliases`
+    (one param, no new `allow`; `#[derive(Default)]`); the
+    outer `resolve_tag_with_targets` keeps its original shape,
+    forwarding `default()`. `resolve_bare_frozen`: `Some` view
+    served first (misses fall through to harvests/hosts/builtins,
+    never back to tables), `None` keeps the table read. Runtime
+    `Some`: `resolve_tag` + `resolve_tag_for_unit`; `None`: binder
+    (3), static walk (3), param resolution (1), callerless
+    target-explicit wrappers. Pins:
+    `retained_local_aliases_shadow_registry_tables` (tables `INT`,
+    retention `STRING` on a live scope: `STRING` wins bare and
+    inside `LIST<T>`), `unseeded_unit_falls_back_to_registry_tables`
+    (unseeded serves tables, seeded shadows, seeded-without-scope
+    fails closed), plus parity-e2e `LET $w: TAKEN` /
+    `LET $wl: LIST<TAKEN>` integration coverage (identical
+    table/retention data there, so the load-bearing neuter lives
+    on the disagreement pins). Neuters: helper forced `None`
+    fails both precedence pins; caller-owned empty-set view
+    (original SEV-1 shape) fails the unseeded arm; restores
+    byte-clean (the empty-set fallback cannot live in the helper:
+    the borrow checker rejects the local borrow). Gates:
+    `cargo test --workspace --tests --no-fail-fast` 2974/0 across
+    69 suites, `cargo clippy --workspace --all-targets
+    --all-features -- -D warnings` clean, `cargo fmt --check`
+    clean, fuzz seed file untouched. (One `fuzz_multistep_parity`
+    ENV-parity failure surfaced mid-slice on a newly generated
+    random input; parser-only path with zero shared code, seed
+    side-effect reverted, green on the clean re-run.)
 
 ## 7c. RetainedTypeHarvest origin enum (done)
 

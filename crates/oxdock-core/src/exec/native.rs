@@ -1176,8 +1176,12 @@ impl TypeSnapshot {
                     alias_targets,
                     type_exports,
                     &param.type_spelling,
-                    harvest_visible,
-                    harvest_entries,
+                    super::typing::ResolveVisibility {
+                        harvest_visible,
+                        harvest_entries,
+                        // Param resolution keeps the table read this slice.
+                        local_aliases: None,
+                    },
                 )
                 .map_err(|err| std_diag::func_param_type(func_name, err))?;
             self.check_declaration_tag(&format!("function `{func_name}` param `${clean}`"), &tag)?;

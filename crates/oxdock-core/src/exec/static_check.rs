@@ -857,8 +857,12 @@ fn collect_module_lets_lowered<P: ProcessManager>(
                                 input.alias_targets,
                                 input.type_exports,
                                 decl_type,
-                                None,
-                                input.harvest_bindings,
+                                super::typing::ResolveVisibility {
+                                    harvest_visible: None,
+                                    harvest_entries: input.harvest_bindings,
+                                    // Static collection stays snapshot-pure.
+                                    local_aliases: None,
+                                },
                             )
                             .map_err(|err| check_diag::check_var_tag(var, err))?;
                         out.push((
@@ -3469,8 +3473,12 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             &self.alias_targets,
             &self.module_type_exports,
             name,
-            None,
-            self.harvest_bindings.get(&self.active_unit),
+            super::typing::ResolveVisibility {
+                harvest_visible: None,
+                harvest_entries: self.harvest_bindings.get(&self.active_unit),
+                // Static walk stays snapshot-pure: tables stay.
+                local_aliases: None,
+            },
         )
     }
 
@@ -3494,8 +3502,12 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             &self.effective_alias_targets(env),
             &self.module_type_exports,
             name,
-            Some(&visible),
-            Some(&entries),
+            super::typing::ResolveVisibility {
+                harvest_visible: Some(&visible),
+                harvest_entries: Some(&entries),
+                // Static walk stays snapshot-pure: tables stay.
+                local_aliases: None,
+            },
         )
     }
 

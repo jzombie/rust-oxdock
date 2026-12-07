@@ -1229,8 +1229,12 @@ fn resolve_sig_return(
             seed.ctx.unit_targets,
             seed.ctx.type_exports,
             spelling,
-            None,
-            Some(seed.unit_top_entries),
+            super::typing::ResolveVisibility {
+                harvest_visible: None,
+                harvest_entries: Some(seed.unit_top_entries),
+                // Bind time predates retention: the tables stay.
+                local_aliases: None,
+            },
         )
         .map_err(|err| super::diagnostics::check_func_tag(name, err))
         .and_then(|tag| {
@@ -1931,8 +1935,12 @@ fn resolve_nested(state: &BindState<'_>, var: &str, spelling: &str) -> Diagnosti
             &state.merged_targets,
             ctx.type_exports,
             spelling,
-            None,
-            Some(&state.merged_entries),
+            super::typing::ResolveVisibility {
+                harvest_visible: None,
+                harvest_entries: Some(&state.merged_entries),
+                // Bind time predates retention: the tables stay.
+                local_aliases: None,
+            },
         )
         .map_err(|err| super::diagnostics::check_var_tag(var, err))
         .and_then(|tag| {
