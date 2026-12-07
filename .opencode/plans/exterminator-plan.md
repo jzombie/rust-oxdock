@@ -772,6 +772,26 @@ deletion, so the binder error paths have stable owners.
    2962 passed; oxdock-core lib 652 ok; `cargo clippy --workspace
    --all-targets --all-features -- -D warnings` green; `cargo fmt
    --check` clean).
+   Slice 7b-3 landed (uncommitted): build keys live once.
+   `oxdock-build/src/diagnostics.rs` gains 20 `KEY_BUILD_*` consts
+   (one per distinct `build.*` key, directly above its owning
+   constructor; `build.operation.failed` lives above
+   `operation_failed_fallback`, the actual `Diagnostic::new` site);
+   every constructor body routes through its const and the two
+   literal key assertions cite `super::KEY_BUILD_*`. Zero `"build.`
+   literals remain outside const definitions (verified by grep;
+   remaining `"build.rs"` hits are filename strings, not keys).
+   No behavior change (identical key strings; signatures untouched).
+   The pre-existing tests only pinned distinctness and messages, so
+   a new `each_failure_key_matches_its_const` test asserts all 20
+   constructor keys against their consts (build suite 28 green).
+   Neuter verified: reverting `stage_copy_failed` to a typo literal
+   fails the new pin test (the old distinctness/message tests stay
+   green, proving the pin carries the slice). Full workspace
+   suite re-verified green after the slice (EXIT=0, zero failures,
+   2963 passed; oxdock-core lib 652 ok; `cargo clippy --workspace
+   --all-targets --all-features -- -D warnings` green; `cargo fmt
+   --check` clean).
 
 ## 7c. RetainedTypeHarvest origin enum (done)
 
