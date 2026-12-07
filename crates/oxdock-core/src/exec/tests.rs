@@ -6934,6 +6934,139 @@ fn script_params_prefer_retention_over_registry_tables() {
 }
 
 #[test]
+fn diagnostics_prefer_retention_over_registry_tables() {
+    // Disagreement pin for the diagnostics cutover: the entry
+    // retains `U = STRING`; the test executes the import, then
+    // poisons both tables to `BOGUS`. Runtime listings and
+    // `unknown type` hints serve retention, while the snapshot
+    // stays table-pure for bind/static phases.
+    use super::import::ENTRY_UNIT;
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT TYPE T
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        IMPORT ["lib.oxfile" AS L]
+        TYPE U = STRING
+        LET $v: U = "x"
+    "#});
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("import executes");
+    let unit = ENTRY_UNIT;
+    if let Some(map) = state.type_env.type_registry.units.get_mut(unit) {
+        map.remove("U");
+        map.insert("BOGUS".to_string(), TypeTag::Int);
+    }
+    state.set_raw_aliases_for_unit(
+        unit,
+        HashMap::from([("BOGUS".to_string(), "INT".to_string())]),
+    );
+    let aliases = state.alias_names_for_unit(unit);
+    assert!(
+        aliases.contains(&"U".to_string()),
+        "runtime aliases serve retention, not poisoned tables: {aliases:?}"
+    );
+    assert!(
+        !aliases.contains(&"BOGUS".to_string()),
+        "poisoned table name never lists at runtime: {aliases:?}"
+    );
+    let types = state.type_names_for_unit(unit);
+    assert!(
+        types.contains(&"U".to_string()),
+        "runtime types serve retention: {types:?}"
+    );
+    assert!(
+        !types.contains(&"BOGUS".to_string()),
+        "poisoned table name never lists as type: {types:?}"
+    );
+    let err = state.resolve_tag("NOPE").expect_err("unknown fails");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("U"),
+        "retention name hints the bare failure: {rendered}"
+    );
+    assert!(
+        !rendered.contains("BOGUS"),
+        "poisoned table name never hints bare: {rendered}"
+    );
+    // Qualified miss (`resolve_qualified_frozen`): same retention
+    // hints, never the poisoned table.
+    let err = state
+        .resolve_tag("L::NOPE")
+        .expect_err("qualified unknown fails");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("U"),
+        "retention name hints the qualified failure: {rendered}"
+    );
+    assert!(
+        !rendered.contains("BOGUS"),
+        "poisoned table name never hints qualified: {rendered}"
+    );
+    // Malformed multi-separator and qualified-builtin misses
+    // (`SpelledLookup::unknown`), bare and inside a composite.
+    for spelling in ["A::B::C", "L::INT", "LIST<L::INT>"] {
+        let err = state.resolve_tag(spelling).expect_err("malformed fails");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("U"),
+            "retention name hints {spelling}: {rendered}"
+        );
+        assert!(
+            !rendered.contains("BOGUS"),
+            "poisoned table name never hints {spelling}: {rendered}"
+        );
+    }
+    // Unseeded units fall back to the tables (bind/hand-built
+    // phases never see retention).
+    state.set_raw_aliases_for_unit(
+        "ghost",
+        HashMap::from([("G".to_string(), "STRING".to_string())]),
+    );
+    state.type_env.type_registry.units.insert(
+        "ghost".to_string(),
+        HashMap::from([("G".to_string(), TypeTag::String)]),
+    );
+    let ghost = state.alias_names_for_unit("ghost");
+    assert_eq!(
+        ghost,
+        vec!["G".to_string()],
+        "unseeded unit falls back to tables: {ghost:?}"
+    );
+    // Phase isolation: the snapshot stays table-pure for
+    // bind/static callers.
+    let tabled = state.type_env.alias_names_for_unit(unit);
+    assert!(
+        tabled.contains(&"BOGUS".to_string()),
+        "snapshot keeps the table: {tabled:?}"
+    );
+    assert!(
+        !tabled.contains(&"U".to_string()),
+        "snapshot never serves retention: {tabled:?}"
+    );
+}
+
+#[test]
 fn unit_top_alias_entry_fails_closed_on_dead_rows() {
     // Single-owner pin for the qualified/harvest gate: live
     // unit-top rows serve, dead (`scope: None`) and block-nested

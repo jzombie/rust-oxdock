@@ -572,18 +572,16 @@ impl RetainedClosure {
     /// Bare `TYPE` alias names whose declaring scope is live in the
     /// executing unit: direct projection over the retained bound
     /// vectors through the execution `ScopeSet`, never the runtime
-    /// tables. Projected outward from the live set (each live scope
-    /// contributes the aliases declared directly in it) so every
-    /// `ScopeSet` read primitive stays genuinely live in production:
-    /// a bound-side single pass would orphan `iter` on this
-    /// non-exported type and fail `-D warnings`. Dead declarations
-    /// carry no scope and never equal a live one, so they fail
-    /// closed. Unit-top aliases declare the unit root, which seeds
-    /// at closure install and never clears, so they list exactly as
-    /// before. Names are unique per unit (duplicates fail closed at
-    /// bind), so no dedup pass is needed. Single owner for the
-    /// listing-side liveness read; `live_type_alias_target` owns the
-    /// single-name gate so describing and listing agree.
+    /// tables. Delegates to `LiveLocalAliases::names`, so listings
+    /// and `unknown type` hints share one projection and cannot
+    /// drift. Dead declarations carry no scope and never equal a
+    /// live one, so they fail closed. Unit-top aliases declare the
+    /// unit root, which seeds at closure install and never clears,
+    /// so they list exactly as before. Names are unique per unit
+    /// (duplicates fail closed at bind), so no dedup pass is
+    /// needed. Single owner for the listing-side liveness read;
+    /// `live_type_alias_target` owns the single-name gate so
+    /// describing and listing agree.
     pub(super) fn live_type_alias_names(
         &self,
         unit: &str,
@@ -592,19 +590,11 @@ impl RetainedClosure {
         let Some(bound) = self.type_aliases.get(unit) else {
             return Vec::new();
         };
-        if live.is_empty() || bound.is_empty() {
-            return Vec::new();
+        super::typing::LiveLocalAliases {
+            bound: bound.as_slice(),
+            live,
         }
-        let mut out = Vec::with_capacity(live.len().min(bound.len()));
-        for scope in live.iter() {
-            for alias in bound {
-                if alias.scope == Some(scope) {
-                    out.push(alias.name.clone());
-                }
-            }
-        }
-        out.sort();
-        out
+        .names()
     }
 
     /// Canonical target spelling of a bare `TYPE` alias that is live

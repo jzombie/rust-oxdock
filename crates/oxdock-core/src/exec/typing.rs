@@ -335,6 +335,32 @@ struct TargetScope<'a> {
     defining_aliases: Option<&'a HashMap<String, Vec<super::type_binder::BoundTypeAlias>>>,
 }
 
+impl TargetScope<'_> {
+    /// Retention-aware `unknown type` diagnostic for this scope:
+    /// runtime scopes (`Some` locals) list the live retention
+    /// names so hints match `TYPES()`; bind/static scopes (`None`)
+    /// keep the legacy table read. Single owner for every frozen
+    /// miss, so bare, qualified, and spelled paths cannot drift.
+    fn unknown_diag(&self, spelling: &str) -> oxdock_diagnostics::Diagnostic {
+        if let Some(locals) = self.local_aliases {
+            let names = locals.names();
+            self.snapshot.unknown_type_diag_with_alias_names(
+                spelling,
+                &names,
+                Some(self.alias_targets),
+                self.harvest_visible,
+            )
+        } else {
+            self.snapshot.unknown_type_diag(
+                self.unit,
+                spelling,
+                Some(self.alias_targets),
+                self.harvest_visible,
+            )
+        }
+    }
+}
+
 impl SpelledLookup for TargetScope<'_> {
     fn resolve_bare_leaf(
         &mut self,
@@ -366,12 +392,7 @@ impl SpelledLookup for TargetScope<'_> {
 
     fn unknown(&self, unit: &str, spelling: &str) -> DiagnosticResult<TypeTag> {
         let _ = unit;
-        Err(self.snapshot.unknown_type_diag(
-            self.unit,
-            spelling,
-            Some(self.alias_targets),
-            self.harvest_visible,
-        ))
+        Err(self.unknown_diag(spelling))
     }
 }
 
@@ -383,6 +404,43 @@ impl SpelledLookup for TargetScope<'_> {
 pub struct LiveLocalAliases<'a> {
     pub bound: &'a [super::type_binder::BoundTypeAlias],
     pub live: &'a super::type_binder::ScopeSet,
+}
+
+impl LiveLocalAliases<'_> {
+    /// Sorted bare alias names whose declaring scope is live.
+    /// Single owner for the retention name projection: every
+    /// listing and diagnostic projects from here, never a restated
+    /// loop, so `TYPES()` and `unknown type` hints cannot drift.
+    pub(super) fn names(&self) -> Vec<String> {
+        if self.live.is_empty() || self.bound.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for alias in self.bound.iter() {
+            if alias.scope.is_some_and(|s| self.live.contains(s)) {
+                out.push(alias.name.clone());
+            }
+        }
+        out.sort();
+        out
+    }
+}
+
+/// Single owner for startup-plus-aliases type-name assembly:
+/// startup descriptors plus the caller-supplied alias names, deduped
+/// unsorted (callers sort). Every listing and diagnostic projects
+/// from here, so `TYPES()` and `unknown type` hints cannot drift.
+fn type_names_from_aliases(alias_names: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = startup_descriptors()
+        .into_iter()
+        .map(|(name, _)| name.to_string())
+        .collect();
+    for name in alias_names {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    names
 }
 
 /// Visibility inputs for target-explicit type resolution: which
@@ -535,7 +593,27 @@ impl TypeSnapshot {
         alias_targets: Option<&AliasTargets>,
         harvest_visible: Option<&HashSet<String>>,
     ) -> oxdock_diagnostics::Diagnostic {
-        let mut known_types = self.type_names_for_unit(unit);
+        self.unknown_type_diag_with_alias_names(
+            spelling,
+            &self.alias_names_for_unit(unit),
+            alias_targets,
+            harvest_visible,
+        )
+    }
+
+    /// Retention-aware `unknown type` diagnostic: known types and
+    /// aliases project from the caller-supplied alias names instead
+    /// of the projected registry table, so runtime failures list
+    /// what `TYPES()` lists. Single owner for the host-import merge
+    /// and constructor call; the table path above delegates here.
+    pub fn unknown_type_diag_with_alias_names(
+        &self,
+        spelling: &str,
+        alias_names: &[String],
+        alias_targets: Option<&AliasTargets>,
+        harvest_visible: Option<&HashSet<String>>,
+    ) -> oxdock_diagnostics::Diagnostic {
+        let mut known_types = type_names_from_aliases(alias_names);
         if let Some(targets) = alias_targets {
             for imported in self.imported_host_type_names(targets) {
                 if !known_types.contains(&imported) {
@@ -544,7 +622,7 @@ impl TypeSnapshot {
             }
         }
         known_types.sort();
-        let mut known_aliases = self.alias_names_for_unit(unit);
+        let mut known_aliases: Vec<String> = alias_names.to_vec();
         for harvested in self.visible_harvest_names(harvest_visible) {
             if !known_aliases.contains(&harvested) {
                 known_aliases.push(harvested);
@@ -726,15 +804,10 @@ impl TypeSnapshot {
         base: &str,
     ) -> DiagnosticResult<TypeTag> {
         let unknown = || {
-            self.unknown_type_diag(
-                scope.unit,
-                &format!(
-                    "{}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}",
-                    scope.unit
-                ),
-                Some(scope.alias_targets),
-                scope.harvest_visible,
-            )
+            scope.unknown_diag(&format!(
+                "{}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}",
+                scope.unit
+            ))
         };
         // Leaf fetch only: split, bare-payload, builtin, and
         // multi-separator checks live in `resolve_leaf_shared`.
@@ -908,12 +981,7 @@ impl TypeSnapshot {
             }
             return Ok(tag);
         }
-        Err(self.unknown_type_diag(
-            scope.unit,
-            name,
-            Some(scope.alias_targets),
-            scope.harvest_visible,
-        ))
+        Err(scope.unknown_diag(name))
     }
 
     /// Replace a unit's local alias definitions. Locals only:
@@ -1534,16 +1602,7 @@ impl TypeSnapshot {
     /// plus only that unit's aliases. Prevents cross-file leakage in
     /// `unknown type` diagnostics.
     pub fn type_names_for_unit(&self, unit: &str) -> Vec<String> {
-        let mut names: Vec<String> = startup_descriptors()
-            .into_iter()
-            .map(|(name, _)| name.to_string())
-            .collect();
-        for name in self.alias_names_for_unit(unit) {
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
-        names
+        type_names_from_aliases(&self.alias_names_for_unit(unit))
     }
 
     /// Direct qualified host tag for `MODULE::NAME` from the unified
@@ -1728,6 +1787,14 @@ impl<P: ProcessManager> ExecState<P> {
     }
 
     pub fn alias_names_for_unit(&self, unit: &str) -> Vec<String> {
+        // Runtime listings serve retention when the unit is
+        // execution-ready (retained vectors plus a seeded live set),
+        // so a poisoned table cannot change `TYPES()` hints.
+        // Unseeded units (bind, hand-built test tables) keep the
+        // legacy table read.
+        if let Some(locals) = self.live_local_aliases(unit) {
+            return locals.names();
+        }
         self.type_env.alias_names_for_unit(unit)
     }
 
@@ -1920,7 +1987,9 @@ impl<P: ProcessManager> ExecState<P> {
     }
 
     pub fn type_names_for_unit(&self, unit: &str) -> Vec<String> {
-        self.type_env.type_names_for_unit(unit)
+        // Retention-aware (see `alias_names_for_unit` above): startup
+        // plus the live retention names, so diagnostics match `TYPES()`.
+        type_names_from_aliases(&self.alias_names_for_unit(unit))
     }
 
     /// Fail fast when any registered function declares param or return

@@ -1103,6 +1103,38 @@ deletion, so the binder error paths have stable owners.
     2978/0 across 69 suites, `cargo clippy --workspace
     --all-targets --all-features -- -D warnings` clean, `cargo fmt
     --check` clean, fuzz seed file untouched.
+    Slice BitSet-9 landed (uncommitted): runtime diagnostics
+    retention-sourced. New single owner `LiveLocalAliases::names`
+    for the retention name projection; `RetainedClosure::
+    live_type_alias_names` delegates to it, so listings never
+    restate the loop. New `TypeSnapshot::
+    unknown_type_diag_with_alias_names` owns the host-import merge
+    and constructor call; the table `unknown_type_diag` delegates
+    with its table names. Single owner `type_names_from_aliases`
+    assembles startup-plus-aliases for all three type-name readers.
+    New `TargetScope::unknown_diag` owns every frozen miss (bare,
+    qualified, spelled): `Some` locals list the live retention
+    names, `None` (bind, static walk, hand-built tables, unseeded
+    units) keeps the table read. `ExecState::alias_names_for_unit`
+    returns `locals.names()` directly when execution-ready, else
+    tables; `ExecState::type_names_for_unit` is the shared assembly
+    over the retention-aware aliases, so diagnostics match `TYPES()`.
+    `TypeSnapshot` name methods stay table-pure for bind/static.
+    Pin: `diagnostics_prefer_retention_over_registry_tables`
+    (execute the import, poison both tables to `BOGUS`: runtime
+    aliases/types list `U`, not `BOGUS`; `resolve_tag("NOPE")`,
+    `"L::NOPE"`, `"A::B::C"`, `"L::INT"`, `"LIST<L::INT>"` all hint
+    `U`, not `BOGUS`; unseeded `ghost` unit falls back to tables;
+    snapshot still lists `BOGUS`, pinning phase isolation).
+    Neuters: each of the three `unknown_diag` call sites reverted
+    individually fails exactly its assert (bare, qualified,
+    spelled); aliases forced table-only fails the listing assert;
+    restores byte-clean. (AMEND round: per-site pins,
+    `type_names_from_aliases` dedup, `locals.names()` direct,
+    docstring fix.) Gates: `cargo test --workspace --tests
+    --no-fail-fast` 2979/0 across 69 suites, `cargo clippy
+    --workspace --all-targets --all-features -- -D warnings` clean,
+    `cargo fmt --check` clean, fuzz seed file untouched.
 
 ## 7c. RetainedTypeHarvest origin enum (done)
 
