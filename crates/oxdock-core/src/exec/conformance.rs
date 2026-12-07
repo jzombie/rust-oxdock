@@ -350,6 +350,8 @@ fn mock_state<P: ProcessManager>() -> ExecState<P> {
         envs: Arc::new(HashMap::new()),
         bg_children: Vec::new(),
         scope_stack: Vec::new(),
+        scope_marks: Vec::new(),
+        active_scopes: std::collections::HashMap::new(),
         isolated_stack: Vec::new(),
         io: ExecIo::new(),
         assert_windows: Arc::new(std::sync::Mutex::new(HashMap::new())),

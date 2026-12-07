@@ -1098,6 +1098,12 @@ pub(super) struct FuncDefData {
     /// Shared body: one allocation per registration, cloned by `Arc`
     /// on dispatch, fork, and frame-walk materialization.
     pub(super) body: Arc<[Step]>,
+    /// Definition-site coordinates in the defining unit: the `FUNC`
+    /// step's `(line, col)`. Runtime resolves the bound `FuncBody`
+    /// scope through the exact `(name, line, col)` key, so calls mark
+    /// the callee's compile-time scope instead of the caller's.
+    pub(super) line: usize,
+    pub(super) col: usize,
     /// Owning file module (#115, resolved display path): module-owned
     /// `FUNC`s resolve names against the module's shared store after
     /// lexical frames miss. `None` for entry/REPL definitions, which
@@ -1519,6 +1525,16 @@ pub struct FunctionRegistry<P: ProcessManager> {
     script_docs: HashMap<String, (String, String)>,
 }
 
+/// Definition-site coordinates for a script `FUNC` registration:
+/// the defining step's `(line, col)`. Bundled (never a bare tuple)
+/// so registration call sites cannot transpose the pair. Runtime
+/// resolves the bound `FuncBody` scope through this exact key.
+#[derive(Clone, Copy)]
+pub(super) struct DefSite {
+    pub line: usize,
+    pub col: usize,
+}
+
 impl<P: ProcessManager> FunctionRegistry<P> {
     pub(super) fn with_builtins() -> Self {
         let mut reg = Self {
@@ -1928,6 +1944,9 @@ impl<P: ProcessManager> FunctionRegistry<P> {
     /// shadow, same-scope duplicates cannot redefine, and nested shadowing
     /// of an outer script definition restores on scope exit. Stored as
     /// `SCRIPT::NAME`, exactly like every other qualified entry.
+    /// Definition-site coordinates ride the `DefSite` bundle (never
+    /// bare tuples), so the registry can resolve the bound `FuncBody`
+    /// scope for call-time marking.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn define_script(
         &mut self,
@@ -1939,6 +1958,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         body: Arc<[Step]>,
         module: Option<&str>,
         def_jail: Option<(WorkspaceSelection, GuardedPath)>,
+        site: DefSite,
     ) -> DiagnosticResult<()> {
         let qualified = qualify(SCRIPT_MODULE_NAME, name);
         let shadowable = matches!(
@@ -2000,6 +2020,8 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                     return_spelling: return_spelling.to_string(),
                     is_async,
                     body,
+                    line: site.line,
+                    col: site.col,
                     module: module.map(|m| m.to_string()),
                     def_jail,
                 })),
@@ -2029,6 +2051,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         is_async: bool,
         body: Arc<[Step]>,
         defining: &str,
+        site: DefSite,
     ) -> DiagnosticResult<()> {
         // The importer alias selects the defining file at dispatch;
         // the key itself names the defining file so units never share
@@ -2094,6 +2117,8 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                     return_spelling: return_spelling.to_string(),
                     is_async,
                     body,
+                    line: site.line,
+                    col: site.col,
                     module: Some(defining.to_string()),
                     // Harvest registration never captures a jail: it
                     // runs in the importer context, so capturing here
@@ -7400,6 +7425,8 @@ mod tests {
             return_spelling: "VOID".to_string(),
             is_async: false,
             body,
+            line: 0,
+            col: 0,
             module: None,
             def_jail: None,
         })
@@ -7420,6 +7447,7 @@ mod tests {
             Arc::clone(&body),
             None,
             None,
+            DefSite { line: 0, col: 0 },
         )
         .expect("define test func");
         let first = reg.get("SCRIPT::F").expect("registered");
@@ -7475,6 +7503,7 @@ mod tests {
             Arc::clone(&body),
             None,
             None,
+            DefSite { line: 0, col: 0 },
         )
         .expect("define test func");
         reg.define_script(
@@ -7489,6 +7518,7 @@ mod tests {
                 WorkspaceSelection::Snapshot,
                 GuardedPath::new_root_from_str(".").expect("test root"),
             )),
+            DefSite { line: 0, col: 0 },
         )
         .expect("define sealed test func");
         let mut forked = reg.clone();
@@ -7513,7 +7543,17 @@ mod tests {
             "already-sealed entry must not detach the shared map"
         );
         forked
-            .define_script("B", &[], TypeTag::Void, "VOID", false, body, None, None)
+            .define_script(
+                "B",
+                &[],
+                TypeTag::Void,
+                "VOID",
+                false,
+                body,
+                None,
+                None,
+                DefSite { line: 0, col: 0 },
+            )
             .expect("define fork func");
         assert!(
             !reg.shares_entries_with(&forked),

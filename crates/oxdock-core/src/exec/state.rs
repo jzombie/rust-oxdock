@@ -92,6 +92,22 @@ pub struct ExecState<P: ProcessManager> {
     pub(super) isolated_stack: Vec<Arc<HashMap<String, String>>>,
     pub(super) bg_children: Vec<BgChild>,
     pub(super) scope_stack: Vec<ScopeSnapshot>,
+    /// Lexical scope cursor mirroring `scope_stack` 1:1 (pushed/popped
+    /// together, so nesting can never drift; `fork` retains the
+    /// spawner's prefix while resetting `scope_stack`, so forked
+    /// tasks may hold `scope_marks.len() >= scope_stack.len()`).
+    /// The unit root is the implicit base (never pushed, see
+    /// `seed_unit_root`); every entry is a pushed frame. Unmapped
+    /// frames carry `None` so deeper lookups from them miss instead
+    /// of aliasing a foreign scope.
+    pub(super) scope_marks: Vec<ScopeFrameMark>,
+    /// Per-unit live scopes: unit key to the `ScopeId` bits of frames
+    /// currently executing in that unit. Set on scope entry (after the
+    /// guard passes), cleared on scope exit; cross-unit calls mark
+    /// only the callee's set, so ambient isolation matches the
+    /// existing frame parking. Cloned (not reset) by `fork()` so an
+    /// async child starts from its spawner's live scopes.
+    pub(super) active_scopes: HashMap<String, super::type_binder::ScopeSet>,
     pub(super) io: ExecIo,
     /// Pre-registered SlidingWindow observers for stream assertion steps.
     /// Keyed by (generation, step index). TeeWriter pushes every chunk to all windows.
@@ -976,6 +992,20 @@ pub(super) struct ScopeSiteFrame {
     pub(super) sites: super::closure::ImportSiteSet,
 }
 
+/// One lexical frame's compile-time scope mark: the owning unit key
+/// plus the resolved `ScopeId` when the frame maps into the retained
+/// `ScopeGraph`. `None` marks unmapped frames (guard-failed markers,
+/// expression blocks, host calls): the cursor still advances so
+/// nesting stays aligned with `scope_stack`, but no bit is set and
+/// deeper lookups from an unmapped frame miss. The cursor stack
+/// mirrors `scope_stack` 1:1 (pushed/popped together in
+/// `push_scope`/`pop_scope`).
+#[derive(Clone)]
+pub(super) struct ScopeFrameMark {
+    pub(super) unit: Option<String>,
+    pub(super) scope: Option<super::type_binder::ScopeId>,
+}
+
 /// Unresolved harvest target spelling: the canonical source text
 /// (`LIST<INNER>`, `MOD::T`) as collected from the defining file.
 /// Never resolved: resolution lives in `HarvestEntry::shape` and
@@ -1668,6 +1698,10 @@ impl<P: ProcessManager> ExecState<P> {
     /// - A cloned filesystem handle (shared snapshot backing, independent root selection)
     /// - Cloned envs, cwd, cargo scratch name, var_scopes, const_scopes
     /// - Fresh bg_children, scope_stack (empty -- child manages its own)
+    /// - The spawner's lexical prefix (`scope_marks` cloned while
+    ///   `scope_stack` resets, so `scope_marks.len() >=
+    ///   scope_stack.len()` in forked tasks; `pop_scope` is bounded
+    ///   by `scope_stack`, so the retained prefix never pops)
     /// - Block import sites flattened into the cloned unit-top site set
     ///   with the callee floor, so hidden caller block-local imports
     ///   never leak into async children spawned inside callees.
@@ -1706,6 +1740,8 @@ impl<P: ProcessManager> ExecState<P> {
             envs: Arc::clone(&self.envs),
             bg_children: Vec::new(),
             scope_stack: Vec::new(),
+            scope_marks: self.scope_marks.clone(),
+            active_scopes: self.active_scopes.clone(),
             isolated_stack: self.isolated_stack.clone(),
             io: self.io.clone(),
             assert_windows: Arc::clone(&self.assert_windows),
@@ -1861,6 +1897,8 @@ impl<P: ProcessManager> ExecState<P> {
     /// variable scope. Blocks scope everything (LET/ENV/WORKDIR/WORKSPACE);
     /// only pipes (ExecIo) and filesystem effects cross scope boundaries.
     /// Function definitions scope through the registry's own frames.
+    /// Pushes an unmapped cursor mark: frames with compile-time
+    /// coordinates enter through `enter_scope` instead.
     pub(super) fn push_scope(&mut self) {
         self.scope_stack.push(ScopeSnapshot {
             cwd: self.cwd.clone(),
@@ -1869,11 +1907,23 @@ impl<P: ProcessManager> ExecState<P> {
         });
         self.functions.push_scope();
         self.push_var_scope();
+        self.scope_marks.push(ScopeFrameMark {
+            unit: None,
+            scope: None,
+        });
     }
 
     /// Exit a lexical scope, restoring everything `push_scope` saved
     /// plus dropping block import site frames deeper than the surviving
-    /// stack, so block imports unwind with their block.
+    /// stack, so block imports unwind with their block. Clears the
+    /// frame's scope bit when mapped, so only live frames stay marked.
+    /// Unit roots never clear (a unit stays live for the run once
+    /// seeded). Recursive and repeated entries share one bit per
+    /// scope, so the innermost exit clears while no outer frame can
+    /// still reference it: calls park the cursor and their unit's set
+    /// across the boundary (see `park_unit_scopes`), and the scope
+    /// graph is acyclic, so the same `(unit, scope)` never appears
+    /// twice on the cursor.
     pub(super) fn pop_scope(&mut self) -> DiagnosticResult<()> {
         let snapshot = self
             .scope_stack
@@ -1886,7 +1936,168 @@ impl<P: ProcessManager> ExecState<P> {
         self.pop_var_scope();
         let depth = self.scope_stack.len();
         self.scope_site_frames.retain(|frame| frame.depth <= depth);
+        if let Some(mark) = self.scope_marks.pop()
+            && let (Some(unit), Some(scope)) = (mark.unit, mark.scope)
+            && let Some(set) = self.active_scopes.get_mut(&unit)
+        {
+            let is_root = self
+                .closure
+                .scopes
+                .get(&unit)
+                .is_some_and(|graph| graph.root == scope);
+            if !is_root {
+                set.remove(scope);
+            }
+        }
         Ok(())
+    }
+
+    /// Resolve the child scope opened by the step at `(line, col)` in
+    /// `unit` under the current cursor. An empty cursor resolves
+    /// against the unit root (run start); an unmapped cursor top
+    /// resolves nothing, so frames under expression blocks and host
+    /// calls stay dark. A cursor top from another unit never matches
+    /// (calls resolve exactly, never through the caller): returns
+    /// `None` instead of aliasing a foreign scope.
+    fn resolve_child_scope(
+        &self,
+        unit: &str,
+        line: usize,
+        col: usize,
+    ) -> Option<super::type_binder::ScopeId> {
+        let graph = self.closure.scopes.get(unit)?;
+        let parent = match self.scope_marks.last() {
+            None => graph.root,
+            Some(mark) => {
+                if mark.unit.as_deref() != Some(unit) {
+                    return None;
+                }
+                mark.scope?
+            }
+        };
+        graph.find_child_scope(parent, line, col)
+    }
+
+    /// Seed a unit's root scope as live (idempotent): unit init and
+    /// first-marking route here, so the root bit needs no cursor
+    /// entry of its own. No graph yet (pre-closure) seeds nothing.
+    pub(super) fn seed_unit_root(&mut self, unit: &str) {
+        let Some(graph) = self.closure.scopes.get(unit) else {
+            return;
+        };
+        let root = graph.root;
+        self.active_scopes
+            .entry(unit.to_string())
+            .or_default()
+            .insert(root);
+    }
+
+    /// Park one unit's live set for call isolation: remove the
+    /// unit's current `ScopeSet`, re-seed its root when the unit has
+    /// a retained graph, and return the prior set. The callee then
+    /// executes with strictly `{root, func}`; the caller restores
+    /// the prior set after the call frame pops, on every exit path.
+    /// Only the callee's unit is touched, so roots seeded for other
+    /// modules during the call survive.
+    pub(super) fn park_unit_scopes(&mut self, unit: &str) -> Option<super::type_binder::ScopeSet> {
+        let saved = self.active_scopes.remove(unit);
+        self.seed_unit_root(unit);
+        saved
+    }
+
+    /// Restore a unit set parked by `park_unit_scopes`: the exact
+    /// prior set returns (absent stays absent), discarding whatever
+    /// the callee marked.
+    pub(super) fn restore_unit_scopes(
+        &mut self,
+        unit: &str,
+        saved: Option<super::type_binder::ScopeSet>,
+    ) {
+        match saved {
+            Some(set) => {
+                self.active_scopes.insert(unit.to_string(), set);
+            }
+            None => {
+                self.active_scopes.remove(unit);
+            }
+        }
+    }
+
+    /// Push a mapped lexical frame: the caller resolved `id` in
+    /// `unit`'s retained graph (coordinate child, exact `FuncBody`
+    /// key, or unit root). Marks the bit and records the cursor.
+    /// Single owner for the push-mark rule; every resolved frame
+    /// boundary routes here.
+    pub(super) fn push_mapped_scope(&mut self, unit: &str, id: super::type_binder::ScopeId) {
+        if !self.active_scopes.contains_key(unit) {
+            self.seed_unit_root(unit);
+        }
+        self.push_scope();
+        if let Some(set) = self.active_scopes.get_mut(unit) {
+            set.insert(id);
+        }
+        if let Some(mark) = self.scope_marks.last_mut() {
+            mark.unit = Some(unit.to_string());
+            mark.scope = Some(id);
+        }
+    }
+
+    /// Enter a lexical scope with compile-time coordinates: resolve
+    /// the child under the cursor, then push it mapped. Unresolvable
+    /// coordinates (and units with no retained graph) push a bare
+    /// frame, exactly like `push_scope`. Call only after the frame's
+    /// guard passes: guard-failed markers push bare so skipped blocks
+    /// never mark.
+    pub(super) fn enter_scope(&mut self, unit: &str, line: usize, col: usize) {
+        match self.resolve_child_scope(unit, line, col) {
+            Some(id) => self.push_mapped_scope(unit, id),
+            None => self.push_scope(),
+        }
+    }
+
+    /// Enter a bare-block scope opened by the step at `(line, col)`:
+    /// the block's own static guard decides, not the opening step's
+    /// combined guard. A live block whose first inner step carries
+    /// its own failing guard still marks (the step skips but the
+    /// block runs); a guard-failed block pushes bare so skipped
+    /// blocks never mark. Unresolvable coordinates push bare, exactly
+    /// like `push_scope`. Single owner for the marker resolve-guard
+    /// rule; the step loop routes every `scope_enter` here.
+    pub(super) fn enter_block_scope(&mut self, unit: &str, line: usize, col: usize) {
+        let resolved = self.resolve_child_scope(unit, line, col);
+        match resolved {
+            Some(id) => {
+                let passes = self
+                    .closure
+                    .scopes
+                    .get(unit)
+                    .and_then(|graph| graph.scopes.get(id.0 as usize))
+                    .and_then(|node| node.guard.as_ref())
+                    .is_none_or(|guard| {
+                        oxdock_parser::guard_option_allows(Some(guard), &self.envs)
+                    });
+                if passes {
+                    self.push_mapped_scope(unit, id);
+                } else {
+                    self.push_scope();
+                }
+            }
+            None => self.push_scope(),
+        }
+    }
+
+    /// Park the lexical cursor for module-init isolation: the init
+    /// body runs in the module's own lexical context, not nested
+    /// under the importer's frames. Restore with
+    /// `restore_scope_cursor` after the init frame pops; error paths
+    /// abort the run, so a leaked park cannot observe stale scopes.
+    pub(super) fn park_scope_cursor(&mut self) -> Vec<ScopeFrameMark> {
+        std::mem::take(&mut self.scope_marks)
+    }
+
+    /// Restore a cursor parked by `park_scope_cursor`.
+    pub(super) fn restore_scope_cursor(&mut self, parked: Vec<ScopeFrameMark>) {
+        self.scope_marks = parked;
     }
     pub(super) fn declare_var(
         &mut self,

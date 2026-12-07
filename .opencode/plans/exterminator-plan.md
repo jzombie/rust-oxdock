@@ -792,6 +792,56 @@ deletion, so the binder error paths have stable owners.
    2963 passed; oxdock-core lib 652 ok; `cargo clippy --workspace
    --all-targets --all-features -- -D warnings` green; `cargo fmt
    --check` clean).
+   Slice BitSet-1 landed (uncommitted): execution `ScopeSet`
+   state plus marking, registries intact. `ScopeNode` gains
+   `open_line`/`open_col` (opening step coordinates recorded at
+   every walk push: lowered blocks, `FuncBody` definition sites,
+   `For` headers, lowered arms by first step); `ScopeGraph::
+   find_child_scope(parent, line, col)` resolves runtime frames
+   (reusing the existing exact `func_scope_id` for calls);
+   `ExecState` gains a cursor stack mirroring `scope_stack` 1:1
+   plus per-unit live `ScopeSet`s, wired through `push_scope`/
+   `pop_scope` (set on entry after the guard passes, cleared on
+   exit), `fork` (cloned), and all five `ExecState` constructors.
+   Marking hooks: step-loop markers (guard-gated), scoped arms
+   and `while` bodies (first-step coords, no signature changes),
+   `for` headers (header coords), calls (def-site `line`/`col`
+   threaded into `FuncDefData` via a bundled `DefSite`), and
+   module init (cursor parked, module root marked, restored after
+   pop); `block_value` and host shapes stay bare (the binder
+   ignores `Block` expressions, so no scope exists to mark).
+   Pins: a `ScopeSet` unit test plus six `active_scopes`
+   parity tests driving production paths end to end (taken
+   `[env:]` blocks mark, untaken stay dark with no foreign aliasing,
+   live block with a guarded first step marks via the block guard,
+   `FuncBody` plus arm mark with clearing on early `RETURN`,
+   recursion keeps the outer call marked across inner unwind,
+   unmapped expression-block parents resolve nothing while executing,
+   cross-unit init/call marking with permanent roots) via a
+   test-only mid-run probe (explicit frames pop even on errors,
+   so post-run state cannot observe entry-marking). Call isolation:
+   `execute_call_entry` parks the cursor and the callee unit's set
+   alongside the var/const/isolated swaps, so the callee runs with
+   strictly `{root, func}` and the leaf recursion probe pins
+   `{root, func}` (no caller-arm leak) while the outer probe keeps
+   `{root, func, arm}`. Unit-root lifetime: entry root seeds at
+   closure install, module roots at init; roots never clear, so
+   straight-line runs project unit-top declarations. `ScopeNode` carries its static block guard;
+   marker entry evaluates the block guard, not the opening step's
+   combined guard. `pop_scope` skips root bits only (calls park
+   the cursor and their unit's set, and the scope graph is acyclic,
+   so the same `(unit, scope)` never appears twice on the cursor).
+   Neutors: bare-push markers fails the marker pins (including the
+   guarded-first-step pin); bare-push calls fails the call pins;
+   bare-push arms fails the arm pin only; dropping
+   `park_unit_scopes`/`restore_unit_scopes` fails the leaf
+   recursion probe (caller arm leaks into the callee);
+   root-clearing fails the cross-unit pin. Gaps noted for slice 2:
+   read API (`contains`/`iter`/`len`) and `FuncSymSet` arrive with
+   the cutover. Gates: `cargo test --workspace --tests` 2970/0
+   across 69 suites (lib 659), `cargo clippy --workspace
+   --all-targets --all-features -- -D warnings` clean,
+   `cargo fmt --check` clean.
 
 ## 7c. RetainedTypeHarvest origin enum (done)
 

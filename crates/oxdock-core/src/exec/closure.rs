@@ -1398,6 +1398,10 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
             }
         }
         state.closure = std::sync::Arc::new(retained);
+        // Unit-root lifetime: the entry root marks once the closure
+        // installs and never clears (see `pop_scope`), so straight-line
+        // runs project unit-top declarations from a live root.
+        state.seed_unit_root(super::import::ENTRY_UNIT);
     }
     Ok(ClosureGraph {
         files,

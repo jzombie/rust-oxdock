@@ -1260,13 +1260,18 @@ fn execute_steps_inner<P: ProcessManager>(args: InnerArgs<'_, P>) -> DiagnosticR
         if state.cancel_token.load(Ordering::SeqCst) {
             return Err(step_diag::eval_async_cancelled());
         }
+        // Block-guard marking: the block's own static guard decides
+        // (see `enter_block_scope`), not the opening step's combined
+        // guard, so a live block whose first inner step carries its
+        // own failing guard still marks. The push itself stays
+        // structural either way.
+        let should_run = guard_option_allows(step.guard.as_ref(), &state.envs);
         if step.scope_enter > 0 {
+            let unit = super::import::active_unit_key(state);
             for _ in 0..step.scope_enter {
-                state.push_scope();
+                state.enter_block_scope(&unit, step.line, step.col);
             }
         }
-
-        let should_run = guard_option_allows(step.guard.as_ref(), &state.envs);
         // One position wrap per iteration: the closure funnels every
         // error path (including `?` inside match arms, which would
         // otherwise return past a post-hoc wrap) through `step_error`.
@@ -1601,6 +1606,15 @@ pub(super) fn execute_scoped_remote_body<P: ProcessManager>(
     }
 }
 
+/// Opening coordinates of a raw step body: its first step's
+/// position. Single owner for the arm-scope rule the binder walk
+/// uses (first lowered element), so scoped bodies, loop bodies, and
+/// the walk agree without sharing code. `None` for empty bodies,
+/// which own no compile-time scope.
+pub(super) fn first_step_coords(steps: &[Step]) -> Option<(usize, usize)> {
+    steps.first().map(|step| (step.line, step.col))
+}
+
 /// Execute steps inside a fresh lexical scope (IF branches, TIMEOUT bodies).
 /// Blocks scope everything (LET/ENV/WORKDIR/WORKSPACE); only pipes and
 /// filesystem effects cross. Restores even when the body fails. Propagates
@@ -1618,7 +1632,15 @@ pub(super) fn execute_scoped_steps<P: ProcessManager>(
     stdin_pipe: Option<Arc<PipeInner>>,
     wait_at_end: bool,
 ) -> DiagnosticResult<Flow> {
-    state.push_scope();
+    // Arm scope marking rides the body's first step (the binder's
+    // arm-open rule); empty bodies take a bare frame.
+    match first_step_coords(steps) {
+        Some((line, col)) => {
+            let unit = super::import::active_unit_key(state);
+            state.enter_scope(&unit, line, col);
+        }
+        None => state.push_scope(),
+    }
     let res = execute_steps(
         state,
         process,

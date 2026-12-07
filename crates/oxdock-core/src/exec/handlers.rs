@@ -2569,7 +2569,11 @@ pub(crate) fn for_loop<P: ProcessManager>(
             // Each iteration is a scope (same rule as every other
             // block): loop vars live inside it, and ENV/WORKDIR/
             // WORKSPACE mutations revert on every iteration boundary.
-            cx.state.push_scope();
+            // The header opens at the FOR step (the binder's
+            // header-scope rule); re-marking an already-live header
+            // is idempotent, and the per-iteration pop clears it.
+            let unit = super::import::active_unit_key(cx.state);
+            cx.state.enter_scope(&unit, line, col);
             if let Some(idx_name) = key_var {
                 let clean_idx = strip_sigil(idx_name).to_string();
                 let kt = resolve_for_key_tag(cx.state, &clean_idx, key_type, line, col)?
@@ -2626,7 +2630,10 @@ pub(crate) fn for_loop<P: ProcessManager>(
         }
         for k in keys {
             let v = map[&k].clone();
-            cx.state.push_scope();
+            // Same header-scope rule as the list arm: the FOR step
+            // opens the scope the binder walked.
+            let unit = super::import::active_unit_key(cx.state);
+            cx.state.enter_scope(&unit, line, col);
             cx.state.declare_var(
                 clean_key_var.clone(),
                 TypeTag::String,
@@ -2757,6 +2764,7 @@ pub(crate) fn define_func<P: ProcessManager>(
         shared_body,
         owner.as_deref(),
         def_jail.clone(),
+        super::native::DefSite { line, col },
     )?;
     if let Some(jail) = def_jail {
         // One unit lookup: the entry record lives under the sentinel
@@ -2851,6 +2859,8 @@ fn build_script_entry<P: ProcessManager>(
                 return_spelling: raw.return_spelling.clone(),
                 is_async: raw.is_async,
                 body: Arc::clone(&raw.body),
+                line: raw.line,
+                col: raw.col,
                 module,
                 // Sealed at definition execution, carried here: the frame
                 // walk serves the def as its file left it, never caller
@@ -3029,7 +3039,30 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
             // `ISOLATED` snapshots belong to the caller: the callee
             // env resets below, so inherited scrubs must not leak in.
             let saved_isolated = std::mem::take(&mut cx.state.isolated_stack);
-            cx.state.push_scope();
+            // Lexical scope isolation: the callee executes with
+            // strictly `{owner_root, func}` (see
+            // `park_unit_scopes`), never the caller's block-local
+            // scopes. Same-unit calls from inside a block or arm
+            // would otherwise leave caller bits set throughout the
+            // callee body (and cloned into any `ASYNC` child the
+            // callee spawns). Restored after the call frame pops
+            // below on every exit path.
+            let owner_unit = super::import::unit_key(module_key.as_deref()).to_string();
+            let parked_cursor = cx.state.park_scope_cursor();
+            let saved_owner_scopes = cx.state.park_unit_scopes(&owner_unit);
+            // FuncBody scope marking: resolve the definition's exact
+            // scope in the defining unit's graph, so the callee body
+            // marks its own compile-time scope instead of the
+            // caller's. Unresolvable definitions (nested and
+            // block-local defs, never-bound entries) push a bare
+            // frame, exactly like expression blocks.
+            let func_scope = cx.state.closure.scopes.get(&owner_unit).and_then(|graph| {
+                super::type_binder::func_scope_id(graph, super::base_name(name), def.line, def.col)
+            });
+            match func_scope {
+                Some(id) => cx.state.push_mapped_scope(&owner_unit, id),
+                None => cx.state.push_scope(),
+            }
             // Entry file `CONST`s are visible by fallback (#318):
             // `ExecState::entry_const_store` serves the entry init
             // filtered to consts when the caller is entry, so no
@@ -3058,7 +3091,8 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
             // already see the pushed call frame, so no clone, diff,
             // wipe, or restore here: function-local and block-local
             // `IMPORT`s work for types exactly like `FUNC` calls.
-            let owner_unit = super::import::unit_key(module_key.as_deref()).to_string();
+            // (`owner_unit` resolved once at the call-frame push
+            // above; the frozen namespace reads the same key.)
             if !cx
                 .state
                 .type_env
@@ -3178,6 +3212,12 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                 cx.state.const_scopes = saved;
             }
             cx.state.isolated_stack = saved_isolated;
+            // Lexical scope restore: the caller's exact cursor and
+            // unit set return (including across recursive calls),
+            // discarding whatever the callee marked.
+            cx.state.restore_scope_cursor(parked_cursor);
+            cx.state
+                .restore_unit_scopes(&owner_unit, saved_owner_scopes);
             cx.state.call_depth -= 1;
             let _ = cx.state.module_stack.pop();
             return match (outcome, pop_res) {
@@ -3292,7 +3332,16 @@ pub(crate) fn while_loop<P: ProcessManager>(
         if !super::args::is_truthy(&val)? {
             return Ok(Flow::Done);
         }
-        cx.state.push_scope();
+        // Loop-body scope opens at the first body step (the binder's
+        // arm rule, shared with `execute_scoped_steps`); empty bodies
+        // take a bare frame.
+        match super::steps::first_step_coords(body) {
+            Some((line, col)) => {
+                let unit = super::import::active_unit_key(cx.state);
+                cx.state.enter_scope(&unit, line, col);
+            }
+            None => cx.state.push_scope(),
+        }
         let res = super::steps::execute_steps(
             cx.state,
             cx.process,

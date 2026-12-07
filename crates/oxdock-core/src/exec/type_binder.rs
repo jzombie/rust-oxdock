@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use oxdock_diagnostics::DiagnosticResult;
-use oxdock_parser::{StepKind, TypeTag};
+use oxdock_parser::{GuardExpr, StepKind, TypeTag};
 
 use super::closure::{LoweredStep, SitedDirective, UnitId};
 
@@ -40,6 +40,69 @@ pub struct ScopeNode {
     pub parent: Option<ScopeId>,
     pub kind: ScopeKind,
     pub slots: Vec<SlotId>,
+    /// Opening step coordinates: the `(line, col)` of the step that
+    /// opens this scope in the walk. The runtime resolves an entered
+    /// scope through the same coordinates (see `ScopeGraph::find_child_scope`),
+    /// so the walk and the executor can never disagree on scope identity.
+    /// Unit roots open at `(0, 0)`; `FuncBody` opens at its definition
+    /// site (matching the scope key).
+    pub open_line: usize,
+    pub open_col: usize,
+    /// Static block guard of this scope (`Some` for lowered bare
+    /// blocks, `None` for roots, `FuncBody`, headers, and arms whose
+    /// entry is decided by runtime values). The runtime evaluates
+    /// this guard separately from the opening step's combined guard:
+    /// a live block whose first inner step carries its own failing
+    /// guard still marks, while a guard-failed block never does.
+    pub guard: Option<GuardExpr>,
+}
+
+/// Dense bit set over a unit's `ScopeId` values: one bit per scope
+/// index. Single owner for executed-scope tracking: runtime sets a
+/// scope's bit on entry (after its guard passes) and clears it on
+/// exit, so introspection projects live declarations from the
+/// retained `ScopeGraph` without reading the runtime registries.
+/// Dense, no hash lookups at runtime. Unlike `ImportSiteSet` (which
+/// is monotonic per run), scope bits clear on exit: blocks and loops
+/// drop their declarations when they unwind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeSet {
+    bits: Vec<u64>,
+}
+
+impl Default for ScopeSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScopeSet {
+    pub fn new() -> Self {
+        Self { bits: Vec::new() }
+    }
+
+    pub fn insert(&mut self, scope: ScopeId) {
+        let idx = scope.0 as usize;
+        let word = idx / 64;
+        if self.bits.len() <= word {
+            self.bits.resize(word + 1, 0);
+        }
+        self.bits[word] |= 1u64 << (idx % 64);
+    }
+
+    pub fn remove(&mut self, scope: ScopeId) {
+        let idx = scope.0 as usize;
+        let word = idx / 64;
+        if let Some(w) = self.bits.get_mut(word) {
+            *w &= !(1u64 << (idx % 64));
+        }
+        // Trim trailing empty words so a fully cleared set compares
+        // equal to a fresh one (density also stays tight across
+        // enter/exit churn).
+        while self.bits.last() == Some(&0) {
+            self.bits.pop();
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +121,23 @@ impl ScopeGraph {
     pub fn kind(&self, id: ScopeId) -> Option<&ScopeKind> {
         self.scopes.get(id.0 as usize).map(|n| &n.kind)
     }
+
+    /// Child scope opened by the step at `(line, col)` directly under
+    /// `parent`: the single runtime-to-compile-time scope resolver.
+    /// Both sides key on the opening step's coordinates (block arms on
+    /// their first step, headers on the header step, markers on the
+    /// marker step), so nested blocks sharing coordinates resolve
+    /// through the parent chain and never alias. `None` means the
+    /// frame has no compile-time scope (unmapped expressions, skipped
+    /// lookups): the caller pushes a bare frame.
+    pub fn find_child_scope(&self, parent: ScopeId, line: usize, col: usize) -> Option<ScopeId> {
+        self.scopes
+            .iter()
+            .position(|node| {
+                node.parent == Some(parent) && node.open_line == line && node.open_col == col
+            })
+            .map(|idx| ScopeId(idx as u32))
+    }
 }
 
 fn push_scope(
@@ -65,6 +145,9 @@ fn push_scope(
     unit: UnitId,
     parent: Option<ScopeId>,
     kind: ScopeKind,
+    open_line: usize,
+    open_col: usize,
+    guard: Option<GuardExpr>,
 ) -> ScopeId {
     let id = ScopeId(graph.scopes.len() as u32);
     graph.scopes.push(ScopeNode {
@@ -72,6 +155,9 @@ fn push_scope(
         parent,
         kind,
         slots: Vec::new(),
+        open_line,
+        open_col,
+        guard,
     });
     id
 }
@@ -91,18 +177,43 @@ fn declare(graph: &mut ScopeGraph, scope: ScopeId, name: String, is_const: bool)
 fn walk_lowered(graph: &mut ScopeGraph, root: ScopeId, lowered: &[LoweredStep], current: ScopeId) {
     for node in lowered {
         match node {
-            LoweredStep::Block { body, guard, .. } => {
+            LoweredStep::Block {
+                body,
+                guard,
+                line,
+                col,
+            } => {
                 if guard
                     .as_ref()
                     .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
                 {
                     continue;
                 }
-                let child = push_scope(graph, graph.unit, Some(current), ScopeKind::Block);
+                let child = push_scope(
+                    graph,
+                    graph.unit,
+                    Some(current),
+                    ScopeKind::Block,
+                    *line,
+                    *col,
+                    guard.clone(),
+                );
                 walk_lowered(graph, root, body, child);
             }
             LoweredStep::Leaf(step) => walk_leaf(graph, root, step, current),
         }
+    }
+}
+
+/// Opening coordinates of a lowered arm body: its first step's
+/// position. The runtime marks arm scopes through the same rule
+/// (first body step), so both sides agree without sharing a walk.
+/// Arm bodies are never empty (the lowering filters them).
+fn lowered_open_coords(lowered_body: &[LoweredStep]) -> Option<(usize, usize)> {
+    match lowered_body.first() {
+        Some(LoweredStep::Leaf(step)) => Some((step.line, step.col)),
+        Some(LoweredStep::Block { line, col, .. }) => Some((*line, *col)),
+        None => None,
     }
 }
 
@@ -123,6 +234,9 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
                 line: step.line,
                 col: step.col,
             },
+            step.line,
+            step.col,
+            None,
         );
         for param in params {
             declare(graph, func_scope, param.name.clone(), false);
@@ -138,7 +252,15 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
         // Loop headers always declare their variables, even with an
         // empty body: the scope and slots exist independently of
         // whether the body uses them.
-        let child = push_scope(graph, graph.unit, Some(current), ScopeKind::Block);
+        let child = push_scope(
+            graph,
+            graph.unit,
+            Some(current),
+            ScopeKind::Block,
+            step.line,
+            step.col,
+            None,
+        );
         if let Some(key) = key_var {
             declare(graph, child, key.clone(), false);
         }
@@ -153,7 +275,18 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
         declare(graph, current, var.to_string(), is_const);
     }
     for lowered_body in super::closure::lowered_children(&step.kind) {
-        let child = push_scope(graph, graph.unit, Some(current), ScopeKind::Block);
+        let Some((open_line, open_col)) = lowered_open_coords(&lowered_body) else {
+            continue;
+        };
+        let child = push_scope(
+            graph,
+            graph.unit,
+            Some(current),
+            ScopeKind::Block,
+            open_line,
+            open_col,
+            None,
+        );
         walk_lowered(graph, root, &lowered_body, child);
     }
 }
@@ -186,7 +319,7 @@ pub fn build_scope_graph(unit: UnitId, lowered: &[LoweredStep]) -> ScopeGraph {
         root: ScopeId(0),
         slots: SlotTable::default(),
     };
-    let root = push_scope(&mut graph, unit, None, ScopeKind::UnitRoot);
+    let root = push_scope(&mut graph, unit, None, ScopeKind::UnitRoot, 0, 0, None);
     graph.root = root;
     walk_lowered(&mut graph, root, lowered, root);
     graph
@@ -2318,6 +2451,28 @@ fn collect_nested_funcdefs(
 mod tests {
     use super::*;
     use oxdock_parser::{Guard, GuardExpr, Ns, StepKind};
+
+    #[test]
+    fn scope_set_tracks_insert_remove_contains() {
+        // ScopeSet owns the dense bit mechanics for executed-scope
+        // tracking: set on entry, clear on exit. Matched insert and
+        // remove round-trip through equality (the read API arrives
+        // with the introspection cutover).
+        let mut set = ScopeSet::new();
+        assert_eq!(set, ScopeSet::new());
+        set.insert(ScopeId(0));
+        set.insert(ScopeId(65));
+        let mut expected = ScopeSet::new();
+        expected.insert(ScopeId(0));
+        expected.insert(ScopeId(65));
+        assert_eq!(set, expected);
+        set.remove(ScopeId(0));
+        let mut shrunk = ScopeSet::new();
+        shrunk.insert(ScopeId(65));
+        assert_eq!(set, shrunk);
+        set.remove(ScopeId(65));
+        assert_eq!(set, ScopeSet::new());
+    }
 
     fn leaf(kind: StepKind) -> LoweredStep {
         LoweredStep::Leaf(Box::new(oxdock_parser::Step {

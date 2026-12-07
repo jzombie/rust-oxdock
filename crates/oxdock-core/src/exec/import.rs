@@ -455,6 +455,10 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                             def.is_async,
                             Arc::clone(&def.body),
                             &key,
+                            super::native::DefSite {
+                                line: def.line,
+                                col: def.col,
+                            },
                         )?;
                     }
                 }
@@ -469,6 +473,10 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                             Arc::clone(&def.body),
                             Some(&key),
                             None,
+                            super::native::DefSite {
+                                line: def.line,
+                                col: def.col,
+                            },
                         )?;
                     }
                 }
@@ -940,6 +948,12 @@ fn ensure_module_init<P: ProcessManager>(
     let saved_vars = std::mem::take(&mut cx.state.var_scopes);
     let saved_consts = std::mem::take(&mut cx.state.const_scopes);
     let saved_isolated = std::mem::take(&mut cx.state.isolated_stack);
+    // Lexical isolation for the init body: park the importer's
+    // cursor so body markers resolve under the module's own graph
+    // instead of the caller's frames. Restored after the init frame
+    // pops below; error paths abort the run, so a leaked park cannot
+    // observe stale scopes.
+    let parked_cursor = cx.state.park_scope_cursor();
     let outcome: DiagnosticResult<Value> = (|| {
         let aliases = super::typing::collect_type_aliases(steps, &cx.state.type_env)?;
         cx.state.set_raw_aliases_for_unit(key, aliases);
@@ -952,7 +966,15 @@ fn ensure_module_init<P: ProcessManager>(
         cx.state
             .init_scope_depths
             .push(cx.state.scope_stack.len() + 1);
-        cx.state.push_scope();
+        // Lexical isolation for the init body: the module root is
+        // seeded live (never cleared, see `pop_scope`) and the init
+        // frame pushes onto the empty cursor so body markers resolve
+        // under it. Restored after the init frame pops below.
+        cx.state.seed_unit_root(key);
+        match cx.state.closure.scopes.get(key).map(|graph| graph.root) {
+            Some(root) => cx.state.push_mapped_scope(key, root),
+            None => cx.state.push_scope(),
+        }
         // Frame floor for the nested walk (#322): the init body's
         // own frames start here. Popped with the scope below on
         // every path.
@@ -1090,6 +1112,10 @@ fn ensure_module_init<P: ProcessManager>(
         Ok(value)
     })();
     let pop_res = cx.state.pop_scope();
+    // Restore the importer's lexical cursor parked before the init
+    // frame pushed: init-body markers resolved under the module
+    // root, and the caller never observes the module's scopes.
+    cx.state.restore_scope_cursor(parked_cursor);
     let _ = cx.state.func_floors.pop();
     let init_depth = cx.state.scope_stack.len() + 1;
     cx.state
@@ -1222,6 +1248,10 @@ pub(crate) fn import_file<P: ProcessManager>(
                         *is_async,
                         shared,
                         &key,
+                        super::native::DefSite {
+                            line: step.line,
+                            col: step.col,
+                        },
                     )?;
                     // Init ran before registration, so the `seal_canonical_jail`
                     // hook in definition execution missed the canonical slot

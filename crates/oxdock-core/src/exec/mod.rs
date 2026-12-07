@@ -418,6 +418,8 @@ pub(crate) fn new_state<P: ProcessManager>(
         envs,
         bg_children: Vec::new(),
         scope_stack: Vec::new(),
+        scope_marks: Vec::new(),
+        active_scopes: std::collections::HashMap::new(),
         isolated_stack: Vec::new(),
         io,
         assert_windows: assert_windows.clone(),
@@ -557,6 +559,10 @@ fn validate_closure_inner<P: ProcessManager>(
     entry_record.top_funcs = top_funcs;
     let graph = self::closure::compile_closure(state, steps)?;
     let exports = graph.exports.clone();
+    // Unit-root lifetime (defense in depth with the `compile_closure`
+    // install-site seed): the entry root is live once the closure
+    // publishes, so straight-line runs project unit-top declarations.
+    state.seed_unit_root(self::import::ENTRY_UNIT);
     Ok((exports, graph))
 }
 

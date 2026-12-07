@@ -1294,6 +1294,8 @@ fn create_exec_state(fs: MockFs) -> ExecState<MockProcessManager> {
         envs: Arc::new(HashMap::new()),
         bg_children: Vec::new(),
         scope_stack: Vec::new(),
+        scope_marks: Vec::new(),
+        active_scopes: std::collections::HashMap::new(),
         isolated_stack: Vec::new(),
         io: ExecIo::new(),
         assert_windows: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -14199,6 +14201,8 @@ fn workflow_inline_scripts_pass_static_gate() {
                 envs: Arc::new(HashMap::new()),
                 bg_children: Vec::new(),
                 scope_stack: Vec::new(),
+                scope_marks: Vec::new(),
+                active_scopes: std::collections::HashMap::new(),
                 isolated_stack: Vec::new(),
                 io: ExecIo::new(),
                 assert_windows: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -17776,6 +17780,9 @@ fn capture_bind_serves_bound_tag_without_spelling() {
                 parent: None,
                 kind: ScopeKind::UnitRoot,
                 slots: Vec::new(),
+                open_line: 0,
+                open_col: 0,
+                guard: None,
             }],
             root: ScopeId(0),
             slots: Default::default(),
@@ -17884,6 +17891,9 @@ fn async_bind_serves_bound_tag_without_spelling() {
                 parent: None,
                 kind: ScopeKind::UnitRoot,
                 slots: Vec::new(),
+                open_line: 0,
+                open_col: 0,
+                guard: None,
             }],
             root: ScopeId(0),
             slots: Default::default(),
@@ -17995,6 +18005,9 @@ fn await_bind_serves_bound_tag_without_spelling() {
                 parent: None,
                 kind: ScopeKind::UnitRoot,
                 slots: Vec::new(),
+                open_line: 0,
+                open_col: 0,
+                guard: None,
             }],
             root: ScopeId(0),
             slots: Default::default(),
@@ -18141,12 +18154,18 @@ fn for_loop_serves_bound_tags_without_spelling() {
                     parent: None,
                     kind: ScopeKind::UnitRoot,
                     slots: Vec::new(),
+                    open_line: 0,
+                    open_col: 0,
+                    guard: None,
                 },
                 ScopeNode {
                     unit: UnitId::ENTRY,
                     parent: Some(ScopeId(0)),
                     kind: ScopeKind::Block,
                     slots: Vec::new(),
+                    open_line: 0,
+                    open_col: 0,
+                    guard: None,
                 },
             ],
             root: ScopeId(0),
@@ -19273,5 +19292,664 @@ fn aliased_harvest_subset_introspection_gates_unharvested() {
             .alias_target_for_unit(super::import::ENTRY_UNIT, "A::T2")
             .is_none(),
         "unharvested export stays invisible"
+    );
+}
+
+/// Test-only scope probe: a host module whose `SNAP` native snapshots
+/// the live per-unit scope sets mid-execution. Post-run state alone
+/// cannot pin entry-marking (explicit frames pop even on errors, so
+/// only a mid-run read observes them live); post-run state pins
+/// clearing. Snapshots ride an `Arc<Mutex<..>>` the test drains after
+/// the run. Untracked by any production reader in this slice: the
+/// sets are observational until the introspection cutover.
+fn scope_probe_module(
+    snapshots: Arc<Mutex<Vec<HashMap<String, super::type_binder::ScopeSet>>>>,
+) -> HostModule<MockProcessManager> {
+    let snap = Arc::new(
+        move |cx: &mut StepCtx<MockProcessManager>, _args: Vec<Value>| {
+            snapshots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(cx.state.active_scopes.clone());
+            Ok(Value::string(String::new()))
+        },
+    );
+    HostModule {
+        name: "PROBE".to_string(),
+        funcs: vec![HostRegistration::Stateful {
+            name: "SNAP".to_string(),
+            meta: FuncMeta {
+                name: "PROBE::SNAP".to_string(),
+                module: "PROBE".to_string(),
+                kind: FuncKind::HostCtx,
+                params: None,
+                returns: Some(TypeTag::String),
+                rpn: false,
+                summary: "test-only scope snapshot",
+                docs: "test-only",
+                examples: &[],
+            },
+            func: snap,
+        }],
+        types: vec![],
+        record_schemas: vec![],
+        states: Vec::new(),
+    }
+}
+
+fn scope_probe_table() -> oxdock_parser::ModuleTable {
+    let mut table = super::native::std_module_table();
+    table.modules.insert(
+        "PROBE".to_string(),
+        Some(oxdock_parser::ModuleFuncs {
+            func_names: std::collections::HashSet::from(["SNAP".to_string()]),
+        }),
+    );
+    table
+}
+
+/// Build an expected live set: the test-side constructor for
+/// `ScopeSet` assertions (equality pins membership exactly, so no
+/// absent scope can hide in the set).
+fn scope_set(scopes: &[super::type_binder::ScopeId]) -> super::type_binder::ScopeSet {
+    let mut set = super::type_binder::ScopeSet::new();
+    for scope in scopes {
+        set.insert(*scope);
+    }
+    set
+}
+
+/// First scope-enter opener in source order: bare blocks open at
+/// their first step, so scanning for `scope_enter > 0` in execution
+/// order yields openers outer-before-inner.
+fn block_openers(steps: &[Step]) -> Vec<(usize, usize)> {
+    steps
+        .iter()
+        .filter(|step| step.scope_enter > 0)
+        .map(|step| (step.line, step.col))
+        .collect()
+}
+
+#[test]
+fn active_scopes_mark_taken_guarded_blocks() {
+    // Marker-path parity, observed mid-run: taken `[env:...]` bare
+    // blocks mark their scopes while live. The probe inside the inner
+    // block snapshots `{root, outer, inner}`; the trailing top-level
+    // probe snapshots `{root}` after both blocks unwind, pinning
+    // exit-clearing too. The untaken block is absent from both
+    // snapshots (its body never runs, so no mark is ever pushed).
+    // Post-run state holds only the root, pinning full cleanup.
+    let snapshots: Arc<Mutex<Vec<HashMap<String, super::type_binder::ScopeSet>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let steps = crate::parse_script_with_modules(
+        indoc! {r#"
+            IMPORT [STD, PROBE]
+            ENV FLAG = "1"
+            ENV MISSING = ""
+            [env:FLAG] {
+                LET $x: INT = 1
+                [env:FLAG] {
+                    LET $taken: STRING = PROBE::SNAP()
+                }
+            }
+            [env:MISSING] {
+                LET $y: INT = 2
+            }
+            LET $done: STRING = PROBE::SNAP()
+        "#},
+        scope_probe_table(),
+    )
+    .expect("parse ok");
+    // Execution order: taken-outer, taken-inner, untaken.
+    let openers = block_openers(&steps);
+    assert_eq!(openers.len(), 3, "two taken openers plus one untaken");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.register_module(scope_probe_module(Arc::clone(&snapshots)));
+    super::validate_closure_for_run(&mut state, &steps).expect("validate ok");
+    let graph = state
+        .closure
+        .scopes
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry graph retained");
+    let root = graph.root;
+    let taken_outer = graph
+        .find_child_scope(root, openers[0].0, openers[0].1)
+        .expect("taken outer scope bound");
+    let taken_inner = graph
+        .find_child_scope(taken_outer, openers[1].0, openers[1].1)
+        .expect("taken inner scope bound");
+    let _untaken = graph
+        .find_child_scope(root, openers[2].0, openers[2].1)
+        .expect("untaken scope bound");
+    let mut proc = MockProcessManager::default();
+    execute_steps(
+        &mut state,
+        &mut proc,
+        &steps,
+        CommandStdin::Null,
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("probe run ok");
+    let snaps = snapshots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert_eq!(
+        snaps.len(),
+        2,
+        "inner and trailing probes fire; untaken body never runs"
+    );
+    let live = snaps[0]
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry set live mid-block");
+    assert_eq!(
+        live,
+        &scope_set(&[root, taken_outer, taken_inner]),
+        "taken blocks marked; untaken absent by construction"
+    );
+    let after = snaps[1]
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry set live at top level");
+    assert_eq!(
+        after,
+        &scope_set(&[root]),
+        "block scopes clear after unwind"
+    );
+    let post = state
+        .active_scopes
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry set retained");
+    assert_eq!(
+        post,
+        &scope_set(&[root]),
+        "only the unit root stays live after the run"
+    );
+}
+
+#[test]
+fn active_scopes_mark_call_arm_and_clear_on_return() {
+    // Call-path parity: invoking a script `FUNC` marks its bound
+    // `FuncBody` scope (resolved through the exact definition-site
+    // key, never the caller), the `IF` arm marks under it, and an
+    // early `RETURN` unwinds both. The mid-arm probe pins marking;
+    // post-run state pins clearing.
+    let snapshots: Arc<Mutex<Vec<HashMap<String, super::type_binder::ScopeSet>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let steps = crate::parse_script_with_modules(
+        indoc! {r#"
+            IMPORT [STD, PROBE]
+            FUNC F(): STRING {
+                IF true {
+                    LET $s: STRING = PROBE::SNAP()
+                    RETURN "ok"
+                }
+                RETURN "unreachable"
+            }
+            LET $r: STRING = F()
+        "#},
+        scope_probe_table(),
+    )
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.register_module(scope_probe_module(Arc::clone(&snapshots)));
+    super::validate_closure_for_run(&mut state, &steps).expect("validate ok");
+    let entry = super::import::ENTRY_UNIT;
+    let graph = state
+        .closure
+        .scopes
+        .get(entry)
+        .expect("entry graph retained");
+    let root = graph.root;
+    // Definition coordinates ride the recorded frame, exactly like
+    // the runtime call path reads them.
+    let raw = state
+        .modules
+        .get(entry)
+        .and_then(|record| record.top_funcs.get("F"))
+        .and_then(|defs| defs.first())
+        .expect("F frame recorded");
+    let func_scope = super::type_binder::func_scope_id(graph, "F", raw.line, raw.col)
+        .expect("F body scope bound");
+    // Arm opens at its first step (the binder's arm rule).
+    let arm_first = match &raw.body.first().map(|step| &step.kind) {
+        Some(StepKind::If { then_body, .. }) => then_body
+            .first()
+            .map(|step| (step.line, step.col))
+            .expect("arm nonempty"),
+        other => panic!("F body must open with IF, got {other:?}"),
+    };
+    let arm = graph
+        .find_child_scope(func_scope, arm_first.0, arm_first.1)
+        .expect("arm scope bound");
+    let mut proc = MockProcessManager::default();
+    execute_steps(
+        &mut state,
+        &mut proc,
+        &steps,
+        CommandStdin::Null,
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("call run ok");
+    let snaps = snapshots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert_eq!(snaps.len(), 1, "arm probe fires once");
+    let live = snaps[0].get(entry).expect("entry set live mid-call");
+    assert_eq!(
+        live,
+        &scope_set(&[root, func_scope, arm]),
+        "callee FuncBody and arm marked, not the caller's"
+    );
+    let post = state.active_scopes.get(entry).expect("entry set retained");
+    assert_eq!(
+        post,
+        &scope_set(&[root]),
+        "call and arm scopes clear on return; only the root stays"
+    );
+}
+
+#[test]
+fn active_scopes_leave_dark_subtree_unmarked() {
+    // Unmapped-parent parity, executed end to end: probes running
+    // inside an expression block (whose frame is bare by
+    // construction: the binder never walks `Expr::Block`) resolve
+    // nothing through the unmapped cursor, so no foreign scope is
+    // ever aliased. The second probe sits in a taken `IF` arm nested
+    // under that unmapped frame, exercising the miss one level
+    // deeper. Both snapshots hold only the seeded entry root, and so
+    // does post-run state. The guard-failed bare block never marks
+    // either (its body never runs).
+    let snapshots: Arc<Mutex<Vec<HashMap<String, super::type_binder::ScopeSet>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let steps = crate::parse_script_with_modules(
+        indoc! {r#"
+            IMPORT [STD, PROBE]
+            ENV MISSING = ""
+            [env:MISSING] {
+                LET $x: INT = 1
+            }
+            LET $v: STRING = {
+                LET $s: STRING = PROBE::SNAP()
+                IF true {
+                    LET $t: STRING = PROBE::SNAP()
+                }
+                RETURN $s
+            }
+            LET $done: STRING = PROBE::SNAP()
+        "#},
+        scope_probe_table(),
+    )
+    .expect("parse ok");
+    let openers = block_openers(&steps);
+    assert_eq!(openers.len(), 1, "only the skipped block opens a scope");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.register_module(scope_probe_module(Arc::clone(&snapshots)));
+    super::validate_closure_for_run(&mut state, &steps).expect("validate ok");
+    let entry = super::import::ENTRY_UNIT;
+    let entry_root = state
+        .closure
+        .scopes
+        .get(entry)
+        .expect("entry graph retained")
+        .root;
+    // The skipped block binds a scope the runtime must never mark.
+    state
+        .closure
+        .scopes
+        .get(entry)
+        .expect("entry graph retained")
+        .find_child_scope(entry_root, openers[0].0, openers[0].1)
+        .expect("skipped scope bound");
+    let mut proc = MockProcessManager::default();
+    execute_steps(
+        &mut state,
+        &mut proc,
+        &steps,
+        CommandStdin::Null,
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("skipped blocks run clean");
+    let snaps = snapshots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert_eq!(
+        snaps.len(),
+        3,
+        "expression-block, nested-arm, and trailing probes all fire"
+    );
+    for (idx, snap) in snaps.iter().enumerate() {
+        assert_eq!(
+            snap.get(entry).expect("entry set live"),
+            &scope_set(&[entry_root]),
+            "probe {idx} under unmapped frames marks nothing new"
+        );
+    }
+    assert_eq!(
+        state.active_scopes.get(entry).expect("entry set retained"),
+        &scope_set(&[entry_root]),
+        "no skipped or unmapped scope ever marked"
+    );
+}
+
+#[test]
+fn active_scopes_mark_live_block_with_guarded_first_step() {
+    // Block-guard parity: a live block whose first inner step carries
+    // its own failing guard still marks. The opener's combined guard
+    // (`All(GO, MISSING)`) fails, but the block's own guard (`GO`)
+    // passes, so marking follows the block guard, not the step guard.
+    // With step-guard marking the probe would see only the root.
+    let snapshots: Arc<Mutex<Vec<HashMap<String, super::type_binder::ScopeSet>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let steps = crate::parse_script_with_modules(
+        indoc! {r#"
+            IMPORT [STD, PROBE]
+            ENV GO = "1"
+            ENV MISSING = ""
+            [env:GO] {
+                [env:MISSING] LET $x: INT = 1
+                LET $s: STRING = PROBE::SNAP()
+            }
+            LET $done: STRING = PROBE::SNAP()
+        "#},
+        scope_probe_table(),
+    )
+    .expect("parse ok");
+    let openers = block_openers(&steps);
+    assert_eq!(openers.len(), 1, "one live block opener");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.register_module(scope_probe_module(Arc::clone(&snapshots)));
+    super::validate_closure_for_run(&mut state, &steps).expect("validate ok");
+    let entry = super::import::ENTRY_UNIT;
+    let graph = state
+        .closure
+        .scopes
+        .get(entry)
+        .expect("entry graph retained");
+    let root = graph.root;
+    let outer = graph
+        .find_child_scope(root, openers[0].0, openers[0].1)
+        .expect("live block scope bound");
+    let mut proc = MockProcessManager::default();
+    execute_steps(
+        &mut state,
+        &mut proc,
+        &steps,
+        CommandStdin::Null,
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("guarded-first-step run ok");
+    let snaps = snapshots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert_eq!(snaps.len(), 2, "block and trailing probes fire");
+    assert_eq!(
+        snaps[0].get(entry).expect("entry set live mid-block"),
+        &scope_set(&[root, outer]),
+        "live block marks despite its first step skipping"
+    );
+    assert_eq!(
+        snaps[1].get(entry).expect("entry set live at top level"),
+        &scope_set(&[root]),
+        "block scope clears after unwind"
+    );
+}
+
+#[test]
+fn active_scopes_keep_outer_call_marked_across_recursion() {
+    // Recursion parity: exiting an inner call never clears a scope
+    // bit an outer frame still references. The leaf probe (innermost
+    // frame) and the outer probe (after the inner call returns, still
+    // inside the outer `FuncBody`) both observe the callee scope;
+    // post-run state holds only the root.
+    let snapshots: Arc<Mutex<Vec<HashMap<String, super::type_binder::ScopeSet>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let steps = crate::parse_script_with_modules(
+        indoc! {r#"
+            IMPORT [STD, PROBE]
+            FUNC F($again: BOOL): STRING {
+                IF $again {
+                    LET $r: STRING = F(false)
+                    LET $s: STRING = PROBE::SNAP()
+                    RETURN $r
+                }
+                LET $t: STRING = PROBE::SNAP()
+                RETURN "leaf"
+            }
+            LET $out: STRING = F(true)
+        "#},
+        scope_probe_table(),
+    )
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    state.register_module(scope_probe_module(Arc::clone(&snapshots)));
+    super::validate_closure_for_run(&mut state, &steps).expect("validate ok");
+    let entry = super::import::ENTRY_UNIT;
+    let graph = state
+        .closure
+        .scopes
+        .get(entry)
+        .expect("entry graph retained");
+    let root = graph.root;
+    let raw = state
+        .modules
+        .get(entry)
+        .and_then(|record| record.top_funcs.get("F"))
+        .and_then(|defs| defs.first())
+        .expect("F frame recorded");
+    let func_scope = super::type_binder::func_scope_id(graph, "F", raw.line, raw.col)
+        .expect("F body scope bound");
+    let arm_first = match &raw.body.first().map(|step| &step.kind) {
+        Some(StepKind::If { then_body, .. }) => then_body
+            .first()
+            .map(|step| (step.line, step.col))
+            .expect("arm nonempty"),
+        other => panic!("F body must open with IF, got {other:?}"),
+    };
+    let arm = graph
+        .find_child_scope(func_scope, arm_first.0, arm_first.1)
+        .expect("arm scope bound");
+    let mut proc = MockProcessManager::default();
+    execute_steps(
+        &mut state,
+        &mut proc,
+        &steps,
+        CommandStdin::Null,
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("recursive run ok");
+    let snaps = snapshots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert_eq!(snaps.len(), 2, "leaf and outer probes fire in order");
+    assert_eq!(
+        snaps[0].get(entry).expect("entry set live at leaf"),
+        &scope_set(&[root, func_scope]),
+        "leaf call is isolated: the outer caller's arm does not leak in"
+    );
+    assert_eq!(
+        snaps[1].get(entry).expect("entry set live in outer frame"),
+        &scope_set(&[root, func_scope, arm]),
+        "outer frame keeps its FuncBody after the inner call unwinds"
+    );
+    assert_eq!(
+        state.active_scopes.get(entry).expect("entry set retained"),
+        &scope_set(&[root]),
+        "both call frames clear on full unwind; only the root stays"
+    );
+}
+
+#[test]
+fn active_scopes_track_cross_unit_markers() {
+    // Cross-unit parity: the init body marks the module root plus
+    // its bare block (the parked cursor resolves under the module
+    // graph, not the importer's frames), and a later call marks the
+    // callee `FuncBody` scope in the same set. Unit roots seed at
+    // closure install/init and never clear, so the module root stays
+    // live across the call and the entry root stays live throughout
+    // (entry runs no blocks). The mid-run probes pin marking;
+    // post-run state pins the permanent roots.
+    let snapshots: Arc<Mutex<Vec<HashMap<String, super::type_binder::ScopeSet>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            IMPORT [PROBE]
+            ENV GO = "1"
+            [env:GO] {
+                LET $t: STRING = PROBE::SNAP()
+                LET $a: INT = 1
+            }
+            FUNC F(): STRING {
+                LET $s: STRING = PROBE::SNAP()
+                RETURN "ok"
+            }
+            EXPORT [FUNC F]
+        "#},
+    );
+    let steps = crate::parse_script_with_modules(
+        indoc! {r#"
+            IMPORT [STD, PROBE]
+            IMPORT ["lib.oxfile" AS LIB]
+            LET $r: STRING = LIB::F()
+            LET $done: STRING = PROBE::SNAP()
+        "#},
+        scope_probe_table(),
+    )
+    .expect("parse ok");
+    let mut state = create_exec_state(fs);
+    state.register_module(scope_probe_module(Arc::clone(&snapshots)));
+    super::validate_closure_for_run(&mut state, &steps).expect("validate ok");
+    let entry = super::import::ENTRY_UNIT;
+    let lib_key = state
+        .modules
+        .keys()
+        .find(|k| k.as_str() != entry)
+        .expect("lib module loaded")
+        .clone();
+    let lib_graph = state
+        .closure
+        .scopes
+        .get(&lib_key)
+        .expect("lib graph retained");
+    let lib_root = lib_graph.root;
+    let raw = state
+        .modules
+        .get(&lib_key)
+        .and_then(|record| record.top_funcs.get("F"))
+        .and_then(|defs| defs.first())
+        .expect("F frame recorded");
+    let func_scope = super::type_binder::func_scope_id(lib_graph, "F", raw.line, raw.col)
+        .expect("F body scope bound");
+    // Init marker opens at the lib top-level opener step (same rule
+    // as entry top level); the init frame parks the importer cursor,
+    // so the marker resolves under the module root.
+    let init_opener = state
+        .modules
+        .get(&lib_key)
+        .map(|record| record.steps.clone())
+        .expect("lib steps loaded")
+        .iter()
+        .find(|step| step.scope_enter > 0)
+        .map(|step| (step.line, step.col))
+        .expect("init bare opener");
+    let init_scope = lib_graph
+        .find_child_scope(lib_root, init_opener.0, init_opener.1)
+        .expect("init marker bound");
+    let mut proc = MockProcessManager::default();
+    execute_steps(
+        &mut state,
+        &mut proc,
+        &steps,
+        CommandStdin::Null,
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("cross-unit probe run ok");
+    let snaps = snapshots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert_eq!(
+        snaps.len(),
+        3,
+        "init, callee, and entry probes fire in order"
+    );
+    // Init snapshot: parked cursor resolves the init marker under
+    // the module root.
+    let s_init = snaps[0].get(&lib_key).expect("lib set live during init");
+    assert_eq!(
+        s_init,
+        &scope_set(&[lib_root, init_scope]),
+        "module root plus init marker"
+    );
+    // Callee snapshot: init unwound (marker cleared, root stays),
+    // call frame marked; the caller root stays live throughout.
+    let s_call = snaps[1].get(&lib_key).expect("lib set live during call");
+    assert_eq!(
+        s_call,
+        &scope_set(&[lib_root, func_scope]),
+        "call frame marked under the permanent module root"
+    );
+    let entry_graph = state
+        .closure
+        .scopes
+        .get(entry)
+        .expect("entry graph retained");
+    let entry_root = entry_graph.root;
+    assert_eq!(
+        snaps[1].get(entry).expect("entry set live during call"),
+        &scope_set(&[entry_root]),
+        "caller root stays live while the callee marks"
+    );
+    // Entry snapshot after return: call frame cleared, roots stay.
+    assert_eq!(
+        snaps[2].get(entry).expect("entry set live at top level"),
+        &scope_set(&[entry_root]),
+        "straight-line entry keeps its seeded root"
+    );
+    let post_lib = state.active_scopes.get(&lib_key).expect("lib set retained");
+    assert_eq!(
+        post_lib,
+        &scope_set(&[lib_root]),
+        "init marker and call frame clear; module root stays"
+    );
+    assert_eq!(
+        state.active_scopes.get(entry).expect("entry set retained"),
+        &scope_set(&[entry_root]),
+        "entry root stays live after the run"
     );
 }
