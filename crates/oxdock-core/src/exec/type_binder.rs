@@ -202,6 +202,14 @@ pub struct BoundFuncSig {
     pub params: Vec<(String, TypeTag, bool)>,
     pub return_tag: TypeTag,
     pub scope: ScopeId,
+    /// True when the `FUNC` statement sits at unit top. The collector
+    /// visits unit-root leaves only (block, branch, loop-body, and
+    /// nested-`FUNC` definitions skip binding), so this is always true
+    /// today; the flag pins the invariant so a future collector that
+    /// descends into blocks cannot serve non-unit-top spellings
+    /// through the unit-top cache gate, which never checks the
+    /// non-unit-top imports those spellings can observe.
+    pub is_unit_top: bool,
     pub is_async: bool,
     pub line: usize,
     pub col: usize,
@@ -269,6 +277,9 @@ fn collect_sigs_top(
             params: resolved,
             return_tag,
             scope,
+            // The collector visits unit-root leaves only: every
+            // emitted signature is a unit-top declaration.
+            is_unit_top: true,
             is_async: *is_async,
             line: step.line,
             col: step.col,

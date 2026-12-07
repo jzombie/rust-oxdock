@@ -391,7 +391,11 @@ impl RetainedClosure {
 
     /// Unit-top function signature by exact AST coordinates.
     /// Same-name overloads and shadowed nested `L::T` functions
-    /// never alias; misses fall back to walk-time resolution.
+    /// never alias; misses fall back to walk-time resolution. The
+    /// `is_unit_top` flag must match too, so block, branch, loop,
+    /// and nested-`FUNC` definitions never hit the unit-top cache
+    /// gate even if a future collector binds them: their spellings
+    /// can observe non-unit-top imports the gate never checks.
     pub(super) fn func_sig(
         &self,
         unit: &str,
@@ -402,7 +406,7 @@ impl RetainedClosure {
         self.func_sigs
             .get(unit)?
             .iter()
-            .find(|s| s.name == name && s.line == line && s.col == col)
+            .find(|s| s.is_unit_top && s.name == name && s.line == line && s.col == col)
     }
 
     /// Presence of the return proof for a bound signature.

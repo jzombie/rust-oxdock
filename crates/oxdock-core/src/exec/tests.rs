@@ -18305,6 +18305,580 @@ fn for_loop_serves_bound_tags_without_spelling() {
 }
 
 #[test]
+fn define_func_serves_bound_sig_without_spelling() {
+    // Bound-only signature pin: `define_func` serves the retained
+    // bound signature when the spellings cannot resolve, proving the
+    // definition path reads `bound_func_sig_or_resolve_for_unit` (and
+    // the flow path threads real coordinates) instead of spelling
+    // alone. The harvest and file-full registration sites share the
+    // same helper by construction.
+    use super::import::ENTRY_UNIT;
+    use super::state::RetainedClosure;
+    use super::type_binder::{BoundFuncSig, FuncReturnProof, FuncSymId};
+    const LINE: usize = 41;
+    const COL: usize = 7;
+    const MISSING: &str = "BOUND_ONLY_MISSING_ALIAS";
+    let mut retained = RetainedClosure::default();
+    retained
+        .directives
+        .insert(ENTRY_UNIT.to_string(), Vec::new());
+    retained.func_sigs.insert(
+        ENTRY_UNIT.to_string(),
+        vec![BoundFuncSig {
+            sym: FuncSymId(0),
+            name: "f".to_string(),
+            params: vec![("x".to_string(), oxdock_parser::TypeTag::Int, false)],
+            return_tag: oxdock_parser::TypeTag::String,
+            scope: super::type_binder::ScopeId(0),
+            is_unit_top: true,
+            is_async: false,
+            line: LINE,
+            col: COL,
+        }],
+    );
+    retained.return_proofs.insert(
+        ENTRY_UNIT.to_string(),
+        vec![FuncReturnProof {
+            sym: FuncSymId(0),
+            effective_return: oxdock_parser::TypeTag::String,
+            has_return: true,
+            falls_through: false,
+        }],
+    );
+    let mut state = create_exec_state(MockFs::new());
+    state.closure = std::sync::Arc::new(retained);
+    let kind = StepKind::FuncDef {
+        name: "f".to_string(),
+        params: vec![oxdock_parser::SpelledParam {
+            name: "$x".to_string(),
+            type_spelling: MISSING.to_string(),
+            optional: false,
+        }],
+        return_type: MISSING.to_string(),
+        is_async: false,
+        body: Vec::new(),
+        docs: None,
+    };
+    // Mismatched coordinates miss the retained signature and fall
+    // back to the spellings, which fail closed on the unknown name.
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+        state: &mut state,
+        process: &mut proc,
+        cmd: &kind,
+        generation: 0,
+        idx: 0,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        tty: None,
+        line: LINE + 100,
+        col: COL + 100,
+    })
+    .expect_err("mismatched coordinates must fall back to spelling");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_FUNC_PARAM_TYPE);
+    // Exact coordinates serve the retained `INT` param and `STRING`
+    // return with no spelling resolution, defining `f`.
+    let mut proc = MockProcessManager::default();
+    let flow = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+        state: &mut state,
+        process: &mut proc,
+        cmd: &kind,
+        generation: 0,
+        idx: 1,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        tty: None,
+        line: LINE,
+        col: COL,
+    })
+    .expect("bound signature serves the definition without spelling");
+    assert!(matches!(flow, super::steps::Flow::Done));
+    let entry = state
+        .functions
+        .get(&oxdock_parser::qualify(
+            oxdock_parser::SCRIPT_MODULE_NAME,
+            "f",
+        ))
+        .expect("define binds f");
+    assert!(
+        entry
+            .meta
+            .returns
+            .as_ref()
+            .is_some_and(|tag| super::typing::tags_equal(tag, &oxdock_parser::TypeTag::String)),
+        "bound return tag is STRING"
+    );
+    let param = entry.meta.params.as_ref().and_then(|ps| ps.first());
+    assert!(
+        param.is_some_and(|p| p.name == "x"
+            && p.param_type
+                .as_ref()
+                .is_some_and(|tag| super::typing::tags_equal(tag, &oxdock_parser::TypeTag::Int))
+            && !p.optional),
+        "bound param tag is INT {param:?}"
+    );
+}
+
+#[test]
+fn import_funcs_serves_bound_sig_without_spelling() {
+    // Bound-precedence harvest pin: static validation runs before
+    // resolution, so unresolvable spellings never reach the
+    // signature site; with resolvable spellings the seeded bound
+    // signature takes precedence over re-resolution, proving the
+    // harvest path reads the shared bound-sig owner. The lib
+    // declares `INT`/`INT` while the seed binds `STRING`/`STRING`:
+    // exact coordinates register the bound tags, wrong coordinates
+    // back to the spelled tags. Unit key and definition coordinates
+    // come from the production loader (a probe run records
+    // `top_funcs`), never hardcoded.
+    use super::state::RetainedClosure;
+    use super::type_binder::{BoundFuncSig, FuncReturnProof, FuncSymId, ScopeId};
+    const LIB_SRC: &str = "FUNC F($x: INT): INT {\nRETURN $x\n}\nEXPORT F\n";
+    fn probe_lib(fs: MockFs) -> (MockFs, String, usize, usize) {
+        let mut probe = create_exec_state(fs.clone());
+        let kind = StepKind::ImportFuncs {
+            path: "lib.oxfile".to_string(),
+            alias: None,
+            func_names: vec!["F".to_string()],
+            type_names: Vec::new(),
+        };
+        let mut proc = MockProcessManager::default();
+        let flow =
+            super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+                state: &mut probe,
+                process: &mut proc,
+                cmd: &kind,
+                generation: 0,
+                idx: 0,
+                stdin: CommandStdin::Null,
+                expose_stdin: false,
+                out: None,
+                err: None,
+                out_pipe: None,
+                stdin_pipe: None,
+                tty: None,
+                line: 1,
+                col: 0,
+            })
+            .expect("probe harvest registers");
+        assert!(matches!(flow, super::steps::Flow::Done));
+        let (key, def_line, def_col) = probe
+            .modules
+            .iter()
+            .find_map(|(k, record)| {
+                record
+                    .top_funcs
+                    .get("F")
+                    .and_then(|defs| defs.first())
+                    .map(|raw| (k.clone(), raw.line, raw.col))
+            })
+            .expect("probe records top_funcs");
+        (fs, key, def_line, def_col)
+    }
+    fn seeded_state(
+        fs: MockFs,
+        key: &str,
+        sig_line: usize,
+        sig_col: usize,
+    ) -> ExecState<MockProcessManager> {
+        let mut retained = RetainedClosure::default();
+        retained.directives.insert(key.to_string(), Vec::new());
+        retained.func_sigs.insert(
+            key.to_string(),
+            vec![BoundFuncSig {
+                sym: FuncSymId(0),
+                name: "F".to_string(),
+                params: vec![("x".to_string(), oxdock_parser::TypeTag::String, false)],
+                return_tag: oxdock_parser::TypeTag::String,
+                scope: ScopeId(0),
+                is_unit_top: true,
+                is_async: false,
+                line: sig_line,
+                col: sig_col,
+            }],
+        );
+        retained.return_proofs.insert(
+            key.to_string(),
+            vec![FuncReturnProof {
+                sym: FuncSymId(0),
+                effective_return: oxdock_parser::TypeTag::String,
+                has_return: true,
+                falls_through: false,
+            }],
+        );
+        let mut state = create_exec_state(fs);
+        state.closure = std::sync::Arc::new(retained);
+        state
+    }
+    let run_import = |state: &mut ExecState<MockProcessManager>| {
+        let kind = StepKind::ImportFuncs {
+            path: "lib.oxfile".to_string(),
+            alias: None,
+            func_names: vec!["F".to_string()],
+            type_names: Vec::new(),
+        };
+        let mut proc = MockProcessManager::default();
+        super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+            state,
+            process: &mut proc,
+            cmd: &kind,
+            generation: 0,
+            idx: 0,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            line: 1,
+            col: 0,
+        })
+    };
+    // Seed the lib, probe the production loader for the unit key
+    // and definition coordinates, then drive the harvest against a
+    // signature at the wrong coordinates: the miss falls back to
+    // the spelled `INT` tags.
+    let fs = MockFs::new();
+    seed_lib(&fs, "lib.oxfile", LIB_SRC);
+    let (fs, key, def_line, def_col) = probe_lib(fs);
+    let mut state = seeded_state(fs.clone(), &key, def_line + 100, def_col + 100);
+    let flow = run_import(&mut state).expect("fallback resolves the spelled tags");
+    assert!(matches!(flow, super::steps::Flow::Done));
+    let entry = state
+        .functions
+        .get(&oxdock_parser::qualify(
+            oxdock_parser::SCRIPT_MODULE_NAME,
+            "F",
+        ))
+        .expect("harvest binds F");
+    assert!(
+        entry
+            .meta
+            .returns
+            .as_ref()
+            .is_some_and(|tag| super::typing::tags_equal(tag, &oxdock_parser::TypeTag::Int)),
+        "fallback return tag is INT"
+    );
+    // Same lib with the signature at the loader coordinates: the
+    // harvest registers the bound `STRING` tags, proving the bound
+    // hit takes precedence over re-resolution.
+    let mut state = seeded_state(fs, &key, def_line, def_col);
+    let flow = run_import(&mut state).expect("bound signature serves the harvest without spelling");
+    assert!(matches!(flow, super::steps::Flow::Done));
+    let entry = state
+        .functions
+        .get(&oxdock_parser::qualify(
+            oxdock_parser::SCRIPT_MODULE_NAME,
+            "F",
+        ))
+        .expect("harvest binds F");
+    assert!(
+        entry
+            .meta
+            .returns
+            .as_ref()
+            .is_some_and(|tag| super::typing::tags_equal(tag, &oxdock_parser::TypeTag::String)),
+        "harvested return tag is STRING"
+    );
+    let param = entry.meta.params.as_ref().and_then(|ps| ps.first());
+    assert!(
+        param.is_some_and(|p| p.name == "x"
+            && p.param_type
+                .as_ref()
+                .is_some_and(|tag| super::typing::tags_equal(
+                    tag,
+                    &oxdock_parser::TypeTag::String
+                ))
+            && !p.optional),
+        "harvested param tag is STRING {param:?}"
+    );
+}
+
+#[test]
+fn import_file_serves_bound_sig_without_spelling() {
+    // Bound-only full-import pin: `import_file` serves the retained
+    // bound signature for the defining unit when the lib spellings
+    // cannot resolve, proving the registration path reads
+    // `bound_func_sig_or_resolve_for_unit` instead of spelling
+    // alone. Same unresolvable-spelling lib as the harvest pin; the
+    // entry asserts the canonical file-owned registration.
+    use super::state::RetainedClosure;
+    use super::type_binder::{BoundFuncSig, FuncReturnProof, FuncSymId, ScopeId};
+    const LIB_SRC: &str = "FUNC F($x: MISSING): MISSING {\nRETURN $x\n}\nEXPORT F\n";
+    fn probe_lib(fs: MockFs) -> (MockFs, String, usize, usize) {
+        let mut probe = create_exec_state(fs.clone());
+        let kind = StepKind::ImportFile {
+            path: "lib.oxfile".to_string(),
+            alias: "LIB".to_string(),
+        };
+        let mut proc = MockProcessManager::default();
+        let err = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+            state: &mut probe,
+            process: &mut proc,
+            cmd: &kind,
+            generation: 0,
+            idx: 0,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            line: 1,
+            col: 0,
+        })
+        .expect_err("unseeded import must fall back to spelling");
+        assert_eq!(err.key(), diagnostics::KEY_DSL_FUNC_PARAM_TYPE);
+        let (key, def_line, def_col) = probe
+            .modules
+            .iter()
+            .find_map(|(k, record)| {
+                record
+                    .top_funcs
+                    .get("F")
+                    .and_then(|defs| defs.first())
+                    .map(|raw| (k.clone(), raw.line, raw.col))
+            })
+            .expect("probe records top_funcs");
+        (fs, key, def_line, def_col)
+    }
+    fn seeded_state(
+        fs: MockFs,
+        key: &str,
+        sig_line: usize,
+        sig_col: usize,
+    ) -> ExecState<MockProcessManager> {
+        let mut retained = RetainedClosure::default();
+        retained.directives.insert(key.to_string(), Vec::new());
+        retained.func_sigs.insert(
+            key.to_string(),
+            vec![BoundFuncSig {
+                sym: FuncSymId(0),
+                name: "F".to_string(),
+                params: vec![("x".to_string(), oxdock_parser::TypeTag::Int, false)],
+                return_tag: oxdock_parser::TypeTag::String,
+                scope: ScopeId(0),
+                is_unit_top: true,
+                is_async: false,
+                line: sig_line,
+                col: sig_col,
+            }],
+        );
+        retained.return_proofs.insert(
+            key.to_string(),
+            vec![FuncReturnProof {
+                sym: FuncSymId(0),
+                effective_return: oxdock_parser::TypeTag::String,
+                has_return: true,
+                falls_through: false,
+            }],
+        );
+        let mut state = create_exec_state(fs);
+        state.closure = std::sync::Arc::new(retained);
+        state
+    }
+    let run_import = |state: &mut ExecState<MockProcessManager>| {
+        let kind = StepKind::ImportFile {
+            path: "lib.oxfile".to_string(),
+            alias: "LIB".to_string(),
+        };
+        let mut proc = MockProcessManager::default();
+        super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+            state,
+            process: &mut proc,
+            cmd: &kind,
+            generation: 0,
+            idx: 0,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            line: 1,
+            col: 0,
+        })
+    };
+    // Wrong-coordinates signature: the miss falls back to the
+    // spellings, which fail closed on the unknown name.
+    let fs = MockFs::new();
+    seed_lib(&fs, "lib.oxfile", LIB_SRC);
+    let (fs, key, def_line, def_col) = probe_lib(fs);
+    let mut state = seeded_state(fs.clone(), &key, def_line + 100, def_col + 100);
+    let err = run_import(&mut state).expect_err("mismatched sig must fall back to spelling");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_FUNC_PARAM_TYPE);
+    // Loader coordinates: the full import registers the bound `INT`
+    // param and `STRING` return with no spelling resolution.
+    let mut state = seeded_state(fs, &key, def_line, def_col);
+    let flow = run_import(&mut state).expect("bound signature serves the import without spelling");
+    assert!(matches!(flow, super::steps::Flow::Done));
+    let entry = state
+        .functions
+        .get(&super::native::file_func_key(&key, "F"))
+        .expect("import binds canonical F");
+    assert!(
+        entry
+            .meta
+            .returns
+            .as_ref()
+            .is_some_and(|tag| super::typing::tags_equal(tag, &oxdock_parser::TypeTag::String)),
+        "imported return tag is STRING"
+    );
+    let param = entry.meta.params.as_ref().and_then(|ps| ps.first());
+    assert!(
+        param.is_some_and(|p| p.name == "x"
+            && p.param_type
+                .as_ref()
+                .is_some_and(|tag| super::typing::tags_equal(tag, &oxdock_parser::TypeTag::Int))
+            && !p.optional),
+        "imported param tag is INT {param:?}"
+    );
+}
+
+#[test]
+fn non_unit_top_func_sig_misses_gate() {
+    // The `is_unit_top` flag is load-bearing in `func_sig`: a
+    // signature stamped non-unit-top misses even at exact
+    // coordinates with the cache gate ready, while the same entry
+    // stamped unit-top hits. Pins the gate against deletion.
+    use super::import::ENTRY_UNIT;
+    use super::state::RetainedClosure;
+    use super::type_binder::{BoundFuncSig, FuncSymId};
+    let mut retained = RetainedClosure::default();
+    retained
+        .directives
+        .insert(ENTRY_UNIT.to_string(), Vec::new());
+    retained.func_sigs.insert(
+        ENTRY_UNIT.to_string(),
+        vec![BoundFuncSig {
+            sym: FuncSymId(0),
+            name: "f".to_string(),
+            params: Vec::new(),
+            return_tag: oxdock_parser::TypeTag::String,
+            scope: super::type_binder::ScopeId(0),
+            is_unit_top: false,
+            is_async: false,
+            line: 9,
+            col: 2,
+        }],
+    );
+    let mut state = create_exec_state(MockFs::new());
+    state.closure = std::sync::Arc::new(retained);
+    assert!(
+        state.closure.func_sig(ENTRY_UNIT, "f", 9, 2).is_none(),
+        "non-unit-top signature misses at exact coordinates"
+    );
+}
+
+#[test]
+fn nested_func_shadow_fails_closed_statically() {
+    // The binder emits signatures for unit-top `FUNC`s only
+    // (`collect_sigs_top` visits unit-root leaves; block, branch,
+    // loop-body, and nested-`FUNC` definitions skip binding), so a
+    // block-nested `FUNC` can never serve a stale compile-time
+    // signature at runtime: `define_func` always falls back to live
+    // runtime imports. The static layer owns this shape instead: the
+    // shadowing guarded import resolves the nested param to `INT`,
+    // and the `STRING` call fails closed at compile time before any
+    // step executes.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "str_lib.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "int_lib.oxfile",
+        indoc! {r#"
+            TYPE T = INT
+            EXPORT [TYPE T]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        IMPORT [TYPE T FROM "str_lib.oxfile"]
+        ENV B = ""
+        LET $go: BOOL = true
+        IF $go {
+            [env:B] IMPORT [TYPE T FROM "int_lib.oxfile"]
+            ENV B = "1"
+            [env:B] FUNC F($x: T): STRING { RETURN "ok" }
+            [env:B] LET $out: STRING = F("hello")
+        }
+    "#});
+    let mut state = create_exec_state(fs);
+    let err =
+        super::closure::compile_closure(&mut state, &steps).expect_err("shadowed call must fail");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_CHECK_EXACT_MISMATCH);
+}
+
+#[test]
+fn nested_func_skipped_import_falls_back_to_runtime() {
+    // Symmetric shape with an `INT` outer import and a skipped
+    // `STRING` shadow: static accepts (`T` shadows to `STRING`),
+    // the guarded import is skipped at runtime, and the block-nested
+    // `FUNC` definition falls back to the live runtime `T` (`INT`
+    // from the executed unit-top import) instead of a stale
+    // compile-time tag. The `"hello"` call then fails closed at
+    // runtime, proving `define_func` resolved the executed imports
+    // rather than stamping the skipped harvest.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "str_lib.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "int_lib.oxfile",
+        indoc! {r#"
+            TYPE T = INT
+            EXPORT [TYPE T]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        IMPORT [TYPE T FROM "int_lib.oxfile"]
+        ENV B = ""
+        LET $go: BOOL = true
+        IF $go {
+            [env:B] IMPORT [TYPE T FROM "str_lib.oxfile"]
+            ENV B = "1"
+            [env:B] FUNC F($x: T): STRING { RETURN "ok" }
+            [env:B] LET $out: STRING = F("hello")
+        }
+    "#});
+    let err = match run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("flipped nested harvest must fail closed"),
+        Err(err) => err,
+    };
+    assert_eq!(err.key(), diagnostics::KEY_DSL_COERCE_TYPE_MISMATCH);
+}
+
+#[test]
 fn aliased_harvest_subset_introspection_gates_unharvested() {
     // Type-only aliased harvest introspection serves the harvested
     // subset only: `A::T1` resolves, `A::T2` stays absent even though

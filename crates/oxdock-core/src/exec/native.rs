@@ -1303,6 +1303,54 @@ pub fn resolve_script_params_for_unit<P: ProcessManager>(
     )
 }
 
+/// Bound unit-top `FUNC` signature or spelling fallback: exact
+/// `(line, col)` coordinates select the bound signature through the
+/// unit-top cache gate (plus the return-proof check); misses fall
+/// back to the `for_unit` spelling triple and fail closed there.
+/// Single owner for every defining-unit signature
+/// (`define_func`, func-harvest registration, file-full registration)
+/// so the paths can never disagree. `build_script_entry` keeps its
+/// active-unit fallback: at call time the active unit is the caller,
+/// not the defining file, so its namespace differs by construction.
+pub struct FuncSigResolve<'a> {
+    pub unit: &'a str,
+    pub name: &'a str,
+    pub params: &'a [oxdock_parser::SpelledParam],
+    pub return_spelling: &'a str,
+    pub line: usize,
+    pub col: usize,
+}
+
+/// One resolved `FUNC` signature: bound or spelling-resolved params
+/// plus the return tag. Named fields so call sites never restate the
+/// pair positions.
+pub struct ResolvedFuncSig {
+    pub params: Vec<(String, TypeTag, bool)>,
+    pub return_tag: TypeTag,
+}
+
+pub fn bound_func_sig_or_resolve_for_unit<P: ProcessManager>(
+    state: &ExecState<P>,
+    input: &FuncSigResolve<'_>,
+) -> DiagnosticResult<ResolvedFuncSig> {
+    if let Some(sig) = state.closure.verified_func_sig(
+        input.unit,
+        &state.executed_import_sites,
+        input.name,
+        input.line,
+        input.col,
+    ) {
+        return Ok(ResolvedFuncSig {
+            params: sig.params.clone(),
+            return_tag: sig.return_tag.clone(),
+        });
+    }
+    let params = resolve_script_params_for_unit(state, input.unit, input.name, input.params)?;
+    let return_tag = state.resolve_tag_for_unit(input.unit, input.return_spelling)?;
+    state.check_return_tag(&format!("function `{}` returns", input.name), &return_tag)?;
+    Ok(ResolvedFuncSig { params, return_tag })
+}
+
 /// Validate already-resolved script param tags: the zero-value gate
 /// for registry insertion paths that never see spellings.
 pub fn check_script_param_tags(

@@ -2697,23 +2697,20 @@ pub(crate) fn define_func<P: ProcessManager>(
     // `(line, col)` coordinates select the bound signature; the
     // unit-top cache gate enforces unconditional executed imports.
     let owner_unit = super::import::unit_key(cx.state.current_module().as_deref()).to_string();
-    let (resolved, return_tag) = match cx.state.closure.verified_func_sig(
-        &owner_unit,
-        &cx.state.executed_import_sites,
-        name,
-        line,
-        col,
-    ) {
-        Some(sig) => (sig.params.clone(), sig.return_tag.clone()),
-        _ => {
-            let resolved =
-                super::resolve_script_params_for_unit(cx.state, &owner_unit, name, params)?;
-            let return_tag = cx.state.resolve_tag_for_unit(&owner_unit, return_type)?;
-            cx.state
-                .check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
-            (resolved, return_tag)
-        }
-    };
+    let super::native::ResolvedFuncSig {
+        params: resolved,
+        return_tag,
+    } = super::native::bound_func_sig_or_resolve_for_unit(
+        cx.state,
+        &super::native::FuncSigResolve {
+            unit: &owner_unit,
+            name,
+            params,
+            return_spelling: return_type,
+            line,
+            col,
+        },
+    )?;
     // Runtime counterpart of the parse-time scope validation; the single
     // registry owns the reserved, duplicate, and shadowing rules. The
     // owner is the innermost module on the stack (lexically enclosing

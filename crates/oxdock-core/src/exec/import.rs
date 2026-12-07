@@ -220,6 +220,11 @@ struct HarvestedFuncView<'a> {
     return_spelling: &'a str,
     is_async: bool,
     body: Arc<[Step]>,
+    /// Definition-site coordinates: select the bound signature
+    /// through the unit-top cache gate, like every other `FUNC`
+    /// definition path.
+    line: usize,
+    col: usize,
 }
 
 /// Execute `IMPORT [[F, G FROM "<path>" (AS <ALIAS>)?]]`: load the
@@ -392,6 +397,8 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                     return_spelling: raw.return_spelling.as_str(),
                     is_async: raw.is_async,
                     body: Arc::clone(&raw.body),
+                    line: raw.line,
+                    col: raw.col,
                 })
                 .or_else(|| {
                     steps.iter().find_map(|step| match &step.kind {
@@ -407,6 +414,8 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                             return_spelling: return_type.as_str(),
                             is_async: *is_async,
                             body: Arc::from(body.as_slice()),
+                            line: step.line,
+                            col: step.col,
                         }),
                         _ => None,
                     })
@@ -416,11 +425,20 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                 // This preserves loud failure without restating it.
                 return Err(import_diag::import_unknown_function(path, name));
             };
-            let resolved_params =
-                super::native::resolve_script_params_for_unit(cx.state, &key, name, def.params)?;
-            let return_tag = cx.state.resolve_tag_for_unit(&key, def.return_spelling)?;
-            cx.state
-                .check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
+            let super::native::ResolvedFuncSig {
+                params: resolved_params,
+                return_tag,
+            } = super::native::bound_func_sig_or_resolve_for_unit(
+                cx.state,
+                &super::native::FuncSigResolve {
+                    unit: &key,
+                    name,
+                    params: def.params,
+                    return_spelling: def.return_spelling,
+                    line: def.line,
+                    col: def.col,
+                },
+            )?;
             // Owner-tagged with the module: calls resolve names against
             // the shared store. Re-imports skip already-registered
             // names, so shared views stay idempotent. The guard reads
@@ -1168,12 +1186,20 @@ pub(crate) fn import_file<P: ProcessManager>(
             {
                 let canonical = super::native::file_func_key(&key, name);
                 if cx.state.functions.get(&canonical).is_none() {
-                    let resolved_params = super::native::resolve_script_params_for_unit(
-                        cx.state, &key, name, params,
+                    let super::native::ResolvedFuncSig {
+                        params: resolved_params,
+                        return_tag,
+                    } = super::native::bound_func_sig_or_resolve_for_unit(
+                        cx.state,
+                        &super::native::FuncSigResolve {
+                            unit: &key,
+                            name,
+                            params,
+                            return_spelling: return_type,
+                            line: step.line,
+                            col: step.col,
+                        },
                     )?;
-                    let return_tag = cx.state.resolve_tag_for_unit(&key, return_type)?;
-                    cx.state
-                        .check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
                     // Share the defining file's `top_funcs` body for this
                     // exact definition site (allocated once at load),
                     // instead of cloning the step vector per import.

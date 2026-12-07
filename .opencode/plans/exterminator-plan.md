@@ -504,6 +504,57 @@ union narrowing and missing-return detection across untaken arms.
    only shape that reaches runtime. Full workspace suite re-verified
    green after the amend (EXIT=0, zero failures, 2953 passed;
    oxdock-core lib 644 ok).
+   Slice 16 landed (uncommitted): func-signature bound-or-resolve owner.
+   New `FuncSigResolve` input plus `ResolvedFuncSig` output structs in
+   `native.rs` own the `verified_func_sig`-then-`for_unit`-triple rule
+   once (`resolve_script_params_for_unit` plus `resolve_tag_for_unit`
+   plus `check_return_tag`); `define_func`, func-harvest registration
+   (`import_funcs`), and file-full registration (`import_file`) all
+   route through it. `HarvestedFuncView` gains `line`/`col` so harvest
+   registration selects the exact definition-site signature (top_funcs
+   `raw` coords, steps-scan `step` coords). `build_script_entry` keeps
+   its active-unit fallback deliberately: at call time the active unit
+   is the caller, not the defining file, so its namespace differs by
+   construction. Pin: `define_func_serves_bound_sig_without_spelling`
+   (hand-seeded retained sig plus proof plus unresolvable spellings
+   through the flow path; exact coordinates define with the bound
+   `INT` param and `STRING` return, mismatched fail with
+   `KEY_DSL_FUNC_PARAM_TYPE`; verified to fail with the arm reverted
+   to the spelling triple).
+   Slice 16 amended (uncommitted): review AMEND adjudicated.
+   SEV-1 does not fire: `collect_sigs_top` visits unit-root leaves
+   only (block, branch, loop-body, and nested-`FUNC` definitions skip
+   binding by construction), so no stale bound signature for a
+   skipped non-unit-top import can ever reach `verified_func_sig`;
+   proven by `nested_func_shadow_fails_closed_statically` (the
+   review's exact scenario fails at compile with
+   `KEY_DSL_CHECK_EXACT_MISMATCH`: the static layer owns the shape,
+   runtime divergence is impossible). Defense in depth landed
+   anyway: `BoundFuncSig.is_unit_top` (always true at the only
+   emission site) plus an `is_unit_top` gate in `func_sig`, so a
+   future collector that descends into blocks cannot serve
+   non-unit-top spellings through the unit-top cache gate. Pins:
+   `non_unit_top_func_sig_misses_gate` (non-unit-top seed misses at
+   exact coordinates with the gate ready; verified to hit with the
+   flag check lifted); `nested_func_skipped_import_falls_back_to_runtime`
+   (symmetric INT-outer/str-shadow program compiles, then fails at
+   runtime with `KEY_DSL_COERCE_TYPE_MISMATCH`, proving block `FUNC`
+   definitions resolve the live runtime imports); `define` pin now
+   also asserts the bound `INT` param metadata.
+   SEV-2 closed: `import_funcs` and `import_file` pins landed.
+   `import_funcs` statically validates the harvest before resolving,
+   so its pin uses resolvable `INT`/`INT` spellings with a divergent
+   `STRING`/`STRING` seed: exact coordinates register the bound tags
+   (precedence), wrong coordinates fall back to the spelled tags;
+   unit key and definition coordinates come from the production
+   loader (a probe run records `top_funcs`), never hardcoded.
+   `import_file` pin keeps unresolvable spellings (file init defines
+   through the bound path first) and asserts the canonical
+   file-owned registration. Neuters verified: either `import.rs`
+   site reverted to its spelling triple fails its pin; flag check
+   lifted turns the gate pin green. Full workspace suite re-verified
+   green after the amend (EXIT=0, zero failures, 2959 passed;
+   oxdock-core lib 650 ok).
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 
