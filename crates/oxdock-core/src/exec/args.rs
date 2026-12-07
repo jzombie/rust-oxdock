@@ -388,15 +388,18 @@ pub(crate) fn resolve_static_template<P: ProcessManager>(
         return expand_string(input.text, input.env, input.state);
     }
     let state = input.state;
-    let unit = super::import::active_unit_key(state);
-    if !state.closure.templates.contains_key(&unit) {
+    let scope = super::type_binder::ScopeViewId {
+        unit: super::import::active_unit_key(state),
+        site,
+    };
+    if !state.closure.templates.contains_key(&scope.unit) {
         return expand_string(input.text, input.env, state);
     }
-    let Some(bound) = state.bound_template(&unit, site, input.text) else {
+    let Some(bound) = state.bound_template(&scope, input.text) else {
         // Compiled unit with no entry for this site plus text: the
         // bind walk never saw this template, so the run bypassed
         // template binding. Fail closed, never silently re-lower.
-        return Err(args_diag::eval_template_unbound_site(&unit, site));
+        return Err(args_diag::eval_template_unbound_site(&scope));
     };
     expand_bound_template(ExpandBoundTemplate {
         template: bound,
@@ -1847,17 +1850,17 @@ pub(crate) struct ExpandBoundTemplate<'a, P: ProcessManager> {
 }
 
 /// Single expanding reader for pre-lowered inline templates: iterates
-/// `BoundTemplate` parts snapshot-pure (no source re-scan). Literal
-/// parts arrive already unescaped from `lower_inline_template`;
-/// environment reads arrive pre-split with their trimmed key, so the
-/// reader never re-classifies `env:` shapes; remaining expression
-/// bodies classify exactly like the legacy string loop, so
-/// diagnostics and keys are byte-identical by construction.
+/// `BoundTemplate` parts snapshot-pure (no source re-scan, no
+/// re-classification). Literal parts arrive already unescaped from
+/// `lower_inline_template`; environment reads arrive pre-split with
+/// their trimmed key; expression bodies arrive pre-bound through
+/// `lower_placeholder`, so the reader matches `BoundExpr` directly.
+/// Diagnostics and keys are byte-identical to the legacy string loop
+/// by construction.
 pub(crate) fn expand_bound_template<P: ProcessManager>(
     input: ExpandBoundTemplate<'_, P>,
 ) -> DiagnosticResult<String> {
-    use super::type_binder::BoundTemplatePart;
-    use oxdock_parser::template::{PlaceholderKey, classify_placeholder_key};
+    use super::type_binder::{BoundExpr, BoundTemplatePart};
     let template = input.template;
     let env = input.env;
     let state = input.state;
@@ -1908,67 +1911,50 @@ pub(crate) fn expand_bound_template<P: ProcessManager>(
                     output.push_str(v);
                 }
             }
-            BoundTemplatePart::Expr { key } => match classify_placeholder_key(key) {
-                PlaceholderKey::Empty => {
+            BoundTemplatePart::Expr { expr } => match expr {
+                BoundExpr::Empty => {
                     return Err(args_diag::eval_template_empty_placeholder());
                 }
-                PlaceholderKey::DollarQualified { alias, name, keys } => {
+                BoundExpr::DollarQualified { alias, name, keys } => {
                     let base = super::import::resolve_const_ref(state, alias, name)?;
-                    let value = descend_value(base, &keys)?;
+                    let value = descend_value(base, keys)?;
                     output.push_str(&format_value_for_string(&value)?);
                 }
-                PlaceholderKey::Dollar(rest) => {
+                BoundExpr::Dollar { base, keys } => {
                     // {{ $var }} or {{ $var.path.0 }} : same hard
                     // resolution as expression-position key paths, so
                     // templates and code agree on every error. Bare
                     // $var never reads the environment; use {{ env:KEY }}.
-                    // Malformed `$ALIAS::NAME` shapes never land here
-                    // (see `PlaceholderKey::Invalid`): `parse_var_path`
-                    // below only ever sees bare `$` paths.
-                    let Some(parts) = oxdock_parser::template::parse_var_path(rest) else {
-                        return Err(args_diag::eval_template_invalid_key(rest));
-                    };
-                    let (base, segs) = parts.split_first().expect("split always yields one");
+                    // Base plus tail split once at bind time, so the
+                    // reader loads directly with no fallback.
                     let base_value = load_var_binding(state, base)?;
-                    let value = descend_value(base_value, segs)?;
+                    let value = descend_value(base_value, keys)?;
                     output.push_str(&format_value_for_string(&value)?);
                 }
-                PlaceholderKey::Invalid(rest) => {
+                BoundExpr::Invalid { rest } => {
                     return Err(args_diag::eval_template_invalid_key(rest));
                 }
-                // `env:` and `script_env:` shapes never reach `Expr`:
-                // lowering routes them to `BoundTemplatePart::Env`
-                // once, so the reader never re-classifies them here.
-                // Reaching this arm means a hand-built template
-                // bypassed lowering: fail closed, never silently read.
-                PlaceholderKey::Env(_) | PlaceholderKey::ScriptEnv(_) => {
-                    return Err(args_diag::eval_closure_missing(
-                        "template env misrouted to Expr",
-                    ));
+                // Bare-sigil spellings never resolve (use the `$`
+                // form): one wording owner for every shape.
+                BoundExpr::BareSigil { key } => {
+                    return Err(args_diag::eval_template_bare_sigil(key));
                 }
-                // `{{ $NAME }}` reads either binding family; bare
-                // shapes never resolve (use the `$` form).
-                PlaceholderKey::ConstRef { .. }
-                | PlaceholderKey::KeyPath { .. }
-                | PlaceholderKey::Var(_) => {
-                    return Err(args_diag::eval_template_bare_sigil(key.trim()));
-                }
-                PlaceholderKey::Bare(key) => {
+                BoundExpr::Bare { key } => {
                     return Err(missing_key(key));
                 }
-                PlaceholderKey::Call(call) => {
-                    let Some(module) = call.module else {
-                        // Bare heads fall through to the missing-key
-                        // error, sharing its single diagnostic.
-                        return Err(missing_key(key));
-                    };
+                BoundExpr::Call {
+                    module,
+                    name,
+                    args: arg_srcs,
+                } => {
                     // `{{ MODULE::FUNC(args) }}` through the shared
                     // pure table: the same registry EXPAND
                     // templates resolve, so ordinary strings and
-                    // file templates agree. Shape detection is the
-                    // shared template grammar (also behind
-                    // parse-time qualification), so the two can
-                    // never disagree on what counts as one call.
+                    // file templates agree. Shape detection ran once
+                    // at bind time through the shared template
+                    // grammar (also behind parse-time
+                    // qualification), so the two can never disagree
+                    // on what counts as one call.
                     // Dispatch and the unknown-name error live in
                     // [`super::native::placeholder_resolver`]; known
                     // script, stateful, and aliased callees get the
@@ -1977,19 +1963,18 @@ pub(crate) fn expand_bound_template<P: ProcessManager>(
                     // skip static validation, so runtime names them).
                     let resolve = super::native::placeholder_resolver(state.pure_function_table());
                     let vars = state.all_vars();
-                    let args_src = oxdock_parser::template::split_placeholder_args(call.args_raw);
-                    let mut args = Vec::with_capacity(args_src.len());
-                    for src in args_src {
-                        args.push(resolve_template_call_arg(state, &src, &vars, 0)?);
+                    let mut args = Vec::with_capacity(arg_srcs.len());
+                    for src in arg_srcs {
+                        args.push(resolve_template_call_arg(state, src, &vars, 0)?);
                     }
-                    let result = match resolve(module, call.name, args) {
+                    let result = match resolve(module, name, args) {
                         Ok(value) => value,
                         Err(err) => {
                             // Lazy miss classification on resolver failure.
                             if let Some(text) = state.functions.describe_unit_placeholder_miss(
                                 &super::import::active_unit_alias_targets(state),
                                 module,
-                                call.name,
+                                name,
                             ) {
                                 return Err(args_diag::eval_template_placeholder_miss(&text));
                             }

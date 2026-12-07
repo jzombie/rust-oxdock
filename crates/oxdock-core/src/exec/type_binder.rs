@@ -36,35 +36,178 @@ impl DefSite {
 }
 
 /// One pre-segmented inline template: literal spans already
-/// unescaped, placeholders preserved verbatim for the single
-/// expanding reader. The binder owns segmentation plus the DSL
-/// `push_unescaped_template_text` flavor once, so the runtime never
-/// re-scans the source string; `expand_bound_template` iterates
-/// these parts snapshot-pure.
+/// unescaped, environment reads pre-split, expression bodies
+/// pre-classified into owned `BoundExpr` once. The binder owns
+/// segmentation plus the DSL `push_unescaped_template_text` flavor
+/// once, so the runtime never re-scans the source string;
+/// `expand_bound_template` iterates these parts snapshot-pure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundTemplate {
     pub parts: Vec<BoundTemplatePart>,
 }
 
 /// One inline template span: final literal text, one pre-split
-/// environment read, or one live expression body awaiting
-/// classification. Named fields (never a bare tuple) so literal,
-/// environment, and expression sites cannot transpose.
+/// environment read, or one pre-bound expression. Named fields
+/// (never a bare tuple) so literal, environment, and expression
+/// sites cannot transpose.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoundTemplatePart {
     Lit { text: String },
     Env { key: String, script_only: bool },
-    Expr { key: String },
+    Expr { expr: BoundExpr },
+}
+
+/// One pre-bound inline expression: the owned classification of a
+/// single `{{ ... }}` key, bound once by `lower_placeholder`
+/// through the shared parser `classify_placeholder_key` owner.
+/// Only live expression shapes live here: `env:` / `script_env:`
+/// map to `BoundTemplatePart::Env` at the same single match, so an
+/// environment read inside `Expr` is unrepresentable by
+/// construction. `$` paths split into base plus tail at bind time;
+/// call args arrive pre-split via the shared
+/// `split_placeholder_args` owner; bare-sigil spellings keep their
+/// trimmed source for the single wording owner. The expanding
+/// reader matches this enum directly and never re-classifies, so
+/// bind-time and run-time shapes agree by construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundExpr {
+    Empty,
+    Dollar {
+        base: String,
+        keys: Vec<String>,
+    },
+    DollarQualified {
+        alias: String,
+        name: String,
+        keys: Vec<String>,
+    },
+    Invalid {
+        rest: String,
+    },
+    /// Bare-sigil spellings (`NAME`, `a.b`, `LIB::X`): never
+    /// resolve, kept as the trimmed source for the single
+    /// `eval_template_bare_sigil` wording owner.
+    BareSigil {
+        key: String,
+    },
+    /// Anything else verbatim: the missing-key diagnostic.
+    /// Module-less `FUNC(...)` heads land here directly (no arg
+    /// split, no dead fields), sharing the single diagnostic.
+    Bare {
+        key: String,
+    },
+    Call {
+        module: String,
+        name: String,
+        args: Vec<String>,
+    },
+}
+
+/// Call-site scope view for one static template read: the
+/// executing unit plus the dispatch site. Bundled (never a bare
+/// pair) so unit and site cannot transpose at the retention
+/// boundary. The pair already addresses scope: same site plus same
+/// text means the same static scope within the unit, so a future
+/// slot-binding slice resolves through this view with no new
+/// identity fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeViewId {
+    pub unit: String,
+    pub site: DefSite,
+}
+
+/// Single placeholder owner: classifies one `{{ ... }}` key once
+/// through the shared parser owner and maps `Env` / `ScriptEnv`
+/// directly to `BoundTemplatePart::Env` (trimmed key plus the
+/// script-only flag) and every remaining shape to
+/// `BoundTemplatePart::Expr` with its owned `BoundExpr`. Module-less
+/// `FUNC(...)` heads land as `Bare` without an arg split (they
+/// share the missing-key diagnostic); malformed `$` paths land as
+/// `Invalid`, never as `Dollar`. Lowering is infallible and
+/// behavior-neutral by construction.
+pub(crate) fn lower_placeholder(key: &str) -> BoundTemplatePart {
+    use oxdock_parser::template::{PlaceholderKey, classify_placeholder_key};
+    match classify_placeholder_key(key) {
+        PlaceholderKey::Env(rest) => BoundTemplatePart::Env {
+            key: rest.trim().to_string(),
+            script_only: false,
+        },
+        PlaceholderKey::ScriptEnv(rest) => BoundTemplatePart::Env {
+            key: rest.trim().to_string(),
+            script_only: true,
+        },
+        PlaceholderKey::Empty => BoundTemplatePart::Expr {
+            expr: BoundExpr::Empty,
+        },
+        PlaceholderKey::Dollar(rest) => match oxdock_parser::template::parse_var_path(rest) {
+            Some(path) => {
+                let mut segments = path.into_iter();
+                match segments.next() {
+                    Some(base) => BoundTemplatePart::Expr {
+                        expr: BoundExpr::Dollar {
+                            base,
+                            keys: segments.collect(),
+                        },
+                    },
+                    None => BoundTemplatePart::Expr {
+                        expr: BoundExpr::Invalid {
+                            rest: rest.to_string(),
+                        },
+                    },
+                }
+            }
+            None => BoundTemplatePart::Expr {
+                expr: BoundExpr::Invalid {
+                    rest: rest.to_string(),
+                },
+            },
+        },
+        PlaceholderKey::DollarQualified { alias, name, keys } => BoundTemplatePart::Expr {
+            expr: BoundExpr::DollarQualified {
+                alias: alias.to_string(),
+                name: name.to_string(),
+                keys,
+            },
+        },
+        PlaceholderKey::Invalid(rest) => BoundTemplatePart::Expr {
+            expr: BoundExpr::Invalid {
+                rest: rest.to_string(),
+            },
+        },
+        PlaceholderKey::ConstRef { .. }
+        | PlaceholderKey::KeyPath { .. }
+        | PlaceholderKey::Var(_) => BoundTemplatePart::Expr {
+            expr: BoundExpr::BareSigil {
+                key: key.trim().to_string(),
+            },
+        },
+        PlaceholderKey::Bare(bare) => BoundTemplatePart::Expr {
+            expr: BoundExpr::Bare {
+                key: bare.to_string(),
+            },
+        },
+        PlaceholderKey::Call(call) => match call.module {
+            Some(module) => BoundTemplatePart::Expr {
+                expr: BoundExpr::Call {
+                    module: module.to_string(),
+                    name: call.name.to_string(),
+                    args: oxdock_parser::template::split_placeholder_args(call.args_raw),
+                },
+            },
+            None => BoundTemplatePart::Expr {
+                expr: BoundExpr::Bare {
+                    key: key.to_string(),
+                },
+            },
+        },
+    }
 }
 
 /// Single lowering owner for inline templates: splits via the shared
 /// parser `TemplateSegments` scanner and unescapes literal spans via
-/// the parser `push_unescaped_template_text` flavor. `env:` and
-/// `script_env:` shapes classify once here through the shared
-/// `classify_placeholder_key` owner and keep their trimmed key plus
-/// the script-only flag; every remaining shape keeps its trimmed key
-/// as `Expr` for the expanding reader. Lowering is infallible and
-/// behavior-neutral by construction.
+/// the parser `push_unescaped_template_text` flavor; every
+/// placeholder routes through the single `lower_placeholder` owner
+/// (one `classify_placeholder_key` call per key, no second scan).
 pub(crate) fn lower_inline_template(text: &str) -> BoundTemplate {
     use oxdock_parser::template::{TemplateSegment, TemplateSegments};
     let mut parts = Vec::new();
@@ -76,25 +219,7 @@ pub(crate) fn lower_inline_template(text: &str) -> BoundTemplate {
                 parts.push(BoundTemplatePart::Lit { text: unescaped });
             }
             TemplateSegment::Placeholder { key, .. } => {
-                match oxdock_parser::template::classify_placeholder_key(key) {
-                    oxdock_parser::template::PlaceholderKey::Env(rest) => {
-                        parts.push(BoundTemplatePart::Env {
-                            key: rest.trim().to_string(),
-                            script_only: false,
-                        });
-                    }
-                    oxdock_parser::template::PlaceholderKey::ScriptEnv(rest) => {
-                        parts.push(BoundTemplatePart::Env {
-                            key: rest.trim().to_string(),
-                            script_only: true,
-                        });
-                    }
-                    _ => {
-                        parts.push(BoundTemplatePart::Expr {
-                            key: key.to_string(),
-                        });
-                    }
-                }
+                parts.push(lower_placeholder(key));
             }
         }
     }
@@ -5086,7 +5211,8 @@ mod tests {
         // plus DSL `push_unescaped_template_text` flavor once. Literals
         // arrive unescaped, `env:` shapes pre-split with their trimmed
         // key plus the script-only flag, escaped openers and unclosed
-        // spans stay text, and every remaining shape stays `Expr`.
+        // spans stay text, and every remaining shape binds once into
+        // an owned `BoundExpr` (`$x` to `Dollar`, `{{ }}` to `Empty`).
         let bound = super::lower_inline_template(
             "a\\n{{ env:GREETING }}b{{ script_env: ONLY }}c{{ $x }}d{{ }}e\\{{f{{ unclosed",
         );
@@ -5126,7 +5252,10 @@ mod tests {
         assert_eq!(
             bound.parts[5],
             super::BoundTemplatePart::Expr {
-                key: "$x".to_string(),
+                expr: super::BoundExpr::Dollar {
+                    base: "x".to_string(),
+                    keys: Vec::new(),
+                },
             }
         );
         assert_eq!(
@@ -5138,13 +5267,111 @@ mod tests {
         assert_eq!(
             bound.parts[7],
             super::BoundTemplatePart::Expr {
-                key: "".to_string(),
+                expr: super::BoundExpr::Empty,
             }
         );
         assert_eq!(
             bound.parts[8],
             super::BoundTemplatePart::Lit {
                 text: "e{{f{{ unclosed".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn lower_placeholder_covers_every_shape() {
+        // Single-owner pin for `lower_placeholder`: one
+        // `classify_placeholder_key` call maps every shape to its
+        // `BoundTemplatePart` directly. `Env` / `ScriptEnv` land as
+        // `Env` (never as `Expr`, so misrouting is unrepresentable);
+        // module-less call heads land as `Bare` with no arg split;
+        // bare-sigil spellings share one `BareSigil` variant.
+        assert_eq!(
+            super::lower_placeholder("env: GREETING"),
+            super::BoundTemplatePart::Env {
+                key: "GREETING".to_string(),
+                script_only: false,
+            }
+        );
+        assert_eq!(
+            super::lower_placeholder("script_env: ONLY"),
+            super::BoundTemplatePart::Env {
+                key: "ONLY".to_string(),
+                script_only: true,
+            }
+        );
+        assert_eq!(
+            super::lower_placeholder("$x.y"),
+            super::BoundTemplatePart::Expr {
+                expr: super::BoundExpr::Dollar {
+                    base: "x".to_string(),
+                    keys: vec!["y".to_string()],
+                },
+            }
+        );
+        assert_eq!(
+            super::lower_placeholder("$LIB::NAME.k"),
+            super::BoundTemplatePart::Expr {
+                expr: super::BoundExpr::DollarQualified {
+                    alias: "LIB".to_string(),
+                    name: "NAME".to_string(),
+                    keys: vec!["k".to_string()],
+                },
+            }
+        );
+        assert_eq!(
+            super::lower_placeholder("$LIB::LIMITS."),
+            super::BoundTemplatePart::Expr {
+                expr: super::BoundExpr::Invalid {
+                    rest: "LIB::LIMITS.".to_string(),
+                },
+            }
+        );
+        assert_eq!(
+            super::lower_placeholder(""),
+            super::BoundTemplatePart::Expr {
+                expr: super::BoundExpr::Empty,
+            }
+        );
+        for sigil in ["NAME", "a.b", "LIB::X"] {
+            assert_eq!(
+                super::lower_placeholder(sigil),
+                super::BoundTemplatePart::Expr {
+                    expr: super::BoundExpr::BareSigil {
+                        key: sigil.to_string(),
+                    },
+                },
+                "{sigil}"
+            );
+        }
+        assert_eq!(
+            super::lower_placeholder("has-dash"),
+            super::BoundTemplatePart::Expr {
+                expr: super::BoundExpr::Bare {
+                    key: "has-dash".to_string(),
+                },
+            }
+        );
+        // Call args arrive pre-split: one source string per arg, so
+        // the reader never re-splits.
+        assert_eq!(
+            super::lower_placeholder("STD::PING($x, \"hi\")"),
+            super::BoundTemplatePart::Expr {
+                expr: super::BoundExpr::Call {
+                    module: "STD".to_string(),
+                    name: "PING".to_string(),
+                    args: vec!["$x".to_string(), "\"hi\"".to_string()],
+                },
+            }
+        );
+        // Bare heads keep the raw key for the missing-key error with
+        // no arg split and no dead fields.
+        assert_eq!(
+            super::lower_placeholder("MISSING()"),
+            super::BoundTemplatePart::Expr {
+                expr: super::BoundExpr::Bare {
+                    key: "MISSING()".to_string(),
+                },
             }
         );
     }

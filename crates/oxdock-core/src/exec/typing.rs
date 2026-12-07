@@ -1825,22 +1825,21 @@ impl<P: ProcessManager> ExecState<P> {
     /// Retained pre-lowered template for one static arg text: single
     /// owner for every retention read, so bind-time collection and
     /// runtime expansion can never disagree on identity. Matches the
-    /// executing step's site plus the verbatim source text within the
-    /// unit's table; same site plus same text means the same static
-    /// scope. `None` when the unit was never compiled (dynamic and
-    /// test paths re-lower) or the site holds no such source (the
+    /// scope view's site plus the verbatim source text within the
+    /// view's unit table; same site plus same text means the same
+    /// static scope. `None` when the unit was never compiled (dynamic
+    /// and test paths re-lower) or the site holds no such source (the
     /// caller fails closed, never silently re-scans).
     pub(crate) fn bound_template(
         &self,
-        unit: &str,
-        site: super::type_binder::DefSite,
+        scope: &super::type_binder::ScopeViewId,
         source: &str,
     ) -> Option<&super::type_binder::BoundTemplate> {
         self.closure
             .templates
-            .get(unit)?
+            .get(&scope.unit)?
             .iter()
-            .find(|entry| entry.site == site && entry.source == source)
+            .find(|entry| entry.site == scope.site && entry.source == source)
             .map(|entry| &entry.template)
     }
 

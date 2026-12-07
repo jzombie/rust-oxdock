@@ -7111,6 +7111,62 @@ fn bound_templates_prefer_retention_over_relowering() {
 }
 
 #[test]
+fn bound_expr_serves_retention_over_reclassification() {
+    // Bound-`Expr` pin: the reader serves the retained `BoundExpr`,
+    // never re-classifies the source. Tampering the retained
+    // expression from `Dollar` to `Bare` fails with the missing-key
+    // diagnostic; re-classifying the source would render "hi world".
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $who: STRING = "world"
+        WRITE out.txt "hi {{ $who }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let entries = retained
+        .templates
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry templates retained");
+    let entry = entries
+        .iter_mut()
+        .find(|entry| entry.source == "hi {{ $who }}")
+        .expect("write template retained");
+    let Some(super::type_binder::BoundTemplatePart::Expr { expr }) = entry
+        .template
+        .parts
+        .iter_mut()
+        .find(|part| matches!(part, super::type_binder::BoundTemplatePart::Expr { .. }))
+    else {
+        panic!("write template binds one expression");
+    };
+    *expr = super::type_binder::BoundExpr::Bare {
+        key: "NOPE".to_string(),
+    };
+    let mut proc = MockProcessManager::default();
+    let err = execute_steps(ExecuteSteps {
+        state: &mut state,
+        process: &mut proc,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("tampered expression must fail");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_TEMPLATE_MISSING_KEY,
+        "reader serves the retained BoundExpr: {err:?}"
+    );
+}
+
+#[test]
 fn bound_template_miss_fails_closed_without_silent_fallback() {
     // No-silent-fallback pin for the precompute cutover: a compiled
     // unit whose site has no retained entry fails with the unbound

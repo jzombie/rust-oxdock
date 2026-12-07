@@ -903,7 +903,7 @@ union narrowing and missing-return detection across untaken arms.
     pending-anchor assertion under parallel load; zero shared code
     with this diff), green on the isolated re-run and the clean
     full re-run.
-    Slice PR4-7 landed (uncommitted, locked Option 1 precompute per-unit):
+    Slice PR4-7 landed (committed as a298eb60, locked Option 1 precompute per-unit):
     `type_binder::SitedTemplate { site, source, template }` collected
     by a syntactic pass over the lowered tree (no liveness filter;
     infallible lowering keeps dead steps byte-identical) through the
@@ -967,6 +967,55 @@ union narrowing and missing-return detection across untaken arms.
     2992/0 across 69 suites, `cargo clippy --workspace
     --all-targets --all-features -- -D warnings` clean,
     `cargo fmt --check` clean.
+    Slice PR4-8 landed (uncommitted, locked Option 1 `BoundExpr` for
+    inline `Expr`): `type_binder::BoundExpr` owns the live inline
+    expression shapes (`Empty`, `Dollar { base, keys }`,
+    `DollarQualified`, `Invalid { rest }`, `BareSigil { key }`,
+    `Bare { key }`, `Call { module, name, args }`) bound once by the
+    single `lower_placeholder(key) -> BoundTemplatePart` owner
+    through one shared parser `classify_placeholder_key` call per
+    key (`Env` / `ScriptEnv` map to `BoundTemplatePart::Env` at the
+    same match, so `Env`-in-`Expr` is unrepresentable and no second
+    scan exists; `$` paths split to base plus tail with malformed
+    tails landing as `Invalid`; call args arrive pre-split;
+    bare-sigil spellings keep their trimmed source; module-less
+    `FUNC(...)` heads land as `Bare` with no arg split and no dead
+    fields). `BoundTemplatePart::Expr { expr }` replaces `{ key }`.
+    `args::expand_bound_template` matches `BoundExpr` directly: zero
+    `classify_placeholder_key` / `parse_var_path` /
+    `split_placeholder_args` remain in the static reader, with no
+    `split_first` fallback and no string reconstruction (base plus
+    keys read directly, one bare-sigil wording owner), while
+    diagnostics stay byte-identical (empty-placeholder, invalid-key,
+    bare-sigil, missing-key with env hint, module-less call sharing
+    the missing-key single diagnostic). Scope/unit identity threads
+    as one bundle: new `type_binder::ScopeViewId` `{ unit, site }`
+    (the pair already addresses scope: same site plus same text
+    means the same static scope, so a future slot slice resolves
+    through this view with no new fields);
+    `ExecState::bound_template` plus `eval_template_unbound_site`
+    take `&ScopeViewId`. Pins:
+    `type_binder::lower_placeholder_covers_every_shape` (direct
+    `BoundTemplatePart` asserts across `Env`, `ScriptEnv`,
+    `Dollar`, `DollarQualified`, `Invalid`, `BareSigil` x3,
+    `Bare`, `Empty`, pre-split `STD::PING($x, "hi")`, and bare
+    `MISSING()`) and
+    `tests::bound_expr_serves_retention_over_reclassification`
+    (tampered `Dollar` to `Bare` fails with the missing-key
+    diagnostic; re-classification would render "hi world"); neuters
+    verified (wrong-base forcing fails the shape pin,
+    silent-`Bare` rendering fails the retention pin; byte-clean
+    restores green). Call-arg `TemplateArg` classification
+    (`resolve_template_call_arg`) stays for the future external-file
+    slice. Amend (review, SEV-2): double classification collapsed
+    onto the single `lower_placeholder` owner (`MisroutedEnv`
+    deleted); `Call` / `ConstRef` / `KeyPath` / `Var` dead fields
+    and reconstruction deleted (`Bare` / `BareSigil` carry the
+    source once); `Dollar` split to base plus keys at bind time.
+    Gates: `cargo test --workspace --tests --no-fail-fast`
+    2994/0 across 69 suites, `cargo clippy --workspace
+    --all-targets --all-features -- -D warnings` clean,
+    `cargo fmt --check` clean (re-verified after the amend).
 
 ## 7. Acceptance
 

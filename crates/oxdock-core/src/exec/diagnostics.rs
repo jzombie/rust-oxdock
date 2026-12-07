@@ -5282,21 +5282,21 @@ pub fn eval_template_empty_env() -> Diagnostic {
 pub const KEY_DSL_EVAL_TEMPLATE_UNBOUND_SITE: &str = "dsl.eval.template_unbound_site";
 
 /// Static template with no retained lowering: the unit compiled but
-/// the executing step's site holds no such source text, so the run
-/// bypassed template binding. Takes the unit key plus the step site.
-/// Fail-closed: the caller never silently re-lowers.
-pub fn eval_template_unbound_site(unit: &str, site: DefSite) -> Diagnostic {
+/// the executing scope view holds no such source text, so the run
+/// bypassed template binding. Takes the scope view bundle. Fail-closed:
+/// the caller never silently re-lowers.
+pub fn eval_template_unbound_site(scope: &super::type_binder::ScopeViewId) -> Diagnostic {
     let message = format!(
-        "static template at {unit}:{}:{} has no retained lowering; the run bypassed template binding",
-        site.line, site.col
+        "static template at {}:{}:{} has no retained lowering; the run bypassed template binding",
+        scope.unit, scope.site.line, scope.site.col
     );
     Diagnostic::new(
         KEY_DSL_EVAL_TEMPLATE_UNBOUND_SITE,
         message,
         Diagnostic::make_fields(&[
-            (FIELD_UNIT, unit),
-            (FIELD_LINE, &site.line.to_string()),
-            (FIELD_COL, &site.col.to_string()),
+            (FIELD_UNIT, &scope.unit),
+            (FIELD_LINE, &scope.site.line.to_string()),
+            (FIELD_COL, &scope.site.col.to_string()),
         ]),
     )
 }
