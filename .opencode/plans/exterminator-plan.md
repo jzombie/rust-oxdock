@@ -967,7 +967,7 @@ union narrowing and missing-return detection across untaken arms.
     2992/0 across 69 suites, `cargo clippy --workspace
     --all-targets --all-features -- -D warnings` clean,
     `cargo fmt --check` clean.
-    Slice PR4-8 landed (uncommitted, locked Option 1 `BoundExpr` for
+    Slice PR4-8 landed (committed as f610fcfb, locked Option 1 `BoundExpr` for
     inline `Expr`): `type_binder::BoundExpr` owns the live inline
     expression shapes (`Empty`, `Dollar { base, keys }`,
     `DollarQualified`, `Invalid { rest }`, `BareSigil { key }`,
@@ -1015,7 +1015,8 @@ union narrowing and missing-return detection across untaken arms.
     Gates: `cargo test --workspace --tests --no-fail-fast`
     2994/0 across 69 suites, `cargo clippy --workspace
     --all-targets --all-features -- -D warnings` clean,
-    `cargo fmt --check` clean (re-verified after the amend).
+    `cargo fmt --check` clean (re-verified after the amend and the
+    zero-clone `into_iter` cleanup).
 
 ## 7. Acceptance
 
