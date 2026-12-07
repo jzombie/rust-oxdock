@@ -734,18 +734,30 @@ pub enum LoweredStep {
     Block {
         guard: Option<GuardExpr>,
         body: Vec<LoweredStep>,
-        line: usize,
-        col: usize,
+        site: super::type_binder::DefSite,
     },
 }
 
+/// Folded block opener: the guard pushed with the scope-enter
+/// marker plus the opening step's site. Named (never a bare tuple)
+/// so guard and site cannot transpose at the lower time.
+#[derive(Debug, Clone)]
+struct BlockMeta {
+    guard: Option<GuardExpr>,
+    site: super::type_binder::DefSite,
+}
+
 pub fn lower_blocks(steps: &[Step]) -> Vec<LoweredStep> {
+    use super::type_binder::DefSite;
     let mut stack: Vec<Vec<LoweredStep>> = vec![Vec::new()];
-    let mut block_meta: Vec<(Option<GuardExpr>, usize, usize)> = Vec::new();
+    let mut block_meta: Vec<BlockMeta> = Vec::new();
     for step in steps {
         for _ in 0..step.scope_enter {
             stack.push(Vec::new());
-            block_meta.push((None, step.line, step.col));
+            block_meta.push(BlockMeta {
+                guard: None,
+                site: DefSite::from_step(step),
+            });
         }
         let mut leaf = step.clone();
         leaf.scope_enter = 0;
@@ -758,12 +770,14 @@ pub fn lower_blocks(steps: &[Step]) -> Vec<LoweredStep> {
                 break;
             }
             let body = stack.pop().unwrap_or_default();
-            let (guard, line, col) = block_meta.pop().unwrap_or((None, step.line, step.col));
+            let meta = block_meta.pop().unwrap_or(BlockMeta {
+                guard: None,
+                site: DefSite::from_step(step),
+            });
             let block = LoweredStep::Block {
-                guard,
+                guard: meta.guard,
                 body,
-                line,
-                col,
+                site: meta.site,
             };
             if let Some(top) = stack.last_mut() {
                 top.push(block);
@@ -772,12 +786,14 @@ pub fn lower_blocks(steps: &[Step]) -> Vec<LoweredStep> {
     }
     while stack.len() > 1 {
         let body = stack.pop().unwrap_or_default();
-        let (guard, line, col) = block_meta.pop().unwrap_or((None, 0, 0));
+        let meta = block_meta.pop().unwrap_or(BlockMeta {
+            guard: None,
+            site: DefSite::unknown(),
+        });
         let block = LoweredStep::Block {
-            guard,
+            guard: meta.guard,
             body,
-            line,
-            col,
+            site: meta.site,
         };
         if let Some(top) = stack.last_mut() {
             top.push(block);
@@ -2229,8 +2245,7 @@ mod tests {
             LoweredStep::Block {
                 body: vec![file_leaf("a.oxfile", "A"), file_leaf("b.oxfile", "B")],
                 guard: Some(dead),
-                line: 0,
-                col: 0,
+                site: super::super::type_binder::DefSite::unknown(),
             },
             file_leaf("c.oxfile", "C"),
         ];
@@ -2307,8 +2322,7 @@ mod tests {
                     0,
                 )))],
                 guard: Some(dead.clone()),
-                line: 0,
-                col: 0,
+                site: super::super::type_binder::DefSite::unknown(),
             },
             LoweredStep::Leaf(Box::new(leaf_step(
                 StepKind::ImportFile {

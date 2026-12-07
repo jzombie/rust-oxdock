@@ -10962,10 +10962,10 @@ fn retained_closure_populates_and_fork_shares() {
         .iter()
         .find(|b| b.name == "v")
         .expect("v bound");
-    let (v_line, v_col) = (v_bind.site.line, v_bind.site.col);
+    let v_site = v_bind.site;
     let tag = state
         .closure
-        .unit_top_bind_tag(unit, "v", v_line, v_col)
+        .unit_top_bind_tag(unit, "v", v_site)
         .expect("bound tag retained");
     assert!(super::typing::tags_equal(
         tag,
@@ -10975,18 +10975,23 @@ fn retained_closure_populates_and_fork_shares() {
         .iter()
         .find(|s| s.name == "F")
         .expect("F sig bound");
-    let (f_line, f_col) = (f_sig.site.line, f_sig.site.col);
+    let f_site = f_sig.site;
     let (f_sym, f_name) = (f_sig.sym, f_sig.name.clone());
     let sig = state
         .closure
-        .func_sig(unit, "F", f_line, f_col)
+        .func_sig(unit, "F", f_site)
         .expect("func sig retained");
     assert_eq!(sig.name, "F");
     assert_eq!(sig.name, f_name);
     assert!(state.closure.has_return_proof(unit, f_sym));
     assert!(state.closure.has_return_proof(unit, sig.sym));
     // Exact identity: wrong coordinates miss.
-    assert!(state.closure.func_sig(unit, "F", 0, 0).is_none());
+    assert!(
+        state
+            .closure
+            .func_sig(unit, "F", super::type_binder::DefSite::unknown())
+            .is_none()
+    );
     let forked = state.fork();
     assert!(Arc::ptr_eq(&state.closure, &forked.closure));
 }
@@ -11027,15 +11032,15 @@ fn retained_closure_nested_func_shadow_falls_back() {
         .iter()
         .find(|s| s.name == "F")
         .expect("unit-top F sig");
-    let (top_line, top_col) = (top.site.line, top.site.col);
+    let top_site = top.site;
+    assert!(state.closure.func_sig(unit, "F", top_site).is_some());
+    // Zero coordinates never match a parsed definition.
     assert!(
         state
             .closure
-            .func_sig(unit, "F", top_line, top_col)
-            .is_some()
+            .func_sig(unit, "F", super::type_binder::DefSite::unknown())
+            .is_none()
     );
-    // Zero coordinates never match a parsed definition.
-    assert!(state.closure.func_sig(unit, "F", 0, 0).is_none());
 }
 
 #[test]
@@ -11065,11 +11070,21 @@ fn retained_closure_sibling_block_shadowing_needs_scopes() {
     assert!(
         state
             .closure
-            .unit_top_bind_tag(unit, "v", v_bind.site.line, v_bind.site.col)
+            .unit_top_bind_tag(unit, "v", v_bind.site)
             .is_some()
     );
-    assert!(state.closure.unit_top_bind_tag(unit, "v", 0, 0).is_none());
-    assert!(state.closure.unit_top_bind_tag(unit, "x", 0, 0).is_none());
+    assert!(
+        state
+            .closure
+            .unit_top_bind_tag(unit, "v", super::type_binder::DefSite::unknown())
+            .is_none()
+    );
+    assert!(
+        state
+            .closure
+            .unit_top_bind_tag(unit, "x", super::type_binder::DefSite::unknown())
+            .is_none()
+    );
     let root = state.closure.scopes[unit].root;
     let xs: Vec<_> = state.closure.binds[unit]
         .iter()
@@ -11080,10 +11095,7 @@ fn retained_closure_sibling_block_shadowing_needs_scopes() {
     for x in &xs {
         assert!(!x.is_unit_top, "block bind leaves the gate");
         assert!(
-            state
-                .closure
-                .unit_top_bind_tag(unit, "x", x.site.line, x.site.col)
-                .is_none(),
+            state.closure.unit_top_bind_tag(unit, "x", x.site).is_none(),
             "block bind misses at exact coordinates"
         );
     }
@@ -13799,8 +13811,7 @@ fn file_dead_block_records_harvest_first_without_home_index() {
     let lowered = vec![super::closure::LoweredStep::Block {
         body: vec![super::closure::LoweredStep::Leaf(Box::new(body.remove(0)))],
         guard: Some(dead),
-        line: 3,
-        col: 1,
+        site: super::type_binder::DefSite::new(3, 1),
     }];
     let file = super::import::ClosureFile {
         key: "lib.oxdock".to_string(),
@@ -13956,8 +13967,7 @@ fn lowered_alias_collect_sees_block_nested_spelling() {
                     col: 1,
                 },
             ))],
-            line: 2,
-            col: 1,
+            site: super::type_binder::DefSite::new(2, 1),
         },
     ];
     let snapshot = super::state::TypeSnapshot::new();
@@ -14056,8 +14066,7 @@ fn lowered_func_gate_sees_block_nested_def() {
                 col: 1,
             },
         ))],
-        line: 2,
-        col: 1,
+        site: super::type_binder::DefSite::new(2, 1),
     }];
     let snapshot = super::state::TypeSnapshot::new();
     let defined = super::typing::collect_unit_defined_lowered(&lowered, &snapshot)
@@ -14153,8 +14162,7 @@ fn conditional_terminal_block_continues_and_pops_lowered_walk() {
         super::closure::LoweredStep::Block {
             body: nodes,
             guard: Some(gate.into()),
-            line: 10,
-            col: 1,
+            site: super::type_binder::DefSite::new(10, 1),
         },
         super::closure::LoweredStep::Leaf(Box::new(trailing_step)),
     ];
@@ -14185,8 +14193,7 @@ fn block_guard_env_diagnostic_points_at_block() {
     let lowered = vec![super::closure::LoweredStep::Block {
         body: vec![super::closure::LoweredStep::Leaf(Box::new(body.remove(0)))],
         guard: Some(gate.into()),
-        line: 99,
-        col: 7,
+        site: super::type_binder::DefSite::new(99, 7),
     }];
     let fs = MockFs::new();
     let state = create_exec_state(fs);
@@ -18715,8 +18722,7 @@ fn capture_bind_serves_bound_tag_without_spelling() {
         out_pipe: None,
         stdin_pipe: None,
         tty: None,
-        line: LINE + 100,
-        col: COL + 100,
+        site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
     })
     .expect_err("mismatched coordinates must fall back to spelling");
     assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
@@ -18736,8 +18742,7 @@ fn capture_bind_serves_bound_tag_without_spelling() {
         out_pipe: None,
         stdin_pipe: None,
         tty: None,
-        line: LINE,
-        col: COL,
+        site: super::type_binder::DefSite::new(LINE, COL),
     })
     .expect("bound tag serves the capture without spelling");
     assert!(matches!(flow, super::steps::Flow::Done));
@@ -18825,8 +18830,7 @@ fn async_bind_serves_bound_tag_without_spelling() {
         out_pipe: None,
         stdin_pipe: None,
         tty: None,
-        line: LINE + 100,
-        col: COL + 100,
+        site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
     })
     .expect_err("mismatched coordinates must fall back to spelling");
     assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
@@ -18846,8 +18850,7 @@ fn async_bind_serves_bound_tag_without_spelling() {
         out_pipe: None,
         stdin_pipe: None,
         tty: None,
-        line: LINE,
-        col: COL,
+        site: super::type_binder::DefSite::new(LINE, COL),
     })
     .expect("bound tag serves the async spawn without spelling");
     assert!(matches!(flow, super::steps::Flow::Done));
@@ -18943,7 +18946,7 @@ fn await_bind_serves_bound_tag_without_spelling() {
     // Each join attempt consumes its task, so the miss and hit run
     // on fresh spawns; otherwise the miss would reap the task and
     // the hit would fail with task-not-found instead of the tag.
-    let run_join = |line: usize, col: usize, idx: usize| {
+    let run_join = |site: super::type_binder::DefSite, idx: usize| {
         let mut state = create_exec_state(MockFs::new());
         state.closure = std::sync::Arc::clone(&retained);
         let mut proc = MockProcessManager::default();
@@ -18961,8 +18964,7 @@ fn await_bind_serves_bound_tag_without_spelling() {
                 out_pipe: None,
                 stdin_pipe: None,
                 tty: None,
-                line: T_LINE,
-                col: T_COL,
+                site: super::type_binder::DefSite::new(T_LINE, T_COL),
             })
             .expect("async spawn binds through the bound tag");
         assert!(matches!(flow, super::steps::Flow::Done));
@@ -18980,8 +18982,7 @@ fn await_bind_serves_bound_tag_without_spelling() {
             out_pipe: None,
             stdin_pipe: None,
             tty: None,
-            line,
-            col,
+            site,
         }) {
             Ok(flow) => {
                 assert!(matches!(flow, super::steps::Flow::Done));
@@ -18992,14 +18993,17 @@ fn await_bind_serves_bound_tag_without_spelling() {
     };
     // Mismatched coordinates miss the retained bind and fall back
     // to the spelling, which fails closed on the unknown name.
-    let err = match run_join(O_LINE + 100, O_COL + 100, 1) {
+    let err = match run_join(
+        super::type_binder::DefSite::new(O_LINE + 100, O_COL + 100),
+        1,
+    ) {
         Ok(_) => panic!("mismatched coordinates must fall back to spelling"),
         Err(err) => err,
     };
     assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
     // Exact coordinates serve the retained `INT` tag with no
     // spelling resolution, binding the join zero value.
-    let state = match run_join(O_LINE, O_COL, 2) {
+    let state = match run_join(super::type_binder::DefSite::new(O_LINE, O_COL), 2) {
         Ok(state) => state,
         Err(err) => panic!("bound tag serves the await join: {err:?}"),
     };
@@ -19125,8 +19129,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
         out_pipe: None,
         stdin_pipe: None,
         tty: None,
-        line: LINE + 100,
-        col: COL + 100,
+        site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
     })
     .expect_err("mismatched coordinates must fall back to spelling");
     assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
@@ -19146,8 +19149,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
         out_pipe: None,
         stdin_pipe: None,
         tty: None,
-        line: LINE,
-        col: COL,
+        site: super::type_binder::DefSite::new(LINE, COL),
     })
     .expect("bound tags serve the loop header without spelling");
     assert!(matches!(flow, super::steps::Flow::Done));
@@ -19179,8 +19181,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
         out_pipe: None,
         stdin_pipe: None,
         tty: None,
-        line: LINE + 100,
-        col: COL + 100,
+        site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
     })
     .expect_err("mismatched coordinates must fall back to spelling");
     assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
@@ -19198,8 +19199,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
         out_pipe: None,
         stdin_pipe: None,
         tty: None,
-        line: LINE,
-        col: COL,
+        site: super::type_binder::DefSite::new(LINE, COL),
     })
     .expect("bound tags serve the map header without spelling");
     assert!(matches!(flow, super::steps::Flow::Done));
@@ -19275,8 +19275,7 @@ fn define_func_serves_bound_sig_without_spelling() {
         out_pipe: None,
         stdin_pipe: None,
         tty: None,
-        line: LINE + 100,
-        col: COL + 100,
+        site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
     })
     .expect_err("mismatched coordinates must fall back to spelling");
     assert_eq!(err.key(), diagnostics::KEY_DSL_FUNC_PARAM_TYPE);
@@ -19296,8 +19295,7 @@ fn define_func_serves_bound_sig_without_spelling() {
         out_pipe: None,
         stdin_pipe: None,
         tty: None,
-        line: LINE,
-        col: COL,
+        site: super::type_binder::DefSite::new(LINE, COL),
     })
     .expect("bound signature serves the definition without spelling");
     assert!(matches!(flow, super::steps::Flow::Done));
@@ -19335,14 +19333,12 @@ fn define_func_serves_bound_sig_without_spelling() {
 struct CrossUnitFrameSeed<'a> {
     fs: MockFs,
     seed_sig: bool,
-    sig_line: usize,
-    sig_col: usize,
+    sig_site: super::type_binder::DefSite,
     raw_param: &'a str,
     raw_return: &'a str,
     entry_aliases: HashMap<String, String>,
     lib_aliases: HashMap<String, String>,
-    def_line: usize,
-    def_col: usize,
+    def_site: super::type_binder::DefSite,
     body: std::sync::Arc<[Step]>,
 }
 
@@ -19409,7 +19405,7 @@ fn seeded_cross_unit_frame(seed: CrossUnitFrameSeed<'_>) -> ExecState<MockProces
                 scope: ScopeId(0),
                 is_unit_top: true,
                 is_async: false,
-                site: super::type_binder::DefSite::new(seed.sig_line, seed.sig_col),
+                site: seed.sig_site,
             }],
         );
         retained.return_proofs.insert(
@@ -19475,8 +19471,7 @@ fn seeded_cross_unit_frame(seed: CrossUnitFrameSeed<'_>) -> ExecState<MockProces
         body: seed.body,
         guard: None,
         jail: None,
-        line: seed.def_line,
-        col: seed.def_col,
+        site: seed.def_site,
     };
     state.modules.insert(
         LIB.to_string(),
@@ -19549,34 +19544,35 @@ fn frame_walk_serves_bound_sig_without_spelling() {
             out_pipe: None,
             stdin_pipe: None,
             tty: None,
-            line: 1,
-            col: 0,
+            site: super::type_binder::DefSite::new(1, 0),
         })
     };
     let seed_body = body.clone();
-    let seed = move |sig_line: usize, sig_col: usize| CrossUnitFrameSeed {
+    let def_site = super::type_binder::DefSite::new(def_line, def_col);
+    let seed = move |sig_site: super::type_binder::DefSite| CrossUnitFrameSeed {
         fs: MockFs::new(),
         seed_sig: true,
-        sig_line,
-        sig_col,
+        sig_site,
         raw_param: MISSING,
         raw_return: MISSING,
         entry_aliases: HashMap::new(),
         lib_aliases: HashMap::new(),
-        def_line,
-        def_col,
+        def_site,
         body: seed_body.clone(),
     };
     // Offset coordinates miss the lib seed and fall back to the
     // defining-unit spellings, which fail closed on the unknown
     // name (caller-ambient routing would miss the same way).
-    let mut state = seeded_cross_unit_frame(seed(def_line + 100, def_col + 100));
+    let mut state = seeded_cross_unit_frame(seed(super::type_binder::DefSite::new(
+        def_line + 100,
+        def_col + 100,
+    )));
     let err =
         run_bind(&mut state, Expr::Literal(Value::int(42))).expect_err("offset must miss the seed");
     assert_eq!(err.key(), diagnostics::KEY_DSL_FUNC_PARAM_TYPE);
     // Exact coordinates serve the bound `INT` param and `STRING`
     // return with no spelling resolution: `F(42)` binds `$out`.
-    let mut state = seeded_cross_unit_frame(seed(def_line, def_col));
+    let mut state = seeded_cross_unit_frame(seed(def_site));
     let flow = run_bind(&mut state, Expr::Literal(Value::int(42)))
         .expect("bound signature serves the cross-unit frame without spelling");
     assert!(matches!(flow, super::steps::Flow::Done));
@@ -19589,7 +19585,7 @@ fn frame_walk_serves_bound_sig_without_spelling() {
     );
     // The bound param tag is load-bearing: `"bad"` never parses
     // into `INT`, so coercion fails closed.
-    let mut state = seeded_cross_unit_frame(seed(def_line, def_col));
+    let mut state = seeded_cross_unit_frame(seed(def_site));
     let err = run_bind(&mut state, Expr::Literal(Value::string("bad".to_string())))
         .expect_err("bad arg must fail bound param coercion");
     assert_eq!(err.key(), diagnostics::KEY_DSL_COERCE_TYPE_MISMATCH);
@@ -19643,22 +19639,20 @@ fn frame_walk_falls_back_to_defining_unit_namespace() {
             out_pipe: None,
             stdin_pipe: None,
             tty: None,
-            line: 1,
-            col: 0,
+            site: super::type_binder::DefSite::new(1, 0),
         })
     };
     let seed_body = body.clone();
+    let def_site = super::type_binder::DefSite::new(def_line, def_col);
     let seed = move |raw_param: &'static str| CrossUnitFrameSeed {
         fs: MockFs::new(),
         seed_sig: false,
-        sig_line: 0,
-        sig_col: 0,
+        sig_site: super::type_binder::DefSite::unknown(),
         raw_param,
         raw_return: "STRING",
         entry_aliases: HashMap::from([("CALLER_ONLY".to_string(), "INT".to_string())]),
         lib_aliases: HashMap::from([("LIB_T".to_string(), "INT".to_string())]),
-        def_line,
-        def_col,
+        def_site,
         body: seed_body.clone(),
     };
     // Lib-local spelling resolves in the defining-unit namespace.
@@ -19694,7 +19688,7 @@ fn import_funcs_serves_bound_sig_without_spelling() {
     use super::state::RetainedClosure;
     use super::type_binder::{BoundFuncSig, FuncReturnProof, FuncSymId, ScopeId};
     const LIB_SRC: &str = "FUNC F($x: INT): INT {\nRETURN $x\n}\nEXPORT F\n";
-    fn probe_lib(fs: MockFs) -> (MockFs, String, usize, usize) {
+    fn probe_lib(fs: MockFs) -> (MockFs, String, super::type_binder::DefSite) {
         let mut probe = create_exec_state(fs.clone());
         let kind = StepKind::ImportFuncs {
             path: "lib.oxfile".to_string(),
@@ -19717,12 +19711,11 @@ fn import_funcs_serves_bound_sig_without_spelling() {
                 out_pipe: None,
                 stdin_pipe: None,
                 tty: None,
-                line: 1,
-                col: 0,
+                site: super::type_binder::DefSite::new(1, 0),
             })
             .expect("probe harvest registers");
         assert!(matches!(flow, super::steps::Flow::Done));
-        let (key, def_line, def_col) = probe
+        let (key, def_site) = probe
             .modules
             .iter()
             .find_map(|(k, record)| {
@@ -19730,16 +19723,15 @@ fn import_funcs_serves_bound_sig_without_spelling() {
                     .top_funcs
                     .get("F")
                     .and_then(|defs| defs.first())
-                    .map(|raw| (k.clone(), raw.line, raw.col))
+                    .map(|raw| (k.clone(), raw.site))
             })
             .expect("probe records top_funcs");
-        (fs, key, def_line, def_col)
+        (fs, key, def_site)
     }
     fn seeded_state(
         fs: MockFs,
         key: &str,
-        sig_line: usize,
-        sig_col: usize,
+        def_site: super::type_binder::DefSite,
     ) -> ExecState<MockProcessManager> {
         let mut retained = RetainedClosure::default();
         retained.directives.insert(key.to_string(), Vec::new());
@@ -19753,7 +19745,7 @@ fn import_funcs_serves_bound_sig_without_spelling() {
                 scope: ScopeId(0),
                 is_unit_top: true,
                 is_async: false,
-                site: super::type_binder::DefSite::new(sig_line, sig_col),
+                site: def_site,
             }],
         );
         retained.return_proofs.insert(
@@ -19790,8 +19782,7 @@ fn import_funcs_serves_bound_sig_without_spelling() {
             out_pipe: None,
             stdin_pipe: None,
             tty: None,
-            line: 1,
-            col: 0,
+            site: super::type_binder::DefSite::new(1, 0),
         })
     };
     // Seed the lib, probe the production loader for the unit key
@@ -19800,8 +19791,12 @@ fn import_funcs_serves_bound_sig_without_spelling() {
     // the spelled `INT` tags.
     let fs = MockFs::new();
     seed_lib(&fs, "lib.oxfile", LIB_SRC);
-    let (fs, key, def_line, def_col) = probe_lib(fs);
-    let mut state = seeded_state(fs.clone(), &key, def_line + 100, def_col + 100);
+    let (fs, key, def_site) = probe_lib(fs);
+    let mut state = seeded_state(
+        fs.clone(),
+        &key,
+        super::type_binder::DefSite::new(def_site.line + 100, def_site.col + 100),
+    );
     let flow = run_import(&mut state).expect("fallback resolves the spelled tags");
     assert!(matches!(flow, super::steps::Flow::Done));
     let entry = state
@@ -19822,7 +19817,7 @@ fn import_funcs_serves_bound_sig_without_spelling() {
     // Same lib with the signature at the loader coordinates: the
     // harvest registers the bound `STRING` tags, proving the bound
     // hit takes precedence over re-resolution.
-    let mut state = seeded_state(fs, &key, def_line, def_col);
+    let mut state = seeded_state(fs, &key, def_site);
     let flow = run_import(&mut state).expect("bound signature serves the harvest without spelling");
     assert!(matches!(flow, super::steps::Flow::Done));
     let entry = state
@@ -19865,7 +19860,7 @@ fn import_file_serves_bound_sig_without_spelling() {
     use super::state::RetainedClosure;
     use super::type_binder::{BoundFuncSig, FuncReturnProof, FuncSymId, ScopeId};
     const LIB_SRC: &str = "FUNC F($x: MISSING): MISSING {\nRETURN $x\n}\nEXPORT F\n";
-    fn probe_lib(fs: MockFs) -> (MockFs, String, usize, usize) {
+    fn probe_lib(fs: MockFs) -> (MockFs, String, super::type_binder::DefSite) {
         let mut probe = create_exec_state(fs.clone());
         let kind = StepKind::ImportFile {
             path: "lib.oxfile".to_string(),
@@ -19885,12 +19880,11 @@ fn import_file_serves_bound_sig_without_spelling() {
             out_pipe: None,
             stdin_pipe: None,
             tty: None,
-            line: 1,
-            col: 0,
+            site: super::type_binder::DefSite::new(1, 0),
         })
         .expect_err("unseeded import must fall back to spelling");
         assert_eq!(err.key(), diagnostics::KEY_DSL_FUNC_PARAM_TYPE);
-        let (key, def_line, def_col) = probe
+        let (key, def_site) = probe
             .modules
             .iter()
             .find_map(|(k, record)| {
@@ -19898,16 +19892,15 @@ fn import_file_serves_bound_sig_without_spelling() {
                     .top_funcs
                     .get("F")
                     .and_then(|defs| defs.first())
-                    .map(|raw| (k.clone(), raw.line, raw.col))
+                    .map(|raw| (k.clone(), raw.site))
             })
             .expect("probe records top_funcs");
-        (fs, key, def_line, def_col)
+        (fs, key, def_site)
     }
     fn seeded_state(
         fs: MockFs,
         key: &str,
-        sig_line: usize,
-        sig_col: usize,
+        def_site: super::type_binder::DefSite,
     ) -> ExecState<MockProcessManager> {
         let mut retained = RetainedClosure::default();
         retained.directives.insert(key.to_string(), Vec::new());
@@ -19921,7 +19914,7 @@ fn import_file_serves_bound_sig_without_spelling() {
                 scope: ScopeId(0),
                 is_unit_top: true,
                 is_async: false,
-                site: super::type_binder::DefSite::new(sig_line, sig_col),
+                site: def_site,
             }],
         );
         retained.return_proofs.insert(
@@ -19956,21 +19949,24 @@ fn import_file_serves_bound_sig_without_spelling() {
             out_pipe: None,
             stdin_pipe: None,
             tty: None,
-            line: 1,
-            col: 0,
+            site: super::type_binder::DefSite::new(1, 0),
         })
     };
     // Wrong-coordinates signature: the miss falls back to the
     // spellings, which fail closed on the unknown name.
     let fs = MockFs::new();
     seed_lib(&fs, "lib.oxfile", LIB_SRC);
-    let (fs, key, def_line, def_col) = probe_lib(fs);
-    let mut state = seeded_state(fs.clone(), &key, def_line + 100, def_col + 100);
+    let (fs, key, def_site) = probe_lib(fs);
+    let mut state = seeded_state(
+        fs.clone(),
+        &key,
+        super::type_binder::DefSite::new(def_site.line + 100, def_site.col + 100),
+    );
     let err = run_import(&mut state).expect_err("mismatched sig must fall back to spelling");
     assert_eq!(err.key(), diagnostics::KEY_DSL_FUNC_PARAM_TYPE);
     // Loader coordinates: the full import registers the bound `INT`
     // param and `STRING` return with no spelling resolution.
-    let mut state = seeded_state(fs, &key, def_line, def_col);
+    let mut state = seeded_state(fs, &key, def_site);
     let flow = run_import(&mut state).expect("bound signature serves the import without spelling");
     assert!(matches!(flow, super::steps::Flow::Done));
     let entry = state
@@ -20025,7 +20021,10 @@ fn non_unit_top_func_sig_misses_gate() {
     let mut state = create_exec_state(MockFs::new());
     state.closure = std::sync::Arc::new(retained);
     assert!(
-        state.closure.func_sig(ENTRY_UNIT, "f", 9, 2).is_none(),
+        state
+            .closure
+            .func_sig(ENTRY_UNIT, "f", super::type_binder::DefSite::new(9, 2))
+            .is_none(),
         "non-unit-top signature misses at exact coordinates"
     );
 }
@@ -20398,12 +20397,8 @@ fn active_scopes_mark_call_arm_and_clear_on_return() {
         .and_then(|record| record.top_funcs.get("F"))
         .and_then(|defs| defs.first())
         .expect("F frame recorded");
-    let func_scope = super::type_binder::func_scope_id(
-        graph,
-        "F",
-        super::type_binder::DefSite::new(raw.line, raw.col),
-    )
-    .expect("F body scope bound");
+    let func_scope =
+        super::type_binder::func_scope_id(graph, "F", raw.site).expect("F body scope bound");
     // Arm opens at its first step (the binder's arm rule).
     let arm_first = match &raw.body.first().map(|step| &step.kind) {
         Some(StepKind::If { then_body, .. }) => then_body
@@ -20648,12 +20643,8 @@ fn active_scopes_keep_outer_call_marked_across_recursion() {
         .and_then(|record| record.top_funcs.get("F"))
         .and_then(|defs| defs.first())
         .expect("F frame recorded");
-    let func_scope = super::type_binder::func_scope_id(
-        graph,
-        "F",
-        super::type_binder::DefSite::new(raw.line, raw.col),
-    )
-    .expect("F body scope bound");
+    let func_scope =
+        super::type_binder::func_scope_id(graph, "F", raw.site).expect("F body scope bound");
     let arm_first = match &raw.body.first().map(|step| &step.kind) {
         Some(StepKind::If { then_body, .. }) => then_body
             .first()
@@ -20761,12 +20752,8 @@ fn active_scopes_track_cross_unit_markers() {
         .and_then(|record| record.top_funcs.get("F"))
         .and_then(|defs| defs.first())
         .expect("F frame recorded");
-    let func_scope = super::type_binder::func_scope_id(
-        lib_graph,
-        "F",
-        super::type_binder::DefSite::new(raw.line, raw.col),
-    )
-    .expect("F body scope bound");
+    let func_scope =
+        super::type_binder::func_scope_id(lib_graph, "F", raw.site).expect("F body scope bound");
     // Init marker opens at the lib top-level opener step (same rule
     // as entry top level); the init frame parks the importer cursor,
     // so the marker resolves under the module root.

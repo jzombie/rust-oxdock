@@ -5008,8 +5008,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 super::closure::LoweredStep::Block {
                     body,
                     guard,
-                    line,
-                    col,
+                    site: block_site,
                 } => {
                     if guard
                         .as_ref()
@@ -5036,8 +5035,8 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                             loops: scope.loops,
                             switches: scope.switches,
                             site: site.clone(),
-                            line: *line,
-                            col: *col,
+                            line: block_site.line,
+                            col: block_site.col,
                             idx: scope.idx,
                         };
                         for name in names {
@@ -7516,8 +7515,7 @@ mod tests {
             super::super::closure::LoweredStep::Block {
                 body: vec![break_leaf(), break_leaf()],
                 guard: Some(dead),
-                line: 0,
-                col: 0,
+                site: super::super::type_binder::DefSite::unknown(),
             },
             super::super::closure::LoweredStep::Leaf(Box::new(Step {
                 guard: None,
@@ -7667,8 +7665,7 @@ mod tests {
                 func_step("BLOCK_DEAD", 9),
             ))],
             guard: Some(dead),
-            line: 0,
-            col: 0,
+            site: super::super::type_binder::DefSite::unknown(),
         }];
         let mut dead_out: BodyScopes = HashMap::new();
         collect_body_scopes_lowered(&dead_block, "entry", &HashMap::new(), &mut dead_out);
@@ -7715,8 +7712,7 @@ mod tests {
             super::super::closure::LoweredStep::Block {
                 body: vec![bind_leaf("$a"), bind_leaf("$b")],
                 guard: Some(dead),
-                line: 0,
-                col: 0,
+                site: super::super::type_binder::DefSite::unknown(),
             },
             bind_leaf("$c"),
         ];

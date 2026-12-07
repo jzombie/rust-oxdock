@@ -1233,7 +1233,7 @@ stores a single `TypeHarvestOrigin` enum (`File { file }` |
 enum, `executed_type_harvest_tag` matches on it, tests assert the
 `Host` variant.
 
-## 7d. DefSite unification (Slice 7d-1 landed, uncommitted)
+## 7d. DefSite unification (Slices 7d-1 and 7d-2 landed, uncommitted)
 
 Slice 7d-1 defines the canonical `DefSite` in
 `crates/oxdock-core/src/exec/type_binder.rs` (`new`, `unknown`,
@@ -1256,6 +1256,31 @@ site. Gates: `cargo test --workspace --tests --no-fail-fast`
 2979 passed, 0 failed across 69 suites, `cargo clippy --workspace
 --all-targets --all-features -- -D warnings` clean, `cargo
 fmt --check` clean, fuzz seed file untouched.
+
+Slice 7d-2 deletes the `native::DefSite` re-export and migrates
+the runtime retention plus lowering owners: `FuncDefData.site`,
+`FuncSigResolve.site`, `RawFuncDef.site`, retention lookups
+(`unit_top_bind_tag`, `func_sig`, `verified_func_sig`,
+`verified_unit_top_bind_tag`), scope entry
+(`resolve_child_scope`, `enter_scope`, `enter_block_scope`),
+`LoweredStep::Block.site` with the named `BlockMeta` bundle
+(replacing the bare `block_meta` tuple), handler bundles
+(`ForLoop`, `DefineFunc`, `AssignCapture`, `AssignAsync`,
+`AwaitBind`, `resolve_for_key_tag`, `assign`), `SingleStepArgs`,
+`dispatch_flow_step`, `first_step_coords`,
+`bound_bind_tag_or_resolve`, `HarvestedFuncView`, and all test
+seeds (`probe_lib`, `seeded_state`, `CrossUnitFrameSeed`,
+`run_join`, `block_openers` consumers). `RawFuncDef` drops its
+now-unsatisfiable `Default` derive (no production or test
+`Default` construction exists). Pin: scope-marking, retention,
+and cross-unit frame tests cover the keys; error attribution
+renders unchanged. Gates: `cargo test --workspace --tests
+--no-fail-fast` 2979 passed, 0 failed across 69 suites, `cargo
+clippy --workspace --all-targets --all-features -- -D warnings`
+clean, `cargo fmt --check` clean, fuzz seed file untouched.
+Remaining `line: usize` hits in `crates/oxdock-core/src/exec/`
+are the `DefSite` definition itself, the `static_check` owners
+(Slice 7d-3), and test helpers constructing parser `Step`s.
 
 Replace every `line: usize, col: usize` field pair (about 41 sites
 in `oxdock-core`, including `FuncDefData` and call-site bundles)

@@ -403,8 +403,8 @@ impl RetainedClosure {
             })
     }
 
-    /// Unit-top `LET`/`CONST`/`FOR`-header tag by exact AST
-    /// coordinates. The `is_unit_top` flag must match too, so block,
+    /// Unit-top `LET`/`CONST`/`FOR`-header tag by exact definition
+    /// site. The `is_unit_top` flag must match too, so block,
     /// branch, loop-body, and `FUNC` declarations never hit the
     /// unit-top cache gate: their spellings can observe non-unit-top
     /// imports the gate never checks.
@@ -412,21 +412,16 @@ impl RetainedClosure {
         &self,
         unit: &str,
         name: &str,
-        line: usize,
-        col: usize,
+        site: super::type_binder::DefSite,
     ) -> Option<&TypeTag> {
         self.binds
             .get(unit)?
             .iter()
-            .find(|b| {
-                b.is_unit_top
-                    && b.name == name
-                    && b.site == super::type_binder::DefSite::new(line, col)
-            })
+            .find(|b| b.is_unit_top && b.name == name && b.site == site)
             .map(|b| &b.tag)
     }
 
-    /// Unit-top function signature by exact AST coordinates.
+    /// Unit-top function signature by exact definition site.
     /// Same-name overloads and shadowed nested `L::T` functions
     /// never alias; misses fall back to walk-time resolution. The
     /// `is_unit_top` flag must match too, so block, branch, loop,
@@ -437,12 +432,12 @@ impl RetainedClosure {
         &self,
         unit: &str,
         name: &str,
-        line: usize,
-        col: usize,
+        site: super::type_binder::DefSite,
     ) -> Option<&super::type_binder::BoundFuncSig> {
-        self.func_sigs.get(unit)?.iter().find(|s| {
-            s.is_unit_top && s.name == name && s.site == super::type_binder::DefSite::new(line, col)
-        })
+        self.func_sigs
+            .get(unit)?
+            .iter()
+            .find(|s| s.is_unit_top && s.name == name && s.site == site)
     }
 
     /// Presence of the return proof for a bound signature.
@@ -495,13 +490,12 @@ impl RetainedClosure {
         unit: &str,
         executed_sites: &HashMap<String, super::closure::ImportSiteSet>,
         name: &str,
-        line: usize,
-        col: usize,
+        site: super::type_binder::DefSite,
     ) -> Option<&super::type_binder::BoundFuncSig> {
         if !self.unit_top_cache_ready(unit, executed_sites) {
             return None;
         }
-        let sig = self.func_sig(unit, name, line, col)?;
+        let sig = self.func_sig(unit, name, site)?;
         if !self.has_return_proof(unit, sig.sym) {
             return None;
         }
@@ -517,13 +511,12 @@ impl RetainedClosure {
         unit: &str,
         executed_sites: &HashMap<String, super::closure::ImportSiteSet>,
         name: &str,
-        line: usize,
-        col: usize,
+        site: super::type_binder::DefSite,
     ) -> Option<&TypeTag> {
         if !self.unit_top_cache_ready(unit, executed_sites) {
             return None;
         }
-        self.unit_top_bind_tag(unit, name, line, col)
+        self.unit_top_bind_tag(unit, name, site)
     }
 
     /// Unit-top `TYPE` alias tag by bare name. Direct projection
@@ -1263,7 +1256,7 @@ impl ModuleRecord {
 /// calls restore the definition site, never caller ambient. `None`
 /// for never-executed defs (forward refs, skipped harvests), which
 /// fall back to the defining file default at call time.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(super) struct RawFuncDef {
     pub(super) params: Vec<oxdock_parser::SpelledParam>,
     pub(super) return_spelling: String,
@@ -1274,8 +1267,7 @@ pub(super) struct RawFuncDef {
     pub(super) body: Arc<[Step]>,
     pub(super) guard: Option<GuardExpr>,
     pub(super) jail: Option<(WorkspaceSelection, GuardedPath)>,
-    pub(super) line: usize,
-    pub(super) col: usize,
+    pub(super) site: super::type_binder::DefSite,
 }
 
 /// Initialized module state (#115): the shared globals every alias of
@@ -2012,7 +2004,7 @@ impl<P: ProcessManager> ExecState<P> {
         Ok(())
     }
 
-    /// Resolve the child scope opened by the step at `(line, col)` in
+    /// Resolve the child scope opened by the step at `site` in
     /// `unit` under the current cursor. An empty cursor resolves
     /// against the unit root (run start); an unmapped cursor top
     /// resolves nothing, so frames under expression blocks and host
@@ -2022,8 +2014,7 @@ impl<P: ProcessManager> ExecState<P> {
     fn resolve_child_scope(
         &self,
         unit: &str,
-        line: usize,
-        col: usize,
+        site: super::type_binder::DefSite,
     ) -> Option<super::type_binder::ScopeId> {
         let graph = self.closure.scopes.get(unit)?;
         let parent = match self.scope_marks.last() {
@@ -2035,7 +2026,7 @@ impl<P: ProcessManager> ExecState<P> {
                 mark.scope?
             }
         };
-        graph.find_child_scope(parent, super::type_binder::DefSite::new(line, col))
+        graph.find_child_scope(parent, site)
     }
 
     /// Seed a unit's root scope as live (idempotent): unit init and
@@ -2102,29 +2093,29 @@ impl<P: ProcessManager> ExecState<P> {
         }
     }
 
-    /// Enter a lexical scope with compile-time coordinates: resolve
+    /// Enter a lexical scope with its compile-time site: resolve
     /// the child under the cursor, then push it mapped. Unresolvable
-    /// coordinates (and units with no retained graph) push a bare
+    /// sites (and units with no retained graph) push a bare
     /// frame, exactly like `push_scope`. Call only after the frame's
     /// guard passes: guard-failed markers push bare so skipped blocks
     /// never mark.
-    pub(super) fn enter_scope(&mut self, unit: &str, line: usize, col: usize) {
-        match self.resolve_child_scope(unit, line, col) {
+    pub(super) fn enter_scope(&mut self, unit: &str, site: super::type_binder::DefSite) {
+        match self.resolve_child_scope(unit, site) {
             Some(id) => self.push_mapped_scope(unit, id),
             None => self.push_scope(),
         }
     }
 
-    /// Enter a bare-block scope opened by the step at `(line, col)`:
+    /// Enter a bare-block scope opened by the step at `site`:
     /// the block's own static guard decides, not the opening step's
     /// combined guard. A live block whose first inner step carries
     /// its own failing guard still marks (the step skips but the
     /// block runs); a guard-failed block pushes bare so skipped
-    /// blocks never mark. Unresolvable coordinates push bare, exactly
+    /// blocks never mark. Unresolvable sites push bare, exactly
     /// like `push_scope`. Single owner for the marker resolve-guard
     /// rule; the step loop routes every `scope_enter` here.
-    pub(super) fn enter_block_scope(&mut self, unit: &str, line: usize, col: usize) {
-        let resolved = self.resolve_child_scope(unit, line, col);
+    pub(super) fn enter_block_scope(&mut self, unit: &str, site: super::type_binder::DefSite) {
+        let resolved = self.resolve_child_scope(unit, site);
         match resolved {
             Some(id) => {
                 let passes = self

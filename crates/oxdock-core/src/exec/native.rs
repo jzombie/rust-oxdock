@@ -24,6 +24,7 @@ use super::function_names::{
 use super::io::StreamHandle;
 use super::state::{ExecState, TypeSnapshot};
 use super::steps::StepCtx;
+use super::type_binder::DefSite;
 use super::typing::TypeDescriptor;
 
 /// Identifier-only schema names (`NAME` or `ALIAS::NAME`): inline
@@ -1098,12 +1099,11 @@ pub(super) struct FuncDefData {
     /// Shared body: one allocation per registration, cloned by `Arc`
     /// on dispatch, fork, and frame-walk materialization.
     pub(super) body: Arc<[Step]>,
-    /// Definition-site coordinates in the defining unit: the `FUNC`
-    /// step's `(line, col)`. Runtime resolves the bound `FuncBody`
-    /// scope through the exact `(name, line, col)` key, so calls mark
-    /// the callee's compile-time scope instead of the caller's.
-    pub(super) line: usize,
-    pub(super) col: usize,
+    /// Definition site in the defining unit: the `FUNC` step's site.
+    /// Runtime resolves the bound `FuncBody` scope through the exact
+    /// `(name, site)` key, so calls mark the callee's compile-time
+    /// scope instead of the caller's.
+    pub(super) site: DefSite,
     /// Owning file module (#115, resolved display path): module-owned
     /// `FUNC`s resolve names against the module's shared store after
     /// lexical frames miss. `None` for entry/REPL definitions, which
@@ -1272,8 +1272,7 @@ pub struct FuncSigResolve<'a> {
     pub name: &'a str,
     pub params: &'a [oxdock_parser::SpelledParam],
     pub return_spelling: &'a str,
-    pub line: usize,
-    pub col: usize,
+    pub site: DefSite,
 }
 
 /// One resolved `FUNC` signature: bound or spelling-resolved params
@@ -1292,8 +1291,7 @@ pub fn bound_func_sig_or_resolve_for_unit<P: ProcessManager>(
         input.unit,
         &state.executed_import_sites,
         input.name,
-        input.line,
-        input.col,
+        input.site,
     ) {
         return Ok(ResolvedFuncSig {
             params: sig.params.clone(),
@@ -1546,15 +1544,6 @@ pub struct FunctionRegistry<P: ProcessManager> {
     /// table reads these with fallback to `FuncMeta` summary.
     script_docs: HashMap<String, (String, String)>,
 }
-
-/// TODO(7d-2): remove this re-export once the `native` owners
-/// (`FuncDefData`, `FuncSigResolve`, registration call sites) migrate
-/// to `type_binder::DefSite` directly.
-/// Canonical definition-site coordinates live in
-/// `super::type_binder` alongside the scope keys; this re-export
-/// keeps 7d-1 registration call sites working until 7d-2 migrates
-/// the `native` owners.
-pub(super) use super::type_binder::DefSite;
 
 impl<P: ProcessManager> FunctionRegistry<P> {
     pub(super) fn with_builtins() -> Self {
@@ -2041,8 +2030,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                     return_spelling: return_spelling.to_string(),
                     is_async,
                     body,
-                    line: site.line,
-                    col: site.col,
+                    site,
                     module: module.map(|m| m.to_string()),
                     def_jail,
                 })),
@@ -2138,8 +2126,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                     return_spelling: return_spelling.to_string(),
                     is_async,
                     body,
-                    line: site.line,
-                    col: site.col,
+                    site,
                     module: Some(defining.to_string()),
                     // Harvest registration never captures a jail: it
                     // runs in the importer context, so capturing here
@@ -7434,8 +7421,7 @@ mod tests {
             return_spelling: "VOID".to_string(),
             is_async: false,
             body,
-            line: 0,
-            col: 0,
+            site: DefSite::unknown(),
             module: None,
             def_jail: None,
         })
@@ -7456,7 +7442,7 @@ mod tests {
             Arc::clone(&body),
             None,
             None,
-            DefSite { line: 0, col: 0 },
+            DefSite::unknown(),
         )
         .expect("define test func");
         let first = reg.get("SCRIPT::F").expect("registered");
@@ -7512,7 +7498,7 @@ mod tests {
             Arc::clone(&body),
             None,
             None,
-            DefSite { line: 0, col: 0 },
+            DefSite::unknown(),
         )
         .expect("define test func");
         reg.define_script(
@@ -7527,7 +7513,7 @@ mod tests {
                 WorkspaceSelection::Snapshot,
                 GuardedPath::new_root_from_str(".").expect("test root"),
             )),
-            DefSite { line: 0, col: 0 },
+            DefSite::unknown(),
         )
         .expect("define sealed test func");
         let mut forked = reg.clone();
@@ -7561,7 +7547,7 @@ mod tests {
                 body,
                 None,
                 None,
-                DefSite { line: 0, col: 0 },
+                DefSite::unknown(),
             )
             .expect("define fork func");
         assert!(

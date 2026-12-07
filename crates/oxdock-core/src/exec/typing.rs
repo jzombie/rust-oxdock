@@ -1744,7 +1744,7 @@ impl<P: ProcessManager> ExecState<P> {
     }
 
     /// Bound unit-top `LET`/`CONST`/`FOR`-header tag or spelling fallback:
-    /// exact `(line, col)` coordinates select the bound tag through the
+    /// exact `site` selects the bound tag through the
     /// unit-top cache gate; misses fall back to spelling resolve and fail
     /// closed there. Single owner for every unit-top declaration
     /// (`Bind` right-hand sides, `FOR` headers with unit-top statements)
@@ -1757,12 +1757,11 @@ impl<P: ProcessManager> ExecState<P> {
         &self,
         clean_var: &str,
         decl_type: &str,
-        line: usize,
-        col: usize,
+        site: super::type_binder::DefSite,
     ) -> DiagnosticResult<TypeTag> {
         let unit = super::import::active_unit_key(self);
         self.closure
-            .verified_unit_top_bind_tag(&unit, &self.executed_import_sites, clean_var, line, col)
+            .verified_unit_top_bind_tag(&unit, &self.executed_import_sites, clean_var, site)
             .cloned()
             .map_or_else(|| self.resolve_tag(decl_type), Ok)
     }

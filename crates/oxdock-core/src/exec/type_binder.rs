@@ -230,12 +230,7 @@ fn declare(graph: &mut ScopeGraph, scope: ScopeId, name: String, is_const: bool)
 fn walk_lowered(graph: &mut ScopeGraph, root: ScopeId, lowered: &[LoweredStep], current: ScopeId) {
     for node in lowered {
         match node {
-            LoweredStep::Block {
-                body,
-                guard,
-                line,
-                col,
-            } => {
+            LoweredStep::Block { body, guard, site } => {
                 if guard
                     .as_ref()
                     .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
@@ -247,7 +242,7 @@ fn walk_lowered(graph: &mut ScopeGraph, root: ScopeId, lowered: &[LoweredStep], 
                     graph.unit,
                     Some(current),
                     ScopeKind::Block,
-                    DefSite::new(*line, *col),
+                    *site,
                     guard.clone(),
                 );
                 walk_lowered(graph, root, body, child);
@@ -264,7 +259,7 @@ fn walk_lowered(graph: &mut ScopeGraph, root: ScopeId, lowered: &[LoweredStep], 
 fn lowered_open_coords(lowered_body: &[LoweredStep]) -> Option<DefSite> {
     match lowered_body.first() {
         Some(LoweredStep::Leaf(step)) => Some(DefSite::from_step(step)),
-        Some(LoweredStep::Block { line, col, .. }) => Some(DefSite::new(*line, *col)),
+        Some(LoweredStep::Block { site, .. }) => Some(*site),
         None => None,
     }
 }
@@ -2670,8 +2665,7 @@ mod tests {
         let lowered = vec![LoweredStep::Block {
             guard: None,
             body: vec![leaf(StepKind::Break)],
-            line: 0,
-            col: 0,
+            site: DefSite::unknown(),
         }];
         let graph = build_scope_graph(UnitId::ENTRY, &lowered);
         assert_eq!(graph.scopes.len(), 2);
@@ -2873,8 +2867,7 @@ mod tests {
             LoweredStep::Block {
                 body: vec![leaf(StepKind::Break), leaf(StepKind::Break)],
                 guard: Some(dead_guard()),
-                line: 0,
-                col: 0,
+                site: DefSite::unknown(),
             },
             leaf(StepKind::Call {
                 name: "F".to_string(),
@@ -3033,8 +3026,7 @@ mod tests {
             LoweredStep::Block {
                 guard: None,
                 body: vec![funcdef("BLOCKED", Vec::new(), Vec::new())],
-                line: 0,
-                col: 0,
+                site: DefSite::unknown(),
             },
         ];
         let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
@@ -3225,8 +3217,7 @@ mod tests {
             LoweredStep::Block {
                 guard: None,
                 body: vec![bind("$inner", false)],
-                line: 0,
-                col: 0,
+                site: DefSite::unknown(),
             },
         ];
         let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
@@ -3564,8 +3555,7 @@ mod tests {
                     name: "$other".to_string(),
                 }),
             })],
-            line: 0,
-            col: 0,
+            site: DefSite::unknown(),
         }];
         let scopes = build_scope_graph(UnitId::ENTRY, &bad_void);
         assert!(bind_program_stub(&bad_void, &scopes).is_err());
@@ -3580,8 +3570,7 @@ mod tests {
                     name: "$other".to_string(),
                 }),
             })],
-            line: 0,
-            col: 0,
+            site: DefSite::unknown(),
         }];
         let scopes = build_scope_graph(UnitId::ENTRY, &bad_unknown);
         assert!(bind_program_stub(&bad_unknown, &scopes).is_err());
@@ -3611,8 +3600,7 @@ mod tests {
                     bind_rhs("$x", "$x", false),
                     echo_var("$x"),
                 ],
-                line: 0,
-                col: 0,
+                site: DefSite::unknown(),
             },
         ];
         let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
@@ -3699,8 +3687,7 @@ mod tests {
                 qualified_bind("$a"),
                 qualified_bind("$b"),
             ],
-            line: 0,
-            col: 0,
+            site: DefSite::unknown(),
         }];
         let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
         let mut snapshot = super::super::state::TypeSnapshot::new();
@@ -3726,14 +3713,12 @@ mod tests {
             LoweredStep::Block {
                 guard: None,
                 body: vec![host_import_leaf(), qualified_bind("$a")],
-                line: 0,
-                col: 0,
+                site: DefSite::unknown(),
             },
             LoweredStep::Block {
                 guard: None,
                 body: vec![qualified_bind("$b")],
-                line: 0,
-                col: 0,
+                site: DefSite::unknown(),
             },
         ];
         let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
@@ -3775,14 +3760,12 @@ mod tests {
                     }),
                     bare_bind("$a"),
                 ],
-                line: 0,
-                col: 0,
+                site: DefSite::unknown(),
             },
             LoweredStep::Block {
                 guard: None,
                 body: vec![bare_bind("$b")],
-                line: 0,
-                col: 0,
+                site: DefSite::unknown(),
             },
         ];
         let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
@@ -3852,8 +3835,7 @@ mod tests {
                 func_names: Vec::new(),
                 type_names: vec!["TAG".to_string()],
             })],
-            line: 0,
-            col: 0,
+            site: DefSite::unknown(),
         }];
         let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
         let mut snapshot = super::super::state::TypeSnapshot::new();
@@ -3913,8 +3895,7 @@ mod tests {
                 path: "lib".to_string(),
                 alias: "L".to_string(),
             })],
-            line: 0,
-            col: 0,
+            site: DefSite::unknown(),
         }];
         let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
         let snapshot = super::super::state::TypeSnapshot::new();
@@ -3975,8 +3956,7 @@ mod tests {
                 func_names: Vec::new(),
                 type_names: vec!["TAG".to_string()],
             })],
-            line: 0,
-            col: 0,
+            site: DefSite::unknown(),
         }];
         let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
         let mut snapshot = super::super::state::TypeSnapshot::new();
@@ -4547,8 +4527,7 @@ mod tests {
                     func_names: Vec::new(),
                     type_names: Vec::new(),
                 })],
-                line: 0,
-                col: 0,
+                site: DefSite::unknown(),
             },
             LoweredStep::Block {
                 guard: Some(dead_guard()),
@@ -4556,8 +4535,7 @@ mod tests {
                     path: "dead.oxfile".to_string(),
                     alias: "D".to_string(),
                 })],
-                line: 0,
-                col: 0,
+                site: DefSite::unknown(),
             },
             leaf(StepKind::Call {
                 name: "F".to_string(),
@@ -4609,8 +4587,7 @@ mod tests {
                         name: "$top".to_string(),
                     }),
                 })],
-                line: 0,
-                col: 0,
+                site: DefSite::unknown(),
             },
             leaf(StepKind::FuncDef {
                 name: "F".to_string(),

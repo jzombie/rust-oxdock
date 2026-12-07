@@ -220,11 +220,10 @@ struct HarvestedFuncView<'a> {
     return_spelling: &'a str,
     is_async: bool,
     body: Arc<[Step]>,
-    /// Definition-site coordinates: select the bound signature
+    /// Definition site: selects the bound signature
     /// through the unit-top cache gate, like every other `FUNC`
     /// definition path.
-    line: usize,
-    col: usize,
+    site: super::type_binder::DefSite,
 }
 
 /// Execute `IMPORT [[F, G FROM "<path>" (AS <ALIAS>)?]]`: load the
@@ -397,8 +396,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                     return_spelling: raw.return_spelling.as_str(),
                     is_async: raw.is_async,
                     body: Arc::clone(&raw.body),
-                    line: raw.line,
-                    col: raw.col,
+                    site: raw.site,
                 })
                 .or_else(|| {
                     steps.iter().find_map(|step| match &step.kind {
@@ -414,8 +412,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                             return_spelling: return_type.as_str(),
                             is_async: *is_async,
                             body: Arc::from(body.as_slice()),
-                            line: step.line,
-                            col: step.col,
+                            site: super::type_binder::DefSite::from_step(step),
                         }),
                         _ => None,
                     })
@@ -435,8 +432,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                     name,
                     params: def.params,
                     return_spelling: def.return_spelling,
-                    line: def.line,
-                    col: def.col,
+                    site: def.site,
                 },
             )?;
             // Owner-tagged with the module: calls resolve names against
@@ -455,10 +451,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                             def.is_async,
                             Arc::clone(&def.body),
                             &key,
-                            super::native::DefSite {
-                                line: def.line,
-                                col: def.col,
-                            },
+                            def.site,
                         )?;
                     }
                 }
@@ -473,10 +466,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                             Arc::clone(&def.body),
                             Some(&key),
                             None,
-                            super::native::DefSite {
-                                line: def.line,
-                                col: def.col,
-                            },
+                            def.site,
                         )?;
                     }
                 }
@@ -1222,8 +1212,7 @@ pub(crate) fn import_file<P: ProcessManager>(
                             name,
                             params,
                             return_spelling: return_type,
-                            line: step.line,
-                            col: step.col,
+                            site: super::type_binder::DefSite::from_step(step),
                         },
                     )?;
                     // Share the defining file's `top_funcs` body for this
@@ -1235,8 +1224,9 @@ pub(crate) fn import_file<P: ProcessManager>(
                         .get(&key)
                         .and_then(|record| record.top_funcs.get(name))
                         .and_then(|defs| {
-                            defs.iter()
-                                .find(|raw| raw.line == step.line && raw.col == step.col)
+                            defs.iter().find(|raw| {
+                                raw.site == super::type_binder::DefSite::from_step(step)
+                            })
                         })
                         .map(|raw| Arc::clone(&raw.body))
                         .unwrap_or_else(|| Arc::from(body.as_slice()));
@@ -1248,10 +1238,7 @@ pub(crate) fn import_file<P: ProcessManager>(
                         *is_async,
                         shared,
                         &key,
-                        super::native::DefSite {
-                            line: step.line,
-                            col: step.col,
-                        },
+                        super::type_binder::DefSite::from_step(step),
                     )?;
                     // Init ran before registration, so the `seal_canonical_jail`
                     // hook in definition execution missed the canonical slot
@@ -1673,8 +1660,7 @@ pub(super) fn collect_top_funcs(steps: &[Step]) -> HashMap<String, Vec<RawFuncDe
                 body: Arc::from(body.as_slice()),
                 guard: step.guard.clone(),
                 jail: None,
-                line: step.line,
-                col: step.col,
+                site: super::type_binder::DefSite::from_step(step),
             });
         }
     }

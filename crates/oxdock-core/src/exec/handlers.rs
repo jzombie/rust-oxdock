@@ -37,6 +37,7 @@ use super::io::{StreamHandle, TaskTee, TeeStream, write_stderr, write_stdout};
 use super::native::FuncBody;
 use super::state::{CallSiteFrame, ExecState, MAX_CALL_DEPTH, RawFuncDef, TaskPhase};
 use super::steps::{Flow, StepCtx, TtyRequest};
+use super::type_binder::DefSite;
 use oxdock_pipe::{KeeperGuard, PipeHandle, PipeInner, SharedOutput};
 
 /// Map a Flow reaching a context-free boundary (pipeline top, thread join)
@@ -2217,8 +2218,7 @@ pub(crate) fn with_io<P: ProcessManager>(
         out_pipe,
         stdin_pipe,
         tty,
-        line: 0,
-        col: 0,
+        site: DefSite::unknown(),
     })
 }
 
@@ -2540,8 +2540,7 @@ pub(crate) struct ForLoop<'a> {
     pub(crate) val_type: &'a str,
     pub(crate) in_expr: &'a Expr,
     pub(crate) body: &'a [Step],
-    pub(crate) line: usize,
-    pub(crate) col: usize,
+    pub(crate) site: DefSite,
 }
 
 pub(crate) fn for_loop<P: ProcessManager>(
@@ -2555,14 +2554,13 @@ pub(crate) fn for_loop<P: ProcessManager>(
         val_type,
         in_expr,
         body,
-        line,
-        col,
+        site,
     } = args;
     let iterable = super::args::evaluate_expr(in_expr, cx)?;
     let clean_val_var = strip_sigil(val_var).to_string();
     let val_tag = cx
         .state
-        .bound_bind_tag_or_resolve(&clean_val_var, val_type, line, col)?;
+        .bound_bind_tag_or_resolve(&clean_val_var, val_type, site)?;
 
     if let Some(items) = iterable.as_list() {
         for (i, item) in items.iter().enumerate() {
@@ -2573,10 +2571,10 @@ pub(crate) fn for_loop<P: ProcessManager>(
             // header-scope rule); re-marking an already-live header
             // is idempotent, and the per-iteration pop clears it.
             let unit = super::import::active_unit_key(cx.state);
-            cx.state.enter_scope(&unit, line, col);
+            cx.state.enter_scope(&unit, site);
             if let Some(idx_name) = key_var {
                 let clean_idx = strip_sigil(idx_name).to_string();
-                let kt = resolve_for_key_tag(cx.state, &clean_idx, key_type, line, col)?
+                let kt = resolve_for_key_tag(cx.state, &clean_idx, key_type, site)?
                     .unwrap_or(TypeTag::Int);
                 cx.state.declare_var(
                     clean_idx,
@@ -2623,7 +2621,7 @@ pub(crate) fn for_loop<P: ProcessManager>(
         keys.sort();
 
         // Map keys are strings: only a STRING key binding is valid here.
-        let kt = resolve_for_key_tag(cx.state, &clean_key_var, key_type, line, col)?
+        let kt = resolve_for_key_tag(cx.state, &clean_key_var, key_type, site)?
             .unwrap_or(TypeTag::String);
         if !matches!(kt, TypeTag::String) {
             return Err(diag::eval_for_map_key_type(kt.name()));
@@ -2633,7 +2631,7 @@ pub(crate) fn for_loop<P: ProcessManager>(
             // Same header-scope rule as the list arm: the FOR step
             // opens the scope the binder walked.
             let unit = super::import::active_unit_key(cx.state);
-            cx.state.enter_scope(&unit, line, col);
+            cx.state.enter_scope(&unit, site);
             cx.state.declare_var(
                 clean_key_var.clone(),
                 TypeTag::String,
@@ -2684,8 +2682,7 @@ pub(crate) struct DefineFunc<'a> {
     pub(crate) return_type: &'a str,
     pub(crate) is_async: bool,
     pub(crate) body: &'a [Step],
-    pub(crate) line: usize,
-    pub(crate) col: usize,
+    pub(crate) site: DefSite,
 }
 
 pub(crate) fn define_func<P: ProcessManager>(
@@ -2698,12 +2695,11 @@ pub(crate) fn define_func<P: ProcessManager>(
         return_type,
         is_async,
         body,
-        line,
-        col,
+        site,
     } = def;
     // Resolution scopes to the defining file's unit (owner on the
     // module stack), never the importer's active unit. Exact
-    // `(line, col)` coordinates select the bound signature; the
+    // `site` coordinates select the bound signature; the
     // unit-top cache gate enforces unconditional executed imports.
     let owner_unit = super::import::unit_key(cx.state.current_module().as_deref()).to_string();
     let super::native::ResolvedFuncSig {
@@ -2716,8 +2712,7 @@ pub(crate) fn define_func<P: ProcessManager>(
             name,
             params,
             return_spelling: return_type,
-            line,
-            col,
+            site,
         },
     )?;
     // Runtime counterpart of the parse-time scope validation; the single
@@ -2752,7 +2747,7 @@ pub(crate) fn define_func<P: ProcessManager>(
         .modules
         .get(&owner_unit)
         .and_then(|record| record.top_funcs.get(name))
-        .and_then(|defs| defs.iter().find(|raw| raw.line == line && raw.col == col))
+        .and_then(|defs| defs.iter().find(|raw| raw.site == site))
         .map(|raw| Arc::clone(&raw.body))
         .unwrap_or_else(|| Arc::from(body));
     cx.state.functions.define_script(
@@ -2764,12 +2759,12 @@ pub(crate) fn define_func<P: ProcessManager>(
         shared_body,
         owner.as_deref(),
         def_jail.clone(),
-        super::native::DefSite { line, col },
+        site,
     )?;
     if let Some(jail) = def_jail {
         // One unit lookup: the entry record lives under the sentinel
         // like any module, so jail sealing shares the frame-walk view.
-        // The seal keys on the executing definition site (line, col),
+        // The seal keys on the executing definition site,
         // the same identity the body lookup above and the bound
         // signature use: a guard-skipped sibling with identical
         // params stays unsealed, and re-execution never seals a
@@ -2780,9 +2775,7 @@ pub(crate) fn define_func<P: ProcessManager>(
             .get_mut(&owner_unit)
             .map(|record| &mut record.top_funcs);
         if let Some(defs) = bucket.and_then(|tops| tops.get_mut(name))
-            && let Some(raw) = defs
-                .iter_mut()
-                .find(|r| r.jail.is_none() && r.line == line && r.col == col)
+            && let Some(raw) = defs.iter_mut().find(|r| r.jail.is_none() && r.site == site)
         {
             raw.jail = Some(jail.clone());
         }
@@ -2810,7 +2803,7 @@ fn build_script_entry<P: ProcessManager>(
 ) -> oxdock_diagnostics::DiagnosticResult<super::native::FuncEntry<P>> {
     // Unit-top frame hits reuse compile-once signatures and proofs;
     // forward refs and skipped harvests fall back to defining-unit
-    // spelling resolve. Exact `(line, col)` coordinates prevent
+    // spelling resolve. Exact `site` coordinates prevent
     // shadowed `L::T` functions from aliasing; the cache gate
     // enforces unconditional executed imports.
     let unit = super::import::unit_key(module.as_deref()).to_string();
@@ -2824,8 +2817,7 @@ fn build_script_entry<P: ProcessManager>(
             name,
             params: &raw.params,
             return_spelling: &raw.return_spelling,
-            line: raw.line,
-            col: raw.col,
+            site: raw.site,
         },
     )?;
     Ok(super::native::FuncEntry {
@@ -2859,8 +2851,7 @@ fn build_script_entry<P: ProcessManager>(
                 return_spelling: raw.return_spelling.clone(),
                 is_async: raw.is_async,
                 body: Arc::clone(&raw.body),
-                line: raw.line,
-                col: raw.col,
+                site: raw.site,
                 module,
                 // Sealed at definition execution, carried here: the frame
                 // walk serves the def as its file left it, never caller
@@ -3057,11 +3048,7 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
             // block-local defs, never-bound entries) push a bare
             // frame, exactly like expression blocks.
             let func_scope = cx.state.closure.scopes.get(&owner_unit).and_then(|graph| {
-                super::type_binder::func_scope_id(
-                    graph,
-                    super::base_name(name),
-                    super::type_binder::DefSite::new(def.line, def.col),
-                )
+                super::type_binder::func_scope_id(graph, super::base_name(name), def.site)
             });
             match func_scope {
                 Some(id) => cx.state.push_mapped_scope(&owner_unit, id),
@@ -3334,9 +3321,9 @@ pub(crate) fn while_loop<P: ProcessManager>(
         // arm rule, shared with `execute_scoped_steps`); empty bodies
         // take a bare frame.
         match super::steps::first_step_coords(body) {
-            Some((line, col)) => {
+            Some(site) => {
                 let unit = super::import::active_unit_key(cx.state);
-                cx.state.enter_scope(&unit, line, col);
+                cx.state.enter_scope(&unit, site);
             }
             None => cx.state.push_scope(),
         }
@@ -3374,11 +3361,10 @@ fn resolve_for_key_tag<P: ProcessManager>(
     state: &ExecState<P>,
     clean_key: &str,
     key_type: Option<&str>,
-    line: usize,
-    col: usize,
+    site: DefSite,
 ) -> DiagnosticResult<Option<TypeTag>> {
     key_type
-        .map(|spelling| state.bound_bind_tag_or_resolve(clean_key, spelling, line, col))
+        .map(|spelling| state.bound_bind_tag_or_resolve(clean_key, spelling, site))
         .transpose()
 }
 
@@ -3388,14 +3374,13 @@ pub(crate) fn assign<P: ProcessManager>(
     decl_type: String,
     expr: &Expr,
     is_const: bool,
-    line: usize,
-    col: usize,
+    site: DefSite,
 ) -> DiagnosticResult<()> {
     let value = super::args::evaluate_expr(expr, cx)?;
     let clean_var = strip_sigil(var).to_string();
     let tag = cx
         .state
-        .bound_bind_tag_or_resolve(&clean_var, &decl_type, line, col)?;
+        .bound_bind_tag_or_resolve(&clean_var, &decl_type, site)?;
     cx.state.declare_binding(clean_var, tag, value, is_const)?;
     Ok(())
 }
@@ -3441,8 +3426,7 @@ pub(crate) struct AssignCapture<'a> {
     pub(crate) decl_type: &'a str,
     pub(crate) cmd: &'a StepKind,
     pub(crate) is_const: bool,
-    pub(crate) line: usize,
-    pub(crate) col: usize,
+    pub(crate) site: DefSite,
 }
 
 pub(crate) fn assign_capture<P: ProcessManager>(
@@ -3458,8 +3442,7 @@ pub(crate) fn assign_capture<P: ProcessManager>(
         decl_type,
         cmd,
         is_const,
-        line,
-        col,
+        site,
     } = args;
     let kw = if is_const { KEYWORD_CONST } else { KEYWORD_LET };
     match peel_capture_command(cx, cmd)? {
@@ -3508,7 +3491,7 @@ pub(crate) fn assign_capture<P: ProcessManager>(
             let clean_var = strip_sigil(var).to_string();
             let tag = cx
                 .state
-                .bound_bind_tag_or_resolve(&clean_var, decl_type, line, col)?;
+                .bound_bind_tag_or_resolve(&clean_var, decl_type, site)?;
             cx.state.declare_binding(clean_var, tag, value, is_const)?;
             return Ok(Flow::Done);
         }
@@ -3558,7 +3541,7 @@ pub(crate) fn assign_capture<P: ProcessManager>(
             let clean_var = strip_sigil(var).to_string();
             let tag = cx
                 .state
-                .bound_bind_tag_or_resolve(&clean_var, decl_type, line, col)?;
+                .bound_bind_tag_or_resolve(&clean_var, decl_type, site)?;
             cx.state.declare_binding(clean_var, tag, value, is_const)?;
             return Ok(Flow::Done);
         }
@@ -3583,8 +3566,7 @@ pub(crate) fn assign_capture<P: ProcessManager>(
         // A `WITH_IO [tty]` capture re-resolves its own request when the
         // inner step runs through `with_io`; ambient carriage stays empty.
         tty: cx.tty,
-        line: 0,
-        col: 0,
+        site: DefSite::unknown(),
     })?;
     match flow {
         Flow::Done => {}
@@ -3607,7 +3589,7 @@ pub(crate) fn assign_capture<P: ProcessManager>(
     let clean_var = strip_sigil(var).to_string();
     let tag = cx
         .state
-        .bound_bind_tag_or_resolve(&clean_var, decl_type, line, col)?;
+        .bound_bind_tag_or_resolve(&clean_var, decl_type, site)?;
     cx.state
         .declare_binding(clean_var, tag, Value::string(text), is_const)?;
     Ok(Flow::Done)
@@ -4810,8 +4792,7 @@ pub(crate) fn dispatch_for_loop<P: ProcessManager>(
             val_type: var_type,
             in_expr,
             body,
-            line: 0,
-            col: 0,
+            site: DefSite::unknown(),
         },
     )?)
 }
@@ -4900,8 +4881,7 @@ pub(crate) fn dispatch_func_def<P: ProcessManager>(
             return_type,
             is_async: *is_async,
             body,
-            line: 0,
-            col: 0,
+            site: DefSite::unknown(),
         },
     )
 }
@@ -5058,8 +5038,7 @@ pub(crate) struct AssignAsync<'a> {
     pub(crate) decl_type: &'a str,
     pub(crate) body: &'a [Step],
     pub(crate) is_const: bool,
-    pub(crate) line: usize,
-    pub(crate) col: usize,
+    pub(crate) site: DefSite,
 }
 
 pub(crate) fn dispatch_assign_async<P: ProcessManager>(
@@ -5071,8 +5050,7 @@ pub(crate) fn dispatch_assign_async<P: ProcessManager>(
         decl_type,
         body,
         is_const,
-        line,
-        col,
+        site,
     } = args;
     // Generate a unique task ID. Allocation refuses past the live-task
     // cap, so a spawn storm fails the step loudly instead of wedging
@@ -5209,7 +5187,7 @@ pub(crate) fn dispatch_assign_async<P: ProcessManager>(
     let clean_var = strip_sigil(var).to_string();
     let tag = cx
         .state
-        .bound_bind_tag_or_resolve(&clean_var, decl_type, line, col)?;
+        .bound_bind_tag_or_resolve(&clean_var, decl_type, site)?;
     cx.state
         .declare_binding(clean_var, tag, Value::handle(task_id), is_const)?;
     Ok(())
@@ -5441,8 +5419,7 @@ pub(crate) struct AwaitBind<'a> {
     pub(crate) out_type: &'a str,
     pub(crate) task_var: &'a str,
     pub(crate) is_const: bool,
-    pub(crate) line: usize,
-    pub(crate) col: usize,
+    pub(crate) site: DefSite,
 }
 
 pub(crate) fn dispatch_await_capture<P: ProcessManager>(
@@ -5454,8 +5431,7 @@ pub(crate) fn dispatch_await_capture<P: ProcessManager>(
         out_type,
         task_var,
         is_const,
-        line,
-        col,
+        site,
     } = args;
     let kw = if is_const { KEYWORD_CONST } else { KEYWORD_LET };
     let entry = resolve_task_entry(task_var, cx)?;
@@ -5476,7 +5452,7 @@ pub(crate) fn dispatch_await_capture<P: ProcessManager>(
     let clean_out = strip_sigil(out_var).to_string();
     let tag = cx
         .state
-        .bound_bind_tag_or_resolve(&clean_out, out_type, line, col)?;
+        .bound_bind_tag_or_resolve(&clean_out, out_type, site)?;
     cx.state.declare_binding(clean_out, tag, value, is_const)?;
     Ok(())
 }
@@ -5557,7 +5533,14 @@ pub(crate) fn dispatch_bind_step<P: ProcessManager>(
     };
     use oxdock_parser::BindRhs;
     match rhs {
-        BindRhs::Expr(expr) => assign(cx, var, decl_type.clone(), expr, *is_const, 0, 0),
+        BindRhs::Expr(expr) => assign(
+            cx,
+            var,
+            decl_type.clone(),
+            expr,
+            *is_const,
+            DefSite::unknown(),
+        ),
         BindRhs::Capture(cmd) => Ok(top_level_flow(assign_capture(
             cx,
             AssignCapture {
@@ -5567,8 +5550,7 @@ pub(crate) fn dispatch_bind_step<P: ProcessManager>(
                 decl_type,
                 cmd,
                 is_const: *is_const,
-                line: 0,
-                col: 0,
+                site: DefSite::unknown(),
             },
         )?)?),
         BindRhs::Async(body) => Ok(dispatch_assign_async(
@@ -5578,8 +5560,7 @@ pub(crate) fn dispatch_bind_step<P: ProcessManager>(
                 decl_type,
                 body,
                 is_const: *is_const,
-                line: 0,
-                col: 0,
+                site: DefSite::unknown(),
             },
         )?),
         BindRhs::Await { task_var, .. } => Ok(dispatch_await_capture(
@@ -5589,8 +5570,7 @@ pub(crate) fn dispatch_bind_step<P: ProcessManager>(
                 out_type: decl_type,
                 task_var,
                 is_const: *is_const,
-                line: 0,
-                col: 0,
+                site: DefSite::unknown(),
             },
         )?),
     }

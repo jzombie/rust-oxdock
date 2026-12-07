@@ -881,8 +881,7 @@ pub(super) struct SingleStepArgs<'a, P: ProcessManager> {
     pub(super) out_pipe: Option<Arc<PipeInner>>,
     pub(super) stdin_pipe: Option<Arc<PipeInner>>,
     pub(super) tty: Option<TtyRequest>,
-    pub(super) line: usize,
-    pub(super) col: usize,
+    pub(super) site: super::type_binder::DefSite,
 }
 
 /// Execute a single step with an explicit generation and index.
@@ -903,8 +902,7 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
         out_pipe,
         stdin_pipe,
         tty,
-        line,
-        col,
+        site,
     } = args;
     let mut cx = StepCtx {
         state,
@@ -1149,7 +1147,7 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
             decl_type,
             is_const,
             rhs: oxdock_parser::BindRhs::Expr(expr),
-        } => handlers::assign(&mut cx, var, decl_type.clone(), expr, *is_const, line, col),
+        } => handlers::assign(&mut cx, var, decl_type.clone(), expr, *is_const, site),
         StepKind::Bind {
             var,
             decl_type,
@@ -1162,8 +1160,7 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
                 decl_type,
                 body,
                 is_const: *is_const,
-                line,
-                col,
+                site,
             },
         ),
         StepKind::Bind {
@@ -1178,8 +1175,7 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
                 out_type: decl_type,
                 task_var,
                 is_const: *is_const,
-                line,
-                col,
+                site,
             },
         ),
         StepKind::Set { var, expr } => handlers::set_var_value(&mut cx, var, expr),
@@ -1198,7 +1194,7 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
         // Flow path straight from its arm, so there is no pre-match
         // gate and zero `unreachable!()` branches.
         compound_step_pat!() => {
-            return dispatch_flow_step(cmd, &mut cx, generation, idx, line, col);
+            return dispatch_flow_step(cmd, &mut cx, generation, idx, site);
         }
     }?;
     Ok(Flow::Done)
@@ -1288,7 +1284,7 @@ fn execute_steps_inner<P: ProcessManager>(args: InnerArgs<'_, P>) -> DiagnosticR
         if step.scope_enter > 0 {
             let unit = super::import::active_unit_key(state);
             for _ in 0..step.scope_enter {
-                state.enter_block_scope(&unit, step.line, step.col);
+                state.enter_block_scope(&unit, super::type_binder::DefSite::from_step(step));
             }
         }
         // One position wrap per iteration: the closure funnels every
@@ -1315,8 +1311,7 @@ fn execute_steps_inner<P: ProcessManager>(args: InnerArgs<'_, P>) -> DiagnosticR
                     out_pipe: out_pipe.clone(),
                     stdin_pipe: stdin_pipe.clone(),
                     tty: None,
-                    line: step.line,
-                    col: step.col,
+                    site: super::type_binder::DefSite::from_step(step),
                 })?;
                 if matches!(
                     &step.kind,
@@ -1630,8 +1625,8 @@ pub(super) fn execute_scoped_remote_body<P: ProcessManager>(
 /// uses (first lowered element), so scoped bodies, loop bodies, and
 /// the walk agree without sharing code. `None` for empty bodies,
 /// which own no compile-time scope.
-pub(super) fn first_step_coords(steps: &[Step]) -> Option<(usize, usize)> {
-    steps.first().map(|step| (step.line, step.col))
+pub(super) fn first_step_coords(steps: &[Step]) -> Option<super::type_binder::DefSite> {
+    steps.first().map(super::type_binder::DefSite::from_step)
 }
 
 /// Execute steps inside a fresh lexical scope (IF branches, TIMEOUT bodies).
@@ -1654,9 +1649,9 @@ pub(super) fn execute_scoped_steps<P: ProcessManager>(
     // Arm scope marking rides the body's first step (the binder's
     // arm-open rule); empty bodies take a bare frame.
     match first_step_coords(steps) {
-        Some((line, col)) => {
+        Some(site) => {
             let unit = super::import::active_unit_key(state);
-            state.enter_scope(&unit, line, col);
+            state.enter_scope(&unit, site);
         }
         None => state.push_scope(),
     }
@@ -1690,8 +1685,7 @@ fn dispatch_flow_step<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     generation: usize,
     idx: usize,
-    line: usize,
-    col: usize,
+    site: super::type_binder::DefSite,
 ) -> DiagnosticResult<Flow> {
     // Single import-dispatch owner (`handlers::run_import`, shared
     // with the pipeline table via `dispatch_import` and the pre-pass):
@@ -1721,8 +1715,7 @@ fn dispatch_flow_step<P: ProcessManager>(
                     return_type,
                     is_async: *is_async,
                     body,
-                    line,
-                    col,
+                    site,
                 },
             )?;
             Ok(Flow::Done)
@@ -1751,8 +1744,7 @@ fn dispatch_flow_step<P: ProcessManager>(
                 val_type: var_type,
                 in_expr,
                 body,
-                line,
-                col,
+                site,
             },
         ),
         StepKind::If {
@@ -1791,8 +1783,7 @@ fn dispatch_flow_step<P: ProcessManager>(
                 decl_type,
                 cmd,
                 is_const: *is_const,
-                line,
-                col,
+                site,
             },
         ),
         _ => {
