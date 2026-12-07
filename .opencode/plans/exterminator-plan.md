@@ -896,6 +896,31 @@ deletion, so the binder error paths have stable owners.
    code with this diff, green on the clean re-run, seed
    side-effect reverted.)
 
+    Slice BitSet-3a landed (uncommitted): `INSPECT` virtual entry,
+    single owner. `native.rs` gains a free `inspect_virtual_meta()`
+    constructor (stateless, so one definition serves every
+    `P: ProcessManager`); `FUNCTIONS()` and `DESCRIBE()` project
+    from it instead of restating the `FuncMeta` literal, resolving
+    both `TODO: Make a "virtual function"` sites with byte-identical
+    output. Pin: the parity e2e asserts `FUNCTIONS()` contains
+    `INSPECT` and `DESCRIBE("INSPECT")` names it with its summary.
+    Neuter: rewriting the constructor summary fails the e2e.
+    Attempted and abandoned in the same slice: scope-gated
+    script-func introspection. `BoundFuncSig.scope` is the func
+    *body* scope, which pops on return while the func stays
+    registered and callable, so a defining-scope liveness gate
+    wrongly suppresses `SCRIPT::F` from top-level `FUNCTIONS()`
+    after `F()` returns (caught by the parity e2e, reverted).
+    Func visibility follows registration order, not defining-scope
+    liveness (unlike aliases, which declare the permanently live
+    unit root); retention-sourcing the listing would additionally
+    newly list not-yet-defined funcs. Sourcing waits on nested-func
+    binding, not on gating. Gates re-verified after the hoist:
+    `cargo test --workspace --tests` 2972/0 across 69 suites,
+    `cargo clippy --workspace --all-targets --all-features
+    -- -D warnings` clean, `cargo fmt --check` clean, fuzz seed file
+    untouched.
+
 ## 7c. RetainedTypeHarvest origin enum (done)
 
 `RetainedTypeHarvest` in `crates/oxdock-core/src/exec/state.rs` now

@@ -6648,6 +6648,28 @@ pub(crate) fn apply_host_module<P: ProcessManager>(
     }
 }
 
+/// Synthetic metadata for `INSPECT`: a dedicated AST/RPN node
+/// taking a variable, never a registry entry, so introspection
+/// cannot read it from the registry like every other function.
+/// Single owner for the virtual entry: `FUNCTIONS()` and
+/// `DESCRIBE()` project from here instead of restating the
+/// literal, so the two surfaces cannot drift. A free function
+/// (not an `ExecState` method): the entry depends on no run state,
+/// so one definition serves every `P: ProcessManager`.
+fn inspect_virtual_meta() -> FuncMeta {
+    FuncMeta {
+        name: KEYWORD_INSPECT.to_string(),
+        module: STD_MODULE_NAME.to_string(),
+        kind: FuncKind::HostCtx,
+        params: None,
+        returns: Some(TypeTag::Map),
+        rpn: false,
+        summary: "Inspect a variable binding.",
+        docs: "INSPECT($var): dedicated AST node taking a variable, not a value.",
+        examples: &[],
+    }
+}
+
 impl<P: ProcessManager> ExecState<P> {
     /// Register one [`HostModule`]: every function becomes callable as
     /// `MODULE::NAME`, every type joins the run's name directory.
@@ -6668,19 +6690,8 @@ impl<P: ProcessManager> ExecState<P> {
     /// All visible functions: natives plus hosts plus current DSL definitions.
     pub fn list_functions(&self) -> Vec<FuncMeta> {
         let mut out: Vec<FuncMeta> = self.functions.entries_metas().into_iter().collect();
-        // TODO: Make a "virtual function" and don't hardcode
         if !out.iter().any(|m| m.name == KEYWORD_INSPECT) {
-            out.push(FuncMeta {
-                name: KEYWORD_INSPECT.to_string(),
-                module: STD_MODULE_NAME.to_string(),
-                kind: FuncKind::HostCtx,
-                params: None,
-                returns: Some(TypeTag::Map),
-                rpn: false,
-                summary: "Inspect a variable binding.",
-                docs: "INSPECT($var): dedicated AST node taking a variable, not a value.",
-                examples: &[],
-            });
+            out.push(inspect_virtual_meta());
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
@@ -6691,19 +6702,10 @@ impl<P: ProcessManager> ExecState<P> {
         if let Some(meta) = self.functions.meta(name) {
             return Some(meta_to_value(&meta));
         }
-        // TODO: Make a "virtual function" and don't hardcode
+        // Virtual entry (`inspect_virtual_meta` above): `INSPECT`
+        // is a dedicated AST node, never a registry entry.
         if name == KEYWORD_INSPECT {
-            return Some(meta_to_value(&FuncMeta {
-                name: KEYWORD_INSPECT.to_string(),
-                module: STD_MODULE_NAME.to_string(),
-                kind: FuncKind::HostCtx,
-                params: None,
-                returns: Some(TypeTag::Map),
-                rpn: false,
-                summary: "Inspect a variable binding.",
-                docs: "INSPECT($var): dedicated AST node taking a variable, not a value.",
-                examples: &[],
-            }));
+            return Some(meta_to_value(&inspect_virtual_meta()));
         }
         None
     }

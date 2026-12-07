@@ -20016,6 +20016,11 @@ fn introspection_exact_parity_for_lists_and_describes() {
             ASSERT_CONTAINS $names "SCRIPT::F"
             LET $bare: BOOL = CONTAINS($names, "F")
             ASSERT_EQ $bare false
+            LET $has_inspect: BOOL = CONTAINS($names, "INSPECT")
+            ASSERT_EQ $has_inspect true
+            LET $insp: MAP<ANY> = DESCRIBE("INSPECT")
+            ASSERT_EQ $insp.name "INSPECT"
+            ASSERT_CONTAINS $insp.summary "variable"
         "#},
         super::native::std_module_table(),
     )
