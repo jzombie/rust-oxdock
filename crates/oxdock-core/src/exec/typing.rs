@@ -1579,6 +1579,30 @@ impl<P: ProcessManager> ExecState<P> {
             .is_some_and(|(x, y)| tags_equal(&x, &y))
     }
 
+    /// Bound unit-top `LET`/`CONST`/`FOR`-header tag or spelling fallback:
+    /// exact `(line, col)` coordinates select the bound tag through the
+    /// unit-top cache gate; misses fall back to spelling resolve and fail
+    /// closed there. Single owner for every unit-top declaration
+    /// (`Bind` right-hand sides, `FOR` headers with unit-top statements)
+    /// so the forms can never disagree. Block, branch, loop-body, and
+    /// `FUNC` declarations always miss (their binds carry
+    /// `is_unit_top: false`) and resolve spellings at runtime.
+    /// The fallback reads the active unit's live namespace, so bare
+    /// harvests gate on execution position exactly like before.
+    pub(crate) fn bound_bind_tag_or_resolve(
+        &self,
+        clean_var: &str,
+        decl_type: &str,
+        line: usize,
+        col: usize,
+    ) -> DiagnosticResult<TypeTag> {
+        let unit = super::import::active_unit_key(self);
+        self.closure
+            .verified_unit_top_bind_tag(&unit, &self.executed_import_sites, clean_var, line, col)
+            .cloned()
+            .map_or_else(|| self.resolve_tag(decl_type), Ok)
+    }
+
     /// Type exports per file key from live modules.
     pub(crate) fn module_type_exports(state: &ExecState<P>) -> HashMap<String, Vec<String>> {
         module_type_exports_map(state)

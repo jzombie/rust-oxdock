@@ -680,11 +680,26 @@ union narrowing and missing-return detection across untaken arms.
    resolutions) rides the moved-identical logic with no dedicated
    true-path pin in the suite. Amend: narrowed to `pub(crate) fn`
    (single crate-internal caller; no public API expansion).
-   Full workspace suite re-verified
-   green after the slice (EXIT=0, zero failures, 2962 passed;
-   oxdock-core lib 652 ok; `cargo clippy --workspace
-   --all-targets --all-features -- -D warnings` green;
-   `cargo fmt --check` clean).
+   Full workspace suite re-verified green after the slice (EXIT=0,
+   zero failures, 2962 passed; oxdock-core lib 652 ok; `cargo clippy
+   --workspace --all-targets --all-features -- -D warnings` green;
+   `cargo fmt --check` clean). Committed as `3ae003c0`.
+   Slice 23 landed (uncommitted): bind-gate owner moves in full.
+   `ExecState::bound_bind_tag_or_resolve` lives once in `typing.rs`
+   (verified unit-top gate plus `self.resolve_tag` fallback,
+   verbatim, so execution-position bare-harvest gating is
+   unchanged); `handlers.rs` deletes its local copy and routes
+   all seven call sites plus the `FOR`-key helper through the
+   method. The `execute_call_entry` comment keeps its accurate
+   `resolve_tag` wording; no grep-gaming renames. Pins:
+   `capture_bind_serves_bound_tag_without_spelling`,
+   `for_loop_serves_bound_tags_without_spelling`,
+   `block_let_skipped_import_fails_closed_after_env_flip`,
+   `block_let_disjoint_harvest_flip_fails_closed` (bound and
+   fallback arms of the moved gate). Neuter verified: forcing
+   the moved fallback to `Ok(Bool)` fails the capture and
+   for-loop pins, so the fallback executes through the moved
+   owner. Full workspace suite re-verified green after the slice (EXIT=0, zero failures, 2962 passed; oxdock-core lib 652 ok; `cargo clippy --workspace --all-targets --all-features -- -D warnings` green; `cargo fmt --check` clean).
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 
