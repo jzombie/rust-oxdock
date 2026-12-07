@@ -283,6 +283,11 @@ pub struct BoundBind {
     pub name: String,
     pub tag: TypeTag,
     pub scope: ScopeId,
+    /// True when the declaring statement sits at unit top (walked at
+    /// the unit root). Only these binds may serve the unit-top cache
+    /// gate: block, branch, loop-body, and `FUNC` declarations can
+    /// observe non-unit-top imports the gate never checks.
+    pub is_unit_top: bool,
     pub is_const: bool,
     pub line: usize,
     pub col: usize,
@@ -1547,6 +1552,9 @@ fn walk_program_leaf(
                 name: stripped.to_string(),
                 tag,
                 scope: child,
+                // The header statement sits at `current`, not in the
+                // child loop scope: a unit-top header stays gated.
+                is_unit_top: current == root,
                 is_const: false,
                 line: step.line,
                 col: step.col,
@@ -1561,6 +1569,9 @@ fn walk_program_leaf(
             name: stripped.to_string(),
             tag,
             scope: child,
+            // The header statement sits at `current`, not in the
+            // child loop scope: a unit-top header stays gated.
+            is_unit_top: current == root,
             is_const: false,
             line: step.line,
             col: step.col,
@@ -1597,6 +1608,7 @@ fn walk_program_leaf(
             name: stripped.to_string(),
             tag,
             scope: current,
+            is_unit_top: current == root,
             is_const,
             line: step.line,
             col: step.col,

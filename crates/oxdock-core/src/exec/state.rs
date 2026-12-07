@@ -370,9 +370,11 @@ impl RetainedClosure {
             })
     }
 
-    /// Unit-top `LET`/`CONST` tag by exact AST coordinates. Scope,
-    /// name, line, and col must all match, so guarded same-name
-    /// siblings never collide.
+    /// Unit-top `LET`/`CONST`/`FOR`-header tag by exact AST
+    /// coordinates. The `is_unit_top` flag must match too, so block,
+    /// branch, loop-body, and `FUNC` declarations never hit the
+    /// unit-top cache gate: their spellings can observe non-unit-top
+    /// imports the gate never checks.
     pub(super) fn unit_top_bind_tag(
         &self,
         unit: &str,
@@ -380,11 +382,10 @@ impl RetainedClosure {
         line: usize,
         col: usize,
     ) -> Option<&TypeTag> {
-        let root = self.scopes.get(unit)?.root;
         self.binds
             .get(unit)?
             .iter()
-            .find(|b| b.scope == root && b.name == name && b.line == line && b.col == col)
+            .find(|b| b.is_unit_top && b.name == name && b.line == line && b.col == col)
             .map(|b| &b.tag)
     }
 
@@ -467,10 +468,10 @@ impl RetainedClosure {
         Some(sig)
     }
 
-    /// Verified unit-top `LET`/`CONST` tag in one lookup: combines the
-    /// unit-top cache gate with the exact-coordinate bind scan.
-    /// Single owner for the `assign` cache-hit rule. Returns `None`
-    /// on any miss; callers fall back to spelling resolve.
+    /// Verified unit-top `LET`/`CONST`/`FOR`-header tag in one lookup:
+    /// combines the unit-top cache gate with the exact-coordinate
+    /// bind scan. Single owner for the bind cache-hit rule. Returns
+    /// `None` on any miss; callers fall back to spelling resolve.
     pub(super) fn verified_unit_top_bind_tag(
         &self,
         unit: &str,

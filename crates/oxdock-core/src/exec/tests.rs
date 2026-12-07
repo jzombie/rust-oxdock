@@ -10085,7 +10085,7 @@ fn retained_closure_populates_and_fork_shares() {
     let tag = state
         .closure
         .unit_top_bind_tag(unit, "v", v_line, v_col)
-        .expect("unit-top bind retained");
+        .expect("bound tag retained");
     assert!(super::typing::tags_equal(
         tag,
         &oxdock_parser::TypeTag::String
@@ -10173,8 +10173,10 @@ fn retained_closure_sibling_block_shadowing_needs_scopes() {
     let mut state = create_exec_state(fs);
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
     let unit = super::import::ENTRY_UNIT;
-    // Unit-top $v resolves at its own coordinates; block-local $x
-    // never masquerades as unit-top at any coordinates.
+    // Exact coordinates select the unit-top tag; wrong coordinates
+    // miss. Block-local binds carry `is_unit_top: false`, so even
+    // their exact coordinates miss the unit-top gate and fall back
+    // to spelling resolve at runtime.
     let v_bind = state.closure.binds[unit]
         .iter()
         .find(|b| b.name == "v")
@@ -10194,6 +10196,16 @@ fn retained_closure_sibling_block_shadowing_needs_scopes() {
         .collect();
     assert_eq!(xs.len(), 2);
     assert!(xs.iter().all(|b| b.scope != root));
+    for x in &xs {
+        assert!(!x.is_unit_top, "block bind leaves the gate");
+        assert!(
+            state
+                .closure
+                .unit_top_bind_tag(unit, "x", x.line, x.col)
+                .is_none(),
+            "block bind misses at exact coordinates"
+        );
+    }
 }
 
 #[test]
@@ -10319,6 +10331,129 @@ fn retained_closure_skipped_import_func_fails_closed() {
         rendered.contains("unknown type"),
         "skipped import must fail func definition closed: {rendered}"
     );
+}
+
+#[test]
+fn block_let_skipped_import_fails_closed_after_env_flip() {
+    // Non-unit-top declarations never serve the unit-top cache gate:
+    // every unit-top import here is unconditional and executed (gate
+    // true), the block `IMPORT` is skipped, `ENV` flips the guard, and
+    // the block `LET` referencing the never-imported type fails closed
+    // at runtime instead of stamping the stale compile-time tag.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE T = INT
+            EXPORT [TYPE T]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        ENV B = ""
+        LET $go: BOOL = true
+        IF $go {
+            [env:B] IMPORT [TYPE T FROM "lib.oxfile"]
+            ENV B = "1"
+            [env:B] LET $x: T = 42
+        }
+    "#});
+    let err = match run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("unimported block type must fail"),
+        Err(err) => err,
+    };
+    assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
+}
+
+#[test]
+fn block_for_skipped_import_fails_closed_after_env_flip() {
+    // Same gate rule for loop headers: a block `FOR` referencing the
+    // never-imported type fails closed at runtime.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE T = INT
+            EXPORT [TYPE T]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        ENV B = ""
+        LET $go: BOOL = true
+        IF $go {
+            [env:B] IMPORT [TYPE T FROM "lib.oxfile"]
+            ENV B = "1"
+            [env:B] FOR $v: T IN [42] {
+            }
+        }
+    "#});
+    let err = match run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("unimported block loop type must fail"),
+        Err(err) => err,
+    };
+    assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
+}
+
+#[test]
+fn block_let_disjoint_harvest_flip_fails_closed() {
+    // Shadowing harvest across levels with an `ENV` flip between import
+    // and use: the unit-top `T = INT` executes unconditionally (gate
+    // true), the block `T = STRING` import is skipped, and the block
+    // `LET` statically binds the skipped shadow. The block declaration
+    // misses the unit-top cache gate, the spelling resolves to `INT`,
+    // and the `"hello"` value fails closed instead of binding the
+    // skipped harvest's compile-time tag.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "int_lib.oxfile",
+        indoc! {r#"
+            TYPE T = INT
+            EXPORT [TYPE T]
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "str_lib.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        IMPORT [TYPE T FROM "int_lib.oxfile"]
+        ENV B = ""
+        LET $go: BOOL = true
+        IF $go {
+            [env:B] IMPORT [TYPE T FROM "str_lib.oxfile"]
+            ENV B = "1"
+            [env:B] LET $x: T = "hello"
+        }
+    "#});
+    let err = match run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("flipped harvest must fail closed"),
+        Err(err) => err,
+    };
+    assert_eq!(err.key(), diagnostics::KEY_DSL_COERCE_TYPE_MISMATCH);
 }
 
 #[test]
@@ -17653,6 +17788,7 @@ fn capture_bind_serves_bound_tag_without_spelling() {
             name: "s".to_string(),
             tag: oxdock_parser::TypeTag::String,
             scope: ScopeId(0),
+            is_unit_top: true,
             is_const: false,
             line: LINE,
             col: COL,
@@ -17760,6 +17896,7 @@ fn async_bind_serves_bound_tag_without_spelling() {
             name: "t".to_string(),
             tag: oxdock_parser::TypeTag::HandleOf(Arc::new(oxdock_parser::TypeTag::Void)),
             scope: ScopeId(0),
+            is_unit_top: true,
             is_const: false,
             line: LINE,
             col: COL,
@@ -17871,6 +18008,7 @@ fn await_bind_serves_bound_tag_without_spelling() {
                 name: "t".to_string(),
                 tag: oxdock_parser::TypeTag::HandleOf(Arc::new(oxdock_parser::TypeTag::Void)),
                 scope: ScopeId(0),
+                is_unit_top: true,
                 is_const: false,
                 line: T_LINE,
                 col: T_COL,
@@ -17880,6 +18018,7 @@ fn await_bind_serves_bound_tag_without_spelling() {
                 name: "o".to_string(),
                 tag: oxdock_parser::TypeTag::Int,
                 scope: ScopeId(0),
+                is_unit_top: true,
                 is_const: false,
                 line: O_LINE,
                 col: O_COL,
@@ -17970,6 +18109,199 @@ fn await_bind_serves_bound_tag_without_spelling() {
         "bound tag is INT"
     );
     assert_eq!(value.as_i64(), Some(0), "empty task joins as INT 0");
+}
+
+#[test]
+fn for_loop_serves_bound_tags_without_spelling() {
+    // Bound-only loop pin: the header serves the retained bound tags
+    // when the spellings cannot resolve, proving `for_loop` reads
+    // `bound_bind_tag_or_resolve` (and the flow path threads real
+    // coordinates) instead of spelling alone. List and map halves pin
+    // the shared `resolve_for_key_tag` owner on both arms; the loop
+    // bodies are empty so a successful header bind returns Done with
+    // no post-loop vars.
+    use super::closure::UnitId;
+    use super::import::ENTRY_UNIT;
+    use super::state::RetainedClosure;
+    use super::type_binder::{BoundBind, ScopeGraph, ScopeId, ScopeKind, ScopeNode, SlotId};
+    const LINE: usize = 31;
+    const COL: usize = 13;
+    const MISSING: &str = "BOUND_ONLY_MISSING_ALIAS";
+    let mut retained = RetainedClosure::default();
+    retained
+        .directives
+        .insert(ENTRY_UNIT.to_string(), Vec::new());
+    retained.scopes.insert(
+        ENTRY_UNIT.to_string(),
+        ScopeGraph {
+            unit: UnitId::ENTRY,
+            scopes: vec![
+                ScopeNode {
+                    unit: UnitId::ENTRY,
+                    parent: None,
+                    kind: ScopeKind::UnitRoot,
+                    slots: Vec::new(),
+                },
+                ScopeNode {
+                    unit: UnitId::ENTRY,
+                    parent: Some(ScopeId(0)),
+                    kind: ScopeKind::Block,
+                    slots: Vec::new(),
+                },
+            ],
+            root: ScopeId(0),
+            slots: Default::default(),
+        },
+    );
+    retained.binds.insert(
+        ENTRY_UNIT.to_string(),
+        vec![
+            BoundBind {
+                slot: SlotId(0),
+                name: "i".to_string(),
+                tag: oxdock_parser::TypeTag::Int,
+                scope: ScopeId(1),
+                is_unit_top: true,
+                is_const: false,
+                line: LINE,
+                col: COL,
+            },
+            BoundBind {
+                slot: SlotId(1),
+                name: "v".to_string(),
+                tag: oxdock_parser::TypeTag::String,
+                scope: ScopeId(1),
+                is_unit_top: true,
+                is_const: false,
+                line: LINE,
+                col: COL,
+            },
+            BoundBind {
+                slot: SlotId(2),
+                name: "k".to_string(),
+                tag: oxdock_parser::TypeTag::String,
+                scope: ScopeId(1),
+                is_unit_top: true,
+                is_const: false,
+                line: LINE,
+                col: COL,
+            },
+            BoundBind {
+                slot: SlotId(3),
+                name: "w".to_string(),
+                tag: oxdock_parser::TypeTag::String,
+                scope: ScopeId(1),
+                is_unit_top: true,
+                is_const: false,
+                line: LINE,
+                col: COL,
+            },
+        ],
+    );
+    let mut state = create_exec_state(MockFs::new());
+    state.closure = std::sync::Arc::new(retained);
+    let kind = StepKind::For {
+        key_var: Some("$i".to_string()),
+        key_type: Some(MISSING.to_string()),
+        var: "$v".to_string(),
+        var_type: MISSING.to_string(),
+        in_expr: Expr::List(vec![Expr::Literal(Value::string("a".to_string()))]),
+        body: Vec::new(),
+    };
+    // Mismatched coordinates miss the retained binds and fall back
+    // to the spellings, which fail closed on the unknown name.
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+        state: &mut state,
+        process: &mut proc,
+        cmd: &kind,
+        generation: 0,
+        idx: 0,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        tty: None,
+        line: LINE + 100,
+        col: COL + 100,
+    })
+    .expect_err("mismatched coordinates must fall back to spelling");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
+    // Exact coordinates serve the retained `INT`/`STRING` tags with
+    // no spelling resolution, running the loop to Done.
+    let mut proc = MockProcessManager::default();
+    let flow = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+        state: &mut state,
+        process: &mut proc,
+        cmd: &kind,
+        generation: 0,
+        idx: 0,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        tty: None,
+        line: LINE,
+        col: COL,
+    })
+    .expect("bound tags serve the loop header without spelling");
+    assert!(matches!(flow, super::steps::Flow::Done));
+    // Map half: the same shared key-tag owner serves the map arm, so
+    // reverting the map call site to `resolve_tag` fails here while
+    // the list half stays green.
+    let map_kind = StepKind::For {
+        key_var: Some("$k".to_string()),
+        key_type: Some(MISSING.to_string()),
+        var: "$w".to_string(),
+        var_type: MISSING.to_string(),
+        in_expr: Expr::Map(vec![(
+            "k".to_string(),
+            Expr::Literal(Value::string("v".to_string())),
+        )]),
+        body: Vec::new(),
+    };
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+        state: &mut state,
+        process: &mut proc,
+        cmd: &map_kind,
+        generation: 0,
+        idx: 1,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        tty: None,
+        line: LINE + 100,
+        col: COL + 100,
+    })
+    .expect_err("mismatched coordinates must fall back to spelling");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
+    let mut proc = MockProcessManager::default();
+    let flow = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+        state: &mut state,
+        process: &mut proc,
+        cmd: &map_kind,
+        generation: 0,
+        idx: 2,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        tty: None,
+        line: LINE,
+        col: COL,
+    })
+    .expect("bound tags serve the map header without spelling");
+    assert!(matches!(flow, super::steps::Flow::Done));
 }
 
 #[test]

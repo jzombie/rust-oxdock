@@ -2533,18 +2533,34 @@ pub(super) fn exit<P: ProcessManager>(
     Err(diag::eval_exit_requested(code))
 }
 
+pub(crate) struct ForLoop<'a> {
+    pub(crate) key_var: Option<&'a str>,
+    pub(crate) key_type: Option<&'a str>,
+    pub(crate) val_var: &'a str,
+    pub(crate) val_type: &'a str,
+    pub(crate) in_expr: &'a Expr,
+    pub(crate) body: &'a [Step],
+    pub(crate) line: usize,
+    pub(crate) col: usize,
+}
+
 pub(crate) fn for_loop<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
-    key_var: Option<&str>,
-    key_type: Option<String>,
-    val_var: &str,
-    val_type: String,
-    in_expr: &Expr,
-    body: &[Step],
+    args: ForLoop<'_>,
 ) -> oxdock_diagnostics::DiagnosticResult<Flow> {
+    let ForLoop {
+        key_var,
+        key_type,
+        val_var,
+        val_type,
+        in_expr,
+        body,
+        line,
+        col,
+    } = args;
     let iterable = super::args::evaluate_expr(in_expr, cx)?;
     let clean_val_var = strip_sigil(val_var).to_string();
-    let val_tag = cx.state.resolve_tag(&val_type)?;
+    let val_tag = bound_bind_tag_or_resolve(cx.state, &clean_val_var, val_type, line, col)?;
 
     if let Some(items) = iterable.as_list() {
         for (i, item) in items.iter().enumerate() {
@@ -2554,10 +2570,8 @@ pub(crate) fn for_loop<P: ProcessManager>(
             cx.state.push_scope();
             if let Some(idx_name) = key_var {
                 let clean_idx = strip_sigil(idx_name).to_string();
-                let kt = match &key_type {
-                    Some(name) => cx.state.resolve_tag(name)?,
-                    None => TypeTag::Int,
-                };
+                let kt = resolve_for_key_tag(cx.state, &clean_idx, key_type, line, col)?
+                    .unwrap_or(TypeTag::Int);
                 cx.state.declare_var(
                     clean_idx,
                     kt.clone(),
@@ -2603,10 +2617,8 @@ pub(crate) fn for_loop<P: ProcessManager>(
         keys.sort();
 
         // Map keys are strings: only a STRING key binding is valid here.
-        let kt = match &key_type {
-            Some(name) => cx.state.resolve_tag(name)?,
-            None => TypeTag::String,
-        };
+        let kt = resolve_for_key_tag(cx.state, &clean_key_var, key_type, line, col)?
+            .unwrap_or(TypeTag::String);
         if !matches!(kt, TypeTag::String) {
             return Err(diag::eval_for_map_key_type(kt.name()));
         }
@@ -3311,12 +3323,14 @@ pub(crate) fn while_loop<P: ProcessManager>(
     }
 }
 
-/// Bound unit-top `LET`/`CONST` tag or spelling fallback: exact
-/// `(line, col)` coordinates select the bound tag through the
-/// unit-top cache gate; misses fall back to spelling resolve and
-/// fail closed there. Single owner for every `Bind` right-hand
-/// side (`assign`, `assign_capture`, async spawn, await join) so
-/// the forms can never disagree.
+/// Bound unit-top `LET`/`CONST`/`FOR`-header tag or spelling fallback:
+/// exact `(line, col)` coordinates select the bound tag through the
+/// unit-top cache gate; misses fall back to spelling resolve and fail
+/// closed there. Single owner for every unit-top declaration
+/// (`Bind` right-hand sides, `FOR` headers with unit-top statements)
+/// so the forms can never disagree. Block, branch, loop-body, and
+/// `FUNC` declarations always miss (their binds carry
+/// `is_unit_top: false`) and resolve spellings at runtime.
 fn bound_bind_tag_or_resolve<P: ProcessManager>(
     state: &ExecState<P>,
     clean_var: &str,
@@ -3330,6 +3344,22 @@ fn bound_bind_tag_or_resolve<P: ProcessManager>(
         .verified_unit_top_bind_tag(&unit, &state.executed_import_sites, clean_var, line, col)
         .cloned()
         .map_or_else(|| state.resolve_tag(decl_type), Ok)
+}
+
+/// Single owner for `FOR` key tags: typed keys serve the bound tag
+/// through the unit-top gate, untyped keys iterate positionally and
+/// never resolve. Both the list and map arms share it, so the two
+/// spellings can never disagree on the tag rule.
+fn resolve_for_key_tag<P: ProcessManager>(
+    state: &ExecState<P>,
+    clean_key: &str,
+    key_type: Option<&str>,
+    line: usize,
+    col: usize,
+) -> DiagnosticResult<Option<TypeTag>> {
+    key_type
+        .map(|spelling| bound_bind_tag_or_resolve(state, clean_key, spelling, line, col))
+        .transpose()
 }
 
 pub(crate) fn assign<P: ProcessManager>(
@@ -4745,12 +4775,16 @@ pub(crate) fn dispatch_for_loop<P: ProcessManager>(
     };
     top_level_flow(for_loop(
         cx,
-        key_var.as_deref(),
-        key_type.clone(),
-        var,
-        var_type.clone(),
-        in_expr,
-        body,
+        ForLoop {
+            key_var: key_var.as_deref(),
+            key_type: key_type.as_deref(),
+            val_var: var,
+            val_type: var_type,
+            in_expr,
+            body,
+            line: 0,
+            col: 0,
+        },
     )?)
 }
 

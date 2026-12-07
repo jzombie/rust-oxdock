@@ -1703,12 +1703,16 @@ fn dispatch_flow_step<P: ProcessManager>(
             body,
         } => handlers::for_loop(
             cx,
-            key_var.as_deref(),
-            key_type.clone(),
-            var,
-            var_type.clone(),
-            in_expr,
-            body,
+            handlers::ForLoop {
+                key_var: key_var.as_deref(),
+                key_type: key_type.as_deref(),
+                val_var: var,
+                val_type: var_type,
+                in_expr,
+                body,
+                line,
+                col,
+            },
         ),
         StepKind::If {
             cond,

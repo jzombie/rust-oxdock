@@ -474,6 +474,36 @@ union narrowing and missing-return detection across untaken arms.
    resolve_tag). Full workspace suite re-verified green after the
    collapse (EXIT=0, zero failures, 2949 passed; oxdock-core lib 640
    ok).
+   Slice 15 landed (uncommitted): for-loop headers share the bound
+   owner under the unit-top gate. New ForLoop struct (borrowed
+   key_type/val_type, no clones) threads flow coordinates into for_loop
+   (pipeline wrapper passes 0/0: miss, fallback, still correct);
+   value plus both key arms resolve through bound_bind_tag_or_resolve,
+   the key arms via one shared resolve_for_key_tag owner. BoundBind
+   carries is_unit_top (statement scope == root, not the loop home
+   scope); unit_top_bind_tag / verified_unit_top_bind_tag gate on it,
+   so block, branch, loop-body, and FUNC declarations always miss and
+   fall back to spelling resolve: the gate stays sound because
+   unit_top_cache_ready only covers unit-top imports. Review AMEND:
+   the as-landed any-scope lookup was unsound (served child-scope
+   binds for skipped non-unit-top imports); the flag restores the
+   boundary. Pins: for_loop_serves_bound_tags_without_spelling
+   (hand-seeded unit-top-header child-scope INT/STRING binds plus
+   unresolvable spellings; list half and map half each run to Done on
+   exact coordinates and fail with KEY_DSL_TYPING_UNKNOWN on
+   mismatched; verified to fail with the value arm reverted, the map
+   arm reverted, and line/col forced to 0/0); block_let /
+   block_for skipped-import ENV-flip regressions (unit-top gate true,
+   block import skipped, runtime UNKNOWN; each verified to go green
+   with the flag check lifted); block_let_disjoint_harvest_flip
+   (unit-top INT executes, block STRING shadow skipped, runtime
+   COERCE_TYPE_MISMATCH; verified to go green with the flag lifted);
+   sibling-block shadowing asserts block binds miss the gate even at
+   exact coordinates. Same-frame distinct harvests collide statically
+   (ambiguous), so the disjoint pin uses cross-level shadowing, the
+   only shape that reaches runtime. Full workspace suite re-verified
+   green after the amend (EXIT=0, zero failures, 2953 passed;
+   oxdock-core lib 644 ok).
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 
