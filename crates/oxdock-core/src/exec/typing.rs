@@ -503,13 +503,6 @@ impl TypeSnapshot {
         typing_diag::typing_unknown(spelling, &known_types, &self.schema_names(), &known_aliases)
     }
 
-    /// Raw alias target for one unit. Private: discovery runs through
-    /// `alias_names_for_unit`; introspection through
-    /// `ExecState::alias_target_for_unit` which gates visibility first.
-    pub(crate) fn raw_alias_target_for_unit(&self, unit: &str, name: &str) -> Option<String> {
-        self.raw_aliases.get(unit)?.get(name).cloned()
-    }
-
     /// Resolve a source-level type name to its tag: builtins by closed
     /// match, customs through the type directory, named schemas through
     /// the schema directory, script aliases through the alias directory,
@@ -1659,8 +1652,10 @@ impl<P: ProcessManager> ExecState<P> {
         // call floors, and subset gating agree with collision
         // checks); bare names check the unit-local retained live gate
         // first and fall back to the same harvest projection. Never
-        // the runtime raw tables, so Slice 3 can delete them with no
-        // reader left.
+        // the runtime raw tables: `native.rs` introspection projects
+        // retention only; the remaining raw-table readers are the
+        // resolution core and diagnostics (`resolve_bare_frozen`,
+        // `alias_names_for_unit`), which migrate on a later slice.
         if let Some((_alias, base)) = name.split_once(MODULE_SEPARATOR) {
             if base.contains(MODULE_SEPARATOR) {
                 return None;
@@ -1693,6 +1688,22 @@ impl<P: ProcessManager> ExecState<P> {
             return Some(entry.raw.0.clone());
         }
         None
+    }
+
+    /// Whether `base` names a live unit-local `TYPE` alias in `unit`:
+    /// single owner for every local-alias existence read in
+    /// introspection (`TYPES()` dedup, `TYPE_DESCRIBE` `SCRIPT::`
+    /// normalization and alias branching, spelled visibility gates).
+    /// Projects the retained bound vectors through the execution
+    /// `ScopeSet`, never the runtime raw tables. Unit-top aliases
+    /// declare the permanently live root, so this answers exactly
+    /// like the old unit-wide table read.
+    pub(crate) fn is_live_local_alias(&self, unit: &str, base: &str) -> bool {
+        self.active_scopes.get(unit).is_some_and(|live| {
+            self.closure
+                .live_type_alias_target(unit, live, base)
+                .is_some()
+        })
     }
 
     /// Whether the visible harvest entry for `(unit, name)` came from

@@ -920,6 +920,36 @@ deletion, so the binder error paths have stable owners.
     `cargo clippy --workspace --all-targets --all-features
     -- -D warnings` clean, `cargo fmt --check` clean, fuzz seed file
     untouched.
+    Slice BitSet-4 landed (uncommitted): `native.rs`
+    introspection off the raw alias tables. `ExecState::
+    is_live_local_alias` (`typing.rs`, beside
+    `alias_target_for_unit`) owns the local-alias existence read:
+    retained bound vectors through the execution `ScopeSet`, never
+    the runtime tables (missing unit short-circuits false, matching
+    the old empty-set miss). Seven sites project from it: `TYPES()`
+    harvest dedup, `SpelledGate` qualified-`SCRIPT` and bare
+    branches, `render_resolve_target` named and generic-head
+    `SCRIPT::` stripping, `type_describe` `SCRIPT::` normalization
+    and `is_script_alias`. `TypeSnapshot::
+    raw_alias_target_for_unit` deleted (zero production readers
+    left); `native.rs` is grep-clean for `raw_aliases` and
+    `alias_names_for_unit`. Unit-top aliases declare the permanently
+    live root, so the live gate answers exactly like the old
+    unit-wide table read. Pins: parity e2e gains
+    `TYPE_DESCRIBE("SCRIPT::TAKEN")` (name plus summary) and
+    `TYPE_DESCRIBE("LIST<TAKEN>")` (compound spelled gate plus
+    generic-head strip); the raw-map isolation test is rewritten as
+    `retained_alias_projection_isolates_units` with distinct
+    per-unit targets (`STRING` in `unit_a`, `INT` in `unit_b`).
+    Neuters: owner forced `false` fails the e2e; hardcoding the
+    retained unit key to `unit_b` fails the isolation pin (unit-key
+    conflation caught). Remaining raw-table readers are the
+    resolution core and diagnostics (`resolve_bare_frozen`,
+    `alias_names_for_unit`, `type_names_for_unit`), which migrate
+    on a later slice. Gates: `cargo test --workspace --tests`
+    2972/0 across 69 suites, `cargo clippy --workspace
+    --all-targets --all-features -- -D warnings` clean, `cargo fmt
+    --check` clean, fuzz seed file untouched.
 
 ## 7c. RetainedTypeHarvest origin enum (done)
 

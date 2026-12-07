@@ -4019,14 +4019,9 @@ fn types<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
             continue;
         }
         // Visible harvests list only when they resolve (unit-top or
-        // live scope); hidden caller frames never leak via TYPES().
-        if cx.state.resolve_tag(&name).is_ok()
-            && !cx
-                .state
-                .type_env
-                .alias_names_for_unit(&unit)
-                .contains(&name)
-        {
+        // live scope) and are not live unit-local aliases (already
+        // listed above); hidden caller frames never leak via TYPES().
+        if cx.state.resolve_tag(&name).is_ok() && !cx.state.is_live_local_alias(&unit, &name) {
             names.push(name);
         }
     }
@@ -4172,12 +4167,7 @@ impl<P: ProcessManager> SpelledGate<'_, P> {
 
     fn check_qualified(&self, alias: &str, base: &str) -> DiagnosticResult<()> {
         if alias == SCRIPT_MODULE_NAME {
-            if self
-                .state
-                .type_env
-                .raw_alias_target_for_unit(self.unit, base)
-                .is_none()
-            {
+            if !self.state.is_live_local_alias(self.unit, base) {
                 return Err(std_diag::std_unknown_type(self.name));
             }
             return Ok(());
@@ -4198,12 +4188,7 @@ impl<P: ProcessManager> SpelledGate<'_, P> {
         {
             return Ok(());
         }
-        if self
-            .state
-            .type_env
-            .raw_alias_target_for_unit(self.unit, base)
-            .is_some()
-        {
+        if self.state.is_live_local_alias(self.unit, base) {
             return Ok(());
         }
         if self.visible().iter().any(|known| known == base) {
@@ -4281,11 +4266,7 @@ fn render_resolve_target<P: ProcessManager>(
     match spelled {
         Spelled::Named(leaf) => match split_qualified(leaf) {
             Some((alias, base))
-                if alias == SCRIPT_MODULE_NAME
-                    && state
-                        .type_env
-                        .raw_alias_target_for_unit(unit, base)
-                        .is_some() =>
+                if alias == SCRIPT_MODULE_NAME && state.is_live_local_alias(unit, base) =>
             {
                 base.to_string()
             }
@@ -4294,11 +4275,7 @@ fn render_resolve_target<P: ProcessManager>(
         Spelled::Generic { name: head, args } => {
             let head = match split_qualified(head) {
                 Some((alias, base))
-                    if alias == SCRIPT_MODULE_NAME
-                        && state
-                            .type_env
-                            .raw_alias_target_for_unit(unit, base)
-                            .is_some() =>
+                    if alias == SCRIPT_MODULE_NAME && state.is_live_local_alias(unit, base) =>
                 {
                     base.to_string()
                 }
@@ -4390,11 +4367,7 @@ fn type_describe<P: ProcessManager>(
         Some((alias, base))
             if alias == SCRIPT_MODULE_NAME
                 && is_schema_identifier(trimmed.as_str())
-                && cx
-                    .state
-                    .type_env
-                    .raw_alias_target_for_unit(&unit, base)
-                    .is_some() =>
+                && cx.state.is_live_local_alias(&unit, base) =>
         {
             base.to_string()
         }
@@ -4425,11 +4398,7 @@ fn type_describe<P: ProcessManager>(
         // `TEST::EMP` reports `EMP`.
         let unit = super::import::active_unit_key(cx.state);
         let is_script_alias = is_schema_identifier(&name)
-            && (cx
-                .state
-                .type_env
-                .alias_names_for_unit(&unit)
-                .contains(&name)
+            && (cx.state.is_live_local_alias(&unit, &name)
                 || (cx.state.alias_target_for_unit(&unit, &name).is_some()
                     && !cx.state.is_host_harvest_for_unit(&unit, &name)));
         if let TypeTag::Record(_) = &tag

@@ -6211,70 +6211,52 @@ fn resolve_spelling_never_shares_across_alias_scopes() {
 }
 
 #[test]
-fn alias_directory_per_unit_isolation() {
-    // Per-unit raw maps isolate by construction: same bare name in
-    // different units coexists, overwrite within a unit wins, and one
-    // unit never observes another's map.
-    use std::collections::HashMap;
-    let fs = MockFs::new();
-    let mut state = create_exec_state(fs);
-    let unit_a = "entry";
-    let unit_b = "other";
-    assert!(
-        state
-            .type_env
-            .raw_alias_target_for_unit(unit_a, "A")
-            .is_none(),
-        "starts absent"
+fn retained_alias_projection_isolates_units() {
+    // Per-unit bound vectors isolate by construction: same bare name
+    // in different units coexists, and one unit never observes
+    // another's aliases. Replaces the deleted raw-map isolation pin:
+    // retention owns the per-unit directory now.
+    use super::type_binder::{BoundTypeAlias, ScopeId, ScopeSet};
+    fn alias(name: &str, tag: TypeTag, target: &str) -> BoundTypeAlias {
+        BoundTypeAlias {
+            name: name.to_string(),
+            tag,
+            target: target.to_string(),
+            line: 1,
+            col: 1,
+            scope: Some(ScopeId(0)),
+            is_unit_top: true,
+        }
+    }
+    let mut retained = super::state::RetainedClosure::default();
+    retained.type_aliases.insert(
+        "unit_a".to_string(),
+        vec![alias("A", TypeTag::String, "STRING")],
     );
-    state.set_raw_aliases_for_unit(
-        unit_a,
-        HashMap::from([("A".to_string(), "MAP<n: INT>".to_string())]),
+    let mut live = ScopeSet::new();
+    live.insert(ScopeId(0));
+    assert_eq!(
+        retained.live_type_alias_target("unit_a", &live, "A"),
+        Some("STRING"),
+        "own unit serves"
     );
     assert_eq!(
-        state
-            .type_env
-            .raw_alias_target_for_unit(unit_a, "A")
-            .as_deref(),
-        Some("MAP<n: INT>")
-    );
-    state.set_raw_aliases_for_unit(
-        unit_a,
-        HashMap::from([("A".to_string(), "MAP<n: STRING>".to_string())]),
-    );
-    assert_eq!(
-        state
-            .type_env
-            .raw_alias_target_for_unit(unit_a, "A")
-            .as_deref(),
-        Some("MAP<n: STRING>")
-    );
-    // Sibling unit stays absent: no global leakage.
-    assert!(
-        state
-            .type_env
-            .raw_alias_target_for_unit(unit_b, "A")
-            .is_none(),
+        retained.live_type_alias_target("unit_b", &live, "A"),
+        None,
         "sibling unit isolated"
     );
-    state.set_raw_aliases_for_unit(
-        unit_b,
-        HashMap::from([("A".to_string(), "MAP<n: INT>".to_string())]),
+    retained
+        .type_aliases
+        .insert("unit_b".to_string(), vec![alias("A", TypeTag::Int, "INT")]);
+    assert_eq!(
+        retained.live_type_alias_target("unit_b", &live, "A"),
+        Some("INT"),
+        "sibling binds independently"
     );
     assert_eq!(
-        state
-            .type_env
-            .raw_alias_target_for_unit(unit_b, "A")
-            .as_deref(),
-        Some("MAP<n: INT>")
-    );
-    // Overwriting one unit leaves the other untouched.
-    assert_eq!(
-        state
-            .type_env
-            .raw_alias_target_for_unit(unit_a, "A")
-            .as_deref(),
-        Some("MAP<n: STRING>")
+        retained.live_type_alias_target("unit_a", &live, "A"),
+        Some("STRING"),
+        "first unit untouched"
     );
 }
 
@@ -20008,6 +19990,11 @@ fn introspection_exact_parity_for_lists_and_describes() {
             ASSERT_EQ $miss false
             LET $taken: MAP<ANY> = TYPE_DESCRIBE("TAKEN")
             ASSERT_EQ $taken.name "TAKEN"
+            LET $scripted: MAP<ANY> = TYPE_DESCRIBE("SCRIPT::TAKEN")
+            ASSERT_EQ $scripted.name "TAKEN"
+            ASSERT_CONTAINS $scripted.summary "MAP<name: STRING>"
+            LET $compound: MAP<ANY> = TYPE_DESCRIBE("LIST<TAKEN>")
+            ASSERT_CONTAINS $compound.summary "LIST"
             IMPORT ["lib.oxfile" AS LIB]
             LET $qw: MAP<ANY> = TYPE_DESCRIBE("LIB::WIDGET")
             ASSERT_EQ $qw.name "LIB::WIDGET"
