@@ -3057,7 +3057,11 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
             // block-local defs, never-bound entries) push a bare
             // frame, exactly like expression blocks.
             let func_scope = cx.state.closure.scopes.get(&owner_unit).and_then(|graph| {
-                super::type_binder::func_scope_id(graph, super::base_name(name), def.line, def.col)
+                super::type_binder::func_scope_id(
+                    graph,
+                    super::base_name(name),
+                    super::type_binder::DefSite::new(def.line, def.col),
+                )
             });
             match func_scope {
                 Some(id) => cx.state.push_mapped_scope(&owner_unit, id),

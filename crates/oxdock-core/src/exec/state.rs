@@ -418,7 +418,11 @@ impl RetainedClosure {
         self.binds
             .get(unit)?
             .iter()
-            .find(|b| b.is_unit_top && b.name == name && b.line == line && b.col == col)
+            .find(|b| {
+                b.is_unit_top
+                    && b.name == name
+                    && b.site == super::type_binder::DefSite::new(line, col)
+            })
             .map(|b| &b.tag)
     }
 
@@ -436,10 +440,9 @@ impl RetainedClosure {
         line: usize,
         col: usize,
     ) -> Option<&super::type_binder::BoundFuncSig> {
-        self.func_sigs
-            .get(unit)?
-            .iter()
-            .find(|s| s.is_unit_top && s.name == name && s.line == line && s.col == col)
+        self.func_sigs.get(unit)?.iter().find(|s| {
+            s.is_unit_top && s.name == name && s.site == super::type_binder::DefSite::new(line, col)
+        })
     }
 
     /// Presence of the return proof for a bound signature.
@@ -2032,7 +2035,7 @@ impl<P: ProcessManager> ExecState<P> {
                 mark.scope?
             }
         };
-        graph.find_child_scope(parent, line, col)
+        graph.find_child_scope(parent, super::type_binder::DefSite::new(line, col))
     }
 
     /// Seed a unit's root scope as live (idempotent): unit init and

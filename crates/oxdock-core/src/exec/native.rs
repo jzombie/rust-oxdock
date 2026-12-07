@@ -1547,15 +1547,14 @@ pub struct FunctionRegistry<P: ProcessManager> {
     script_docs: HashMap<String, (String, String)>,
 }
 
-/// Definition-site coordinates for a script `FUNC` registration:
-/// the defining step's `(line, col)`. Bundled (never a bare tuple)
-/// so registration call sites cannot transpose the pair. Runtime
-/// resolves the bound `FuncBody` scope through this exact key.
-#[derive(Clone, Copy)]
-pub(super) struct DefSite {
-    pub line: usize,
-    pub col: usize,
-}
+/// TODO(7d-2): remove this re-export once the `native` owners
+/// (`FuncDefData`, `FuncSigResolve`, registration call sites) migrate
+/// to `type_binder::DefSite` directly.
+/// Canonical definition-site coordinates live in
+/// `super::type_binder` alongside the scope keys; this re-export
+/// keeps 7d-1 registration call sites working until 7d-2 migrates
+/// the `native` owners.
+pub(super) use super::type_binder::DefSite;
 
 impl<P: ProcessManager> FunctionRegistry<P> {
     pub(super) fn with_builtins() -> Self {

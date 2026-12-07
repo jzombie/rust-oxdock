@@ -1259,7 +1259,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
             .get(unit)
             .ok_or_else(|| super::diagnostics::eval_closure_missing(&format!("{unit:?}")))?;
         for alias in list.iter_mut() {
-            alias.scope = super::type_binder::alias_decl_scope(graph, alias.line, alias.col);
+            alias.scope = super::type_binder::alias_decl_scope(graph, alias.site);
             alias.is_unit_top = alias.scope == Some(graph.root);
         }
     }

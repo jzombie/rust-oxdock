@@ -1236,7 +1236,7 @@ fn finish_union(members: Vec<TypeTag>) -> DiagnosticResult<TypeTag> {
 }
 
 /// One top-level `TYPE` alias spelling: name plus its raw target
-/// spelling and source coordinates. Single enumeration owner for
+/// spelling and definition site. Single enumeration owner for
 /// every `TypeAlias` step scan: flat top-level only (dead-guarded
 /// included, nested bodies excluded), matching the flat per-unit
 /// table. Both `collect_type_aliases` and the bound projector
@@ -1245,8 +1245,7 @@ fn finish_union(members: Vec<TypeTag>) -> DiagnosticResult<TypeTag> {
 pub struct TypeAliasSpelling<'a> {
     pub name: &'a str,
     pub target: &'a str,
-    pub line: usize,
-    pub col: usize,
+    pub site: super::type_binder::DefSite,
 }
 
 /// Enumerate top-level `TYPE` alias steps in order.
@@ -1255,22 +1254,20 @@ pub fn type_alias_spellings(steps: &[Step]) -> impl Iterator<Item = TypeAliasSpe
         StepKind::TypeAlias { name, target } => Some(TypeAliasSpelling {
             name: name.as_str(),
             target: target.as_str(),
-            line: step.line,
-            col: step.col,
+            site: super::type_binder::DefSite::from_step(step),
         }),
         _ => None,
     })
 }
 
 /// One top-level `TYPE` alias value: canonical target spelling plus
-/// source coordinates. Single value type for the `(unit, name)`
+/// definition site. Single value type for the `(unit, name)`
 /// domain, so raw maps and bound vectors share one owner instead of
-/// parallel `target` / `(line, col)` maps that can skew.
+/// parallel `target` / site maps that can skew.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpelledTypeAlias {
     pub target: String,
-    pub line: usize,
-    pub col: usize,
+    pub site: super::type_binder::DefSite,
 }
 
 /// Collect top-level `TYPE` alias definitions into the run's
@@ -1345,8 +1342,7 @@ fn walk_defined_lowered<'a>(
                     spellings.push(TypeAliasSpelling {
                         name: name.as_str(),
                         target: target.as_str(),
-                        line: step.line,
-                        col: step.col,
+                        site: super::type_binder::DefSite::from_step(step),
                     });
                 }
                 _ => {}
@@ -1387,8 +1383,7 @@ fn check_spelled_aliases<'a>(
             spelling.name.to_string(),
             SpelledTypeAlias {
                 target: canonicalize_spelling(spelling.target),
-                line: spelling.line,
-                col: spelling.col,
+                site: spelling.site,
             },
         );
     }

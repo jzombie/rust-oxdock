@@ -1207,6 +1207,22 @@ deletion, so the binder error paths have stable owners.
     suites, `cargo clippy --workspace --all-targets --all-features
     -- -D warnings` clean, `cargo fmt --check` clean, fuzz seed
     file untouched.
+    Slice BitSet-13 REVERTED under FAIL verdict: the bare
+    `defining_aliases` middle path was unsound and is fully backed
+    out (working tree matches HEAD `c81884c6`). Two load-bearing
+    findings, both verified in-tree: (a) runtime `resolve_tag`,
+    `resolve_tag_for_unit`, and `resolve_script_params_for_unit`
+    pass `defining_aliases: Some` unconditionally, so the new
+    branch would hijack unseeded-unit bare lookups away from
+    tables, breaking `unseeded_unit_falls_back_to_registry_tables`;
+    (b) `bind_type_aliases` emits every row with `is_unit_top:
+    false` (backfill lives in `compile_closure`, never in
+    `validate_script_closure`), so `unit_top_alias_entry` matches
+    nothing on the threaded binder output, and nested/dead rows in
+    tables have no bound unit-top counterpart anyway. Sound rule
+    restated: `defining_aliases` holds backfilled retention only,
+    never raw binder output. Next registry step must not filter
+    unbackfilled vectors through `unit_top_alias_entry`.
 
 ## 7c. RetainedTypeHarvest origin enum (done)
 
@@ -1217,13 +1233,35 @@ stores a single `TypeHarvestOrigin` enum (`File { file }` |
 enum, `executed_type_harvest_tag` matches on it, tests assert the
 `Host` variant.
 
-## 7d. DefSite unification (planned)
+## 7d. DefSite unification (Slice 7d-1 landed, uncommitted)
+
+Slice 7d-1 defines the canonical `DefSite` in
+`crates/oxdock-core/src/exec/type_binder.rs` (`new`, `unknown`,
+`from_step`; ordered derives, no `Default`, no speculative
+`to_span`) and migrates the binder plus typing owners:
+`ScopeKind::FuncBody`, `ScopeNode::open_site`, `ScopeGraph`
+scope-key maps and resolvers (`find_child_scope`,
+`func_scope_id`, `alias_decl_scope`, `push_scope`,
+`lowered_open_coords`), `BoundFuncSig`, `BoundBind`,
+`BoundTypeAlias`, `TypeAliasSpelling`, `SpelledTypeAlias`.
+`native::DefSite` is deleted in favor of a temporary
+`TODO(7d-2)` re-export; `closure`, `state`, and `handlers`
+bridge to the new signatures (`alias_decl_scope`,
+`unit_top_bind_tag`, `func_sig`, `find_child_scope`,
+`func_scope_id`, retention backfill) with no behavior change.
+Synthetic origins spell `DefSite::unknown()` (`try_build_test_tables`,
+`seeded_cross_unit_frame`). Pin: scope-key, retention, and
+ordering tests cover the keys; `bound.sort_by_key` orders on the
+site. Gates: `cargo test --workspace --tests --no-fail-fast`
+2979 passed, 0 failed across 69 suites, `cargo clippy --workspace
+--all-targets --all-features -- -D warnings` clean, `cargo
+fmt --check` clean, fuzz seed file untouched.
 
 Replace every `line: usize, col: usize` field pair (about 41 sites
-in `oxdock-core`, including `BoundFuncSig`, `BoundTypeAlias`,
-`FuncDefData`, `ScopeKind::FuncBody`, and call-site bundles) with
-the single `DefSite { line, col }` owner now seeded in
-`crates/oxdock-core/src/exec/native.rs`. One struct so coordinate
+in `oxdock-core`, including `FuncDefData` and call-site bundles)
+with the single `DefSite { line, col }` owner now canonical in
+`crates/oxdock-core/src/exec/type_binder.rs` (remaining owners
+land in Slices 7d-2 and 7d-3). One struct so coordinate
 pairs can never transpose at a call site and the key rule
 (`func_scope_id`, `alias_decl_scope`, registration lookups) lives
 once. Land as a subtractive slice after the BitSet registry

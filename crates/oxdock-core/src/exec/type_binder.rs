@@ -5,6 +5,36 @@ use oxdock_parser::{GuardExpr, StepKind, TypeTag};
 
 use super::closure::{LoweredStep, SitedDirective, UnitId};
 
+/// Definition-site coordinates for one declaring step: its `(line, col)`
+/// in the defining unit. Bundled (never a bare tuple) so registration,
+/// scope-key, and retention call sites cannot transpose the pair.
+/// Copy for cheap key threading; no `Default` so synthetic `(0, 0)`
+/// origins stay explicit via `unknown()` at each call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DefSite {
+    pub line: usize,
+    pub col: usize,
+}
+
+impl DefSite {
+    pub fn new(line: usize, col: usize) -> Self {
+        Self { line, col }
+    }
+
+    /// Synthetic origin for unit roots and unbalanced drains:
+    /// hand-built steps with no coordinates land here too.
+    pub fn unknown() -> Self {
+        Self { line: 0, col: 0 }
+    }
+
+    pub fn from_step(step: &oxdock_parser::Step) -> Self {
+        Self {
+            line: step.line,
+            col: step.col,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScopeId(pub u32);
 
@@ -12,11 +42,7 @@ pub struct ScopeId(pub u32);
 pub enum ScopeKind {
     UnitRoot,
     Block,
-    FuncBody {
-        name: String,
-        line: usize,
-        col: usize,
-    },
+    FuncBody { name: String, site: DefSite },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -40,14 +66,13 @@ pub struct ScopeNode {
     pub parent: Option<ScopeId>,
     pub kind: ScopeKind,
     pub slots: Vec<SlotId>,
-    /// Opening step coordinates: the `(line, col)` of the step that
+    /// Opening step coordinates: the site of the step that
     /// opens this scope in the walk. The runtime resolves an entered
     /// scope through the same coordinates (see `ScopeGraph::find_child_scope`),
     /// so the walk and the executor can never disagree on scope identity.
-    /// Unit roots open at `(0, 0)`; `FuncBody` opens at its definition
+    /// Unit roots open at the unknown origin; `FuncBody` opens at its definition
     /// site (matching the scope key).
-    pub open_line: usize,
-    pub open_col: usize,
+    pub open_site: DefSite,
     /// Static block guard of this scope (`Some` for lowered bare
     /// blocks, `None` for roots, `FuncBody`, headers, and arms whose
     /// entry is decided by runtime values). The runtime evaluates
@@ -135,14 +160,14 @@ pub struct ScopeGraph {
     pub scopes: Vec<ScopeNode>,
     pub root: ScopeId,
     pub slots: SlotTable,
-    /// Declaring scope per `TYPE` alias declaration coordinates:
-    /// `(line, col)` of the alias step to the scope that owns it.
+    /// Declaring scope per `TYPE` alias declaration site:
+    /// the site of the alias step to the scope that owns it.
     /// Recorded for live leaves during the scope walk; unwalked or
     /// dead-guarded declarations stay absent from the map, so
     /// `alias_decl_scope` yields `None` and fails closed downstream.
     /// Lets introspection project exactly the live aliases from the
     /// retained vectors without re-walking.
-    pub type_decl_scopes: HashMap<(usize, usize), ScopeId>,
+    pub type_decl_scopes: HashMap<DefSite, ScopeId>,
 }
 
 impl ScopeGraph {
@@ -154,7 +179,7 @@ impl ScopeGraph {
         self.scopes.get(id.0 as usize).map(|n| &n.kind)
     }
 
-    /// Child scope opened by the step at `(line, col)` directly under
+    /// Child scope opened by the step at `site` directly under
     /// `parent`: the single runtime-to-compile-time scope resolver.
     /// Both sides key on the opening step's coordinates (block arms on
     /// their first step, headers on the header step, markers on the
@@ -162,12 +187,10 @@ impl ScopeGraph {
     /// through the parent chain and never alias. `None` means the
     /// frame has no compile-time scope (unmapped expressions, skipped
     /// lookups): the caller pushes a bare frame.
-    pub fn find_child_scope(&self, parent: ScopeId, line: usize, col: usize) -> Option<ScopeId> {
+    pub fn find_child_scope(&self, parent: ScopeId, site: DefSite) -> Option<ScopeId> {
         self.scopes
             .iter()
-            .position(|node| {
-                node.parent == Some(parent) && node.open_line == line && node.open_col == col
-            })
+            .position(|node| node.parent == Some(parent) && node.open_site == site)
             .map(|idx| ScopeId(idx as u32))
     }
 }
@@ -177,8 +200,7 @@ fn push_scope(
     unit: UnitId,
     parent: Option<ScopeId>,
     kind: ScopeKind,
-    open_line: usize,
-    open_col: usize,
+    open_site: DefSite,
     guard: Option<GuardExpr>,
 ) -> ScopeId {
     let id = ScopeId(graph.scopes.len() as u32);
@@ -187,8 +209,7 @@ fn push_scope(
         parent,
         kind,
         slots: Vec::new(),
-        open_line,
-        open_col,
+        open_site,
         guard,
     });
     id
@@ -226,8 +247,7 @@ fn walk_lowered(graph: &mut ScopeGraph, root: ScopeId, lowered: &[LoweredStep], 
                     graph.unit,
                     Some(current),
                     ScopeKind::Block,
-                    *line,
-                    *col,
+                    DefSite::new(*line, *col),
                     guard.clone(),
                 );
                 walk_lowered(graph, root, body, child);
@@ -241,10 +261,10 @@ fn walk_lowered(graph: &mut ScopeGraph, root: ScopeId, lowered: &[LoweredStep], 
 /// position. The runtime marks arm scopes through the same rule
 /// (first body step), so both sides agree without sharing a walk.
 /// Arm bodies are never empty (the lowering filters them).
-fn lowered_open_coords(lowered_body: &[LoweredStep]) -> Option<(usize, usize)> {
+fn lowered_open_coords(lowered_body: &[LoweredStep]) -> Option<DefSite> {
     match lowered_body.first() {
-        Some(LoweredStep::Leaf(step)) => Some((step.line, step.col)),
-        Some(LoweredStep::Block { line, col, .. }) => Some((*line, *col)),
+        Some(LoweredStep::Leaf(step)) => Some(DefSite::from_step(step)),
+        Some(LoweredStep::Block { line, col, .. }) => Some(DefSite::new(*line, *col)),
         None => None,
     }
 }
@@ -262,23 +282,22 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
     if matches!(step.kind, StepKind::TypeAlias { .. }) {
         graph
             .type_decl_scopes
-            .insert((step.line, step.col), current);
+            .insert(DefSite::from_step(step), current);
     }
     if let StepKind::FuncDef {
         name, params, body, ..
     } = &step.kind
     {
+        let site = DefSite::from_step(step);
         let func_scope = push_scope(
             graph,
             graph.unit,
             Some(root),
             ScopeKind::FuncBody {
                 name: name.clone(),
-                line: step.line,
-                col: step.col,
+                site,
             },
-            step.line,
-            step.col,
+            site,
             None,
         );
         for param in params {
@@ -300,8 +319,7 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
             graph.unit,
             Some(current),
             ScopeKind::Block,
-            step.line,
-            step.col,
+            DefSite::from_step(step),
             None,
         );
         if let Some(key) = key_var {
@@ -318,7 +336,7 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
         declare(graph, current, var.to_string(), is_const);
     }
     for lowered_body in super::closure::lowered_children(&step.kind) {
-        let Some((open_line, open_col)) = lowered_open_coords(&lowered_body) else {
+        let Some(open_site) = lowered_open_coords(&lowered_body) else {
             continue;
         };
         let child = push_scope(
@@ -326,8 +344,7 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
             graph.unit,
             Some(current),
             ScopeKind::Block,
-            open_line,
-            open_col,
+            open_site,
             None,
         );
         walk_lowered(graph, root, &lowered_body, child);
@@ -363,7 +380,14 @@ pub fn build_scope_graph(unit: UnitId, lowered: &[LoweredStep]) -> ScopeGraph {
         slots: SlotTable::default(),
         type_decl_scopes: HashMap::new(),
     };
-    let root = push_scope(&mut graph, unit, None, ScopeKind::UnitRoot, 0, 0, None);
+    let root = push_scope(
+        &mut graph,
+        unit,
+        None,
+        ScopeKind::UnitRoot,
+        DefSite::unknown(),
+        None,
+    );
     graph.root = root;
     walk_lowered(&mut graph, root, lowered, root);
     graph
@@ -388,16 +412,15 @@ pub struct BoundFuncSig {
     /// non-unit-top imports those spellings can observe.
     pub is_unit_top: bool,
     pub is_async: bool,
-    pub line: usize,
-    pub col: usize,
+    pub site: DefSite,
 }
 
-pub fn func_scope_id(scopes: &ScopeGraph, name: &str, line: usize, col: usize) -> Option<ScopeId> {
+pub fn func_scope_id(scopes: &ScopeGraph, name: &str, site: DefSite) -> Option<ScopeId> {
     scopes
         .scopes
         .iter()
         .position(
-            |node| matches!(&node.kind, ScopeKind::FuncBody { name: candidate, line: l, col: c } if candidate == name && *l == line && *c == col),
+            |node| matches!(&node.kind, ScopeKind::FuncBody { name: candidate, site: s } if candidate == name && *s == site),
         )
         .map(|idx| ScopeId(idx as u32))
 }
@@ -445,7 +468,7 @@ fn collect_sigs_top(
         };
         let resolved = resolve_params(name, params)?;
         let return_tag = resolve_return(name, return_type)?;
-        let Some(scope) = func_scope_id(scopes, name, step.line, step.col) else {
+        let Some(scope) = func_scope_id(scopes, name, DefSite::from_step(step)) else {
             return Err(super::diagnostics::eval_closure_missing_func_scope(name));
         };
         out.push(BoundFuncSig {
@@ -458,8 +481,7 @@ fn collect_sigs_top(
             // emitted signature is a unit-top declaration.
             is_unit_top: true,
             is_async: *is_async,
-            line: step.line,
-            col: step.col,
+            site: DefSite::from_step(step),
         });
     }
     Ok(())
@@ -477,14 +499,13 @@ pub struct BoundBind {
     /// observe non-unit-top imports the gate never checks.
     pub is_unit_top: bool,
     pub is_const: bool,
-    pub line: usize,
-    pub col: usize,
+    pub site: DefSite,
 }
 
 /// One bound `TYPE` alias: name plus its resolved tag, canonical
-/// target spelling, source coordinates, and declaring scope. Built
+/// target spelling, definition site, and declaring scope. Built
 /// once by `build_unit_tables` alongside the unit maps, so tags match
-/// the tables by construction; coordinates disambiguate same-name
+/// the tables by construction; sites disambiguate same-name
 /// aliases across units, the scope gates liveness filtering, and the
 /// retained target spelling keeps introspection text-exact without
 /// re-reading the raw tables. Published on `ClosureGraph` for
@@ -498,22 +519,21 @@ pub struct BoundTypeAlias {
     pub name: String,
     pub tag: TypeTag,
     pub target: String,
-    pub line: usize,
-    pub col: usize,
+    pub site: DefSite,
     pub scope: Option<ScopeId>,
     pub is_unit_top: bool,
 }
 
 /// Declaring scope for a bound alias, if the scope walk recorded
-/// one: the scope owning the declaration coordinates. The parser
+/// one: the scope owning the declaration site. The parser
 /// only accepts `TYPE` at unit top level (nested and guarded steps
 /// fail to parse), so live declarations always map to the unit
 /// root; anything unmapped (dead leaves never walked, hand-built
 /// steps) yields `None` and fails closed downstream, never the
 /// permanently live root. Single owner for the no-fallback rule so
 /// retention and any future reader agree.
-pub fn alias_decl_scope(graph: &ScopeGraph, line: usize, col: usize) -> Option<ScopeId> {
-    graph.type_decl_scopes.get(&(line, col)).copied()
+pub fn alias_decl_scope(graph: &ScopeGraph, site: DefSite) -> Option<ScopeId> {
+    graph.type_decl_scopes.get(&site).copied()
 }
 
 /// Single owner for the live unit-top alias lookup: the bound row
@@ -851,7 +871,7 @@ fn describe_harvest_source(origin: &super::state::TypeHarvestOrigin) -> String {
 
 /// Build per-unit bare tables: single owner for `TYPE` alias
 /// resolution backing `bind_program`. Resolves each alias once,
-/// pairs it with coordinates into `BoundTypeAlias`, then projects
+/// pairs it with its site into `BoundTypeAlias`, then projects
 /// unit maps through `unit_map_from_bound_aliases` so tables and
 /// bound vectors can never drift. Returns bound vectors per unit
 /// key for `ClosureGraph` retention without a second lookup.
@@ -964,17 +984,16 @@ pub(super) fn bind_type_aliases(
                 name: (*name).clone(),
                 tag,
                 target: spelled.target.clone(),
-                line: spelled.line,
-                col: spelled.col,
+                site: spelled.site,
                 // Declaring scope backfills at retention from the
                 // unit scope graph (see `alias_decl_scope`): the
-                // binder has coordinates but no graph. `None` fails
+                // binder has the site but no graph. `None` fails
                 // closed until the backfill runs.
                 scope: None,
                 is_unit_top: false,
             });
         }
-        bound.sort_by_key(|alias| (alias.line, alias.col));
+        bound.sort_by_key(|alias| alias.site);
         bound_by_unit.insert((*unit).clone(), bound);
     }
     let mut bare_tags: HashMap<String, HashMap<String, TypeTag>> = HashMap::new();
@@ -1869,8 +1888,7 @@ fn walk_program_leaf(
                 // child loop scope: a unit-top header stays gated.
                 is_unit_top: current == root,
                 is_const: false,
-                line: step.line,
-                col: step.col,
+                site: DefSite::from_step(step),
             });
         }
         let stripped = oxdock_parser::strip_sigil(var);
@@ -1886,8 +1904,7 @@ fn walk_program_leaf(
             // child loop scope: a unit-top header stays gated.
             is_unit_top: current == root,
             is_const: false,
-            line: step.line,
-            col: step.col,
+            site: DefSite::from_step(step),
         });
         if !body.is_empty() {
             state.push_paired(child, frame);
@@ -1923,8 +1940,7 @@ fn walk_program_leaf(
             scope: current,
             is_unit_top: current == root,
             is_const,
-            line: step.line,
-            col: step.col,
+            site: DefSite::from_step(step),
         });
         return Ok(());
     }
@@ -2144,7 +2160,7 @@ pub fn prove_unit_func_returns(
         let StepKind::FuncDef { name, body, .. } = &step.kind else {
             continue;
         };
-        if let Some(scope) = func_scope_id(scopes, name, step.line, step.col) {
+        if let Some(scope) = func_scope_id(scopes, name, DefSite::from_step(step)) {
             bodies.insert(scope, body.as_slice());
         }
     }
@@ -2965,11 +2981,11 @@ mod tests {
         ));
         assert_eq!(
             sigs[0].scope,
-            func_scope_id(&scopes, "F", 0, 0).expect("func scope")
+            func_scope_id(&scopes, "F", DefSite::unknown()).expect("func scope")
         );
         assert_eq!(
             sigs[1].scope,
-            func_scope_id(&scopes, "G", 0, 0).expect("func scope")
+            func_scope_id(&scopes, "G", DefSite::unknown()).expect("func scope")
         );
         assert_ne!(sigs[0].scope, sigs[1].scope);
     }
@@ -3089,8 +3105,8 @@ mod tests {
         }
         let lowered = vec![funcdef_at("F", 1, 1), funcdef_at("F", 2, 5)];
         let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
-        let first = func_scope_id(&scopes, "F", 1, 1).expect("first scope");
-        let second = func_scope_id(&scopes, "F", 2, 5).expect("second scope");
+        let first = func_scope_id(&scopes, "F", DefSite::new(1, 1)).expect("first scope");
+        let second = func_scope_id(&scopes, "F", DefSite::new(2, 5)).expect("second scope");
         assert_ne!(first, second);
         let sigs = bind_unit_func_sigs(&lowered, &scopes, &mut stub_params, &mut stub_return)
             .expect("stubs resolve");
@@ -4056,7 +4072,7 @@ mod tests {
         ];
         let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
         let program = bind_program_stub(&lowered, &scopes).expect("binds hold");
-        let f_scope = func_scope_id(&scopes, "F", 0, 0).expect("F scope");
+        let f_scope = func_scope_id(&scopes, "F", DefSite::unknown()).expect("F scope");
         let param_slot = scopes
             .slots
             .slots
@@ -4844,8 +4860,7 @@ mod tests {
                 name: "A".to_string(),
                 tag: TypeTag::String,
                 target: "STRING".to_string(),
-                line: 3,
-                col: 7,
+                site: DefSite::new(3, 7),
                 scope: Some(ScopeId(0)),
                 is_unit_top: true,
             },
@@ -4853,8 +4868,7 @@ mod tests {
                 name: "B".to_string(),
                 tag: TypeTag::Bool,
                 target: "BOOL".to_string(),
-                line: 5,
-                col: 1,
+                site: DefSite::new(5, 1),
                 scope: Some(ScopeId(0)),
                 is_unit_top: true,
             },
@@ -4866,8 +4880,8 @@ mod tests {
             &TypeTag::String
         ));
         assert!(super::super::typing::tags_equal(&map["B"], &TypeTag::Bool));
-        assert_eq!((bound[0].line, bound[0].col), (3, 7));
-        assert_eq!((bound[1].line, bound[1].col), (5, 1));
+        assert_eq!(bound[0].site, DefSite::new(3, 7));
+        assert_eq!(bound[1].site, DefSite::new(5, 1));
         // Enumeration coverage matches the collector: flat top-level
         // only, dead-guarded included, nested excluded.
         let steps = vec![
@@ -4884,8 +4898,8 @@ mod tests {
         ];
         let spellings: Vec<_> = super::super::typing::type_alias_spellings(&steps).collect();
         assert_eq!(spellings.len(), 2);
-        assert_eq!((spellings[0].line, spellings[0].col), (3, 7));
-        assert_eq!((spellings[1].line, spellings[1].col), (5, 1));
+        assert_eq!(spellings[0].site, DefSite::new(3, 7));
+        assert_eq!(spellings[1].site, DefSite::new(5, 1));
     }
 
     #[test]
@@ -4893,7 +4907,7 @@ mod tests {
         // Reverse-alphabetical declarations retain source order in the
         // bound vector while the table still holds both tags:
         // resolution stays alphabetical for determinism, retention
-        // follows `(line, col)` like `func_sigs` and `binds`.
+        // follows the site like `func_sigs` and `binds`.
         let steps = vec![alias_step("Z", 1, 1), alias_step("A", 5, 2)];
         let snapshot = super::super::state::TypeSnapshot::new();
         let spelled =
@@ -4913,9 +4927,9 @@ mod tests {
             .clone();
         assert_eq!(bound.len(), 2);
         assert_eq!(bound[0].name, "Z");
-        assert_eq!((bound[0].line, bound[0].col), (1, 1));
+        assert_eq!(bound[0].site, DefSite::new(1, 1));
         assert_eq!(bound[1].name, "A");
-        assert_eq!((bound[1].line, bound[1].col), (5, 2));
+        assert_eq!(bound[1].site, DefSite::new(5, 2));
         let table = snapshot.type_registry.units["entry"].clone();
         assert_eq!(table.len(), 2);
         assert!(super::super::typing::tags_equal(&table["Z"], &bound[0].tag));

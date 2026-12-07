@@ -812,8 +812,7 @@ fn qualified_harvest_projections_agree_with_full_bindings() {
             name: "WIDGET".to_string(),
             tag: TypeTag::String,
             target: "ONE_RAW".to_string(),
-            line: 1,
-            col: 1,
+            site: super::type_binder::DefSite::new(1, 1),
             scope: Some(super::type_binder::ScopeId(0)),
             is_unit_top: true,
         }],
@@ -824,8 +823,7 @@ fn qualified_harvest_projections_agree_with_full_bindings() {
             name: "WIDGET".to_string(),
             tag: TypeTag::String,
             target: "TWO_RAW".to_string(),
-            line: 1,
-            col: 1,
+            site: super::type_binder::DefSite::new(1, 1),
             scope: Some(super::type_binder::ScopeId(0)),
             is_unit_top: true,
         }],
@@ -1368,8 +1366,7 @@ fn try_build_test_tables(
                 name.clone(),
                 super::typing::SpelledTypeAlias {
                     target: target.clone(),
-                    line: 0,
-                    col: 0,
+                    site: super::type_binder::DefSite::unknown(),
                 },
             )
         })
@@ -6249,8 +6246,7 @@ fn retained_local_aliases_shadow_registry_tables() {
             name: "T".to_string(),
             tag: TypeTag::String,
             target: "STRING".to_string(),
-            line: 1,
-            col: 1,
+            site: super::type_binder::DefSite::new(1, 1),
             scope: Some(ScopeId(0)),
             is_unit_top: true,
         }],
@@ -6297,8 +6293,7 @@ fn unseeded_unit_falls_back_to_registry_tables() {
             name: "T".to_string(),
             tag: TypeTag::String,
             target: "STRING".to_string(),
-            line: 1,
-            col: 1,
+            site: super::type_binder::DefSite::new(1, 1),
             scope: Some(ScopeId(0)),
             is_unit_top: true,
         }],
@@ -6384,8 +6379,7 @@ fn harvest_bindings_prefer_retention_over_registry_tables() {
         name: "T".to_string(),
         tag: TypeTag::String,
         target: target.to_string(),
-        line: 1,
-        col: 1,
+        site: super::type_binder::DefSite::new(1, 1),
         scope: Some(ScopeId(0)),
         is_unit_top: true,
     };
@@ -6534,8 +6528,7 @@ fn harvest_bindings_prefer_retention_over_registry_tables() {
             name: "DEAD".to_string(),
             tag: TypeTag::String,
             target: "STRING".to_string(),
-            line: 9,
-            col: 1,
+            site: super::type_binder::DefSite::new(9, 1),
             scope: None,
             is_unit_top: false,
         });
@@ -6771,8 +6764,7 @@ fn qualified_file_targets_prefer_retention_over_registry_tables() {
             name: "T".to_string(),
             tag: TypeTag::String,
             target: "STRING".to_string(),
-            line: 9,
-            col: 1,
+            site: super::type_binder::DefSite::new(9, 1),
             scope: None,
             is_unit_top: false,
         }],
@@ -7077,8 +7069,7 @@ fn unit_top_alias_entry_fails_closed_on_dead_rows() {
         name: "T".to_string(),
         tag: TypeTag::String,
         target: "STRING".to_string(),
-        line: 1,
-        col: 1,
+        site: super::type_binder::DefSite::new(1, 1),
         scope: Some(ScopeId(0)),
         is_unit_top: true,
     };
@@ -7086,8 +7077,7 @@ fn unit_top_alias_entry_fails_closed_on_dead_rows() {
         name: "DEAD".to_string(),
         tag: TypeTag::String,
         target: "STRING".to_string(),
-        line: 9,
-        col: 1,
+        site: super::type_binder::DefSite::new(9, 1),
         scope: None,
         is_unit_top: false,
     };
@@ -7095,8 +7085,7 @@ fn unit_top_alias_entry_fails_closed_on_dead_rows() {
         name: "NESTED".to_string(),
         tag: TypeTag::String,
         target: "STRING".to_string(),
-        line: 5,
-        col: 3,
+        site: super::type_binder::DefSite::new(5, 3),
         scope: Some(ScopeId(1)),
         is_unit_top: false,
     };
@@ -7131,8 +7120,7 @@ fn retained_alias_projection_isolates_units() {
             name: name.to_string(),
             tag,
             target: target.to_string(),
-            line: 1,
-            col: 1,
+            site: super::type_binder::DefSite::new(1, 1),
             scope: Some(ScopeId(0)),
             is_unit_top: true,
         }
@@ -10974,7 +10962,7 @@ fn retained_closure_populates_and_fork_shares() {
         .iter()
         .find(|b| b.name == "v")
         .expect("v bound");
-    let (v_line, v_col) = (v_bind.line, v_bind.col);
+    let (v_line, v_col) = (v_bind.site.line, v_bind.site.col);
     let tag = state
         .closure
         .unit_top_bind_tag(unit, "v", v_line, v_col)
@@ -10987,7 +10975,7 @@ fn retained_closure_populates_and_fork_shares() {
         .iter()
         .find(|s| s.name == "F")
         .expect("F sig bound");
-    let (f_line, f_col) = (f_sig.line, f_sig.col);
+    let (f_line, f_col) = (f_sig.site.line, f_sig.site.col);
     let (f_sym, f_name) = (f_sig.sym, f_sig.name.clone());
     let sig = state
         .closure
@@ -11039,7 +11027,7 @@ fn retained_closure_nested_func_shadow_falls_back() {
         .iter()
         .find(|s| s.name == "F")
         .expect("unit-top F sig");
-    let (top_line, top_col) = (top.line, top.col);
+    let (top_line, top_col) = (top.site.line, top.site.col);
     assert!(
         state
             .closure
@@ -11077,7 +11065,7 @@ fn retained_closure_sibling_block_shadowing_needs_scopes() {
     assert!(
         state
             .closure
-            .unit_top_bind_tag(unit, "v", v_bind.line, v_bind.col)
+            .unit_top_bind_tag(unit, "v", v_bind.site.line, v_bind.site.col)
             .is_some()
     );
     assert!(state.closure.unit_top_bind_tag(unit, "v", 0, 0).is_none());
@@ -11094,7 +11082,7 @@ fn retained_closure_sibling_block_shadowing_needs_scopes() {
         assert!(
             state
                 .closure
-                .unit_top_bind_tag(unit, "x", x.line, x.col)
+                .unit_top_bind_tag(unit, "x", x.site.line, x.site.col)
                 .is_none(),
             "block bind misses at exact coordinates"
         );
@@ -11557,7 +11545,7 @@ fn closure_binds_type_aliases_matching_built_tables() {
     assert_eq!(aliases[0].name, "A");
     assert!(super::typing::tags_equal(&aliases[0].tag, &TypeTag::Int));
     assert_eq!(
-        (aliases[0].line, aliases[0].col),
+        (aliases[0].site.line, aliases[0].site.col),
         (steps[0].line, steps[0].col)
     );
     let table = state
@@ -18138,8 +18126,7 @@ fn distinct_bare_file_harvests_collide_on_record() {
             name: "T".to_string(),
             tag: oxdock_parser::TypeTag::Int,
             target: "A_RAW".to_string(),
-            line: 1,
-            col: 1,
+            site: super::type_binder::DefSite::new(1, 1),
             scope: Some(super::type_binder::ScopeId(0)),
             is_unit_top: true,
         }],
@@ -18150,8 +18137,7 @@ fn distinct_bare_file_harvests_collide_on_record() {
             name: "T".to_string(),
             tag: oxdock_parser::TypeTag::String,
             target: "B_RAW".to_string(),
-            line: 1,
-            col: 1,
+            site: super::type_binder::DefSite::new(1, 1),
             scope: Some(super::type_binder::ScopeId(0)),
             is_unit_top: true,
         }],
@@ -18162,8 +18148,7 @@ fn distinct_bare_file_harvests_collide_on_record() {
             name: "T".to_string(),
             tag: oxdock_parser::TypeTag::Int,
             target: "C_RAW".to_string(),
-            line: 1,
-            col: 1,
+            site: super::type_binder::DefSite::new(1, 1),
             scope: Some(super::type_binder::ScopeId(0)),
             is_unit_top: true,
         }],
@@ -18339,8 +18324,7 @@ fn qualified_harvest_entry_serves_executed_aliased_site() {
             name: "T".to_string(),
             tag: oxdock_parser::TypeTag::String,
             target: "A_RAW".to_string(),
-            line: 1,
-            col: 1,
+            site: super::type_binder::DefSite::new(1, 1),
             scope: Some(super::type_binder::ScopeId(0)),
             is_unit_top: true,
         }],
@@ -18537,8 +18521,7 @@ fn harvest_bindings_serve_executed_qualified_harvest() {
             name: "T".to_string(),
             tag: oxdock_parser::TypeTag::String,
             target: "A_RAW".to_string(),
-            line: 1,
-            col: 1,
+            site: super::type_binder::DefSite::new(1, 1),
             scope: Some(super::type_binder::ScopeId(0)),
             is_unit_top: true,
         }],
@@ -18688,8 +18671,7 @@ fn capture_bind_serves_bound_tag_without_spelling() {
                 parent: None,
                 kind: ScopeKind::UnitRoot,
                 slots: Vec::new(),
-                open_line: 0,
-                open_col: 0,
+                open_site: super::type_binder::DefSite::unknown(),
                 guard: None,
             }],
             root: ScopeId(0),
@@ -18706,8 +18688,7 @@ fn capture_bind_serves_bound_tag_without_spelling() {
             scope: ScopeId(0),
             is_unit_top: true,
             is_const: false,
-            line: LINE,
-            col: COL,
+            site: super::type_binder::DefSite::new(LINE, COL),
         }],
     );
     let mut state = create_exec_state(MockFs::new());
@@ -18800,8 +18781,7 @@ fn async_bind_serves_bound_tag_without_spelling() {
                 parent: None,
                 kind: ScopeKind::UnitRoot,
                 slots: Vec::new(),
-                open_line: 0,
-                open_col: 0,
+                open_site: super::type_binder::DefSite::unknown(),
                 guard: None,
             }],
             root: ScopeId(0),
@@ -18818,8 +18798,7 @@ fn async_bind_serves_bound_tag_without_spelling() {
             scope: ScopeId(0),
             is_unit_top: true,
             is_const: false,
-            line: LINE,
-            col: COL,
+            site: super::type_binder::DefSite::new(LINE, COL),
         }],
     );
     let mut state = create_exec_state(MockFs::new());
@@ -18915,8 +18894,7 @@ fn await_bind_serves_bound_tag_without_spelling() {
                 parent: None,
                 kind: ScopeKind::UnitRoot,
                 slots: Vec::new(),
-                open_line: 0,
-                open_col: 0,
+                open_site: super::type_binder::DefSite::unknown(),
                 guard: None,
             }],
             root: ScopeId(0),
@@ -18934,8 +18912,7 @@ fn await_bind_serves_bound_tag_without_spelling() {
                 scope: ScopeId(0),
                 is_unit_top: true,
                 is_const: false,
-                line: T_LINE,
-                col: T_COL,
+                site: super::type_binder::DefSite::new(T_LINE, T_COL),
             },
             BoundBind {
                 slot: SlotId(1),
@@ -18944,8 +18921,7 @@ fn await_bind_serves_bound_tag_without_spelling() {
                 scope: ScopeId(0),
                 is_unit_top: true,
                 is_const: false,
-                line: O_LINE,
-                col: O_COL,
+                site: super::type_binder::DefSite::new(O_LINE, O_COL),
             },
         ],
     );
@@ -19065,8 +19041,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
                     parent: None,
                     kind: ScopeKind::UnitRoot,
                     slots: Vec::new(),
-                    open_line: 0,
-                    open_col: 0,
+                    open_site: super::type_binder::DefSite::unknown(),
                     guard: None,
                 },
                 ScopeNode {
@@ -19074,8 +19049,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
                     parent: Some(ScopeId(0)),
                     kind: ScopeKind::Block,
                     slots: Vec::new(),
-                    open_line: 0,
-                    open_col: 0,
+                    open_site: super::type_binder::DefSite::unknown(),
                     guard: None,
                 },
             ],
@@ -19094,8 +19068,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
                 scope: ScopeId(1),
                 is_unit_top: true,
                 is_const: false,
-                line: LINE,
-                col: COL,
+                site: super::type_binder::DefSite::new(LINE, COL),
             },
             BoundBind {
                 slot: SlotId(1),
@@ -19104,8 +19077,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
                 scope: ScopeId(1),
                 is_unit_top: true,
                 is_const: false,
-                line: LINE,
-                col: COL,
+                site: super::type_binder::DefSite::new(LINE, COL),
             },
             BoundBind {
                 slot: SlotId(2),
@@ -19114,8 +19086,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
                 scope: ScopeId(1),
                 is_unit_top: true,
                 is_const: false,
-                line: LINE,
-                col: COL,
+                site: super::type_binder::DefSite::new(LINE, COL),
             },
             BoundBind {
                 slot: SlotId(3),
@@ -19124,8 +19095,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
                 scope: ScopeId(1),
                 is_unit_top: true,
                 is_const: false,
-                line: LINE,
-                col: COL,
+                site: super::type_binder::DefSite::new(LINE, COL),
             },
         ],
     );
@@ -19263,8 +19233,7 @@ fn define_func_serves_bound_sig_without_spelling() {
             scope: super::type_binder::ScopeId(0),
             is_unit_top: true,
             is_async: false,
-            line: LINE,
-            col: COL,
+            site: super::type_binder::DefSite::new(LINE, COL),
         }],
     );
     retained.return_proofs.insert(
@@ -19440,8 +19409,7 @@ fn seeded_cross_unit_frame(seed: CrossUnitFrameSeed<'_>) -> ExecState<MockProces
                 scope: ScopeId(0),
                 is_unit_top: true,
                 is_async: false,
-                line: seed.sig_line,
-                col: seed.sig_col,
+                site: super::type_binder::DefSite::new(seed.sig_line, seed.sig_col),
             }],
         );
         retained.return_proofs.insert(
@@ -19464,8 +19432,7 @@ fn seeded_cross_unit_frame(seed: CrossUnitFrameSeed<'_>) -> ExecState<MockProces
                     name.clone(),
                     super::typing::SpelledTypeAlias {
                         target: target.clone(),
-                        line: 0,
-                        col: 0,
+                        site: super::type_binder::DefSite::unknown(),
                     },
                 )
             })
@@ -19786,8 +19753,7 @@ fn import_funcs_serves_bound_sig_without_spelling() {
                 scope: ScopeId(0),
                 is_unit_top: true,
                 is_async: false,
-                line: sig_line,
-                col: sig_col,
+                site: super::type_binder::DefSite::new(sig_line, sig_col),
             }],
         );
         retained.return_proofs.insert(
@@ -19955,8 +19921,7 @@ fn import_file_serves_bound_sig_without_spelling() {
                 scope: ScopeId(0),
                 is_unit_top: true,
                 is_async: false,
-                line: sig_line,
-                col: sig_col,
+                site: super::type_binder::DefSite::new(sig_line, sig_col),
             }],
         );
         retained.return_proofs.insert(
@@ -20054,8 +20019,7 @@ fn non_unit_top_func_sig_misses_gate() {
             scope: super::type_binder::ScopeId(0),
             is_unit_top: false,
             is_async: false,
-            line: 9,
-            col: 2,
+            site: super::type_binder::DefSite::new(9, 2),
         }],
     );
     let mut state = create_exec_state(MockFs::new());
@@ -20282,11 +20246,11 @@ fn scope_set(scopes: &[super::type_binder::ScopeId]) -> super::type_binder::Scop
 /// First scope-enter opener in source order: bare blocks open at
 /// their first step, so scanning for `scope_enter > 0` in execution
 /// order yields openers outer-before-inner.
-fn block_openers(steps: &[Step]) -> Vec<(usize, usize)> {
+fn block_openers(steps: &[Step]) -> Vec<super::type_binder::DefSite> {
     steps
         .iter()
         .filter(|step| step.scope_enter > 0)
-        .map(|step| (step.line, step.col))
+        .map(super::type_binder::DefSite::from_step)
         .collect()
 }
 
@@ -20334,13 +20298,13 @@ fn active_scopes_mark_taken_guarded_blocks() {
         .expect("entry graph retained");
     let root = graph.root;
     let taken_outer = graph
-        .find_child_scope(root, openers[0].0, openers[0].1)
+        .find_child_scope(root, openers[0])
         .expect("taken outer scope bound");
     let taken_inner = graph
-        .find_child_scope(taken_outer, openers[1].0, openers[1].1)
+        .find_child_scope(taken_outer, openers[1])
         .expect("taken inner scope bound");
     let _untaken = graph
-        .find_child_scope(root, openers[2].0, openers[2].1)
+        .find_child_scope(root, openers[2])
         .expect("untaken scope bound");
     let mut proc = MockProcessManager::default();
     execute_steps(ExecuteSteps {
@@ -20434,18 +20398,22 @@ fn active_scopes_mark_call_arm_and_clear_on_return() {
         .and_then(|record| record.top_funcs.get("F"))
         .and_then(|defs| defs.first())
         .expect("F frame recorded");
-    let func_scope = super::type_binder::func_scope_id(graph, "F", raw.line, raw.col)
-        .expect("F body scope bound");
+    let func_scope = super::type_binder::func_scope_id(
+        graph,
+        "F",
+        super::type_binder::DefSite::new(raw.line, raw.col),
+    )
+    .expect("F body scope bound");
     // Arm opens at its first step (the binder's arm rule).
     let arm_first = match &raw.body.first().map(|step| &step.kind) {
         Some(StepKind::If { then_body, .. }) => then_body
             .first()
-            .map(|step| (step.line, step.col))
+            .map(super::type_binder::DefSite::from_step)
             .expect("arm nonempty"),
         other => panic!("F body must open with IF, got {other:?}"),
     };
     let arm = graph
-        .find_child_scope(func_scope, arm_first.0, arm_first.1)
+        .find_child_scope(func_scope, arm_first)
         .expect("arm scope bound");
     let mut proc = MockProcessManager::default();
     execute_steps(ExecuteSteps {
@@ -20530,7 +20498,7 @@ fn active_scopes_leave_dark_subtree_unmarked() {
         .scopes
         .get(entry)
         .expect("entry graph retained")
-        .find_child_scope(entry_root, openers[0].0, openers[0].1)
+        .find_child_scope(entry_root, openers[0])
         .expect("skipped scope bound");
     let mut proc = MockProcessManager::default();
     execute_steps(ExecuteSteps {
@@ -20605,7 +20573,7 @@ fn active_scopes_mark_live_block_with_guarded_first_step() {
         .expect("entry graph retained");
     let root = graph.root;
     let outer = graph
-        .find_child_scope(root, openers[0].0, openers[0].1)
+        .find_child_scope(root, openers[0])
         .expect("live block scope bound");
     let mut proc = MockProcessManager::default();
     execute_steps(ExecuteSteps {
@@ -20680,17 +20648,21 @@ fn active_scopes_keep_outer_call_marked_across_recursion() {
         .and_then(|record| record.top_funcs.get("F"))
         .and_then(|defs| defs.first())
         .expect("F frame recorded");
-    let func_scope = super::type_binder::func_scope_id(graph, "F", raw.line, raw.col)
-        .expect("F body scope bound");
+    let func_scope = super::type_binder::func_scope_id(
+        graph,
+        "F",
+        super::type_binder::DefSite::new(raw.line, raw.col),
+    )
+    .expect("F body scope bound");
     let arm_first = match &raw.body.first().map(|step| &step.kind) {
         Some(StepKind::If { then_body, .. }) => then_body
             .first()
-            .map(|step| (step.line, step.col))
+            .map(super::type_binder::DefSite::from_step)
             .expect("arm nonempty"),
         other => panic!("F body must open with IF, got {other:?}"),
     };
     let arm = graph
-        .find_child_scope(func_scope, arm_first.0, arm_first.1)
+        .find_child_scope(func_scope, arm_first)
         .expect("arm scope bound");
     let mut proc = MockProcessManager::default();
     execute_steps(ExecuteSteps {
@@ -20789,8 +20761,12 @@ fn active_scopes_track_cross_unit_markers() {
         .and_then(|record| record.top_funcs.get("F"))
         .and_then(|defs| defs.first())
         .expect("F frame recorded");
-    let func_scope = super::type_binder::func_scope_id(lib_graph, "F", raw.line, raw.col)
-        .expect("F body scope bound");
+    let func_scope = super::type_binder::func_scope_id(
+        lib_graph,
+        "F",
+        super::type_binder::DefSite::new(raw.line, raw.col),
+    )
+    .expect("F body scope bound");
     // Init marker opens at the lib top-level opener step (same rule
     // as entry top level); the init frame parks the importer cursor,
     // so the marker resolves under the module root.
@@ -20801,10 +20777,10 @@ fn active_scopes_track_cross_unit_markers() {
         .expect("lib steps loaded")
         .iter()
         .find(|step| step.scope_enter > 0)
-        .map(|step| (step.line, step.col))
+        .map(super::type_binder::DefSite::from_step)
         .expect("init bare opener");
     let init_scope = lib_graph
-        .find_child_scope(lib_root, init_opener.0, init_opener.1)
+        .find_child_scope(lib_root, init_opener)
         .expect("init marker bound");
     let mut proc = MockProcessManager::default();
     execute_steps(ExecuteSteps {
@@ -21011,8 +20987,7 @@ fn retained_live_alias_projection_filters_by_scope() {
                 name: "ROOTED".to_string(),
                 tag: TypeTag::String,
                 target: "STRING".to_string(),
-                line: 1,
-                col: 1,
+                site: super::type_binder::DefSite::new(1, 1),
                 scope: Some(ScopeId(0)),
                 is_unit_top: true,
             },
@@ -21020,8 +20995,7 @@ fn retained_live_alias_projection_filters_by_scope() {
                 name: "BLOCKED".to_string(),
                 tag: TypeTag::String,
                 target: "STRING".to_string(),
-                line: 5,
-                col: 3,
+                site: super::type_binder::DefSite::new(5, 3),
                 scope: Some(ScopeId(1)),
                 is_unit_top: false,
             },
@@ -21029,8 +21003,7 @@ fn retained_live_alias_projection_filters_by_scope() {
                 name: "DEAD".to_string(),
                 tag: TypeTag::String,
                 target: "STRING".to_string(),
-                line: 9,
-                col: 1,
+                site: super::type_binder::DefSite::new(9, 1),
                 scope: None,
                 is_unit_top: false,
             },
