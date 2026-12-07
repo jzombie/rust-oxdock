@@ -46,21 +46,25 @@ pub struct BoundTemplate {
     pub parts: Vec<BoundTemplatePart>,
 }
 
-/// One inline template span: either final literal text or one live
-/// placeholder body awaiting classification. Named fields (never a
-/// bare tuple) so literal versus placeholder sites cannot transpose.
+/// One inline template span: final literal text, one pre-split
+/// environment read, or one live expression body awaiting
+/// classification. Named fields (never a bare tuple) so literal,
+/// environment, and expression sites cannot transpose.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoundTemplatePart {
     Lit { text: String },
-    Placeholder { key: String },
+    Env { key: String, script_only: bool },
+    Expr { key: String },
 }
 
 /// Single lowering owner for inline templates: splits via the shared
 /// parser `TemplateSegments` scanner and unescapes literal spans via
-/// the parser `push_unescaped_template_text` flavor. Placeholders
-/// keep their trimmed key; classification and errors stay with the
-/// expanding reader, so lowering is infallible and behavior-neutral
-/// by construction.
+/// the parser `push_unescaped_template_text` flavor. `env:` and
+/// `script_env:` shapes classify once here through the shared
+/// `classify_placeholder_key` owner and keep their trimmed key plus
+/// the script-only flag; every remaining shape keeps its trimmed key
+/// as `Expr` for the expanding reader. Lowering is infallible and
+/// behavior-neutral by construction.
 pub(crate) fn lower_inline_template(text: &str) -> BoundTemplate {
     use oxdock_parser::template::{TemplateSegment, TemplateSegments};
     let mut parts = Vec::new();
@@ -72,9 +76,25 @@ pub(crate) fn lower_inline_template(text: &str) -> BoundTemplate {
                 parts.push(BoundTemplatePart::Lit { text: unescaped });
             }
             TemplateSegment::Placeholder { key, .. } => {
-                parts.push(BoundTemplatePart::Placeholder {
-                    key: key.to_string(),
-                });
+                match oxdock_parser::template::classify_placeholder_key(key) {
+                    oxdock_parser::template::PlaceholderKey::Env(rest) => {
+                        parts.push(BoundTemplatePart::Env {
+                            key: rest.trim().to_string(),
+                            script_only: false,
+                        });
+                    }
+                    oxdock_parser::template::PlaceholderKey::ScriptEnv(rest) => {
+                        parts.push(BoundTemplatePart::Env {
+                            key: rest.trim().to_string(),
+                            script_only: true,
+                        });
+                    }
+                    _ => {
+                        parts.push(BoundTemplatePart::Expr {
+                            key: key.to_string(),
+                        });
+                    }
+                }
             }
         }
     }
@@ -4972,10 +4992,13 @@ mod tests {
     fn bound_template_lowering_splits_and_unescapes() {
         // Single lowering owner pin: segmentation via `TemplateSegments`
         // plus DSL `push_unescaped_template_text` flavor once. Literals
-        // arrive unescaped, placeholders keep the trimmed key, escaped
-        // openers and unclosed spans stay text.
-        let bound = super::lower_inline_template("a\\n{{ $x }}b\\{{c{{ unclosed");
-        assert_eq!(bound.parts.len(), 3);
+        // arrive unescaped, `env:` shapes pre-split with their trimmed
+        // key plus the script-only flag, escaped openers and unclosed
+        // spans stay text, and every remaining shape stays `Expr`.
+        let bound = super::lower_inline_template(
+            "a\\n{{ env:GREETING }}b{{ script_env: ONLY }}c{{ $x }}d{{ }}e\\{{f{{ unclosed",
+        );
+        assert_eq!(bound.parts.len(), 9);
         assert_eq!(
             bound.parts[0],
             super::BoundTemplatePart::Lit {
@@ -4984,14 +5007,52 @@ mod tests {
         );
         assert_eq!(
             bound.parts[1],
-            super::BoundTemplatePart::Placeholder {
-                key: "$x".to_string(),
+            super::BoundTemplatePart::Env {
+                key: "GREETING".to_string(),
+                script_only: false,
             }
         );
         assert_eq!(
             bound.parts[2],
             super::BoundTemplatePart::Lit {
-                text: "b{{c{{ unclosed".to_string()
+                text: "b".to_string()
+            }
+        );
+        assert_eq!(
+            bound.parts[3],
+            super::BoundTemplatePart::Env {
+                key: "ONLY".to_string(),
+                script_only: true,
+            }
+        );
+        assert_eq!(
+            bound.parts[4],
+            super::BoundTemplatePart::Lit {
+                text: "c".to_string()
+            }
+        );
+        assert_eq!(
+            bound.parts[5],
+            super::BoundTemplatePart::Expr {
+                key: "$x".to_string(),
+            }
+        );
+        assert_eq!(
+            bound.parts[6],
+            super::BoundTemplatePart::Lit {
+                text: "d".to_string()
+            }
+        );
+        assert_eq!(
+            bound.parts[7],
+            super::BoundTemplatePart::Expr {
+                key: "".to_string(),
+            }
+        );
+        assert_eq!(
+            bound.parts[8],
+            super::BoundTemplatePart::Lit {
+                text: "e{{f{{ unclosed".to_string()
             }
         );
     }

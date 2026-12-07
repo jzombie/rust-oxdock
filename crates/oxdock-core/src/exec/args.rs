@@ -1770,8 +1770,10 @@ pub(crate) struct ExpandBoundTemplate<'a, P: ProcessManager> {
 /// Single expanding reader for pre-lowered inline templates: iterates
 /// `BoundTemplate` parts snapshot-pure (no source re-scan). Literal
 /// parts arrive already unescaped from `lower_inline_template`;
-/// placeholder bodies classify exactly like the legacy string loop,
-/// so diagnostics and keys are byte-identical by construction.
+/// environment reads arrive pre-split with their trimmed key, so the
+/// reader never re-classifies `env:` shapes; remaining expression
+/// bodies classify exactly like the legacy string loop, so
+/// diagnostics and keys are byte-identical by construction.
 pub(crate) fn expand_bound_template<P: ProcessManager>(
     input: ExpandBoundTemplate<'_, P>,
 ) -> DiagnosticResult<String> {
@@ -1786,7 +1788,7 @@ pub(crate) fn expand_bound_template<P: ProcessManager>(
             .iter()
             .filter_map(|part| match part {
                 BoundTemplatePart::Lit { text } => Some(text.len()),
-                BoundTemplatePart::Placeholder { .. } => None,
+                BoundTemplatePart::Env { .. } | BoundTemplatePart::Expr { .. } => None,
             })
             .sum::<usize>()
             .max(template.parts.len()),
@@ -1802,7 +1804,32 @@ pub(crate) fn expand_bound_template<P: ProcessManager>(
     for part in &template.parts {
         match part {
             BoundTemplatePart::Lit { text } => output.push_str(text),
-            BoundTemplatePart::Placeholder { key } => match classify_placeholder_key(key) {
+            // `{{ env:KEY }}` reads the script env: absent names
+            // read empty. Undeclared names never reach here: the
+            // static gate rejects them before any step runs, so
+            // a runtime miss is always a declared name the host
+            // did not bridge. `{{ script_env:KEY }}` reads the
+            // explicit script env only. Keys arrive trimmed once
+            // from lowering, so the reader never re-trims; empty
+            // names bail like the streaming layer instead of
+            // reading empty.
+            BoundTemplatePart::Env { key, script_only } => {
+                if key.is_empty() {
+                    return Err(args_diag::eval_template_empty_env());
+                }
+                if *script_only {
+                    if let Some(v) = env.get(key.as_str()).map(String::as_str) {
+                        output.push_str(v);
+                    }
+                } else if let Some(v) = env
+                    .get(key.as_str())
+                    .map(String::as_str)
+                    .or_else(|| state.get_env(key.as_str()))
+                {
+                    output.push_str(v);
+                }
+            }
+            BoundTemplatePart::Expr { key } => match classify_placeholder_key(key) {
                 PlaceholderKey::Empty => {
                     return Err(args_diag::eval_template_empty_placeholder());
                 }
@@ -1830,45 +1857,15 @@ pub(crate) fn expand_bound_template<P: ProcessManager>(
                 PlaceholderKey::Invalid(rest) => {
                     return Err(args_diag::eval_template_invalid_key(rest));
                 }
-                // `{{ env:KEY }}` reads the script env: absent names
-                // read empty. Undeclared names never reach here: the
-                // static gate rejects them before any step runs, so
-                // a runtime miss is always a declared name the host
-                // did not bridge.
-                PlaceholderKey::Env(env_key) => {
-                    // Whitespace-tolerant like the static gate: the
-                    // shared splitter trims the whole key, and the
-                    // name trims here, so `{{ env: FOO }}` resolves
-                    // exactly what the checker admitted. Empty names
-                    // bail like the streaming layer instead of reading
-                    // empty: the static gate rejects them before any
-                    // step runs.
-                    let env_key = env_key.trim();
-                    if env_key.is_empty() {
-                        return Err(args_diag::eval_template_empty_env());
-                    }
-                    let val = env
-                        .get(env_key)
-                        .map(String::as_str)
-                        .or_else(|| state.get_env(env_key));
-                    // Absent reads empty: undeclared names never
-                    // reach here, the static gate rejects them
-                    // before any step runs.
-                    if let Some(v) = val {
-                        output.push_str(v);
-                    }
-                }
-                // `{{ script_env:KEY }}` reads the explicit
-                // script env only. Empty names bail like `env:` and
-                // the streaming layer instead of reading empty.
-                PlaceholderKey::ScriptEnv(env_key) => {
-                    let env_key = env_key.trim();
-                    if env_key.is_empty() {
-                        return Err(args_diag::eval_template_empty_env());
-                    }
-                    if let Some(v) = env.get(env_key).map(String::as_str) {
-                        output.push_str(v);
-                    }
+                // `env:` and `script_env:` shapes never reach `Expr`:
+                // lowering routes them to `BoundTemplatePart::Env`
+                // once, so the reader never re-classifies them here.
+                // Reaching this arm means a hand-built template
+                // bypassed lowering: fail closed, never silently read.
+                PlaceholderKey::Env(_) | PlaceholderKey::ScriptEnv(_) => {
+                    return Err(args_diag::eval_closure_missing(
+                        "template env misrouted to Expr",
+                    ));
                 }
                 // `{{ $NAME }}` reads either binding family; bare
                 // shapes never resolve (use the `$` form).
@@ -3650,14 +3647,17 @@ mod tests {
     fn expand_bound_template_rides_lowered_parts() {
         // Production-reader pin for the bound seam: the pre-lowered
         // template expands snapshot-pure. The `Ok` arm proves literal
-        // unescape plus a live placeholder resolve; the `Err` arm pins
-        // the empty-placeholder key directly.
+        // unescape plus a trimmed live `env:` resolve; the
+        // `script_env:` arm proves isolation from the state fallback;
+        // the `Err` arms pin the empty-placeholder and empty-env keys
+        // directly.
         use oxdock_fs::{MockFs, WorkspaceFs};
         let fs: Box<dyn WorkspaceFs> = Box::new(MockFs::new());
         let state: ExecState<oxdock_process::MockProcessManager> =
             crate::exec::new_state(fs, crate::exec::io::ExecIo::new()).expect("state");
         let env = std::collections::HashMap::from([("GREETING".to_string(), "hi".to_string())]);
-        let bound = crate::exec::type_binder::lower_inline_template("a\\n{{ env:GREETING }}b\\{{c");
+        let bound =
+            crate::exec::type_binder::lower_inline_template("a\\n{{ env: GREETING }}b\\{{c");
         let rendered = expand_bound_template(ExpandBoundTemplate {
             template: &bound,
             env: &env,
@@ -3665,6 +3665,33 @@ mod tests {
         })
         .expect("bound template expands");
         assert_eq!(rendered, "a\nhib{{c");
+        let probe: (String, String) = state
+            .envs
+            .iter()
+            .next()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .expect("seeded script env is non-empty");
+        let empty_map = std::collections::HashMap::new();
+        let via_state =
+            crate::exec::type_binder::lower_inline_template(&format!("{{{{ env:{} }}}}", probe.0));
+        let rendered_state = expand_bound_template(ExpandBoundTemplate {
+            template: &via_state,
+            env: &empty_map,
+            state: &state,
+        })
+        .expect("env: reads the state fallback");
+        assert_eq!(rendered_state, probe.1);
+        let via_script = crate::exec::type_binder::lower_inline_template(&format!(
+            "{{{{ script_env:{} }}}}",
+            probe.0
+        ));
+        let rendered_script = expand_bound_template(ExpandBoundTemplate {
+            template: &via_script,
+            env: &empty_map,
+            state: &state,
+        })
+        .expect("script_env: absent reads empty");
+        assert_eq!(rendered_script, "");
         let empty = crate::exec::type_binder::lower_inline_template("a\\n{{ }}");
         let err = expand_bound_template(ExpandBoundTemplate {
             template: &empty,
@@ -3676,5 +3703,19 @@ mod tests {
             err.key(),
             crate::exec::diagnostics::KEY_DSL_EVAL_TEMPLATE_EMPTY_PLACEHOLDER
         );
+        for bad in ["{{ env: }}", "{{ env:   }}", "{{ script_env: }}"] {
+            let lowered = crate::exec::type_binder::lower_inline_template(bad);
+            let err = expand_bound_template(ExpandBoundTemplate {
+                template: &lowered,
+                env: &env,
+                state: &state,
+            })
+            .expect_err("empty env name must fail");
+            assert_eq!(
+                err.key(),
+                crate::exec::diagnostics::KEY_DSL_EVAL_TEMPLATE_EMPTY_ENV,
+                "{bad}"
+            );
+        }
     }
 }

@@ -876,6 +876,33 @@ union narrowing and missing-return detection across untaken arms.
     `fuzz_parity` ENV-parity seed surfaced mid-gates (string accepts
     `LS-`, token rejects; parser-only, zero shared code with this
     diff), seed side-effect reverted, green on the clean re-run.
+    Slice PR4-6 landed (uncommitted, locked Option 1 Env-only split):
+    `BoundTemplatePart::{Lit, Env, Expr}` replaces `Placeholder`;
+    `lower_inline_template` classifies once via the shared parser
+    `classify_placeholder_key` owner, routing `Env`/`ScriptEnv` to
+    `Env { key, script_only }` with the key trimmed once at lowering
+    and every remaining shape to `Expr { key }`. `expand_bound_template`
+    reads `Env` directly (empty names bail with the legacy empty-env
+    key; `script_only` reads the script map only, never the state
+    fallback) and classifies only `Expr`; `Env`/`ScriptEnv` reaching
+    `Expr` fails closed with the existing closure-missing key (a
+    hand-built template bypassed lowering). Pins:
+    `type_binder::tests::bound_template_lowering_splits_and_unescapes`
+    (pre-split `Env`/`script_env:` with trim-once plus script-only
+    flag, `Expr` remainder, empty `{{ }}` stays `Expr`, escaped and
+    unclosed spans stay text) and
+    `args::tests::expand_bound_template_rides_lowered_parts`
+    (trimmed `env:` `Ok`, `env:` state-fallback vs `script_env:`
+    isolation on a seeded key, empty-placeholder plus three empty-env
+    key parities); neuter verified (untrimmed lowering fails the
+    split pin; byte-clean restore green). Gates:
+    `cargo test --workspace --tests --no-fail-fast` 2986/0 across
+    69 suites, `cargo clippy --workspace --all-targets --all-features
+    -- -D warnings` clean, `cargo fmt --check` clean. One
+    `oxdock-fs` resolver flake surfaced mid-gates (bare-snapshot
+    pending-anchor assertion under parallel load; zero shared code
+    with this diff), green on the isolated re-run and the clean
+    full re-run.
 
 ## 7. Acceptance
 
