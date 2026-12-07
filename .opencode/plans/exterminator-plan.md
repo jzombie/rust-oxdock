@@ -800,7 +800,7 @@ union narrowing and missing-return detection across untaken arms.
     69 suites, `cargo clippy --workspace --all-targets
     --all-features -- -D warnings` clean, `cargo fmt --check`
     clean, fuzz seed untouched.
-    Slice PR4-4 landed (uncommitted): legacy cutover. Deleted
+    Slice PR4-4 landed (committed as 0981b485): legacy cutover. Deleted
     `oxdock_process::expand::lookup`, `resolve_key_path_strict`,
     `StreamingExpand::new`, `with_vars`, `with_call_resolver`,
     plus the legacy `overrides` / `env` / `vars` /
