@@ -724,7 +724,7 @@ union narrowing and missing-return detection across untaken arms.
     `BitSet<ImportSiteId>` over the `ScopeGraph`.
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
-    Slice PR4-1 landed (uncommitted): rename process
+    Slice PR4-1 landed (committed as df46f064): rename process
     `PlaceholderCall` to `TemplateCallResolver` across
     `expand.rs`, `lib.rs`, `native.rs`, `handlers.rs` (plus
     `expand.rs` tests); parser `PlaceholderCall` call-syntax struct
@@ -735,6 +735,56 @@ union narrowing and missing-return detection across untaken arms.
     69 suites, `cargo clippy --workspace --all-targets
     --all-features -- -D warnings` clean, `cargo fmt --check`
     clean, fuzz seed untouched.
+    Dep hygiene (committed as 8926382c, separate from PR4-1):
+    `serde_json 1.0.154 -> 1.0.157` (clears `RUSTSEC-2026-0649` /
+    `0650`), `pin-project-lite 0.2.17 -> 0.2.19` (clears yanked
+    warning); removed stale `RUSTSEC-2026-0543` ignore from
+    `deny.toml` after `cargo deny check` reported
+    `advisory-not-detected`. Post-cleanup `cargo deny check` is
+    fully green (`advisories ok, bans ok, licenses ok, sources ok`).
+    Slice PR4-2 verdict (no prod edits): SKIP unifying
+    `exec::handlers::flatten_exec_value` onto process
+    `format_value_for_string`. Preserves `eval_run_exec_*` keys per
+    review constraint, and semantics differ load-bearingly: lists
+    flatten to multiple argv entries vs `" "`-join to one string,
+    maps error (`eval_run_exec_element_needs_string("map")`) vs
+    render `"k": v`, handles error
+    (`eval_run_exec_element_needs_string("task handle ...")`) vs
+    `Ok("task#id")`. Unification without behavior change is not
+    possible; a shared core would still need per-caller branches
+    that restate the difference. No slice here.
+    Render boundary decision (required before PR4-3): both
+    expansion callers already depend on `oxdock-core` —
+    `oxdock_render::engine` builds `StreamingExpand` plus
+    `oxdock_core::placeholder_resolver`, same as the
+    `exec::handlers` EXPAND path. `oxdock-core` becomes the single
+    owner of placeholder resolution (key classification, `env:` /
+    `var:` / overrides / `TemplateCallResolver` dispatch, and
+    `BoundTemplate` lowering) consumed by both `oxdock-core` and
+    `oxdock-render`. `StreamingExpand` in `oxdock-process` shrinks
+    to a pure delimiter/escape scanner plus buffered writer taking
+    a raw placeholder resolver (`&str -> DiagnosticResult<String>`);
+    `TemplateCallResolver` stays inside `oxdock-core` where call
+    dispatch executes and cannot drive the pure writer. No prod
+    edits in this slice; PR4-3 is the seam inversion itself (not
+    `lookup` policy parameterization, which is rejected as
+    throwaway API inside a function slated for eviction).
+    PR4-3 scope (locked direction, no prod edits yet): add a
+    pure-writer constructor/resolver hook on `StreamingExpand`
+    taking a raw placeholder callback with no `overrides` / `env` /
+    `vars` / `TemplateCallResolver` knowledge, migrate the
+    `exec::handlers` EXPAND path and `oxdock_render::engine` onto
+    the single `oxdock-core`-owned placeholder resolver backed by
+    that hook, then delete `oxdock_process::expand::lookup` plus the
+    legacy `overrides` / `env` / `vars` / `call_resolver` fields in
+    PR4-4.
+    Escape-lowering owner (single canonical): add a canonical
+    unescape primitive in `oxdock-parser::template` (current
+    `TemplateSegments` yields escapes verbatim, so the two
+    restated lowerings cannot collapse onto it as-is); collapse
+    `exec::args::push_escaped_text` and the `oxdock-process` byte
+    machine onto that new primitive in a later slice. No prod edits
+    in this slice.
 
 ## 7. Acceptance
 
