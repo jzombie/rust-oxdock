@@ -1224,42 +1224,34 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
     }
     // Bound `TYPE` aliases per unit: single owner is the table build
     // above (`build_unit_tables` returns the bound vectors it
-    // projected the tables from). Reused here without a second table
-    // lookup so tables and bound vectors can never drift. Length
-    // equality against the registry stays the exact-coverage gate.
+    // projected the tables from). Moved here by exact key-set
+    // drain: names are unique per unit (duplicates fail closed at
+    // bind) and the projection inserts one map entry per bound
+    // alias, so lengths agree by construction and no table lookup
+    // can drift. Missing units fail closed below, never as empty
+    // retention; stray units the closure loop never consumed fail
+    // closed too, so the move is a bijection, not a subset.
     {
-        let units = &state.type_env.type_registry.units;
         let mut resolved_aliases = resolved.type_aliases;
         let entry_bound = resolved_aliases
             .remove(super::import::ENTRY_UNIT)
             .ok_or_else(|| super::diagnostics::eval_closure_missing(super::import::ENTRY_UNIT))?;
-        let entry_table = units
-            .get(super::import::ENTRY_UNIT)
-            .ok_or_else(|| super::diagnostics::eval_closure_missing(super::import::ENTRY_UNIT))?;
-        if entry_bound.len() != entry_table.len() {
-            return Err(super::diagnostics::eval_closure_missing(
-                super::import::ENTRY_UNIT,
-            ));
-        }
         type_aliases.insert(UnitId::ENTRY, entry_bound);
         for (idx, file) in files.iter().enumerate() {
             let unit = UnitId((idx as u32).saturating_add(1));
             let file_bound = resolved_aliases
                 .remove(file.key.as_str())
                 .ok_or_else(|| super::diagnostics::eval_closure_missing(file.key.as_str()))?;
-            let file_table = units
-                .get(file.key.as_str())
-                .ok_or_else(|| super::diagnostics::eval_closure_missing(file.key.as_str()))?;
-            if file_bound.len() != file_table.len() {
-                return Err(super::diagnostics::eval_closure_missing(file.key.as_str()));
-            }
             type_aliases.insert(unit, file_bound);
+        }
+        if let Some(stray) = resolved_aliases.keys().next() {
+            return Err(super::diagnostics::eval_closure_missing(stray));
         }
     }
     // Declaring scopes backfill from the unit scope graphs
     // (`alias_decl_scope` owns the fail-closed rule): the binder has
     // coordinates but no graph, and this seam owns both maps.
-    // Missing graphs fail closed like the length gate above.
+    // Missing graphs fail closed like the bound presence checks above.
     // Unmapped declarations keep `scope: None`, which never matches
     // a live bit, so they stay unlisted and undescribable.
     for (unit, list) in type_aliases.iter_mut() {

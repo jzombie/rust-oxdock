@@ -1135,6 +1135,32 @@ deletion, so the binder error paths have stable owners.
     --no-fail-fast` 2979/0 across 69 suites, `cargo clippy
     --workspace --all-targets --all-features -- -D warnings` clean,
     `cargo fmt --check` clean, fuzz seed file untouched.
+    Slice BitSet-10 landed (uncommitted): closure retention moves
+    by exact key-set drain. `compile_closure` no longer reads
+    `type_registry.units`: the entry/file length-equality gate is
+    gone, replaced by fail-closed `eval_closure_missing` checks on
+    missing units plus a stray-key drain (`resolved_aliases` must
+    be empty after the loop, so the move is a bijection, not a
+    subset). Justified by construction: `bind_type_aliases`
+    projects tables through the single owner
+    `unit_map_from_bound_aliases` (one map entry per bound alias,
+    names unique per unit since duplicates fail closed at bind),
+    so lengths agree exactly and a second table lookup could only
+    drift. `closure.rs` now has zero `type_registry` reads
+    (acceptance grep progress); the remaining table readers are
+    the bind/static core (`resolve_bare_frozen` `None` path,
+    `resolve_qualified_frozen` file branch,
+    `TypeSnapshot::alias_names_for_unit`) plus the
+    `bind_type_aliases` writer itself, which migrate on later
+    slices. Pin: full suite green with every `compile_closure`
+    path executing the edited move (all retention pins pass
+    through it, and the stray drain never misfires on real
+    closures); no new test (both fail-closed arms could only fire
+    on a binder bug, and no test constructs that state).
+    Gates: `cargo test --workspace --tests --no-fail-fast`
+    2979/0 across 69 suites, `cargo clippy --workspace
+    --all-targets --all-features -- -D warnings` clean, `cargo fmt
+    --check` clean, fuzz seed file untouched.
 
 ## 7c. RetainedTypeHarvest origin enum (done)
 
