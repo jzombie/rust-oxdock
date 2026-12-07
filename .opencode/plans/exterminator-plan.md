@@ -778,6 +778,28 @@ union narrowing and missing-return detection across untaken arms.
     that hook, then delete `oxdock_process::expand::lookup` plus the
     legacy `overrides` / `env` / `vars` / `call_resolver` fields in
     PR4-4.
+    Slice PR4-3 landed (uncommitted): seam inversion. New
+    `oxdock_process::RawPlaceholderResolver` plus
+    `StreamingExpand::writer` as the sole pure-writer entry point
+    (dead `with_delimiters` / `with_raw_resolver` builders
+    deleted); `TemplateDelimiters` enforces fixed two-byte sides
+    (`[u8; 2]`, default `*b"{{"` / `*b"}}"`) with both flush sites
+    borrowing the array. New single owner
+    `oxdock_core::streaming_placeholder_resolver` (re-exported via
+    `exec`) replicates the streaming `proc.expand.*` contract
+    (overrides-first, `env:` / `$var` / call / bare-key shapes,
+    `TemplateCallResolver` dispatch) so both
+    `exec::handlers::replace` and
+    `oxdock_render::engine::render_fragment` construct
+    `StreamingExpand::writer` against it with zero behavior or
+    diagnostic-key regressions; legacy `lookup` plus legacy fields
+    stay until PR4-4 deletes them. Pins:
+    `expand::raw_writer_resolves_through_callback_only` and
+    `expand::raw_writer_honors_custom_delimiters`. Gates:
+    `cargo test --workspace --tests --no-fail-fast` 2982/0 across
+    69 suites, `cargo clippy --workspace --all-targets
+    --all-features -- -D warnings` clean, `cargo fmt --check`
+    clean, fuzz seed untouched.
     Escape-lowering owner (single canonical): add a canonical
     unescape primitive in `oxdock-parser::template` (current
     `TemplateSegments` yields escapes verbatim, so the two

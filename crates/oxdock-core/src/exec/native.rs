@@ -1467,6 +1467,141 @@ pub fn placeholder_resolver(table: Arc<PureTable>) -> oxdock_process::TemplateCa
     })
 }
 
+/// Single streaming placeholder resolver for every `StreamingExpand`
+/// writer path (script `EXPAND`, host-driven fragment expansion).
+/// Replicates the `oxdock-process` streaming lookup contract exactly
+/// (same order, same `proc.expand.*` diagnostics) so migrating
+/// callers onto the pure-writer hook is behavior-identical. Owns key
+/// classification, `env:` / `var:` / override sourcing, and
+/// `TemplateCallResolver` dispatch; the writer only scans delimiters.
+pub fn streaming_placeholder_resolver(
+    overrides: HashMap<String, String>,
+    env: HashMap<String, String>,
+    vars: HashMap<String, Value>,
+    calls: Option<oxdock_process::TemplateCallResolver>,
+) -> oxdock_process::RawPlaceholderResolver {
+    use oxdock_parser::template::{PlaceholderKey, classify_placeholder_key, split_var_path};
+    Arc::new(move |raw_key: &str| {
+        let key = raw_key.trim();
+        if let Some(val) = overrides.get(key) {
+            return Ok(val.clone());
+        }
+        match classify_placeholder_key(key) {
+            PlaceholderKey::Env(env_key) => {
+                let env_key = env_key.trim();
+                if env_key.is_empty() {
+                    return Err(oxdock_process::diagnostics::undefined_env_var("", false));
+                }
+                if let Some(val) = overrides.get(env_key).or_else(|| env.get(env_key)) {
+                    return Ok(val.clone());
+                }
+                let suggest_script_var = vars.contains_key(env_key);
+                Err(oxdock_process::diagnostics::undefined_env_var(
+                    env_key,
+                    suggest_script_var,
+                ))
+            }
+            PlaceholderKey::Dollar(rest) => {
+                let parts = split_var_path(rest);
+                if parts.len() == 1 {
+                    if let Some(val) = vars.get(&parts[0]) {
+                        return oxdock_process::format_value_for_string(val);
+                    }
+                    let suggest = if env.contains_key(rest) {
+                        Some(oxdock_process::diagnostics::ScriptSuggest::Env)
+                    } else if overrides.contains_key(rest) {
+                        Some(oxdock_process::diagnostics::ScriptSuggest::StepOverride)
+                    } else {
+                        None
+                    };
+                    return Err(oxdock_process::diagnostics::undefined_script_var(
+                        rest, suggest,
+                    ));
+                }
+                let root_key = parts[0].as_str();
+                let root = vars.get(root_key).ok_or_else(|| {
+                    oxdock_process::diagnostics::undefined_script_var(root_key, None)
+                })?;
+                let reached = Value::traverse_key_path(root, &parts[1..]).map_err(|err| {
+                    use oxdock_parser::value::TraverseError;
+                    match err {
+                        TraverseError::MissingKey { key } => {
+                            oxdock_process::diagnostics::key_path_missing_property(root_key, &key)
+                        }
+                        TraverseError::BadIndex { segment } => {
+                            oxdock_process::diagnostics::key_path_bad_index(root_key, &segment)
+                        }
+                        TraverseError::IndexOutOfBounds { index, len } => {
+                            oxdock_process::diagnostics::key_path_index_out_of_bounds(
+                                root_key, index, len,
+                            )
+                        }
+                        TraverseError::OnPrimitive { segment } => {
+                            oxdock_process::diagnostics::key_path_on_primitive(root_key, &segment)
+                        }
+                    }
+                })?;
+                oxdock_process::format_value_for_string(reached)
+            }
+            PlaceholderKey::Call(call) => {
+                let Some(module) = call.module else {
+                    return Err(oxdock_process::diagnostics::invalid_placeholder_format(key));
+                };
+                let (name, args_raw) = (call.name, call.args_raw);
+                let Some(resolver) = calls.as_ref() else {
+                    return Err(oxdock_process::diagnostics::call_without_registry(
+                        module, name,
+                    ));
+                };
+                let args_src = oxdock_parser::template::split_placeholder_args(args_raw);
+                let mut args = Vec::with_capacity(args_src.len());
+                for src in args_src {
+                    args.push(oxdock_process::resolve_placeholder_arg(&src, &vars)?);
+                }
+                let result = resolver(module, name, args)?;
+                oxdock_process::format_value_for_string(&result)
+            }
+            PlaceholderKey::DollarQualified { .. } => {
+                Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
+            }
+            PlaceholderKey::ConstRef { .. } | PlaceholderKey::KeyPath { .. } => {
+                Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
+            }
+            PlaceholderKey::Invalid(_) => {
+                Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
+            }
+            PlaceholderKey::Var(name) | PlaceholderKey::Bare(name) => {
+                if !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+                {
+                    let suggest = if vars.contains_key(name) {
+                        Some(oxdock_process::diagnostics::OverrideSuggest::ScriptVar)
+                    } else if env.contains_key(name) {
+                        Some(oxdock_process::diagnostics::OverrideSuggest::EnvVar)
+                    } else {
+                        None
+                    };
+                    return Err(oxdock_process::diagnostics::missing_step_override(
+                        name, suggest,
+                    ));
+                }
+                Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
+            }
+            PlaceholderKey::ScriptEnv(name) => {
+                if name.trim().is_empty() {
+                    return Err(oxdock_process::diagnostics::undefined_env_var("", false));
+                }
+                Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
+            }
+            PlaceholderKey::Empty => {
+                Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
+            }
+        }
+    })
+}
+
 /// Descriptive `{{ MODULE::FUNC }}` miss wording, shared by the static
 /// gate and the runtime fallbacks: known callees are never called
 /// "unknown". Returns `None` when the callee is genuinely unknown

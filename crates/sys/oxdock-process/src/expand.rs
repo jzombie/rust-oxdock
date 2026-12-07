@@ -9,17 +9,20 @@ use crate::diagnostics as expand_diag;
 /// If exceeded without finding closing delimiter, buffered bytes are flushed as literals.
 const MAX_PLACEHOLDER_SCAN: usize = 1024;
 
-/// Configurable delimiter syntax for template expansion.
+/// Configurable delimiter syntax for template expansion. Fixed to
+/// two bytes per side by construction: the scanner indexes both
+/// bytes unconditionally, so any other length would panic.
+#[derive(Clone, Copy, Debug)]
 pub struct TemplateDelimiters {
-    pub open: &'static [u8],
-    pub close: &'static [u8],
+    pub open: [u8; 2],
+    pub close: [u8; 2],
 }
 
 impl Default for TemplateDelimiters {
     fn default() -> Self {
         Self {
-            open: b"{{",
-            close: b"}}",
+            open: *b"{{",
+            close: *b"}}",
         }
     }
 }
@@ -35,6 +38,12 @@ pub type TemplateCallResolver = Arc<
         + Send
         + Sync,
 >;
+
+/// Raw placeholder resolver for the pure writer seam: receives the
+/// trimmed placeholder body (`env:KEY`, `$var`, `MODULE::FUNC(...)`,
+/// bare keys) and returns its expansion text. Owns all policy;
+/// the writer only scans delimiters and buffers bytes.
+pub type RawPlaceholderResolver = Arc<dyn Fn(&str) -> DiagnosticResult<String> + Send + Sync>;
 
 /// Streaming template expansion state machine.
 ///
@@ -54,6 +63,11 @@ pub struct StreamingExpand {
     /// placeholders holding a call expression are evaluated through it.
     /// Carries dispatch only; formatting stays with the callee.
     call_resolver: Option<TemplateCallResolver>,
+    /// Raw placeholder hook for the pure-writer seam. When set, the
+    /// scanner bypasses `overrides` / `env` / `vars` / `call_resolver`
+    /// entirely and resolves every placeholder body through this
+    /// callback. Legacy fields stay until PR4-4 deletes them.
+    raw_resolver: Option<RawPlaceholderResolver>,
     /// State: are we currently inside a placeholder?
     in_placeholder: bool,
     /// Trailing opening byte from previous chunk : deferred across chunks.
@@ -80,12 +94,34 @@ impl StreamingExpand {
             env: env.clone(),
             vars: HashMap::new(),
             call_resolver: None,
+            raw_resolver: None,
             in_placeholder: false,
             pending_brace: false,
             pending_close_brace: false,
             pending_escape: false,
             pending_escape_brace: false,
             delimiters: TemplateDelimiters::default(),
+        }
+    }
+
+    /// Pure-writer entry point: scan `delimiters` and resolve every
+    /// placeholder body through `resolver`. Takes no `overrides` /
+    /// `env` / `vars` / `TemplateCallResolver` knowledge; all policy
+    /// lives in the caller-supplied callback.
+    pub fn writer(delimiters: TemplateDelimiters, resolver: RawPlaceholderResolver) -> Self {
+        Self {
+            buffer: Vec::with_capacity(256),
+            overrides: HashMap::new(),
+            env: HashMap::new(),
+            vars: HashMap::new(),
+            call_resolver: None,
+            raw_resolver: Some(resolver),
+            in_placeholder: false,
+            pending_brace: false,
+            pending_close_brace: false,
+            pending_escape: false,
+            pending_escape_brace: false,
+            delimiters,
         }
     }
 
@@ -105,6 +141,22 @@ impl StreamingExpand {
         self
     }
 
+    /// Resolve one placeholder body: raw hook wins when set, else the
+    /// legacy `overrides` / `env` / `vars` / `call_resolver` table
+    /// lookup (slated for PR4-4 deletion).
+    fn resolve_key(&self, key: &str) -> DiagnosticResult<String> {
+        if let Some(raw) = self.raw_resolver.as_ref() {
+            return raw(key);
+        }
+        lookup(
+            key,
+            &self.overrides,
+            &self.env,
+            &self.vars,
+            self.call_resolver.as_ref(),
+        )
+    }
+
     /// Process a chunk of input bytes, writing expanded output to `out`.
     /// Returns early on empty input to preserve pending boundary state.
     pub fn process_bytes(&mut self, input: &[u8], out: &mut Vec<u8>) -> DiagnosticResult<usize> {
@@ -121,13 +173,7 @@ impl StreamingExpand {
             if input[0] == self.delimiters.close[1] {
                 // Confirmed close delimiter across boundary : extract key, lookup, emit
                 let key = extract_key(&self.buffer);
-                let value = lookup(
-                    &key,
-                    &self.overrides,
-                    &self.env,
-                    &self.vars,
-                    self.call_resolver.as_ref(),
-                )?;
+                let value = self.resolve_key(&key)?;
                 out.extend_from_slice(value.as_bytes());
                 self.buffer.clear();
                 self.in_placeholder = false;
@@ -280,7 +326,7 @@ impl StreamingExpand {
         }
         // If inside placeholder, emit open delimiter prefix ONCE before buffer
         if self.in_placeholder {
-            out.extend_from_slice(self.delimiters.open);
+            out.extend_from_slice(&self.delimiters.open);
             self.in_placeholder = false;
         }
         // Flush remaining buffer as literal text
@@ -311,13 +357,7 @@ impl StreamingExpand {
                 if i + 1 < input.len() && input[i + 1] == self.delimiters.close[1] {
                     // Found closing delimiter : extract key, lookup, emit expansion
                     let key = extract_key(&self.buffer);
-                    let value = lookup(
-                        &key,
-                        &self.overrides,
-                        &self.env,
-                        &self.vars,
-                        self.call_resolver.as_ref(),
-                    )?;
+                    let value = self.resolve_key(&key)?;
                     out.extend_from_slice(value.as_bytes());
                     self.buffer.clear();
                     self.in_placeholder = false;
@@ -334,7 +374,7 @@ impl StreamingExpand {
 
             // Buffer limit exceeded : flush as literal
             if self.buffer.len() > MAX_PLACEHOLDER_SCAN {
-                out.extend_from_slice(self.delimiters.open);
+                out.extend_from_slice(&self.delimiters.open);
                 out.extend_from_slice(&self.buffer);
                 self.buffer.clear();
                 self.in_placeholder = false;
@@ -1678,5 +1718,27 @@ mod tests {
             .expand_string("{{ T::ECHO(\"\"\"Release installs\"\"\") }}")
             .unwrap();
         assert_eq!(plain, block);
+    }
+
+    #[test]
+    fn raw_writer_resolves_through_callback_only() {
+        let raw: RawPlaceholderResolver = Arc::new(|key| Ok(format!("R:{key}")));
+        let out = StreamingExpand::writer(TemplateDelimiters::default(), raw)
+            .expand_string("a {{ env:FOO }} b")
+            .unwrap();
+        assert_eq!(out, "a R:env:FOO b");
+    }
+
+    #[test]
+    fn raw_writer_honors_custom_delimiters() {
+        let raw: RawPlaceholderResolver = Arc::new(|key| Ok(format!("R:{key}")));
+        let delimiters = TemplateDelimiters {
+            open: *b"[[",
+            close: *b"]]",
+        };
+        let out = StreamingExpand::writer(delimiters, raw)
+            .expand_string("a [[x]] b {{y}}")
+            .unwrap();
+        assert_eq!(out, "a R:x b {{y}}");
     }
 }
