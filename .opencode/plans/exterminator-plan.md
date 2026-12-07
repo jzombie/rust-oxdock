@@ -732,6 +732,23 @@ Rule: every key lives once as a `KEY_*` const beside its
 never `Diagnostic::new` with a literal; tests assert via the const
 or the constructor. Land after PR 2 cuts, before PR 3 registry
 deletion, so the binder error paths have stable owners.
+   Slice 7b-1 landed (uncommitted): parser keys live once.
+   `oxdock-parser/src/diagnostics.rs` gains 123 `KEY_*` consts
+   (one per distinct `dsl.*` key, directly above its owning
+   constructor); every constructor body routes through its const
+   and every literal key assertion (`diagnostics.rs` tests plus
+   three `tag.rs` sites) cites the const via `super::` /
+   `dsl_diag::`. Zero `"dsl.` literals remain outside const
+   definitions in the parser crate (verified by grep). No behavior
+   change (identical key strings; constructor signatures untouched).
+   Pin: the existing key assertions now execute the const path on
+   both sides (parser suite 270 plus 303 green). Neuter verified:
+   reverting `spelling_max_depth` to a typo literal fails
+   `tag::tests::spellings_reject_malformed_input`. Full workspace
+   suite re-verified green after the slice (EXIT=0, zero failures,
+   2962 passed; oxdock-core lib 652 ok; `cargo clippy --workspace
+   --all-targets --all-features -- -D warnings` green; `cargo fmt
+   --check` clean).
 
 ## 7c. RetainedTypeHarvest origin enum (done)
 

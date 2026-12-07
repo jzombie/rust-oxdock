@@ -1393,14 +1393,14 @@ mod tests {
         }
         let err = parse_spelling(&deep).expect_err("over-deep spelling must fail");
         assert!(err.message().contains("generic depth"), "{err}");
-        assert_eq!(err.key(), "dsl.spelling.max_depth");
+        assert_eq!(err.key(), dsl_diag::KEY_DSL_SPELLING_MAX_DEPTH);
     }
 
     #[test]
     fn second_alias_on_same_field_fails_with_both_names() {
         let err =
             parse_spelling("MAP<h: BOOL ALIAS help ALIAS h2>").expect_err("second ALIAS must fail");
-        assert_eq!(err.key(), "dsl.alias.duplicate_on_field");
+        assert_eq!(err.key(), dsl_diag::KEY_DSL_ALIAS_DUPLICATE_ON_FIELD);
         assert!(err.message().contains("`h`"), "{err}");
         assert!(err.message().contains("`help`"), "{err}");
         assert!(err.message().contains("`h2`"), "{err}");
@@ -1413,7 +1413,7 @@ mod tests {
     fn second_alias_with_bad_name_is_bounded() {
         let err = parse_spelling("MAP<h: BOOL ALIAS help ALIAS Bad, x: INT>")
             .expect_err("second ALIAS with bad name must fail");
-        assert_eq!(err.key(), "dsl.alias.duplicate_on_field");
+        assert_eq!(err.key(), dsl_diag::KEY_DSL_ALIAS_DUPLICATE_ON_FIELD);
         assert!(!err.message().contains('>'), "{err}");
         assert!(!err.message().contains("x: INT"), "{err}");
         assert!(!err.message().contains('\u{1f}'), "{err}");
