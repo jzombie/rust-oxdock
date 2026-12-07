@@ -847,6 +847,35 @@ union narrowing and missing-return detection across untaken arms.
     69 suites, `cargo clippy --workspace --all-targets
     --all-features -- -D warnings` clean, `cargo fmt --check`
     clean.
+    Slice PR4-5 landed (uncommitted, locked Option 3 type-plus-reader):
+    `type_binder::BoundTemplate` plus `BoundTemplatePart::{Lit, Placeholder}`
+    with `lower_inline_template(text: &str)` single owner (segments via
+    shared `TemplateSegments`, literals via parser
+    `push_unescaped_template_text` once; placeholders keep only the
+    trimmed `key`, no `raw`/`site` until a reader consumes them);
+    `args::ExpandBoundTemplate` bundle plus `expand_bound_template`
+    snapshot-pure reader (verbatim classify/resolve arms, no source
+    re-scan, output pre-sized from `Lit` spans); `expand_string`
+    rewired as thin lower-then-expand wrapper so all nine callers ride
+    the bound path; deleted `args::push_escaped_text` thin reader. No
+    `Env`/`Expr` split yet: placeholders stay raw keys for the
+    follow-up lowering slice. Pins:
+    `type_binder::tests::bound_template_lowering_splits_and_unescapes`
+    and `args::tests::expand_bound_template_rides_lowered_parts`
+    (`Ok` literal-unescape plus live `env:KEY` resolve, plus
+    empty-placeholder key directly); neuter verified (raw-text
+    lowering fails the split pin; byte-clean restore green). Gates:
+    `cargo test --workspace --tests --no-fail-fast` 2986/0 across
+    69 suites, `cargo clippy --workspace --all-targets --all-features
+    -- -D warnings` clean, `cargo fmt --check` clean.
+    Amend: review stripped speculative `raw`/`site` plus
+    `LowerTemplateInput` (single `text: &str` cannot transpose);
+    `DefSite` returns in the slice that supplies real coordinates.
+    Output pre-sized from `Lit` spans; reader pin asserts the `Ok`
+    path directly with no wrapper self-comparison. One
+    `fuzz_parity` ENV-parity seed surfaced mid-gates (string accepts
+    `LS-`, token rejects; parser-only, zero shared code with this
+    diff), seed side-effect reverted, green on the clean re-run.
 
 ## 7. Acceptance
 

@@ -35,6 +35,52 @@ impl DefSite {
     }
 }
 
+/// One pre-segmented inline template: literal spans already
+/// unescaped, placeholders preserved verbatim for the single
+/// expanding reader. The binder owns segmentation plus the DSL
+/// `push_unescaped_template_text` flavor once, so the runtime never
+/// re-scans the source string; `expand_bound_template` iterates
+/// these parts snapshot-pure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundTemplate {
+    pub parts: Vec<BoundTemplatePart>,
+}
+
+/// One inline template span: either final literal text or one live
+/// placeholder body awaiting classification. Named fields (never a
+/// bare tuple) so literal versus placeholder sites cannot transpose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundTemplatePart {
+    Lit { text: String },
+    Placeholder { key: String },
+}
+
+/// Single lowering owner for inline templates: splits via the shared
+/// parser `TemplateSegments` scanner and unescapes literal spans via
+/// the parser `push_unescaped_template_text` flavor. Placeholders
+/// keep their trimmed key; classification and errors stay with the
+/// expanding reader, so lowering is infallible and behavior-neutral
+/// by construction.
+pub(crate) fn lower_inline_template(text: &str) -> BoundTemplate {
+    use oxdock_parser::template::{TemplateSegment, TemplateSegments};
+    let mut parts = Vec::new();
+    for segment in TemplateSegments::new(text) {
+        match segment {
+            TemplateSegment::Text(span) => {
+                let mut unescaped = String::with_capacity(span.len());
+                oxdock_parser::template::push_unescaped_template_text(&mut unescaped, span);
+                parts.push(BoundTemplatePart::Lit { text: unescaped });
+            }
+            TemplateSegment::Placeholder { key, .. } => {
+                parts.push(BoundTemplatePart::Placeholder {
+                    key: key.to_string(),
+                });
+            }
+        }
+    }
+    BoundTemplate { parts }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScopeId(pub u32);
 
@@ -4920,5 +4966,33 @@ mod tests {
         let snapshot = super::super::state::TypeSnapshot::new();
         let steps = vec![alias_step("A", 1, 1), alias_step("A", 2, 5)];
         assert!(super::super::typing::collect_type_aliases(&steps, &snapshot).is_err());
+    }
+
+    #[test]
+    fn bound_template_lowering_splits_and_unescapes() {
+        // Single lowering owner pin: segmentation via `TemplateSegments`
+        // plus DSL `push_unescaped_template_text` flavor once. Literals
+        // arrive unescaped, placeholders keep the trimmed key, escaped
+        // openers and unclosed spans stay text.
+        let bound = super::lower_inline_template("a\\n{{ $x }}b\\{{c{{ unclosed");
+        assert_eq!(bound.parts.len(), 3);
+        assert_eq!(
+            bound.parts[0],
+            super::BoundTemplatePart::Lit {
+                text: "a\n".to_string()
+            }
+        );
+        assert_eq!(
+            bound.parts[1],
+            super::BoundTemplatePart::Placeholder {
+                key: "$x".to_string(),
+            }
+        );
+        assert_eq!(
+            bound.parts[2],
+            super::BoundTemplatePart::Lit {
+                text: "b{{c{{ unclosed".to_string()
+            }
+        );
     }
 }

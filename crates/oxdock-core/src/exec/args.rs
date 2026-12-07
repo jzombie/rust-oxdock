@@ -1757,49 +1757,40 @@ pub fn json_to_value(v: serde_json::Value) -> Value {
     }
 }
 
-/// Emit literal template text with the historical backslash escapes.
-/// Single owner lives in `oxdock-parser::template`
-/// ([`push_unescaped_template_text`](oxdock_parser::template::push_unescaped_template_text));
-/// this stays a thin reader so the branches never restate.
-fn push_escaped_text(output: &mut String, text: &str) {
-    oxdock_parser::template::push_unescaped_template_text(output, text);
+/// Bundled bound-template expansion input: the pre-lowered template
+/// plus its environment snapshot and executing state. Threaded as one
+/// struct (never positional) so future site/scope threading cannot
+/// transpose the triple.
+pub(crate) struct ExpandBoundTemplate<'a, P: ProcessManager> {
+    pub template: &'a super::type_binder::BoundTemplate,
+    pub env: &'a std::collections::HashMap<String, String>,
+    pub state: &'a ExecState<P>,
 }
 
-/// Single-pass string expansion: handles escapes and `{{ }}` tags,
-/// split by the shared template scanner.
-///
-/// `{{ $var }}` : interpolates script variable (supports key-paths:
-/// `{{ $d.name.0 }}`); unknown names are a hard error.
-/// `{{ env:KEY }}` : interpolates a declared environment variable
-/// (`INHERIT_ENV`); absent names read empty. Undeclared names never
-/// reach here: the static gate rejects them before any step runs.
-/// `{{ script_env:KEY }}` : same, script env only.
-/// `{{ bare_key }}` : interpolates a DSL variable, never env;
-/// unknown names are a hard error.
-/// `{{ MODULE::FUNC(args) }}` : pure call through the registry;
-/// unknown functions are a hard error.
-/// Bare `$` is literal text : `{{ }}` is the ONLY interpolation trigger.
-///
-/// Missing keys never render empty, with one deliberate exception:
-/// absent environment reads. Undeclared `env:` names fail statically
-/// before any step runs, so a runtime miss is always a declared name
-/// whose host bridged nothing — which reads empty, exactly like a
-/// host-provided empty value.
-///
-/// Escape rules:
-/// - `\\` is a literal backslash
-/// - `\{{` is a literal opener (skip template expansion)
-/// - `\n`, `\t`, `\r`, `\"` are control characters
-/// - Unrecognized escapes keep the backslash
-pub(crate) fn expand_string<P: ProcessManager>(
-    input: &str,
-    env: &std::collections::HashMap<String, String>,
-    state: &ExecState<P>,
+/// Single expanding reader for pre-lowered inline templates: iterates
+/// `BoundTemplate` parts snapshot-pure (no source re-scan). Literal
+/// parts arrive already unescaped from `lower_inline_template`;
+/// placeholder bodies classify exactly like the legacy string loop,
+/// so diagnostics and keys are byte-identical by construction.
+pub(crate) fn expand_bound_template<P: ProcessManager>(
+    input: ExpandBoundTemplate<'_, P>,
 ) -> DiagnosticResult<String> {
-    use oxdock_parser::template::{
-        PlaceholderKey, TemplateSegment, TemplateSegments, classify_placeholder_key,
-    };
-    let mut output = String::with_capacity(input.len());
+    use super::type_binder::BoundTemplatePart;
+    use oxdock_parser::template::{PlaceholderKey, classify_placeholder_key};
+    let template = input.template;
+    let env = input.env;
+    let state = input.state;
+    let mut output = String::with_capacity(
+        template
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                BoundTemplatePart::Lit { text } => Some(text.len()),
+                BoundTemplatePart::Placeholder { .. } => None,
+            })
+            .sum::<usize>()
+            .max(template.parts.len()),
+    );
     // One diagnostic for every unresolvable bare key: missing keys
     // never render empty. Bare keys read the same store as $vars, so
     // a miss suggests the sigil form (or the env form when the host
@@ -1808,10 +1799,10 @@ pub(crate) fn expand_string<P: ProcessManager>(
         let env_hint = env.contains_key(key) || state.get_env(key).is_some();
         args_diag::eval_template_missing_key(key, env_hint)
     };
-    for segment in TemplateSegments::new(input) {
-        match segment {
-            TemplateSegment::Text(text) => push_escaped_text(&mut output, text),
-            TemplateSegment::Placeholder { key, .. } => match classify_placeholder_key(key) {
+    for part in &template.parts {
+        match part {
+            BoundTemplatePart::Lit { text } => output.push_str(text),
+            BoundTemplatePart::Placeholder { key } => match classify_placeholder_key(key) {
                 PlaceholderKey::Empty => {
                     return Err(args_diag::eval_template_empty_placeholder());
                 }
@@ -1935,6 +1926,48 @@ pub(crate) fn expand_string<P: ProcessManager>(
         }
     }
     Ok(output)
+}
+
+/// Single-pass string expansion: thin wrapper over the bound path.
+/// Lowers via the single `lower_inline_template` owner (segmentation
+/// plus DSL unescape) then expands via `expand_bound_template`, so
+/// every `Arg::String` reader rides the pre-segmented representation
+/// with byte-identical diagnostics.
+///
+/// `{{ $var }}` : interpolates script variable (supports key-paths:
+/// `{{ $d.name.0 }}`); unknown names are a hard error.
+/// `{{ env:KEY }}` : interpolates a declared environment variable
+/// (`INHERIT_ENV`); absent names read empty. Undeclared names never
+/// reach here: the static gate rejects them before any step runs.
+/// `{{ script_env:KEY }}` : same, script env only.
+/// `{{ bare_key }}` : interpolates a DSL variable, never env;
+/// unknown names are a hard error.
+/// `{{ MODULE::FUNC(args) }}` : pure call through the registry;
+/// unknown functions are a hard error.
+/// Bare `$` is literal text : `{{ }}` is the ONLY interpolation trigger.
+///
+/// Missing keys never render empty, with one deliberate exception:
+/// absent environment reads. Undeclared `env:` names fail statically
+/// before any step runs, so a runtime miss is always a declared name
+/// whose host bridged nothing — which reads empty, exactly like a
+/// host-provided empty value.
+///
+/// Escape rules (applied once at lowering):
+/// - `\\` is a literal backslash
+/// - `\{{` is a literal opener (skip template expansion)
+/// - `\n`, `\t`, `\r`, `\"` are control characters
+/// - Unrecognized escapes keep the backslash
+pub(crate) fn expand_string<P: ProcessManager>(
+    input: &str,
+    env: &std::collections::HashMap<String, String>,
+    state: &ExecState<P>,
+) -> DiagnosticResult<String> {
+    let bound = super::type_binder::lower_inline_template(input);
+    expand_bound_template(ExpandBoundTemplate {
+        template: &bound,
+        env,
+        state,
+    })
 }
 
 /// Expand bare `$var` references in a string using DSL scope.
@@ -3611,5 +3644,37 @@ mod tests {
             let expected = crate::exec::diagnostics::check_invalid_placeholder_key(rest);
             assert_eq!(err.to_string(), expected.to_string(), "{bad}");
         }
+    }
+
+    #[test]
+    fn expand_bound_template_rides_lowered_parts() {
+        // Production-reader pin for the bound seam: the pre-lowered
+        // template expands snapshot-pure. The `Ok` arm proves literal
+        // unescape plus a live placeholder resolve; the `Err` arm pins
+        // the empty-placeholder key directly.
+        use oxdock_fs::{MockFs, WorkspaceFs};
+        let fs: Box<dyn WorkspaceFs> = Box::new(MockFs::new());
+        let state: ExecState<oxdock_process::MockProcessManager> =
+            crate::exec::new_state(fs, crate::exec::io::ExecIo::new()).expect("state");
+        let env = std::collections::HashMap::from([("GREETING".to_string(), "hi".to_string())]);
+        let bound = crate::exec::type_binder::lower_inline_template("a\\n{{ env:GREETING }}b\\{{c");
+        let rendered = expand_bound_template(ExpandBoundTemplate {
+            template: &bound,
+            env: &env,
+            state: &state,
+        })
+        .expect("bound template expands");
+        assert_eq!(rendered, "a\nhib{{c");
+        let empty = crate::exec::type_binder::lower_inline_template("a\\n{{ }}");
+        let err = expand_bound_template(ExpandBoundTemplate {
+            template: &empty,
+            env: &env,
+            state: &state,
+        })
+        .expect_err("empty placeholder must fail");
+        assert_eq!(
+            err.key(),
+            crate::exec::diagnostics::KEY_DSL_EVAL_TEMPLATE_EMPTY_PLACEHOLDER
+        );
     }
 }
