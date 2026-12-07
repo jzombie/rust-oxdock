@@ -10450,6 +10450,68 @@ fn retained_type_alias_resolves_via_verified_fast_path() {
 }
 
 #[test]
+fn unit_top_alias_tag_skips_non_unit_top_rows() {
+    // Single-owner pin: `unit_top_alias_tag` projects through
+    // `unit_top_alias_entry` (name plus `is_unit_top`), so a
+    // block-nested same-name row never shadows the unit-top
+    // declaration and dead rows miss exactly like the
+    // defining-namespace reader. A restated name-only `find`
+    // would serve the nested row's tag here.
+    use super::type_binder::{BoundTypeAlias, ScopeId};
+    let mut state = create_exec_state(MockFs::new());
+    let unit = super::import::ENTRY_UNIT;
+    let mut retained = (*state.closure).clone();
+    retained.type_aliases.insert(
+        unit.to_string(),
+        vec![
+            BoundTypeAlias {
+                name: "T".to_string(),
+                tag: TypeTag::Int,
+                target: "INT".to_string(),
+                site: super::type_binder::DefSite::new(2, 1),
+                scope: Some(ScopeId(1)),
+                is_unit_top: false,
+            },
+            BoundTypeAlias {
+                name: "T".to_string(),
+                tag: TypeTag::String,
+                target: "STRING".to_string(),
+                site: super::type_binder::DefSite::new(1, 1),
+                scope: Some(ScopeId(0)),
+                is_unit_top: true,
+            },
+        ],
+    );
+    state.closure = std::sync::Arc::new(retained);
+    assert!(
+        state
+            .closure
+            .unit_top_alias_tag(unit, "T")
+            .is_some_and(|tag| matches!(tag, TypeTag::String)),
+        "nested same-name row must not shadow the unit-top tag"
+    );
+    // Dead-only vector: no live unit-top row, so the tag misses
+    // (a name-only find would hit the dead row).
+    let mut retained = (*state.closure).clone();
+    retained.type_aliases.insert(
+        unit.to_string(),
+        vec![BoundTypeAlias {
+            name: "T".to_string(),
+            tag: TypeTag::Int,
+            target: "INT".to_string(),
+            site: super::type_binder::DefSite::new(2, 1),
+            scope: None,
+            is_unit_top: false,
+        }],
+    );
+    state.closure = std::sync::Arc::new(retained);
+    assert!(
+        state.closure.unit_top_alias_tag(unit, "T").is_none(),
+        "dead rows must miss the unit-top tag"
+    );
+}
+
+#[test]
 fn sited_type_harvest_skipped_guard_fails_closed() {
     // Skipped `[env:SKIP]` bare type harvest with the file loaded
     // under an alias: execution fails closed as unknown type, while

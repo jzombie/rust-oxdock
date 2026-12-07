@@ -520,14 +520,15 @@ impl RetainedClosure {
     }
 
     /// Unit-top `TYPE` alias tag by bare name. Direct projection
-    /// over the retained bound vectors, so tables and retention
-    /// cannot drift: the same vectors `build_unit_tables` projected
-    /// into the registry.
+    /// over the retained bound vectors through the single
+    /// `unit_top_alias_entry` owner (never a restated name-only
+    /// `find`), so block-nested same-name rows never shadow the
+    /// unit-top declaration and dead rows miss exactly like the
+    /// defining-namespace reader. Tables and retention cannot
+    /// drift: the same vectors `build_unit_tables` projected into
+    /// the registry.
     pub(super) fn unit_top_alias_tag(&self, unit: &str, name: &str) -> Option<&TypeTag> {
-        self.type_aliases
-            .get(unit)?
-            .iter()
-            .find(|alias| alias.name == name)
+        super::type_binder::unit_top_alias_entry(self.type_aliases.get(unit)?.as_slice(), name)
             .map(|alias| &alias.tag)
     }
 

@@ -1223,6 +1223,24 @@ deletion, so the binder error paths have stable owners.
     restated: `defining_aliases` holds backfilled retention only,
     never raw binder output. Next registry step must not filter
     unbackfilled vectors through `unit_top_alias_entry`.
+    Slice BitSet-14 landed (committed as cde9eebd): `unit_top_alias_tag`
+    projects through the single `unit_top_alias_entry` owner
+    instead of a restated name-only `find`, so block-nested
+    same-name rows never shadow the unit-top declaration and dead
+    rows miss exactly like `defining_alias_entry`. Backfilled
+    retention only: both readers (`verified_unit_top_alias_tag`
+    fast path, `executed_type_harvest_tag` defining-file arm) serve
+    `RetainedClosure::type_aliases`, which `compile_closure`
+    backfills; no raw binder output flows here. No behavior change
+    on production vectors (backfill sets `is_unit_top` exactly on
+    root-scoped rows). Pin:
+    `unit_top_alias_tag_skips_non_unit_top_rows` (nested-first
+    same-name vector serves the unit-top `STRING`; dead-only vector
+    misses). Neuter: restoring the name-only `find` fails the pin;
+    restore byte-clean. Gates: `cargo test --workspace --tests
+    --no-fail-fast` 2980/0 across 69 suites, `cargo clippy
+    --workspace --all-targets --all-features -- -D warnings` clean,
+    `cargo fmt --check` clean, fuzz seed file untouched.
 
 ## 7c. RetainedTypeHarvest origin enum (done)
 
@@ -1233,7 +1251,7 @@ stores a single `TypeHarvestOrigin` enum (`File { file }` |
 enum, `executed_type_harvest_tag` matches on it, tests assert the
 `Host` variant.
 
-## 7d. DefSite unification (Slices 7d-1 through 7d-3 landed, uncommitted)
+## 7d. DefSite unification (done: 7d-1 76e0e7f8, 7d-2 90f78eb3, 7d-3 02461983)
 
 Slice 7d-1 defines the canonical `DefSite` in
 `crates/oxdock-core/src/exec/type_binder.rs` (`new`, `unknown`,
