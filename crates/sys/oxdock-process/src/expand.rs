@@ -30,7 +30,7 @@ impl Default for TemplateDelimiters {
 /// values, and returns the call result. Only pure value returning host
 /// functions may back this: no handles, no pipes, no I/O. The resolver
 /// carries no formatting logic; formatting lives with the function.
-pub type PlaceholderCall = Arc<
+pub type TemplateCallResolver = Arc<
     dyn Fn(&str, &str, Vec<oxdock_parser::Value>) -> DiagnosticResult<oxdock_parser::Value>
         + Send
         + Sync,
@@ -53,7 +53,7 @@ pub struct StreamingExpand {
     /// Optional dispatcher for `{{ MODULE::FUNC(args) }}` calls. When set,
     /// placeholders holding a call expression are evaluated through it.
     /// Carries dispatch only; formatting stays with the callee.
-    call_resolver: Option<PlaceholderCall>,
+    call_resolver: Option<TemplateCallResolver>,
     /// State: are we currently inside a placeholder?
     in_placeholder: bool,
     /// Trailing opening byte from previous chunk : deferred across chunks.
@@ -100,7 +100,7 @@ impl StreamingExpand {
     /// Args are `$var.path` references, string, int, float, and bool
     /// literals, or `{key: value}` and `[item]` literals nesting those
     /// same shapes. Unknown functions and bad arity fail strict at expansion.
-    pub fn with_call_resolver(mut self, resolver: PlaceholderCall) -> Self {
+    pub fn with_call_resolver(mut self, resolver: TemplateCallResolver) -> Self {
         self.call_resolver = Some(resolver);
         self
     }
@@ -365,7 +365,7 @@ fn lookup(
     overrides: &HashMap<String, String>,
     env: &HashMap<String, String>,
     vars: &HashMap<String, oxdock_parser::Value>,
-    calls: Option<&PlaceholderCall>,
+    calls: Option<&TemplateCallResolver>,
 ) -> DiagnosticResult<String> {
     use oxdock_parser::template::{PlaceholderKey, classify_placeholder_key, split_var_path};
     let key = raw_key.trim();
@@ -891,7 +891,7 @@ mod tests {
     }
 
     /// Stub resolver echoing `upper` over one string arg, for call tests.
-    fn shout_resolver() -> PlaceholderCall {
+    fn shout_resolver() -> TemplateCallResolver {
         Arc::new(|module, func, args| {
             if module == "T" && func == "SHOUT" && args.len() == 1 {
                 let s = args[0].as_str().ok_or_else(|| {
@@ -945,7 +945,7 @@ mod tests {
             "any".to_string(),
             oxdock_parser::Value::string("v".to_string()),
         );
-        let resolver: PlaceholderCall = Arc::new(|_, _, _| {
+        let resolver: TemplateCallResolver = Arc::new(|_, _, _| {
             Ok(oxdock_parser::Value::string(
                 "x {{ env:NOPE }} y".to_string(),
             ))
@@ -1472,7 +1472,7 @@ mod tests {
 
     /// Echo resolver returning the debug shape of each argument, so
     /// literal parsing asserts on values instead of formatting.
-    fn shape_resolver() -> PlaceholderCall {
+    fn shape_resolver() -> TemplateCallResolver {
         Arc::new(|module, func, args| {
             if module == "T" && func == "SHAPE" {
                 let shape = args
@@ -1510,7 +1510,7 @@ mod tests {
 
     #[test]
     fn placeholder_call_map_commas_nest_inside_literals() {
-        let resolver: PlaceholderCall = Arc::new(|_, _, args| {
+        let resolver: TemplateCallResolver = Arc::new(|_, _, args| {
             let map = args[0].as_map().expect("map");
             let format = map
                 .get("format")
@@ -1529,7 +1529,7 @@ mod tests {
     fn placeholder_call_map_values_accept_var_refs_and_nesting() {
         let mut vars = HashMap::new();
         vars.insert("depth".into(), oxdock_parser::Value::int(2));
-        let resolver: PlaceholderCall = Arc::new(|_, _, args| {
+        let resolver: TemplateCallResolver = Arc::new(|_, _, args| {
             let map = args[0].as_map().expect("map");
             let depth = map.get("n").and_then(|v| v.as_i64()).expect("int");
             let tags = map.get("tags").and_then(|v| v.as_list()).expect("list");
@@ -1579,7 +1579,7 @@ mod tests {
 
     #[test]
     fn placeholder_call_brackets_inside_block_strings_resolve() {
-        let resolver: PlaceholderCall = Arc::new(|_, _, args| {
+        let resolver: TemplateCallResolver = Arc::new(|_, _, args| {
             let first = &args[0];
             if let Some(items) = first.as_list() {
                 return Ok(oxdock_parser::Value::string(
@@ -1615,7 +1615,7 @@ mod tests {
 
     #[test]
     fn placeholder_call_single_quotes_match_double_quotes() {
-        let resolver: PlaceholderCall = Arc::new(|_, _, args| {
+        let resolver: TemplateCallResolver = Arc::new(|_, _, args| {
             Ok(oxdock_parser::Value::string(
                 args.iter()
                     .map(|a| a.as_str().unwrap_or("?").to_string())
@@ -1664,7 +1664,7 @@ mod tests {
 
     #[test]
     fn placeholder_call_triple_quoted_matches_single_line() {
-        let resolver: PlaceholderCall = Arc::new(|_, _, args| {
+        let resolver: TemplateCallResolver = Arc::new(|_, _, args| {
             Ok(oxdock_parser::Value::string(
                 args[0].as_str().unwrap_or("?").to_string(),
             ))

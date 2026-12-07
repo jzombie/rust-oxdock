@@ -724,6 +724,17 @@ union narrowing and missing-return detection across untaken arms.
     `BitSet<ImportSiteId>` over the `ScopeGraph`.
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
+    Slice PR4-1 landed (uncommitted): rename process
+    `PlaceholderCall` to `TemplateCallResolver` across
+    `expand.rs`, `lib.rs`, `native.rs`, `handlers.rs` (plus
+    `expand.rs` tests); parser `PlaceholderCall` call-syntax struct
+    untouched. Pure rename, zero behavior change; eliminates the
+    cross-crate name collision before seam surgery. Pin:
+    compilation plus full workspace suite green. Gates:
+    `cargo test --workspace --tests --no-fail-fast` 2980/0 across
+    69 suites, `cargo clippy --workspace --all-targets
+    --all-features -- -D warnings` clean, `cargo fmt --check`
+    clean, fuzz seed untouched.
 
 ## 7. Acceptance
 

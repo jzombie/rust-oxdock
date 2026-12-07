@@ -1446,7 +1446,7 @@ pub type PureTable = HashMap<String, HashMap<String, PureFn>>;
 /// failing with the sorted known-functions listing. Callers keep
 /// their own arg resolution and output handling; only dispatch and
 /// its error shape live here.
-pub fn placeholder_resolver(table: Arc<PureTable>) -> oxdock_process::PlaceholderCall {
+pub fn placeholder_resolver(table: Arc<PureTable>) -> oxdock_process::TemplateCallResolver {
     Arc::new(move |module, func, args| {
         let callee = table
             .get(module)
