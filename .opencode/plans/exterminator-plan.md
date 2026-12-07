@@ -555,6 +555,32 @@ union narrowing and missing-return detection across untaken arms.
    lifted turns the gate pin green. Full workspace suite re-verified
    green after the amend (EXIT=0, zero failures, 2959 passed;
    oxdock-core lib 650 ok).
+   Slice 17 landed (uncommitted): frame-walk materialization joins
+   the bound owner. `build_script_entry` routes through
+   `bound_func_sig_or_resolve_for_unit` with the defining-unit key
+   instead of restating `verified_func_sig` plus the caller-ambient
+   spelling triple (`resolve_script_params` plus `resolve_tag` plus
+   `eval_call_return_tag_failed` wrapper), so all four defining-unit
+   sites share one owner. The now-dead active-unit
+   `resolve_script_params` free function is deleted (plus its
+   `mod.rs` re-export and the stale `import.rs` comment reference).
+   The orphaned `eval_call_return_tag_failed` constructor plus its
+   key and two bulk-list assertions are deleted (last production
+   caller gone; no other workspace users).
+   Pin: `frame_walk_serves_bound_sig_without_spelling` (cross-unit:
+   ENTRY bare-calls `F` harvested from `"lib.oxfile"`, so the frame
+   walk serves the lib raw frame with `module = Some(..)` while the
+   caller stays in `ENTRY`; raw `$x`/`return` spellings
+   unresolvable, lib-seeded bound `INT`/`STRING`; `F(42)` binds
+   `$out == "ok"`, `F("bad")` fails with
+   `KEY_DSL_COERCE_TYPE_MISMATCH`, offset coordinates fail with
+   `KEY_DSL_FUNC_PARAM_TYPE`; verified to fail with `unit` mutated
+   to `active_unit_key`). Second pin:
+   `frame_walk_falls_back_to_defining_unit_namespace` (no bound
+   seed; lib `LIB_T = INT` vs entry `CALLER_ONLY = INT`: `LIB_T`
+   spelling succeeds from ENTRY, `CALLER_ONLY` fails with
+   `KEY_DSL_FUNC_PARAM_TYPE`; verified to flip both ways with
+   caller-ambient routing). Pending full-suite re-verification.
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 

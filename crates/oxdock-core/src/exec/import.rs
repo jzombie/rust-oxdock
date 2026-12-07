@@ -344,7 +344,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
         // their declared dependencies) with the harvested file on the
         // context stack, so unit attribution matches the static pass
         // and `unit_alias_targets(&key)` is populated when
-        // `resolve_script_params` runs. Harvested FUNCs referencing
+        // `resolve_script_params_for_unit` runs. Harvested FUNCs referencing
         // host/file types via nested imports resolve instead of
         // failing unknown. Ambient isolation: the caller's
         // block/function scope and live call frames are parked so the

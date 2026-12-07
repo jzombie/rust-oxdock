@@ -1494,23 +1494,6 @@ pub fn eval_call_unknown_rpn(name: &str, hint: &str) -> Diagnostic {
     )
 }
 
-pub const KEY_DSL_EVAL_CALL_RETURN_TAG_FAILED: &str = "dsl.eval.call_return_tag_failed";
-
-/// Function return-tag resolution failure. Takes the function name
-/// and the underlying diagnostic verbatim: the original site built a
-/// flat `anyhow!` string, so the text inlines with no `with_source`
-/// and the chain stays flat. No `anyhow` round-trip: the callee
-/// already returns `DiagnosticResult`.
-pub fn eval_call_return_tag_failed(name: &str, reason: Diagnostic) -> Diagnostic {
-    let reason_text = reason.to_string();
-    let message = format!("function `{name}`: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_CALL_RETURN_TAG_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FUNCTION, name), (FIELD_REASON, &reason_text)]),
-    )
-}
-
 pub const KEY_DSL_EVAL_CALL_FAILED: &str = "dsl.eval.call_failed";
 
 /// Call failure wrapper for one invocation. Takes the function name
@@ -8208,7 +8191,6 @@ mod tests {
             func_arg_expects_custom("F", "p", "T", "STRING").key(),
             eval_call_unknown("F", "").key(),
             eval_call_unknown_rpn("F", "").key(),
-            eval_call_return_tag_failed("F", eval_remove_missing("x")).key(),
             eval_call_failed("F", &reason_sample("x")).key(),
             eval_call_recursion_limit("F").key(),
             eval_call_arity_exact("F", 1, 0).key(),
@@ -8741,10 +8723,6 @@ mod tests {
         assert_eq!(
             eval_call_unknown_rpn("F", "").message(),
             "unknown function F"
-        );
-        assert_eq!(
-            eval_call_return_tag_failed("F", eval_remove_missing("x")).message(),
-            "function `F`: REMOVE x: no such file or directory"
         );
         assert_eq!(
             eval_call_failed("F", &reason_sample("boom")).message(),

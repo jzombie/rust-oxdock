@@ -2799,28 +2799,25 @@ fn build_script_entry<P: ProcessManager>(
     module: Option<String>,
 ) -> oxdock_diagnostics::DiagnosticResult<super::native::FuncEntry<P>> {
     // Unit-top frame hits reuse compile-once signatures and proofs;
-    // forward refs and skipped harvests fall back to spelling resolve.
-    // Exact `(line, col)` coordinates prevent shadowed `L::T`
-    // functions from aliasing; the cache gate enforces unconditional
-    // executed imports.
+    // forward refs and skipped harvests fall back to defining-unit
+    // spelling resolve. Exact `(line, col)` coordinates prevent
+    // shadowed `L::T` functions from aliasing; the cache gate
+    // enforces unconditional executed imports.
     let unit = super::import::unit_key(module.as_deref()).to_string();
-    let (resolved_params, return_tag) = match state.closure.verified_func_sig(
-        &unit,
-        &state.executed_import_sites,
-        name,
-        raw.line,
-        raw.col,
-    ) {
-        Some(sig) => (sig.params.clone(), sig.return_tag.clone()),
-        _ => {
-            let resolved_params = super::native::resolve_script_params(state, name, &raw.params)?;
-            let return_tag = state
-                .resolve_tag(&raw.return_spelling)
-                .map_err(|err| diag::eval_call_return_tag_failed(name, err))?;
-            state.check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
-            (resolved_params, return_tag)
-        }
-    };
+    let super::native::ResolvedFuncSig {
+        params: resolved_params,
+        return_tag,
+    } = super::native::bound_func_sig_or_resolve_for_unit(
+        state,
+        &super::native::FuncSigResolve {
+            unit: &unit,
+            name,
+            params: &raw.params,
+            return_spelling: &raw.return_spelling,
+            line: raw.line,
+            col: raw.col,
+        },
+    )?;
     Ok(super::native::FuncEntry {
         meta: Arc::new(super::native::FuncMeta {
             name: name.to_string(),

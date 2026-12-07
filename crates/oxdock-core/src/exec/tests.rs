@@ -18427,6 +18427,352 @@ fn define_func_serves_bound_sig_without_spelling() {
     );
 }
 
+/// Cross-unit frame-walk seed: ENTRY bare-calls `F` harvested from
+/// `"lib.oxfile"`, so the frame walk serves the defining file's raw
+/// frame with `module = Some("lib.oxfile")`. Named fields, never a
+/// positional tuple: ten call-site values cannot be reordered
+/// silently.
+struct CrossUnitFrameSeed<'a> {
+    fs: MockFs,
+    seed_sig: bool,
+    sig_line: usize,
+    sig_col: usize,
+    raw_param: &'a str,
+    raw_return: &'a str,
+    entry_aliases: HashMap<String, String>,
+    lib_aliases: HashMap<String, String>,
+    def_line: usize,
+    def_col: usize,
+    body: std::sync::Arc<[Step]>,
+}
+
+/// Production-shaped cross-unit frame state without compilation:
+/// harvest directive plus sited edge plus executed site agree on one
+/// `ImportSiteId`, the lib holds the raw frame, and both units own
+/// type tables. Bypasses `compile_closure` like the other
+/// bound-only pins, so unresolvable spellings can prove the bound
+/// hit without static rejection.
+fn seeded_cross_unit_frame(seed: CrossUnitFrameSeed<'_>) -> ExecState<MockProcessManager> {
+    use super::closure::{ImportDirective, ImportSiteId, ImportSiteSet, SitedDirective, UnitId};
+    use super::import::ENTRY_UNIT;
+    use super::state::{
+        ModuleInit, ModuleRecord, RawFuncDef, RetainedClosure, RetainedFuncHarvest,
+    };
+    use super::type_binder::{BoundFuncSig, FuncReturnProof, FuncSymId, ScopeId};
+    const LIB: &str = "lib.oxfile";
+    let site = ImportSiteId(0);
+    let mut retained = RetainedClosure::default();
+    retained.directives.insert(
+        ENTRY_UNIT.to_string(),
+        vec![SitedDirective {
+            unit: UnitId::ENTRY,
+            site,
+            step_idx: 0,
+            is_unit_top: true,
+            guard: None,
+            directive: ImportDirective::FileHarvest {
+                path: LIB.to_string(),
+                alias: None,
+                funcs: vec!["F".to_string()],
+                types: Vec::new(),
+                span: oxdock_diagnostics::Span::default(),
+            },
+            defining: Some(LIB.to_string()),
+        }],
+    );
+    retained.directives.insert(LIB.to_string(), Vec::new());
+    retained.func_harvests.insert(
+        ENTRY_UNIT.to_string(),
+        vec![RetainedFuncHarvest {
+            site,
+            is_unit_top: true,
+            name: "F".to_string(),
+            defining: LIB.to_string(),
+        }],
+    );
+    if seed.seed_sig {
+        retained.func_sigs.insert(
+            LIB.to_string(),
+            vec![BoundFuncSig {
+                sym: FuncSymId(0),
+                name: "F".to_string(),
+                params: vec![("x".to_string(), oxdock_parser::TypeTag::Int, false)],
+                return_tag: oxdock_parser::TypeTag::String,
+                scope: ScopeId(0),
+                is_unit_top: true,
+                is_async: false,
+                line: seed.sig_line,
+                col: seed.sig_col,
+            }],
+        );
+        retained.return_proofs.insert(
+            LIB.to_string(),
+            vec![FuncReturnProof {
+                sym: FuncSymId(0),
+                effective_return: oxdock_parser::TypeTag::String,
+                has_return: true,
+                falls_through: false,
+            }],
+        );
+    }
+    let root = seed.fs.root().clone();
+    let mut state = create_exec_state(seed.fs);
+    let spelled = |aliases: &HashMap<String, String>| {
+        aliases
+            .iter()
+            .map(|(name, target)| {
+                (
+                    name.clone(),
+                    super::typing::SpelledTypeAlias {
+                        target: target.clone(),
+                        line: 0,
+                        col: 0,
+                    },
+                )
+            })
+            .collect::<HashMap<_, _>>()
+    };
+    let raw_bare = HashMap::from([
+        (ENTRY_UNIT.to_string(), spelled(&seed.entry_aliases)),
+        (LIB.to_string(), spelled(&seed.lib_aliases)),
+    ]);
+    super::typing::build_unit_tables(
+        &mut state.type_env,
+        &super::typing::BuildUnitTablesInput {
+            raw_bare: &raw_bare,
+            targets: &HashMap::new(),
+            exports: &HashMap::new(),
+            harvests: &[],
+        },
+    )
+    .expect("entry and lib type tables seed");
+    for (unit, aliases) in [
+        (ENTRY_UNIT.to_string(), seed.entry_aliases),
+        (LIB.to_string(), seed.lib_aliases),
+    ] {
+        state.set_raw_aliases_for_unit(&unit, aliases);
+    }
+    state.closure = std::sync::Arc::new(retained);
+    let mut executed = ImportSiteSet::new();
+    executed.insert(site);
+    state
+        .executed_import_sites
+        .insert(ENTRY_UNIT.to_string(), executed);
+    let raw = RawFuncDef {
+        params: vec![oxdock_parser::SpelledParam {
+            name: "$x".to_string(),
+            type_spelling: seed.raw_param.to_string(),
+            optional: false,
+        }],
+        return_spelling: seed.raw_return.to_string(),
+        is_async: false,
+        body: seed.body,
+        guard: None,
+        jail: None,
+        line: seed.def_line,
+        col: seed.def_col,
+    };
+    state.modules.insert(
+        LIB.to_string(),
+        ModuleRecord {
+            steps: std::sync::Arc::from([]),
+            exports: oxdock_parser::Exports {
+                funcs: vec!["F".to_string()],
+                types: Vec::new(),
+                consts: Vec::new(),
+            },
+            init: Some(ModuleInit::entry_seed(HashMap::new(), root)),
+            top_funcs: HashMap::from([("F".to_string(), vec![raw])]),
+        },
+    );
+    state
+}
+
+#[test]
+fn frame_walk_serves_bound_sig_without_spelling() {
+    // Cross-unit frame-walk pin: ENTRY bare-calls `F` harvested from
+    // the lib, so the frame walk serves the defining file's raw
+    // frame (`module = Some("lib.oxfile")`) while the caller stays
+    // in `ENTRY_UNIT`. The raw frame holds unresolvable spellings,
+    // so only the lib-seeded bound signature can materialize it:
+    // routing `unit` to the caller ambient instead of the defining
+    // unit misses the lib seed and fails. `F` takes `$x` and returns
+    // `STRING` from `RETURN "ok"`, so both halves of the
+    // materialized entry are observed: `F(42)` binds `$out == "ok"`
+    // through the bound `INT` param, `F("bad")` fails param
+    // coercion, and offset coordinates fail closed on the
+    // spellings.
+    const MISSING: &str = "BOUND_ONLY_MISSING_ALIAS";
+    let parsed = parse_entry(indoc! {r#"
+        FUNC F($x: INT): STRING {
+            RETURN "ok"
+        }
+    "#});
+    let (def_line, def_col, body) = parsed
+        .iter()
+        .find_map(|s| match &s.kind {
+            StepKind::FuncDef { body, .. } => Some((
+                s.line,
+                s.col,
+                std::sync::Arc::<[Step]>::from(body.as_slice()),
+            )),
+            _ => None,
+        })
+        .expect("F parsed");
+    let run_bind = |state: &mut ExecState<MockProcessManager>, arg: Expr| {
+        let kind = StepKind::Bind {
+            var: "$out".to_string(),
+            decl_type: "STRING".to_string(),
+            is_const: false,
+            rhs: oxdock_parser::BindRhs::Expr(Expr::Call {
+                name: "F".to_string(),
+                args: vec![arg],
+            }),
+        };
+        let mut proc = MockProcessManager::default();
+        super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+            state,
+            process: &mut proc,
+            cmd: &kind,
+            generation: 0,
+            idx: 0,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            line: 1,
+            col: 0,
+        })
+    };
+    let seed_body = body.clone();
+    let seed = move |sig_line: usize, sig_col: usize| CrossUnitFrameSeed {
+        fs: MockFs::new(),
+        seed_sig: true,
+        sig_line,
+        sig_col,
+        raw_param: MISSING,
+        raw_return: MISSING,
+        entry_aliases: HashMap::new(),
+        lib_aliases: HashMap::new(),
+        def_line,
+        def_col,
+        body: seed_body.clone(),
+    };
+    // Offset coordinates miss the lib seed and fall back to the
+    // defining-unit spellings, which fail closed on the unknown
+    // name (caller-ambient routing would miss the same way).
+    let mut state = seeded_cross_unit_frame(seed(def_line + 100, def_col + 100));
+    let err =
+        run_bind(&mut state, Expr::Literal(Value::int(42))).expect_err("offset must miss the seed");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_FUNC_PARAM_TYPE);
+    // Exact coordinates serve the bound `INT` param and `STRING`
+    // return with no spelling resolution: `F(42)` binds `$out`.
+    let mut state = seeded_cross_unit_frame(seed(def_line, def_col));
+    let flow = run_bind(&mut state, Expr::Literal(Value::int(42)))
+        .expect("bound signature serves the cross-unit frame without spelling");
+    assert!(matches!(flow, super::steps::Flow::Done));
+    assert_eq!(
+        state
+            .get_var("out")
+            .and_then(|v| v.as_str().map(str::to_string)),
+        Some("ok".to_string()),
+        "call binds $out through the materialized entry"
+    );
+    // The bound param tag is load-bearing: `"bad"` never parses
+    // into `INT`, so coercion fails closed.
+    let mut state = seeded_cross_unit_frame(seed(def_line, def_col));
+    let err = run_bind(&mut state, Expr::Literal(Value::string("bad".to_string())))
+        .expect_err("bad arg must fail bound param coercion");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_COERCE_TYPE_MISMATCH);
+}
+
+#[test]
+fn frame_walk_falls_back_to_defining_unit_namespace() {
+    // Defining-unit fallback pin: with no bound seed, the miss path
+    // resolves the raw spellings in the lib's tables, never the
+    // caller's. The lib defines `LIB_T = INT` while ENTRY defines
+    // `CALLER_ONLY = INT`: the `LIB_T` spelling succeeds from ENTRY,
+    // the `CALLER_ONLY` spelling fails closed. Caller-ambient
+    // routing flips both (verified by neuter).
+    let parsed = parse_entry(indoc! {r#"
+        FUNC F($x: INT): STRING {
+            RETURN "ok"
+        }
+    "#});
+    let (def_line, def_col, body) = parsed
+        .iter()
+        .find_map(|s| match &s.kind {
+            StepKind::FuncDef { body, .. } => Some((
+                s.line,
+                s.col,
+                std::sync::Arc::<[Step]>::from(body.as_slice()),
+            )),
+            _ => None,
+        })
+        .expect("F parsed");
+    let run_bind = |state: &mut ExecState<MockProcessManager>| {
+        let kind = StepKind::Bind {
+            var: "$out".to_string(),
+            decl_type: "STRING".to_string(),
+            is_const: false,
+            rhs: oxdock_parser::BindRhs::Expr(Expr::Call {
+                name: "F".to_string(),
+                args: vec![Expr::Literal(Value::int(42))],
+            }),
+        };
+        let mut proc = MockProcessManager::default();
+        super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+            state,
+            process: &mut proc,
+            cmd: &kind,
+            generation: 0,
+            idx: 0,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            line: 1,
+            col: 0,
+        })
+    };
+    let seed_body = body.clone();
+    let seed = move |raw_param: &'static str| CrossUnitFrameSeed {
+        fs: MockFs::new(),
+        seed_sig: false,
+        sig_line: 0,
+        sig_col: 0,
+        raw_param,
+        raw_return: "STRING",
+        entry_aliases: HashMap::from([("CALLER_ONLY".to_string(), "INT".to_string())]),
+        lib_aliases: HashMap::from([("LIB_T".to_string(), "INT".to_string())]),
+        def_line,
+        def_col,
+        body: seed_body.clone(),
+    };
+    // Lib-local spelling resolves in the defining-unit namespace.
+    let mut state = seeded_cross_unit_frame(seed("LIB_T"));
+    let flow = run_bind(&mut state).expect("lib spelling resolves in the defining unit");
+    assert!(matches!(flow, super::steps::Flow::Done));
+    assert_eq!(
+        state
+            .get_var("out")
+            .and_then(|v| v.as_str().map(str::to_string)),
+        Some("ok".to_string()),
+        "fallback call binds $out"
+    );
+    // Caller-only spelling fails closed: ENTRY's alias never leaks
+    // into the lib namespace.
+    let mut state = seeded_cross_unit_frame(seed("CALLER_ONLY"));
+    let err = run_bind(&mut state).expect_err("caller alias must not resolve in the lib unit");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_FUNC_PARAM_TYPE);
+}
+
 #[test]
 fn import_funcs_serves_bound_sig_without_spelling() {
     // Bound-precedence harvest pin: static validation runs before

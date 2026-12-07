@@ -1139,35 +1139,6 @@ pub fn optional_zero_value(tag: &TypeTag) -> DiagnosticResult<Value> {
     }
 }
 
-/// Resolve script `FUNC` param spellings to tags in one place: tag
-/// resolution, declaration checks, and optional zero-value validation.
-/// All definition paths (direct, static check, file import) funnel
-/// here, so a required-after-optional or zero-less optional fails
-/// identically everywhere instead of drifting by call site. Runs at
-/// execution position, so bare harvests gate on execution order
-/// exactly like [`ExecState::resolve_tag`]: a signature above its
-/// `IMPORT` fails closed here the way the static walk fails it.
-pub fn resolve_script_params<P: ProcessManager>(
-    state: &ExecState<P>,
-    func_name: &str,
-    params: &[oxdock_parser::SpelledParam],
-) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
-    let unit = super::import::active_unit_key(state);
-    let alias_targets = super::import::unit_alias_targets(state, &unit);
-    let type_exports = ExecState::<P>::module_type_exports(state);
-    let visible = super::import::harvest_visible_for_unit(state, &unit);
-    let entries = state.visible_harvest_entries_for_unit(&unit);
-    state.type_env.resolve_script_params_visible(
-        &unit,
-        &alias_targets,
-        &type_exports,
-        func_name,
-        params,
-        Some(&visible),
-        Some(&entries),
-    )
-}
-
 /// Unit-scoped param resolution: `ptype` resolves in `unit`'s tables,
 /// so unimported qualified param types fail per defining file.
 /// Single owner for param loops: static and runtime funnel here with
@@ -1308,10 +1279,8 @@ pub fn resolve_script_params_for_unit<P: ProcessManager>(
 /// unit-top cache gate (plus the return-proof check); misses fall
 /// back to the `for_unit` spelling triple and fail closed there.
 /// Single owner for every defining-unit signature
-/// (`define_func`, func-harvest registration, file-full registration)
-/// so the paths can never disagree. `build_script_entry` keeps its
-/// active-unit fallback: at call time the active unit is the caller,
-/// not the defining file, so its namespace differs by construction.
+/// (`define_func`, func-harvest registration, file-full registration,
+/// frame-walk materialization) so the paths can never disagree.
 pub struct FuncSigResolve<'a> {
     pub unit: &'a str,
     pub name: &'a str,
