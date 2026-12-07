@@ -103,6 +103,30 @@ impl ScopeSet {
             self.bits.pop();
         }
     }
+
+    pub fn contains(&self, scope: ScopeId) -> bool {
+        let idx = scope.0 as usize;
+        let word = idx / 64;
+        self.bits
+            .get(word)
+            .is_some_and(|w| (w & (1u64 << (idx % 64))) != 0)
+    }
+
+    pub fn len(&self) -> usize {
+        self.bits.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bits.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = ScopeId> + '_ {
+        self.bits.iter().enumerate().flat_map(|(word, bits)| {
+            (0..64).filter_map(move |bit| {
+                ((bits >> bit) & 1 == 1).then_some(ScopeId((word * 64 + bit) as u32))
+            })
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +135,14 @@ pub struct ScopeGraph {
     pub scopes: Vec<ScopeNode>,
     pub root: ScopeId,
     pub slots: SlotTable,
+    /// Declaring scope per `TYPE` alias declaration coordinates:
+    /// `(line, col)` of the alias step to the scope that owns it.
+    /// Recorded for live leaves during the scope walk; unwalked or
+    /// dead-guarded declarations stay absent from the map, so
+    /// `alias_decl_scope` yields `None` and fails closed downstream.
+    /// Lets introspection project exactly the live aliases from the
+    /// retained vectors without re-walking.
+    pub type_decl_scopes: HashMap<(usize, usize), ScopeId>,
 }
 
 impl ScopeGraph {
@@ -221,6 +253,17 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
     if !step_live(step) {
         return;
     }
+    // `TYPE` alias declarations record their owning scope for
+    // liveness-gated introspection: the alias lists exactly while
+    // this scope executes. The parser only accepts `TYPE` at unit
+    // top level (nested and guarded steps fail to parse), so live
+    // leaves always map to the unit root; recording still keys on
+    // the walk (never assumed) so hand-built steps fail closed.
+    if matches!(step.kind, StepKind::TypeAlias { .. }) {
+        graph
+            .type_decl_scopes
+            .insert((step.line, step.col), current);
+    }
     if let StepKind::FuncDef {
         name, params, body, ..
     } = &step.kind
@@ -318,6 +361,7 @@ pub fn build_scope_graph(unit: UnitId, lowered: &[LoweredStep]) -> ScopeGraph {
         scopes: Vec::new(),
         root: ScopeId(0),
         slots: SlotTable::default(),
+        type_decl_scopes: HashMap::new(),
     };
     let root = push_scope(&mut graph, unit, None, ScopeKind::UnitRoot, 0, 0, None);
     graph.root = root;
@@ -437,17 +481,39 @@ pub struct BoundBind {
     pub col: usize,
 }
 
-/// One bound `TYPE` alias: name plus its resolved tag and source
-/// coordinates. Built once by `build_unit_tables` alongside the unit
-/// maps, so tags match the tables by construction; coordinates
-/// disambiguate same-name aliases across units. Published on
-/// `ClosureGraph` for retention without a second table lookup.
+/// One bound `TYPE` alias: name plus its resolved tag, canonical
+/// target spelling, source coordinates, and declaring scope. Built
+/// once by `build_unit_tables` alongside the unit maps, so tags match
+/// the tables by construction; coordinates disambiguate same-name
+/// aliases across units, the scope gates liveness filtering, and the
+/// retained target spelling keeps introspection text-exact without
+/// re-reading the raw tables. Published on `ClosureGraph` for
+/// retention without a second table lookup. `scope` backfills at
+/// retention from the unit scope graph (see `alias_decl_scope`);
+/// `None` means the walk never saw the declaration (dead or
+/// hand-built) and never lists as live. `is_unit_top` mirrors
+/// `BoundBind`.
 #[derive(Debug, Clone)]
 pub struct BoundTypeAlias {
     pub name: String,
     pub tag: TypeTag,
+    pub target: String,
     pub line: usize,
     pub col: usize,
+    pub scope: Option<ScopeId>,
+    pub is_unit_top: bool,
+}
+
+/// Declaring scope for a bound alias, if the scope walk recorded
+/// one: the scope owning the declaration coordinates. The parser
+/// only accepts `TYPE` at unit top level (nested and guarded steps
+/// fail to parse), so live declarations always map to the unit
+/// root; anything unmapped (dead leaves never walked, hand-built
+/// steps) yields `None` and fails closed downstream, never the
+/// permanently live root. Single owner for the no-fallback rule so
+/// retention and any future reader agree.
+pub fn alias_decl_scope(graph: &ScopeGraph, line: usize, col: usize) -> Option<ScopeId> {
+    graph.type_decl_scopes.get(&(line, col)).copied()
 }
 
 /// Single owner for bound-alias to unit-map projection: name to
@@ -881,8 +947,15 @@ pub(super) fn bind_type_aliases(
             bound.push(BoundTypeAlias {
                 name: (*name).clone(),
                 tag,
+                target: spelled.target.clone(),
                 line: spelled.line,
                 col: spelled.col,
+                // Declaring scope backfills at retention from the
+                // unit scope graph (see `alias_decl_scope`): the
+                // binder has coordinates but no graph. `None` fails
+                // closed until the backfill runs.
+                scope: None,
+                is_unit_top: false,
             });
         }
         bound.sort_by_key(|alias| (alias.line, alias.col));
@@ -2456,21 +2529,35 @@ mod tests {
     fn scope_set_tracks_insert_remove_contains() {
         // ScopeSet owns the dense bit mechanics for executed-scope
         // tracking: set on entry, clear on exit. Matched insert and
-        // remove round-trip through equality (the read API arrives
-        // with the introspection cutover).
+        // remove round-trip through equality, and the read API
+        // (`contains`/`len`/`is_empty`/`iter`) projects exactly the
+        // live bits for introspection.
         let mut set = ScopeSet::new();
         assert_eq!(set, ScopeSet::new());
+        assert!(set.is_empty());
+        assert_eq!(set.len(), 0);
         set.insert(ScopeId(0));
         set.insert(ScopeId(65));
+        assert!(set.contains(ScopeId(0)));
+        assert!(set.contains(ScopeId(65)));
+        assert!(!set.contains(ScopeId(1)));
+        assert!(!set.is_empty());
+        assert_eq!(set.len(), 2);
+        let mut seen: Vec<ScopeId> = set.iter().collect();
+        seen.sort_by_key(|id| id.0);
+        assert_eq!(seen, vec![ScopeId(0), ScopeId(65)]);
         let mut expected = ScopeSet::new();
         expected.insert(ScopeId(0));
         expected.insert(ScopeId(65));
         assert_eq!(set, expected);
         set.remove(ScopeId(0));
+        assert!(!set.contains(ScopeId(0)));
+        assert_eq!(set.len(), 1);
         let mut shrunk = ScopeSet::new();
         shrunk.insert(ScopeId(65));
         assert_eq!(set, shrunk);
         set.remove(ScopeId(65));
+        assert!(set.is_empty());
         assert_eq!(set, ScopeSet::new());
     }
 
@@ -4725,14 +4812,20 @@ mod tests {
             BoundTypeAlias {
                 name: "A".to_string(),
                 tag: TypeTag::String,
+                target: "STRING".to_string(),
                 line: 3,
                 col: 7,
+                scope: Some(ScopeId(0)),
+                is_unit_top: true,
             },
             BoundTypeAlias {
                 name: "B".to_string(),
                 tag: TypeTag::Bool,
+                target: "BOOL".to_string(),
                 line: 5,
                 col: 1,
+                scope: Some(ScopeId(0)),
+                is_unit_top: true,
             },
         ];
         let map = unit_map_from_bound_aliases(&bound);

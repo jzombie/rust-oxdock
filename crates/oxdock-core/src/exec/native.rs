@@ -3997,7 +3997,15 @@ fn types<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
             }
         }
     }
-    for name in cx.state.type_env.alias_names_for_unit(&unit) {
+    // Unit-local aliases: only those whose declaring scope is live
+    // (unit-top aliases declare the permanently live unit root and
+    // list exactly as before; block-local aliases list while their
+    // block executes). Projected from the retained bound vectors
+    // through the execution `ScopeSet`, never the runtime tables;
+    // the root seeds at closure install, so the set is live here.
+    let empty_scopes = super::type_binder::ScopeSet::new();
+    let live = cx.state.active_scopes.get(&unit).unwrap_or(&empty_scopes);
+    for name in cx.state.closure.live_type_alias_names(&unit, live) {
         if !names.contains(&name) {
             names.push(name);
         }
@@ -4464,6 +4472,15 @@ fn type_describe<P: ProcessManager>(
     // Script aliases have no descriptor but introspect the same way:
     // the entry names the alias and its canonical target spelling.
     // Unit-scoped: private aliases from other files stay invisible.
+    // Single owner (`ExecState::alias_target_for_unit`): bare
+    // unit-local aliases resolve from the retained bound vectors
+    // gated by the live set (so describing and `TYPES()` agree),
+    // qualified `ALIAS::TYPE` spellings through executed import
+    // sites to the defining file's retained table, and anything else
+    // falls through to the harvested spellings exactly like an
+    // unlisted name. The retained canonical spelling keeps the
+    // summary text byte-identical: rendering from the tag would
+    // corrupt chained and custom spellings (see the `MY_TAG` pin).
     let unit = super::import::active_unit_key(cx.state);
     if let Some(target) = cx.state.alias_target_for_unit(&unit, &name) {
         return Ok(type_describe_map(TypeDescribeParts {

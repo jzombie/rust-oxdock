@@ -1256,6 +1256,21 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
             type_aliases.insert(unit, file_bound);
         }
     }
+    // Declaring scopes backfill from the unit scope graphs
+    // (`alias_decl_scope` owns the fail-closed rule): the binder has
+    // coordinates but no graph, and this seam owns both maps.
+    // Missing graphs fail closed like the length gate above.
+    // Unmapped declarations keep `scope: None`, which never matches
+    // a live bit, so they stay unlisted and undescribable.
+    for (unit, list) in type_aliases.iter_mut() {
+        let graph = scopes
+            .get(unit)
+            .ok_or_else(|| super::diagnostics::eval_closure_missing(&format!("{unit:?}")))?;
+        for alias in list.iter_mut() {
+            alias.scope = super::type_binder::alias_decl_scope(graph, alias.line, alias.col);
+            alias.is_unit_top = alias.scope == Some(graph.root);
+        }
+    }
     // Atomic retention: all fallible passes succeeded, so publish
     // the bound program once. Failed compilations leave the prior
     // `Arc` untouched instead of tearing half-mutated maps.

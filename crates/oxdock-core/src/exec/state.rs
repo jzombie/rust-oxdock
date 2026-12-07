@@ -518,6 +518,68 @@ impl RetainedClosure {
             .map(|alias| &alias.tag)
     }
 
+    /// Bare `TYPE` alias names whose declaring scope is live in the
+    /// executing unit: direct projection over the retained bound
+    /// vectors through the execution `ScopeSet`, never the runtime
+    /// tables. Projected outward from the live set (each live scope
+    /// contributes the aliases declared directly in it) so every
+    /// `ScopeSet` read primitive stays genuinely live in production:
+    /// a bound-side single pass would orphan `iter` on this
+    /// non-exported type and fail `-D warnings`. Dead declarations
+    /// carry no scope and never equal a live one, so they fail
+    /// closed. Unit-top aliases declare the unit root, which seeds
+    /// at closure install and never clears, so they list exactly as
+    /// before. Names are unique per unit (duplicates fail closed at
+    /// bind), so no dedup pass is needed. Single owner for the
+    /// listing-side liveness read; `live_type_alias_target` owns the
+    /// single-name gate so describing and listing agree.
+    pub(super) fn live_type_alias_names(
+        &self,
+        unit: &str,
+        live: &super::type_binder::ScopeSet,
+    ) -> Vec<String> {
+        let Some(bound) = self.type_aliases.get(unit) else {
+            return Vec::new();
+        };
+        if live.is_empty() || bound.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(live.len().min(bound.len()));
+        for scope in live.iter() {
+            for alias in bound {
+                if alias.scope == Some(scope) {
+                    out.push(alias.name.clone());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Canonical target spelling of a bare `TYPE` alias that is live
+    /// in the executing unit: the single-name gate backing
+    /// `TYPE_DESCRIBE`'s unit-local branch, so describing and listing
+    /// agree. The retained canonical spelling keeps the summary text
+    /// byte-identical to the raw-table read (rendering from the tag
+    /// would corrupt chained and custom spellings, per the alias
+    /// pins). Out-of-scope, dead, and unknown names miss here and
+    /// fall through to harvested aliases exactly like unlisted names.
+    pub(super) fn live_type_alias_target(
+        &self,
+        unit: &str,
+        live: &super::type_binder::ScopeSet,
+        name: &str,
+    ) -> Option<&str> {
+        if live.is_empty() {
+            return None;
+        }
+        self.type_aliases
+            .get(unit)?
+            .iter()
+            .find(|alias| alias.name == name && alias.scope.is_some_and(|s| live.contains(s)))
+            .map(|alias| alias.target.as_str())
+    }
+
     /// Retained sited type-harvest edge among the executed sites:
     /// block-local edges shadow unit-top edges, last wins within
     /// one level. Mirrors `find_executed_harvest` so func and type

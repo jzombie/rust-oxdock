@@ -1652,12 +1652,15 @@ impl<P: ProcessManager> ExecState<P> {
     }
 
     pub fn alias_target_for_unit(&self, unit: &str, name: &str) -> Option<String> {
-        // Qualified `ALIAS::TYPE` reads resolve from the single
-        // retained-to-binding projection (executed `FileFull` exports
-        // and aliased `FileHarvest` subsets share one owner), so
-        // type-only harvests, subset gating, and multi-file disjoint
-        // aliases all agree with collision checks. Falls back to the
-        // unit's raw map for names the projection never lists.
+        // Single owner for every `TYPE_DESCRIBE` spelling: qualified
+        // `ALIAS::TYPE` reads resolve through the retained harvest
+        // projection (executed `FileFull` exports and aliased
+        // `FileHarvest` subsets share that one owner, so shadowing,
+        // call floors, and subset gating agree with collision
+        // checks); bare names check the unit-local retained live gate
+        // first and fall back to the same harvest projection. Never
+        // the runtime raw tables, so Slice 3 can delete them with no
+        // reader left.
         if let Some((_alias, base)) = name.split_once(MODULE_SEPARATOR) {
             if base.contains(MODULE_SEPARATOR) {
                 return None;
@@ -1667,24 +1670,26 @@ impl<P: ProcessManager> ExecState<P> {
             {
                 return Some(entry.raw.0.clone());
             }
-            return self.type_env.raw_alias_target_for_unit(unit, name);
+            return None;
         }
-        // Bare names introspect when visible: local aliases plus live
-        // harvests (unit-top or scope at/above the call floor).
-        // Unimported, unwound, or hidden caller frames stay invisible.
-        if self
-            .type_env
-            .alias_names_for_unit(unit)
-            .iter()
-            .any(|n| n == name)
-            && let Some(target) = self.type_env.raw_alias_target_for_unit(unit, name)
+        // Bare names introspect when visible: live unit-local aliases
+        // first (scope-gated, so describing and `TYPES()` agree), then
+        // live harvests. Unimported, unwound, or hidden caller frames
+        // stay invisible.
         {
-            return Some(target);
+            let empty = super::type_binder::ScopeSet::new();
+            let live = self.active_scopes.get(unit).unwrap_or(&empty);
+            if let Some(target) = self.closure.live_type_alias_target(unit, live, name) {
+                return Some(target.to_string());
+            }
         }
         // Entry existence is visibility: the owner already unions live
         // frames with unit-top harvests, so no separate visible-set
-        // check is needed here.
-        if let Some(entry) = self.harvest_entry_for_unit(unit, name) {
+        // check is needed here. Empty raws never describe: they mark
+        // harvested names with no spelling behind them.
+        if let Some(entry) = self.harvest_entry_for_unit(unit, name)
+            && !entry.raw.0.is_empty()
+        {
             return Some(entry.raw.0.clone());
         }
         None

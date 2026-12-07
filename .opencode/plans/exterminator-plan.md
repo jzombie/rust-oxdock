@@ -836,12 +836,65 @@ deletion, so the binder error paths have stable owners.
    bare-push arms fails the arm pin only; dropping
    `park_unit_scopes`/`restore_unit_scopes` fails the leaf
    recursion probe (caller arm leaks into the callee);
-   root-clearing fails the cross-unit pin. Gaps noted for slice 2:
-   read API (`contains`/`iter`/`len`) and `FuncSymSet` arrive with
-   the cutover. Gates: `cargo test --workspace --tests` 2970/0
-   across 69 suites (lib 659), `cargo clippy --workspace
-   --all-targets --all-features -- -D warnings` clean,
-   `cargo fmt --check` clean.
+   root-clearing fails the cross-unit pin. Gates: `cargo test
+   --workspace --tests` 2970/0 across 69 suites (lib 659),
+   `cargo clippy --workspace --all-targets --all-features
+   -- -D warnings` clean, `cargo fmt --check` clean.
+   Slice BitSet-2 landed (uncommitted): scope-gated alias
+   cutover, registries intact. `ScopeSet` gains the read API
+   (`contains`/`len`/`is_empty`/`iter`, mirroring `ImportSiteSet`;
+   `is_empty` is `O(1)` on the trimmed bit vector) plus its unit
+   test. `ScopeGraph` records `type_decl_scopes` (declaration
+   coordinates to owning scope) during the scope walk;
+   `BoundTypeAlias` gains `scope: Option<ScopeId>`, `is_unit_top`,
+   and retained canonical `target`, backfilled at the retention seam
+   from both maps (`alias_decl_scope` returns `None` with no root
+   fallback, so unwalked/dead declarations fail closed).
+   `RetainedClosure` gains `live_type_alias_names` (projection
+   outward from the live set, keeping every `ScopeSet` read
+   primitive live) and `live_type_alias_target` (single-name gate
+   returning the retained canonical spelling, so chained/custom
+   spellings stay byte-identical): `TYPES()` lists aliases from
+   the retained bound vectors through the execution `ScopeSet`
+   instead of the runtime tables, and `TYPE_DESCRIBE` resolves
+   through the single owner `ExecState::alias_target_for_unit`
+   (bare locals via the retained live gate first, qualified
+   `ALIAS::TYPE` and harvested bare names via the one retained
+   harvest projection, never the runtime raw tables), so listing
+   and describing agree. No second qualified walk: the harvest
+   projection already owns executed-site shadowing, call floors,
+   and subset gating, so a duplicate scan would leak shadowed
+   unit-top targets. No `SCRIPT::` intercept: `SCRIPT` namespaces
+   funcs, never `TYPE` aliases (and `AS SCRIPT` file aliases must
+   keep resolving to the file's exports). The parser only accepts `TYPE` at
+   unit top level (nested and guarded steps fail to parse), so
+   every live alias declares the permanently live unit root and
+   listings match the legacy unit-wide view exactly: the read path
+   migrates with zero output change. Pin:
+   `introspection_exact_parity_for_lists_and_describes` drives
+   `FUNCTIONS()` (qualified `SCRIPT::F`, never bare `F`) and
+   `DESCRIBE` inside a callee, `TYPES()`/`TYPE_DESCRIBE` at top
+   level and inside a taken block (harvest `WIDGET` present only
+   while the block is live), qualified `TYPE_DESCRIBE("LIB::WIDGET")`
+   through an aliased file import, plus unknown-name failures on
+   both describe paths, end to end; plus unit pin
+   `retained_live_alias_projection_filters_by_scope` (`Some(0)` /
+   `Some(1)` / `None` filtering). Neutors: emptying the
+   live-alias projection fails the `TAKEN` listing assert; forcing
+   `live_type_alias_target` to `None` fails the `TAKEN` describe
+   assert; forcing `harvest_entry_for_unit` to `None` inside
+   `alias_target_for_unit` fails the `LIB::WIDGET` describe assert,
+   pinning the single-owner qualified path.
+   Remaining for slice 3: `AliasTargets`, runtime harvest frames,
+   and `validated_modules` deletion; `FUNCTIONS()`/`DESCRIBE`
+   script-func gating (nested funcs are unbound today).
+   Gates: `cargo test --workspace --tests` 2972/0 across 69 suites,
+   `cargo clippy --workspace --all-targets --all-features
+   -- -D warnings` clean, `cargo fmt --check` clean. (One
+   `fuzz_multistep_parity` ENV-parity failure surfaced mid-slice on a
+   newly generated random input; parser-only path with zero shared
+   code with this diff, green on the clean re-run, seed
+   side-effect reverted.)
 
 ## 7c. RetainedTypeHarvest origin enum (done)
 
@@ -851,6 +904,21 @@ stores a single `TypeHarvestOrigin` enum (`File { file }` |
 `(Some, Some)` states are gone. Writers in `closure.rs` build the
 enum, `executed_type_harvest_tag` matches on it, tests assert the
 `Host` variant.
+
+## 7d. DefSite unification (planned)
+
+Replace every `line: usize, col: usize` field pair (about 41 sites
+in `oxdock-core`, including `BoundFuncSig`, `BoundTypeAlias`,
+`FuncDefData`, `ScopeKind::FuncBody`, and call-site bundles) with
+the single `DefSite { line, col }` owner now seeded in
+`crates/oxdock-core/src/exec/native.rs`. One struct so coordinate
+pairs can never transpose at a call site and the key rule
+(`func_scope_id`, `alias_decl_scope`, registration lookups) lives
+once. Land as a subtractive slice after the BitSet registry
+deletion: mechanical field replacement plus constructor updates,
+no behavior change. Pin: existing scope and retention tests cover
+the keys; acceptance grep `line: usize` hits only the `DefSite`
+definition itself.
 
 ## 8. Review rule
 

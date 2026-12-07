@@ -17786,6 +17786,7 @@ fn capture_bind_serves_bound_tag_without_spelling() {
             }],
             root: ScopeId(0),
             slots: Default::default(),
+            type_decl_scopes: Default::default(),
         },
     );
     retained.binds.insert(
@@ -17897,6 +17898,7 @@ fn async_bind_serves_bound_tag_without_spelling() {
             }],
             root: ScopeId(0),
             slots: Default::default(),
+            type_decl_scopes: Default::default(),
         },
     );
     retained.binds.insert(
@@ -18011,6 +18013,7 @@ fn await_bind_serves_bound_tag_without_spelling() {
             }],
             root: ScopeId(0),
             slots: Default::default(),
+            type_decl_scopes: Default::default(),
         },
     );
     retained.binds.insert(
@@ -18170,6 +18173,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
             ],
             root: ScopeId(0),
             slots: Default::default(),
+            type_decl_scopes: Default::default(),
         },
     );
     retained.binds.insert(
@@ -19951,5 +19955,219 @@ fn active_scopes_track_cross_unit_markers() {
         state.active_scopes.get(entry).expect("entry set retained"),
         &scope_set(&[entry_root]),
         "entry root stays live after the run"
+    );
+}
+
+#[test]
+fn introspection_exact_parity_for_lists_and_describes() {
+    // Exact parity for the scope-gated alias cutover: `TYPES()` lists
+    // unit-local aliases from the retained bound vectors through the
+    // execution `ScopeSet` (never the runtime tables), and
+    // `TYPE_DESCRIBE` describes exactly the live ones. The parser
+    // rejects nested and guarded `TYPE` steps, so every alias
+    // declares the unit root — which seeds at closure install and
+    // never clears — and listings match the legacy unit-wide view
+    // exactly. The pins below (bare-`F` absence in `FUNCTIONS()`,
+    // harvest drop after block unwind, unknown-name failures) prove
+    // the surrounding surface did not shift with the read path.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE WIDGET = MAP<name: STRING>
+            EXPORT TYPE WIDGET
+        "#},
+    );
+    let steps = crate::parse_script_with_modules(
+        indoc! {r#"
+            IMPORT [STD]
+            ENV FLAG = "1"
+            TYPE TAKEN = MAP<name: STRING>
+            FUNC F(): STRING {
+                LET $names: LIST<STRING> = FUNCTIONS()
+                ASSERT_CONTAINS $names "SCRIPT::F"
+                LET $bare: BOOL = CONTAINS($names, "F")
+                ASSERT_EQ $bare false
+                LET $info: MAP<ANY> = DESCRIBE("SCRIPT::F")
+                ASSERT_EQ $info.name "SCRIPT::F"
+                RETURN "ok"
+            }
+            [env:FLAG] {
+                IMPORT [TYPE WIDGET FROM "lib.oxfile"]
+                LET $in: LIST<STRING> = TYPES()
+                LET $hit: BOOL = CONTAINS($in, "WIDGET")
+                ASSERT_EQ $hit true
+                ASSERT_CONTAINS $in "TAKEN"
+            }
+            LET $out: STRING = F()
+            LET $types: LIST<STRING> = TYPES()
+            ASSERT_CONTAINS $types "TAKEN"
+            ASSERT_CONTAINS $types "STRING"
+            LET $miss: BOOL = CONTAINS($types, "WIDGET")
+            ASSERT_EQ $miss false
+            LET $taken: MAP<ANY> = TYPE_DESCRIBE("TAKEN")
+            ASSERT_EQ $taken.name "TAKEN"
+            IMPORT ["lib.oxfile" AS LIB]
+            LET $qw: MAP<ANY> = TYPE_DESCRIBE("LIB::WIDGET")
+            ASSERT_EQ $qw.name "LIB::WIDGET"
+            ASSERT_CONTAINS $qw.summary "MAP<name: STRING>"
+            LET $names: LIST<STRING> = FUNCTIONS()
+            ASSERT_CONTAINS $names "SCRIPT::F"
+            LET $bare: BOOL = CONTAINS($names, "F")
+            ASSERT_EQ $bare false
+        "#},
+        super::native::std_module_table(),
+    )
+    .expect("parse ok");
+    let mut state = create_exec_state(fs);
+    super::validate_closure_for_run(&mut state, &steps).expect("validate ok");
+    let mut proc = MockProcessManager::default();
+    execute_steps(
+        &mut state,
+        &mut proc,
+        &steps,
+        CommandStdin::Null,
+        false,
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .expect("introspection parity run ok");
+    // Unknown names fail closed on both describe paths.
+    for probe in [
+        "IMPORT [STD]\nLET $x: MAP<ANY> = DESCRIBE(\"NOPE\")\n",
+        "IMPORT [STD]\nLET $x: MAP<ANY> = TYPE_DESCRIBE(\"NOPE\")\n",
+    ] {
+        let steps = crate::parse_script_with_modules(probe, super::native::std_module_table())
+            .expect("probe parses");
+        let mut state = create_exec_state(MockFs::new());
+        super::validate_closure_for_run(&mut state, &steps).expect("probe validates");
+        let mut proc = MockProcessManager::default();
+        let err = execute_steps(
+            &mut state,
+            &mut proc,
+            &steps,
+            CommandStdin::Null,
+            false,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .expect_err("unknown describe must fail");
+        assert!(
+            format!("{err:?}").contains("NOPE"),
+            "names the unknown entry: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn retained_live_alias_projection_filters_by_scope() {
+    // Unit pin for the scope-gated alias cutover: aliases bound to
+    // `Some(ScopeId(0))` list and describe exactly while bit 0 is
+    // live, `Some(ScopeId(1))` exactly while bit 1 is live, and
+    // `None` (dead or unwalked declarations) never lists nor
+    // describes on any live set: fail-closed, never the permanently
+    // live unit root.
+    use super::type_binder::{BoundTypeAlias, ScopeId, ScopeSet};
+    let mut retained = super::state::RetainedClosure::default();
+    retained.type_aliases.insert(
+        super::import::ENTRY_UNIT.to_string(),
+        vec![
+            BoundTypeAlias {
+                name: "ROOTED".to_string(),
+                tag: TypeTag::String,
+                target: "STRING".to_string(),
+                line: 1,
+                col: 1,
+                scope: Some(ScopeId(0)),
+                is_unit_top: true,
+            },
+            BoundTypeAlias {
+                name: "BLOCKED".to_string(),
+                tag: TypeTag::String,
+                target: "STRING".to_string(),
+                line: 5,
+                col: 3,
+                scope: Some(ScopeId(1)),
+                is_unit_top: false,
+            },
+            BoundTypeAlias {
+                name: "DEAD".to_string(),
+                tag: TypeTag::String,
+                target: "STRING".to_string(),
+                line: 9,
+                col: 1,
+                scope: None,
+                is_unit_top: false,
+            },
+        ],
+    );
+    let unit = super::import::ENTRY_UNIT;
+    let mut root_only = ScopeSet::new();
+    root_only.insert(ScopeId(0));
+    assert_eq!(
+        retained.live_type_alias_names(unit, &root_only),
+        vec!["ROOTED".to_string()],
+        "only the root scope projects"
+    );
+    assert_eq!(
+        retained.live_type_alias_target(unit, &root_only, "ROOTED"),
+        Some("STRING"),
+        "live root alias describes its retained target"
+    );
+    assert_eq!(
+        retained.live_type_alias_target(unit, &root_only, "BLOCKED"),
+        None,
+        "unlive block alias never describes"
+    );
+    assert_eq!(
+        retained.live_type_alias_target(unit, &root_only, "DEAD"),
+        None,
+        "dead alias fails closed on a live set"
+    );
+    let mut both = ScopeSet::new();
+    both.insert(ScopeId(0));
+    both.insert(ScopeId(1));
+    assert_eq!(
+        retained.live_type_alias_names(unit, &both),
+        vec!["BLOCKED".to_string(), "ROOTED".to_string()],
+        "both live scopes project, sorted"
+    );
+    assert_eq!(
+        retained.live_type_alias_target(unit, &both, "BLOCKED"),
+        Some("STRING"),
+        "live block alias describes"
+    );
+    assert_eq!(
+        retained.live_type_alias_target(unit, &both, "DEAD"),
+        None,
+        "dead alias fails closed on every live set"
+    );
+    let empty = ScopeSet::new();
+    assert!(
+        retained.live_type_alias_names(unit, &empty).is_empty(),
+        "empty live set projects nothing"
+    );
+    assert_eq!(
+        retained.live_type_alias_target(unit, &empty, "ROOTED"),
+        None,
+        "empty live set describes nothing"
+    );
+    assert!(
+        retained
+            .live_type_alias_names("no-such-unit", &both)
+            .is_empty(),
+        "unknown units project nothing"
+    );
+    assert_eq!(
+        retained.live_type_alias_target(unit, &both, "NOPE"),
+        None,
+        "unknown names miss closed"
     );
 }
