@@ -824,13 +824,29 @@ union narrowing and missing-return detection across untaken arms.
     69 suites, `cargo clippy --workspace --all-targets
     --all-features -- -D warnings` clean (stable and nightly),
     `cargo fmt --check` clean, fuzz seed untouched.
-    Escape-lowering owner (single canonical): add a canonical
-    unescape primitive in `oxdock-parser::template` (current
-    `TemplateSegments` yields escapes verbatim, so the two
-    restated lowerings cannot collapse onto it as-is); collapse
-    `exec::args::push_escaped_text` and the `oxdock-process` byte
-    machine onto that new primitive in a later slice. No prod edits
-    in this slice.
+    Escape-lowering owner (locked Option 1, core-only canonical):
+    `oxdock-parser::template::push_unescaped_template_text` owns DSL
+    string-literal escapes (`\n`, `\t`, `\r`, `\"`, `\\`, `\{{`); `exec::args` keeps a thin
+    reader only. `oxdock-process::StreamingExpand` intentionally
+    diverges: its chunked byte machine over configurable `[u8; 2]`
+    delimiters only unescapes delimiters (`\\`, `\{{`) and keeps
+    control escapes literal, pinned by
+    `expand::file_template_control_escapes_stay_literal`, so file
+    content (JSON, shell, regex) survives byte-identical. No second
+    file-template primitive in the parser crate: the streaming
+    state machine (`pending_escape`, `pending_escape_brace`) stays
+    with its single caller. Slice landed (uncommitted): reviewer
+    PASS with no SEV-1/2; callerless `unescape_template_text`
+    wrapper dropped so `push_unescaped_template_text` is the sole
+    public entry. Pins:
+    `template::tests::unescape_template_text_covers_dsl_escapes`
+    and `expand::tests::file_template_control_escapes_stay_literal`;
+    neuter verified (breaking `\n` in the owner fails the parser
+    pin; byte-clean restore green). Gates:
+    `cargo test --workspace --tests --no-fail-fast` 2984/0 across
+    69 suites, `cargo clippy --workspace --all-targets
+    --all-features -- -D warnings` clean, `cargo fmt --check`
+    clean.
 
 ## 7. Acceptance
 

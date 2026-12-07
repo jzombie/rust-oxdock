@@ -855,6 +855,20 @@ mod tests {
     }
 
     #[test]
+    fn file_template_control_escapes_stay_literal() {
+        // File templates only unescape delimiters (`\\`, `\{{`):
+        // DSL string-literal control escapes stay byte-identical so
+        // JSON, shell, and regex content survives. Intentionally
+        // distinct from `oxdock-parser::template` DSL unescaping.
+        let expander = stub_writer(&[]);
+        let result = expander.expand_string("a\\nb\\tc\\rd\\\"e").unwrap();
+        assert_eq!(result, "a\\nb\\tc\\rd\\\"e");
+        let expander = stub_writer(&[("env:P", "OxDock")]);
+        let result = expander.expand_string("Built with \\{{ env:P }}").unwrap();
+        assert_eq!(result, "Built with {{ env:P }}");
+    }
+
+    #[test]
     fn raw_writer_resolves_through_callback_only() {
         let raw: RawPlaceholderResolver = Arc::new(|key| Ok(format!("R:{key}")));
         let out = StreamingExpand::writer(TemplateDelimiters::default(), raw)

@@ -474,6 +474,62 @@ fn unescape_literal(src: &str, quote: char) -> DiagnosticResult<String> {
     Ok(out)
 }
 
+/// Unescape one literal template text span: the single owner for DSL
+/// string-literal escapes in command-argument expansion. Braces are
+/// always literal here because the shared template splitter already
+/// pulled every live placeholder out. File templates
+/// (`oxdock-process` streaming writer) intentionally do NOT share
+/// this: they keep `\n`, `\t`, `\r`, `\"` literal and only unescape
+/// delimiters (`\\`, `\{{`), so JSON, shell, and regex content in
+/// files survives byte-identical.
+pub fn push_unescaped_template_text(output: &mut String, text: &str) {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.peek() {
+                Some(&'\\') => {
+                    output.push('\\');
+                    chars.next();
+                }
+                Some(&'{') => {
+                    // Check for \{{ (literal {{)
+                    let mut lookahead = chars.clone();
+                    lookahead.next(); // skip first {
+                    if lookahead.next() == Some('{') {
+                        output.push_str("{{");
+                        chars.next(); // skip first {
+                        chars.next(); // skip second {
+                    } else {
+                        output.push('\\');
+                    }
+                }
+                Some(&'n') => {
+                    output.push('\n');
+                    chars.next();
+                }
+                Some(&'t') => {
+                    output.push('\t');
+                    chars.next();
+                }
+                Some(&'r') => {
+                    output.push('\r');
+                    chars.next();
+                }
+                Some(&'"') => {
+                    output.push('"');
+                    chars.next();
+                }
+                _ => {
+                    output.push('\\');
+                }
+            },
+            _ => {
+                output.push(c);
+            }
+        }
+    }
+}
+
 /// Strip one wrapping delimiter pair, built on [`scan_atoms`] instead
 /// of a local quote loop: the opener at 0 must match the closer at the
 /// end with no earlier top-level closer. `"""` blocks scan as single
@@ -1486,5 +1542,27 @@ mod tests {
         assert_eq!(strip_wrapped_delimiters("[a, b]", '[', ']'), Some("a, b"));
         assert!(strip_wrapped_delimiters("[a], [b]", '[', ']').is_none());
         assert!(strip_wrapped_delimiters("[a", '[', ']').is_none());
+    }
+
+    #[test]
+    fn unescape_template_text_covers_dsl_escapes() {
+        use super::push_unescaped_template_text;
+        // DSL string-literal contract: control escapes fold, `\\`
+        // collapses, `\{{` stays a literal opener, and unknown
+        // escapes keep the backslash.
+        fn unescaped(text: &str) -> String {
+            let mut out = String::new();
+            push_unescaped_template_text(&mut out, text);
+            out
+        }
+        assert_eq!(unescaped("a\\nTab\\there\\rQ\\\""), "a\nTab\there\rQ\"");
+        assert_eq!(unescaped("\\\\"), "\\");
+        assert_eq!(unescaped("\\{{"), "{{");
+        assert_eq!(unescaped("\\{ once }"), "\\{ once }");
+        assert_eq!(unescaped("a\\b"), "a\\b");
+        assert_eq!(unescaped("end\\"), "end\\");
+        let mut out = String::from("pre:");
+        push_unescaped_template_text(&mut out, "x\\n");
+        assert_eq!(out, "pre:x\n");
     }
 }

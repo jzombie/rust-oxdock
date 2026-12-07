@@ -1758,55 +1758,11 @@ pub fn json_to_value(v: serde_json::Value) -> Value {
 }
 
 /// Emit literal template text with the historical backslash escapes.
-/// Braces are always literal here because the shared template splitter
-/// already pulled every live placeholder out. See
-/// [`TemplateSegments`](oxdock_parser::template::TemplateSegments).
+/// Single owner lives in `oxdock-parser::template`
+/// ([`push_unescaped_template_text`](oxdock_parser::template::push_unescaped_template_text));
+/// this stays a thin reader so the branches never restate.
 fn push_escaped_text(output: &mut String, text: &str) {
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.peek() {
-                Some(&'\\') => {
-                    output.push('\\');
-                    chars.next();
-                }
-                Some(&'{') => {
-                    // Check for \{{ (literal {{)
-                    let mut lookahead = chars.clone();
-                    lookahead.next(); // skip first {
-                    if lookahead.next() == Some('{') {
-                        output.push_str("{{");
-                        chars.next(); // skip first {
-                        chars.next(); // skip second {
-                    } else {
-                        output.push('\\');
-                    }
-                }
-                Some(&'n') => {
-                    output.push('\n');
-                    chars.next();
-                }
-                Some(&'t') => {
-                    output.push('\t');
-                    chars.next();
-                }
-                Some(&'r') => {
-                    output.push('\r');
-                    chars.next();
-                }
-                Some(&'"') => {
-                    output.push('"');
-                    chars.next();
-                }
-                _ => {
-                    output.push('\\');
-                }
-            },
-            _ => {
-                output.push(c);
-            }
-        }
-    }
+    oxdock_parser::template::push_unescaped_template_text(output, text);
 }
 
 /// Single-pass string expansion: handles escapes and `{{ }}` tags,
