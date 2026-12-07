@@ -4013,28 +4013,6 @@ fn types<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
                 names.push(name);
             }
         }
-    } else {
-        // No closure ran (direct execution paths in tests): fall back
-        // to the live-target view so introspection keeps working.
-        let targets = super::import::unit_alias_targets(cx.state, &unit);
-        let imported = super::state::TypeSnapshot::imported_host_modules(&targets);
-        for module in &imported {
-            if let Some(owned) = cx.state.type_env.host_modules.get(module) {
-                let mut bare: Vec<&String> = owned.types.keys().collect();
-                bare.sort();
-                for name in bare {
-                    if names.contains(name) {
-                        continue;
-                    }
-                    // Only list bare host names that resolve unambiguously
-                    // from this unit; conflicting EMP-style duplicates stay
-                    // qualified-only.
-                    if cx.state.resolve_tag(name).is_ok() {
-                        names.push((*name).clone());
-                    }
-                }
-            }
-        }
     }
     for name in cx.state.type_env.alias_names_for_unit(&unit) {
         if !names.contains(&name) {

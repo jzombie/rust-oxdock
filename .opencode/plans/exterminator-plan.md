@@ -580,7 +580,25 @@ union narrowing and missing-return detection across untaken arms.
    seed; lib `LIB_T = INT` vs entry `CALLER_ONLY = INT`: `LIB_T`
    spelling succeeds from ENTRY, `CALLER_ONLY` fails with
    `KEY_DSL_FUNC_PARAM_TYPE`; verified to flip both ways with
-   caller-ambient routing). Pending full-suite re-verification.
+   caller-ambient routing). Full workspace suite re-verified green
+   after the amend (EXIT=0, zero failures, 2961 passed; oxdock-core
+   lib 652 ok; `cargo clippy --workspace --all-targets
+   --all-features -- -D warnings` green). Committed as `db865c75`.
+   Slice 18 landed (uncommitted): `TYPES()` drops its no-closure
+   fallback. `compile_closure` always retains the ENTRY directives
+   entry (empty when import-free), and every execution path funnels
+   through `validate_closure_inner`, so the `else` live-target view
+   (`unit_alias_targets` plus `imported_host_modules` plus the
+   `resolve_tag` ambiguity probe) was unreachable in production;
+   only direct-`ExecState` unit tests without a closure could hit
+   it, and none do. Host bare names now list solely through the
+   executed `ImportSiteSet` over `SitedDirective`s. Existing
+   coverage pins it: `custom_types` integration (65 pass) plus the
+   `types` doc example list bare host names through the closure
+   path. Full workspace suite re-verified green after the slice
+   (EXIT=0, zero failures, 2961 passed; oxdock-core lib 652 ok;
+   `cargo clippy --workspace --all-targets --all-features --
+   -D warnings` green; `cargo fmt --check` clean).
 - [ ] PR 4 — `BoundTemplate` unification. Lower placeholders in
   `oxdock-core`; shrink `oxdock-process` to a pure writer.
 
