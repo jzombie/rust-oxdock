@@ -27,47 +27,24 @@ impl Default for TemplateDelimiters {
     }
 }
 
-/// Resolver for `{{ MODULE::FUNC(args) }}` placeholder calls.
-///
-/// Receives the module name, function name, and already resolved argument
-/// values, and returns the call result. Only pure value returning host
-/// functions may back this: no handles, no pipes, no I/O. The resolver
-/// carries no formatting logic; formatting lives with the function.
-pub type TemplateCallResolver = Arc<
-    dyn Fn(&str, &str, Vec<oxdock_parser::Value>) -> DiagnosticResult<oxdock_parser::Value>
-        + Send
-        + Sync,
->;
-
 /// Raw placeholder resolver for the pure writer seam: receives the
-/// trimmed placeholder body (`env:KEY`, `$var`, `MODULE::FUNC(...)`,
-/// bare keys) and returns its expansion text. Owns all policy;
-/// the writer only scans delimiters and buffers bytes.
+/// trimmed placeholder body and returns its expansion text. Owns all
+/// policy; the writer only scans delimiters and buffers bytes.
 pub type RawPlaceholderResolver = Arc<dyn Fn(&str) -> DiagnosticResult<String> + Send + Sync>;
 
-/// Streaming template expansion state machine.
+/// Streaming template expansion state machine: a pure
+/// delimiter/escape scanner plus buffered writer.
 ///
-/// Processes input bytes incrementally, expanding `{{ env:KEY }}` placeholders.
-/// At most `MAX_PLACEHOLDER_SCAN` bytes are held in buffer. Plain text streams
-/// flush immediately with zero buffering.
+/// Processes input bytes incrementally, resolving every placeholder
+/// body through the caller-supplied [`RawPlaceholderResolver`].
+/// At most `MAX_PLACEHOLDER_SCAN` bytes are held in buffer. Plain
+/// text streams flush immediately with zero buffering.
 pub struct StreamingExpand {
-    /// Bytes accumulated as key payload inside `{{ ... }}` (no open delimiter prefix).
+    /// Bytes accumulated as key payload inside the delimiters (no open delimiter prefix).
     buffer: Vec<u8>,
-    /// Explicit key=value overrides (take precedence over env).
-    overrides: HashMap<String, String>,
-    /// Environment variable lookup.
-    env: HashMap<String, String>,
-    /// Structured variable lookup (for key-path evaluation).
-    vars: HashMap<String, oxdock_parser::Value>,
-    /// Optional dispatcher for `{{ MODULE::FUNC(args) }}` calls. When set,
-    /// placeholders holding a call expression are evaluated through it.
-    /// Carries dispatch only; formatting stays with the callee.
-    call_resolver: Option<TemplateCallResolver>,
-    /// Raw placeholder hook for the pure-writer seam. When set, the
-    /// scanner bypasses `overrides` / `env` / `vars` / `call_resolver`
-    /// entirely and resolves every placeholder body through this
-    /// callback. Legacy fields stay until PR4-4 deletes them.
-    raw_resolver: Option<RawPlaceholderResolver>,
+    /// Placeholder policy: classification, sourcing, and diagnostics
+    /// live entirely in the caller (single owner `oxdock-core`).
+    raw_resolver: RawPlaceholderResolver,
     /// State: are we currently inside a placeholder?
     in_placeholder: bool,
     /// Trailing opening byte from previous chunk : deferred across chunks.
@@ -85,37 +62,14 @@ pub struct StreamingExpand {
 }
 
 impl StreamingExpand {
-    /// Create with env vars and optional explicit overrides.
-    /// Overrides take precedence over env vars.
-    pub fn new(overrides: &[(String, String)], env: &HashMap<String, String>) -> Self {
-        Self {
-            buffer: Vec::with_capacity(256),
-            overrides: overrides.iter().cloned().collect(),
-            env: env.clone(),
-            vars: HashMap::new(),
-            call_resolver: None,
-            raw_resolver: None,
-            in_placeholder: false,
-            pending_brace: false,
-            pending_close_brace: false,
-            pending_escape: false,
-            pending_escape_brace: false,
-            delimiters: TemplateDelimiters::default(),
-        }
-    }
-
     /// Pure-writer entry point: scan `delimiters` and resolve every
-    /// placeholder body through `resolver`. Takes no `overrides` /
-    /// `env` / `vars` / `TemplateCallResolver` knowledge; all policy
-    /// lives in the caller-supplied callback.
+    /// placeholder body through `resolver`. Takes no sourcing or
+    /// dispatch knowledge; all policy lives in the caller-supplied
+    /// callback.
     pub fn writer(delimiters: TemplateDelimiters, resolver: RawPlaceholderResolver) -> Self {
         Self {
             buffer: Vec::with_capacity(256),
-            overrides: HashMap::new(),
-            env: HashMap::new(),
-            vars: HashMap::new(),
-            call_resolver: None,
-            raw_resolver: Some(resolver),
+            raw_resolver: resolver,
             in_placeholder: false,
             pending_brace: false,
             pending_close_brace: false,
@@ -125,36 +79,10 @@ impl StreamingExpand {
         }
     }
 
-    /// Create with env vars, structured variables, and optional explicit overrides.
-    /// Enables key-path evaluation in template tags (e.g., `{{ pkg.package.name }}`).
-    pub fn with_vars(mut self, vars: &HashMap<String, oxdock_parser::Value>) -> Self {
-        self.vars = vars.clone();
-        self
-    }
-
-    /// Enable `{{ MODULE::FUNC(args) }}` calls, dispatched through `resolver`.
-    /// Args are `$var.path` references, string, int, float, and bool
-    /// literals, or `{key: value}` and `[item]` literals nesting those
-    /// same shapes. Unknown functions and bad arity fail strict at expansion.
-    pub fn with_call_resolver(mut self, resolver: TemplateCallResolver) -> Self {
-        self.call_resolver = Some(resolver);
-        self
-    }
-
-    /// Resolve one placeholder body: raw hook wins when set, else the
-    /// legacy `overrides` / `env` / `vars` / `call_resolver` table
-    /// lookup (slated for PR4-4 deletion).
+    /// Resolve one placeholder body through the caller-supplied
+    /// raw resolver. No sourcing or dispatch lives here.
     fn resolve_key(&self, key: &str) -> DiagnosticResult<String> {
-        if let Some(raw) = self.raw_resolver.as_ref() {
-            return raw(key);
-        }
-        lookup(
-            key,
-            &self.overrides,
-            &self.env,
-            &self.vars,
-            self.call_resolver.as_ref(),
-        )
+        (self.raw_resolver)(key)
     }
 
     /// Process a chunk of input bytes, writing expanded output to `out`.
@@ -171,7 +99,7 @@ impl StreamingExpand {
         if self.pending_close_brace {
             self.pending_close_brace = false;
             if input[0] == self.delimiters.close[1] {
-                // Confirmed close delimiter across boundary : extract key, lookup, emit
+                // Confirmed close delimiter across boundary : extract key, resolve, emit
                 let key = extract_key(&self.buffer);
                 let value = self.resolve_key(&key)?;
                 out.extend_from_slice(value.as_bytes());
@@ -355,7 +283,7 @@ impl StreamingExpand {
         while i < input.len() {
             if input[i] == self.delimiters.close[0] {
                 if i + 1 < input.len() && input[i + 1] == self.delimiters.close[1] {
-                    // Found closing delimiter : extract key, lookup, emit expansion
+                    // Found closing delimiter : extract key, resolve, emit expansion
                     let key = extract_key(&self.buffer);
                     let value = self.resolve_key(&key)?;
                     out.extend_from_slice(value.as_bytes());
@@ -388,142 +316,6 @@ impl StreamingExpand {
 /// Extract and trim key from buffer content (the bytes between delimiters).
 fn extract_key(buffer: &[u8]) -> String {
     String::from_utf8_lossy(buffer).trim().to_string()
-}
-
-/// Lookup a key in overrides and env, stripping namespace prefixes.
-///
-/// Strict resolution contract:
-/// - `{{ KEY }}` (bare) → overrides only
-/// - `{{ env:KEY }}` → overrides then env
-/// - `{{ $var }}` → script vars
-/// - `{{ $var.field }}` → script var key-path
-/// - `{{ MODULE::FUNC(args) }}` → placeholder call via `calls`
-///
-/// All missing or invalid references return an error.
-fn lookup(
-    raw_key: &str,
-    overrides: &HashMap<String, String>,
-    env: &HashMap<String, String>,
-    vars: &HashMap<String, oxdock_parser::Value>,
-    calls: Option<&TemplateCallResolver>,
-) -> DiagnosticResult<String> {
-    use oxdock_parser::template::{PlaceholderKey, classify_placeholder_key, split_var_path};
-    let key = raw_key.trim();
-
-    // 1. Explicit overrides (command-level CLI flags: KEY=val)
-    if let Some(val) = overrides.get(key) {
-        return Ok(val.clone());
-    }
-
-    // Shapes below come from the single template owner: this keeps
-    // its own order (overrides first), sources, and errors.
-    match classify_placeholder_key(key) {
-        // 2. Environment variables: must be prefixed with "env:"
-        PlaceholderKey::Env(env_key) => {
-            // Trim once up front like the static gate and the
-            // script-engine expansion, so `{{ env: FOO }}` looks up
-            // `FOO` (never the padded spelling) on every layer.
-            let env_key = env_key.trim();
-            // Empty names bail explicitly (same message as the miss
-            // below) instead of relying on the lookup miss alone.
-            if env_key.is_empty() {
-                return Err(expand_diag::undefined_env_var("", false));
-            }
-            if let Some(val) = overrides.get(env_key).or_else(|| env.get(env_key)) {
-                return Ok(val.clone());
-            }
-            let suggest_script_var = vars.contains_key(env_key);
-            return Err(expand_diag::undefined_env_var(env_key, suggest_script_var));
-        }
-
-        // 3. Script variables: must be prefixed with "$". Path split
-        // through the single template owner; dotted paths traverse
-        // strictly, plain names read directly.
-        PlaceholderKey::Dollar(rest) => {
-            let parts = split_var_path(rest);
-            if parts.len() == 1 {
-                if let Some(val) = vars.get(&parts[0]) {
-                    return format_value_for_string(val);
-                }
-                let suggest = if env.contains_key(rest) {
-                    Some(expand_diag::ScriptSuggest::Env)
-                } else if overrides.contains_key(rest) {
-                    Some(expand_diag::ScriptSuggest::StepOverride)
-                } else {
-                    None
-                };
-                return Err(expand_diag::undefined_script_var(rest, suggest));
-            }
-            return resolve_key_path_strict(&parts, vars);
-        }
-
-        // 4. Placeholder calls: `MODULE::FUNC(args)` dispatches through
-        // the registered resolver. Without one, the shape falls through
-        // to the invalid placeholder error below. Bare heads are not
-        // resolvable here: they fail as invalid placeholders, never as
-        // missing keys.
-        PlaceholderKey::Call(call) => {
-            let Some(module) = call.module else {
-                // Bare `FUNC(...)` has no registry entry in override
-                // expansion: explicit invalid-format error, never silent
-                // fallthrough.
-                return Err(expand_diag::invalid_placeholder_format(key));
-            };
-            let (name, args_raw) = (call.name, call.args_raw);
-            let Some(resolver) = calls else {
-                return Err(expand_diag::call_without_registry(module, name));
-            };
-            let args_src = oxdock_parser::template::split_placeholder_args(args_raw);
-            let mut args = Vec::with_capacity(args_src.len());
-            for src in args_src {
-                args.push(resolve_call_arg(&src, vars)?);
-            }
-            let result = resolver(module, name, args)?;
-            return format_value_for_string(&result);
-        }
-
-        // 5. Unprefixed key: could be a missing step override or invalid
-        // syntax. `script_env:` has no meaning in this context: it reads
-        // as invalid exactly like any other non-shape. Qualified CONST
-        // shapes never resolve here (no CONST store) and fall through
-        // to the invalid-format error below. Bare idents (`Var` and
-        // `Bare`) name missing overrides, exactly as before.
-        // `$ALIAS::NAME` is invalid here like everywhere: the split
-        // lives in the template owner.
-        PlaceholderKey::DollarQualified { .. } => {
-            return Err(expand_diag::invalid_placeholder_format(key));
-        }
-        PlaceholderKey::ConstRef { .. } | PlaceholderKey::KeyPath { .. } => {}
-        PlaceholderKey::Invalid(_) => {
-            return Err(expand_diag::invalid_placeholder_format(key));
-        }
-        PlaceholderKey::Var(name) | PlaceholderKey::Bare(name) => {
-            if !name.is_empty()
-                && name
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-            {
-                let suggest = if vars.contains_key(name) {
-                    Some(expand_diag::OverrideSuggest::ScriptVar)
-                } else if env.contains_key(name) {
-                    Some(expand_diag::OverrideSuggest::EnvVar)
-                } else {
-                    None
-                };
-                return Err(expand_diag::missing_step_override(name, suggest));
-            }
-        }
-        PlaceholderKey::ScriptEnv(name) => {
-            // Empty names bail explicitly; non-empty `script_env:`
-            // has no meaning here and falls through to the invalid
-            // placeholder error below, as before.
-            if name.trim().is_empty() {
-                return Err(expand_diag::undefined_env_var("", false));
-            }
-        }
-        PlaceholderKey::Empty => {}
-    }
-    Err(expand_diag::invalid_placeholder_format(key))
 }
 
 /// Maximum nesting for map and list literals in placeholder call
@@ -683,40 +475,6 @@ fn resolve_value_path(
         })
 }
 
-/// Resolve nested key-paths against the vars map, formatting the
-/// reached value as inline text. The walk runs through the shared
-/// [`oxdock_parser::Value::traverse_key_path`] owner; only the root
-/// lookup and the final formatting stay here.
-///
-/// Fails explicitly on missing object keys, out-of-bounds array indices,
-/// or type mismatches (e.g. trying to access a property on a primitive).
-fn resolve_key_path_strict(
-    parts: &[String],
-    vars: &HashMap<String, oxdock_parser::Value>,
-) -> DiagnosticResult<String> {
-    use oxdock_parser::value::TraverseError;
-    let root_key = parts[0].as_str();
-    let root = vars
-        .get(root_key)
-        .ok_or_else(|| expand_diag::undefined_script_var(root_key, None))?;
-    let reached =
-        oxdock_parser::Value::traverse_key_path(root, &parts[1..]).map_err(|err| match err {
-            TraverseError::MissingKey { key } => {
-                expand_diag::key_path_missing_property(root_key, &key)
-            }
-            TraverseError::BadIndex { segment } => {
-                expand_diag::key_path_bad_index(root_key, &segment)
-            }
-            TraverseError::IndexOutOfBounds { index, len } => {
-                expand_diag::key_path_index_out_of_bounds(root_key, index, len)
-            }
-            TraverseError::OnPrimitive { segment } => {
-                expand_diag::key_path_on_primitive(root_key, &segment)
-            }
-        })?;
-    format_value_for_string(reached)
-}
-
 /// Format a Value as a string for inline interpolation.
 /// Render a script value as inline text: the single renderer behind
 /// placeholder expansion everywhere (streaming file templates and
@@ -779,24 +537,83 @@ pub fn format_value_for_string(val: &oxdock_parser::Value) -> DiagnosticResult<S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxdock_diagnostics::Diagnostic;
     use std::collections::HashMap;
 
+    /// Exact-match stub writer: returns the mapped value for known
+    /// placeholder bodies, failing closed otherwise. No prefix or
+    /// sourcing policy lives here; policy belongs to `oxdock-core`.
+    fn stub_writer(pairs: &[(&str, &str)]) -> StreamingExpand {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let raw: RawPlaceholderResolver = Arc::new(move |key| {
+            map.get(key)
+                .cloned()
+                .ok_or_else(|| expand_diag::missing_step_override(key, None))
+        });
+        StreamingExpand::writer(TemplateDelimiters::default(), raw)
+    }
+
     #[test]
-    fn basic_expansion() {
-        let mut env = HashMap::new();
-        env.insert("NAME".into(), "World".into());
-        let expander = StreamingExpand::new(&[], &env);
+    fn no_placeholders() {
+        let expander = stub_writer(&[]);
+        let result = expander.expand_string("plain text").unwrap();
+        assert_eq!(result, "plain text");
+    }
+
+    #[test]
+    fn empty_input() {
+        let expander = stub_writer(&[]);
+        let result = expander.expand_string("").unwrap();
+        assert_eq!(result, "");
+    }
+
+    #[test]
+    fn unclosed_placeholder() {
+        let expander = stub_writer(&[]);
+        let result = expander.expand_string("{{ env:KEY").unwrap();
+        assert_eq!(result, "{{ env:KEY");
+    }
+
+    #[test]
+    fn unclosed_with_prefix() {
+        let expander = stub_writer(&[]);
+        let result = expander.expand_string("Hello {{ env:KEY").unwrap();
+        assert_eq!(result, "Hello {{ env:KEY");
+    }
+
+    #[test]
+    fn buffer_limit_exceeded() {
+        let expander = stub_writer(&[]);
+        let mut input = b"{{ ".to_vec();
+        input.extend(std::iter::repeat_n(b'x', 2000));
+        let result = expander
+            .expand_string(&String::from_utf8_lossy(&input))
+            .unwrap();
+        assert!(result.starts_with("{{ "));
+        assert!(result.len() > 1024);
+    }
+
+    #[test]
+    fn escaped_opener_emits_literal() {
+        let expander = stub_writer(&[("env:PROJECT", "OxDock")]);
+        let result = expander
+            .expand_string("Built with \\{{ env:PROJECT }}")
+            .unwrap();
+        assert_eq!(result, "Built with {{ env:PROJECT }}");
+    }
+
+    #[test]
+    fn resolved_value_passes_through() {
+        let expander = stub_writer(&[("env:NAME", "World")]);
         let result = expander.expand_string("Hello {{ env:NAME }}").unwrap();
         assert_eq!(result, "Hello World");
     }
 
     #[test]
-    fn multiple_vars() {
-        let mut env = HashMap::new();
-        env.insert("A".into(), "X".into());
-        env.insert("B".into(), "Y".into());
-        let expander = StreamingExpand::new(&[], &env);
+    fn multiple_placeholders_resolve() {
+        let expander = stub_writer(&[("env:A", "X"), ("env:B", "Y")]);
         let result = expander
             .expand_string("{{ env:A }} and {{ env:B }}")
             .unwrap();
@@ -804,229 +621,35 @@ mod tests {
     }
 
     #[test]
-    fn missing_var() {
-        let env = HashMap::new();
-        let expander = StreamingExpand::new(&[], &env);
+    fn unknown_key_propagates_resolver_error() {
+        let expander = stub_writer(&[]);
         let result = expander.expand_string("{{ env:MISSING }}");
         assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("undefined environment variable"),
-            "error should mention undefined environment variable"
+        assert_eq!(
+            result.unwrap_err().key(),
+            "proc.expand.missing_step_override"
         );
     }
 
     #[test]
-    fn spaced_env_name_resolves_trimmed() {
-        // `{{ env: FOO }}` looks up `FOO` on every layer: the lookup
-        // trims up front like the static gate and the script engine,
-        // instead of missing on the padded spelling.
-        let mut env = HashMap::new();
-        env.insert("FOO".into(), "bar".into());
-        let expander = StreamingExpand::new(&[], &env);
-        assert_eq!(expander.expand_string("{{ env: FOO }}").unwrap(), "bar");
-    }
-
-    #[test]
-    fn empty_env_names_bail() {
-        // Empty `env:` / `script_env:` names never interpolate empty:
-        // every layer rejects them, matching the static gate and the
-        // script-engine expansion.
-        let env = HashMap::new();
-        for text in ["{{ env: }}", "{{ script_env: }}", "{{ script_env:   }}"] {
-            let expander = StreamingExpand::new(&[], &env);
-            let result = expander.expand_string(text);
-            assert!(result.is_err(), "{text:?} must fail");
-        }
-    }
-
-    #[test]
-    fn no_placeholders() {
-        let env = HashMap::new();
-        let expander = StreamingExpand::new(&[], &env);
-        let result = expander.expand_string("plain text").unwrap();
-        assert_eq!(result, "plain text");
-    }
-
-    #[test]
-    fn empty_input() {
-        let env = HashMap::new();
-        let expander = StreamingExpand::new(&[], &env);
-        let result = expander.expand_string("").unwrap();
-        assert_eq!(result, "");
-    }
-
-    #[test]
-    fn override_precedence() {
-        let mut env = HashMap::new();
-        env.insert("KEY".into(), "envval".into());
-        let overrides = vec![("KEY".into(), "override".into())];
-        let expander = StreamingExpand::new(&overrides, &env);
-        let result = expander.expand_string("{{ env:KEY }}").unwrap();
-        assert_eq!(result, "override");
-    }
-
-    #[test]
-    fn override_with_namespace() {
-        let mut env = HashMap::new();
-        env.insert("CRATE".into(), "envval".into());
-        let overrides = vec![("CRATE".into(), "override".into())];
-        let expander = StreamingExpand::new(&overrides, &env);
-        let result = expander.expand_string("{{ env:CRATE }}").unwrap();
-        assert_eq!(result, "override");
-    }
-
-    #[test]
-    fn override_raw_key_match() {
-        let mut env = HashMap::new();
-        env.insert("CRATE".into(), "envval".into());
-        let overrides = vec![("env:CRATE".into(), "override".into())];
-        let expander = StreamingExpand::new(&overrides, &env);
-        let result = expander.expand_string("{{ env:CRATE }}").unwrap();
-        assert_eq!(result, "override");
-    }
-
-    #[test]
-    fn unclosed_placeholder() {
-        let env = HashMap::new();
-        let expander = StreamingExpand::new(&[], &env);
-        let result = expander.expand_string("{{ env:KEY").unwrap();
-        assert_eq!(result, "{{ env:KEY");
-    }
-
-    #[test]
-    fn unclosed_with_prefix() {
-        let env = HashMap::new();
-        let expander = StreamingExpand::new(&[], &env);
-        let result = expander.expand_string("Hello {{ env:KEY").unwrap();
-        assert_eq!(result, "Hello {{ env:KEY");
-    }
-
-    #[test]
-    fn buffer_limit_exceeded() {
-        let env = HashMap::new();
-        let expander = StreamingExpand::new(&[], &env);
-        // Create input with `{{` followed by >1024 bytes without `}}`
-        let mut input = b"{{ ".to_vec();
-        input.extend(std::iter::repeat_n(b'x', 2000));
-        let result = expander
-            .expand_string(&String::from_utf8_lossy(&input))
-            .unwrap();
-        // Should flush as literal with `{{` prefix
-        assert!(result.starts_with("{{ "));
-        assert!(result.len() > 1024);
-    }
-
-    #[test]
-    fn escaped_opener_emits_literal() {
-        let mut env = HashMap::new();
-        env.insert("PROJECT".into(), "OxDock".into());
-        let expander = StreamingExpand::new(&[], &env);
-        let result = expander
-            .expand_string("Built with \\{{ env:PROJECT }}")
-            .unwrap();
-        assert_eq!(result, "Built with {{ env:PROJECT }}");
-    }
-
-    /// Stub resolver echoing `upper` over one string arg, for call tests.
-    fn shout_resolver() -> TemplateCallResolver {
-        Arc::new(|module, func, args| {
-            if module == "T" && func == "SHOUT" && args.len() == 1 {
-                let s = args[0].as_str().ok_or_else(|| {
-                    Diagnostic::new(
-                        "test.expand.shout_type",
-                        "SHOUT expects a string".to_string(),
-                        Diagnostic::make_fields(&[]),
-                    )
-                })?;
-                return Ok(oxdock_parser::Value::string(s.to_uppercase()));
-            }
-            Err(Diagnostic::new(
-                "test.expand.unknown_function",
-                format!("unknown placeholder function '{module}::{func}'"),
-                Diagnostic::make_fields(&[]),
-            ))
-        })
-    }
-
-    #[test]
-    fn placeholder_call_with_var_arg() {
-        let env = HashMap::new();
-        let mut vars = HashMap::new();
-        vars.insert(
-            "who".to_string(),
-            oxdock_parser::Value::string("bob".to_string()),
-        );
-        let expander = StreamingExpand::new(&[], &env)
-            .with_vars(&vars)
-            .with_call_resolver(shout_resolver());
-        let result = expander.expand_string("hi {{ T::SHOUT($who) }}!").unwrap();
-        assert_eq!(result, "hi BOB!");
-    }
-
-    #[test]
-    fn placeholder_call_with_literal_args() {
-        let env = HashMap::new();
-        let expander = StreamingExpand::new(&[], &env).with_call_resolver(shout_resolver());
-        let result = expander
-            .expand_string("{{ T::SHOUT(\"bob\") }} {{ T::SHOUT( \"ann\" ) }}")
-            .unwrap();
-        assert_eq!(result, "BOB ANN");
-    }
-
-    #[test]
-    fn placeholder_call_output_stays_literal() {
-        // Call output containing `{{ }}` is terminal text, never re-expanded.
-        let env = HashMap::new();
-        let mut vars = HashMap::new();
-        vars.insert(
-            "any".to_string(),
-            oxdock_parser::Value::string("v".to_string()),
-        );
-        let resolver: TemplateCallResolver = Arc::new(|_, _, _| {
-            Ok(oxdock_parser::Value::string(
-                "x {{ env:NOPE }} y".to_string(),
-            ))
-        });
-        let expander = StreamingExpand::new(&[], &env)
-            .with_vars(&vars)
-            .with_call_resolver(resolver);
-        let result = expander.expand_string("{{ T::SHOUT($any) }}").unwrap();
-        assert_eq!(result, "x {{ env:NOPE }} y");
-    }
-
-    #[test]
-    fn placeholder_call_unknown_function_fails() {
-        let env = HashMap::new();
-        let expander = StreamingExpand::new(&[], &env).with_call_resolver(shout_resolver());
-        let result = expander.expand_string("{{ T::NOPE($x) }}");
+    fn resolver_error_inside_chunk_propagates() {
+        let raw: RawPlaceholderResolver =
+            Arc::new(|_| Err(expand_diag::undefined_env_var("NOPE", false)));
+        let expander = StreamingExpand::writer(TemplateDelimiters::default(), raw);
+        let result = expander.expand_string("a {{ x }} b");
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn placeholder_call_without_resolver_fails() {
-        let env = HashMap::new();
-        let expander = StreamingExpand::new(&[], &env);
-        let result = expander.expand_string("{{ T::SHOUT($x) }}");
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().key(), "proc.expand.undefined_env_var");
     }
 
     #[test]
     fn escaped_opener_across_chunks() {
-        let mut env = HashMap::new();
-        env.insert("PROJECT".into(), "OxDock".into());
-        let mut expander = StreamingExpand::new(&[], &env);
+        let mut expander = stub_writer(&[("env:PROJECT", "OxDock")]);
         let mut out = Vec::new();
-
-        // Split `\` / `{{ env:PROJECT }}` across chunks
         expander.process_bytes(b"Built with \\", &mut out).unwrap();
         expander
             .process_bytes(b"{{ env:PROJECT }}", &mut out)
             .unwrap();
         expander.flush(&mut out).unwrap();
-
         assert_eq!(
             String::from_utf8_lossy(&out),
             "Built with {{ env:PROJECT }}"
@@ -1035,402 +658,140 @@ mod tests {
 
     #[test]
     fn double_backslash_then_placeholder_expands() {
-        let mut env = HashMap::new();
-        env.insert("PROJECT".into(), "OxDock".into());
-        let expander = StreamingExpand::new(&[], &env);
+        let expander = stub_writer(&[("env:PROJECT", "OxDock")]);
         let result = expander.expand_string("\\\\{{ env:PROJECT }}").unwrap();
         assert_eq!(result, "\\OxDock");
     }
 
     #[test]
     fn trailing_backslash_flushes_literal() {
-        let env = HashMap::new();
-        let expander = StreamingExpand::new(&[], &env);
+        let expander = stub_writer(&[]);
         let result = expander.expand_string("end\\").unwrap();
         assert_eq!(result, "end\\");
     }
 
     #[test]
     fn backslash_before_other_text_is_literal() {
-        let env = HashMap::new();
-        let expander = StreamingExpand::new(&[], &env);
+        let expander = stub_writer(&[]);
         let result = expander.expand_string("a\\b \\{ once }").unwrap();
         assert_eq!(result, "a\\b \\{ once }");
     }
 
     #[test]
     fn escaped_pair_split_across_chunks() {
-        let mut env = HashMap::new();
-        env.insert("PROJECT".into(), "OxDock".into());
-        let mut expander = StreamingExpand::new(&[], &env);
+        let mut expander = stub_writer(&[("env:PROJECT", "OxDock")]);
         let mut out = Vec::new();
-
-        // Split `\\` / `{{ env:PROJECT }}` across chunks: the pair
-        // completes to one backslash, then the placeholder expands
         expander.process_bytes(b"\\", &mut out).unwrap();
         expander
             .process_bytes(b"\\{{ env:PROJECT }}", &mut out)
             .unwrap();
         expander.flush(&mut out).unwrap();
-
         assert_eq!(String::from_utf8_lossy(&out), "\\OxDock");
     }
 
     #[test]
     fn partial_across_chunks() {
-        let mut env = HashMap::new();
-        env.insert("NAME".into(), "World".into());
-        let mut expander = StreamingExpand::new(&[], &env);
+        let mut expander = stub_writer(&[("env:NAME", "World")]);
         let mut out = Vec::new();
-
-        // Split `{{ env:NA` / `ME }}` across chunks
         expander.process_bytes(b"{{ env:NA", &mut out).unwrap();
         expander.process_bytes(b"ME }}", &mut out).unwrap();
         expander.flush(&mut out).unwrap();
-
         assert_eq!(String::from_utf8_lossy(&out), "World");
     }
 
     #[test]
     fn trailing_brace_across_chunks() {
-        let mut env = HashMap::new();
-        env.insert("NAME".into(), "World".into());
-        let mut expander = StreamingExpand::new(&[], &env);
+        let mut expander = stub_writer(&[("env:NAME", "World")]);
         let mut out = Vec::new();
-
-        // Split `...{` / `{env:NAME}}` across chunks
         expander.process_bytes(b"...", &mut out).unwrap();
         expander.process_bytes(b"{", &mut out).unwrap();
         expander.process_bytes(b"{env:NAME}}", &mut out).unwrap();
         expander.flush(&mut out).unwrap();
-
         assert_eq!(String::from_utf8_lossy(&out), "...World");
     }
 
     #[test]
     fn trailing_brace_at_eof() {
-        let env = HashMap::new();
-        let mut expander = StreamingExpand::new(&[], &env);
+        let mut expander = stub_writer(&[]);
         let mut out = Vec::new();
-
         expander.process_bytes(b"hello{", &mut out).unwrap();
         expander.flush(&mut out).unwrap();
-
         assert_eq!(String::from_utf8_lossy(&out), "hello{");
     }
 
     #[test]
     fn immediate_flush_guarantee() {
-        let env = HashMap::new();
-        let mut expander = StreamingExpand::new(&[], &env);
+        let mut expander = stub_writer(&[]);
         let mut out = Vec::new();
-
-        // 1MB of plain text with no placeholders
         let input = std::iter::repeat_n(b'x', 1024 * 1024).collect::<Vec<_>>();
         expander.process_bytes(&input, &mut out).unwrap();
         expander.flush(&mut out).unwrap();
-
         assert_eq!(out.len(), 1024 * 1024);
     }
 
     #[test]
-    fn nested_braces() {
-        let mut env = HashMap::new();
-        env.insert("KEY{1}".into(), "val".into());
-        let expander = StreamingExpand::new(&[], &env);
-        let result = expander.expand_string("{{ env:KEY{1} }}").unwrap();
-        assert_eq!(result, "val");
-    }
-
-    #[test]
     fn split_close_delimiter_across_chunks() {
-        let mut env = HashMap::new();
-        env.insert("NAME".into(), "World".into());
-        let mut expander = StreamingExpand::new(&[], &env);
+        let mut expander = stub_writer(&[("env:NAME", "World")]);
         let mut out = Vec::new();
-
-        // Split `}}` across chunks: `{{ env:NAME` / `}}`
         expander.process_bytes(b"{{ env:NAME", &mut out).unwrap();
         expander.process_bytes(b"}}", &mut out).unwrap();
         expander.flush(&mut out).unwrap();
-
         assert_eq!(String::from_utf8_lossy(&out), "World");
     }
 
     #[test]
     fn split_close_delimiter_with_trailing_content() {
-        let mut env = HashMap::new();
-        env.insert("NAME".into(), "World".into());
-        let mut expander = StreamingExpand::new(&[], &env);
+        let mut expander = stub_writer(&[("env:NAME", "World")]);
         let mut out = Vec::new();
-
-        // Split `}}` across chunks with content after
         expander.process_bytes(b"{{ env:NAME", &mut out).unwrap();
         expander.process_bytes(b"}} rest", &mut out).unwrap();
         expander.flush(&mut out).unwrap();
-
         assert_eq!(String::from_utf8_lossy(&out), "World rest");
     }
 
     #[test]
     fn empty_input_preserves_pending_state() {
-        let mut env = HashMap::new();
-        env.insert("NAME".into(), "World".into());
-        let mut expander = StreamingExpand::new(&[], &env);
+        let mut expander = stub_writer(&[("env:NAME", "World")]);
         let mut out = Vec::new();
-
-        // End chunk with closing byte, then empty input, then confirm
         expander.process_bytes(b"{{ env:NAME", &mut out).unwrap();
-        expander.process_bytes(b"", &mut out).unwrap(); // empty: should preserve state
+        expander.process_bytes(b"", &mut out).unwrap();
         expander.process_bytes(b"}}", &mut out).unwrap();
         expander.flush(&mut out).unwrap();
-
         assert_eq!(String::from_utf8_lossy(&out), "World");
-    }
-
-    #[test]
-    fn missing_env_var_errors() {
-        let env = HashMap::new();
-        let expander = StreamingExpand::new(&[], &env);
-        let result = expander.expand_string("{{ env:UNDEFINED_VAR }}");
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("undefined environment variable"), "got: {msg}");
-        assert!(msg.contains("UNDEFINED_VAR"), "got: {msg}");
-    }
-
-    #[test]
-    fn missing_script_var_errors() {
-        let env = HashMap::new();
-        let expander = StreamingExpand::new(&[], &env);
-        let result = expander.expand_string("{{ $undefined_var }}");
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("undefined script variable"), "got: {msg}");
-        assert!(msg.contains("$undefined_var"), "got: {msg}");
-    }
-
-    #[test]
-    fn missing_key_in_map_errors() {
-        let mut vars = HashMap::new();
-        vars.insert(
-            "cfg".into(),
-            oxdock_parser::Value::map(std::collections::BTreeMap::from([(
-                "server".into(),
-                oxdock_parser::Value::map(std::collections::BTreeMap::from([(
-                    "port".into(),
-                    oxdock_parser::Value::int(8080),
-                )])),
-            )])),
-        );
-        let expander = StreamingExpand::new(&[], &HashMap::new()).with_vars(&vars);
-        let result = expander.expand_string("{{ $cfg.missing_key }}");
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("property 'missing_key' not found"),
-            "got: {msg}"
-        );
-    }
-
-    #[test]
-    fn out_of_bounds_array_index_errors() {
-        let mut vars = HashMap::new();
-        vars.insert(
-            "arr".into(),
-            oxdock_parser::Value::list(vec![oxdock_parser::Value::string("a".into())]),
-        );
-        let expander = StreamingExpand::new(&[], &HashMap::new()).with_vars(&vars);
-        let result = expander.expand_string("{{ $arr.5 }}");
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("index 5 out of bounds"), "got: {msg}");
-    }
-
-    #[test]
-    fn type_mismatch_navigation_errors() {
-        let mut vars = HashMap::new();
-        vars.insert("name".into(), oxdock_parser::Value::string("alice".into()));
-        let expander = StreamingExpand::new(&[], &HashMap::new()).with_vars(&vars);
-        let result = expander.expand_string("{{ $name.sub_field }}");
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("cannot access property 'sub_field' on primitive"),
-            "got: {msg}"
-        );
-    }
-
-    #[test]
-    fn unprefixed_identifier_errors() {
-        let env = HashMap::new();
-        let expander = StreamingExpand::new(&[], &env);
-        let result = expander.expand_string("{{ bare_word }}");
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("missing required step override"), "got: {msg}");
-    }
-
-    // ── Strict namespace isolation tests ─────────────────────────────────────
-
-    #[test]
-    fn script_var_does_not_fall_back_to_env() {
-        let mut env = HashMap::new();
-        env.insert("WHO".into(), "from-env".into());
-        let expander = StreamingExpand::new(&[], &env);
-        // $WHO queries vars, NOT env : should error even though env has WHO
-        let result = expander.expand_string("{{ $WHO }}");
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("undefined script variable"), "got: {msg}");
-        assert!(
-            msg.contains("did you mean 'env:WHO'"),
-            "hint should suggest env: prefix, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn env_var_does_not_fall_back_to_vars() {
-        let mut vars = HashMap::new();
-        vars.insert(
-            "HOST".into(),
-            oxdock_parser::Value::string("from-var".into()),
-        );
-        let expander = StreamingExpand::new(&[], &HashMap::new()).with_vars(&vars);
-        // env:HOST queries env, NOT vars : should error even though vars has HOST
-        let result = expander.expand_string("{{ env:HOST }}");
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("undefined environment variable"), "got: {msg}");
-        assert!(
-            msg.contains("did you mean '$HOST'"),
-            "hint should suggest $ prefix, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn step_override_does_not_fall_back_to_vars() {
-        let mut vars = HashMap::new();
-        vars.insert("PORT".into(), oxdock_parser::Value::int(8080));
-        let expander = StreamingExpand::new(&[], &HashMap::new()).with_vars(&vars);
-        // PORT (bare) queries overrides, NOT vars : should error
-        let result = expander.expand_string("{{ PORT }}");
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("missing required step override"), "got: {msg}");
-        assert!(
-            msg.contains("did you mean '$PORT'"),
-            "hint should suggest $ prefix, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn env_prefix_isolated_from_script_vars() {
-        let mut vars = HashMap::new();
-        vars.insert("MODE".into(), oxdock_parser::Value::string("dev".into()));
-        let expander = StreamingExpand::new(&[], &HashMap::new()).with_vars(&vars);
-        // env:MODE looks in env, not vars : should error
-        let result = expander.expand_string("{{ env:MODE }}");
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("undefined environment variable"), "got: {msg}");
-        assert!(
-            msg.contains("did you mean '$MODE'"),
-            "hint should suggest $ prefix, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn dollar_prefix_isolated_from_env() {
-        let mut env = HashMap::new();
-        env.insert("PORT".into(), "3000".into());
-        let expander = StreamingExpand::new(&[], &env);
-        // $PORT looks in vars, not env : should error
-        let result = expander.expand_string("{{ $PORT }}");
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("undefined script variable"), "got: {msg}");
-        assert!(
-            msg.contains("did you mean 'env:PORT'"),
-            "hint should suggest env: prefix, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn empty_placeholder_errors() {
-        let expander = StreamingExpand::new(&[], &HashMap::new());
-        let result = expander.expand_string("{{ }}");
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("invalid placeholder format"), "got: {msg}");
-    }
-
-    #[test]
-    fn malformed_symbol_placeholder_errors() {
-        let expander = StreamingExpand::new(&[], &HashMap::new());
-        let result = expander.expand_string("{{ @invalid! }}");
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("invalid placeholder format"), "got: {msg}");
-    }
-
-    #[test]
-    fn bare_call_head_fails_as_invalid_placeholder() {
-        // Directive 3: bare `FUNC(...)` has no registry entry in
-        // override expansion. The `Call` arm handles `module == None`
-        // explicitly instead of silently falling through.
-        let expander = StreamingExpand::new(&[], &HashMap::new());
-        let result = expander.expand_string("{{ FOO() }}");
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("invalid placeholder format"), "got: {msg}");
     }
 
     /// Feed input in fixed-size chunks, then flush: exercises every
     /// chunk-boundary alignment for the given split size.
-    fn render_split(
-        input: &[u8],
-        size: usize,
-        env: &HashMap<String, String>,
-    ) -> Result<String, anyhow::Error> {
-        let mut expander = StreamingExpand::new(&[], env);
+    fn render_split(input: &[u8], size: usize, pairs: &[(&str, &str)]) -> String {
+        let mut expander = stub_writer(pairs);
         let mut out = Vec::new();
         for chunk in input.chunks(size) {
-            expander.process_bytes(chunk, &mut out)?;
+            expander.process_bytes(chunk, &mut out).unwrap();
         }
-        expander.flush(&mut out)?;
-        Ok(String::from_utf8_lossy(&out).into_owned())
+        expander.flush(&mut out).unwrap();
+        String::from_utf8_lossy(&out).into_owned()
     }
 
     #[test]
     fn escaped_opener_one_byte_chunks_stays_literal() {
-        let mut env = HashMap::new();
-        env.insert("NAME".into(), "World".into());
-        // Every byte arrives alone: `\` | `{` | `{` | ... must still
-        // resolve to a literal opener, never an expansion.
-        let out = render_split(b"\\{{ env:NAME }}", 1, &env).unwrap();
+        let out = render_split(b"\\{{ env:NAME }}", 1, &[("env:NAME", "World")]);
         assert_eq!(out, "{{ env:NAME }}");
     }
 
     #[test]
     fn escaped_opener_two_byte_chunks_stays_literal() {
-        let mut env = HashMap::new();
-        env.insert("NAME".into(), "World".into());
-        // Two-byte splits land `\{` and lone `{` at chunk ends.
-        let out = render_split(b"a\\{{ env:NAME }}b", 2, &env).unwrap();
+        let out = render_split(b"a\\{{ env:NAME }}b", 2, &[("env:NAME", "World")]);
         assert_eq!(out, "a{{ env:NAME }}b");
     }
 
     #[test]
     fn escaped_opener_split_variants_stay_literal() {
-        let mut env = HashMap::new();
-        env.insert("NAME".into(), "World".into());
         for chunks in [
             vec![b"\\".as_slice(), b"{", b"{ env:NAME }}"],
             vec![b"\\{".as_slice(), b"{ env:NAME }}"],
             vec![b"\\{{ env:NAME ".as_slice(), b"}}"],
         ] {
-            let mut expander = StreamingExpand::new(&[], &env);
+            let mut expander = stub_writer(&[("env:NAME", "World")]);
             let mut out = Vec::new();
             for chunk in chunks {
                 expander.process_bytes(chunk, &mut out).unwrap();
@@ -1446,278 +807,51 @@ mod tests {
 
     #[test]
     fn plain_opener_split_chunks_still_expands() {
-        let mut env = HashMap::new();
-        env.insert("NAME".into(), "World".into());
-        // The fix must not swallow genuine openers fragmented the
-        // same way: `{` | `{` opens, then the key resolves.
-        let out = render_split(b"{{ env:NAME }}", 1, &env).unwrap();
+        let out = render_split(b"{{ env:NAME }}", 1, &[("env:NAME", "World")]);
         assert_eq!(out, "World");
     }
 
     #[test]
     fn double_backslash_split_chunks_still_expands() {
-        let mut env = HashMap::new();
-        env.insert("NAME".into(), "World".into());
-        // `\\` completes to one backslash; the opener after it expands.
-        let out = render_split(b"\\\\{{ env:NAME }}", 1, &env).unwrap();
+        let out = render_split(b"\\\\{{ env:NAME }}", 1, &[("env:NAME", "World")]);
         assert_eq!(out, "\\World");
     }
 
     #[test]
     fn trailing_escape_brace_flushes_literal() {
-        let env = HashMap::new();
-        let expander = StreamingExpand::new(&[], &env);
+        let expander = stub_writer(&[]);
         let result = expander.expand_string("end\\{").unwrap();
         assert_eq!(result, "end\\{");
     }
 
-    // ── Single-pass substitution tests ────────────────────────────────────
-    // Substituted values are emitted verbatim and never re-scanned for
-    // `{{ ... }}`. These pin the top-level-only behavior: a value that
-    // itself contains a placeholder stays literal instead of expanding.
-
     #[test]
-    fn substituted_override_value_is_not_rescanned() {
-        let mut env = HashMap::new();
-        env.insert("OTHER".into(), "world".into());
-        let overrides = vec![("NAME".into(), "{{ env:OTHER }}".into())];
-        let expander = StreamingExpand::new(&overrides, &env);
+    fn substituted_value_is_not_rescanned() {
+        // Substituted values are terminal text, never re-expanded:
+        // the writer resolves one level only.
+        let raw: RawPlaceholderResolver = Arc::new(|_| Ok("{{ env:OTHER }}".to_string()));
+        let expander = StreamingExpand::writer(TemplateDelimiters::default(), raw);
         let result = expander.expand_string("Hello {{ NAME }}").unwrap();
         assert_eq!(result, "Hello {{ env:OTHER }}");
     }
 
     #[test]
-    fn substituted_env_value_is_not_rescanned() {
-        let mut env = HashMap::new();
-        env.insert("NAME".into(), "{{ env:OTHER }}".into());
-        env.insert("OTHER".into(), "world".into());
-        let expander = StreamingExpand::new(&[], &env);
-        let result = expander.expand_string("Hello {{ env:NAME }}").unwrap();
-        assert_eq!(result, "Hello {{ env:OTHER }}");
+    fn call_output_stays_literal() {
+        // A resolver returning `{{ }}` text stays literal, mirroring
+        // the old call-output pin without call policy in this crate.
+        let raw: RawPlaceholderResolver = Arc::new(|_| Ok("x {{ env:NOPE }} y".to_string()));
+        let expander = StreamingExpand::writer(TemplateDelimiters::default(), raw);
+        let result = expander.expand_string("{{ T::SHOUT($any) }}").unwrap();
+        assert_eq!(result, "x {{ env:NOPE }} y");
     }
 
     #[test]
-    fn substituted_script_var_value_is_not_rescanned() {
-        let mut vars = HashMap::new();
-        vars.insert(
-            "inner".into(),
-            oxdock_parser::Value::string("{{ env:OTHER }}".into()),
-        );
-        let mut env = HashMap::new();
-        env.insert("OTHER".into(), "world".into());
-        let expander = StreamingExpand::new(&[], &env).with_vars(&vars);
-        let result = expander.expand_string("Hello {{ $inner }}").unwrap();
-        assert_eq!(result, "Hello {{ env:OTHER }}");
-    }
-
-    /// Echo resolver returning the debug shape of each argument, so
-    /// literal parsing asserts on values instead of formatting.
-    fn shape_resolver() -> TemplateCallResolver {
-        Arc::new(|module, func, args| {
-            if module == "T" && func == "SHAPE" {
-                let shape = args
-                    .iter()
-                    .map(|arg| arg.type_name().to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                return Ok(oxdock_parser::Value::string(shape));
-            }
-            Err(Diagnostic::new(
-                "test.expand.unknown_function",
-                format!("unknown placeholder function '{module}::{func}'"),
-                Diagnostic::make_fields(&[]),
-            ))
-        })
-    }
-
-    #[test]
-    fn placeholder_call_with_empty_map_literal() {
-        let expander =
-            StreamingExpand::new(&[], &HashMap::new()).with_call_resolver(shape_resolver());
-        let result = expander.expand_string("{{ T::SHAPE({}) }}").unwrap();
-        assert_eq!(result, "MAP");
-    }
-
-    #[test]
-    fn placeholder_call_with_map_and_list_literals() {
-        let expander =
-            StreamingExpand::new(&[], &HashMap::new()).with_call_resolver(shape_resolver());
-        let result = expander
-            .expand_string("{{ T::SHAPE({a: 1, b: \"x\"}, [1, true]) }}")
-            .unwrap();
-        assert_eq!(result, "MAP,LIST");
-    }
-
-    #[test]
-    fn placeholder_call_map_commas_nest_inside_literals() {
-        let resolver: TemplateCallResolver = Arc::new(|_, _, args| {
-            let map = args[0].as_map().expect("map");
-            let format = map
-                .get("format")
-                .and_then(|v| v.as_str())
-                .expect("format string");
-            Ok(oxdock_parser::Value::string(format.to_string()))
-        });
-        let expander = StreamingExpand::new(&[], &HashMap::new()).with_call_resolver(resolver);
-        let result = expander
-            .expand_string("{{ T::SHAPE({min_level: 2, format: \"a,b\"}) }}")
-            .unwrap();
-        assert_eq!(result, "a,b");
-    }
-
-    #[test]
-    fn placeholder_call_map_values_accept_var_refs_and_nesting() {
-        let mut vars = HashMap::new();
-        vars.insert("depth".into(), oxdock_parser::Value::int(2));
-        let resolver: TemplateCallResolver = Arc::new(|_, _, args| {
-            let map = args[0].as_map().expect("map");
-            let depth = map.get("n").and_then(|v| v.as_i64()).expect("int");
-            let tags = map.get("tags").and_then(|v| v.as_list()).expect("list");
-            Ok(oxdock_parser::Value::string(format!(
-                "{depth}:{}",
-                tags.len()
-            )))
-        });
-        let expander = StreamingExpand::new(&[], &HashMap::new())
-            .with_vars(&vars)
-            .with_call_resolver(resolver);
-        let result = expander
-            .expand_string("{{ T::SHAPE({n: $depth, tags: [\"a\", \"b\"]}) }}")
-            .unwrap();
-        assert_eq!(result, "2:2");
-    }
-
-    #[test]
-    fn placeholder_call_rejects_malformed_literals() {
-        for bad in [
-            "{{ T::SHAPE({a}) }}",
-            "{{ T::SHAPE({a: 1, a: 2}) }}",
-            "{{ T::SHAPE({\"a\": 1: 2}) }}",
-            "{{ T::SHAPE([1) }}",
-            "{{ T::SHAPE({a: 1) }}",
-        ] {
-            let expander =
-                StreamingExpand::new(&[], &HashMap::new()).with_call_resolver(shape_resolver());
-            assert!(expander.expand_string(bad).is_err(), "must fail: {bad}");
-        }
-    }
-
-    #[test]
-    fn placeholder_call_rejects_adjacent_string_literals() {
-        // Missing commas and infix expressions must fail, never merge
-        // into one string.
-        for bad in [
-            "{{ T::SHAPE(\"a\" \"b\") }}",
-            "{{ T::SHAPE(\"a\" + \"b\") }}",
-            "{{ T::SHAPE(\"foo\\\") }}",
-        ] {
-            let expander =
-                StreamingExpand::new(&[], &HashMap::new()).with_call_resolver(shape_resolver());
-            assert!(expander.expand_string(bad).is_err(), "must fail: {bad}");
-        }
-    }
-
-    #[test]
-    fn placeholder_call_brackets_inside_block_strings_resolve() {
-        let resolver: TemplateCallResolver = Arc::new(|_, _, args| {
-            let first = &args[0];
-            if let Some(items) = first.as_list() {
-                return Ok(oxdock_parser::Value::string(
-                    items[0].as_str().unwrap_or("?").to_string(),
-                ));
-            }
-            if let Some(entries) = first.as_map() {
-                return Ok(oxdock_parser::Value::string(
-                    entries
-                        .get("k")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("?")
-                        .to_string(),
-                ));
-            }
-            Err(Diagnostic::new(
-                "test.expand.expected_collection",
-                "expected list or map".to_string(),
-                Diagnostic::make_fields(&[]),
-            ))
-        });
-        let list = StreamingExpand::new(&[], &HashMap::new())
-            .with_call_resolver(resolver.clone())
-            .expand_string("{{ T::ECHO([\"\"\"a]b\"\"\"]) }}")
-            .unwrap();
-        assert_eq!(list, "a]b");
-        let map = StreamingExpand::new(&[], &HashMap::new())
-            .with_call_resolver(resolver.clone())
-            .expand_string("{{ T::ECHO({k: \"\"\"a}b\"\"\"}) }}")
-            .unwrap();
-        assert_eq!(map, "a}b");
-    }
-
-    #[test]
-    fn placeholder_call_single_quotes_match_double_quotes() {
-        let resolver: TemplateCallResolver = Arc::new(|_, _, args| {
-            Ok(oxdock_parser::Value::string(
-                args.iter()
-                    .map(|a| a.as_str().unwrap_or("?").to_string())
-                    .collect::<Vec<_>>()
-                    .join("|"),
-            ))
-        });
-        for (double, single) in [
-            ("{{ T::ECHO(\"hi\") }}", "{{ T::ECHO('hi') }}"),
-            ("{{ T::ECHO(\"a,b\") }}", "{{ T::ECHO('a,b') }}"),
-            ("{{ T::ECHO({k: \"v\"}) }}", "{{ T::ECHO({k: 'v'}) }}"),
-            ("{{ T::ECHO({\"k\": \"v\"}) }}", "{{ T::ECHO({'k': 'v'}) }}"),
-            ("{{ T::ECHO([\"a\"]) }}", "{{ T::ECHO(['a']) }}"),
-        ] {
-            let left = StreamingExpand::new(&[], &HashMap::new())
-                .with_call_resolver(resolver.clone())
-                .expand_string(double)
-                .unwrap();
-            let right = StreamingExpand::new(&[], &HashMap::new())
-                .with_call_resolver(resolver.clone())
-                .expand_string(single)
-                .unwrap();
-            assert_eq!(
-                left, right,
-                "quote style must not matter: {double} vs {single}"
-            );
-        }
-    }
-
-    #[test]
-    fn malformed_qualified_placeholders_fail_closed() {
-        // `PlaceholderKey::Invalid` never resolves and never falls
-        // through silently: every malformed `$ALIAS::NAME` tail fails
-        // with the invalid-format diagnostic, mirroring the `Dollar`
-        // arm above.
-        for bad in ["{{ $LIB::M. }}", "{{ $LIB::M.bad-seg }}", "{{ $LIB:: }}"] {
-            let expander = StreamingExpand::new(&[], &HashMap::new());
-            let err = expander.expand_string(bad).expect_err("must fail");
-            assert_eq!(err.key(), "proc.expand.invalid_placeholder_format", "{bad}");
-            assert!(
-                err.to_string().contains("invalid placeholder format"),
-                "{err}"
-            );
-        }
-    }
-
-    #[test]
-    fn placeholder_call_triple_quoted_matches_single_line() {
-        let resolver: TemplateCallResolver = Arc::new(|_, _, args| {
-            Ok(oxdock_parser::Value::string(
-                args[0].as_str().unwrap_or("?").to_string(),
-            ))
-        });
-        let plain = StreamingExpand::new(&[], &HashMap::new())
-            .with_call_resolver(resolver.clone())
-            .expand_string("{{ T::ECHO(\"Release installs\") }}")
-            .unwrap();
-        let block = StreamingExpand::new(&[], &HashMap::new())
-            .with_call_resolver(resolver.clone())
-            .expand_string("{{ T::ECHO(\"\"\"Release installs\"\"\") }}")
-            .unwrap();
-        assert_eq!(plain, block);
+    fn nested_braces() {
+        // Single interior braces must not open or close a
+        // delimiter: the scanner only treats the two-byte sides
+        // as structure.
+        let expander = stub_writer(&[("env:KEY{1}", "val")]);
+        let result = expander.expand_string("{{ env:KEY{1} }}").unwrap();
+        assert_eq!(result, "val");
     }
 
     #[test]
@@ -1740,5 +874,142 @@ mod tests {
             .expand_string("a [[x]] b {{y}}")
             .unwrap();
         assert_eq!(out, "a R:x b {{y}}");
+    }
+
+    #[test]
+    fn placeholder_arg_literal_shapes() {
+        // Empty map, number, bool, and float literals resolve
+        // without variables.
+        let vars = HashMap::new();
+        let empty = resolve_placeholder_arg("{}", &vars).unwrap();
+        assert_eq!(empty.type_name(), "MAP");
+        let num = resolve_placeholder_arg("42", &vars).unwrap();
+        assert_eq!(num.as_i64(), Some(42));
+        let flag = resolve_placeholder_arg("true", &vars).unwrap();
+        assert_eq!(flag.as_bool(), Some(true));
+        let float = resolve_placeholder_arg("3.5", &vars).unwrap();
+        assert_eq!(float.as_f64(), Some(3.5));
+        let text = resolve_placeholder_arg("\"hi\"", &vars).unwrap();
+        assert_eq!(text.as_str(), Some("hi"));
+    }
+
+    #[test]
+    fn placeholder_arg_map_and_list_shapes() {
+        // Map plus list literals resolve to typed collections via
+        // the shared template grammar.
+        let vars = HashMap::new();
+        let map = resolve_placeholder_arg("{a: 1, b: \"x\"}", &vars).unwrap();
+        let entries = map.as_map().expect("map");
+        assert_eq!(entries.get("a").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(entries.get("b").and_then(|v| v.as_str()), Some("x"));
+        let list = resolve_placeholder_arg("[1, true]", &vars).unwrap();
+        let items = list.as_list().expect("list");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].as_i64(), Some(1));
+        assert_eq!(items[1].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn placeholder_arg_commas_nest_inside_quotes() {
+        // Commas inside quoted map values never split entries.
+        let vars = HashMap::new();
+        let map = resolve_placeholder_arg("{min_level: 2, format: \"a,b\"}", &vars).unwrap();
+        let entries = map.as_map().expect("map");
+        assert_eq!(entries.get("format").and_then(|v| v.as_str()), Some("a,b"));
+        assert_eq!(entries.get("min_level").and_then(|v| v.as_i64()), Some(2));
+    }
+
+    #[test]
+    fn placeholder_arg_var_refs_nest_in_collections() {
+        // `$var` references resolve inside nested maps and lists.
+        let mut vars = HashMap::new();
+        vars.insert("depth".into(), oxdock_parser::Value::int(2));
+        let map = resolve_placeholder_arg("{n: $depth, tags: [\"a\", \"b\"]}", &vars).unwrap();
+        let entries = map.as_map().expect("map");
+        assert_eq!(entries.get("n").and_then(|v| v.as_i64()), Some(2));
+        let tags = entries.get("tags").and_then(|v| v.as_list()).expect("list");
+        assert_eq!(tags.len(), 2);
+        let missing = resolve_placeholder_arg("$nope", &vars);
+        assert!(missing.is_err());
+    }
+
+    #[test]
+    fn placeholder_arg_rejects_malformed_literals() {
+        let vars = HashMap::new();
+        for bad in ["{a}", "{a: 1, a: 2}", "{\"a\": 1: 2}", "[1", "{a: 1"] {
+            assert!(
+                resolve_placeholder_arg(bad, &vars).is_err(),
+                "must fail: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn placeholder_arg_rejects_adjacent_strings() {
+        // Missing commas and infix expressions never merge.
+        let vars = HashMap::new();
+        for bad in ["\"a\" \"b\"", "\"a\" + \"b\"", "\"foo\\\""] {
+            assert!(
+                resolve_placeholder_arg(bad, &vars).is_err(),
+                "must fail: {bad}"
+            );
+        }
+        // Multi-arg splitting also rejects adjacent literals.
+        let args = oxdock_parser::template::split_placeholder_args("\"a\" \"b\"");
+        assert_eq!(args.len(), 1);
+        assert!(resolve_placeholder_arg(&args[0], &vars).is_err());
+    }
+
+    #[test]
+    fn placeholder_arg_brackets_inside_block_strings() {
+        // Brackets inside triple-quoted block strings stay literal.
+        let vars = HashMap::new();
+        let list = resolve_placeholder_arg("[\"\"\"a]b\"\"\"]", &vars).unwrap();
+        let items = list.as_list().expect("list");
+        assert_eq!(items[0].as_str(), Some("a]b"));
+        let map = resolve_placeholder_arg("{k: \"\"\"a}b\"\"\"}", &vars).unwrap();
+        let entries = map.as_map().expect("map");
+        assert_eq!(entries.get("k").and_then(|v| v.as_str()), Some("a}b"));
+    }
+
+    #[test]
+    fn placeholder_arg_quotes_match() {
+        // Single quotes resolve exactly like double quotes.
+        let vars = HashMap::new();
+        for (double, single) in [
+            ("\"hi\"", "'hi'"),
+            ("\"a,b\"", "'a,b'"),
+            ("{k: \"v\"}", "{k: 'v'}"),
+            ("{\"k\": \"v\"}", "{'k': 'v'}"),
+            ("[\"a\"]", "['a']"),
+        ] {
+            let left = resolve_placeholder_arg(double, &vars).unwrap();
+            let right = resolve_placeholder_arg(single, &vars).unwrap();
+            assert_eq!(
+                format_value_for_string(&left).unwrap(),
+                format_value_for_string(&right).unwrap(),
+                "quote style must not matter: {double} vs {single}"
+            );
+        }
+    }
+
+    #[test]
+    fn placeholder_arg_block_string_matches_line_string() {
+        let vars = HashMap::new();
+        let plain = resolve_placeholder_arg("\"Release installs\"", &vars).unwrap();
+        let block = resolve_placeholder_arg("\"\"\"Release installs\"\"\"", &vars).unwrap();
+        assert_eq!(plain.as_str(), block.as_str());
+    }
+
+    #[test]
+    fn placeholder_arg_nested_comma_split() {
+        // Nested commas split only at the top level.
+        let args = oxdock_parser::template::split_placeholder_args("{a: 1, b: \"x\"}, [1, true]");
+        assert_eq!(args.len(), 2);
+        let vars = HashMap::new();
+        let first = resolve_placeholder_arg(&args[0], &vars).unwrap();
+        assert_eq!(first.type_name(), "MAP");
+        let second = resolve_placeholder_arg(&args[1], &vars).unwrap();
+        assert_eq!(second.type_name(), "LIST");
     }
 }

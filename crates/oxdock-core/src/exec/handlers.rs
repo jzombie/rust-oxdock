@@ -1737,7 +1737,7 @@ pub(super) fn replace<P: ProcessManager>(
         .functions
         .placeholder_snapshot(&super::import::active_unit_alias_targets(cx.state));
     let inner = super::native::placeholder_resolver(table);
-    let calls: oxdock_process::TemplateCallResolver =
+    let calls: super::native::TemplateCallResolver =
         std::sync::Arc::new(move |module, func, args| match inner(module, func, args) {
             Ok(value) => Ok(value),
             Err(err) => {

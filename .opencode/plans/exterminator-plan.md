@@ -778,7 +778,7 @@ union narrowing and missing-return detection across untaken arms.
     that hook, then delete `oxdock_process::expand::lookup` plus the
     legacy `overrides` / `env` / `vars` / `call_resolver` fields in
     PR4-4.
-    Slice PR4-3 landed (uncommitted): seam inversion. New
+    Slice PR4-3 landed (committed as 4bfac1b2): seam inversion. New
     `oxdock_process::RawPlaceholderResolver` plus
     `StreamingExpand::writer` as the sole pure-writer entry point
     (dead `with_delimiters` / `with_raw_resolver` builders
@@ -796,6 +796,27 @@ union narrowing and missing-return detection across untaken arms.
     stay until PR4-4 deletes them. Pins:
     `expand::raw_writer_resolves_through_callback_only` and
     `expand::raw_writer_honors_custom_delimiters`. Gates:
+    `cargo test --workspace --tests --no-fail-fast` 2982/0 across
+    69 suites, `cargo clippy --workspace --all-targets
+    --all-features -- -D warnings` clean, `cargo fmt --check`
+    clean, fuzz seed untouched.
+    Slice PR4-4 landed (uncommitted): legacy cutover. Deleted
+    `oxdock_process::expand::lookup`, `resolve_key_path_strict`,
+    `StreamingExpand::new`, `with_vars`, `with_call_resolver`,
+    plus the legacy `overrides` / `env` / `vars` /
+    `call_resolver` fields; `raw_resolver` is now required and
+    `StreamingExpand::writer` is the sole constructor.
+    `TemplateCallResolver` moved to
+    `oxdock_core::exec::native` (re-exported via `exec`);
+    `exec::handlers::replace` uses the core-owned resolver type.
+    `oxdock_process::diagnostics::call_without_registry` hint
+    updated off the deleted builder name (key unchanged).
+    Policy pins migrated to `exec::native` via
+    `streaming_placeholder_resolver` plus writer
+    (`expand_streaming`, `shout_resolver`, 24 `streaming_*`
+    tests); `resolve_placeholder_arg` edge coverage restored
+    in-process (10 pins) and `expand::nested_braces` restored;
+    dead `fn_writer` helper deleted. Gates:
     `cargo test --workspace --tests --no-fail-fast` 2982/0 across
     69 suites, `cargo clippy --workspace --all-targets
     --all-features -- -D warnings` clean, `cargo fmt --check`

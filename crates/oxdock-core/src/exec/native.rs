@@ -1438,6 +1438,15 @@ impl<P: ProcessManager> Clone for ScopeFrame<P> {
 /// zero allocation; rebuilt only when native entries register.
 pub type PureTable = HashMap<String, HashMap<String, PureFn>>;
 
+/// Resolver for `{{ MODULE::FUNC(args) }}` placeholder calls.
+///
+/// Receives the module name, function name, and already resolved
+/// argument values, and returns the call result. Only pure value
+/// returning host functions may back this: no handles, no pipes, no
+/// I/O. Carries dispatch only; formatting stays with the callee.
+pub type TemplateCallResolver =
+    Arc<dyn Fn(&str, &str, Vec<Value>) -> DiagnosticResult<Value> + Send + Sync>;
+
 /// Shared `{{ MODULE::FUNC(args) }}` dispatch over a pure-function table.
 ///
 /// Single implementation for every expansion path (script `EXPAND`,
@@ -1446,7 +1455,7 @@ pub type PureTable = HashMap<String, HashMap<String, PureFn>>;
 /// failing with the sorted known-functions listing. Callers keep
 /// their own arg resolution and output handling; only dispatch and
 /// its error shape live here.
-pub fn placeholder_resolver(table: Arc<PureTable>) -> oxdock_process::TemplateCallResolver {
+pub fn placeholder_resolver(table: Arc<PureTable>) -> TemplateCallResolver {
     Arc::new(move |module, func, args| {
         let callee = table
             .get(module)
@@ -1478,7 +1487,7 @@ pub fn streaming_placeholder_resolver(
     overrides: HashMap<String, String>,
     env: HashMap<String, String>,
     vars: HashMap<String, Value>,
-    calls: Option<oxdock_process::TemplateCallResolver>,
+    calls: Option<TemplateCallResolver>,
 ) -> oxdock_process::RawPlaceholderResolver {
     use oxdock_parser::template::{PlaceholderKey, classify_placeholder_key, split_var_path};
     Arc::new(move |raw_key: &str| {
@@ -6867,6 +6876,284 @@ mod tests {
         assert!(
             err.contains("known functions: T::ECHO"),
             "lists known names: {err}"
+        );
+    }
+
+    /// Expand `input` through the single streaming placeholder
+    /// resolver backed by a pure-writer scanner: the migrated
+    /// contract for every `StreamingExpand` policy pin.
+    fn expand_streaming(
+        overrides: &[(&str, &str)],
+        env: &[(&str, &str)],
+        vars: &[(&str, Value)],
+        calls: Option<TemplateCallResolver>,
+        input: &str,
+    ) -> DiagnosticResult<String> {
+        let overrides: HashMap<String, String> = overrides
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let env: HashMap<String, String> = env
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let vars: HashMap<String, Value> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect();
+        let raw = streaming_placeholder_resolver(overrides, env, vars, calls);
+        let expander = oxdock_process::StreamingExpand::writer(
+            oxdock_process::TemplateDelimiters::default(),
+            raw,
+        );
+        expander.expand_string(input)
+    }
+
+    /// Uppercase `T::SHOUT` resolver for placeholder call tests.
+    fn shout_resolver() -> TemplateCallResolver {
+        Arc::new(|module, func, args| {
+            if module == "T" && func == "SHOUT" && args.len() == 1 {
+                let s = args[0].as_str().ok_or_else(|| {
+                    Diagnostic::new(
+                        "test.expand.shout_type",
+                        "SHOUT expects a string".to_string(),
+                        Diagnostic::make_fields(&[]),
+                    )
+                })?;
+                return Ok(Value::string(s.to_uppercase()));
+            }
+            Err(Diagnostic::new(
+                "test.expand.unknown_function",
+                format!("unknown placeholder function '{module}::{func}'"),
+                Diagnostic::make_fields(&[]),
+            ))
+        })
+    }
+
+    #[test]
+    fn streaming_override_precedence() {
+        let out = expand_streaming(
+            &[("KEY", "override")],
+            &[("KEY", "envval")],
+            &[],
+            None,
+            "{{ env:KEY }}",
+        )
+        .unwrap();
+        assert_eq!(out, "override");
+    }
+
+    #[test]
+    fn streaming_override_with_namespace() {
+        let out = expand_streaming(
+            &[("CRATE", "override")],
+            &[("CRATE", "envval")],
+            &[],
+            None,
+            "{{ env:CRATE }}",
+        )
+        .unwrap();
+        assert_eq!(out, "override");
+    }
+
+    #[test]
+    fn streaming_override_raw_key_match() {
+        let out = expand_streaming(
+            &[("env:CRATE", "override")],
+            &[("CRATE", "envval")],
+            &[],
+            None,
+            "{{ env:CRATE }}",
+        )
+        .unwrap();
+        assert_eq!(out, "override");
+    }
+
+    #[test]
+    fn streaming_spaced_env_name_resolves_trimmed() {
+        let out = expand_streaming(&[], &[("FOO", "bar")], &[], None, "{{ env: FOO }}").unwrap();
+        assert_eq!(out, "bar");
+    }
+
+    #[test]
+    fn streaming_empty_env_names_bail() {
+        for text in ["{{ env: }}", "{{ script_env: }}", "{{ script_env:   }}"] {
+            let result = expand_streaming(&[], &[], &[], None, text);
+            assert!(result.is_err(), "{text:?} must fail");
+        }
+    }
+
+    #[test]
+    fn streaming_missing_env_var_errors() {
+        let err =
+            expand_streaming(&[], &[], &[], None, "{{ env:MISSING }}").expect_err("must fail");
+        assert_eq!(err.key(), "proc.expand.undefined_env_var");
+        assert!(err.to_string().contains("UNDEFINED") || err.to_string().contains("MISSING"));
+    }
+
+    #[test]
+    fn streaming_missing_script_var_errors() {
+        let err =
+            expand_streaming(&[], &[], &[], None, "{{ $undefined_var }}").expect_err("must fail");
+        assert_eq!(err.key(), "proc.expand.undefined_script_var");
+        assert!(err.to_string().contains("$undefined_var"));
+    }
+
+    #[test]
+    fn streaming_missing_key_in_map_errors() {
+        let cfg = Value::map(std::collections::BTreeMap::from([(
+            "server".to_string(),
+            Value::map(std::collections::BTreeMap::from([(
+                "port".to_string(),
+                Value::int(8080),
+            )])),
+        )]));
+        let err = expand_streaming(&[], &[], &[("cfg", cfg)], None, "{{ $cfg.missing_key }}")
+            .expect_err("must fail");
+        assert!(err.to_string().contains("missing_key"));
+    }
+
+    #[test]
+    fn streaming_out_of_bounds_index_errors() {
+        let arr = Value::list(vec![Value::string("a".to_string())]);
+        let err = expand_streaming(&[], &[], &[("arr", arr)], None, "{{ $arr.5 }}")
+            .expect_err("must fail");
+        assert!(err.to_string().contains("index 5 out of bounds"));
+    }
+
+    #[test]
+    fn streaming_type_mismatch_navigation_errors() {
+        let name = Value::string("alice".to_string());
+        let err = expand_streaming(&[], &[], &[("name", name)], None, "{{ $name.sub_field }}")
+            .expect_err("must fail");
+        assert!(
+            err.to_string()
+                .contains("cannot access property 'sub_field' on primitive")
+        );
+    }
+
+    #[test]
+    fn streaming_unprefixed_identifier_errors() {
+        let err = expand_streaming(&[], &[], &[], None, "{{ bare_word }}").expect_err("must fail");
+        assert_eq!(err.key(), "proc.expand.missing_step_override");
+    }
+
+    #[test]
+    fn streaming_script_var_does_not_fall_back_to_env() {
+        let err = expand_streaming(&[], &[("WHO", "from-env")], &[], None, "{{ $WHO }}")
+            .expect_err("must fail");
+        assert_eq!(err.key(), "proc.expand.undefined_script_var");
+        assert!(err.to_string().contains("did you mean 'env:WHO'"));
+    }
+
+    #[test]
+    fn streaming_env_var_does_not_fall_back_to_vars() {
+        let host = Value::string("from-var".to_string());
+        let err = expand_streaming(&[], &[], &[("HOST", host)], None, "{{ env:HOST }}")
+            .expect_err("must fail");
+        assert_eq!(err.key(), "proc.expand.undefined_env_var");
+        assert!(err.to_string().contains("did you mean '$HOST'"));
+    }
+
+    #[test]
+    fn streaming_step_override_does_not_fall_back_to_vars() {
+        let port = Value::int(8080);
+        let err = expand_streaming(&[], &[], &[("PORT", port)], None, "{{ PORT }}")
+            .expect_err("must fail");
+        assert_eq!(err.key(), "proc.expand.missing_step_override");
+        assert!(err.to_string().contains("did you mean '$PORT'"));
+    }
+
+    #[test]
+    fn streaming_env_prefix_isolated_from_script_vars() {
+        let mode = Value::string("dev".to_string());
+        let err = expand_streaming(&[], &[], &[("MODE", mode)], None, "{{ env:MODE }}")
+            .expect_err("must fail");
+        assert_eq!(err.key(), "proc.expand.undefined_env_var");
+        assert!(err.to_string().contains("did you mean '$MODE'"));
+    }
+
+    #[test]
+    fn streaming_dollar_prefix_isolated_from_env() {
+        let err = expand_streaming(&[], &[("PORT", "3000")], &[], None, "{{ $PORT }}")
+            .expect_err("must fail");
+        assert_eq!(err.key(), "proc.expand.undefined_script_var");
+        assert!(err.to_string().contains("did you mean 'env:PORT'"));
+    }
+
+    #[test]
+    fn streaming_empty_placeholder_errors() {
+        let err = expand_streaming(&[], &[], &[], None, "{{ }}").expect_err("must fail");
+        assert_eq!(err.key(), "proc.expand.invalid_placeholder_format");
+    }
+
+    #[test]
+    fn streaming_malformed_symbol_placeholder_errors() {
+        let err = expand_streaming(&[], &[], &[], None, "{{ @invalid! }}").expect_err("must fail");
+        assert_eq!(err.key(), "proc.expand.invalid_placeholder_format");
+    }
+
+    #[test]
+    fn streaming_bare_call_head_fails_as_invalid_placeholder() {
+        let err = expand_streaming(&[], &[], &[], None, "{{ FOO() }}").expect_err("must fail");
+        assert_eq!(err.key(), "proc.expand.invalid_placeholder_format");
+    }
+
+    #[test]
+    fn streaming_malformed_qualified_placeholders_fail_closed() {
+        for bad in ["{{ $LIB::M. }}", "{{ $LIB::M.bad-seg }}", "{{ $LIB:: }}"] {
+            let err = expand_streaming(&[], &[], &[], None, bad).expect_err("must fail");
+            assert_eq!(err.key(), "proc.expand.invalid_placeholder_format", "{bad}");
+        }
+    }
+
+    #[test]
+    fn streaming_call_with_var_arg() {
+        let who = Value::string("bob".to_string());
+        let out = expand_streaming(
+            &[],
+            &[],
+            &[("who", who)],
+            Some(shout_resolver()),
+            "hi {{ T::SHOUT($who) }}!",
+        )
+        .unwrap();
+        assert_eq!(out, "hi BOB!");
+    }
+
+    #[test]
+    fn streaming_call_with_literal_args() {
+        let out = expand_streaming(
+            &[],
+            &[],
+            &[],
+            Some(shout_resolver()),
+            "{{ T::SHOUT(\"bob\") }} {{ T::SHOUT( \"ann\" ) }}",
+        )
+        .unwrap();
+        assert_eq!(out, "BOB ANN");
+    }
+
+    #[test]
+    fn streaming_call_unknown_function_fails() {
+        let err = expand_streaming(
+            &[],
+            &[],
+            &[],
+            Some(shout_resolver()),
+            "{{ T::NOPE(\"x\") }}",
+        )
+        .expect_err("must fail");
+        assert_eq!(err.key(), "test.expand.unknown_function");
+    }
+
+    #[test]
+    fn streaming_call_without_resolver_fails() {
+        let result = expand_streaming(&[], &[], &[], None, "{{ T::SHOUT($x) }}");
+        assert!(result.is_err());
+        assert_eq!(
+            result.expect_err("must fail").key(),
+            "proc.expand.call_without_registry"
         );
     }
 
