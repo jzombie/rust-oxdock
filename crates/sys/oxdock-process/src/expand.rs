@@ -322,30 +322,51 @@ fn extract_key(buffer: &[u8]) -> String {
 /// args: the parser's shared argument depth budget.
 const MAX_LITERAL_DEPTH: usize = oxdock_parser::template::MAX_TEMPLATE_ARG_DEPTH;
 
-/// Resolve one placeholder call argument against script variables for
-/// call resolution outside the streaming expander. Same grammar there:
-/// `$var.path`, string, int, float, and bool literals, plus `{...}`
-/// and `[...]` literals holding those shapes nested.
-pub fn resolve_placeholder_arg(
-    src: &str,
-    vars: &HashMap<String, oxdock_parser::Value>,
-) -> DiagnosticResult<oxdock_parser::Value> {
-    resolve_call_arg(src, vars)
+/// Live-`CONST` resolver for placeholder call args: alias, name,
+/// and key tail to the resolved value. Supplied by the inline path
+/// (which owns the `CONST` store); the streaming path passes `None`.
+pub type ConstArgResolver<'a> =
+    &'a dyn Fn(&str, &str, &[String]) -> DiagnosticResult<oxdock_parser::Value>;
+
+/// Bare-leaf error factory for placeholder call args: each expansion
+/// path keeps its own key over the same walker. Returns the bare
+/// `Diagnostic` (never a `Result`), so an error-only policy cannot
+/// typecheck an `Ok` value through.
+pub type BareArgError<'a> = &'a dyn Fn(&str) -> oxdock_diagnostics::Diagnostic;
+
+/// Named bundle for placeholder call-arg resolution: the raw source
+/// plus the variable snapshot, an optional `CONST` resolver, and the
+/// bare-leaf error factory. Threaded as one struct (never positional)
+/// so source, variables, and policies cannot transpose across the
+/// inline and streaming call sites. `Copy` so recursion re-borrows
+/// the policies per level with struct-update syntax.
+#[derive(Clone, Copy)]
+pub struct CallArgResolveInput<'a> {
+    pub src: &'a str,
+    pub vars: &'a HashMap<String, oxdock_parser::Value>,
+    /// `Some` on the inline path (live `CONST` store plus the shared
+    /// descend owner); `None` on the streaming path, which keeps the
+    /// historical invalid-argument error (no `CONST` store here).
+    pub const_resolver: Option<ConstArgResolver<'a>>,
+    /// Bare-leaf error factory: each path keeps its own key (inline
+    /// `dsl.eval.*`, streaming `proc.expand.*`).
+    pub on_bare: BareArgError<'a>,
 }
 
-/// Resolve one call argument to a value: `$var.path` from vars, a
-/// string, int, float, or bool literal, or a `{key: value}` map or
-/// `[item]` list literal holding those same shapes nested.
-fn resolve_call_arg(
-    src: &str,
-    vars: &HashMap<String, oxdock_parser::Value>,
+/// Resolve one placeholder call argument: `$var.path`, string, int,
+/// float, and bool literals, `{...}` and `[...]` literals holding
+/// those shapes nested, plus `$ALIAS::NAME` when the caller supplies
+/// a `CONST` resolver. Single owner for both expansion paths (inline
+/// strings and streaming file templates), so the two can never
+/// disagree on traversal, depth, or map/list shapes.
+pub fn resolve_placeholder_arg(
+    input: CallArgResolveInput<'_>,
 ) -> DiagnosticResult<oxdock_parser::Value> {
-    resolve_call_value(src, vars, 0)
+    resolve_call_value(&input, 0)
 }
 
 fn resolve_call_value(
-    src: &str,
-    vars: &HashMap<String, oxdock_parser::Value>,
+    input: &CallArgResolveInput<'_>,
     depth: usize,
 ) -> DiagnosticResult<oxdock_parser::Value> {
     use oxdock_parser::template::{
@@ -355,7 +376,7 @@ fn resolve_call_value(
     if depth > MAX_LITERAL_DEPTH {
         return Err(expand_diag::call_arg_too_deep(MAX_LITERAL_DEPTH));
     }
-    match classify_template_arg(src) {
+    match classify_template_arg(input.src) {
         TemplateArg::Dollar(rest) => {
             let Some(parts) = parse_var_path(rest) else {
                 // `$` refs split through the single template owner; the
@@ -363,7 +384,7 @@ fn resolve_call_value(
                 // malformed-argument error.
                 return Err(expand_diag::call_arg_empty_var());
             };
-            return resolve_value_path(&parts, vars);
+            return resolve_value_path(&parts, input.vars);
         }
         TemplateArg::Str(literal_src) => {
             if let Some(literal) = parse_string_literal(literal_src) {
@@ -371,10 +392,10 @@ fn resolve_call_value(
             }
         }
         TemplateArg::Map(inner) => {
-            return resolve_call_map(inner, vars, depth);
+            return resolve_call_map(input, inner, depth);
         }
         TemplateArg::List(inner) => {
-            return resolve_call_list(inner, vars, depth);
+            return resolve_call_list(input, inner, depth);
         }
         TemplateArg::Scalar(scalar_src) => match parse_scalar_literal(scalar_src) {
             Some(ScalarLit::Bool(value)) => return Ok(oxdock_parser::Value::bool(value)),
@@ -382,22 +403,27 @@ fn resolve_call_value(
             Some(ScalarLit::Float(value)) => return Ok(oxdock_parser::Value::float(value)),
             None => {}
         },
-        // CONST shapes never resolve in override expansion (no CONST
-        // store here); fall through to the invalid-argument error
-        // below like any other unresolvable shape. `$ALIAS::NAME`
-        // is invalid here like everywhere.
-        TemplateArg::DollarQualified { .. } => {}
-        TemplateArg::ConstRef { .. } | TemplateArg::KeyPath { .. } | TemplateArg::Var(_) => {}
+        // `CONST` refs resolve only where the caller supplies the
+        // store; without one they stay invalid like every other
+        // unresolvable shape.
+        TemplateArg::DollarQualified { alias, name, keys } => {
+            if let Some(resolve) = input.const_resolver {
+                return resolve(alias, name, &keys);
+            }
+        }
+        TemplateArg::ConstRef { .. } | TemplateArg::KeyPath { .. } | TemplateArg::Var(_) => {
+            return Err((input.on_bare)(input.src));
+        }
         TemplateArg::Invalid(_) => {}
     }
-    Err(expand_diag::call_arg_invalid(src))
+    Err(expand_diag::call_arg_invalid(input.src))
 }
 
 /// Resolve a `{key: value}` map literal. Keys validate through the
 /// shared key parser; values recurse through [`resolve_call_value`].
 fn resolve_call_map(
+    input: &CallArgResolveInput<'_>,
     inner: &str,
-    vars: &HashMap<String, oxdock_parser::Value>,
     depth: usize,
 ) -> DiagnosticResult<oxdock_parser::Value> {
     use oxdock_parser::template::{parse_map_key, split_map_entry, split_top_level};
@@ -413,7 +439,13 @@ fn resolve_call_map(
         if entries.contains_key(&key) {
             return Err(expand_diag::map_duplicate_key(&key));
         }
-        let value = resolve_call_value(&value_src, vars, depth + 1)?;
+        let value = resolve_call_value(
+            &CallArgResolveInput {
+                src: &value_src,
+                ..*input
+            },
+            depth + 1,
+        )?;
         entries.insert(key, value);
     }
     Ok(oxdock_parser::Value::map(entries))
@@ -422,8 +454,8 @@ fn resolve_call_map(
 /// Resolve a `[item]` list literal, elements recursing through
 /// [`resolve_call_value`].
 fn resolve_call_list(
+    input: &CallArgResolveInput<'_>,
     inner: &str,
-    vars: &HashMap<String, oxdock_parser::Value>,
     depth: usize,
 ) -> DiagnosticResult<oxdock_parser::Value> {
     let mut items = Vec::new();
@@ -431,7 +463,13 @@ fn resolve_call_list(
         return Ok(oxdock_parser::Value::list(items));
     }
     for item in oxdock_parser::template::split_top_level(inner, ',') {
-        items.push(resolve_call_value(&item, vars, depth + 1)?);
+        items.push(resolve_call_value(
+            &CallArgResolveInput {
+                src: &item,
+                ..*input
+            },
+            depth + 1,
+        )?);
     }
     Ok(oxdock_parser::Value::list(items))
 }
@@ -580,6 +618,21 @@ mod tests {
                 .ok_or_else(|| expand_diag::missing_step_override(key, None))
         });
         StreamingExpand::writer(TemplateDelimiters::default(), raw)
+    }
+
+    /// Streaming-contract call-arg probe: no `CONST` store, bare
+    /// leaves stay invalid. Mirrors the streaming resolver's policy
+    /// so these pins execute the shared walker on its path.
+    fn arg(
+        src: &str,
+        vars: &HashMap<String, oxdock_parser::Value>,
+    ) -> DiagnosticResult<oxdock_parser::Value> {
+        resolve_placeholder_arg(CallArgResolveInput {
+            src,
+            vars,
+            const_resolver: None,
+            on_bare: &|bare| expand_diag::call_arg_invalid(bare),
+        })
     }
 
     #[test]
@@ -922,15 +975,15 @@ mod tests {
         // Empty map, number, bool, and float literals resolve
         // without variables.
         let vars = HashMap::new();
-        let empty = resolve_placeholder_arg("{}", &vars).unwrap();
+        let empty = arg("{}", &vars).unwrap();
         assert_eq!(empty.type_name(), "MAP");
-        let num = resolve_placeholder_arg("42", &vars).unwrap();
+        let num = arg("42", &vars).unwrap();
         assert_eq!(num.as_i64(), Some(42));
-        let flag = resolve_placeholder_arg("true", &vars).unwrap();
+        let flag = arg("true", &vars).unwrap();
         assert_eq!(flag.as_bool(), Some(true));
-        let float = resolve_placeholder_arg("3.5", &vars).unwrap();
+        let float = arg("3.5", &vars).unwrap();
         assert_eq!(float.as_f64(), Some(3.5));
-        let text = resolve_placeholder_arg("\"hi\"", &vars).unwrap();
+        let text = arg("\"hi\"", &vars).unwrap();
         assert_eq!(text.as_str(), Some("hi"));
     }
 
@@ -939,11 +992,11 @@ mod tests {
         // Map plus list literals resolve to typed collections via
         // the shared template grammar.
         let vars = HashMap::new();
-        let map = resolve_placeholder_arg("{a: 1, b: \"x\"}", &vars).unwrap();
+        let map = arg("{a: 1, b: \"x\"}", &vars).unwrap();
         let entries = map.as_map().expect("map");
         assert_eq!(entries.get("a").and_then(|v| v.as_i64()), Some(1));
         assert_eq!(entries.get("b").and_then(|v| v.as_str()), Some("x"));
-        let list = resolve_placeholder_arg("[1, true]", &vars).unwrap();
+        let list = arg("[1, true]", &vars).unwrap();
         let items = list.as_list().expect("list");
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].as_i64(), Some(1));
@@ -954,7 +1007,7 @@ mod tests {
     fn placeholder_arg_commas_nest_inside_quotes() {
         // Commas inside quoted map values never split entries.
         let vars = HashMap::new();
-        let map = resolve_placeholder_arg("{min_level: 2, format: \"a,b\"}", &vars).unwrap();
+        let map = arg("{min_level: 2, format: \"a,b\"}", &vars).unwrap();
         let entries = map.as_map().expect("map");
         assert_eq!(entries.get("format").and_then(|v| v.as_str()), Some("a,b"));
         assert_eq!(entries.get("min_level").and_then(|v| v.as_i64()), Some(2));
@@ -965,12 +1018,12 @@ mod tests {
         // `$var` references resolve inside nested maps and lists.
         let mut vars = HashMap::new();
         vars.insert("depth".into(), oxdock_parser::Value::int(2));
-        let map = resolve_placeholder_arg("{n: $depth, tags: [\"a\", \"b\"]}", &vars).unwrap();
+        let map = arg("{n: $depth, tags: [\"a\", \"b\"]}", &vars).unwrap();
         let entries = map.as_map().expect("map");
         assert_eq!(entries.get("n").and_then(|v| v.as_i64()), Some(2));
         let tags = entries.get("tags").and_then(|v| v.as_list()).expect("list");
         assert_eq!(tags.len(), 2);
-        let missing = resolve_placeholder_arg("$nope", &vars);
+        let missing = arg("$nope", &vars);
         assert!(missing.is_err());
     }
 
@@ -978,10 +1031,7 @@ mod tests {
     fn placeholder_arg_rejects_malformed_literals() {
         let vars = HashMap::new();
         for bad in ["{a}", "{a: 1, a: 2}", "{\"a\": 1: 2}", "[1", "{a: 1"] {
-            assert!(
-                resolve_placeholder_arg(bad, &vars).is_err(),
-                "must fail: {bad}"
-            );
+            assert!(arg(bad, &vars).is_err(), "must fail: {bad}");
         }
     }
 
@@ -990,25 +1040,22 @@ mod tests {
         // Missing commas and infix expressions never merge.
         let vars = HashMap::new();
         for bad in ["\"a\" \"b\"", "\"a\" + \"b\"", "\"foo\\\""] {
-            assert!(
-                resolve_placeholder_arg(bad, &vars).is_err(),
-                "must fail: {bad}"
-            );
+            assert!(arg(bad, &vars).is_err(), "must fail: {bad}");
         }
         // Multi-arg splitting also rejects adjacent literals.
         let args = oxdock_parser::template::split_placeholder_args("\"a\" \"b\"");
         assert_eq!(args.len(), 1);
-        assert!(resolve_placeholder_arg(&args[0], &vars).is_err());
+        assert!(arg(&args[0], &vars).is_err());
     }
 
     #[test]
     fn placeholder_arg_brackets_inside_block_strings() {
         // Brackets inside triple-quoted block strings stay literal.
         let vars = HashMap::new();
-        let list = resolve_placeholder_arg("[\"\"\"a]b\"\"\"]", &vars).unwrap();
+        let list = arg("[\"\"\"a]b\"\"\"]", &vars).unwrap();
         let items = list.as_list().expect("list");
         assert_eq!(items[0].as_str(), Some("a]b"));
-        let map = resolve_placeholder_arg("{k: \"\"\"a}b\"\"\"}", &vars).unwrap();
+        let map = arg("{k: \"\"\"a}b\"\"\"}", &vars).unwrap();
         let entries = map.as_map().expect("map");
         assert_eq!(entries.get("k").and_then(|v| v.as_str()), Some("a}b"));
     }
@@ -1024,8 +1071,8 @@ mod tests {
             ("{\"k\": \"v\"}", "{'k': 'v'}"),
             ("[\"a\"]", "['a']"),
         ] {
-            let left = resolve_placeholder_arg(double, &vars).unwrap();
-            let right = resolve_placeholder_arg(single, &vars).unwrap();
+            let left = arg(double, &vars).unwrap();
+            let right = arg(single, &vars).unwrap();
             assert_eq!(
                 format_value_for_string(&left).unwrap(),
                 format_value_for_string(&right).unwrap(),
@@ -1037,8 +1084,8 @@ mod tests {
     #[test]
     fn placeholder_arg_block_string_matches_line_string() {
         let vars = HashMap::new();
-        let plain = resolve_placeholder_arg("\"Release installs\"", &vars).unwrap();
-        let block = resolve_placeholder_arg("\"\"\"Release installs\"\"\"", &vars).unwrap();
+        let plain = arg("\"Release installs\"", &vars).unwrap();
+        let block = arg("\"\"\"Release installs\"\"\"", &vars).unwrap();
         assert_eq!(plain.as_str(), block.as_str());
     }
 
@@ -1048,9 +1095,9 @@ mod tests {
         let args = oxdock_parser::template::split_placeholder_args("{a: 1, b: \"x\"}, [1, true]");
         assert_eq!(args.len(), 2);
         let vars = HashMap::new();
-        let first = resolve_placeholder_arg(&args[0], &vars).unwrap();
+        let first = arg(&args[0], &vars).unwrap();
         assert_eq!(first.type_name(), "MAP");
-        let second = resolve_placeholder_arg(&args[1], &vars).unwrap();
+        let second = arg(&args[1], &vars).unwrap();
         assert_eq!(second.type_name(), "LIST");
     }
 }

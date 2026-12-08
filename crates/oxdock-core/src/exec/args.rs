@@ -1354,66 +1354,30 @@ pub fn value_to_json(value: &Value) -> DiagnosticResult<serde_json::Value> {
     Err(args_diag::std_to_json_unencodable(value.type_name()))
 }
 
-/// One template call argument with nested `CONST` awareness: top-level
-/// and nested `$ALIAS::NAME.key` shapes resolve through the `CONST`
-/// store with the shared descend owner, while every other leaf
-/// delegates to the shared override-expansion resolver so `$var`,
-/// literals, and bare leaves behave identically. Map/list literals
-/// recurse here (not in the override crate, which has no `CONST`
-/// store), mirroring `infer_template_arg`/`infer_template_map`/
-/// `infer_template_list` so static and runtime agree on every nested
-/// shape. Depth shares `MAX_TEMPLATE_ARG_DEPTH` with both.
+/// One template call argument with nested `CONST` awareness: the
+/// shared override-expansion walker in `oxdock-process` owns the
+/// grammar, depth budget, and map/list recursion, while this wrapper
+/// supplies the two inline policies (live-`CONST` resolution plus the
+/// shared descend owner, and the `dsl.eval.*` bare-leaf error). Map
+/// and list literals recurse inside the shared owner, so nested
+/// `$ALIAS::NAME` shapes resolve exactly like top-level ones;
+/// classification still runs once through the shared
+/// `classify_template_arg` owner, keeping static inference
+/// (`infer_template_arg` and friends) and runtime in agreement.
 fn resolve_template_call_arg<P: ProcessManager>(
     state: &ExecState<P>,
     src: &str,
     vars: &std::collections::HashMap<String, Value>,
-    depth: usize,
 ) -> DiagnosticResult<Value> {
-    use oxdock_parser::template::{
-        MAX_TEMPLATE_ARG_DEPTH, TemplateArg, classify_template_arg, parse_map_key, split_map_entry,
-        split_top_level,
-    };
-    if depth > MAX_TEMPLATE_ARG_DEPTH {
-        return Err(oxdock_process::diagnostics::call_arg_too_deep(
-            MAX_TEMPLATE_ARG_DEPTH,
-        ));
-    }
-    match classify_template_arg(src) {
-        TemplateArg::DollarQualified { alias, name, keys } => {
+    oxdock_process::resolve_placeholder_arg(oxdock_process::CallArgResolveInput {
+        src,
+        vars,
+        const_resolver: Some(&|alias, name, keys| {
             let base = super::import::resolve_const_ref(state, alias, name)?;
-            descend_value(base, &keys)
-        }
-        TemplateArg::Map(inner) => {
-            let mut entries = BTreeMap::new();
-            if !inner.trim().is_empty() {
-                for entry in split_top_level(inner, ',') {
-                    let Some((key_src, value_src)) = split_map_entry(&entry) else {
-                        return Err(oxdock_process::diagnostics::map_entry_invalid(&entry));
-                    };
-                    let key = parse_map_key(&key_src)?;
-                    if entries.contains_key(&key) {
-                        return Err(oxdock_process::diagnostics::map_duplicate_key(&key));
-                    }
-                    let value = resolve_template_call_arg(state, &value_src, vars, depth + 1)?;
-                    entries.insert(key, value);
-                }
-            }
-            Ok(Value::map(entries))
-        }
-        TemplateArg::List(inner) => {
-            let mut items = Vec::new();
-            if !inner.trim().is_empty() {
-                for item in split_top_level(inner, ',') {
-                    items.push(resolve_template_call_arg(state, &item, vars, depth + 1)?);
-                }
-            }
-            Ok(Value::list(items))
-        }
-        TemplateArg::ConstRef { .. } | TemplateArg::KeyPath { .. } | TemplateArg::Var(_) => {
-            Err(args_diag::eval_const_arg_bare_sigil(src.trim()))
-        }
-        _ => oxdock_process::resolve_placeholder_arg(src, vars),
-    }
+            descend_value(base, keys)
+        }),
+        on_bare: &|bare| args_diag::eval_const_arg_bare_sigil(bare.trim()),
+    })
 }
 
 /// Descend one value through map keys / list indices: the shared
@@ -1965,7 +1929,7 @@ pub(crate) fn expand_bound_template<P: ProcessManager>(
                     let vars = state.all_vars();
                     let mut args = Vec::with_capacity(arg_srcs.len());
                     for src in arg_srcs {
-                        args.push(resolve_template_call_arg(state, src, &vars, 0)?);
+                        args.push(resolve_template_call_arg(state, src, &vars)?);
                     }
                     let result = match resolve(module, name, args) {
                         Ok(value) => value,
@@ -3783,5 +3747,29 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn expand_bound_template_bare_call_arg_fails_with_dsl_key() {
+        // Bare leaves in call args keep the inline `dsl.eval` key
+        // through the shared walker (the streaming path reports its
+        // own `proc.expand` key for the same shape). Fails before
+        // dispatch, so no function registration is needed.
+        use oxdock_fs::{MockFs, WorkspaceFs};
+        let fs: Box<dyn WorkspaceFs> = Box::new(MockFs::new());
+        let state: ExecState<oxdock_process::MockProcessManager> =
+            crate::exec::new_state(fs, crate::exec::io::ExecIo::new()).expect("state");
+        let env = std::collections::HashMap::new();
+        let bound = crate::exec::type_binder::lower_inline_template("{{ M::F(bareword) }}");
+        let err = expand_bound_template(ExpandBoundTemplate {
+            template: &bound,
+            env: &env,
+            state: &state,
+        })
+        .expect_err("bare call arg must fail");
+        assert_eq!(
+            err.key(),
+            crate::exec::diagnostics::KEY_DSL_EVAL_CONST_ARG_BARE_SIGIL
+        );
     }
 }

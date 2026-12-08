@@ -1083,7 +1083,7 @@ union narrowing and missing-return detection across untaken arms.
     --workspace --all-targets --all-features -- -D warnings` clean,
     `cargo fmt --check` clean, `cargo deny check` green
     (advisories ok, bans ok, licenses ok, sources ok).
-    Slice PR4-11 landed (uncommitted): guard-twin deletion in
+    Slice PR4-11 landed (committed as 0709e34d): guard-twin deletion in
     `remote.rs`. The `statically_false_guard` disjunct in `visit_step`
     was subsumed by `step.guard.is_some()` (a `Some` guard already
     marks the subtree conditional; `None` guards made the call
@@ -1102,6 +1102,40 @@ union narrowing and missing-return detection across untaken arms.
     construction (subsumed), so safety rests on the implication
     plus the suite, not on a failing pin. Gates: `cargo test
     --workspace --tests --no-fail-fast` 2995/0 across 69 suites,
+    `cargo clippy --workspace --all-targets --all-features
+    -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny
+    check` green (advisories ok, bans ok, licenses ok, sources ok).
+    Slice PR4-12 landed (uncommitted): single call-arg walker owner.
+    New `oxdock_process::CallArgResolveInput`
+    `{ src, vars, const_resolver, on_bare }` bundle (plus
+    `ConstArgResolver` / `BareArgError` policy aliases) with
+    `resolve_placeholder_arg` as the single grammar, depth-budget,
+    and map/list recursion owner for both expansion paths. The
+    inline wrapper in `args.rs` supplies only its two policies
+    (live-`CONST` resolution plus the shared descend owner, and the
+    `dsl.eval.const_arg_bare_sigil` bare-leaf error), deleting the
+    restated map/list/DollarQualified/bare arms; the streaming arm
+    in `native.rs` supplies `None` plus the
+    `proc.expand.call_arg_invalid` bare-leaf error. No behavior
+    change: traversal, depth limit, and map/list shapes are byte
+    identical; only the policy callbacks differ, preserving each
+    path's keys. Pins: existing nested-`CONST` integration pins
+    execute the inline policies end to end
+    (`const_qualified_keypath_nested_template_args_resolve` plus the
+    `const.rs` suite); new
+    `expand_bound_template_bare_call_arg_fails_with_dsl_key` pins
+    the inline bare key and new
+    `streaming_call_arg_nested_const_and_bare_stay_invalid` pins
+    both streaming rejections. Neuters verified (forcing `None` in
+    the inline wrapper fails the nested-const integration pin;
+    forcing the streaming bare error in the wrapper fails the new
+    dsl-key pin; byte-clean restores green). Amend (review):
+    `BareArgError` returns the bare `Diagnostic` instead of a
+    `Result`, so an error-only policy cannot typecheck an `Ok`
+    value through; call sites drop the `Err` wrap and the walker
+    applies it. Neuter re-verified under the narrowed signature.
+    Gates: `cargo test
+    --workspace --tests --no-fail-fast` 2997/0 across 69 suites,
     `cargo clippy --workspace --all-targets --all-features
     -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny
     check` green (advisories ok, bans ok, licenses ok, sources ok).

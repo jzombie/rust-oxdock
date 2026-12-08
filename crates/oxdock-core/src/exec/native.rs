@@ -1631,11 +1631,22 @@ pub fn streaming_placeholder_resolver(
                             name.as_str(),
                         ));
                     };
-                    // Args arrive pre-split from the binder; the reader
-                    // never re-splits.
+                    // Args arrive pre-split from the binder; the
+                    // shared call-arg walker resolves each one with
+                    // no `CONST` store (stays invalid, like before)
+                    // and the streaming bare-leaf key.
                     let mut resolved = Vec::with_capacity(args.len());
                     for src in args {
-                        resolved.push(oxdock_process::resolve_placeholder_arg(&src, &vars)?);
+                        resolved.push(oxdock_process::resolve_placeholder_arg(
+                            oxdock_process::CallArgResolveInput {
+                                src: &src,
+                                vars: &vars,
+                                const_resolver: None,
+                                on_bare: &|bare| {
+                                    oxdock_process::diagnostics::call_arg_invalid(bare)
+                                },
+                            },
+                        )?);
                     }
                     let result = resolver(module.as_str(), name.as_str(), resolved)?;
                     oxdock_process::format_value_for_string(&result)
@@ -7203,6 +7214,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "hi BOB!");
+    }
+
+    #[test]
+    fn streaming_call_arg_nested_const_and_bare_stay_invalid() {
+        // No `CONST` store on the streaming path: a nested
+        // `$ALIAS::NAME` stays an invalid argument (the inline path
+        // resolves it through the live store). Bare leaves keep the
+        // streaming key while the inline path reports its own
+        // `dsl.eval` key for the same shape.
+        let err = expand_streaming(
+            &[],
+            &[],
+            &[],
+            Some(shout_resolver()),
+            "{{ T::SHOUT({k: $A::C}) }}",
+        )
+        .expect_err("nested const must fail without a store");
+        assert_eq!(err.key(), "proc.expand.call_arg_invalid");
+        let err = expand_streaming(
+            &[],
+            &[],
+            &[],
+            Some(shout_resolver()),
+            "{{ T::SHOUT(bareword) }}",
+        )
+        .expect_err("bare leaf must fail");
+        assert_eq!(err.key(), "proc.expand.call_arg_invalid");
     }
 
     #[test]
