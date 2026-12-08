@@ -7349,6 +7349,49 @@ fn assert_bound_legacy_fails_closed(script: &str, kind_name: &str, expected_key:
     );
 }
 
+/// Shared hand-held fail-closed harness for migrated kinds with no
+/// compiling single-step form (a lone `$x` mutation, a task-less
+/// `AWAIT`/`CANCEL`, an `IsolatedInheritEnv` that never parses at top
+/// level): the closure compiles a same-length `ECHO` placeholder while
+/// the bound step hand-holds `Legacy(kind)`. The binder never emits
+/// `Legacy` around a migrated kind, so top-level bound dispatch must
+/// fail with the kind's bound-legacy key instead of silently running
+/// the raw arm. One owner, so new non-standalone leaves add one-line
+/// callers instead of copy-pasted harnesses.
+fn assert_bound_legacy_kind_fails_closed(kind: StepKind, kind_name: &str, expected_key: &str) {
+    let steps = crate::parse_script("ECHO \"hi\"\n").expect("parse ok");
+    let bound = vec![super::type_binder::BoundStep {
+        site: super::type_binder::DefSite::from_step(&steps[0]),
+        guard: steps[0].guard.clone(),
+        scope_enter: steps[0].scope_enter,
+        scope_exit: steps[0].scope_exit,
+        kind: super::type_binder::BoundStepKind::Legacy(kind),
+    }];
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("bound Legacy of a migrated kind must fail closed");
+    assert_eq!(
+        err.key(),
+        expected_key,
+        "top-level Legacy({kind_name}) never silently runs raw: {err:?}"
+    );
+}
+
 #[test]
 fn bound_legacy_echo_fails_closed() {
     // Fail-closed pin: the binder never emits `Legacy` around `Echo`,
@@ -9327,43 +9370,17 @@ fn bound_legacy_inherit_env_fails_closed() {
 fn bound_legacy_isolated_inherit_env_fails_closed() {
     // Fail-closed pin: the parser never emits top-level
     // `IsolatedInheritEnv` (it only appears inside `ISOLATED` bodies,
-    // which the static check rejects at top level), so the closure
-    // compiles a same-length `INHERIT_ENV` script while the bound
-    // step hand-holds `Legacy(IsolatedInheritEnv)`. The binder never
-    // emits `Legacy` around it, so bound dispatch fails with the
-    // bound-legacy key instead of silently running the raw arm.
-    let steps = crate::parse_script("INHERIT_ENV [KEEP]\n").expect("parse ok");
-    let bound = vec![super::type_binder::BoundStep {
-        site: super::type_binder::DefSite::from_step(&steps[0]),
-        guard: steps[0].guard.clone(),
-        scope_enter: steps[0].scope_enter,
-        scope_exit: steps[0].scope_exit,
-        kind: super::type_binder::BoundStepKind::Legacy(StepKind::IsolatedInheritEnv {
+    // which the static check rejects at top level), so the pin rides
+    // the shared hand-held harness over a same-length `ECHO`
+    // placeholder. The binder never emits `Legacy` around it, so
+    // bound dispatch fails with the bound-legacy key instead of
+    // silently running the raw arm.
+    assert_bound_legacy_kind_fails_closed(
+        StepKind::IsolatedInheritEnv {
             keys: vec!["KEEP".to_string()],
-        }),
-    }];
-    let fs = MockFs::new();
-    let mut state = create_exec_state(fs.clone());
-    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
-    let mut proc = MockProcessManager::default();
-    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
-        state: &mut state,
-        process: &mut proc,
-        bound: &bound,
-        steps: &steps,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        wait_at_end: true,
-    })
-    .expect_err("bound Legacy of a migrated kind must fail closed");
-    assert_eq!(
-        err.key(),
+        },
+        "IsolatedInheritEnv",
         super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_ISOLATED_INHERIT_ENV,
-        "top-level Legacy(IsolatedInheritEnv) never silently runs raw: {err:?}"
     );
 }
 
@@ -9619,6 +9636,313 @@ fn bound_legacy_prompt_fails_closed() {
         "PROMPT $answer \"msg\"\n",
         "Prompt",
         super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_PROMPT,
+    );
+}
+
+#[test]
+fn bound_set_serves_var() {
+    // Bound-Set pin: the var copies verbatim (the `Expr` rides
+    // through unlowered, so there is no embed to tamper) and
+    // dispatch rebinds it: the trailing bound `WRITE` proves the new
+    // value lands under the verbatim name.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $x: STRING = "log"
+        $x = "served"
+        WRITE out.txt "{{ $x }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let var = bound
+        .iter()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Set { var, .. } = &step.kind {
+                Some(var.clone())
+            } else {
+                None
+            }
+        })
+        .expect("set lowers to BoundStepKind::Set");
+    assert_eq!(var, "x", "set var copies verbatim into the bound kind");
+    assert!(
+        !bound[1].sync_env_needles(),
+        "set never syncs assertion needles"
+    );
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound set dispatches");
+    assert_eq!(
+        file_content(&fs.snapshot(), "out.txt"),
+        b"served",
+        "bound dispatch rebinds under the verbatim name"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "spawns ASYNC worker threads; thread scheduling under Miri isolation is nondeterministic"
+)]
+fn bound_await_joins_task() {
+    // Bound-Await pin: the var copies verbatim and dispatch joins
+    // the task before the next bound step runs. The task sleeps 2s
+    // before writing, so the in-script `READ` right after `AWAIT`
+    // observes the join: a no-op `Await` dispatch would read before
+    // the write lands and fail, and end-of-program reaping cannot
+    // rescue an already-failed read.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $t: HANDLE<VOID> = ASYNC {
+            SLEEP 2s
+            WRITE out.txt "done"
+        }
+        AWAIT $t
+        LET $body: STRING = READ out.txt
+        WRITE seen.txt "{{ $body }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let var = bound
+        .iter()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Await { var } = &step.kind {
+                Some(var.clone())
+            } else {
+                None
+            }
+        })
+        .expect("await lowers to BoundStepKind::Await");
+    assert_eq!(var, "t", "await var copies verbatim into the bound kind");
+    assert!(
+        !bound[1].sync_env_needles(),
+        "await never syncs assertion needles"
+    );
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound await dispatches");
+    assert_eq!(
+        file_content(&fs.snapshot(), "seen.txt"),
+        b"done",
+        "bound dispatch joins the task before the next step reads"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "spawns ASYNC worker threads; thread scheduling under Miri isolation is nondeterministic"
+)]
+fn bound_cancel_cancels_task() {
+    // Bound-Cancel pin: the var copies verbatim and dispatch tears
+    // the task down. The trailing `AWAIT` observes the cancellation:
+    // a cancelled task reports the await-cancelled key, while a
+    // no-op `Cancel` dispatch would leave the 5s sleep running and
+    // the `AWAIT` would join it cleanly, failing the expected error.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $t: HANDLE<VOID> = ASYNC {
+            SLEEP 5s
+        }
+        CANCEL $t
+        AWAIT $t
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let var = bound
+        .iter()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Cancel { var } = &step.kind {
+                Some(var.clone())
+            } else {
+                None
+            }
+        })
+        .expect("cancel lowers to BoundStepKind::Cancel");
+    assert_eq!(var, "t", "cancel var copies verbatim into the bound kind");
+    assert!(
+        !bound[1].sync_env_needles(),
+        "cancel never syncs assertion needles"
+    );
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("awaiting a cancelled task must fail closed");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_AWAIT_CANCELLED,
+        "bound dispatch tears the task down before the trailing await: {err:?}"
+    );
+}
+
+#[test]
+fn bound_type_alias_is_static_noop() {
+    // Bound-TypeAlias pin: the unit marker carries zero payload by
+    // design (the alias was collected before the run), so the pin
+    // asserts presence plus position, never cloned strings. Dispatch
+    // is a static no-op; the trailing `WRITE` through the alias
+    // proves the run stays green with the marker in the bound
+    // sequence.
+    let steps = crate::parse_script(indoc! {r#"
+        TYPE T = STRING
+        LET $x: T = "hi"
+        WRITE out.txt "{{ $x }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    assert!(
+        matches!(bound[0].kind, super::type_binder::BoundStepKind::TypeAlias),
+        "type alias lowers to the unit marker",
+    );
+    assert!(
+        !bound[0].sync_env_needles(),
+        "type alias never syncs assertion needles"
+    );
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound type alias dispatches as a no-op");
+    assert_eq!(
+        file_content(&fs.snapshot(), "out.txt"),
+        b"hi",
+        "bound dispatch runs green past the static marker"
+    );
+}
+
+#[test]
+fn bound_legacy_set_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around `Set`,
+    // so a hand-held `Legacy(Set)` at top-level bound dispatch fails
+    // with the bound-legacy key instead of silently running the raw
+    // arm. Rides the shared hand-held harness (a single-step `$x`
+    // mutation has no compiling single-step form).
+    assert_bound_legacy_kind_fails_closed(
+        StepKind::Set {
+            var: "x".to_string(),
+            expr: oxdock_parser::Expr::Literal(oxdock_parser::Value::int(1)),
+        },
+        "Set",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_SET,
+    );
+}
+
+#[test]
+fn bound_legacy_await_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around `Await`,
+    // so a hand-held `Legacy(Await)` at top-level bound dispatch
+    // fails with the bound-legacy key instead of silently running the
+    // raw arm. Rides the shared hand-held harness (a lone `AWAIT`
+    // names no declared task, so it cannot compile alone).
+    assert_bound_legacy_kind_fails_closed(
+        StepKind::Await {
+            var: "t".to_string(),
+        },
+        "Await",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_AWAIT,
+    );
+}
+
+#[test]
+fn bound_legacy_cancel_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around `Cancel`,
+    // so a hand-held `Legacy(Cancel)` at top-level bound dispatch
+    // fails with the bound-legacy key instead of silently running the
+    // raw arm. Rides the shared hand-held harness (a lone `CANCEL`
+    // names no declared task, so it cannot compile alone).
+    assert_bound_legacy_kind_fails_closed(
+        StepKind::Cancel {
+            var: "t".to_string(),
+        },
+        "Cancel",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_CANCEL,
+    );
+}
+
+#[test]
+fn bound_legacy_type_alias_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around
+    // `TypeAlias`, so a hand-built `Legacy(TypeAlias)` at top-level
+    // bound dispatch fails with the bound-legacy key instead of
+    // silently running the raw arm. Nested compound bodies stay raw
+    // and never reach this gate.
+    assert_bound_legacy_fails_closed(
+        "TYPE T = STRING\n",
+        "TypeAlias",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_TYPE_ALIAS,
     );
 }
 

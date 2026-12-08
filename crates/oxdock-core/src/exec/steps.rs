@@ -1999,6 +1999,23 @@ fn execute_bound_inner<P: ProcessManager>(
                         handlers::prompt(&mut cx, var, &message, default.as_deref())?;
                         Ok(Flow::Done)
                     }
+                    BoundStepKind::Set { var, expr } => {
+                        handlers::set_var_value(&mut cx, var, expr)?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::Await { var } => {
+                        handlers::dispatch_await(var, &mut cx)?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::Cancel { var } => {
+                        handlers::dispatch_cancel(var, &mut cx)?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::TypeAlias => {
+                        // Static declaration: collected before the run and
+                        // resolved at first coercion. Nothing to execute.
+                        Ok(Flow::Done)
+                    }
                     BoundStepKind::Legacy(kind) => {
                         // Single gate table for migrated families: the
                         // binder never emits `Legacy` around these, so
@@ -2080,6 +2097,18 @@ fn execute_bound_inner<P: ProcessManager>(
                             }
                             StepKind::Prompt { .. } => {
                                 return Err(step_diag::eval_bound_legacy_prompt(bstep));
+                            }
+                            StepKind::Set { .. } => {
+                                return Err(step_diag::eval_bound_legacy_set(bstep));
+                            }
+                            StepKind::Await { .. } => {
+                                return Err(step_diag::eval_bound_legacy_await(bstep));
+                            }
+                            StepKind::Cancel { .. } => {
+                                return Err(step_diag::eval_bound_legacy_cancel(bstep));
+                            }
+                            StepKind::TypeAlias { .. } => {
+                                return Err(step_diag::eval_bound_legacy_type_alias(bstep));
                             }
                             _ => {}
                         }

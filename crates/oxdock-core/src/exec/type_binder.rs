@@ -362,6 +362,21 @@ pub enum BoundStepKind {
         message: BoundArg,
         default: Option<BoundArg>,
     },
+    Set {
+        var: String,
+        expr: oxdock_parser::Expr,
+    },
+    Await {
+        var: String,
+    },
+    Cancel {
+        var: String,
+    },
+    /// Static-declaration marker: `TYPE` is collected before the run,
+    /// so dispatch is a no-op and the kind carries zero payload (the
+    /// `BoundStep` zero-speculative-fields invariant forbids cloning
+    /// `name`/`target` strings nothing reads).
+    TypeAlias,
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -396,6 +411,10 @@ impl BoundStep {
             | BoundStepKind::Workspace(_)
             | BoundStepKind::ReadLine { .. }
             | BoundStepKind::Prompt { .. }
+            | BoundStepKind::Set { .. }
+            | BoundStepKind::Await { .. }
+            | BoundStepKind::Cancel { .. }
+            | BoundStepKind::TypeAlias
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -520,6 +539,13 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
                     message: lower_bound_arg(message),
                     default: default.as_ref().map(lower_bound_arg),
                 },
+                StepKind::Set { var, expr } => BoundStepKind::Set {
+                    var: var.clone(),
+                    expr: expr.clone(),
+                },
+                StepKind::Await { var } => BoundStepKind::Await { var: var.clone() },
+                StepKind::Cancel { var } => BoundStepKind::Cancel { var: var.clone() },
+                StepKind::TypeAlias { .. } => BoundStepKind::TypeAlias,
                 _ => BoundStepKind::Legacy(step.kind.clone()),
             };
             BoundStep {

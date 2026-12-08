@@ -1922,6 +1922,52 @@ green (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
 --workspace --no-deps --document-private-items` clean. B2-B12 SHAs
 stamp on explicit user commit request.
 
+Slice B13 landed (uncommitted, Set plus Await plus Cancel plus
+TypeAlias bound end to end): var-passthrough leaf quartet with no
+new resolver. `BoundStepKind` gains `Set { var: String, expr: Expr }`
+(var clones verbatim, `Expr` rides through unlowered like
+`BoundArg::Expr`, no expression binding smuggled in) plus `Await {
+var }` plus `Cancel { var }` plus unit `TypeAlias` (zero payload:
+the static marker's `name`/`target` are collected before the run, so
+cloning them into the bound kind would violate the
+zero-speculative-fields invariant); lowering adds four arms;
+`sync_env_needles` lists all four under `false` (only Env/Inherit
+shapes sync); dispatch calls `handlers::set_var_value` /
+`dispatch_await` / `dispatch_cancel` byte-identical to raw while
+`TypeAlias` stays the static no-op its raw arm already is;
+`Legacy(Set/Await/Cancel/TypeAlias)` fail closed with four new keys
+via one-line delegators plus four gate-table arms. Pins:
+`bound_set_serves_var` (var asserts `x` plus
+`sync_env_needles == false`; trailing bound `WRITE` proves the
+rebind lands under the verbatim name);
+`bound_await_joins_task` (miri-ignored thread spawn like all ASYNC
+tests; the task sleeps 2s before writing, and the in-script `READ`
+right after `AWAIT` observes the join, so a no-op `Await` dispatch
+reads before the write and fails red fast, which end-of-program
+reaping cannot rescue); `bound_cancel_cancels_task`
+(miri-ignored; 5s sleep task torn down, and the trailing `AWAIT`
+observes the kill via the await-cancelled key, while a no-op
+`Cancel` dispatch leaves the sleep running for the `AWAIT` to join
+cleanly, failing the expected error after 5s);
+`bound_type_alias_is_static_noop` (asserts the unit marker by
+position, `LET $x: T` plus `WRITE` prove the run stays green past
+it); one shared-harness pin (`TYPE T = STRING` compiles alone as
+steps[0], unlike lone `$x` mutation or task-less `AWAIT`/`CANCEL`
+which cannot) plus new shared `assert_bound_legacy_kind_fails_closed`
+owner collapsing all four hand-held harnesses (including B11's
+isolated pin) onto one-line callers. Neuters: fixed-var set / await
+/ cancel dispatches fail their asserts; no-op await dispatch fails
+the in-script read in 0.03s; no-op cancel dispatch fails the
+await-cancelled expectation after the 5s join; swapped set/await
+keys fail the fail-closed pins; byte-clean restores verified (md5,
+`cp` restore, never `git checkout`). Fifty-seven bound pins green.
+Gates: `cargo test --workspace --tests --no-fail-fast` 3061/0 across
+69 suites, `cargo clippy --workspace --all-targets --all-features
+-- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
+--workspace --no-deps --document-private-items` clean. B2-B13 SHAs
+stamp on explicit user commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is
