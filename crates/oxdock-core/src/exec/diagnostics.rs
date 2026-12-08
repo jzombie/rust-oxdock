@@ -5576,6 +5576,26 @@ pub fn eval_bound_legacy_isolated_inherit_env(step: &super::type_binder::BoundSt
     )
 }
 
+pub const KEY_DSL_EVAL_BOUND_LEGACY_READ_LINE: &str = "dsl.eval.bound_legacy_read_line";
+
+/// Bound program holds a raw `ReadLine` step: the binder never emits
+/// `Legacy` around `StepKind::ReadLine`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw arm.
+pub fn eval_bound_legacy_read_line(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_READ_LINE, "ReadLine", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_PROMPT: &str = "dsl.eval.bound_legacy_prompt";
+
+/// Bound program holds a raw `Prompt` step: the binder never emits
+/// `Legacy` around `StepKind::Prompt`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw arm.
+pub fn eval_bound_legacy_prompt(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_PROMPT, "Prompt", step)
+}
+
 pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";
 
 /// Bare word in template expansion where only `$` reads a binding.

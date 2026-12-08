@@ -354,6 +354,14 @@ pub enum BoundStepKind {
     IsolatedInheritEnv {
         keys: Vec<String>,
     },
+    ReadLine {
+        var: String,
+    },
+    Prompt {
+        var: String,
+        message: BoundArg,
+        default: Option<BoundArg>,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -386,6 +394,8 @@ impl BoundStep {
             | BoundStepKind::Unarchive { .. }
             | BoundStepKind::CopyGit { .. }
             | BoundStepKind::Workspace(_)
+            | BoundStepKind::ReadLine { .. }
+            | BoundStepKind::Prompt { .. }
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -500,6 +510,16 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
                 StepKind::IsolatedInheritEnv { keys } => {
                     BoundStepKind::IsolatedInheritEnv { keys: keys.clone() }
                 }
+                StepKind::ReadLine { var } => BoundStepKind::ReadLine { var: var.clone() },
+                StepKind::Prompt {
+                    var,
+                    message,
+                    default,
+                } => BoundStepKind::Prompt {
+                    var: var.clone(),
+                    message: lower_bound_arg(message),
+                    default: default.as_ref().map(lower_bound_arg),
+                },
                 _ => BoundStepKind::Legacy(step.kind.clone()),
             };
             BoundStep {

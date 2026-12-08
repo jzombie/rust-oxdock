@@ -6,7 +6,7 @@ use oxdock_fs::{EntryKind, GuardedPath, MockFs, WorkspaceFs, to_forward_slashes}
 use oxdock_parser::{Expr, Guard, GuardExpr, IoBinding, IoStream, STD_MODULE_NAME, StepKind};
 use oxdock_process::{
     BackgroundHandle, CommandContext, CommandMode, CommandOptions, CommandResult, CommandStdin,
-    MockProcessManager, MockRunCall, ProcessManager,
+    MockProcessManager, MockRunCall, ProcessManager, SharedInput,
 };
 use oxdock_sys_test_utils::{TestEnvGuard, can_create_symlinks, exit_status_from_code};
 use std::collections::HashMap;
@@ -9364,6 +9364,261 @@ fn bound_legacy_isolated_inherit_env_fails_closed() {
         err.key(),
         super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_ISOLATED_INHERIT_ENV,
         "top-level Legacy(IsolatedInheritEnv) never silently runs raw: {err:?}"
+    );
+}
+
+#[test]
+fn bound_read_line_serves_stdin() {
+    // Bound-ReadLine pin: the var copies verbatim (no template here)
+    // and dispatch reads the served stdin stream: `Null` stdin would
+    // fail with the needs-stdin key, so the run proves the handler
+    // executes on the bound path. The trailing bound `WRITE` proves
+    // the binding lands under the verbatim name.
+    let steps = crate::parse_script(indoc! {r#"
+        READ_LINE $line
+        WRITE out.txt "{{ $line }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let var = bound.iter().find_map(|step| {
+        if let super::type_binder::BoundStepKind::ReadLine { var } = &step.kind {
+            Some(var.clone())
+        } else {
+            None
+        }
+    });
+    assert_eq!(
+        var,
+        Some("line".to_string()),
+        "read_line var copies verbatim into the bound kind"
+    );
+    assert!(
+        !bound[0].sync_env_needles(),
+        "read_line never syncs assertion needles"
+    );
+    let input: SharedInput = Arc::new(Mutex::new(std::io::Cursor::new(b"served-line\n".to_vec())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Stream(input),
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound read_line dispatches");
+    assert_eq!(
+        file_content(&fs.snapshot(), "out.txt"),
+        b"served-line",
+        "bound dispatch binds the served stdin line"
+    );
+}
+
+#[test]
+fn bound_prompt_serves_embedded_default() {
+    // Bound-Prompt default pin (success-direction): the mock host is
+    // never a TTY, so `PROMPT` with a default binds it on the
+    // non-interactive path without reading stdin. Both embeds tamper
+    // in place; the file proves the default embed serves (a re-lower
+    // would bind `default-log-world`). The message embed rides the
+    // same resolve call but is unobservable on this path (it only
+    // names the stderr note), so the message gets its own
+    // error-direction pin below.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $who: STRING = "world"
+        PROMPT $answer "msg-log-{{ $who }}" "default-log-{{ $who }}"
+        WRITE out.txt "{{ $answer }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    assert!(
+        !bound[1].sync_env_needles(),
+        "prompt never syncs assertion needles"
+    );
+    let (var, message, default) = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Prompt {
+                var,
+                message,
+                default,
+            } = &mut step.kind
+            {
+                Some((var.clone(), message, default.as_mut()))
+            } else {
+                None
+            }
+        })
+        .expect("prompt lowers to BoundStepKind::Prompt");
+    assert_eq!(
+        var, "answer",
+        "prompt var copies verbatim into the bound kind"
+    );
+    let super::type_binder::BoundArg::Template(template) = message else {
+        panic!("message string lowers to a template");
+    };
+    let super::type_binder::BoundTemplatePart::Lit { text } = &mut template.parts[0] else {
+        panic!("first message part is the log literal");
+    };
+    *text = "msg-served-".to_string();
+    let default = default.expect("default lowers");
+    let super::type_binder::BoundArg::Template(template) = default else {
+        panic!("default string lowers to a template");
+    };
+    let super::type_binder::BoundTemplatePart::Lit { text } = &mut template.parts[0] else {
+        panic!("first default part is the log literal");
+    };
+    *text = "default-served-".to_string();
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound prompt binds its default without a TTY");
+    assert_eq!(
+        file_content(&fs.snapshot(), "out.txt"),
+        b"default-served-world",
+        "bound dispatch serves the embedded default"
+    );
+}
+
+#[test]
+fn bound_prompt_message_names_served_path() {
+    // Bound-Prompt message pin (error-direction by design): without a
+    // default the non-TTY path bails with the no-answer key naming
+    // the rendered message, so the tampered message lit pins the
+    // embed while the default pin above cannot observe it.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $who: STRING = "world"
+        PROMPT $answer "msg-log-{{ $who }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let message = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Prompt {
+                message, default, ..
+            } = &mut step.kind
+            {
+                assert!(default.is_none(), "message pin carries no default");
+                Some(message)
+            } else {
+                None
+            }
+        })
+        .expect("prompt lowers to BoundStepKind::Prompt");
+    let super::type_binder::BoundArg::Template(template) = message else {
+        panic!("message string lowers to a template");
+    };
+    let super::type_binder::BoundTemplatePart::Lit { text } = &mut template.parts[0] else {
+        panic!("first message part is the log literal");
+    };
+    *text = "msg-served-".to_string();
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("prompt without a default fails without a TTY");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_PROMPT_NO_ANSWER,
+        "served dispatch fails on the no-answer path: {err:?}"
+    );
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("msg-served-world"),
+        "bound dispatch serves the embedded message, got {text}"
+    );
+    assert!(
+        !text.contains("msg-log-world"),
+        "re-lowered source message must never reach the handler"
+    );
+}
+
+#[test]
+fn bound_legacy_read_line_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around
+    // `ReadLine`, so a hand-built `Legacy(ReadLine)` at top-level
+    // bound dispatch fails with the bound-legacy key instead of
+    // silently running the raw arm. Nested compound bodies stay raw
+    // and never reach this gate.
+    assert_bound_legacy_fails_closed(
+        "READ_LINE $line\n",
+        "ReadLine",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_READ_LINE,
+    );
+}
+
+#[test]
+fn bound_legacy_prompt_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around
+    // `Prompt`, so a hand-built `Legacy(Prompt)` at top-level bound
+    // dispatch fails with the bound-legacy key instead of silently
+    // running the raw arm. Nested compound bodies stay raw and never
+    // reach this gate.
+    assert_bound_legacy_fails_closed(
+        "PROMPT $answer \"msg\"\n",
+        "Prompt",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_PROMPT,
     );
 }
 

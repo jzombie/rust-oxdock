@@ -1985,6 +1985,20 @@ fn execute_bound_inner<P: ProcessManager>(
                         handlers::isolated_inherit_env(&mut cx, keys)?;
                         Ok(Flow::Done)
                     }
+                    BoundStepKind::ReadLine { var } => {
+                        handlers::read_line(&mut cx, var)?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::Prompt {
+                        var,
+                        message,
+                        default,
+                    } => {
+                        let message = super::args::resolve_bound_arg(message, &mut cx)?;
+                        let default = super::args::resolve_bound_arg_opt(default, &mut cx)?;
+                        handlers::prompt(&mut cx, var, &message, default.as_deref())?;
+                        Ok(Flow::Done)
+                    }
                     BoundStepKind::Legacy(kind) => {
                         // Single gate table for migrated families: the
                         // binder never emits `Legacy` around these, so
@@ -2060,6 +2074,12 @@ fn execute_bound_inner<P: ProcessManager>(
                                 return Err(step_diag::eval_bound_legacy_isolated_inherit_env(
                                     bstep,
                                 ));
+                            }
+                            StepKind::ReadLine { .. } => {
+                                return Err(step_diag::eval_bound_legacy_read_line(bstep));
+                            }
+                            StepKind::Prompt { .. } => {
+                                return Err(step_diag::eval_bound_legacy_prompt(bstep));
                             }
                             _ => {}
                         }

@@ -1881,6 +1881,47 @@ suites, `cargo clippy --workspace --all-targets --all-features
 green (advisories ok, bans ok, licenses ok, sources ok). B2-B11
 SHAs stamp on explicit user commit request.
 
+Slice B12 landed (uncommitted, ReadLine plus Prompt bound end to
+end): interactive-input leaf pair with no new resolver. `BoundStepKind`
+gains `ReadLine { var: String }` plus `Prompt { var: String, message:
+BoundArg, default: Option<BoundArg> }` (var and keys clone verbatim,
+mirroring the raw shapes; message rides the existing
+`resolve_bound_arg`, default the existing `resolve_bound_arg_opt`,
+like `Write`/`Append` contents); lowering adds two arms;
+`sync_env_needles` lists both under `false`; dispatch calls
+`handlers::read_line` / `handlers::prompt` byte-identical to raw;
+`Legacy(ReadLine)` / `Legacy(Prompt)` fail closed with the new
+`dsl.eval.bound_legacy_read_line` / `dsl.eval.bound_legacy_prompt`
+keys via one-line delegators plus two gate-table arms. Pins:
+`bound_read_line_serves_stdin` (var asserts verbatim plus
+`sync_env_needles == false`; served `Stream(Cursor("served-line\n"))`
+stdin feeds the bound dispatch while `Null` would fail with the
+needs-stdin key, and the trailing bound `WRITE` proves the binding
+lands under the verbatim name);
+`bound_prompt_serves_embedded_default` (success-direction: the mock
+host is never a TTY, so the default binds on the non-interactive
+path; message and default lits tamper in place, file asserts
+`default-served-world`; the message embed rides the same resolve
+call but is unobservable here since it only names the stderr note);
+`bound_prompt_message_names_served_path` (error-direction by design:
+no default fails with the no-answer key naming the served
+`msg-served-world`, which a re-lowered run would render as
+`msg-log-world`); two fail-closed pins with the new keys (prompt
+rides the shared harness over a compiling `PROMPT $answer "msg"`
+script). Neuters: fixed-var read_line dispatch leaves `$line`
+unbound and fails the file assert; fixed-default prompt dispatch
+binds the log default and fails the served assert; empty-template
+message dispatch fails the served-message assert; swapped
+read_line/prompt keys fail both fail-closed pins; byte-clean
+restores verified (md5, `cp` restore, never `git checkout`).
+Forty-nine bound pins green. Gates:
+`cargo test --workspace --tests --no-fail-fast` 3053/0 across 69
+suites, `cargo clippy --workspace --all-targets --all-features
+-- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
+--workspace --no-deps --document-private-items` clean. B2-B12 SHAs
+stamp on explicit user commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is
