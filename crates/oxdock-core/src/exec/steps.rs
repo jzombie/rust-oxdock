@@ -1914,6 +1914,45 @@ fn execute_bound_inner<P: ProcessManager>(
                         handlers::symlink(&mut cx, from_workspace.clone(), &from, &to)?;
                         Ok(Flow::Done)
                     }
+                    BoundStepKind::Ls(arg) => {
+                        let resolved = super::args::resolve_bound_arg_opt(arg, &mut cx)?;
+                        handlers::ls(&mut cx, &resolved)?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::Read(arg) => {
+                        let resolved = super::args::resolve_bound_arg_opt(arg, &mut cx)?;
+                        handlers::read(&mut cx, &resolved)?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::Archive { src, dst, raw } => {
+                        let src = super::args::resolve_bound_arg(src, &mut cx)?;
+                        let dst = super::args::resolve_bound_arg(dst, &mut cx)?;
+                        handlers::archive(&mut cx, &src, &dst, *raw)?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::Unarchive {
+                        src,
+                        dst,
+                        max_bytes,
+                    } => {
+                        let src = super::args::resolve_bound_arg(src, &mut cx)?;
+                        let dst = super::args::resolve_bound_arg(dst, &mut cx)?;
+                        let cap = super::args::resolve_bound_arg_opt(max_bytes, &mut cx)?;
+                        handlers::unarchive(&mut cx, &src, &dst, cap.as_deref())?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::CopyGit {
+                        rev,
+                        from,
+                        to,
+                        include_dirty,
+                    } => {
+                        let rev = super::args::resolve_bound_arg(rev, &mut cx)?;
+                        let from = super::args::resolve_bound_arg(from, &mut cx)?;
+                        let to = super::args::resolve_bound_arg(to, &mut cx)?;
+                        handlers::copy_git(&mut cx, &rev, &from, &to, *include_dirty)?;
+                        Ok(Flow::Done)
+                    }
                     BoundStepKind::Legacy(kind) => {
                         // Single gate table for migrated families: the
                         // binder never emits `Legacy` around these, so
@@ -1963,6 +2002,21 @@ fn execute_bound_inner<P: ProcessManager>(
                             }
                             StepKind::Symlink { .. } => {
                                 return Err(step_diag::eval_bound_legacy_symlink(bstep));
+                            }
+                            StepKind::Ls(_) => {
+                                return Err(step_diag::eval_bound_legacy_ls(bstep));
+                            }
+                            StepKind::Read(_) => {
+                                return Err(step_diag::eval_bound_legacy_read(bstep));
+                            }
+                            StepKind::Archive { .. } => {
+                                return Err(step_diag::eval_bound_legacy_archive(bstep));
+                            }
+                            StepKind::Unarchive { .. } => {
+                                return Err(step_diag::eval_bound_legacy_unarchive(bstep));
+                            }
+                            StepKind::CopyGit { .. } => {
+                                return Err(step_diag::eval_bound_legacy_copy_git(bstep));
                             }
                             _ => {}
                         }

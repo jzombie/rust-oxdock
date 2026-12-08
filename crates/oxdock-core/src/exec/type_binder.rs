@@ -329,6 +329,24 @@ pub enum BoundStepKind {
         from: BoundArg,
         to: BoundArg,
     },
+    Ls(Option<BoundArg>),
+    Read(Option<BoundArg>),
+    Archive {
+        src: BoundArg,
+        dst: BoundArg,
+        raw: bool,
+    },
+    Unarchive {
+        src: BoundArg,
+        dst: BoundArg,
+        max_bytes: Option<BoundArg>,
+    },
+    CopyGit {
+        rev: BoundArg,
+        from: BoundArg,
+        to: BoundArg,
+        include_dirty: bool,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -355,7 +373,12 @@ impl BoundStep {
             | BoundStepKind::AppendLine { .. }
             | BoundStepKind::Remove { .. }
             | BoundStepKind::Install { .. }
-            | BoundStepKind::Symlink { .. } => false,
+            | BoundStepKind::Symlink { .. }
+            | BoundStepKind::Ls(_)
+            | BoundStepKind::Read(_)
+            | BoundStepKind::Archive { .. }
+            | BoundStepKind::Unarchive { .. }
+            | BoundStepKind::CopyGit { .. } => false,
             BoundStepKind::Env { .. } => true,
             BoundStepKind::Legacy(kind) => matches!(
                 kind,
@@ -438,6 +461,33 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
                     from_workspace: from_workspace.clone(),
                     from: lower_bound_arg(from),
                     to: lower_bound_arg(to),
+                },
+                StepKind::Ls(arg) => BoundStepKind::Ls(arg.as_ref().map(lower_bound_arg)),
+                StepKind::Read(arg) => BoundStepKind::Read(arg.as_ref().map(lower_bound_arg)),
+                StepKind::Archive { src, dst, raw } => BoundStepKind::Archive {
+                    src: lower_bound_arg(src),
+                    dst: lower_bound_arg(dst),
+                    raw: *raw,
+                },
+                StepKind::Unarchive {
+                    src,
+                    dst,
+                    max_bytes,
+                } => BoundStepKind::Unarchive {
+                    src: lower_bound_arg(src),
+                    dst: lower_bound_arg(dst),
+                    max_bytes: max_bytes.as_ref().map(lower_bound_arg),
+                },
+                StepKind::CopyGit {
+                    rev,
+                    from,
+                    to,
+                    include_dirty,
+                } => BoundStepKind::CopyGit {
+                    rev: lower_bound_arg(rev),
+                    from: lower_bound_arg(from),
+                    to: lower_bound_arg(to),
+                    include_dirty: *include_dirty,
                 },
                 _ => BoundStepKind::Legacy(step.kind.clone()),
             };

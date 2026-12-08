@@ -1746,6 +1746,89 @@ suites, `cargo clippy --workspace --all-targets --all-features
 green (advisories ok, bans ok, licenses ok, sources ok). B2-B8 SHAs
 stamp on explicit user commit request.
 
+Slice B9 landed (uncommitted, Ls plus Read plus Archive plus
+Unarchive bound end to end): read/list and archive-transfer leaves
+with static passthroughs and no new resolver. `BoundStepKind` gains
+`Ls(Option<BoundArg>)`, `Read(Option<BoundArg>)`, `Archive { src:
+BoundArg, dst: BoundArg, raw: bool }`, and `Unarchive { src:
+BoundArg, dst: BoundArg, max_bytes: Option<BoundArg> }` (the `raw`
+bool copies verbatim, like `Remove`'s `recursive`; the `Option`
+args ride the existing `resolve_bound_arg_opt`, like
+`Write`/`Append` contents); lowering applies `lower_bound_arg` per
+end with `.as_ref().map` over the options; `sync_env_needles` lists
+all four under `false`; dispatch resolves in raw order
+(src-then-dst-then-cap on Unarchive) and calls `handlers::ls` /
+`handlers::read` / `handlers::archive` / `handlers::unarchive`
+byte-identical to raw; `Legacy(Ls)` / `Legacy(Read)` /
+`Legacy(Archive)` / `Legacy(Unarchive)` fail closed with the new
+`dsl.eval.bound_legacy_ls` / `dsl.eval.bound_legacy_read` /
+`dsl.eval.bound_legacy_archive` /
+`dsl.eval.bound_legacy_unarchive` keys via one-line delegators, each
+adding one arm to the B8 `match kind` gate table. Pins:
+`bound_ls_serves_embedded_template` (error-direction by design:
+MockFs rejects all directory listings, so the pin asserts the
+failure message names the served path); `bound_read_serves_embedded_template`
+(success-direction: both spellings seeded with disjoint bodies, lit
+tampered via `str::replace`, stdout sink asserts the served `"A"`,
+with a fn-local `VecSink` mirroring the Echo pin since the sink
+type is test-local, not shared);
+`bound_archive_serves_embedded_templates` (error-direction by
+design: MockFs rejects the parent listing, so the pin asserts the
+failure message names both served paths, plus a static `raw == true`
+assert proving the `--raw` flag copies verbatim);
+`bound_unarchive_serves_embedded_templates` (invalid-cap direction
+by design: all three embeds tampered, cap `"1MB"` to `"bogus"`, so
+the pin asserts the bad-max-bytes key naming both served paths,
+which a re-lowered run would render as the valid cap plus the `log`
+spellings under the unarchive key instead); four fail-closed pins
+with the new keys. Neuters: fixed-path ls/read/archive fail the
+served asserts; fixed-path unarchive plus fixed-valid-cap unarchive
+fail the message and key asserts respectively (proving src/dst and
+cap binds each serve); swapped keys fail all four fail-closed pins;
+byte-clean restores verified (md5, `cp` restore, never `git
+checkout`). Thirty-six bound pins green. Gates:
+`cargo test --workspace --tests --no-fail-fast` 3040/0 across 69
+suites, `cargo clippy --workspace --all-targets --all-features
+-- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok). B2-B9 SHAs
+stamp on explicit user commit request.
+
+Slice B10 landed (uncommitted, CopyGit bound end to end plus
+test-hygiene fold-in): rev/from/to triple leaf with a static
+passthrough and no new resolver. `BoundStepKind` gains `CopyGit {
+rev: BoundArg, from: BoundArg, to: BoundArg, include_dirty: bool }`
+(the flag copies verbatim, like `Archive`'s `raw`); lowering
+applies `lower_bound_arg` to all three ends;
+`sync_env_needles` lists it under `false`; dispatch resolves
+rev-then-from-then-to and calls `handlers::copy_git` byte-identical
+to raw (the host `Copy` branch stays on `Legacy`: `Copy` still
+rides `remote::copy_transfer` with raw `&Arg`s); `Legacy(CopyGit)`
+fails closed with the new `dsl.eval.bound_legacy_copy_git` key via
+a one-line delegator plus one gate-table arm. Pins:
+`bound_copy_git_serves_embedded_templates` (error-direction by
+design: MockFs rejects all git copies, so the pin asserts the
+failure message names the served rev plus both served paths, plus a
+static `include_dirty == true` assert proving the
+`--include-dirty` flag copies verbatim); `bound_legacy_copy_git_fails_closed`
+rides the new shared harness. Hygiene (carried forward from
+review): all eighteen `bound_legacy_*_fails_closed` pins collapse
+onto one test-local `assert_bound_legacy_fails_closed(script,
+kind_name, expected_key)` harness (per-pin comments stay
+kind-specific; the `expect_err` context standardizes since the test
+name already carries the kind); the two verbatim `VecSink` copies
+(Echo pin, Read pin) lift into one test-module owner with a
+single-ownership doc comment. Neuters: fixed-path copy_git fails
+the served-message assert; swapped copy_git key fails the new
+fail-closed pin; swapped ls key spot-checks the refactored harness
+(a shared-harness regression would green all eighteen pins
+falsely); byte-clean restores verified (md5, `cp` restore, never
+`git checkout`). Thirty-eight bound pins green. Gates:
+`cargo test --workspace --tests --no-fail-fast` 3042/0 across 69
+suites, `cargo clippy --workspace --all-targets --all-features
+-- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok). B2-B10
+SHAs stamp on explicit user commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

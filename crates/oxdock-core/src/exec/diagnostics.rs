@@ -5483,6 +5483,61 @@ pub fn eval_bound_legacy_symlink(step: &super::type_binder::BoundStep) -> Diagno
     eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_SYMLINK, "Symlink", step)
 }
 
+pub const KEY_DSL_EVAL_BOUND_LEGACY_LS: &str = "dsl.eval.bound_legacy_ls";
+
+/// Bound program holds a raw `Ls` step: the binder never emits
+/// `Legacy` around `StepKind::Ls`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw
+/// arm.
+pub fn eval_bound_legacy_ls(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_LS, "Ls", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_READ: &str = "dsl.eval.bound_legacy_read";
+
+/// Bound program holds a raw `Read` step: the binder never emits
+/// `Legacy` around `StepKind::Read`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw
+/// arm.
+pub fn eval_bound_legacy_read(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_READ, "Read", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_ARCHIVE: &str = "dsl.eval.bound_legacy_archive";
+
+/// Bound program holds a raw `Archive` step: the binder never emits
+/// `Legacy` around `StepKind::Archive`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw
+/// arm.
+pub fn eval_bound_legacy_archive(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_ARCHIVE, "Archive", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_UNARCHIVE: &str = "dsl.eval.bound_legacy_unarchive";
+
+/// Bound program holds a raw `Unarchive` step: the binder never emits
+/// `Legacy` around `StepKind::Unarchive`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw
+/// arm.
+pub fn eval_bound_legacy_unarchive(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_UNARCHIVE, "Unarchive", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_COPY_GIT: &str = "dsl.eval.bound_legacy_copy_git";
+
+/// Bound program holds a raw `CopyGit` step: the binder never emits
+/// `Legacy` around `StepKind::CopyGit`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw
+/// arm.
+pub fn eval_bound_legacy_copy_git(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_COPY_GIT, "CopyGit", step)
+}
+
 pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";
 
 /// Bare word in template expansion where only `$` reads a binding.
