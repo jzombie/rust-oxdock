@@ -1279,7 +1279,7 @@ union narrowing and missing-return detection across untaken arms.
     --all-features -- -D warnings` clean, `cargo fmt --check`
     clean, `cargo deny check` green (advisories ok, bans ok,
     licenses ok, sources ok).
-    Slice PR4-18 landed (uncommitted, dead whole-key extractor
+    Slice PR4-18 landed (committed as 469260b3, dead whole-key extractor
     deleted): `oxdock_parser::template::placeholder_vars` deleted
     (zero production callers after PR4-16/17; its whole-key
     `classify` plus `split_placeholder_args` call loop survived
@@ -1302,6 +1302,119 @@ union narrowing and missing-return detection across untaken arms.
     --workspace --all-targets --all-features -- -D warnings` clean,
     `cargo fmt --check` clean, `cargo deny check` green
     (advisories ok, bans ok, licenses ok, sources ok).
+
+## 6b. BoundStep executor spine (Slice B1: Echo first)
+
+Direction lock (Option 1, executor spine first; design confirmed
+before coding):
+
+* Rejected Option 2 (static rides binder with key change):
+  PR4-15..PR4-18 already eliminated every double classification,
+  double arg split, and dead extractor in `check_template_env`;
+  churning a pinned `dsl.check.*` key buys marginal dedup at the
+  cost of a breaking diagnostic-contract change.
+* Rejected Option 3 (`BoundStep::Expand` external binding): building
+  external `.tmpl` binding against `ScopeViewId` before the
+  `BoundProgram` / `BoundStep` execution spine exists puts the
+  feature ahead of its host container. Land the executor spine
+  first; `BoundStep::Expand` slots into it cleanly afterward.
+* Rejected Option 4 (`resolve_arg_state` twin collapse): low-leverage
+  local cleanup; unblocks nothing in the `BoundStep` cutover and
+  rides as a filler slice later if still live after `BoundStep`
+  lands.
+
+Confirmed lock points:
+
+1. Per-unit `steps: Vec<BoundStep>` on `BoundProgramData`. No
+   multi-unit `BoundProgram` wrapper before cross-unit bound
+   dispatch exists.
+2. Flipping `run_steps_with_manager` in B1-b, with a hard invariant:
+   no silent fallback to raw `execute_steps` on the compiled path.
+   Either consume the retained entry-unit `BoundProgramData.steps`
+   with a fail-closed error if missing, or thread the bound steps
+   directly from compilation.
+3. Two-sub-slice split (B1-a / B1-b): extract the per-step driver in
+   B1-a behind a named step-view bundle (zero positional bool/usize
+   soup, zero behavior change); land `BoundStep` plus Echo plus
+   `execute_bound_program` plus the `dsl.eval.bound_legacy_echo`
+   fail-closed guard plus the `run_steps_with_manager` cutover in
+   B1-b.
+
+Mandatory adjustments (locked before B1-a coding):
+
+1. `LoweredStep::Block` parity verified before flattening:
+   `lower_blocks` (`closure.rs`) emits `Block { guard: None, .. }`
+   always (guard lives only on synthetic trees); leaves carry
+   zeroed `scope_enter`/`scope_exit` with nesting in `Block` nodes,
+   while the raw `execute_steps_inner` (`steps.rs`) dispatches scope
+   purely through `step.scope_enter`/`scope_exit` markers plus
+   `guard_option_allows`. `BoundProgramData.steps` must stay 1:1
+   with the exact top-level `Step` slice the raw loop executes. If
+   `Block` is a purely compile-time wrapper around already-flat
+   steps, recursing inline is sound; if `Block` ever carries its own
+   guard or runtime control-flow boundary the raw loop dispatches
+   as a compound `Step`, it stays `BoundStep::Legacy(Step)` until
+   compound steps migrate.
+2. Arg carrier named `BoundArg` / `BoundArgPart` (not
+   `BoundEchoArg` / `BoundEchoPart`): the three variants
+   (`Template(BoundTemplate)`, `Parts(Vec<BoundArgPart>)`,
+   `Expr(Expr)`) mirror `oxdock_parser::Arg` / `ArgPart` with zero
+   speculative fields, so B2 (`Env`, `Set`, `Run`, ...) reuses the
+   carrier without churning `type_binder.rs`.
+
+Remaining B1-a / B1-b invariants:
+
+* `BoundEcho` carries only fields actually read by the
+  driver/dispatch (`site`, `guard`, `scope_enter`, `scope_exit`,
+  `arg`).
+* `BoundArg` evaluation rides `expand_bound_template`,
+  `evaluate_expr`, and `format_value_for_string` directly (no
+  retention lookup, no re-lowering fallback, byte-identical
+  diagnostic keys and formatting to `resolve_arg_at`).
+* `BoundStep::Legacy(step)` holding `StepKind::Echo` fails closed
+  with `dsl.eval.bound_legacy_echo` at top-level bound dispatch
+  (nested compound bodies stay raw until compound `BoundStep`
+  migration).
+* Both sub-slices land with pins, neuters, and completed
+  full-workspace gates (`cargo test --workspace --tests
+  --no-fail-fast`, `cargo clippy --workspace --all-targets
+  --all-features -- -D warnings`, `cargo fmt --check`,
+  `cargo deny check`) before audit.
+
+Slice B1-a landed (uncommitted, per-step driver extraction, zero
+behavior change, amended per review to a step-agnostic dispatch
+boundary): the `execute_steps_inner` loop body moves into the
+`drive_step` owner behind private `StepView` (site plus guard plus
+scope-enter plus scope-exit plus idx plus generation plus
+`sync_env_needles` flag plus optional raw slice) and `DriveStep`
+(state plus process plus view plus `dispatch` plus `wrap_err`
+policies) bundles. The raw loop supplies
+`execute_single_step_with_generation` as `dispatch` and
+`step_error` as `wrap_err`, with `steps: Some(steps)` so keeper
+expiry and needle sync keep slice identity; bound steps will pass
+`steps: None` (expiry and needle sync skipped) with their own
+policies and no driver rewrite. Suite green is the pin (no new
+behavior to pin; every existing execution path rides the moved
+owner). Neuter note: the move is verbatim, so inversion is
+structural (restore/expiry reordered past the `?` diverges
+observably on failing steps with pending scope exits). Gates:
+`cargo test --workspace --tests --no-fail-fast` 3004/0 across 69
+suites, `cargo clippy --workspace --all-targets --all-features
+-- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok).
+
+Slice B1-b (Echo bound end to end): pending. Shapes
+(`BoundStep::{Echo(BoundEcho), Legacy(Step)}`,
+`BoundEcho{ site, guard, scope_enter, scope_exit, arg: BoundArg }`,
+`BoundArg::{Template, Parts, Expr}`) beside
+`BoundTemplate`/`BoundProgramData`, binder walk over the same leaf
+walk (recurse `Block` bodies inline per the parity check, every
+other leaf clones into `Legacy`), `BoundProgramData.steps`
+retained per unit, `execute_bound_program` through the shared
+driver, `Legacy(Echo)` fail-closed `dsl.eval.bound_legacy_echo`,
+`run_steps_with_manager` cutover with no silent raw fallback, raw
+`Echo` arm retained until raw-loop retirement. Pins: tamper-embed
+serves end to end; legacy-Echo fails closed; neuters invert each.
 
 ## 7. Acceptance
 

@@ -1271,6 +1271,128 @@ struct InnerArgs<'a, P: ProcessManager> {
     wait_at_end: bool,
 }
 
+/// Positional identity of one loop iteration, step agnostic: the
+/// site, guard, scope counts, index, generation, env needle sync
+/// flag, and optional raw slice. Single owner so the driver and
+/// every loop (raw and bound) cannot disagree on identity. The raw
+/// slice stays `Some` on the raw path (keeper expiry and needle
+/// sync need slice identity); bound steps pass `None` and skip
+/// both.
+struct StepView<'a> {
+    site: super::type_binder::DefSite,
+    guard: Option<&'a oxdock_parser::GuardExpr>,
+    scope_enter: usize,
+    scope_exit: usize,
+    idx: usize,
+    generation: usize,
+    sync_env_needles: bool,
+    steps: Option<&'a [Step]>,
+}
+
+/// Bundled per-step driver input: mutable engine handles plus the
+/// step view plus dispatch and error wrap policies. One struct
+/// parameter so the driver takes no positional bool or usize soup.
+/// Raw execution supplies `execute_single_step_with_generation`
+/// and `step_error`; bound execution supplies its own dispatch and
+/// wrap without rewriting the driver.
+struct DriveStep<'a, 'b, P, D, W>
+where
+    P: ProcessManager,
+    D: FnOnce(&mut ExecState<P>, &mut P) -> DiagnosticResult<Flow>,
+    W: FnOnce(Diagnostic) -> Diagnostic,
+{
+    state: &'a mut ExecState<P>,
+    process: &'a mut P,
+    view: StepView<'b>,
+    dispatch: D,
+    wrap_err: W,
+}
+
+/// Single owner for one indexed step: cancel check, guard gate,
+/// scope-enter pushes, dispatch policy, position wrap policy,
+/// scope-exit restore, and keeper expiry (raw slice only).
+/// Verbatim semantics of the former `execute_steps_inner` loop, so
+/// the raw loop rides it with zero behavior change and the bound
+/// loop reuses it directly.
+fn drive_step<P, D, W>(args: DriveStep<'_, '_, P, D, W>) -> DiagnosticResult<Flow>
+where
+    P: ProcessManager,
+    D: FnOnce(&mut ExecState<P>, &mut P) -> DiagnosticResult<Flow>,
+    W: FnOnce(Diagnostic) -> Diagnostic,
+{
+    let DriveStep {
+        state,
+        process,
+        view,
+        dispatch,
+        wrap_err,
+    } = args;
+    let StepView {
+        site,
+        guard,
+        scope_enter,
+        scope_exit,
+        idx,
+        generation,
+        sync_env_needles,
+        steps,
+    } = view;
+    // Check for cancellation before each step
+    if state.cancel_token.load(Ordering::SeqCst) {
+        return Err(step_diag::eval_async_cancelled());
+    }
+    // Block-guard marking: the block's own static guard decides
+    // (see `enter_block_scope`), not the opening step's combined
+    // guard, so a live block whose first inner step carries its
+    // own failing guard still marks. The push itself stays
+    // structural either way.
+    let should_run = guard_option_allows(guard, &state.envs);
+    if scope_enter > 0 {
+        let unit = super::import::active_unit_key(state);
+        for _ in 0..scope_enter {
+            state.enter_block_scope(&unit, site);
+        }
+    }
+    // One position wrap per iteration: the closure funnels every
+    // error path (including `?` inside match arms, which would
+    // otherwise return past a post-hoc wrap) through the wrap
+    // policy.
+    let flow_result: DiagnosticResult<Flow> = (|| {
+        if !should_run {
+            Ok(Flow::Done)
+        } else {
+            let flow = dispatch(state, process)?;
+            if sync_env_needles && let Some(steps) = steps {
+                sync_iteration_assert_needles(state, steps, generation)?;
+            }
+            Ok(flow)
+        }
+    })()
+    .map_err(wrap_err);
+
+    let restore_result = restore_scopes(state, scope_exit);
+    // Keeper expiry: drop spawn-time pins whose final producer step
+    // just completed, so later consumer steps in the same task observe
+    // EOF. Gated on slice identity, so nested bodies executing through
+    // this same loop never discharge the worker's top-level map.
+    // Bound steps carry no raw slice and skip expiry.
+    let expiry_drained = if let Some(steps) = steps {
+        if let Some(expiry) = state.keeper_expiry.as_mut() {
+            expiry.expire_step(steps, idx)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if expiry_drained {
+        state.keeper_expiry = None;
+    }
+    let flow = flow_result?;
+    restore_result?;
+    Ok(flow)
+}
+
 fn execute_steps_inner<P: ProcessManager>(args: InnerArgs<'_, P>) -> DiagnosticResult<Flow> {
     let InnerArgs {
         state,
@@ -1289,34 +1411,26 @@ fn execute_steps_inner<P: ProcessManager>(args: InnerArgs<'_, P>) -> DiagnosticR
     pre_register_assertions(state, steps, generation)?;
 
     for (idx, step) in steps.iter().enumerate() {
-        // Check for cancellation before each step
-        if state.cancel_token.load(Ordering::SeqCst) {
-            return Err(step_diag::eval_async_cancelled());
-        }
-        // Block-guard marking: the block's own static guard decides
-        // (see `enter_block_scope`), not the opening step's combined
-        // guard, so a live block whose first inner step carries its
-        // own failing guard still marks. The push itself stays
-        // structural either way.
-        let should_run = guard_option_allows(step.guard.as_ref(), &state.envs);
-        if step.scope_enter > 0 {
-            let unit = super::import::active_unit_key(state);
-            for _ in 0..step.scope_enter {
-                state.enter_block_scope(&unit, super::type_binder::DefSite::from_step(step));
-            }
-        }
-        // One position wrap per iteration: the closure funnels every
-        // error path (including `?` inside match arms, which would
-        // otherwise return past a post-hoc wrap) through `step_error`.
-        let flow_result: DiagnosticResult<Flow> = (|| {
-            if !should_run {
-                Ok(Flow::Done)
-            } else {
-                // Every step runs the shared single-step pipeline in
-                // `execute_single_step_with_generation`, whose trailing
-                // `compound_step_pat!` arm runs the Flow path, so the two
-                // loops can never drift.
-                let flow = execute_single_step_with_generation(SingleStepArgs {
+        let flow = drive_step(DriveStep {
+            state,
+            process,
+            view: StepView {
+                site: super::type_binder::DefSite::from_step(step),
+                guard: step.guard.as_ref(),
+                scope_enter: step.scope_enter,
+                scope_exit: step.scope_exit,
+                idx,
+                generation,
+                sync_env_needles: matches!(
+                    &step.kind,
+                    StepKind::Env { .. }
+                        | StepKind::InheritEnv { .. }
+                        | StepKind::IsolatedInheritEnv { .. }
+                ),
+                steps: Some(steps),
+            },
+            dispatch: |state: &mut ExecState<P>, process: &mut P| {
+                execute_single_step_with_generation(SingleStepArgs {
                     state,
                     process,
                     cmd: &step.kind,
@@ -1330,35 +1444,10 @@ fn execute_steps_inner<P: ProcessManager>(args: InnerArgs<'_, P>) -> DiagnosticR
                     stdin_pipe: stdin_pipe.clone(),
                     tty: None,
                     site: super::type_binder::DefSite::from_step(step),
-                })?;
-                if matches!(
-                    &step.kind,
-                    StepKind::Env { .. }
-                        | StepKind::InheritEnv { .. }
-                        | StepKind::IsolatedInheritEnv { .. }
-                ) {
-                    sync_iteration_assert_needles(state, steps, generation)?;
-                }
-                Ok(flow)
-            }
-        })()
-        .map_err(|err| step_error(steps, step, idx, err));
-
-        let restore_result = restore_scopes(state, step.scope_exit);
-        // Keeper expiry: drop spawn-time pins whose final producer step
-        // just completed, so later consumer steps in the same task observe
-        // EOF. Gated on slice identity, so nested bodies executing through
-        // this same loop never discharge the worker's top-level map.
-        let expiry_drained = if let Some(expiry) = state.keeper_expiry.as_mut() {
-            expiry.expire_step(steps, idx)
-        } else {
-            false
-        };
-        if expiry_drained {
-            state.keeper_expiry = None;
-        }
-        let flow = flow_result?;
-        restore_result?;
+                })
+            },
+            wrap_err: |err| step_error(steps, step, idx, err),
+        })?;
         match flow {
             Flow::Done => {}
             Flow::Break { .. } | Flow::Continue { .. } | Flow::Return { .. } => {
