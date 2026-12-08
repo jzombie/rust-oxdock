@@ -1381,19 +1381,20 @@ Remaining B1-a / B1-b invariants:
   --all-features -- -D warnings`, `cargo fmt --check`,
   `cargo deny check`) before audit.
 
-Slice B1-a landed (uncommitted, per-step driver extraction, zero
+Slice B1-a landed (committed as 50cb3605, per-step driver extraction, zero
 behavior change, amended per review to a step-agnostic dispatch
 boundary): the `execute_steps_inner` loop body moves into the
 `drive_step` owner behind private `StepView` (site plus guard plus
 scope-enter plus scope-exit plus idx plus generation plus
-`sync_env_needles` flag plus optional raw slice) and `DriveStep`
+`sync_env_needles` flag plus raw slice) and `DriveStep`
 (state plus process plus view plus `dispatch` plus `wrap_err`
 policies) bundles. The raw loop supplies
 `execute_single_step_with_generation` as `dispatch` and
-`step_error` as `wrap_err`, with `steps: Some(steps)` so keeper
-expiry and needle sync keep slice identity; bound steps will pass
-`steps: None` (expiry and needle sync skipped) with their own
-policies and no driver rewrite. Suite green is the pin (no new
+`step_error` as `wrap_err` over the shared slice, so keeper
+expiry and needle sync keep slice identity; the bound loop
+supplies its own policies over the same 1:1 slice with no driver
+rewrite (amend: the `Option` is gone, both loops pass the plain
+slice). Suite green is the pin (no new
 behavior to pin; every existing execution path rides the moved
 owner). Neuter note: the move is verbatim, so inversion is
 structural (restore/expiry reordered past the `?` diverges
@@ -1403,18 +1404,57 @@ suites, `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
 green (advisories ok, bans ok, licenses ok, sources ok).
 
-Slice B1-b (Echo bound end to end): pending. Shapes
-(`BoundStep::{Echo(BoundEcho), Legacy(Step)}`,
-`BoundEcho{ site, guard, scope_enter, scope_exit, arg: BoundArg }`,
-`BoundArg::{Template, Parts, Expr}`) beside
-`BoundTemplate`/`BoundProgramData`, binder walk over the same leaf
-walk (recurse `Block` bodies inline per the parity check, every
-other leaf clones into `Legacy`), `BoundProgramData.steps`
-retained per unit, `execute_bound_program` through the shared
-driver, `Legacy(Echo)` fail-closed `dsl.eval.bound_legacy_echo`,
-`run_steps_with_manager` cutover with no silent raw fallback, raw
-`Echo` arm retained until raw-loop retirement. Pins: tamper-embed
-serves end to end; legacy-Echo fails closed; neuters invert each.
+Slice B1-b landed (uncommitted, Echo bound end to end): new
+`type_binder::BoundStep::{Echo(BoundEcho), Legacy(Step)}`,
+`BoundEcho{ site, guard, scope_enter, scope_exit, arg }`,
+`BoundArg::{Template(BoundTemplate), Parts(Vec<BoundArgPart>),
+Expr(Expr)}` mirroring `oxdock_parser::Arg` / `ArgPart` with zero
+speculative fields, plus `lower_bound_arg` /
+`lower_bound_steps` single lowering owners.
+`BindProgramInput` gains `top_steps: &[Step]` and
+`BoundProgramData` gains `steps: Vec<BoundStep>` (one entry per
+input step in order). Deviation from the draft (recurse `Block`
+bodies inline): the walk binds from the raw top-level slice
+directly, so the bound sequence is 1:1 with the executed slice by
+construction with byte-identical scope markers; the folded `Block`
+tree stays the scope walk's input alone and no marker
+reconstruction exists to drift. `Block` parity verified
+(`lower_blocks` emits `guard: None` always). `compile_closure`
+passes entry steps for `ENTRY` and loaded file steps per file unit;
+`RetainedClosure` gains per-unit `steps` with the same
+`retention_key` loop. `args::resolve_bound_arg` mirrors
+`resolve_arg_at` over the embed (no retention lookup, no
+re-lower; `expand_bound_template`, `evaluate_expr`,
+`format_value_for_string` directly, byte-identical keys).
+`steps.rs` gains `BoundProgramArgs`, `execute_bound_program`
+(outer alloc plus teardown plus cleanup mirroring `execute_steps`),
+and `execute_bound_inner` driving each bound step through the
+shared `drive_step` (`Echo` skips needle sync via
+`sync_env_needles: false` but keeps keeper expiry parity through
+the shared 1:1 slice; `Legacy` reuses the raw needle rule and
+embedded-clone dispatch; `Legacy(Echo)` fails
+closed with the new `dsl.eval.bound_legacy_echo` key inside
+dispatch so positions wrap). Amend (review): the as-landed
+`steps: None` on `Echo` silently disabled keeper expiry, so the
+`Option` is gone: `StepView.steps` is the plain slice again and
+both arms pass the shared slice. The end-of-pipeline reap tail moves
+verbatim into the shared `reap_pipeline_end` owner ridden by both
+inners. `finish_run` flips to the bound loop, reading retained
+entry-unit steps through an `Arc` clone and failing closed with
+`dsl.eval.closure_missing` when absent; no raw fallback on the
+compiled path. Raw `Echo` arm retained for raw-loop callers;
+direct `execute_steps` callers (tests, MCP synthetics, nested
+bodies, imports) keep the raw path. Pins:
+`bound_echo_serves_embedded_template` (tampered retained literal
+serves end to end through `execute_bound_program`; neuter:
+empty-message dispatch fails it) and
+`bound_legacy_echo_fails_closed` (hand-built `Legacy(Echo)`
+asserts the new key; neuter: routing to raw dispatch fails the
+pin); byte-clean restores verified. Gates:
+`cargo test --workspace --tests --no-fail-fast` 3006/0 across 69
+suites, `cargo clippy --workspace --all-targets --all-features
+-- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok).
 
 ## 7. Acceptance
 

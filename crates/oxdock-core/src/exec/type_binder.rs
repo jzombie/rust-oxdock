@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use oxdock_diagnostics::DiagnosticResult;
-use oxdock_parser::{GuardExpr, StepKind, TypeTag};
+use oxdock_parser::{Arg, ArgPart, GuardExpr, StepKind, TypeTag};
 
 use super::closure::{LoweredStep, SitedDirective, UnitId};
 
@@ -238,6 +238,95 @@ pub struct SitedTemplate {
     pub site: DefSite,
     pub source: String,
     pub template: BoundTemplate,
+}
+
+/// One pre-lowered command argument: mirrors `oxdock_parser::Arg`
+/// with zero speculative fields, so the next `Arg`-bearing leaf
+/// (`Env`, `Set`, `Run`, ...) reuses this carrier without churning
+/// the binder. `String` fragments lower once through the shared
+/// `lower_inline_template` owner; raw `Expr` fragments ride
+/// unparsed and evaluate at runtime through the existing
+/// `evaluate_expr` plus `format_value_for_string` owners. Full
+/// expression binding is a named later slice, never smuggled in.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundArg {
+    Template(BoundTemplate),
+    Parts(Vec<BoundArgPart>),
+    Expr(oxdock_parser::Expr),
+}
+
+/// One pre-lowered fragment of a mixed `BoundArg::Parts` value:
+/// mirrors `oxdock_parser::ArgPart` with the same lowering rule as
+/// `BoundArg` (text pre-lowers, expressions ride through).
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundArgPart {
+    Text(BoundTemplate),
+    Expr(oxdock_parser::Expr),
+}
+
+/// One pre-lowered `Echo` leaf: the dispatch site, guard, scope
+/// counts, and bound argument. Every field is read by the bound
+/// driver or dispatch; nothing speculative rides along.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundEcho {
+    pub site: DefSite,
+    pub guard: Option<GuardExpr>,
+    pub scope_enter: usize,
+    pub scope_exit: usize,
+    pub arg: BoundArg,
+}
+
+/// One bound top-level step: the migrated `Echo` family carries its
+/// pre-lowered payload; every unmigrated kind rides `Legacy` with
+/// its verbatim `Step` until its own slice migrates. `Legacy`
+/// holding `StepKind::Echo` is a binder bug and fails closed at
+/// top-level bound dispatch (nested compound bodies stay raw until
+/// compound `BoundStep` migration).
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundStep {
+    Echo(BoundEcho),
+    Legacy(oxdock_parser::Step),
+}
+
+/// Single lowering owner for one command argument: `String`
+/// fragments pre-lower once, `Parts` lower per fragment, `Expr`
+/// rides through verbatim. Infallible: lowering never fails, so the
+/// binder gains no new fail-closed paths here.
+pub(crate) fn lower_bound_arg(arg: &Arg) -> BoundArg {
+    match arg {
+        Arg::String(text, _) => BoundArg::Template(lower_inline_template(text)),
+        Arg::Parts(parts) => BoundArg::Parts(
+            parts
+                .iter()
+                .map(|part| match part {
+                    ArgPart::Text(text, _) => BoundArgPart::Text(lower_inline_template(text)),
+                    ArgPart::Expr(expr) => BoundArgPart::Expr(expr.clone()),
+                })
+                .collect(),
+        ),
+        Arg::Expr(expr) => BoundArg::Expr(expr.clone()),
+    }
+}
+
+/// Single lowering owner for one top-level step: `Echo` pre-lowers
+/// its argument with site, guard, and scope counts carried over
+/// verbatim; every other kind clones into `Legacy`. One entry per
+/// input step, same order, so the bound sequence stays 1:1 with the
+/// raw top-level slice by construction.
+pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep> {
+    steps
+        .iter()
+        .map(|step| match &step.kind {
+            StepKind::Echo(arg) => BoundStep::Echo(BoundEcho {
+                site: DefSite::from_step(step),
+                guard: step.guard.clone(),
+                scope_enter: step.scope_enter,
+                scope_exit: step.scope_exit,
+                arg: lower_bound_arg(arg),
+            }),
+            _ => BoundStep::Legacy(step.clone()),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1522,11 +1611,17 @@ pub struct BoundVarRef {
 /// so liveness-filtered readers (needles, guarded transfers) keep
 /// entries the bind walk skips. Both passes share the parser-owned
 /// enumeration, so coverage agrees by construction.
+/// Bound program for one unit: lexical binds and refs plus the
+/// syntactic template precompute plus the bound top-level steps.
+/// `steps` stays 1:1 with the raw top-level slice by construction
+/// (`lower_bound_steps` maps one to one in order), so bound dispatch
+/// and raw error positions agree without a second walk.
 #[derive(Debug, Default)]
 pub struct BoundProgramData {
     pub binds: Vec<BoundBind>,
     pub refs: Vec<BoundVarRef>,
     pub templates: Vec<SitedTemplate>,
+    pub steps: Vec<BoundStep>,
 }
 
 struct BindState<'a> {
@@ -1811,9 +1906,12 @@ fn collect_expr_names(expr: &oxdock_parser::Expr, out: &mut Vec<String>) {
 }
 
 /// Input bundle for one lexical bind pass: the lowered unit plus
-/// its scopes, calls, import directives, and compile-time context.
-/// Named fields so call sites read as documentation and argument
-/// order can never drift silently.
+/// its scopes, calls, import directives, compile-time context, and
+/// the unit's raw top-level steps. `top_steps` feeds only the
+/// infallible `lower_bound_steps` walk, so bound steps stay 1:1 with
+/// the raw slice the engine executes; the scope walk still reads
+/// `lowered` alone. Named fields so call sites read as documentation
+/// and argument order can never drift silently.
 pub struct BindProgramInput<'a> {
     pub lowered: &'a [LoweredStep],
     pub scopes: &'a ScopeGraph,
@@ -1821,6 +1919,7 @@ pub struct BindProgramInput<'a> {
     pub directives: &'a [SitedDirective],
     pub ctx: &'a BindImportCtx<'a>,
     pub unit_top_entries: &'a super::state::HarvestBindings,
+    pub top_steps: &'a [oxdock_parser::Step],
 }
 
 /// Bind every declaration and expression read in one lexical pass:
@@ -1841,6 +1940,7 @@ pub fn bind_program(input: BindProgramInput<'_>) -> DiagnosticResult<BoundProgra
         directives,
         ctx,
         unit_top_entries,
+        top_steps,
     } = input;
     let seqs = collect_root_decl_seq(lowered, scopes)?;
     let root_node = scopes
@@ -1895,10 +1995,17 @@ pub fn bind_program(input: BindProgramInput<'_>) -> DiagnosticResult<BoundProgra
     // for liveness-blind readers (needles, guarded transfers).
     let mut templates = Vec::new();
     collect_unit_templates(lowered, &mut templates);
+    // Bound steps lower from the raw top-level slice, not the folded
+    // blocks: one entry per step in order, so the bound sequence is
+    // 1:1 with the slice the engine executes. The folded `Block`
+    // tree stays the scope walk's input alone; step lowering never
+    // re-derives scope counts from block depth.
+    let steps = lower_bound_steps(top_steps);
     Ok(BoundProgramData {
         binds: state.binds,
         refs: state.refs,
         templates,
+        steps,
     })
 }
 
@@ -3429,6 +3536,7 @@ mod tests {
             directives: &[],
             ctx: &ctx,
             unit_top_entries: &super::super::state::HarvestBindings::new(),
+            top_steps: &[],
         })
     }
 
@@ -3799,6 +3907,7 @@ mod tests {
                 directives: &directives,
                 ctx: &ctx,
                 unit_top_entries: &super::super::state::HarvestBindings::new(),
+                top_steps: &[],
             })
             .expect_err("post-call alias must stay invisible in init-called body");
             let msg = format!("{err:#}");
@@ -3954,6 +4063,7 @@ mod tests {
             directives: &directives,
             ctx: &ctx,
             unit_top_entries: &super::super::state::HarvestBindings::new(),
+            top_steps: &[],
         })
     }
 
@@ -4089,6 +4199,7 @@ mod tests {
             directives: &directives,
             ctx: &ctx,
             unit_top_entries: &unit_top_entries,
+            top_steps: &[],
         })
         .expect("shadowed binds resolve");
         assert_eq!(program.binds.len(), 2);
@@ -4155,6 +4266,7 @@ mod tests {
             directives: &directives,
             ctx: &ctx,
             unit_top_entries: &super::super::state::HarvestBindings::new(),
+            top_steps: &[],
         })
         .expect_err("skewed directives must diverge");
         assert_eq!(
@@ -4214,6 +4326,7 @@ mod tests {
             directives: &directives,
             ctx: &ctx,
             unit_top_entries: &super::super::state::HarvestBindings::new(),
+            top_steps: &[],
         })
         .expect_err("same-path shape skew must diverge");
         assert_eq!(
@@ -4292,6 +4405,7 @@ mod tests {
             directives: &directives,
             ctx: &ctx,
             unit_top_entries: &super::super::state::HarvestBindings::new(),
+            top_steps: &[],
         })
         .expect_err("unconsumed trailing directive must diverge");
         assert_eq!(

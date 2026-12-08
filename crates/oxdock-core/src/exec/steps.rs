@@ -1273,11 +1273,11 @@ struct InnerArgs<'a, P: ProcessManager> {
 
 /// Positional identity of one loop iteration, step agnostic: the
 /// site, guard, scope counts, index, generation, env needle sync
-/// flag, and optional raw slice. Single owner so the driver and
-/// every loop (raw and bound) cannot disagree on identity. The raw
-/// slice stays `Some` on the raw path (keeper expiry and needle
-/// sync need slice identity); bound steps pass `None` and skip
-/// both.
+/// flag, and raw slice. Single owner so the driver and every loop
+/// (raw and bound) cannot disagree on identity. The raw slice
+/// serves keeper expiry and needle sync by slice identity; the bound
+/// loop passes the same 1:1 slice, so keeper parity holds on both
+/// paths and only the needle flag differs per step.
 struct StepView<'a> {
     site: super::type_binder::DefSite,
     guard: Option<&'a oxdock_parser::GuardExpr>,
@@ -1286,7 +1286,7 @@ struct StepView<'a> {
     idx: usize,
     generation: usize,
     sync_env_needles: bool,
-    steps: Option<&'a [Step]>,
+    steps: &'a [Step],
 }
 
 /// Bundled per-step driver input: mutable engine handles plus the
@@ -1310,10 +1310,9 @@ where
 
 /// Single owner for one indexed step: cancel check, guard gate,
 /// scope-enter pushes, dispatch policy, position wrap policy,
-/// scope-exit restore, and keeper expiry (raw slice only).
-/// Verbatim semantics of the former `execute_steps_inner` loop, so
-/// the raw loop rides it with zero behavior change and the bound
-/// loop reuses it directly.
+/// scope-exit restore, and keeper expiry. Verbatim semantics of the
+/// former `execute_steps_inner` loop, so the raw loop rides it with
+/// zero behavior change and the bound loop reuses it directly.
 fn drive_step<P, D, W>(args: DriveStep<'_, '_, P, D, W>) -> DiagnosticResult<Flow>
 where
     P: ProcessManager,
@@ -1362,7 +1361,7 @@ where
             Ok(Flow::Done)
         } else {
             let flow = dispatch(state, process)?;
-            if sync_env_needles && let Some(steps) = steps {
+            if sync_env_needles {
                 sync_iteration_assert_needles(state, steps, generation)?;
             }
             Ok(flow)
@@ -1375,13 +1374,8 @@ where
     // just completed, so later consumer steps in the same task observe
     // EOF. Gated on slice identity, so nested bodies executing through
     // this same loop never discharge the worker's top-level map.
-    // Bound steps carry no raw slice and skip expiry.
-    let expiry_drained = if let Some(steps) = steps {
-        if let Some(expiry) = state.keeper_expiry.as_mut() {
-            expiry.expire_step(steps, idx)
-        } else {
-            false
-        }
+    let expiry_drained = if let Some(expiry) = state.keeper_expiry.as_mut() {
+        expiry.expire_step(steps, idx)
     } else {
         false
     };
@@ -1427,7 +1421,7 @@ fn execute_steps_inner<P: ProcessManager>(args: InnerArgs<'_, P>) -> DiagnosticR
                         | StepKind::InheritEnv { .. }
                         | StepKind::IsolatedInheritEnv { .. }
                 ),
-                steps: Some(steps),
+                steps,
             },
             dispatch: |state: &mut ExecState<P>, process: &mut P| {
                 execute_single_step_with_generation(SingleStepArgs {
@@ -1456,6 +1450,18 @@ fn execute_steps_inner<P: ProcessManager>(args: InnerArgs<'_, P>) -> DiagnosticR
         }
     }
 
+    reap_pipeline_end(state, wait_at_end)
+}
+
+/// Single owner for the end-of-pipeline reap: anonymous background
+/// handles plus un-awaited named tasks join here (or fail fast with
+/// shared teardown). Both the raw and the bound pipeline tails ride
+/// this owner, so reaping semantics live once. Verbatim body of the
+/// former `execute_steps_inner` tail.
+fn reap_pipeline_end<P: ProcessManager>(
+    state: &mut ExecState<P>,
+    wait_at_end: bool,
+) -> DiagnosticResult<Flow> {
     // Poll anonymous background handles at end-of-pipeline. The shared
     // named_tasks entries are reaped only by the root context: task threads
     // must never block on sibling tasks, which may depend on this thread
@@ -1672,6 +1678,209 @@ fn execute_steps_inner<P: ProcessManager>(args: InnerArgs<'_, P>) -> DiagnosticR
     }
 
     Ok(Flow::Done)
+}
+
+/// Bundled inputs for [`execute_bound_program`]: the retained
+/// entry-unit bound steps plus the raw top-level slice they stay
+/// 1:1 with. The raw slice serves positions, needles, and the
+/// length-divergence tripwire only; dispatch never reads raw args.
+/// One struct parameter so the entry point takes no positional soup.
+pub(super) struct BoundProgramArgs<'a, 'b, P: ProcessManager> {
+    pub(super) state: &'a mut ExecState<P>,
+    pub(super) process: &'a mut P,
+    pub(super) bound: &'b [super::type_binder::BoundStep],
+    pub(super) steps: &'b [Step],
+    pub(super) stdin: CommandStdin,
+    pub(super) expose_stdin: bool,
+    pub(super) out: Option<StreamHandle>,
+    pub(super) err: Option<StreamHandle>,
+    pub(super) out_pipe: Option<Arc<PipeInner>>,
+    pub(super) stdin_pipe: Option<Arc<PipeInner>>,
+    pub(super) wait_at_end: bool,
+}
+
+/// Bound pipeline body inputs: the outer bundle plus the allocated
+/// generation. One struct parameter so the body takes no positional
+/// bool or usize soup.
+struct BoundInnerArgs<'a, 'b, P: ProcessManager> {
+    state: &'a mut ExecState<P>,
+    process: &'a mut P,
+    bound: &'b [super::type_binder::BoundStep],
+    steps: &'b [Step],
+    generation: usize,
+    stdin: CommandStdin,
+    expose_stdin: bool,
+    out: Option<StreamHandle>,
+    err: Option<StreamHandle>,
+    out_pipe: Option<Arc<PipeInner>>,
+    stdin_pipe: Option<Arc<PipeInner>>,
+    wait_at_end: bool,
+}
+
+pub(super) fn execute_bound_program<P: ProcessManager>(
+    args: BoundProgramArgs<'_, '_, P>,
+) -> DiagnosticResult<Flow> {
+    let BoundProgramArgs {
+        state,
+        process,
+        bound,
+        steps,
+        stdin,
+        expose_stdin,
+        out,
+        err,
+        out_pipe,
+        stdin_pipe,
+        wait_at_end,
+    } = args;
+    let generation = allocate_assert_generation();
+    let flow = match execute_bound_inner(BoundInnerArgs {
+        state,
+        process,
+        bound,
+        steps,
+        generation,
+        stdin,
+        expose_stdin,
+        out,
+        err,
+        out_pipe,
+        stdin_pipe,
+        wait_at_end,
+    }) {
+        Ok(flow) => flow,
+        Err(e) => {
+            // A step failed before end-of-pipeline reaping ran. Join
+            // background work now so the parent owns teardown: otherwise the
+            // parent drops its task-registry reference while a worker still
+            // lives, leaving the worker as the last registry owner to drop
+            // (and join) its own handle on thread exit.
+            teardown_tasks_on_error(state);
+            cleanup_assertion_generation(state, generation)?;
+            return Err(e);
+        }
+    };
+    // Cleanup: remove all assertion state for this generation
+    cleanup_assertion_generation(state, generation)?;
+    Ok(flow)
+}
+
+/// Bound pipeline body: pre-registers needles from the raw slice,
+/// drives each bound step through the shared driver, then rides the
+/// shared reap tail. `Echo` resolves its embedded payload (the embed
+/// is the single source: no retention lookup, no re-lower);
+/// `Legacy` reuses single-step dispatch on its embedded clone, and a
+/// `Legacy` holding `Echo` fails closed instead of silently running
+/// the raw arm. Length divergence between the bound sequence and the
+/// raw slice fails closed before the first dispatch.
+fn execute_bound_inner<P: ProcessManager>(
+    args: BoundInnerArgs<'_, '_, P>,
+) -> DiagnosticResult<Flow> {
+    use super::type_binder::BoundStep;
+    let BoundInnerArgs {
+        state,
+        process,
+        bound,
+        steps,
+        generation,
+        stdin,
+        expose_stdin,
+        out,
+        err,
+        out_pipe,
+        stdin_pipe,
+        wait_at_end,
+    } = args;
+    if bound.len() != steps.len() {
+        return Err(step_diag::eval_closure_missing_scope_diverged());
+    }
+    // Pre-register assertion windows for this generation
+    pre_register_assertions(state, steps, generation)?;
+
+    for (idx, bstep) in bound.iter().enumerate() {
+        let flow = match bstep {
+            BoundStep::Echo(echo) => drive_step(DriveStep {
+                state,
+                process,
+                view: StepView {
+                    site: echo.site,
+                    guard: echo.guard.as_ref(),
+                    scope_enter: echo.scope_enter,
+                    scope_exit: echo.scope_exit,
+                    idx,
+                    generation,
+                    sync_env_needles: false,
+                    steps,
+                },
+                dispatch: |state: &mut ExecState<P>, process: &mut P| {
+                    let mut cx = StepCtx {
+                        state,
+                        process,
+                        stdin: stdin.clone(),
+                        expose_stdin,
+                        out: out.clone(),
+                        err: err.clone(),
+                        out_pipe: out_pipe.clone(),
+                        stdin_pipe: stdin_pipe.clone(),
+                        tty: None,
+                        site: echo.site,
+                    };
+                    let msg = super::args::resolve_bound_arg(&echo.arg, &mut cx)?;
+                    handlers::echo(&mut cx, &msg)?;
+                    Ok(Flow::Done)
+                },
+                wrap_err: |err| step_error(steps, &steps[idx], idx, err),
+            })?,
+            BoundStep::Legacy(step) => drive_step(DriveStep {
+                state,
+                process,
+                view: StepView {
+                    site: super::type_binder::DefSite::from_step(step),
+                    guard: step.guard.as_ref(),
+                    scope_enter: step.scope_enter,
+                    scope_exit: step.scope_exit,
+                    idx,
+                    generation,
+                    sync_env_needles: matches!(
+                        &step.kind,
+                        StepKind::Env { .. }
+                            | StepKind::InheritEnv { .. }
+                            | StepKind::IsolatedInheritEnv { .. }
+                    ),
+                    steps,
+                },
+                dispatch: |state: &mut ExecState<P>, process: &mut P| {
+                    if matches!(&step.kind, StepKind::Echo(_)) {
+                        return Err(step_diag::eval_bound_legacy_echo(step));
+                    }
+                    execute_single_step_with_generation(SingleStepArgs {
+                        state,
+                        process,
+                        cmd: &step.kind,
+                        generation,
+                        idx,
+                        stdin: stdin.clone(),
+                        expose_stdin,
+                        out: out.clone(),
+                        err: err.clone(),
+                        out_pipe: out_pipe.clone(),
+                        stdin_pipe: stdin_pipe.clone(),
+                        tty: None,
+                        site: super::type_binder::DefSite::from_step(step),
+                    })
+                },
+                wrap_err: |err| step_error(steps, &steps[idx], idx, err),
+            })?,
+        };
+        match flow {
+            Flow::Done => {}
+            Flow::Break { .. } | Flow::Continue { .. } | Flow::Return { .. } => {
+                return Ok(flow);
+            }
+        }
+    }
+
+    reap_pipeline_end(state, wait_at_end)
 }
 
 fn restore_scopes<P: ProcessManager>(

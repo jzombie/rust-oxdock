@@ -1,3 +1,4 @@
+use super::steps::{ExecuteSteps, execute_steps};
 use super::*;
 
 use indoc::indoc;
@@ -7222,6 +7223,118 @@ fn bound_template_miss_fails_closed_without_silent_fallback() {
 }
 
 #[test]
+fn bound_echo_serves_embedded_template() {
+    // Bound-Echo pin: the entry unit lowers `ECHO` payloads once at
+    // bind; the test tampers the retained embed and executes through
+    // the bound program, proving dispatch serves the embed rather
+    // than re-lowering the step source.
+    struct VecSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for VecSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("sink locks").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $who: STRING = "world"
+        ECHO "hi {{ $who }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Tamper the retained embed: re-lowering the step source would
+    // render "hi world", the embed serves "tampered world".
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let echo = bound
+        .iter_mut()
+        .find_map(|step| match step {
+            super::type_binder::BoundStep::Echo(echo) => Some(echo),
+            super::type_binder::BoundStep::Legacy(_) => None,
+        })
+        .expect("echo lowers to BoundStep::Echo");
+    let super::type_binder::BoundArg::Template(template) = &mut echo.arg else {
+        panic!("echo string lowers to a template");
+    };
+    let super::type_binder::BoundTemplatePart::Lit { text } = &mut template.parts[0] else {
+        panic!("first part is the greeting literal");
+    };
+    *text = "tampered ".to_string();
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "tampered world\n",
+        "bound dispatch serves the embedded template"
+    );
+}
+
+#[test]
+fn bound_legacy_echo_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around `Echo`,
+    // so a hand-built `Legacy(Echo)` at top-level bound dispatch fails
+    // with the bound-legacy key instead of silently running the raw
+    // arm. Nested compound bodies stay raw and never reach this gate.
+    let steps = crate::parse_script(indoc! {r#"
+        ECHO "hi"
+    "#})
+    .expect("parse ok");
+    let bound = vec![super::type_binder::BoundStep::Legacy(steps[0].clone())];
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("legacy echo must fail closed");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_ECHO,
+        "top-level Legacy(Echo) never silently runs raw: {err:?}"
+    );
+}
+
+#[test]
 fn dead_assertion_needle_expands_without_retention_miss() {
     // Liveness-blind pre-registration pin: `pre_register_assertions`
     // resolves needles on every syntactic step without `step_live`
@@ -11670,6 +11783,7 @@ fn closure_bind_tag_gate_names_stripped_var_once() {
         directives: &[],
         ctx: &ctx,
         unit_top_entries: &entries,
+        top_steps: &[],
     })
     .expect_err("VOID must fail the declaration gate");
     let msg = format!("{err:#}");

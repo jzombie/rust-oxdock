@@ -352,6 +352,11 @@ pub(super) struct RetainedClosure {
     /// [`super::type_binder::SitedTemplate`]); the reader matches
     /// the executing step's site plus the verbatim source text.
     pub(super) templates: HashMap<String, Vec<super::type_binder::SitedTemplate>>,
+    /// Retained bound top-level steps per unit key, cloned from the
+    /// bound program so the executor dispatches pre-lowered `Echo`
+    /// payloads without re-lowering. One entry per raw top-level
+    /// step in order (see [`super::type_binder::BoundStep`]).
+    pub(super) steps: HashMap<String, Vec<super::type_binder::BoundStep>>,
     /// Retained bare type-harvest edges per importer unit in source
     /// site order. Runtime filters by executed sites, mirroring
     /// `func_harvests`, so skipped guards never resolve.

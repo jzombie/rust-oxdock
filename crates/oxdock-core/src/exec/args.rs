@@ -507,6 +507,52 @@ pub(crate) fn resolve_arg_at<P: ProcessManager>(
     }
 }
 
+/// Resolve a pre-lowered [`super::type_binder::BoundArg`]: the bound
+/// execution path for one `Echo` payload. `Template` and `Text`
+/// fragments expand through the embedded `BoundTemplate` directly
+/// (no retention lookup, no re-lowering fallback: the embed is the
+/// single source); `Expr` fragments evaluate through the existing
+/// `evaluate_expr` plus `format_value_for_string` owners. Diagnostics
+/// and formatting stay byte-identical to `resolve_arg_at` by
+/// construction: same expanding reader, same expression evaluator,
+/// same stringifier.
+pub(crate) fn resolve_bound_arg<P: ProcessManager>(
+    arg: &super::type_binder::BoundArg,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<String> {
+    use super::type_binder::{BoundArg, BoundArgPart};
+    match arg {
+        BoundArg::Template(template) => expand_bound_template(ExpandBoundTemplate {
+            template,
+            env: &cx.state.envs,
+            state: cx.state,
+        }),
+        BoundArg::Expr(expr) => {
+            let val = evaluate_expr(expr, cx)?;
+            Ok(format_value_for_string(&val)?)
+        }
+        BoundArg::Parts(parts) => {
+            let mut out = String::new();
+            for part in parts {
+                match part {
+                    BoundArgPart::Text(template) => {
+                        out.push_str(&expand_bound_template(ExpandBoundTemplate {
+                            template,
+                            env: &cx.state.envs,
+                            state: cx.state,
+                        })?);
+                    }
+                    BoundArgPart::Expr(expr) => {
+                        let val = evaluate_expr(expr, cx)?;
+                        out.push_str(&format_value_for_string(&val)?);
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
 /// Resolve an optional [`Arg`]. Returns `Ok(None)` when `None` is passed.
 pub(crate) fn resolve_arg_opt<P: ProcessManager>(
     arg: &Option<Arg>,

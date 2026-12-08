@@ -15,13 +15,13 @@ use oxdock_diagnostics::DiagnosticResult;
 use oxdock_parser::{Expr, ParsedScript, StepKind};
 use oxdock_process::{CommandStdin, ProcessManager, SharedOutput};
 
+use super::Value;
 use super::diagnostics as mcp_diag;
 use super::handlers::call_func_value;
 use super::io::{ExecIo, StreamHandle, StreamHook, teed_stderr, teed_stdout};
 use super::native::{FuncMeta, HostModule};
 use super::state::ExecState;
-use super::steps::{ExecuteSteps, Flow};
-use super::{Value, execute_steps};
+use super::steps::{ExecuteSteps, Flow, execute_steps};
 use oxdock_fs::WorkspaceFs;
 
 /// Captured output cap per call. Matches the assertion-capture scale:

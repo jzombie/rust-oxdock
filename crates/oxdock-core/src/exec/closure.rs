@@ -1177,6 +1177,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
     let mut func_sigs: HashMap<UnitId, Vec<super::type_binder::BoundFuncSig>> = HashMap::new();
     let mut binds = HashMap::new();
     let mut templates = HashMap::new();
+    let mut bound_steps: HashMap<UnitId, Vec<super::type_binder::BoundStep>> = HashMap::new();
     let mut type_aliases: HashMap<UnitId, Vec<super::type_binder::BoundTypeAlias>> = HashMap::new();
     let mut bound_exprs = HashMap::new();
     let mut return_proofs = HashMap::new();
@@ -1194,6 +1195,19 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                 .get(unit.0 as usize - 1)
                 .unwrap_or_else(|| panic!("closure unit without file"));
             file.key.as_str()
+        };
+        // Raw top-level steps for this unit: entry runs the passed
+        // slice, file units run their loaded steps. Bound steps lower
+        // from these directly (never from the folded blocks), so the
+        // bound sequence stays 1:1 with the executed slice with
+        // byte-identical scope markers.
+        let top_steps: &[Step] = if unit == UnitId::ENTRY {
+            steps
+        } else {
+            &files
+                .get(unit.0 as usize - 1)
+                .unwrap_or_else(|| panic!("closure unit without file"))
+                .steps
         };
         let unit_scopes = &scopes[&unit];
         let empty_calls = super::type_binder::CallGraph::default();
@@ -1220,6 +1234,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
             directives: unit_directives,
             ctx: &bind_ctx,
             unit_top_entries: &unit_entries,
+            top_steps,
         })?;
         func_sigs.insert(
             unit,
@@ -1235,6 +1250,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         binds.insert(unit, program.binds);
         bound_exprs.insert(unit, program.refs);
         templates.insert(unit, program.templates);
+        bound_steps.insert(unit, program.steps);
         return_proofs.insert(
             unit,
             super::type_binder::prove_unit_func_returns(lowered, &func_sigs[&unit], unit_scopes)?,
@@ -1306,6 +1322,11 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         for (unit, list) in &templates {
             retained
                 .templates
+                .insert(retention_key(unit, &files)?, list.clone());
+        }
+        for (unit, list) in &bound_steps {
+            retained
+                .steps
                 .insert(retention_key(unit, &files)?, list.clone());
         }
         for (unit, list) in &func_sigs {

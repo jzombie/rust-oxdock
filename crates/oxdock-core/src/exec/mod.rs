@@ -96,7 +96,7 @@ use std::sync::Arc;
 
 use self::fs_ops::describe_dir;
 use self::io::{StreamHandle, assemble_default_io, teed_stderr, teed_stdout};
-use self::steps::{ExecuteSteps, execute_steps};
+use self::steps::{BoundProgramArgs, execute_bound_program};
 
 /// Display text emitted by `CWD` while the snapshot root is selected but not
 /// yet materialized (issue #131). Single source of truth: the `cwd` handler
@@ -593,9 +593,21 @@ fn finish_run<P: ProcessManager>(
         .stderr()
         .map(|sink| StreamHandle::Stream(teed_stderr(Some(sink), assert_windows_stderr, None)));
     let mut proc_mgr = process;
-    let flow = execute_steps(ExecuteSteps {
+    // Bound cutover: the compiled entry-unit steps drive execution
+    // through the shared driver. A compiled unit with no retained
+    // steps fails closed (the run bypassed step binding); there is
+    // no silent fallback to the raw loop on this path. The `Arc`
+    // clone keeps the bound slice alive while the state borrows
+    // mutably below.
+    let retained = Arc::clone(&state.closure);
+    let bound = retained
+        .steps
+        .get(self::import::ENTRY_UNIT)
+        .ok_or_else(|| self::diagnostics::eval_closure_missing(self::import::ENTRY_UNIT))?;
+    let flow = execute_bound_program(BoundProgramArgs {
         state: &mut state,
         process: &mut proc_mgr,
+        bound,
         steps,
         stdin,
         expose_stdin: false,

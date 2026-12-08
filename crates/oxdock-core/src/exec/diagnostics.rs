@@ -5301,6 +5301,28 @@ pub fn eval_template_unbound_site(scope: &super::type_binder::ScopeViewId) -> Di
     )
 }
 
+pub const KEY_DSL_EVAL_BOUND_LEGACY_ECHO: &str = "dsl.eval.bound_legacy_echo";
+
+/// Bound program holds a raw `Echo` step: the binder never emits
+/// `Legacy` around `StepKind::Echo`, so bound dispatch reaching one
+/// is a binder bug. Takes the raw step for its coordinates.
+/// Fail-closed: the caller never silently runs it through the raw
+/// arm.
+pub fn eval_bound_legacy_echo(step: &oxdock_parser::Step) -> Diagnostic {
+    let message = format!(
+        "bound program holds a raw Echo step at {}:{}; the binder never emits Legacy(Echo)",
+        step.line, step.col
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_BOUND_LEGACY_ECHO,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_LINE, &step.line.to_string()),
+            (FIELD_COL, &step.col.to_string()),
+        ]),
+    )
+}
+
 pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";
 
 /// Bare word in template expansion where only `$` reads a binding.
