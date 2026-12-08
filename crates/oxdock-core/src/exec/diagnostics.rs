@@ -5768,6 +5768,17 @@ pub fn eval_bound_legacy_return(step: &super::type_binder::BoundStep) -> Diagnos
     eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_RETURN, "Return", step)
 }
 
+pub const KEY_DSL_EVAL_BOUND_LEGACY_ISOLATED: &str = "dsl.eval.bound_legacy_isolated";
+
+/// Bound program holds a raw `Isolated` step: the binder never emits
+/// `Legacy` around `StepKind::Isolated`, so bound dispatch reaching
+/// one is a binder bug. Takes the bound step for its header
+/// coordinates. Fail-closed: the caller never silently runs it
+/// through the raw arm.
+pub fn eval_bound_legacy_isolated(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_ISOLATED, "Isolated", step)
+}
+
 pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";
 
 /// Bare word in template expansion where only `$` reads a binding.

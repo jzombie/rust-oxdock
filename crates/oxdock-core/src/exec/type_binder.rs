@@ -426,6 +426,13 @@ pub enum BoundStepKind {
     Return {
         expr: oxdock_parser::Expr,
     },
+    /// Scoped body carrier: `ISOLATED` binds its body recursively, so
+    /// inner leaves dispatch bound (unmigrated inner compounds ride
+    /// the `Legacy` raw re-dispatch through the carried raw slice).
+    /// The first compound family; body-less leaves stay flat.
+    Isolated {
+        body: Vec<BoundStep>,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -476,6 +483,7 @@ impl BoundStep {
             | BoundStepKind::Break
             | BoundStepKind::Continue
             | BoundStepKind::Return { .. }
+            | BoundStepKind::Isolated { .. }
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -705,6 +713,12 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
                 // evaluated payload, never a dead flag.
                 StepKind::Return { expr, .. } => BoundStepKind::Return {
                     expr: expr.as_ref().clone(),
+                },
+                // First recursive body: the inner slice lowers through
+                // the same owner, so bound and raw stay 1:1 at every
+                // depth and inner dispatch needs no second walk.
+                StepKind::Isolated { body } => BoundStepKind::Isolated {
+                    body: lower_bound_steps(body),
                 },
                 _ => BoundStepKind::Legacy(step.kind.clone()),
             };

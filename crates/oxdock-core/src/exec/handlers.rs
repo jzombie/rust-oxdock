@@ -37,7 +37,7 @@ use super::io::{StreamHandle, TaskTee, TeeStream, write_stderr, write_stdout};
 use super::native::FuncBody;
 use super::state::{CallSiteFrame, ExecState, MAX_CALL_DEPTH, RawFuncDef, TaskPhase};
 use super::steps::{Flow, StepCtx, TtyRequest};
-use super::type_binder::DefSite;
+use super::type_binder::{BoundStep, DefSite};
 use oxdock_pipe::{KeeperGuard, PipeHandle, PipeInner, SharedOutput};
 
 /// Map a Flow reaching a context-free boundary (pipeline top, thread join)
@@ -5866,6 +5866,30 @@ impl<P: ProcessManager> Drop for IsolatedScopeGuard<'_, '_, P> {
     }
 }
 
+/// Single owner for the `ISOLATED` guard lifecycle: seeded-environment
+/// entry, the one reborrow, guard drop, and the `inside ISOLATED`
+/// error boundary. Raw and bound bodies share it, so the guard rule
+/// lives once no matter how many executors ride below; each caller
+/// passes only its inner run.
+fn isolated_with<P, F>(cx: &mut StepCtx<'_, P>, run: F) -> DiagnosticResult<Flow>
+where
+    P: ProcessManager,
+    F: FnOnce(&mut StepCtx<'_, P>) -> DiagnosticResult<Flow>,
+{
+    let mut guard = IsolatedScopeGuard::enter(cx);
+    // Reborrow through the guard once: field borrows off a direct `&mut`
+    // place stay disjoint (unlike repeated `DerefMut` autorefs), so the
+    // borrows below coexist. The guard outlives the call and its
+    // `Drop` restores on every exit path, including `Err` returns.
+    let scoped: &mut StepCtx<'_, P> = &mut guard;
+    let result = run(scoped);
+    drop(guard);
+    // Inner steps number from the block, not the script: name the
+    // boundary so `step 1: RUN ...` inside ISOLATED never reads as the
+    // script's first step.
+    result.map_err(|e| e.with_contexts(vec![diag::eval_inside_isolated().to_string()]))
+}
+
 /// Execute an `ISOLATED` body with the seeded script environment:
 /// the map resets to the session seed, and only names the block
 /// re-adds through its leading allowlist reach spawned children on
@@ -5876,29 +5900,48 @@ pub(crate) fn isolated<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     body: &[Step],
 ) -> DiagnosticResult<Flow> {
-    let mut guard = IsolatedScopeGuard::enter(cx);
-    // Reborrow through the guard once: field borrows off a direct `&mut`
-    // place stay disjoint (unlike repeated `DerefMut` autorefs), so the
-    // ten borrows below coexist. The guard outlives the call and its
-    // `Drop` restores on every exit path, including `Err` returns.
-    let scoped: &mut StepCtx<'_, P> = &mut guard;
-    let result = super::steps::execute_scoped_steps(
-        scoped.state,
-        scoped.process,
-        body,
-        scoped.stdin.clone(),
-        scoped.expose_stdin,
-        scoped.out.clone(),
-        scoped.err.clone(),
-        scoped.out_pipe.clone(),
-        scoped.stdin_pipe.clone(),
-        false,
-    );
-    drop(guard);
-    // Inner steps number from the block, not the script: name the
-    // boundary so `step 1: RUN ...` inside ISOLATED never reads as the
-    // script's first step.
-    result.map_err(|e| e.with_contexts(vec![diag::eval_inside_isolated().to_string()]))
+    isolated_with(cx, |scoped| {
+        super::steps::execute_scoped_steps(
+            scoped.state,
+            scoped.process,
+            body,
+            scoped.stdin.clone(),
+            scoped.expose_stdin,
+            scoped.out.clone(),
+            scoped.err.clone(),
+            scoped.out_pipe.clone(),
+            scoped.stdin_pipe.clone(),
+            false,
+        )
+    })
+}
+
+/// Bound mirror of [`isolated`]: the same guard lifecycle around the
+/// bound scoped executor. The bound body dispatches (unmigrated inner
+/// compounds ride the carried raw slice through the `Legacy`
+/// re-dispatch); the raw body carries needle windows and error
+/// spans. `Flow` propagates unexamined and the guard restores on
+/// every path, exactly like the raw owner.
+pub(crate) fn isolated_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    bound: &[BoundStep],
+    raw: &[Step],
+) -> DiagnosticResult<Flow> {
+    isolated_with(cx, |scoped| {
+        super::steps::execute_bound_scoped_steps(super::steps::BoundProgramArgs {
+            state: scoped.state,
+            process: scoped.process,
+            bound,
+            steps: raw,
+            stdin: scoped.stdin.clone(),
+            expose_stdin: scoped.expose_stdin,
+            out: scoped.out.clone(),
+            err: scoped.err.clone(),
+            out_pipe: scoped.out_pipe.clone(),
+            stdin_pipe: scoped.stdin_pipe.clone(),
+            wait_at_end: false,
+        })
+    })
 }
 
 /// Resolve a block allowlist against the enclosing `ISOLATED` snapshot

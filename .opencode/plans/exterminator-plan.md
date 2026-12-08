@@ -2280,6 +2280,63 @@ green (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
 --workspace --no-deps --document-private-items` clean. B2-B20 SHAs
 stamp on explicit user commit request.
 
+Slice B21 landed (uncommitted, Isolated bound end to end): the first
+recursive body carrier, zero extra payload beyond the bound body.
+`BoundStepKind` gains `Isolated { body: Vec<BoundStep> }`; lowering
+recurses through the same `lower_bound_steps` owner, so bound and raw
+stay 1:1 at every depth with no second walk; `sync_env_needles`
+lists it under `false`; dispatch resolves the raw inner body from
+the carried 1:1 raw slice (a non-`Isolated` raw step there is a
+binder bug, failed closed on the existing
+`dsl.eval.closure_missing_scope_diverged` key) and calls the new
+`handlers::isolated_bound`, which rides the single-owner
+`handlers::isolated_with` (seeded-environment guard entry, the one
+reborrow, guard drop, and the `inside ISOLATED` error boundary live
+once; raw `isolated` and bound `isolated_bound` are thin delegators
+passing only their inner run) over the new
+`steps::execute_bound_scoped_steps`; that runner takes
+the existing `BoundProgramArgs` bundle (no new positional soup, no
+new lint override) and pairs the shared scope-framing owner with
+`execute_bound_program`. The framing itself is extracted once as
+`with_body_scope` (arm-open entry plus restoring pop) and the raw
+`execute_scoped_steps` rides it too, so the arm-open rule lives in
+exactly one place; the raw path is a verbatim mechanical ride
+(proven by the untouched isolated suite going green over the new
+owner). `Legacy(Isolated)` fails closed with the new
+`dsl.eval.bound_legacy_isolated` key via the one-line delegator
+plus one gate-table arm. Unmigrated inner compounds (loops,
+imports) keep working inside bound `Isolated` through the carried
+raw slice's `Legacy` raw re-dispatch. Pins:
+`bound_isolated_serves_inner_embed` (parse `ISOLATED {
+ECHO "hi world" }`, tamper the retained inner embed to
+`tampered world`, execute the retained bound program over the raw
+slice through a capture sink and assert the tampered text, so
+lowering and inner dispatch stay wired in one pin; also asserts
+`sync_env_needles: false`); `bound_isolated_propagates_flow`
+(compile `ISOLATED { ECHO "hi" }`, assert lowering produced the
+inner `Echo`, swap the inner kind for `Break`, and assert
+`Flow::Break { idx: 0 }` propagates out of the bound `Isolated`
+unexamined; a top-level `BREAK` never compiles and loop bodies stay
+raw, so the inner signal is placed by hand while lowering of
+`Break` rides the B20 pin); `bound_legacy_isolated_fails_closed`
+via the shared script harness. All pre-existing isolated
+semantics pins (scrub, allowlist, nesting, restore) now execute
+the bound inner path through the production entry with no changes.
+Neuters: lowering neuter (emit `Legacy(Isolated)`)
+fails the serve pin at the fail-closed gate; skip-body dispatch
+neuter (`Ok(Flow::Done)` without running the body) emits empty
+output and fails the tampered-text assert; swallow-flow neuter
+(run the body, then `Ok(Flow::Done)`) leaves the serve pin green
+and fails only the flow pin's `matches!`; swapped key fails the
+fail-closed pin; byte-clean restores verified (md5, `cp` restore,
+never `git checkout`). Eighty-five bound pins green. Gates: `cargo test
+--workspace --tests --no-fail-fast` 3089/0 across 69 suites,
+`cargo clippy --workspace --all-targets --all-features
+-- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
+--workspace --no-deps --document-private-items` clean. B2-B21 SHAs
+stamp on explicit user commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

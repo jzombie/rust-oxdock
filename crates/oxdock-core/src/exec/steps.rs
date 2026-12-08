@@ -2181,6 +2181,19 @@ fn execute_bound_inner<P: ProcessManager>(
                     BoundStepKind::Return { expr } => {
                         handlers::handle_return(&mut cx, step_idx, expr)
                     }
+                    BoundStepKind::Isolated { body } => {
+                        // The carried raw slice is the binder's 1:1
+                        // mirror: needle windows, keeper expiry, and
+                        // error spans ride it while dispatch rides the
+                        // bound body. A non-`Isolated` raw step here
+                        // is a binder bug, failed closed on the scope
+                        // divergence key.
+                        let raw_body = match &steps[step_idx].kind {
+                            StepKind::Isolated { body } => body,
+                            _ => return Err(step_diag::eval_closure_missing_scope_diverged()),
+                        };
+                        handlers::isolated_bound(&mut cx, body, raw_body)
+                    }
                     BoundStepKind::Legacy(kind) => {
                         // Single gate table for migrated families: the
                         // binder never emits `Legacy` around these, so
@@ -2317,6 +2330,9 @@ fn execute_bound_inner<P: ProcessManager>(
                             StepKind::Return { .. } => {
                                 return Err(step_diag::eval_bound_legacy_return(bstep));
                             }
+                            StepKind::Isolated { .. } => {
+                                return Err(step_diag::eval_bound_legacy_isolated(bstep));
+                            }
                             _ => {}
                         }
                         let StepCtx {
@@ -2424,6 +2440,35 @@ pub(super) fn first_step_coords(steps: &[Step]) -> Option<super::type_binder::De
     steps.first().map(super::type_binder::DefSite::from_step)
 }
 
+/// Single owner for scoped-body framing: arm-open scope entry
+/// around a body run plus the restoring pop. Raw and bound scoped
+/// bodies share it, so the arm-open rule lives once no matter how
+/// many executors ride below.
+fn with_body_scope<P, F>(state: &mut ExecState<P>, steps: &[Step], run: F) -> DiagnosticResult<Flow>
+where
+    P: ProcessManager,
+    F: FnOnce(&mut ExecState<P>) -> DiagnosticResult<Flow>,
+{
+    // Arm scope marking rides the body's first step (the binder's
+    // arm-open rule); empty bodies take a bare frame.
+    match first_step_coords(steps) {
+        Some(site) => {
+            let unit = super::import::active_unit_key(state);
+            state.enter_scope(&unit, site);
+        }
+        None => state.push_scope(),
+    }
+    let res = run(state);
+    // Restore the scope even when the body failed, but never let an
+    // unwinding failure mask the body's own error.
+    let pop_res = state.pop_scope();
+    match (res, pop_res) {
+        (Ok(flow), Ok(())) => Ok(flow),
+        (Err(e), _) => Err(e),
+        (Ok(_), Err(e)) => Err(e),
+    }
+}
+
 /// Execute steps inside a fresh lexical scope (IF branches, TIMEOUT bodies).
 /// Blocks scope everything (LET/ENV/WORKDIR/WORKSPACE); only pipes and
 /// filesystem effects cross. Restores even when the body fails. Propagates
@@ -2441,18 +2486,35 @@ pub(super) fn execute_scoped_steps<P: ProcessManager>(
     stdin_pipe: Option<Arc<PipeInner>>,
     wait_at_end: bool,
 ) -> DiagnosticResult<Flow> {
-    // Arm scope marking rides the body's first step (the binder's
-    // arm-open rule); empty bodies take a bare frame.
-    match first_step_coords(steps) {
-        Some(site) => {
-            let unit = super::import::active_unit_key(state);
-            state.enter_scope(&unit, site);
-        }
-        None => state.push_scope(),
-    }
-    let res = execute_steps(ExecuteSteps {
+    with_body_scope(state, steps, |state| {
+        execute_steps(ExecuteSteps {
+            state,
+            process,
+            steps,
+            stdin,
+            expose_stdin,
+            out,
+            err,
+            out_pipe,
+            stdin_pipe,
+            wait_at_end,
+        })
+    })
+}
+
+/// Bound mirror of [`execute_scoped_steps`]: the same scope framing
+/// around the bound program over the carried raw slice (length and
+/// needle bookkeeping ride the raw steps, dispatch rides the bound
+/// ones). Takes the existing [`BoundProgramArgs`] bundle, so no new
+/// positional soup and no new lint override. `Flow` propagates
+/// unexamined, exactly like the raw owner.
+pub(super) fn execute_bound_scoped_steps<P: ProcessManager>(
+    args: BoundProgramArgs<'_, '_, P>,
+) -> DiagnosticResult<Flow> {
+    let BoundProgramArgs {
         state,
         process,
+        bound,
         steps,
         stdin,
         expose_stdin,
@@ -2461,15 +2523,22 @@ pub(super) fn execute_scoped_steps<P: ProcessManager>(
         out_pipe,
         stdin_pipe,
         wait_at_end,
-    });
-    // Restore the scope even when the body failed, but never let an
-    // unwinding failure mask the body's own error.
-    let pop_res = state.pop_scope();
-    match (res, pop_res) {
-        (Ok(flow), Ok(())) => Ok(flow),
-        (Err(e), _) => Err(e),
-        (Ok(_), Err(e)) => Err(e),
-    }
+    } = args;
+    with_body_scope(state, steps, |state| {
+        execute_bound_program(BoundProgramArgs {
+            state,
+            process,
+            bound,
+            steps,
+            stdin,
+            expose_stdin,
+            out,
+            err,
+            out_pipe,
+            stdin_pipe,
+            wait_at_end,
+        })
+    })
 }
 
 /// Dispatch one compound step (loops, functions, scoped wrappers) through
