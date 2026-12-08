@@ -5461,6 +5461,28 @@ pub fn eval_bound_legacy_remove(step: &super::type_binder::BoundStep) -> Diagnos
     eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_REMOVE, "Remove", step)
 }
 
+pub const KEY_DSL_EVAL_BOUND_LEGACY_INSTALL: &str = "dsl.eval.bound_legacy_install";
+
+/// Bound program holds a raw `Install` step: the binder never emits
+/// `Legacy` around `StepKind::Install`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw
+/// arm.
+pub fn eval_bound_legacy_install(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_INSTALL, "Install", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_SYMLINK: &str = "dsl.eval.bound_legacy_symlink";
+
+/// Bound program holds a raw `Symlink` step: the binder never emits
+/// `Legacy` around `StepKind::Symlink`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw
+/// arm.
+pub fn eval_bound_legacy_symlink(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_SYMLINK, "Symlink", step)
+}
+
 pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";
 
 /// Bare word in template expansion where only `$` reads a binding.

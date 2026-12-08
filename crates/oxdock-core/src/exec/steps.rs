@@ -1898,42 +1898,73 @@ fn execute_bound_inner<P: ProcessManager>(
                         handlers::remove(&mut cx, &path, *recursive)?;
                         Ok(Flow::Done)
                     }
+                    BoundStepKind::Install { from, to } => {
+                        let from = super::args::resolve_bound_arg(from, &mut cx)?;
+                        let to = super::args::resolve_bound_arg(to, &mut cx)?;
+                        handlers::install(&mut cx, &from, &to)?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::Symlink {
+                        from_workspace,
+                        from,
+                        to,
+                    } => {
+                        let from = super::args::resolve_bound_arg(from, &mut cx)?;
+                        let to = super::args::resolve_bound_arg(to, &mut cx)?;
+                        handlers::symlink(&mut cx, from_workspace.clone(), &from, &to)?;
+                        Ok(Flow::Done)
+                    }
                     BoundStepKind::Legacy(kind) => {
-                        if matches!(kind, StepKind::Echo(_)) {
-                            return Err(step_diag::eval_bound_legacy_echo(bstep));
-                        }
-                        if matches!(kind, StepKind::Env { .. }) {
-                            return Err(step_diag::eval_bound_legacy_env(bstep));
-                        }
-                        if matches!(kind, StepKind::Run(_)) {
-                            return Err(step_diag::eval_bound_legacy_run(bstep));
-                        }
-                        if matches!(kind, StepKind::Workdir(_)) {
-                            return Err(step_diag::eval_bound_legacy_workdir(bstep));
-                        }
-                        if matches!(kind, StepKind::Mkdir(_)) {
-                            return Err(step_diag::eval_bound_legacy_mkdir(bstep));
-                        }
-                        if matches!(kind, StepKind::Exit(_)) {
-                            return Err(step_diag::eval_bound_legacy_exit(bstep));
-                        }
-                        if matches!(kind, StepKind::Sleep { .. }) {
-                            return Err(step_diag::eval_bound_legacy_sleep(bstep));
-                        }
-                        if matches!(kind, StepKind::Write { .. }) {
-                            return Err(step_diag::eval_bound_legacy_write(bstep));
-                        }
-                        if matches!(kind, StepKind::Append { .. }) {
-                            return Err(step_diag::eval_bound_legacy_append(bstep));
-                        }
-                        if matches!(kind, StepKind::SetExecutable { .. }) {
-                            return Err(step_diag::eval_bound_legacy_set_executable(bstep));
-                        }
-                        if matches!(kind, StepKind::AppendLine { .. }) {
-                            return Err(step_diag::eval_bound_legacy_append_line(bstep));
-                        }
-                        if matches!(kind, StepKind::Remove { .. }) {
-                            return Err(step_diag::eval_bound_legacy_remove(bstep));
+                        // Single gate table for migrated families: the
+                        // binder never emits `Legacy` around these, so
+                        // reaching one is a binder bug and fails closed.
+                        // Every other kind falls through to the raw
+                        // re-dispatch below. A new migrated leaf adds one
+                        // arm here, never another `if matches!`.
+                        match kind {
+                            StepKind::Echo(_) => {
+                                return Err(step_diag::eval_bound_legacy_echo(bstep));
+                            }
+                            StepKind::Env { .. } => {
+                                return Err(step_diag::eval_bound_legacy_env(bstep));
+                            }
+                            StepKind::Run(_) => {
+                                return Err(step_diag::eval_bound_legacy_run(bstep));
+                            }
+                            StepKind::Workdir(_) => {
+                                return Err(step_diag::eval_bound_legacy_workdir(bstep));
+                            }
+                            StepKind::Mkdir(_) => {
+                                return Err(step_diag::eval_bound_legacy_mkdir(bstep));
+                            }
+                            StepKind::Exit(_) => {
+                                return Err(step_diag::eval_bound_legacy_exit(bstep));
+                            }
+                            StepKind::Sleep { .. } => {
+                                return Err(step_diag::eval_bound_legacy_sleep(bstep));
+                            }
+                            StepKind::Write { .. } => {
+                                return Err(step_diag::eval_bound_legacy_write(bstep));
+                            }
+                            StepKind::Append { .. } => {
+                                return Err(step_diag::eval_bound_legacy_append(bstep));
+                            }
+                            StepKind::SetExecutable { .. } => {
+                                return Err(step_diag::eval_bound_legacy_set_executable(bstep));
+                            }
+                            StepKind::AppendLine { .. } => {
+                                return Err(step_diag::eval_bound_legacy_append_line(bstep));
+                            }
+                            StepKind::Remove { .. } => {
+                                return Err(step_diag::eval_bound_legacy_remove(bstep));
+                            }
+                            StepKind::Install { .. } => {
+                                return Err(step_diag::eval_bound_legacy_install(bstep));
+                            }
+                            StepKind::Symlink { .. } => {
+                                return Err(step_diag::eval_bound_legacy_symlink(bstep));
+                            }
+                            _ => {}
                         }
                         let StepCtx {
                             state,

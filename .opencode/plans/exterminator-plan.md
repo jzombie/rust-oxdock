@@ -1705,7 +1705,45 @@ restore, never `git checkout`). Twenty-four bound pins green. Gates:
 `cargo test --workspace --tests --no-fail-fast` 3028/0 across 69
 suites, `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
-green (advisories ok, bans ok, licenses ok, sources ok). B2-B7 SHAs
+green (advisories ok, bans ok, licenses ok, sources ok).
+
+Slice B8 landed (uncommitted, Install plus Symlink bound end to end):
+from/to pair leaves with static passthroughs and no new resolver.
+`BoundStepKind` gains `Install { from: BoundArg, to: BoundArg }` and
+`Symlink { from_workspace: Option<WorkspaceTarget>, from: BoundArg,
+to: BoundArg }` (the static `WorkspaceTarget` clones verbatim, like
+`Remove`'s `recursive` bool); lowering applies `lower_bound_arg` to
+both ends; `sync_env_needles` lists both under `false`; dispatch
+resolves from-then-to and calls `handlers::install` /
+`handlers::symlink` byte-identical to raw; `Legacy(Install)` /
+`Legacy(Symlink)` fail closed with the new
+`dsl.eval.bound_legacy_install` / `dsl.eval.bound_legacy_symlink` keys
+via one-line delegators. Deferred (documented): `Copy`/`CopyGit` stay
+on `Legacy` until the REMOTE-transfer migration, because the host
+branch (`remote::copy_transfer`) takes raw `&Arg`s for manifest
+resolution and has no `BoundArg` twin; inventing one here would drag
+the guest static machinery (`TransferDecl` retention) into a leaf
+slice. Pins: `bound_install_serves_embedded_templates` (both source
+spellings seeded with disjoint bodies, both lits tampered via
+`str::replace` in a loop, asserts served copy `"A"` plus source-path
+destination absent); `bound_symlink_serves_embedded_templates`
+(error-direction by design: MockFs rejects all link creation, so the
+pin asserts the failure message names both served paths, which a
+re-lowered run would render as the `log` spellings); two fail-closed
+pins with the new keys. Hygiene (carried forward from review):
+the twelve-arm `if matches!(kind, ...)` chain in the `Legacy` gate
+collapses into a single `match kind` table with a fall-through `_`
+arm (new leaves add one arm, never another `if`); the
+`bound_mkdir_serves_embedded_template` comment no longer calls its
+trailing `REMOVE` a raw-`Legacy` re-dispatch (bound since B7).
+Neuters: fixed-path install fails the served-body assert; fixed-path
+symlink fails the served-message assert; swapped keys fail both
+fail-closed pins; byte-clean restores verified (md5, `cp` restore,
+never `git checkout`). Twenty-eight bound pins green. Gates:
+`cargo test --workspace --tests --no-fail-fast` 3032/0 across 69
+suites, `cargo clippy --workspace --all-targets --all-features
+-- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok). B2-B8 SHAs
 stamp on explicit user commit request.
 
 ## 7. Acceptance

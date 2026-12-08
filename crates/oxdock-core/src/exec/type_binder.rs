@@ -320,6 +320,15 @@ pub enum BoundStepKind {
         path: BoundArg,
         recursive: bool,
     },
+    Install {
+        from: BoundArg,
+        to: BoundArg,
+    },
+    Symlink {
+        from_workspace: Option<oxdock_parser::WorkspaceTarget>,
+        from: BoundArg,
+        to: BoundArg,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -344,7 +353,9 @@ impl BoundStep {
             | BoundStepKind::Append { .. }
             | BoundStepKind::SetExecutable(_)
             | BoundStepKind::AppendLine { .. }
-            | BoundStepKind::Remove { .. } => false,
+            | BoundStepKind::Remove { .. }
+            | BoundStepKind::Install { .. }
+            | BoundStepKind::Symlink { .. } => false,
             BoundStepKind::Env { .. } => true,
             BoundStepKind::Legacy(kind) => matches!(
                 kind,
@@ -414,6 +425,19 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
                 StepKind::Remove { path, recursive } => BoundStepKind::Remove {
                     path: lower_bound_arg(path),
                     recursive: *recursive,
+                },
+                StepKind::Install { from, to } => BoundStepKind::Install {
+                    from: lower_bound_arg(from),
+                    to: lower_bound_arg(to),
+                },
+                StepKind::Symlink {
+                    from_workspace,
+                    from,
+                    to,
+                } => BoundStepKind::Symlink {
+                    from_workspace: from_workspace.clone(),
+                    from: lower_bound_arg(from),
+                    to: lower_bound_arg(to),
                 },
                 _ => BoundStepKind::Legacy(step.kind.clone()),
             };
