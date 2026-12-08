@@ -1575,36 +1575,17 @@ pub fn streaming_placeholder_resolver(
                     let root = vars.get(base.as_str()).ok_or_else(|| {
                         oxdock_process::diagnostics::undefined_script_var(base.as_str(), None)
                     })?;
-                    let reached = Value::traverse_key_path(root, &keys).map_err(|err| {
-                        use oxdock_parser::value::TraverseError;
-                        match err {
-                            TraverseError::MissingKey { key } => {
-                                oxdock_process::diagnostics::key_path_missing_property(
-                                    base.as_str(),
-                                    &key,
-                                )
-                            }
-                            TraverseError::BadIndex { segment } => {
-                                oxdock_process::diagnostics::key_path_bad_index(
-                                    base.as_str(),
-                                    &segment,
-                                )
-                            }
-                            TraverseError::IndexOutOfBounds { index, len } => {
-                                oxdock_process::diagnostics::key_path_index_out_of_bounds(
-                                    base.as_str(),
-                                    index,
-                                    len,
-                                )
-                            }
-                            TraverseError::OnPrimitive { segment } => {
-                                oxdock_process::diagnostics::key_path_on_primitive(
-                                    base.as_str(),
-                                    &segment,
-                                )
-                            }
-                        }
-                    })?;
+                    // Single streaming traversal owner: the process
+                    // crate walks plus maps every key-path shape, so
+                    // placeholder and call-arg tails agree by
+                    // construction.
+                    let reached = oxdock_process::traverse_template_path(
+                        oxdock_process::TraverseTemplateInput {
+                            root,
+                            base: base.as_str(),
+                            keys: &keys,
+                        },
+                    )?;
                     oxdock_process::format_value_for_string(reached)
                 }
                 super::type_binder::BoundExpr::DollarQualified { .. } => {

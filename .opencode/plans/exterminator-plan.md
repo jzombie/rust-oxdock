@@ -1017,7 +1017,7 @@ union narrowing and missing-return detection across untaken arms.
     --all-targets --all-features -- -D warnings` clean,
     `cargo fmt --check` clean (re-verified after the amend and the
     zero-clone `into_iter` cleanup).
-    Slice PR4-9 landed (uncommitted, locked Option 1 binder-share
+    Slice PR4-9 landed (committed as a0c5a54e, locked Option 1 binder-share
     preserve-keys): `native::streaming_placeholder_resolver` now
     matches once on `type_binder::lower_placeholder(key)` (single
     binder; zero `classify_placeholder_key` / `parse_var_path` /
@@ -1053,6 +1053,34 @@ union narrowing and missing-return detection across untaken arms.
     fields. Gates: `cargo test --workspace --tests --no-fail-fast`
     2995/0 across 69 suites, `cargo clippy --workspace
     --all-targets --all-features -- -D warnings` clean,
+    `cargo fmt --check` clean, `cargo deny check` green
+    (advisories ok, bans ok, licenses ok, sources ok).
+    Slice PR4-10 landed (uncommitted): single streaming traversal
+    owner. New `oxdock_process::TraverseTemplateInput`
+    `{ root, base, keys }` bundle plus `traverse_template_path`
+    in `expand.rs` (exported via `lib.rs`): the parser
+    `Value::traverse_key_path` walk plus the four-shape
+    `proc.expand.*` key-path mapping live once. Both streaming
+    call sites ride it: `resolve_value_path` (call-arg `$var.path`
+    tails, guards stay local) and
+    `native::streaming_placeholder_resolver` `Dollar { base, keys }`
+    tails (miss/suggest gating stays local). No behavior change
+    (identical keys and messages; `format_value_for_string` was
+    already shared). Pins: the existing traverse pins execute the
+    moved owner end to end
+    (`streaming_missing_key_in_map_errors`,
+    `streaming_out_of_bounds_index_errors`,
+    `streaming_type_mismatch_navigation_errors` for the
+    placeholder tail, `streaming_call_with_var_arg` plus the
+    `expand` suite for the call-arg tail); neuter verified
+    (forced early error in the owner fails all three traverse
+    pins; byte-clean restore green). Amend (review): the owner
+    borrows (`DiagnosticResult<&Value>`, zero copy) instead of
+    cloning: `resolve_value_path` clones at its owned boundary
+    while the placeholder tail formats the borrow directly.
+    Gates: `cargo test --workspace
+    --tests --no-fail-fast` 2995/0 across 69 suites, `cargo clippy
+    --workspace --all-targets --all-features -- -D warnings` clean,
     `cargo fmt --check` clean, `cargo deny check` green
     (advisories ok, bans ok, licenses ok, sources ok).
 

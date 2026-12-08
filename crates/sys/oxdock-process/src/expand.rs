@@ -436,15 +436,52 @@ fn resolve_call_list(
     Ok(oxdock_parser::Value::list(items))
 }
 
+/// Named bundle for snapshot key-path traversal: the already-resolved
+/// root value plus its base name (for diagnostics) and the remaining
+/// tail segments. Threaded as one struct (never positional) so root,
+/// base, and keys cannot transpose at the two streaming call sites.
+pub struct TraverseTemplateInput<'a> {
+    pub root: &'a oxdock_parser::Value,
+    pub base: &'a str,
+    pub keys: &'a [String],
+}
+
+/// Single owner for streaming key-path traversal: walks the shared
+/// parser `Value::traverse_key_path` and maps every shape to the
+/// `proc.expand.*` key-path diagnostics. Both the placeholder
+/// `{{ $var.path }}` arm (via `oxdock-core`) and the call-arg
+/// `$var.path` walk (via `resolve_value_path`) ride this owner, so
+/// the two can never disagree on traversal or keys. Borrows the
+/// reached value from the input root (zero copy): the one caller
+/// needing ownership clones at its boundary.
+pub fn traverse_template_path<'a>(
+    input: TraverseTemplateInput<'a>,
+) -> DiagnosticResult<&'a oxdock_parser::Value> {
+    use oxdock_parser::value::TraverseError;
+    oxdock_parser::Value::traverse_key_path(input.root, input.keys).map_err(|err| match err {
+        TraverseError::MissingKey { key } => {
+            expand_diag::key_path_missing_property(input.base, &key)
+        }
+        TraverseError::BadIndex { segment } => {
+            expand_diag::key_path_bad_index(input.base, &segment)
+        }
+        TraverseError::IndexOutOfBounds { index, len } => {
+            expand_diag::key_path_index_out_of_bounds(input.base, index, len)
+        }
+        TraverseError::OnPrimitive { segment } => {
+            expand_diag::key_path_on_primitive(input.base, &segment)
+        }
+    })
+}
+
 /// Resolve a dotted path against vars, cloning the value for the caller.
 /// Call-arg guards (empty roots, nested-call shapes) stay here; the
-/// walk itself runs through the shared [`oxdock_parser::Value::traverse_key_path`]
+/// walk itself runs through the shared [`traverse_template_path`]
 /// owner, with errors mapped to call-arg diagnostics.
 fn resolve_value_path(
     parts: &[String],
     vars: &HashMap<String, oxdock_parser::Value>,
 ) -> DiagnosticResult<oxdock_parser::Value> {
-    use oxdock_parser::value::TraverseError;
     if parts.is_empty() || parts[0].is_empty() {
         return Err(expand_diag::call_arg_empty_var());
     }
@@ -457,22 +494,12 @@ fn resolve_value_path(
             return Err(expand_diag::call_arg_nested_calls());
         }
     }
-    oxdock_parser::Value::traverse_key_path(root, &parts[1..])
-        .cloned()
-        .map_err(|err| match err {
-            TraverseError::MissingKey { key } => {
-                expand_diag::key_path_missing_property(root_key, &key)
-            }
-            TraverseError::BadIndex { segment } => {
-                expand_diag::key_path_bad_index(root_key, &segment)
-            }
-            TraverseError::IndexOutOfBounds { index, len } => {
-                expand_diag::key_path_index_out_of_bounds(root_key, index, len)
-            }
-            TraverseError::OnPrimitive { segment } => {
-                expand_diag::key_path_on_primitive(root_key, &segment)
-            }
-        })
+    Ok(traverse_template_path(TraverseTemplateInput {
+        root,
+        base: root_key,
+        keys: &parts[1..],
+    })?
+    .clone())
 }
 
 /// Format a Value as a string for inline interpolation.
