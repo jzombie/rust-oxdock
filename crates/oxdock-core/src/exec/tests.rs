@@ -9137,6 +9137,302 @@ fn bound_legacy_copy_git_fails_closed() {
 }
 
 #[test]
+fn bound_copy_serves_embedded_templates() {
+    // Bound-Copy pin: the entry unit lowers `COPY` from/to paths once
+    // at bind; the test tampers both retained embeds and executes
+    // through the bound program, proving dispatch serves the embeds
+    // rather than re-lowering the step sources. Error-direction by
+    // design: MockFs rejects all copies (`fs.mock.copy_unsupported`),
+    // so the pin asserts the failure message names both served paths
+    // (a re-lowered run would render the `log` spellings). The
+    // workspace and host flags ride verbatim (`None`/`false`),
+    // asserted on the lowered kind.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $who: STRING = "world"
+        COPY "src-log-{{ $who }}.txt" "dst-log-{{ $who }}.txt"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Tamper both retained embeds in place: re-lowering the step
+    // sources would name the `log` spellings.
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let (workspace, from_host, to_host, from, to) = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Copy {
+                from_workspace,
+                from_host,
+                to_host,
+                from,
+                to,
+            } = &mut step.kind
+            {
+                Some((from_workspace, *from_host, *to_host, from, to))
+            } else {
+                None
+            }
+        })
+        .expect("copy lowers to BoundStep::Copy");
+    assert!(
+        workspace.is_none(),
+        "no workspace flag copies verbatim into the bound kind"
+    );
+    assert!(
+        !from_host && !to_host,
+        "host flags copy verbatim into the bound kind"
+    );
+    for arg in [from, to] {
+        let super::type_binder::BoundArg::Template(template) = arg else {
+            panic!("copy paths lower to templates");
+        };
+        let super::type_binder::BoundTemplatePart::Lit { text } = &mut template.parts[0] else {
+            panic!("first path part is the file literal");
+        };
+        *text = text.replace("-log-", "-served-");
+    }
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    assert!(
+        !bound[2].sync_env_needles(),
+        "copy never syncs assertion needles"
+    );
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("mockfs rejects copies; the served spellings name the failure");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_COPY_FAILED,
+        "served dispatch reaches the handler: {err:?}"
+    );
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("src-served-world.txt") && text.contains("dst-served-world.txt"),
+        "bound dispatch serves both embedded templates, got {text}"
+    );
+    assert!(
+        !text.contains("log"),
+        "re-lowered source paths must never reach the handler"
+    );
+}
+
+#[test]
+fn bound_copy_to_host_records_manifest() {
+    // Bound-Copy transfer pin: a flagged `COPY --to-host` lowers with
+    // the flag verbatim and dispatches through the shared
+    // `copy_transfer_with` owner (never `handlers::copy`). The
+    // parser only accepts flagged copies inside `REMOTE` bodies, so the
+    // pin lowers a hand-built raw step, tampers the retained embeds,
+    // and reuses the same lowered kind as the executed bound step:
+    // the served pair lands on `push_manifest` with an empty snapshot.
+    // A file-copy routing would fail with the copy key instead. Lazy
+    // guards: outside guest mode the same shape fails with the
+    // remote-guest key before evaluating its (unresolvable) paths,
+    // and a `--from-host` acknowledgement in guest mode succeeds
+    // without resolving at all.
+    let raw = StepKind::Copy {
+        from_workspace: None,
+        from_host: false,
+        to_host: true,
+        from: oxdock_parser::Arg::String("guest-log.txt".to_string(), false),
+        to: oxdock_parser::Arg::String("host-log.txt".to_string(), false),
+    };
+    let mut lowered = super::type_binder::lower_bound_steps(&[Step {
+        guard: None,
+        kind: raw,
+        scope_enter: 0,
+        scope_exit: 0,
+        line: 0,
+        col: 0,
+    }]);
+    let (from_host, to_host) = match &lowered[0].kind {
+        super::type_binder::BoundStepKind::Copy {
+            from_host, to_host, ..
+        } => (*from_host, *to_host),
+        other => panic!("flagged copy lowers to BoundStep::Copy, got {other:?}"),
+    };
+    assert!(
+        !from_host && to_host,
+        "the --to-host flag copies verbatim into the bound kind"
+    );
+    if let super::type_binder::BoundStepKind::Copy { from, to, .. } = &mut lowered[0].kind {
+        for arg in [from, to] {
+            let super::type_binder::BoundArg::Template(template) = arg else {
+                panic!("copy paths lower to templates");
+            };
+            let super::type_binder::BoundTemplatePart::Lit { text } = &mut template.parts[0] else {
+                panic!("first path part is the file literal");
+            };
+            *text = text.replace("-log", "-served");
+        }
+    } else {
+        unreachable!("matched Copy above");
+    }
+    assert!(
+        !lowered[0].sync_env_needles(),
+        "transfer copies never sync assertion needles"
+    );
+    let steps = crate::parse_script("ECHO \"hi\"\n").expect("parse ok");
+    let bound = vec![super::type_binder::BoundStep {
+        site: super::type_binder::DefSite::from_step(&steps[0]),
+        guard: steps[0].guard.clone(),
+        scope_enter: steps[0].scope_enter,
+        scope_exit: steps[0].scope_exit,
+        kind: lowered[0].kind.clone(),
+    }];
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    state.io.set_remote_guest(true);
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("guest transfer records the manifest");
+    assert_eq!(
+        state.push_manifest,
+        vec![(
+            "guest-served.txt".to_string(),
+            "host-served.txt".to_string()
+        )],
+        "bound dispatch routes through the shared transfer owner"
+    );
+    assert!(
+        fs.snapshot().is_empty(),
+        "transfer dispatch never writes guest files"
+    );
+    // Outside guest mode the guard precedes resolution: unresolvable
+    // paths still fail with the guest key, never an arg error.
+    let bad_arg = || {
+        super::type_binder::BoundArg::Template(super::type_binder::BoundTemplate {
+            parts: vec![super::type_binder::BoundTemplatePart::Expr {
+                expr: super::type_binder::BoundExpr::Bare {
+                    key: "missing".to_string(),
+                },
+            }],
+        })
+    };
+    let outside = vec![super::type_binder::BoundStep {
+        site: super::type_binder::DefSite::from_step(&steps[0]),
+        guard: steps[0].guard.clone(),
+        scope_enter: steps[0].scope_enter,
+        scope_exit: steps[0].scope_exit,
+        kind: super::type_binder::BoundStepKind::Copy {
+            from_workspace: None,
+            from_host: false,
+            to_host: true,
+            from: bad_arg(),
+            to: bad_arg(),
+        },
+    }];
+    let mut outer = create_exec_state(MockFs::new());
+    super::closure::compile_closure(&mut outer, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut outer,
+        process: &mut proc,
+        bound: &outside,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("outside guest mode the transfer guard fires first");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_REMOTE_COPY_OUTSIDE_GUEST,
+        "guard precedes path resolution: {err:?}"
+    );
+    // A `--from-host` acknowledgement in guest mode resolves nothing:
+    // the same unresolvable paths succeed with an empty manifest.
+    let from_host_only = vec![super::type_binder::BoundStep {
+        site: super::type_binder::DefSite::from_step(&steps[0]),
+        guard: steps[0].guard.clone(),
+        scope_enter: steps[0].scope_enter,
+        scope_exit: steps[0].scope_exit,
+        kind: super::type_binder::BoundStepKind::Copy {
+            from_workspace: None,
+            from_host: true,
+            to_host: false,
+            from: bad_arg(),
+            to: bad_arg(),
+        },
+    }];
+    let mut guest = create_exec_state(MockFs::new());
+    super::closure::compile_closure(&mut guest, &steps).expect("closure compiles");
+    guest.io.set_remote_guest(true);
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut guest,
+        process: &mut proc,
+        bound: &from_host_only,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("from-host acknowledgement stays a zero-resolution no-op");
+    assert!(
+        guest.push_manifest.is_empty(),
+        "from-host dispatch records nothing"
+    );
+}
+
+#[test]
+fn bound_legacy_copy_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around `Copy`,
+    // so a hand-built `Legacy(Copy)` at top-level bound dispatch
+    // fails with the bound-legacy key instead of silently running the
+    // raw arm. Nested compound bodies stay raw and never reach this
+    // gate.
+    assert_bound_legacy_fails_closed(
+        "COPY src.txt dst.txt\n",
+        "Copy",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_COPY,
+    );
+}
+
+#[test]
 fn bound_workspace_serves_static_target() {
     // Bound-Workspace pin: the entry unit lowers the static
     // `WorkspaceTarget` once at bind; the test asserts the lowered

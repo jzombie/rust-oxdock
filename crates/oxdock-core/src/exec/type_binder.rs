@@ -377,6 +377,13 @@ pub enum BoundStepKind {
     /// `BoundStep` zero-speculative-fields invariant forbids cloning
     /// `name`/`target` strings nothing reads).
     TypeAlias,
+    Copy {
+        from_workspace: Option<oxdock_parser::WorkspaceTarget>,
+        from_host: bool,
+        to_host: bool,
+        from: BoundArg,
+        to: BoundArg,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -415,6 +422,7 @@ impl BoundStep {
             | BoundStepKind::Await { .. }
             | BoundStepKind::Cancel { .. }
             | BoundStepKind::TypeAlias
+            | BoundStepKind::Copy { .. }
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -546,6 +554,19 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
                 StepKind::Await { var } => BoundStepKind::Await { var: var.clone() },
                 StepKind::Cancel { var } => BoundStepKind::Cancel { var: var.clone() },
                 StepKind::TypeAlias { .. } => BoundStepKind::TypeAlias,
+                StepKind::Copy {
+                    from_workspace,
+                    from_host,
+                    to_host,
+                    from,
+                    to,
+                } => BoundStepKind::Copy {
+                    from_workspace: from_workspace.clone(),
+                    from_host: *from_host,
+                    to_host: *to_host,
+                    from: lower_bound_arg(from),
+                    to: lower_bound_arg(to),
+                },
                 _ => BoundStepKind::Legacy(step.kind.clone()),
             };
             BoundStep {

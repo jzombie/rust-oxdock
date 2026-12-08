@@ -1968,6 +1968,53 @@ green (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
 --workspace --no-deps --document-private-items` clean. B2-B13 SHAs
 stamp on explicit user commit request.
 
+Slice B14 landed (uncommitted, Copy bound end to end): from/to pair
+leaf with transfer branch, no new resolver. `BoundStepKind` gains
+`Copy { from_workspace: Option<WorkspaceTarget>, from_host: bool,
+to_host: bool, from: BoundArg, to: BoundArg }` (workspace target
+clones verbatim, flags copy verbatim, paths ride existing
+`resolve_bound_arg` like `Install`/`Symlink`); lowering adds one arm;
+`sync_env_needles` lists it under `false`; bound dispatch branches
+before resolving, byte-identical to raw: flagged copies route directly
+to `copy_transfer_bound` (never `handlers::copy`), unflagged resolve
+from-then-to for `handlers::copy`. `remote.rs` owns the transfer
+through `copy_transfer_with(cx, from_host, to_host, resolve)`: the
+guest guard runs first (outside-guest never evaluates paths) and
+resolution runs lazily inside `if to_host` (a `--from-host`
+acknowledgement stays a zero-resolution no-op); raw `copy_transfer`
+and new `copy_transfer_bound` are thin one-expression delegators
+passing `resolve_arg` / `resolve_bound_arg` closures, so guard
+precedence and the lazy boundary live once and cannot drift.
+`Legacy(Copy)` fails closed with the
+new `dsl.eval.bound_legacy_copy` key via one-line delegator plus
+gate-table arm. Pins: `bound_copy_serves_embedded_templates`
+(error-direction by design since MockFs rejects all copies: tampered
+served embeds name the `copy_failed`; re-lowered `log` spellings never
+reach the handler); `bound_copy_to_host_records_manifest` (parser only
+accepts flagged copies inside `REMOTE` bodies, so the pin lowers a
+hand-built raw step, tampers the retained embeds, and reuses the same
+lowered kind as the executed bound step over an `ECHO` placeholder in
+guest mode: the served pair lands on `push_manifest` with an empty
+snapshot; plus lazy-guard pins: outside guest mode the same shape with
+unresolvable paths fails with the remote-guest key before resolution,
+and `--from-host` in guest mode with unresolvable paths succeeds with
+an empty manifest);
+`bound_legacy_copy_fails_closed` via the shared compiling harness
+(`COPY src.txt dst.txt`). Neuters: no-op copy dispatch fails both
+behavior pins; forced-local (`if false`) transfer dispatch fails the
+manifest pin with the copy key; eager bound resolve (resolve before
+branch) fails the from-host zero-resolution pin; eager transfer
+resolve (`resolve(cx)?` before the guard) fails the outside-guest pin
+with the arg key instead of the guest key; swapped copy key fails the
+fail-closed pin; byte-clean restores verified (md5, `cp` restore,
+never `git checkout`). Sixty bound pins green. Gates: `cargo test
+--workspace --tests --no-fail-fast` 3064/0 across 69 suites, `cargo
+clippy --workspace --all-targets --all-features -- -D warnings` clean,
+`cargo fmt --check` clean, `cargo deny check` green (advisories ok,
+bans ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
+--document-private-items` clean. B2-B14 SHAs stamp on explicit user
+commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

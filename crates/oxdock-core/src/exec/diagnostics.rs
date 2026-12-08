@@ -5636,6 +5636,16 @@ pub fn eval_bound_legacy_type_alias(step: &super::type_binder::BoundStep) -> Dia
     eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_TYPE_ALIAS, "TypeAlias", step)
 }
 
+pub const KEY_DSL_EVAL_BOUND_LEGACY_COPY: &str = "dsl.eval.bound_legacy_copy";
+
+/// Bound program holds a raw `Copy` step: the binder never emits
+/// `Legacy` around `StepKind::Copy`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw arm.
+pub fn eval_bound_legacy_copy(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_COPY, "Copy", step)
+}
+
 pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";
 
 /// Bare word in template expansion where only `$` reads a binding.

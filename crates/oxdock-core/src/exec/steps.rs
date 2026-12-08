@@ -2016,6 +2016,24 @@ fn execute_bound_inner<P: ProcessManager>(
                         // resolved at first coercion. Nothing to execute.
                         Ok(Flow::Done)
                     }
+                    BoundStepKind::Copy {
+                        from_workspace,
+                        from_host,
+                        to_host,
+                        from,
+                        to,
+                    } => {
+                        if *from_host || *to_host {
+                            super::remote::copy_transfer_bound(
+                                &mut cx, *from_host, *to_host, from, to,
+                            )?;
+                        } else {
+                            let from = super::args::resolve_bound_arg(from, &mut cx)?;
+                            let to = super::args::resolve_bound_arg(to, &mut cx)?;
+                            handlers::copy(&mut cx, from_workspace.clone(), &from, &to)?;
+                        }
+                        Ok(Flow::Done)
+                    }
                     BoundStepKind::Legacy(kind) => {
                         // Single gate table for migrated families: the
                         // binder never emits `Legacy` around these, so
@@ -2109,6 +2127,9 @@ fn execute_bound_inner<P: ProcessManager>(
                             }
                             StepKind::TypeAlias { .. } => {
                                 return Err(step_diag::eval_bound_legacy_type_alias(bstep));
+                            }
+                            StepKind::Copy { .. } => {
+                                return Err(step_diag::eval_bound_legacy_copy(bstep));
                             }
                             _ => {}
                         }

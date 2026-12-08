@@ -63,14 +63,51 @@ pub(super) fn copy_transfer<P: ProcessManager>(
     from: &oxdock_parser::Arg,
     to: &oxdock_parser::Arg,
 ) -> DiagnosticResult<()> {
+    copy_transfer_with(cx, from_host, to_host, |cx| {
+        // Resolve now, against live scope: the manifest records what
+        // ran, not what was written. Dynamic paths evaluate normally
+        // here, strictly after the guest guard and only for `to-host`.
+        let guest_src = super::args::resolve_arg(from, cx)?;
+        let host_dst = super::args::resolve_arg(to, cx)?;
+        Ok((guest_src, host_dst))
+    })
+}
+
+/// Bound twin of [`copy_transfer`]: resolves `BoundArg`s through the
+/// same [`copy_transfer_with`] owner, so raw and bound transfer paths
+/// share the guest guard and the lazy `to-host`-only resolution. One
+/// expression, never a restated guard.
+pub(super) fn copy_transfer_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    from_host: bool,
+    to_host: bool,
+    from: &super::type_binder::BoundArg,
+    to: &super::type_binder::BoundArg,
+) -> DiagnosticResult<()> {
+    copy_transfer_with(cx, from_host, to_host, |cx| {
+        let guest_src = super::args::resolve_bound_arg(from, cx)?;
+        let host_dst = super::args::resolve_bound_arg(to, cx)?;
+        Ok((guest_src, host_dst))
+    })
+}
+
+/// Single transfer owner for flagged `COPY`: the guest guard runs
+/// first (an outside-guest step never evaluates its paths), and path
+/// resolution runs lazily inside `if to_host` (a `--from-host`
+/// acknowledgement stays a zero-resolution no-op). Raw and bound
+/// paths arrive as one `resolve` closure, so the guard precedence and
+/// the lazy boundary live once and cannot drift.
+fn copy_transfer_with<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    from_host: bool,
+    to_host: bool,
+    resolve: impl FnOnce(&mut StepCtx<'_, P>) -> DiagnosticResult<(String, String)>,
+) -> DiagnosticResult<()> {
     if !cx.state.io.is_remote_guest() {
         return Err(super::diagnostics::eval_remote_copy_outside_guest());
     }
     if to_host {
-        // Resolve now, against live scope: the manifest records what ran,
-        // not what was written. Dynamic paths evaluate normally here.
-        let guest_src = super::args::resolve_arg(from, cx)?;
-        let host_dst = super::args::resolve_arg(to, cx)?;
+        let (guest_src, host_dst) = resolve(cx)?;
         cx.state
             .push_manifest
             .push((guest_src.clone(), host_dst.clone()));
