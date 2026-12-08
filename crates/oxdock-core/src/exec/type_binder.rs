@@ -405,6 +405,10 @@ pub enum BoundStepKind {
         haystack: BoundAssertTarget,
         needle: BoundArg,
     },
+    Expand {
+        path: Option<BoundArg>,
+        overrides: Vec<(String, BoundArg)>,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -449,6 +453,7 @@ impl BoundStep {
             | BoundStepKind::AssertEq { .. }
             | BoundStepKind::AssertNe { .. }
             | BoundStepKind::AssertContains { .. }
+            | BoundStepKind::Expand { .. }
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -642,6 +647,13 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
                 StepKind::AssertContains { haystack, needle } => BoundStepKind::AssertContains {
                     haystack: lower_bound_assert_target(haystack),
                     needle: lower_bound_arg(needle),
+                },
+                StepKind::Expand { path, overrides } => BoundStepKind::Expand {
+                    path: path.as_ref().map(lower_bound_arg),
+                    overrides: overrides
+                        .iter()
+                        .map(|(key, value)| (key.clone(), lower_bound_arg(value)))
+                        .collect(),
                 },
                 _ => BoundStepKind::Legacy(step.kind.clone()),
             };

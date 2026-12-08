@@ -10084,6 +10084,118 @@ fn bound_legacy_assert_contains_fails_closed() {
 }
 
 #[test]
+fn bound_expand_serves_embedded_templates() {
+    // Bound-Expand pin: the entry unit lowers the `path` plus every
+    // override value once at bind; the test tampers both retained
+    // embeds and executes through the bound program, proving dispatch
+    // serves both embeds rather than re-lowering the step sources.
+    // Single tampered phase is load-bearing three ways: a no-op
+    // dispatch writes nothing (the `expect` on the exact expansion
+    // fails), a stale `path` expands the `[log]` file, and a stale
+    // override renders the `log` value (both fail the `served`
+    // asserts).
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $who: STRING = "world"
+        WRITE "tmpl-log-world.txt" "Hello \{{ env:NAME }} [log]!"
+        WRITE "tmpl-served-world.txt" "Hello \{{ env:NAME }} [served]!"
+        EXPAND "tmpl-log-{{ $who }}.txt" NAME="hi-{{ $who }}-log"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Tamper both retained embeds in place: re-lowering the step
+    // sources would expand the `log` file with the `log` value.
+    let retained = Arc::get_mut(&mut state.closure).expect("retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    assert!(
+        !bound
+            .iter()
+            .find(|step| { matches!(&step.kind, super::type_binder::BoundStepKind::Expand { .. }) })
+            .expect("expand step present")
+            .sync_env_needles(),
+        "expand never syncs assertion needles"
+    );
+    let (path, overrides) = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Expand { path, overrides } = &mut step.kind {
+                Some((path, overrides))
+            } else {
+                None
+            }
+        })
+        .expect("expand lowers to BoundStep::Expand");
+    let Some(path) = path else {
+        panic!("expand path lowers to Some");
+    };
+    tamper_bound_template(path, "-log", "-served");
+    let (_, value) = overrides
+        .iter_mut()
+        .find(|(key, _)| key == "NAME")
+        .expect("NAME override retained");
+    tamper_bound_template(value, "-log", "-served");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    // A fresh state runs the tampered bound: both setup WRITEs are
+    // bound too, so the served files exist before the served EXPAND.
+    let mut served = create_exec_state(MockFs::new());
+    super::closure::compile_closure(&mut served, &steps).expect("closure compiles");
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut served,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound expand serves both embedded templates");
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert!(
+        rendered.contains("hi-world-served"),
+        "bound dispatch serves the override embed, got {rendered:?}"
+    );
+    assert!(
+        rendered.contains("[served]"),
+        "bound dispatch serves the path embed, got {rendered:?}"
+    );
+    assert!(
+        !rendered.contains("log"),
+        "re-lowered sources must never reach the handler, got {rendered:?}"
+    );
+}
+
+#[test]
+fn bound_legacy_expand_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around
+    // `Expand`, so a hand-built `Legacy(Expand)` at top-level bound
+    // dispatch fails with the bound-legacy key instead of silently
+    // running the raw arm. Nested compound bodies stay raw and never
+    // reach this gate.
+    assert_bound_legacy_fails_closed(
+        "EXPAND tmpl.txt\n",
+        "Expand",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_EXPAND,
+    );
+}
+
+#[test]
 fn bound_workspace_serves_static_target() {
     // Bound-Workspace pin: the entry unit lowers the static
     // `WorkspaceTarget` once at bind; the test asserts the lowered

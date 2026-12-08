@@ -5704,6 +5704,17 @@ pub fn eval_bound_legacy_assert_contains(step: &super::type_binder::BoundStep) -
     )
 }
 
+pub const KEY_DSL_EVAL_BOUND_LEGACY_EXPAND: &str = "dsl.eval.bound_legacy_expand";
+
+/// Bound program holds a raw `Expand` step: the binder never emits
+/// `Legacy` around `StepKind::Expand`, so bound dispatch reaching
+/// one is a binder bug. Takes the bound step for its header
+/// coordinates. Fail-closed: the caller never silently runs it
+/// through the raw arm.
+pub fn eval_bound_legacy_expand(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_EXPAND, "Expand", step)
+}
+
 pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";
 
 /// Bare word in template expansion where only `$` reads a binding.

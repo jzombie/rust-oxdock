@@ -2141,6 +2141,12 @@ fn execute_bound_inner<P: ProcessManager>(
                         )?;
                         Ok(Flow::Done)
                     }
+                    BoundStepKind::Expand { path, overrides } => {
+                        let path = super::args::resolve_bound_arg_opt(path, &mut cx)?;
+                        let overrides = super::args::resolve_bound_overrides(overrides, &mut cx)?;
+                        handlers::replace(&mut cx, &path, &overrides)?;
+                        Ok(Flow::Done)
+                    }
                     BoundStepKind::Legacy(kind) => {
                         // Single gate table for migrated families: the
                         // binder never emits `Legacy` around these, so
@@ -2252,6 +2258,9 @@ fn execute_bound_inner<P: ProcessManager>(
                             }
                             StepKind::AssertContains { .. } => {
                                 return Err(step_diag::eval_bound_legacy_assert_contains(bstep));
+                            }
+                            StepKind::Expand { .. } => {
+                                return Err(step_diag::eval_bound_legacy_expand(bstep));
                             }
                             _ => {}
                         }

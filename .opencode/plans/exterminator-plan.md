@@ -2164,6 +2164,42 @@ bans ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
 --document-private-items` clean. B2-B17 SHAs stamp on explicit user
 commit request.
 
+Slice B18 landed (uncommitted, Expand bound end to end): template-file
+leaf with bound overrides resolver, no new handler body.
+`BoundStepKind` gains `Expand { path: Option<BoundArg>, overrides:
+Vec<(String, BoundArg)> }` (path rides the existing
+`resolve_bound_arg_opt` like `Ls`/`Read`, values ride the new
+`resolve_bound_overrides` twin of `resolve_overrides` in `args.rs`:
+same order plus key clone, byte-identical diagnostics); lowering
+applies `lower_bound_arg` to the path plus each override value with
+verbatim key clones; `sync_env_needles` lists it under `false`;
+dispatch resolves path-then-overrides and calls `handlers::replace`
+byte-identical to raw; `Legacy(Expand)` fails closed with the new
+`dsl.eval.bound_legacy_expand` key via one-line delegator plus
+gate-table arm. Pins: `bound_expand_serves_embedded_templates`
+(entry unit writes `tmpl-log-world.txt`/`tmpl-served-world.txt`
+with escaped placeholders, then `EXPAND "tmpl-log-{{ $who }}.txt"
+NAME="hi-{{ $who }}-log"`; both retained embeds tampered from
+`-log` to `-served` via the shared `tamper_bound_template` owner;
+a fresh state runs the tampered bound with stdout captured through
+the shared `VecSink`, asserting `hi-world-served` plus `[served]`
+and no `log`, so serving either slot stale fails: stale path
+expands the `[log]` file, stale override renders the `log` value);
+`bound_legacy_expand_fails_closed` via the shared compiling harness
+(`EXPAND tmpl.txt`). Neuters: no-op dispatch fails the serve pin
+with empty output; stale-path neuter (raw-step path resolution)
+fails the `[served]` assert; stale-override neuter (raw-step
+override resolution) fails the `hi-world-served` assert; swapped
+expand key fails the fail-closed pin; byte-clean restores verified
+(md5, `cp` restore, never `git checkout`). Seventy-two bound pins
+green. Gates: `cargo test --workspace --tests --no-fail-fast`
+3076/0 across 69 suites, `cargo clippy --workspace --all-targets
+--all-features -- -D warnings` clean, `cargo fmt --check` clean,
+`cargo deny check` green (advisories ok, bans ok, licenses ok,
+sources ok), `cargo doc --workspace --no-deps
+--document-private-items` clean. B2-B18 SHAs stamp on explicit user
+commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

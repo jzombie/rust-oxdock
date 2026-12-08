@@ -619,6 +619,20 @@ pub(crate) fn resolve_overrides<P: ProcessManager>(
         .collect()
 }
 
+/// Resolve a list of pre-lowered `(name, BoundArg)` override pairs:
+/// the bound twin of `resolve_overrides`, same order plus key clone,
+/// byte-identical diagnostics. `Expand` rides this instead of
+/// restating the map at the dispatch site.
+pub(crate) fn resolve_bound_overrides<P: ProcessManager>(
+    overrides: &[(String, super::type_binder::BoundArg)],
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<Vec<(String, String)>> {
+    overrides
+        .iter()
+        .map(|(k, v)| resolve_bound_arg(v, cx).map(|val| (k.clone(), val)))
+        .collect()
+}
+
 /// Parse an already-resolved string to an integer, enforcing the
 /// declared `int` type. Single owner for the strip-plus-parse tail
 /// shared by the raw and bound int resolvers, so both agree on digit
