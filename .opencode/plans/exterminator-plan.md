@@ -1176,7 +1176,7 @@ union narrowing and missing-return detection across untaken arms.
     `cargo clippy --workspace --all-targets --all-features
     -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny
     check` green (advisories ok, bans ok, licenses ok, sources ok).
-    Slice PR4-14 landed (uncommitted, single call-arg vector owner):
+    Slice PR4-14 landed (committed as ec5a51ec, single call-arg vector owner):
     new `oxdock_process::CallArgVecInput` bundle
     (`arg_srcs`, `vars`, `const_resolver`, `on_bare`) plus
     `resolve_call_arg_vec` as the single pre-split call-arg vector
@@ -1202,6 +1202,31 @@ union narrowing and missing-return detection across untaken arms.
     pin; bypassing `on_bare` fails the new pin; byte-clean
     restores green). Gates: `cargo test --workspace --tests
     --no-fail-fast` 3001/0 across 69 suites, `cargo clippy
+    --workspace --all-targets --all-features -- -D warnings` clean,
+    `cargo fmt --check` clean, `cargo deny check` green
+    (advisories ok, bans ok, licenses ok, sources ok).
+    Slice PR4-15 landed (uncommitted, single split per static call
+    check): new `oxdock_parser::template::call_arg_vars` per-arg var
+    owner (single-arg `collect_call_arg_vars` wrapper);
+    `placeholder_vars` whole-key call loop delegates to it, so the
+    two can never diverge on arg boundaries. Static
+    `check_template_env` call arm splits `call.args_raw` once and
+    checks vars per pre-split arg via the new owner, then
+    `check_template_call` takes the `&[String]` slice (its internal
+    `split_placeholder_args` twin deleted). Vars still gate before
+    the callee; arity, inference, and allowed-values read the same
+    slice; Dollar/Bare arms untouched (no `BoundExpr::Invalid`
+    merge, keys preserved). Pins: parser
+    `placeholder_vars_cover_keys_calls_and_bad_paths` gains per-arg
+    shapes plus whole-equals-per-arg-concat agreement; new static
+    `template_call_checks_nested_vars_before_unknown_callee`
+    (`{{ NOPE::F(bare) }}` fails with `dsl.check.bare_sigil`,
+    not placeholder-unknown). Neuters verified (var-loop deletion
+    fails the precedence pin; breaking parser delegation fails the
+    parser pin while the static pin still rides the per-arg owner;
+    empty args slice fails `returns_gate_covers_std_builtins`;
+    byte-clean restores green). Gates: `cargo test --workspace
+    --tests --no-fail-fast` 3002/0 across 69 suites, `cargo clippy
     --workspace --all-targets --all-features -- -D warnings` clean,
     `cargo fmt --check` clean, `cargo deny check` green
     (advisories ok, bans ok, licenses ok, sources ok).

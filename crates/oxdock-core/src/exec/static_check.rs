@@ -3666,10 +3666,11 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// splitter, so what counts as a placeholder here is exactly what
     /// expands at runtime. Call shapes use the shared
     /// `template::parse_placeholder_call` grammar (also behind
-    /// parse-time qualification and runtime dispatch), and call args
-    /// use the shared `template::placeholder_vars` extraction, so var
+    /// parse-time qualification and runtime dispatch); each call
+    /// splits once via `split_placeholder_args` and every pre-split
+    /// arg rides the shared `template::call_arg_vars` owner, so var
     /// detection can never disagree with call detection on what
-    /// counts as one call or one variable.
+    /// counts as one call, one arg, or one variable.
     fn check_template_env(
         &mut self,
         text: &str,
@@ -3678,8 +3679,8 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         depth: usize,
     ) -> DiagnosticResult<()> {
         use oxdock_parser::template::{
-            PlaceholderKey, TemplateSegment, TemplateSegments, classify_placeholder_key,
-            placeholder_vars,
+            PlaceholderKey, TemplateSegment, TemplateSegments, call_arg_vars,
+            classify_placeholder_key, placeholder_vars, split_placeholder_args,
         };
         for segment in TemplateSegments::new(text) {
             let TemplateSegment::Placeholder { key, .. } = segment else {
@@ -3741,13 +3742,23 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     }
                 }
                 PlaceholderKey::Call(call) => {
-                    for var in placeholder_vars(key) {
-                        self.check_template_var(&var, env, scope, depth)?;
+                    // One split serves var detection and callee
+                    // checking: every pre-split arg rides the shared
+                    // per-arg var owner (the whole-key extractor
+                    // delegates there, so boundaries agree by
+                    // construction). Vars still gate before the
+                    // callee: bare nested args fail before
+                    // unknown-callee wording.
+                    let args = split_placeholder_args(call.args_raw);
+                    for arg in &args {
+                        for var in call_arg_vars(arg) {
+                            self.check_template_var(&var, env, scope, depth)?;
+                        }
                     }
                     let Some(module) = call.module else {
                         return Err(check_diag::check_undefined_script_var(key));
                     };
-                    self.check_template_call(module, call.name, call.args_raw, env, scope, depth)?;
+                    self.check_template_call(module, call.name, &args, env, scope, depth)?;
                 }
             }
         }
@@ -3809,12 +3820,15 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// in templates; each names the culprit plus the supported path
     /// (only genuinely unknown names keep the runtime `unknown
     /// placeholder function` diagnostic), and arity plus argument types
-    /// enforce through `check_arg`.
+    /// enforce through `check_arg`. Takes the caller-split arg slice
+    /// (one `split_placeholder_args` per call site, shared with var
+    /// detection), so the callee never re-splits what the caller
+    /// already split.
     fn check_template_call(
         &mut self,
         module: &str,
         name: &str,
-        args_raw: &str,
+        args: &[String],
         env: &mut Env,
         scope: &Scope,
         depth: usize,
@@ -3886,18 +3900,17 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             }
             return Err(check_diag::check_placeholder_unknown(&qualified));
         };
-        let args_src = oxdock_parser::template::split_placeholder_args(args_raw);
         if let Some(host_params) = meta.params.as_deref() {
             let required = super::required_arity(host_params);
             let total = host_params.len();
-            if args_src.len() < required || args_src.len() > total {
+            if args.len() < required || args.len() > total {
                 if required == total {
                     return Err(check_diag::check_template_arity_exact(
                         &step_pos(scope.pos, scope.idx),
                         scope.label,
                         &qualified,
                         total,
-                        args_src.len(),
+                        args.len(),
                     ));
                 }
                 return Err(check_diag::check_template_arity_range(
@@ -3906,10 +3919,10 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     &qualified,
                     required,
                     total,
-                    args_src.len(),
+                    args.len(),
                 ));
             }
-            for (position, src) in args_src.iter().enumerate() {
+            for (position, src) in args.iter().enumerate() {
                 let trimmed = src.trim();
                 let actual = self.infer_template_arg(trimmed, env, scope, depth)?;
                 if let Some(param) = host_params.get(position) {
@@ -3937,7 +3950,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             }
             return Ok(());
         }
-        for src in args_src.iter() {
+        for src in args.iter() {
             let _ = self.infer_template_arg(src.trim(), env, scope, depth)?;
         }
         Ok(())
@@ -7808,6 +7821,42 @@ mod tests {
             .infer_template_arg("{k: {a: 1, a: 2}}", &mut env, &scope, 0)
             .expect_err("nested dup must fail");
         assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_DUPLICATE_MAP_KEY);
+    }
+
+    #[test]
+    fn template_call_checks_nested_vars_before_unknown_callee() {
+        // One split serves var detection and callee checking: every
+        // pre-split arg rides the shared per-arg var owner, and vars
+        // gate before the callee. A bare nested arg fails with the
+        // bare-sigil key even when the callee is unknown (which
+        // would otherwise report placeholder-unknown), proving the
+        // pre-split var pass executes on the new path.
+        use oxdock_fs::MockFs;
+        let fs = MockFs::new();
+        let state: ExecState<MockProcessManager> =
+            crate::exec::new_state(Box::new(fs), crate::exec::ExecIo::new()).expect("state");
+        let mut checker = Checker::new(&state);
+        let mut env = Env {
+            frames: vec![HashMap::new()],
+            module: None,
+            env_frames: vec![HashSet::new()],
+            func_frames: vec![HashMap::new()],
+            import_frames: vec![HashMap::new()],
+            harvest_frames: vec![HashMap::new()],
+        };
+        let scope = Scope {
+            label: "test",
+            ret: RetCtx::Top,
+            loops: 0,
+            switches: 0,
+            site: None,
+            pos: super::super::type_binder::DefSite::unknown(),
+            idx: 0,
+        };
+        let err = checker
+            .check_template_env("{{ NOPE::F(bare) }}", &mut env, &scope, 0)
+            .expect_err("bare nested arg must fail before callee check");
+        assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_BARE_SIGIL);
     }
 
     #[test]

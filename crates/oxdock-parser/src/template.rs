@@ -821,11 +821,25 @@ pub fn split_var_path(rest: &str) -> Vec<String> {
         .collect()
 }
 
+/// Variable reads inside one pre-split call argument, through the
+/// shared argument classifier: `$` paths plus bare `ALIAS::NAME` /
+/// `NAME.key` / `NAME` shapes; strings, scalars, qualified refs,
+/// and invalid shapes contribute nothing (inference owns those
+/// errors). Single per-arg owner: [`placeholder_vars`] delegates
+/// its whole-key call loop here, and static checking rides it per
+/// pre-split arg, so one split serves both without re-scanning the
+/// raw call.
+pub fn call_arg_vars(src: &str) -> Vec<TemplateVar> {
+    let mut out = Vec::new();
+    collect_call_arg_vars(src, &mut out);
+    out
+}
+
 /// Variable reads inside one placeholder key, routed through the
 /// single [`classify_placeholder_key`] owner: `$` paths parse through
 /// the single path parser below, env keys contribute nothing, call
-/// shapes contribute their nested arg refs, and bare keys stay
-/// literal.
+/// shapes contribute their nested arg refs via [`call_arg_vars`],
+/// and bare keys stay literal.
 /// Call args recurse through the shared literal owners
 /// (`parse_string_literal`, `strip_wrapped_delimiters`,
 /// `split_top_level`), so new arg spellings land once, here.
@@ -839,7 +853,7 @@ pub fn placeholder_vars(key: &str) -> Vec<TemplateVar> {
         PlaceholderKey::Call(call) => {
             let mut out = Vec::new();
             for arg in split_placeholder_args(call.args_raw) {
-                collect_call_arg_vars(&arg, &mut out);
+                out.extend(call_arg_vars(&arg));
             }
             out
         }
@@ -1445,7 +1459,7 @@ mod tests {
 
     #[test]
     fn placeholder_vars_cover_keys_calls_and_bad_paths() {
-        use super::{TemplateVar, placeholder_vars};
+        use super::{TemplateVar, call_arg_vars, placeholder_vars};
         assert_eq!(
             placeholder_vars("$x"),
             vec![TemplateVar::Path(vec!["x".to_string()])],
@@ -1475,6 +1489,24 @@ mod tests {
         assert!(placeholder_vars("$").is_empty());
         assert!(placeholder_vars("$a.").is_empty());
         assert!(placeholder_vars("$.a").is_empty());
+        // The per-arg owner agrees with the whole-key loop: single
+        // shapes classify identically alone and inline, and the
+        // whole-key call result is exactly the per-arg concat (the
+        // loop delegates, so the two can never diverge).
+        assert_eq!(
+            call_arg_vars("$a"),
+            vec![TemplateVar::Path(vec!["a".to_string()])],
+        );
+        assert_eq!(
+            call_arg_vars("{k: [$b, \"ignored\"]}"),
+            vec![TemplateVar::Path(vec!["b".to_string()])],
+        );
+        assert!(call_arg_vars("\"ignored\"").is_empty());
+        assert!(call_arg_vars("$A::B.c").is_empty());
+        assert_eq!(
+            placeholder_vars("M::F($a, bare)"),
+            [call_arg_vars("$a"), call_arg_vars("bare")].concat(),
+        );
     }
 
     #[test]
