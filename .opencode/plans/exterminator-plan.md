@@ -1205,9 +1205,9 @@ union narrowing and missing-return detection across untaken arms.
     --workspace --all-targets --all-features -- -D warnings` clean,
     `cargo fmt --check` clean, `cargo deny check` green
     (advisories ok, bans ok, licenses ok, sources ok).
-    Slice PR4-15 landed (uncommitted, single split per static call
-    check): new `oxdock_parser::template::call_arg_vars` per-arg var
-    owner (single-arg `collect_call_arg_vars` wrapper);
+    Slice PR4-15 landed (committed as 94e817e0, single split per
+    static call check): new `oxdock_parser::template::call_arg_vars`
+    per-arg var owner (single-arg `collect_call_arg_vars` wrapper);
     `placeholder_vars` whole-key call loop delegates to it, so the
     two can never diverge on arg boundaries. Static
     `check_template_env` call arm splits `call.args_raw` once and
@@ -1230,6 +1230,32 @@ union narrowing and missing-return detection across untaken arms.
     --workspace --all-targets --all-features -- -D warnings` clean,
     `cargo fmt --check` clean, `cargo deny check` green
     (advisories ok, bans ok, licenses ok, sources ok).
+    Slice PR4-16 landed (uncommitted, single Dollar parse): the static
+    `Dollar` arm consumes the bound `rest` directly through one
+    `parse_var_path` pass (`None` fails with the empty-var key,
+    `Some(path)` checks once through the shared template-var owner
+    as `TemplateVar::Path`). No second whole-key
+    `classify_placeholder_key` scan on `$` placeholders (the
+    pre-amend `placeholder_vars(key)` call re-classified from
+    scratch), no singleton-vector sentinel, no whitespace-equivalence
+    lemma. `placeholder_vars(key)` survives only in the `Bare` arm;
+    keys preserved (`dsl.check` empty-var for malformed, `Invalid`
+    arm untouched). Amend (review, SEV-2): the as-landed shape kept
+    the wrong half (discarded `rest`, re-scanned the whole key);
+    the amended shape keeps `rest` and matches it directly,
+    aligning with `type_binder::lower_placeholder` and
+    `walk_call_arg_at`. Pin: static
+    `template_dollar_malformed_fails_closed_without_reparse` covers
+    both branches (`{{ $ }}`, `{{ $a. }}`, `{{ $.a }}` fail with the
+    empty-var key; valid-syntax `{{ $missing }}` delegates to the
+    var owner with the undefined-var key). Neuter verified
+    (short-circuiting the `Some` branch past the var owner fails the
+    `$missing` assert; gate deletion fails the malformed asserts;
+    byte-clean restores green). Gates: `cargo test --workspace
+    --tests --no-fail-fast` 3003/0 across 69 suites, `cargo clippy
+    --workspace --all-targets --all-features -- -D warnings` clean,
+    `cargo fmt --check` clean, `cargo deny check` green (advisories
+    ok, bans ok, licenses ok, sources ok).
 
 ## 7. Acceptance
 

@@ -3679,8 +3679,8 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         depth: usize,
     ) -> DiagnosticResult<()> {
         use oxdock_parser::template::{
-            PlaceholderKey, TemplateSegment, TemplateSegments, call_arg_vars,
-            classify_placeholder_key, placeholder_vars, split_placeholder_args,
+            PlaceholderKey, TemplateSegment, TemplateSegments, TemplateVar, call_arg_vars,
+            classify_placeholder_key, parse_var_path, placeholder_vars, split_placeholder_args,
         };
         for segment in TemplateSegments::new(text) {
             let TemplateSegment::Placeholder { key, .. } = segment else {
@@ -3721,12 +3721,17 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     let _ = self.infer_expr(&expr, env, scope, idx, depth + 1)?;
                 }
                 PlaceholderKey::Dollar(rest) => {
-                    if oxdock_parser::template::parse_var_path(rest).is_none() {
+                    // One classification plus one path parse per `$`
+                    // key: the bound `rest` parses directly (no second
+                    // whole-key scan, no singleton-vector sentinel).
+                    // Malformed paths (empty segments like `{{ $ }}`)
+                    // fail here like they do in template call
+                    // arguments; valid paths check through the single
+                    // template-var owner exactly like the `Bare` arm.
+                    let Some(path) = parse_var_path(rest) else {
                         return Err(check_diag::check_empty_placeholder_var());
-                    }
-                    for var in placeholder_vars(key) {
-                        self.check_template_var(&var, env, scope, depth)?;
-                    }
+                    };
+                    self.check_template_var(&TemplateVar::Path(path), env, scope, depth)?;
                 }
                 PlaceholderKey::Invalid(rest) => {
                     return Err(check_diag::check_invalid_placeholder_key(rest));
@@ -7857,6 +7862,50 @@ mod tests {
             .check_template_env("{{ NOPE::F(bare) }}", &mut env, &scope, 0)
             .expect_err("bare nested arg must fail before callee check");
         assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_BARE_SIGIL);
+    }
+
+    #[test]
+    fn template_dollar_malformed_fails_closed_without_reparse() {
+        // The Dollar arm consumes the bound `rest` directly: one
+        // classification plus one path parse per `$` key (no second
+        // whole-key scan, no singleton-vector sentinel). Both
+        // branches pinned: malformed shapes fail with the empty-var
+        // key, and a valid-syntax undefined path delegates to the
+        // template-var owner (undefined-var key, never empty-var).
+        // No declarations needed: all shapes fail before any host
+        // lookup.
+        use oxdock_fs::MockFs;
+        let fs = MockFs::new();
+        let state: ExecState<MockProcessManager> =
+            crate::exec::new_state(Box::new(fs), crate::exec::ExecIo::new()).expect("state");
+        let mut checker = Checker::new(&state);
+        let mut env = Env {
+            frames: vec![HashMap::new()],
+            module: None,
+            env_frames: vec![HashSet::new()],
+            func_frames: vec![HashMap::new()],
+            import_frames: vec![HashMap::new()],
+            harvest_frames: vec![HashMap::new()],
+        };
+        let scope = Scope {
+            label: "test",
+            ret: RetCtx::Top,
+            loops: 0,
+            switches: 0,
+            site: None,
+            pos: super::super::type_binder::DefSite::unknown(),
+            idx: 0,
+        };
+        for text in ["{{ $ }}", "{{ $a. }}", "{{ $.a }}"] {
+            let err = checker
+                .check_template_env(text, &mut env, &scope, 0)
+                .expect_err("malformed dollar must fail closed");
+            assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_EMPTY_PLACEHOLDER_VAR);
+        }
+        let err = checker
+            .check_template_env("{{ $missing }}", &mut env, &scope, 0)
+            .expect_err("undefined dollar path must fail through the var owner");
+        assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_UNDEFINED_VAR);
     }
 
     #[test]
