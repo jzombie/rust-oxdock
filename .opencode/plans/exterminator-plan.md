@@ -2337,6 +2337,62 @@ green (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
 --workspace --no-deps --document-private-items` clean. B2-B21 SHAs
 stamp on explicit user commit request.
 
+Slice B22 landed (uncommitted, While bound end to end): the second
+recursive body carrier and first loop. `BoundStepKind` gains
+`While { cond: Expr, body: Vec<BoundStep> }`; the condition clones
+once (evaluation stays in the shared arg reader, byte-identical to
+raw) and the body recurses through the same `lower_bound_steps`
+owner, so bound and raw stay 1:1 at every depth with no second walk;
+`sync_env_needles` lists it under `false` (per-iteration frames pop,
+so no persistent env mutation escapes); dispatch resolves the raw
+inner body from the carried 1:1 raw slice (a non-`While` raw step
+there is a binder bug, failed closed on the existing
+`dsl.eval.closure_missing_scope_diverged` key) and calls the new
+`handlers::while_loop_bound`, which rides the single-owner
+`handlers::while_with` (cancel check, condition evaluation,
+per-iteration body run, and the `Break`-consumes / `Return`-propagates
+mapping live once; raw `while_loop` and bound `while_loop_bound` are
+thin delegators passing only their inner run) over the new bound
+scoped runner per turn. The raw path is a verbatim mechanical ride
+(the manual arm-marking plus `execute_steps` pair becomes
+`execute_scoped_steps`, which is the same `with_body_scope` rule, so
+the duplicated arm logic leaves `handlers.rs` entirely; proven by the
+untouched while suite going green over the new owner).
+`Legacy(While)` fails closed with the new
+`dsl.eval.bound_legacy_while` key via the one-line delegator plus one
+gate-table arm. Unmigrated inner compounds keep working inside bound
+`While` through the carried raw slice's `Legacy` raw re-dispatch.
+Pins: `bound_while_serves_inner_embed` (parse `LET $n` plus
+`WHILE $n < 1 { ECHO "hi world"; $n = $n + 1 }`, tamper the retained
+inner embed to `tampered world`, execute the retained bound program
+over the raw slice through a capture sink and assert exactly one
+tampered line, so lowering, the loop lifecycle, and inner dispatch
+stay wired in one pin; also asserts `sync_env_needles: false`);
+`bound_while_consumes_break` (parse `WHILE $n < 3 { BREAK }`,
+assert lowering produced the inner `Break`, execute and assert `Done`,
+so the consume mapping stays wired with no hand placement);
+`bound_while_propagates_return` (compile `WHILE $n < 3 { ECHO "hi" }`,
+assert lowering produced the inner `Echo`, swap the inner kind for
+`Return(42)`, and assert `Flow::Return { idx: 0, value: 42 }`
+escapes the bound `While`; a top-level `RETURN` never compiles, so
+the signal is placed by hand while lowering of `Return` rides the B20
+pin); `bound_legacy_while_fails_closed` via the shared script harness
+(a lone `WHILE true { BREAK }` compiles at top level). Neuters:
+lowering neuter (emit `Legacy(While)`) fails the serve and break pins
+at the fail-closed gate; skip-body dispatch neuter emits empty output
+and fails the tampered-text assert (the break pin stays green, as
+documented complementary); break-propagate neuter leaves the serve pin
+green and fails only the break pin's `matches!`; return-swallow neuter
+leaves the serve pin green and fails only the return pin; swapped key
+fails the fail-closed pin; byte-clean restores verified (md5, `cp`
+restore, never `git checkout`). Eighty-nine bound pins green. Gates:
+`cargo test --workspace --tests --no-fail-fast` 3093/0 across 69
+suites, `cargo clippy --workspace --all-targets --all-features
+-- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
+--workspace --no-deps --document-private-items` clean. B2-B22 SHAs
+stamp on explicit user commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

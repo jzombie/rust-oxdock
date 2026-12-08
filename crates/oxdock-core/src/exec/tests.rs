@@ -10774,6 +10774,254 @@ fn bound_legacy_isolated_fails_closed() {
 }
 
 #[test]
+fn bound_while_serves_inner_embed() {
+    // Bound-While serve pin: the second recursive body. Lowering maps
+    // the condition once plus the body through the same owner, so the
+    // retained inner `Echo` carries its pre-lowered embed; the test
+    // tampers it and executes through the bound program, proving inner
+    // dispatch serves the embed rather than re-lowering or running the
+    // raw body. The counter exits after one turn, so exactly one
+    // tampered line proves the loop ran the bound body (a dispatch
+    // neuter skipping the body emits empty output; a lowering neuter
+    // emitting `Legacy(While)` fails closed at the new gate).
+    let steps = crate::parse_script(indoc! {r#"
+        LET $n: INT = 0
+        WHILE $n < 1 {
+            ECHO "hi world"
+            $n = $n + 1
+        }
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Tamper the retained inner embed: the raw body still renders
+    // "hi world", the bound body serves "tampered world".
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let echo = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::While { body, .. } = &mut step.kind {
+                body.iter_mut().find_map(|inner| {
+                    if let super::type_binder::BoundStepKind::Echo(arg) = &mut inner.kind {
+                        Some(arg)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            }
+        })
+        .expect("while body lowers its echo");
+    let super::type_binder::BoundArg::Template(template) = echo else {
+        panic!("echo string lowers to a template");
+    };
+    let super::type_binder::BoundTemplatePart::Lit { text } = &mut template.parts[0] else {
+        panic!("first part is the greeting literal");
+    };
+    *text = "tampered world".to_string();
+    let outer_sync = bound
+        .iter()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::While { .. } = &step.kind {
+                Some(step.sync_env_needles())
+            } else {
+                None
+            }
+        })
+        .expect("while lowers to BoundStepKind::While");
+    assert!(!outer_sync, "while never syncs assertion needles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "tampered world\n",
+        "bound dispatch serves the retained inner embed exactly once"
+    );
+}
+
+#[test]
+fn bound_while_consumes_break() {
+    // Bound-While break pin: `BREAK` inside the loop exits the loop,
+    // yielding `Done` (consumed, never propagated), exactly like raw.
+    // Parses `WHILE` with a natural `BREAK` body, so lowering and the
+    // consume mapping stay wired in one pin with no hand placement
+    // (lowering of `Break` itself rides the B20 pin). A propagate
+    // neuter returning the inner `Break` fails the `matches!`; a
+    // skip-body neuter stays green here and fails only the serve pin.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $n: INT = 0
+        WHILE $n < 3 {
+            BREAK
+        }
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let inner_is_break = bound.iter().any(|step| {
+        if let super::type_binder::BoundStepKind::While { body, .. } = &step.kind {
+            body.iter()
+                .any(|inner| matches!(inner.kind, super::type_binder::BoundStepKind::Break))
+        } else {
+            false
+        }
+    });
+    assert!(inner_is_break, "while body lowers its break");
+    assert!(
+        !bound[1].sync_env_needles(),
+        "while never syncs assertion needles"
+    );
+    let mut proc = MockProcessManager::default();
+    let flow = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    assert!(
+        matches!(flow, super::steps::Flow::Done),
+        "bound dispatch consumes the inner break into Done, got {flow:?}",
+    );
+}
+
+#[test]
+fn bound_while_propagates_return() {
+    // Bound-While return pin: `RETURN` inside the loop propagates out
+    // unexamined, mirroring raw. Compiles `WHILE $n < 3 { ECHO "hi" }`,
+    // asserts lowering produced the inner `Echo` (not `Legacy`), then
+    // swaps the inner kind for `Return` and asserts `Flow::Return`
+    // escapes the bound `While` with its value. A top-level `RETURN`
+    // never compiles and loop bodies stay raw until this slice, so the
+    // signal is placed by hand while lowering of `Return` rides the
+    // B20 pin. A swallow neuter mapping `Return` to loop-exit runs
+    // green instead of propagating and fails the `matches!`.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $n: INT = 0
+        WHILE $n < 3 {
+            ECHO "hi"
+        }
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let body = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::While { body, .. } = &mut step.kind {
+                Some(body)
+            } else {
+                None
+            }
+        })
+        .expect("while lowers to BoundStepKind::While");
+    assert!(
+        matches!(body[0].kind, super::type_binder::BoundStepKind::Echo(_)),
+        "while body lowers its echo before the return swap",
+    );
+    body[0].kind = super::type_binder::BoundStepKind::Return {
+        expr: oxdock_parser::Expr::Literal(oxdock_parser::Value::int(42)),
+    };
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    let flow = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    match flow {
+        super::steps::Flow::Return { idx, value } => {
+            assert_eq!(idx, 0, "return carries its inner bound index");
+            assert_eq!(
+                value,
+                oxdock_parser::Value::int(42),
+                "bound dispatch propagates the inner return value"
+            );
+        }
+        other => panic!("expected Flow::Return, got {other:?}"),
+    }
+}
+
+#[test]
+fn bound_legacy_while_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around
+    // `While`, so a hand-built `Legacy(While)` at top-level bound
+    // dispatch fails with the bound-legacy key instead of silently
+    // running the raw arm. Rides the shared script harness (a lone
+    // `WHILE` loop compiles at top level; the `BREAK` body keeps it
+    // finite under raw dispatch).
+    assert_bound_legacy_fails_closed(
+        indoc! {r#"
+            WHILE true {
+                BREAK
+            }
+        "#},
+        "While",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_WHILE,
+    );
+}
+
+#[test]
 fn bound_workspace_serves_static_target() {
     // Bound-Workspace pin: the entry unit lowers the static
     // `WorkspaceTarget` once at bind; the test asserts the lowered

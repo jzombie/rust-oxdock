@@ -433,6 +433,16 @@ pub enum BoundStepKind {
     Isolated {
         body: Vec<BoundStep>,
     },
+    /// Loop carrier: `WHILE` binds its condition once (evaluation
+    /// stays in the arg reader, byte-identical to raw) and its body
+    /// recursively, so inner leaves dispatch bound (unmigrated inner
+    /// compounds ride the `Legacy` raw re-dispatch through the carried
+    /// raw slice). The per-iteration scope frame rides the shared
+    /// scoped runners, never a duplicated arm rule.
+    While {
+        cond: oxdock_parser::Expr,
+        body: Vec<BoundStep>,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -484,6 +494,7 @@ impl BoundStep {
             | BoundStepKind::Continue
             | BoundStepKind::Return { .. }
             | BoundStepKind::Isolated { .. }
+            | BoundStepKind::While { .. }
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -718,6 +729,15 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
                 // the same owner, so bound and raw stay 1:1 at every
                 // depth and inner dispatch needs no second walk.
                 StepKind::Isolated { body } => BoundStepKind::Isolated {
+                    body: lower_bound_steps(body),
+                },
+                // Second recursive body: the loop condition clones once
+                // (evaluation stays in the shared arg reader,
+                // byte-identical to raw) and the inner slice lowers
+                // through the same owner, so bound and raw stay 1:1 at
+                // every depth.
+                StepKind::While { cond, body } => BoundStepKind::While {
+                    cond: cond.as_ref().clone(),
                     body: lower_bound_steps(body),
                 },
                 _ => BoundStepKind::Legacy(step.kind.clone()),

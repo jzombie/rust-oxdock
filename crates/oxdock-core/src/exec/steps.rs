@@ -2194,6 +2194,18 @@ fn execute_bound_inner<P: ProcessManager>(
                         };
                         handlers::isolated_bound(&mut cx, body, raw_body)
                     }
+                    BoundStepKind::While { cond, body } => {
+                        // Same 1:1 mirror contract as `Isolated`: the
+                        // raw body carries spans and needles while the
+                        // bound body dispatches. A non-`While` raw step
+                        // here is a binder bug, failed closed on the
+                        // scope divergence key.
+                        let raw_body = match &steps[step_idx].kind {
+                            StepKind::While { body, .. } => body,
+                            _ => return Err(step_diag::eval_closure_missing_scope_diverged()),
+                        };
+                        handlers::while_loop_bound(&mut cx, cond, body, raw_body)
+                    }
                     BoundStepKind::Legacy(kind) => {
                         // Single gate table for migrated families: the
                         // binder never emits `Legacy` around these, so
@@ -2332,6 +2344,9 @@ fn execute_bound_inner<P: ProcessManager>(
                             }
                             StepKind::Isolated { .. } => {
                                 return Err(step_diag::eval_bound_legacy_isolated(bstep));
+                            }
+                            StepKind::While { .. } => {
+                                return Err(step_diag::eval_bound_legacy_while(bstep));
                             }
                             _ => {}
                         }

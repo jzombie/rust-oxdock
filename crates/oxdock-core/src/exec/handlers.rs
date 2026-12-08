@@ -3331,11 +3331,23 @@ pub(crate) fn handle_return<P: ProcessManager>(
 /// execute the body in a fresh per-iteration scope, and honor
 /// `BREAK`/`CONTINUE`. A `RETURN` inside propagates to the enclosing
 /// `call_func`; anything else yields Done.
-pub(crate) fn while_loop<P: ProcessManager>(
+/// Single owner for the `WHILE` loop lifecycle: cancel check,
+/// condition evaluation, per-iteration body run, and the
+/// `Break`-consumes / `Return`-propagates mapping. Raw and bound
+/// bodies share it, so the loop rule lives once no matter how many
+/// executors ride below; each caller passes only its inner run. The
+/// per-iteration scope frame rides the shared scoped runners (which
+/// own the arm-open rule via `with_body_scope`), so no arm-marking
+/// logic duplicates here.
+fn while_with<P, F>(
     cx: &mut StepCtx<'_, P>,
     cond: &Expr,
-    body: &[Step],
-) -> oxdock_diagnostics::DiagnosticResult<Flow> {
+    mut run_body: F,
+) -> oxdock_diagnostics::DiagnosticResult<Flow>
+where
+    P: ProcessManager,
+    F: FnMut(&mut StepCtx<'_, P>) -> oxdock_diagnostics::DiagnosticResult<Flow>,
+{
     use std::sync::atomic::Ordering;
     loop {
         if cx.state.cancel_token.load(Ordering::SeqCst) {
@@ -3345,40 +3357,62 @@ pub(crate) fn while_loop<P: ProcessManager>(
         if !super::args::is_truthy(&val)? {
             return Ok(Flow::Done);
         }
-        // Loop-body scope opens at the first body step (the binder's
-        // arm rule, shared with `execute_scoped_steps`); empty bodies
-        // take a bare frame.
-        match super::steps::first_step_coords(body) {
-            Some(site) => {
-                let unit = super::import::active_unit_key(cx.state);
-                cx.state.enter_scope(&unit, site);
-            }
-            None => cx.state.push_scope(),
-        }
-        let res = super::steps::execute_steps(super::steps::ExecuteSteps {
-            state: cx.state,
-            process: cx.process,
-            steps: body,
-            stdin: cx.stdin.clone(),
-            expose_stdin: false,
-            out: cx.out.clone(),
-            err: cx.err.clone(),
-            out_pipe: cx.out_pipe.clone(),
-            stdin_pipe: cx.stdin_pipe.clone(),
-            wait_at_end: false,
-        });
-        let pop_res = cx.state.pop_scope();
-        let flow = match (res, pop_res) {
-            (Ok(flow), Ok(())) => flow,
-            (Err(e), _) => return Err(e),
-            (Ok(_), Err(e)) => return Err(e),
-        };
-        match flow {
+        match run_body(cx)? {
             Flow::Done | Flow::Continue { .. } => {}
             Flow::Break { .. } => return Ok(Flow::Done),
-            Flow::Return { .. } => return Ok(flow),
+            flow @ Flow::Return { .. } => return Ok(flow),
         }
     }
+}
+
+pub(crate) fn while_loop<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    cond: &Expr,
+    body: &[Step],
+) -> oxdock_diagnostics::DiagnosticResult<Flow> {
+    while_with(cx, cond, |scoped| {
+        super::steps::execute_scoped_steps(
+            scoped.state,
+            scoped.process,
+            body,
+            scoped.stdin.clone(),
+            false,
+            scoped.out.clone(),
+            scoped.err.clone(),
+            scoped.out_pipe.clone(),
+            scoped.stdin_pipe.clone(),
+            false,
+        )
+    })
+}
+
+/// Bound mirror of [`while_loop`]: the same loop lifecycle over the
+/// bound scoped executor. The bound body dispatches (unmigrated inner
+/// compounds ride the carried raw slice through the `Legacy`
+/// re-dispatch); the raw body carries needle windows and error
+/// spans. `Break` is consumed into `Done`, `Return` propagates
+/// unexamined, exactly like the raw owner.
+pub(crate) fn while_loop_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    cond: &Expr,
+    bound: &[BoundStep],
+    raw: &[Step],
+) -> oxdock_diagnostics::DiagnosticResult<Flow> {
+    while_with(cx, cond, |scoped| {
+        super::steps::execute_bound_scoped_steps(super::steps::BoundProgramArgs {
+            state: scoped.state,
+            process: scoped.process,
+            bound,
+            steps: raw,
+            stdin: scoped.stdin.clone(),
+            expose_stdin: false,
+            out: scoped.out.clone(),
+            err: scoped.err.clone(),
+            out_pipe: scoped.out_pipe.clone(),
+            stdin_pipe: scoped.stdin_pipe.clone(),
+            wait_at_end: false,
+        })
+    })
 }
 
 /// Single owner for `FOR` key tags: typed keys serve the bound tag

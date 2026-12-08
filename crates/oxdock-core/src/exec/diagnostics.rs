@@ -5779,6 +5779,17 @@ pub fn eval_bound_legacy_isolated(step: &super::type_binder::BoundStep) -> Diagn
     eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_ISOLATED, "Isolated", step)
 }
 
+pub const KEY_DSL_EVAL_BOUND_LEGACY_WHILE: &str = "dsl.eval.bound_legacy_while";
+
+/// Bound program holds a raw `While` step: the binder never emits
+/// `Legacy` around `StepKind::While`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw
+/// arm.
+pub fn eval_bound_legacy_while(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_WHILE, "While", step)
+}
+
 pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";
 
 /// Bare word in template expansion where only `$` reads a binding.
