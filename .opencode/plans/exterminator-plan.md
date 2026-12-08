@@ -1230,7 +1230,7 @@ union narrowing and missing-return detection across untaken arms.
     --workspace --all-targets --all-features -- -D warnings` clean,
     `cargo fmt --check` clean, `cargo deny check` green
     (advisories ok, bans ok, licenses ok, sources ok).
-    Slice PR4-16 landed (uncommitted, single Dollar parse): the static
+    Slice PR4-16 landed (committed as 78991c53, single Dollar parse): the static
     `Dollar` arm consumes the bound `rest` directly through one
     `parse_var_path` pass (`None` fails with the empty-var key,
     `Some(path)` checks once through the shared template-var owner
@@ -1256,7 +1256,7 @@ union narrowing and missing-return detection across untaken arms.
     --workspace --all-targets --all-features -- -D warnings` clean,
     `cargo fmt --check` clean, `cargo deny check` green (advisories
     ok, bans ok, licenses ok, sources ok).
-    Slice PR4-17 landed (uncommitted, single classification per Bare
+    Slice PR4-17 landed (committed as 55a2ea2f, single classification per Bare
     key): the static `Bare` arm consumes the bound `bare` directly
     through one `check_template_var(&TemplateVar::Bare(..))` call
     (no second whole-key `classify_placeholder_key` scan via
@@ -1279,6 +1279,29 @@ union narrowing and missing-return detection across untaken arms.
     --all-features -- -D warnings` clean, `cargo fmt --check`
     clean, `cargo deny check` green (advisories ok, bans ok,
     licenses ok, sources ok).
+    Slice PR4-18 landed (uncommitted, dead whole-key extractor
+    deleted): `oxdock_parser::template::placeholder_vars` deleted
+    (zero production callers after PR4-16/17; its whole-key
+    `classify` plus `split_placeholder_args` call loop survived
+    only in tests). `call_arg_vars` docs no longer name the
+    deleted delegator. Pins migrated onto the surviving owners,
+    no coverage lost: `call_arg_vars_cover_args_and_bad_paths`
+    (renamed) asserts `parse_var_path` directly (`Some` for `x`
+    and `a.b.c`, `None` for empty/`a.`/`.a`, the owner both the
+    static `Dollar` arm and binder lowering ride),
+    `classify_placeholder_key("key")` as `Var` (the arm
+    `lower_placeholder` rides for `BareSigil` rejection), and the
+    per-arg owner (`$a`, `$a.b.c` multi-segment, nested-map
+    `$b`, bare `bare` as `Var`, empty string/qualified/invalid).
+    Dropped only the deleted contract (env/empty whole-key
+    emptiness, whole-call concat agreement that pinned the
+    deleted delegation). Neuter verified (lifting the
+    `parse_var_path` emptiness gate fails the migrated pin;
+    byte-clean restore green). Gates: `cargo test --workspace
+    --tests --no-fail-fast` 3004/0 across 69 suites, `cargo clippy
+    --workspace --all-targets --all-features -- -D warnings` clean,
+    `cargo fmt --check` clean, `cargo deny check` green
+    (advisories ok, bans ok, licenses ok, sources ok).
 
 ## 7. Acceptance
 

@@ -825,49 +825,13 @@ pub fn split_var_path(rest: &str) -> Vec<String> {
 /// shared argument classifier: `$` paths plus bare `ALIAS::NAME` /
 /// `NAME.key` / `NAME` shapes; strings, scalars, qualified refs,
 /// and invalid shapes contribute nothing (inference owns those
-/// errors). Single per-arg owner: [`placeholder_vars`] delegates
-/// its whole-key call loop here, and static checking rides it per
-/// pre-split arg, so one split serves both without re-scanning the
-/// raw call.
+/// errors). Single per-arg owner: static checking rides it per
+/// pre-split arg, so one split serves var detection and callee
+/// checking without re-scanning the raw call.
 pub fn call_arg_vars(src: &str) -> Vec<TemplateVar> {
     let mut out = Vec::new();
     collect_call_arg_vars(src, &mut out);
     out
-}
-
-/// Variable reads inside one placeholder key, routed through the
-/// single [`classify_placeholder_key`] owner: `$` paths parse through
-/// the single path parser below, env keys contribute nothing, call
-/// shapes contribute their nested arg refs via [`call_arg_vars`],
-/// and bare keys stay literal.
-/// Call args recurse through the shared literal owners
-/// (`parse_string_literal`, `strip_wrapped_delimiters`,
-/// `split_top_level`), so new arg spellings land once, here.
-pub fn placeholder_vars(key: &str) -> Vec<TemplateVar> {
-    match classify_placeholder_key(key.trim()) {
-        PlaceholderKey::Empty => Vec::new(),
-        PlaceholderKey::Dollar(rest) => parse_dollar_path(rest).into_iter().collect(),
-        PlaceholderKey::DollarQualified { .. } => Vec::new(),
-        PlaceholderKey::Invalid(_) => Vec::new(),
-        PlaceholderKey::Env(_) | PlaceholderKey::ScriptEnv(_) => Vec::new(),
-        PlaceholderKey::Call(call) => {
-            let mut out = Vec::new();
-            for arg in split_placeholder_args(call.args_raw) {
-                out.extend(call_arg_vars(&arg));
-            }
-            out
-        }
-        PlaceholderKey::ConstRef { alias, name } => vec![TemplateVar::ConstRef {
-            alias: alias.to_string(),
-            name: name.to_string(),
-        }],
-        PlaceholderKey::KeyPath { base, keys } => vec![TemplateVar::KeyPath {
-            base: base.to_string(),
-            keys,
-        }],
-        PlaceholderKey::Var(name) => vec![TemplateVar::Var(name.to_string())],
-        PlaceholderKey::Bare(key) => vec![TemplateVar::Bare(key.to_string())],
-    }
 }
 
 /// One `$a.b` path from its post-`$` rest. `None` means malformed:
@@ -1458,55 +1422,53 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_vars_cover_keys_calls_and_bad_paths() {
-        use super::{TemplateVar, call_arg_vars, placeholder_vars};
+    fn call_arg_vars_cover_args_and_bad_paths() {
+        use super::parse_var_path;
+        use super::{PlaceholderKey, TemplateVar, call_arg_vars, classify_placeholder_key};
+        // `$` paths parse through the single path owner both
+        // production readers ride (static `Dollar` arm, binder
+        // lowering): valid shapes split, malformed shapes (empty
+        // segments) fail closed with `None`.
+        assert_eq!(parse_var_path("x"), Some(vec!["x".to_string()]));
         assert_eq!(
-            placeholder_vars("$x"),
-            vec![TemplateVar::Path(vec!["x".to_string()])],
+            parse_var_path("a.b.c"),
+            Some(vec!["a".to_string(), "b".to_string(), "c".to_string()])
         );
-        assert_eq!(
-            placeholder_vars(" $a.b.c "),
-            vec![TemplateVar::Path(vec![
-                "a".to_string(),
-                "b".to_string(),
-                "c".to_string(),
-            ])],
-        );
-        assert_eq!(
-            placeholder_vars("key"),
-            vec![TemplateVar::Var("key".to_string())],
-        );
-        assert!(placeholder_vars("env:FOO").is_empty());
-        assert!(placeholder_vars("script_env:BAR").is_empty());
-        assert!(placeholder_vars("").is_empty());
-        assert_eq!(
-            placeholder_vars("M::F($a, {k: [$b, \"ignored\"]}, 'ignored', \"\"\"ignored\"\"\")"),
-            vec![
-                TemplateVar::Path(vec!["a".to_string()]),
-                TemplateVar::Path(vec!["b".to_string()]),
-            ],
-        );
-        assert!(placeholder_vars("$").is_empty());
-        assert!(placeholder_vars("$a.").is_empty());
-        assert!(placeholder_vars("$.a").is_empty());
-        // The per-arg owner agrees with the whole-key loop: single
-        // shapes classify identically alone and inline, and the
-        // whole-key call result is exactly the per-arg concat (the
-        // loop delegates, so the two can never diverge).
+        assert_eq!(parse_var_path(""), None);
+        assert_eq!(parse_var_path("a."), None);
+        assert_eq!(parse_var_path(".a"), None);
+        // Bare identifiers classify as `Var` (never resolve without
+        // `$`): the arm `lower_placeholder` rides for `BareSigil`
+        // rejection.
+        assert!(matches!(
+            classify_placeholder_key("key"),
+            PlaceholderKey::Var("key")
+        ));
+        // The per-arg owner serves every nested shape: single `$`,
+        // multi-segment `$`, maps, bare words; strings, qualified
+        // refs, and invalid shapes contribute nothing.
         assert_eq!(
             call_arg_vars("$a"),
             vec![TemplateVar::Path(vec!["a".to_string()])],
         );
         assert_eq!(
+            call_arg_vars("$a.b.c"),
+            vec![TemplateVar::Path(vec![
+                "a".to_string(),
+                "b".to_string(),
+                "c".to_string()
+            ])],
+        );
+        assert_eq!(
             call_arg_vars("{k: [$b, \"ignored\"]}"),
             vec![TemplateVar::Path(vec!["b".to_string()])],
         );
+        assert_eq!(
+            call_arg_vars("bare"),
+            vec![TemplateVar::Var("bare".to_string())],
+        );
         assert!(call_arg_vars("\"ignored\"").is_empty());
         assert!(call_arg_vars("$A::B.c").is_empty());
-        assert_eq!(
-            placeholder_vars("M::F($a, bare)"),
-            [call_arg_vars("$a"), call_arg_vars("bare")].concat(),
-        );
     }
 
     #[test]
