@@ -565,7 +565,7 @@ pub(crate) fn resolve_arg_opt<P: ProcessManager>(
     }
 }
 
-/// Resolve an optional [`BoundArg`]: the bound twin of
+/// Resolve an optional [`super::type_binder::BoundArg`]: the bound twin of
 /// `resolve_arg_opt`, same `None`-passthrough, byte-identical
 /// diagnostics. Optional-contents leaves (`Write`, `Append`) ride
 /// this instead of restating the match at the dispatch site.
@@ -636,7 +636,7 @@ pub(crate) fn resolve_arg_as_duration<P: ProcessManager>(
     oxdock_parser::command::parse_duration(&resolved)
 }
 
-/// Resolve a [`BoundArg`] to an integer: the bound twin of
+/// Resolve a [`super::type_binder::BoundArg`] to an integer: the bound twin of
 /// `resolve_arg_as_int`, sharing the strip-plus-parse tail owner,
 /// byte-identical diagnostics. Scalar-converting leaves (`Exit`) ride
 /// this instead of restating the sequence at the dispatch site.
@@ -647,7 +647,7 @@ pub(crate) fn resolve_bound_arg_as_int<P: ProcessManager>(
     parse_resolved_int(resolve_bound_arg(arg, cx))
 }
 
-/// Resolve a [`BoundArg`] to a duration: the bound twin of
+/// Resolve a [`super::type_binder::BoundArg`] to a duration: the bound twin of
 /// `resolve_arg_as_duration`, same parser owner, byte-identical
 /// diagnostics. Scalar-converting leaves (`Sleep`) ride this instead
 /// of restating the resolve-plus-parse sequence at the dispatch site.
