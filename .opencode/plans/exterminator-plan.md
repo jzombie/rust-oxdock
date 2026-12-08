@@ -1105,7 +1105,7 @@ union narrowing and missing-return detection across untaken arms.
     `cargo clippy --workspace --all-targets --all-features
     -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny
     check` green (advisories ok, bans ok, licenses ok, sources ok).
-    Slice PR4-12 landed (uncommitted): single call-arg walker owner.
+    Slice PR4-12 landed (committed as 158b0119): single call-arg walker owner.
     New `oxdock_process::CallArgResolveInput`
     `{ src, vars, const_resolver, on_bare }` bundle (plus
     `ConstArgResolver` / `BareArgError` policy aliases) with
