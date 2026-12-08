@@ -10386,6 +10386,217 @@ fn bound_legacy_bind_await_fails_closed() {
     );
 }
 
+/// Execute hand-built migrated bound steps over a same-length `ECHO`
+/// placeholder: stray flow signals never compile at top level (the
+/// static walk rejects them where execution would), so these pins
+/// bypass the binder and prove the dispatch arm plus `Flow`
+/// propagation directly. One owner, so the three flow-signal pins
+/// share setup instead of copy-pasting the harness.
+fn run_handbuilt_bound(kinds: Vec<super::type_binder::BoundStepKind>) -> super::steps::Flow {
+    let script = kinds.iter().map(|_| "ECHO \"hi\"\n").collect::<String>();
+    let steps = crate::parse_script(&script).expect("parse ok");
+    let bound: Vec<super::type_binder::BoundStep> = steps
+        .iter()
+        .zip(kinds)
+        .map(|(raw, kind)| super::type_binder::BoundStep {
+            site: super::type_binder::DefSite::from_step(raw),
+            guard: raw.guard.clone(),
+            scope_enter: raw.scope_enter,
+            scope_exit: raw.scope_exit,
+            kind,
+        })
+        .collect();
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("hand-built migrated step dispatches")
+}
+
+#[test]
+fn bound_break_propagates_flow() {
+    // Bound-Break pin: the unit marker carries zero payload and
+    // dispatch propagates `Flow::Break` with the bound index, exactly
+    // like raw. Lowering pins the binder arm on a parsed `WHILE` body
+    // (stray top-level `BREAK` never compiles, so the slice lowers
+    // directly); dispatch runs hand-built over an `ECHO` placeholder.
+    // A no-op dispatch returning `Done` would run green instead of
+    // propagating, failing the `matches!`.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $n: INT = 0
+        WHILE $n < 3 {
+            BREAK
+        }
+    "#})
+    .expect("parse ok");
+    let body = match &steps[1].kind {
+        StepKind::While { body, .. } => body.clone(),
+        other => panic!("expected WHILE, got {other:?}"),
+    };
+    let lowered = super::type_binder::lower_bound_steps(&body);
+    assert!(
+        matches!(lowered[0].kind, super::type_binder::BoundStepKind::Break),
+        "break lowers to BoundStepKind::Break",
+    );
+    assert!(
+        !lowered[0].sync_env_needles(),
+        "break never syncs assertion needles"
+    );
+    let flow = run_handbuilt_bound(vec![super::type_binder::BoundStepKind::Break]);
+    assert!(
+        matches!(flow, super::steps::Flow::Break { idx: 0 }),
+        "bound dispatch propagates Break with the step index, got {flow:?}",
+    );
+}
+
+#[test]
+fn bound_continue_propagates_flow() {
+    // Bound-Continue pin: mirrors the Break pin one for one (unit
+    // marker, zero payload, `Flow::Continue` with the bound index).
+    // A no-op dispatch returning `Done` would run green instead of
+    // propagating, failing the `matches!`.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $n: INT = 0
+        WHILE $n < 3 {
+            CONTINUE
+        }
+    "#})
+    .expect("parse ok");
+    let body = match &steps[1].kind {
+        StepKind::While { body, .. } => body.clone(),
+        other => panic!("expected WHILE, got {other:?}"),
+    };
+    let lowered = super::type_binder::lower_bound_steps(&body);
+    assert!(
+        matches!(lowered[0].kind, super::type_binder::BoundStepKind::Continue),
+        "continue lowers to BoundStepKind::Continue",
+    );
+    assert!(
+        !lowered[0].sync_env_needles(),
+        "continue never syncs assertion needles"
+    );
+    let flow = run_handbuilt_bound(vec![super::type_binder::BoundStepKind::Continue]);
+    assert!(
+        matches!(flow, super::steps::Flow::Continue { idx: 0 }),
+        "bound dispatch propagates Continue with the step index, got {flow:?}",
+    );
+}
+
+#[test]
+fn bound_return_serves_expr() {
+    // Bound-Return pin: the `expr` lowers once via `lower_bound_steps`
+    // on a parsed `FUNC` body and the *lowered* kind executes
+    // hand-placed over an `ECHO` placeholder, so lowering and dispatch
+    // stay wired in one pin (`is_bare` is display-only: bare `RETURN`
+    // synthesizes the empty-string expr at parse, and raw dispatch
+    // ignores the flag too). A leading bound `Bind` declares `$who`
+    // so the returned value proves evaluation against live state (a
+    // hardcoded-value neuter, or a lowering neuter swapping the expr
+    // for a dummy literal, fails the `assert_eq!`).
+    let steps = crate::parse_script(indoc! {r#"
+        FUNC PICK($who: STRING): STRING {
+            RETURN $who
+        }
+    "#})
+    .expect("parse ok");
+    let body = match &steps[0].kind {
+        StepKind::FuncDef { body, .. } => body.clone(),
+        other => panic!("expected FUNC, got {other:?}"),
+    };
+    let lowered = super::type_binder::lower_bound_steps(&body);
+    assert!(
+        matches!(
+            lowered[0].kind,
+            super::type_binder::BoundStepKind::Return { .. }
+        ),
+        "return lowers to BoundStepKind::Return",
+    );
+    assert!(
+        !lowered[0].sync_env_needles(),
+        "return never syncs assertion needles"
+    );
+    let flow = run_handbuilt_bound(vec![
+        super::type_binder::BoundStepKind::Bind {
+            var: "who".to_string(),
+            decl_type: "STRING".to_string(),
+            is_const: false,
+            expr: oxdock_parser::Expr::Literal(oxdock_parser::Value::string("world".to_string())),
+        },
+        lowered[0].kind.clone(),
+    ]);
+    match flow {
+        super::steps::Flow::Return { idx, value } => {
+            assert_eq!(idx, 1, "return carries its bound index");
+            assert_eq!(
+                value,
+                oxdock_parser::Value::string("world".to_string()),
+                "bound dispatch evaluates the return expr against live state",
+            );
+        }
+        other => panic!("expected Flow::Return, got {other:?}"),
+    }
+}
+
+#[test]
+fn bound_legacy_break_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around
+    // `Break`, so a hand-held `Legacy(Break)` at top-level bound
+    // dispatch fails with the bound-legacy key instead of silently
+    // running the raw arm. Rides the shared hand-held harness (a
+    // lone `BREAK` never compiles at top level).
+    assert_bound_legacy_kind_fails_closed(
+        StepKind::Break,
+        "Break",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_BREAK,
+    );
+}
+
+#[test]
+fn bound_legacy_continue_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around
+    // `Continue`, so a hand-held `Legacy(Continue)` at top-level
+    // bound dispatch fails with the bound-legacy key instead of
+    // silently running the raw arm. Rides the shared hand-held
+    // harness (a lone `CONTINUE` never compiles at top level).
+    assert_bound_legacy_kind_fails_closed(
+        StepKind::Continue,
+        "Continue",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_CONTINUE,
+    );
+}
+
+#[test]
+fn bound_legacy_return_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around
+    // `Return`, so a hand-held `Legacy(Return)` at top-level bound
+    // dispatch fails with the bound-legacy key instead of silently
+    // running the raw arm. Rides the shared hand-held harness (a
+    // lone `RETURN` never compiles at top level).
+    assert_bound_legacy_kind_fails_closed(
+        StepKind::Return {
+            expr: Box::new(oxdock_parser::Expr::Literal(oxdock_parser::Value::string(
+                "hi".to_string(),
+            ))),
+            is_bare: false,
+        },
+        "Return",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_RETURN,
+    );
+}
+
 #[test]
 fn bound_workspace_serves_static_target() {
     // Bound-Workspace pin: the entry unit lowers the static

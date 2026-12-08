@@ -2176,6 +2176,11 @@ fn execute_bound_inner<P: ProcessManager>(
                         )?;
                         Ok(Flow::Done)
                     }
+                    BoundStepKind::Break => Ok(Flow::Break { idx: step_idx }),
+                    BoundStepKind::Continue => Ok(Flow::Continue { idx: step_idx }),
+                    BoundStepKind::Return { expr } => {
+                        handlers::handle_return(&mut cx, step_idx, expr)
+                    }
                     BoundStepKind::Legacy(kind) => {
                         // Single gate table for migrated families: the
                         // binder never emits `Legacy` around these, so
@@ -2302,6 +2307,15 @@ fn execute_bound_inner<P: ProcessManager>(
                                 ..
                             } => {
                                 return Err(step_diag::eval_bound_legacy_bind_await(bstep));
+                            }
+                            StepKind::Break => {
+                                return Err(step_diag::eval_bound_legacy_break(bstep));
+                            }
+                            StepKind::Continue => {
+                                return Err(step_diag::eval_bound_legacy_continue(bstep));
+                            }
+                            StepKind::Return { .. } => {
+                                return Err(step_diag::eval_bound_legacy_return(bstep));
                             }
                             _ => {}
                         }

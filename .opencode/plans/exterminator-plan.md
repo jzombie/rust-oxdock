@@ -2240,6 +2240,46 @@ at compile time instead of silently falling into `Legacy`; (b) stamp
 the pending SHAs when committing. Neither changes the reviewed
 delta, so neither lands in this slice.
 
+Slice B20 landed (uncommitted, flow-signal leaves bound end to end):
+first compound-adjacent family, zero bodies carried.
+`BoundStepKind` gains unit markers `Break` plus `Continue` (zero
+payload, like `TypeAlias`) and `Return { expr: Expr }` (the `Expr`
+rides through unlowered like `Set`; `is_bare` stays raw-only: bare
+`RETURN` synthesizes the empty-string expr at parse and raw dispatch
+ignores the flag too, so the bound shape carries only the evaluated
+payload, never a dead flag); lowering maps each `StepKind` 1:1;
+`sync_env_needles` lists all three under `false`; dispatch returns
+`Flow::Break` / `Flow::Continue` with the bound index and calls
+`handlers::handle_return` byte-identical to raw, so top-level flow
+reaches the pipeline-top boundary errors unchanged;
+`Legacy(Break|Continue|Return)` fails closed with the new
+`dsl.eval.bound_legacy_break` / `_continue` / `_return` keys via
+one-line delegators plus three gate-table arms. Pins:
+`bound_break_propagates_flow` plus `bound_continue_propagates_flow`
+(lower the arm on a parsed `WHILE` body slice, then run hand-built
+over a same-length `ECHO` placeholder via the shared
+`run_handbuilt_bound` owner and assert `Flow::{Break,Continue}`
+with index 0); `bound_return_serves_expr` (lower the arm on a parsed
+`FUNC PICK($who: STRING)` body returning `$who`, then execute the
+*lowered* kind hand-placed after a bound `Bind` declaring `$who` as
+`world`, asserting `Flow::Return` with index 1 and value `world`,
+so lowering and dispatch stay wired in one pin); three fail-closed
+pins via the shared hand-held harness. Stray signals never compile
+at top level (the static walk rejects them where execution would),
+so serve pins bypass the binder by construction. Neuters: no-op
+Break/Continue dispatch runs green instead of propagating and fails
+its pin; hardcoded `int(0)` return value fails the value assert;
+lowering neuter (dummy `int(0)` literal in place of
+`expr.as_ref().clone()`) fails the wired pin; each swapped key
+fails its fail-closed pin; byte-clean restores verified (md5, `cp`
+restore, never `git checkout`). Eighty-two bound pins green. Gates: `cargo
+test --workspace --tests --no-fail-fast` 3086/0 across 69 suites,
+`cargo clippy --workspace --all-targets --all-features
+-- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
+--workspace --no-deps --document-private-items` clean. B2-B20 SHAs
+stamp on explicit user commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

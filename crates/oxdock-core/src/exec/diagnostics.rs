@@ -5737,6 +5737,37 @@ pub fn eval_bound_legacy_bind_await(step: &super::type_binder::BoundStep) -> Dia
     eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_BIND_AWAIT, "BindAwait", step)
 }
 
+pub const KEY_DSL_EVAL_BOUND_LEGACY_BREAK: &str = "dsl.eval.bound_legacy_break";
+
+/// Bound program holds a raw `Break` step: the binder never emits
+/// `Legacy` around `StepKind::Break`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw arm.
+pub fn eval_bound_legacy_break(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_BREAK, "Break", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_CONTINUE: &str = "dsl.eval.bound_legacy_continue";
+
+/// Bound program holds a raw `Continue` step: the binder never emits
+/// `Legacy` around `StepKind::Continue`, so bound dispatch reaching
+/// one is a binder bug. Takes the bound step for its header
+/// coordinates. Fail-closed: the caller never silently runs it
+/// through the raw arm.
+pub fn eval_bound_legacy_continue(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_CONTINUE, "Continue", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_RETURN: &str = "dsl.eval.bound_legacy_return";
+
+/// Bound program holds a raw `Return` step: the binder never emits
+/// `Legacy` around `StepKind::Return`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw arm.
+pub fn eval_bound_legacy_return(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_RETURN, "Return", step)
+}
+
 pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";
 
 /// Bare word in template expansion where only `$` reads a binding.

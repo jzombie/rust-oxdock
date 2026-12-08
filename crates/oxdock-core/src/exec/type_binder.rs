@@ -421,6 +421,11 @@ pub enum BoundStepKind {
         is_const: bool,
         task_var: String,
     },
+    Break,
+    Continue,
+    Return {
+        expr: oxdock_parser::Expr,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -468,6 +473,9 @@ impl BoundStep {
             | BoundStepKind::Expand { .. }
             | BoundStepKind::Bind { .. }
             | BoundStepKind::BindAwait { .. }
+            | BoundStepKind::Break
+            | BoundStepKind::Continue
+            | BoundStepKind::Return { .. }
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -688,6 +696,15 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
                         task_var: task_var.clone(),
                     },
                     _ => BoundStepKind::Legacy(step.kind.clone()),
+                },
+                StepKind::Break => BoundStepKind::Break,
+                StepKind::Continue => BoundStepKind::Continue,
+                // `is_bare` is display-only (bare `RETURN` synthesizes
+                // the empty-string `expr` at parse): raw dispatch
+                // ignores it too, so the bound shape carries only the
+                // evaluated payload, never a dead flag.
+                StepKind::Return { expr, .. } => BoundStepKind::Return {
+                    expr: expr.as_ref().clone(),
                 },
                 _ => BoundStepKind::Legacy(step.kind.clone()),
             };
