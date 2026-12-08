@@ -2034,6 +2034,16 @@ fn execute_bound_inner<P: ProcessManager>(
                         }
                         Ok(Flow::Done)
                     }
+                    BoundStepKind::RunExec { argv } => {
+                        let resolved = handlers::resolve_bound_run_exec_argv(argv, &mut cx)?;
+                        handlers::run_argv(&mut cx, &resolved)?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::ListAppend { list, item } => {
+                        let value = super::args::evaluate_bound_assert_operand(item, &mut cx)?;
+                        handlers::push_into(&mut cx, list, value)?;
+                        Ok(Flow::Done)
+                    }
                     BoundStepKind::Legacy(kind) => {
                         // Single gate table for migrated families: the
                         // binder never emits `Legacy` around these, so
@@ -2130,6 +2140,12 @@ fn execute_bound_inner<P: ProcessManager>(
                             }
                             StepKind::Copy { .. } => {
                                 return Err(step_diag::eval_bound_legacy_copy(bstep));
+                            }
+                            StepKind::RunExec { .. } => {
+                                return Err(step_diag::eval_bound_legacy_run_exec(bstep));
+                            }
+                            StepKind::ListAppend { .. } => {
+                                return Err(step_diag::eval_bound_legacy_list_append(bstep));
                             }
                             _ => {}
                         }

@@ -591,10 +591,8 @@ fn tty_shell_argv(cmd: &str) -> Vec<String> {
 
 /// Resolve exec-form (`RUN [...]`) argv elements with explicit coercion:
 /// `Arg::String`/`Arg::Parts` resolve to exactly one entry each;
-/// `Arg::Expr` evaluates and coerces by value : `String`/`Int`/`Bool` push
-/// one entry, `List` flattens recursively (each scalar becomes its own
-/// entry), `Map`/`TaskHandle` bail with a type error.
-/// Template expansion applies strictly to script-literal source text
+/// `Arg::Expr` rides the shared [`push_exec_expr`] owner. Template
+/// expansion applies strictly to script-literal source text
 /// (`Arg::String`/`Arg::Parts` via `resolve_arg`, string literals inline
 /// below). Evaluated runtime values are opaque data and are never
 /// re-expanded: a variable holding `{{ ... }}` text passes through
@@ -610,20 +608,67 @@ pub(super) fn resolve_run_exec_argv<P: ProcessManager>(
             Arg::String(_, _) | Arg::Parts(_) => {
                 out.push(super::args::resolve_arg(arg, cx)?);
             }
-            Arg::Expr(Expr::Literal(v)) if v.as_str().is_some() => {
-                let s = v.as_str().unwrap_or_default().to_string();
-                out.push(super::args::expand_string(&s, &cx.state.envs, cx.state)?);
-            }
-            Arg::Expr(e) => {
-                let val = super::args::evaluate_expr(e, cx)?;
-                flatten_exec_value(&val, &mut out)?;
-            }
+            Arg::Expr(e) => push_exec_expr(e, cx, &mut out)?,
         }
     }
+    ensure_exec_argv_nonempty(&out)?;
+    Ok(out)
+}
+
+/// Bound twin of [`resolve_run_exec_argv`]: resolves pre-lowered
+/// `BoundArg` elements through the same coercion rule (templates via
+/// `resolve_bound_arg`, expressions via the shared [`push_exec_expr`]
+/// owner). Never shell-joins, never runs `expand_dsl_vars`. One vector
+/// leaf (`RunExec`) rides here.
+pub(super) fn resolve_bound_run_exec_argv<P: ProcessManager>(
+    argv: &[super::type_binder::BoundArg],
+    cx: &mut StepCtx<'_, P>,
+) -> oxdock_diagnostics::DiagnosticResult<Vec<String>> {
+    use super::type_binder::BoundArg;
+    let mut out = Vec::new();
+    for arg in argv {
+        match arg {
+            BoundArg::Template(_) | BoundArg::Parts(_) => {
+                out.push(super::args::resolve_bound_arg(arg, cx)?);
+            }
+            BoundArg::Expr(e) => push_exec_expr(e, cx, &mut out)?,
+        }
+    }
+    ensure_exec_argv_nonempty(&out)?;
+    Ok(out)
+}
+
+/// Single owner for one exec-form expression element: string literals
+/// expand once via `expand_string` (script-literal source text only),
+/// every other expression evaluates through `evaluate_expr` plus the
+/// shared `flatten_exec_value` owner (`String`/`Int`/`Bool` push one
+/// entry, `List` flattens recursively, `Map`/`TaskHandle` bail).
+/// Raw and bound argv resolvers share this, so literal and flatten
+/// semantics cannot drift. The borrow is direct: `argv` and `cx` are
+/// disjoint, so no intermediate allocation is needed.
+fn push_exec_expr<P: ProcessManager>(
+    expr: &Expr,
+    cx: &mut StepCtx<'_, P>,
+    out: &mut Vec<String>,
+) -> oxdock_diagnostics::DiagnosticResult<()> {
+    if let Expr::Literal(v) = expr
+        && let Some(s) = v.as_str()
+    {
+        out.push(super::args::expand_string(s, &cx.state.envs, cx.state)?);
+        return Ok(());
+    }
+    let val = super::args::evaluate_expr(expr, cx)?;
+    flatten_exec_value(&val, out)
+}
+
+/// Single owner for the exec-form empty-argv guard: raw and bound
+/// resolvers share this, so `RUN []` fails with one key on both paths
+/// until `execute_steps` retires.
+fn ensure_exec_argv_nonempty(out: &[String]) -> oxdock_diagnostics::DiagnosticResult<()> {
     if out.is_empty() {
         return Err(diag::eval_run_exec_requires_arg());
     }
-    Ok(out)
+    Ok(())
 }
 
 fn flatten_exec_value(

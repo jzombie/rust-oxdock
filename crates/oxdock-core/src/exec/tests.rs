@@ -9433,6 +9433,231 @@ fn bound_legacy_copy_fails_closed() {
 }
 
 #[test]
+fn bound_run_exec_serves_embedded_templates() {
+    // Bound-RunExec pin: the entry unit lowers `RUN [...]` argv once
+    // at bind (the parser emits every element as `Arg::Expr`, so
+    // string elements lower to `BoundArg::Expr` literals and ride the
+    // `expand_string` path, never `resolve_bound_arg`); the test
+    // tampers the retained literal embed and executes through the
+    // bound program, proving dispatch serves the embeds (plus the
+    // shared `flatten_exec_value` owner for the list element) rather
+    // than re-lowering the step sources. The mock manager records
+    // argv runs, so the pin reads the recorded argv with no stdout
+    // plumbing.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $who: STRING = "world"
+        LET $flags: LIST<STRING> = ["-v", "--all"]
+        RUN ["echo", $flags, "hi-{{ $who }}-log"]
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Tamper the retained embed in place: re-lowering the step source
+    // would record "hi-world-log", the embed records
+    // "hi-world-served".
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let argv = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::RunExec { argv } = &mut step.kind {
+                Some(argv)
+            } else {
+                None
+            }
+        })
+        .expect("run-exec lowers to BoundStep::RunExec");
+    assert_eq!(
+        argv.len(),
+        3,
+        "argv lowers element-wise, one bound arg each"
+    );
+    let super::type_binder::BoundArg::Expr(Expr::Literal(value)) = &mut argv[2] else {
+        panic!("run-exec string element lowers to an expr literal");
+    };
+    let text = value
+        .as_str()
+        .expect("literal element holds a string")
+        .to_string();
+    assert!(
+        text.contains("-log"),
+        "the log spelling lives in the retained literal, got {text}"
+    );
+    *value = oxdock_parser::Value::string(text.replace("-log", "-served"));
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    assert!(
+        !bound[3].sync_env_needles(),
+        "run-exec never syncs assertion needles"
+    );
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run-exec succeeds");
+    // Shell dispatch must not have been used.
+    assert!(proc.recorded_runs().is_empty());
+    let runs = proc.recorded_argv_runs();
+    assert_eq!(runs.len(), 1, "one argv run reaches the manager");
+    assert_eq!(
+        runs[0].argv,
+        vec!["echo", "-v", "--all", "hi-world-served"],
+        "bound dispatch serves the embeds and flattens the list element"
+    );
+}
+
+#[test]
+fn bound_legacy_run_exec_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around
+    // `RunExec`, so a hand-built `Legacy(RunExec)` at top-level bound
+    // dispatch fails with the bound-legacy key instead of silently
+    // running the raw arm. Nested compound bodies stay raw and never
+    // reach this gate.
+    assert_bound_legacy_fails_closed(
+        "RUN [\"echo\", \"hi\"]\n",
+        "RunExec",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_RUN_EXEC,
+    );
+}
+
+#[test]
+fn bound_list_append_serves_embedded_template() {
+    // Bound-ListAppend pin: the entry unit lowers `LIST_APPEND` items
+    // once at bind; the test tampers the retained template embed and
+    // executes through the bound program, proving dispatch serves the
+    // embed (plus the strict operand rule) rather than re-lowering the
+    // step sources. The assertions stay in script, so the pin executes
+    // the changed dispatch path end to end: the string item rides the
+    // `Template` branch (tampered `-log` serves `-served`), while the
+    // `$n` item rides the `Expr` branch (the typed `INT` survives, so
+    // the strict `ASSERT_EQ` would fail on a stringified `"41"`).
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $who: STRING = "world"
+        LET $items: LIST<STRING> = []
+        LIST_APPEND $items "first-{{ $who }}-log"
+        LET $nums: LIST<INT> = []
+        LET $n: INT = 41
+        LIST_APPEND $nums $n
+        LET $want_items: LIST<STRING> = ["first-world-served"]
+        LET $want_nums: LIST<INT> = [41]
+        ASSERT_EQ $items $want_items
+        ASSERT_EQ $nums $want_nums
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Tamper the retained embed in place: re-lowering the step source
+    // would append "first-world-log" and fail the trailing assertion.
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let mut seen = Vec::new();
+    for step in bound.iter_mut() {
+        let super::type_binder::BoundStepKind::ListAppend { list, item } = &mut step.kind else {
+            continue;
+        };
+        seen.push(list.clone());
+        if list == "items" {
+            let super::type_binder::BoundArg::Template(template) = item else {
+                panic!("string item lowers to a template");
+            };
+            let mut tampered = false;
+            for part in &mut template.parts {
+                if let super::type_binder::BoundTemplatePart::Lit { text } = part
+                    && text.contains("-log")
+                {
+                    *text = text.replace("-log", "-served");
+                    tampered = true;
+                }
+            }
+            assert!(
+                tampered,
+                "the log spelling lives in a retained literal part"
+            );
+        }
+    }
+    assert_eq!(
+        seen,
+        vec!["items".to_string(), "nums".to_string()],
+        "both appends lower with verbatim list names"
+    );
+    for step in bound.iter() {
+        if matches!(
+            step.kind,
+            super::type_binder::BoundStepKind::ListAppend { .. }
+        ) {
+            assert!(
+                !step.sync_env_needles(),
+                "list-append never syncs assertion needles"
+            );
+        }
+    }
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound list-appends run green past the strict assertions");
+}
+
+#[test]
+fn bound_legacy_list_append_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around
+    // `ListAppend`, so a hand-built `Legacy(ListAppend)` at top-level
+    // bound dispatch fails with the bound-legacy key instead of
+    // silently running the raw arm. A lone `LIST_APPEND` never compiles
+    // (undefined `$items`), so the pin hand-holds the kind over a
+    // compiling `ECHO` placeholder via the shared kind harness. Nested
+    // compound bodies stay raw and never reach this gate.
+    assert_bound_legacy_kind_fails_closed(
+        StepKind::ListAppend {
+            list: "items".to_string(),
+            item: oxdock_parser::Arg::String("x".to_string(), false),
+        },
+        "ListAppend",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_LIST_APPEND,
+    );
+}
+
+#[test]
 fn bound_workspace_serves_static_target() {
     // Bound-Workspace pin: the entry unit lowers the static
     // `WorkspaceTarget` once at bind; the test asserts the lowered

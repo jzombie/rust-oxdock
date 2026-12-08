@@ -593,6 +593,21 @@ pub(crate) fn evaluate_assert_operand<P: ProcessManager>(
     }
 }
 
+/// Evaluate a pre-lowered assertion operand to a typed [`Value`]: the
+/// bound twin of [`evaluate_assert_operand`], same strict rule
+/// (expressions evaluate, templates render to `String`, no coercion).
+/// Operand leaves (`ListAppend`, later asserts) ride this instead of
+/// restating the match at the dispatch site.
+pub(crate) fn evaluate_bound_assert_operand<P: ProcessManager>(
+    arg: &super::type_binder::BoundArg,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<Value> {
+    match arg {
+        super::type_binder::BoundArg::Expr(expr) => evaluate_expr(expr, cx),
+        _ => Ok(Value::string(resolve_bound_arg(arg, cx)?)),
+    }
+}
+
 /// Resolve a list of `(name, Arg)` override pairs.
 pub(crate) fn resolve_overrides<P: ProcessManager>(
     overrides: &[(String, Arg)],

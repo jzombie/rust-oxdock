@@ -384,6 +384,13 @@ pub enum BoundStepKind {
         from: BoundArg,
         to: BoundArg,
     },
+    RunExec {
+        argv: Vec<BoundArg>,
+    },
+    ListAppend {
+        list: String,
+        item: BoundArg,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -423,6 +430,8 @@ impl BoundStep {
             | BoundStepKind::Cancel { .. }
             | BoundStepKind::TypeAlias
             | BoundStepKind::Copy { .. }
+            | BoundStepKind::RunExec { .. }
+            | BoundStepKind::ListAppend { .. }
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -566,6 +575,13 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
                     to_host: *to_host,
                     from: lower_bound_arg(from),
                     to: lower_bound_arg(to),
+                },
+                StepKind::RunExec { argv } => BoundStepKind::RunExec {
+                    argv: argv.iter().map(lower_bound_arg).collect(),
+                },
+                StepKind::ListAppend { list, item } => BoundStepKind::ListAppend {
+                    list: list.clone(),
+                    item: lower_bound_arg(item),
                 },
                 _ => BoundStepKind::Legacy(step.kind.clone()),
             };

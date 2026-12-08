@@ -2015,6 +2015,85 @@ bans ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
 --document-private-items` clean. B2-B14 SHAs stamp on explicit user
 commit request.
 
+Slice B15 landed (uncommitted, RunExec bound end to end): vector
+argv leaf with bound twin resolver, no new flatten owner.
+`BoundStepKind` gains `RunExec { argv: Vec<BoundArg> }` (one bound arg
+per element via the existing `lower_bound_arg`; the parser emits every
+exec element as `Arg::Expr`, so string elements lower to
+`BoundArg::Expr` literals); lowering adds one arm; `sync_env_needles`
+lists it under `false`; bound dispatch mirrors raw byte-identical:
+`handlers::resolve_bound_run_exec_argv` then `handlers::run_argv`
+(never shell-join, never `expand_dsl_vars`). `handlers.rs` owns the
+bound twin next to the raw `resolve_run_exec_argv`: templates and
+parts ride `resolve_bound_arg`, string literals expand once via
+`expand_string`, other expressions evaluate plus flatten through the
+shared `flatten_exec_value` owner (map/task-handle rejections and the
+empty-argv key agree by construction). `Legacy(RunExec)` fails closed
+with the new `dsl.eval.bound_legacy_run_exec` key via one-line
+delegator plus gate-table arm. Pins:
+`bound_run_exec_serves_embedded_templates` (entry unit lowers
+`RUN ["echo", $flags, "hi-{{ $who }}-log"]` once; the test tampers the
+retained `Expr::Literal` embed in place to `-served` and executes
+through the bound program: the mock records
+`["echo", "-v", "--all", "hi-world-served"]` with empty shell runs, so
+dispatch serves the embed and flattens the list element; a re-lowered
+run would record the `log` spelling);
+`bound_legacy_run_exec_fails_closed` via the shared compiling harness
+(`RUN ["echo", "hi"]`). Neuters: no-op dispatch (drop `run_argv`)
+fails the behavior pin with zero recorded runs; debug-format flatten
+instead of `flatten_exec_value` fails the argv assertion; swapped
+run-exec key fails the fail-closed pin; byte-clean restores verified
+(md5, `cp` restore, never `git checkout`). Sixty-two bound pins
+green. Gates: `cargo test --workspace --tests --no-fail-fast` 3066/0
+across 69 suites, `cargo clippy --workspace --all-targets --all-features
+-- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
+--workspace --no-deps --document-private-items` clean. B2-B15 SHAs
+stamp on explicit user commit request.
+
+Slice B16 landed (uncommitted, ListAppend bound end to end plus B15
+review hygiene): operand leaf with first bound assert-operand
+evaluator, no new flatten owner. `BoundStepKind` gains `ListAppend {
+list: String, item: BoundArg }` (list name clones verbatim, item rides
+the new `evaluate_bound_assert_operand` in `args.rs`: `Expr`
+evaluates typed via `evaluate_expr`, templates render to `String`
+via `resolve_bound_arg`, byte-identical to raw
+`evaluate_assert_operand`); lowering adds one arm; `sync_env_needles`
+lists it under `false`; dispatch evaluates the operand then calls
+`handlers::push_into`, byte-identical to raw. Hygiene fold-in per B15
+review: `handlers.rs` extracts shared `push_exec_expr` (single owner
+for exec string-literal `expand_string` plus evaluate-plus-flatten,
+direct `&str` borrow with no intermediate allocation) and
+`ensure_exec_argv_nonempty` (single empty-argv guard owner), so raw
+`resolve_run_exec_argv` and `resolve_bound_run_exec_argv` share both
+until `execute_steps` retires. `Legacy(ListAppend)` fails closed with
+the new `dsl.eval.bound_legacy_list_append` key via one-line
+delegator plus gate-table arm. Pins:
+`bound_list_append_serves_embedded_template` (entry unit lowers two
+appends once; the test tampers the retained `Template` embed of the
+`items` append in place to `-served` and executes through the bound
+program: the trailing in-script strict `ASSERT_EQ`s (`$items` vs
+`["first-world-served"]`, `$nums` vs `[41]`) run green, proving the
+embed serves and the `$n` `Expr` item keeps its typed `INT`, which a
+stringified `"41"` would fail; a re-lowered run would append the `log`
+spelling); `bound_legacy_list_append_fails_closed` via the shared
+hand-held kind harness (a lone `LIST_APPEND` never compiles:
+undefined `$items`, so `ECHO`-placeholder hand-hold like B11).
+Neuters: no-op dispatch (drop `push_into`) fails the trailing
+assertion; stringify-expr operand (wrap evaluated value in
+`format_value_for_string`) fails the strict int assertion; shared-owner
+neuter (skip `expand_string` in `push_exec_expr`) breaks the bound
+run-exec pin and the raw literal-expansion pin together, proving one
+owner; swapped list-append key fails the fail-closed pin; byte-clean
+restores verified (md5, `cp` restore, never `git checkout`).
+Sixty-four bound pins green. Gates: `cargo test --workspace --tests
+--no-fail-fast` 3068/0 across 69 suites, `cargo clippy --workspace
+--all-targets --all-features -- -D warnings` clean, `cargo fmt --check`
+clean, `cargo deny check` green (advisories ok, bans ok, licenses ok,
+sources ok), `cargo doc --workspace --no-deps
+--document-private-items` clean. B2-B16 SHAs stamp on explicit user
+commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is
