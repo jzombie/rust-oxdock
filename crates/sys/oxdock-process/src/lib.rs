@@ -31,8 +31,8 @@ pub use env_policy::{
     seed_differs, seed_transport, seeded_env_names,
 };
 pub use expand::{
-    BareArgError, CallArgResolveInput, ConstArgResolver, RawPlaceholderResolver, StreamingExpand,
-    TemplateDelimiters, TraverseTemplateInput, format_value_for_string, resolve_placeholder_arg,
+    BareArgError, CallArgVecInput, ConstArgResolver, RawPlaceholderResolver, StreamingExpand,
+    TemplateDelimiters, TraverseTemplateInput, format_value_for_string, resolve_call_arg_vec,
     traverse_template_path,
 };
 pub use oxdock_sys_test_utils::TestEnvGuard;

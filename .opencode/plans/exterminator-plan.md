@@ -1139,7 +1139,7 @@ union narrowing and missing-return detection across untaken arms.
     `cargo clippy --workspace --all-targets --all-features
     -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny
     check` green (advisories ok, bans ok, licenses ok, sources ok).
-    Slice PR4-13 landed (uncommitted, locked Option 1 static+runtime
+    Slice PR4-13 landed (committed as 6cb79f46, locked Option 1 static+runtime
     walker): parser-owned `oxdock_parser::template::CallArgFolder`
     trait plus `walk_call_arg` as the single grammar, depth-budget,
     and map/list recursion owner for all three call-arg readers.
@@ -1176,6 +1176,35 @@ union narrowing and missing-return detection across untaken arms.
     `cargo clippy --workspace --all-targets --all-features
     -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny
     check` green (advisories ok, bans ok, licenses ok, sources ok).
+    Slice PR4-14 landed (uncommitted, single call-arg vector owner):
+    new `oxdock_process::CallArgVecInput` bundle
+    (`arg_srcs`, `vars`, `const_resolver`, `on_bare`) plus
+    `resolve_call_arg_vec` as the single pre-split call-arg vector
+    owner for both expansion paths. The inline `BoundExpr::Call`
+    arm in `args.rs` and the streaming `BoundExpr::Call` arm in
+    `native.rs` ride it with their existing policies (live-`CONST`
+    plus the `dsl.eval` bare key vs `None` plus the `proc.expand`
+    bare key), so arity, order, and per-element errors agree by
+    construction while each path keeps its keys. Deleted the
+    single-use `args::resolve_template_call_arg` wrapper (its two
+    policies move to the vector call site). Amend (review):
+    collapsed the single-element surface into the vector owner:
+    `CallArgResolveInput` plus `resolve_placeholder_arg` deleted
+    (both re-exports removed from `oxdock-process::lib`), one
+    `RuntimeCallArg` folder instance serves the whole slice via
+    `walk_call_arg` per source, and the `expand::tests::arg`
+    probe rides the vector owner with a one-element slice; the pin
+    now asserts `resolved[2]` (`{k: 1}`), quotes element 0 so the
+    error case reaches element 1, and uses a distinct
+    `test.on_bare` key plus `bare:bare_nope` message proving
+    `on_bare` dispatch. Neuters verified (skipping the first
+    source fails the new pin plus the existing streaming nested
+    pin; bypassing `on_bare` fails the new pin; byte-clean
+    restores green). Gates: `cargo test --workspace --tests
+    --no-fail-fast` 3001/0 across 69 suites, `cargo clippy
+    --workspace --all-targets --all-features -- -D warnings` clean,
+    `cargo fmt --check` clean, `cargo deny check` green
+    (advisories ok, bans ok, licenses ok, sources ok).
 
 ## 7. Acceptance
 

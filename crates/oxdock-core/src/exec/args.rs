@@ -1354,32 +1354,6 @@ pub fn value_to_json(value: &Value) -> DiagnosticResult<serde_json::Value> {
     Err(args_diag::std_to_json_unencodable(value.type_name()))
 }
 
-/// One template call argument with nested `CONST` awareness: the
-/// shared override-expansion walker in `oxdock-process` owns the
-/// grammar, depth budget, and map/list recursion, while this wrapper
-/// supplies the two inline policies (live-`CONST` resolution plus the
-/// shared descend owner, and the `dsl.eval.*` bare-leaf error). Map
-/// and list literals recurse inside the shared owner, so nested
-/// `$ALIAS::NAME` shapes resolve exactly like top-level ones;
-/// classification still runs once through the shared
-/// `classify_template_arg` owner, keeping static inference
-/// (`infer_template_arg` and friends) and runtime in agreement.
-fn resolve_template_call_arg<P: ProcessManager>(
-    state: &ExecState<P>,
-    src: &str,
-    vars: &std::collections::HashMap<String, Value>,
-) -> DiagnosticResult<Value> {
-    oxdock_process::resolve_placeholder_arg(oxdock_process::CallArgResolveInput {
-        src,
-        vars,
-        const_resolver: Some(&|alias, name, keys| {
-            let base = super::import::resolve_const_ref(state, alias, name)?;
-            descend_value(base, keys)
-        }),
-        on_bare: &|bare| args_diag::eval_const_arg_bare_sigil(bare.trim()),
-    })
-}
-
 /// Descend one value through map keys / list indices: the shared
 /// traversal behind every key-path read (AST, RPN, and templates),
 /// so all report the same hard errors on missing keys instead of
@@ -1927,10 +1901,22 @@ pub(crate) fn expand_bound_template<P: ProcessManager>(
                     // skip static validation, so runtime names them).
                     let resolve = super::native::placeholder_resolver(state.pure_function_table());
                     let vars = state.all_vars();
-                    let mut args = Vec::with_capacity(arg_srcs.len());
-                    for src in arg_srcs {
-                        args.push(resolve_template_call_arg(state, src, &vars)?);
-                    }
+                    // Args arrive pre-split from the binder; the
+                    // shared call-arg vector owner resolves each one
+                    // with the live-`CONST` store plus the shared
+                    // descend owner and the `dsl.eval.*` bare-leaf
+                    // key, so ordinary strings and file templates
+                    // agree on arity and order by construction.
+                    let args =
+                        oxdock_process::resolve_call_arg_vec(oxdock_process::CallArgVecInput {
+                            arg_srcs,
+                            vars: &vars,
+                            const_resolver: Some(&|alias, name, keys| {
+                                let base = super::import::resolve_const_ref(state, alias, name)?;
+                                descend_value(base, keys)
+                            }),
+                            on_bare: &|bare| args_diag::eval_const_arg_bare_sigil(bare.trim()),
+                        })?;
                     let result = match resolve(module, name, args) {
                         Ok(value) => value,
                         Err(err) => {

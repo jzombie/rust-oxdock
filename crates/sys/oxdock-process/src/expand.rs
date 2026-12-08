@@ -334,14 +334,13 @@ pub type ConstArgResolver<'a> =
 /// typecheck an `Ok` value through.
 pub type BareArgError<'a> = &'a dyn Fn(&str) -> oxdock_diagnostics::Diagnostic;
 
-/// Named bundle for placeholder call-arg resolution: the raw source
-/// plus the variable snapshot, an optional `CONST` resolver, and the
-/// bare-leaf error factory. Threaded as one struct (never positional)
-/// so source, variables, and policies cannot transpose across the
-/// inline and streaming call sites.
-#[derive(Clone, Copy)]
-pub struct CallArgResolveInput<'a> {
-    pub src: &'a str,
+/// Named bundle for placeholder call-arg resolution: the pre-split
+/// binder sources plus the variable snapshot, an optional `CONST`
+/// resolver, and the bare-leaf error factory. Threaded as one struct
+/// (never positional) so sources, variables, and policies cannot
+/// transpose across the inline and streaming call sites.
+pub struct CallArgVecInput<'a> {
+    pub arg_srcs: &'a [String],
     pub vars: &'a HashMap<String, oxdock_parser::Value>,
     /// `Some` on the inline path (live `CONST` store plus the shared
     /// descend owner); `None` on the streaming path, which keeps the
@@ -352,16 +351,18 @@ pub struct CallArgResolveInput<'a> {
     pub on_bare: BareArgError<'a>,
 }
 
-/// Resolve one placeholder call argument: `$var.path`, string, int,
-/// float, and bool literals, `{...}` and `[...]` literals holding
-/// those shapes nested, plus `$ALIAS::NAME` when the caller supplies
-/// a `CONST` resolver. Rides the shared parser walker, so inline
-/// strings, streaming file templates, and static inference agree on
+/// Single owner for placeholder call-arg vectors: `$var.path`,
+/// string, int, float, and bool literals, `{...}` and `[...]`
+/// literals holding those shapes nested, plus `$ALIAS::NAME` when the
+/// caller supplies a `CONST` resolver. One folder instance serves the
+/// whole slice (instantiated once, never rebuilt per element), and
+/// every source rides the shared parser walker, so inline strings,
+/// streaming file templates, and static inference agree on
 /// traversal, depth, and map/list shapes; only the leaf policies
 /// differ per path.
-pub fn resolve_placeholder_arg(
-    input: CallArgResolveInput<'_>,
-) -> DiagnosticResult<oxdock_parser::Value> {
+pub fn resolve_call_arg_vec(
+    input: CallArgVecInput<'_>,
+) -> DiagnosticResult<Vec<oxdock_parser::Value>> {
     use oxdock_diagnostics::Diagnostic;
     use oxdock_parser::template::{CallArgFolder, ScalarLit, walk_call_arg};
     struct RuntimeCallArg<'a> {
@@ -432,7 +433,11 @@ pub fn resolve_placeholder_arg(
         const_resolver: input.const_resolver,
         on_bare: input.on_bare,
     };
-    walk_call_arg(input.src, &mut folder)
+    let mut resolved = Vec::with_capacity(input.arg_srcs.len());
+    for src in input.arg_srcs {
+        resolved.push(walk_call_arg(src, &mut folder)?);
+    }
+    Ok(resolved)
 }
 
 /// Named bundle for snapshot key-path traversal: the already-resolved
@@ -583,17 +588,20 @@ mod tests {
 
     /// Streaming-contract call-arg probe: no `CONST` store, bare
     /// leaves stay invalid. Mirrors the streaming resolver's policy
-    /// so these pins execute the shared walker on its path.
+    /// so these pins execute the shared vector owner on its path.
     fn arg(
         src: &str,
         vars: &HashMap<String, oxdock_parser::Value>,
     ) -> DiagnosticResult<oxdock_parser::Value> {
-        resolve_placeholder_arg(CallArgResolveInput {
-            src,
+        let srcs = [src.to_string()];
+        let mut resolved = resolve_call_arg_vec(CallArgVecInput {
+            arg_srcs: &srcs,
             vars,
             const_resolver: None,
             on_bare: &|bare| expand_diag::call_arg_invalid(bare),
-        })
+        })?;
+        assert_eq!(resolved.len(), 1);
+        Ok(resolved.pop().expect("one source resolves to one value"))
     }
 
     #[test]
@@ -1071,5 +1079,66 @@ mod tests {
         let vars = HashMap::new();
         let err = arg("{k: {a: 1, a: 2}}", &vars).expect_err("nested dup must fail");
         assert_eq!(err.key(), "proc.expand.map_duplicate_key");
+    }
+
+    #[test]
+    fn call_arg_vec_resolves_each_source_in_order() {
+        // The vector owner resolves every pre-split source through
+        // the shared walker in order, so inline and streaming call
+        // sites agree on arity and per-element errors by
+        // construction. A bare leaf reaches the caller-supplied
+        // policy (distinct test-only key proving `on_bare`
+        // dispatch, not the shared invalid fallback).
+        let mut vars = HashMap::new();
+        vars.insert("a".to_string(), oxdock_parser::Value::int(1));
+        let srcs = vec![
+            "$a".to_string(),
+            "[1, true]".to_string(),
+            "{k: 1}".to_string(),
+        ];
+        let resolved = resolve_call_arg_vec(CallArgVecInput {
+            arg_srcs: &srcs,
+            vars: &vars,
+            const_resolver: None,
+            on_bare: &|bare| expand_diag::call_arg_invalid(bare),
+        })
+        .expect("all three sources must resolve");
+        assert_eq!(resolved.len(), 3);
+        assert_eq!(resolved[0], oxdock_parser::Value::int(1));
+        assert_eq!(
+            resolved[1],
+            oxdock_parser::Value::list(vec![
+                oxdock_parser::Value::int(1),
+                oxdock_parser::Value::bool(true),
+            ])
+        );
+        assert_eq!(
+            resolved[2],
+            oxdock_parser::Value::map(
+                [("k".to_string(), oxdock_parser::Value::int(1))]
+                    .into_iter()
+                    .collect()
+            )
+        );
+        // Element 0 is a quoted string literal (succeeds), so the
+        // failure below proves element 1 reached `on_bare`: the
+        // test-only key plus the failing source in the message
+        // distinguish policy dispatch from the shared invalid
+        // fallback and from an element-0 failure.
+        let err = resolve_call_arg_vec(CallArgVecInput {
+            arg_srcs: &["\"ok\"".to_string(), "bare_nope".to_string()],
+            vars: &vars,
+            const_resolver: None,
+            on_bare: &|bare| {
+                oxdock_diagnostics::Diagnostic::new(
+                    "test.on_bare",
+                    format!("bare:{bare}"),
+                    std::collections::BTreeMap::new(),
+                )
+            },
+        })
+        .expect_err("bare second element must fail with the policy key");
+        assert_eq!(err.key(), "test.on_bare");
+        assert_eq!(err.message(), "bare:bare_nope");
     }
 }

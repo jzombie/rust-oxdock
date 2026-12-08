@@ -1632,22 +1632,16 @@ pub fn streaming_placeholder_resolver(
                         ));
                     };
                     // Args arrive pre-split from the binder; the
-                    // shared call-arg walker resolves each one with
-                    // no `CONST` store (stays invalid, like before)
-                    // and the streaming bare-leaf key.
-                    let mut resolved = Vec::with_capacity(args.len());
-                    for src in args {
-                        resolved.push(oxdock_process::resolve_placeholder_arg(
-                            oxdock_process::CallArgResolveInput {
-                                src: &src,
-                                vars: &vars,
-                                const_resolver: None,
-                                on_bare: &|bare| {
-                                    oxdock_process::diagnostics::call_arg_invalid(bare)
-                                },
-                            },
-                        )?);
-                    }
+                    // shared call-arg vector owner resolves each one
+                    // with no `CONST` store (stays invalid, like
+                    // before) and the streaming bare-leaf key.
+                    let resolved =
+                        oxdock_process::resolve_call_arg_vec(oxdock_process::CallArgVecInput {
+                            arg_srcs: &args,
+                            vars: &vars,
+                            const_resolver: None,
+                            on_bare: &|bare| oxdock_process::diagnostics::call_arg_invalid(bare),
+                        })?;
                     let result = resolver(module.as_str(), name.as_str(), resolved)?;
                     oxdock_process::format_value_for_string(&result)
                 }
