@@ -2074,41 +2074,29 @@ pub(super) fn assert_contains<P: ProcessManager>(
     generation: usize,
     idx_step: usize,
     haystack: &super::steps::ResolvedAssertTarget,
-    needle: &Arg,
+    needle: &str,
 ) -> oxdock_diagnostics::DiagnosticResult<()> {
     use super::steps::ResolvedAssertTarget;
     let verb = Command::AssertContains.as_str();
-    let needle_str = super::args::resolve_arg(needle, cx)?;
     match haystack {
         ResolvedAssertTarget::Value(v) => {
             if let Some(hay) = v.as_str() {
-                if hay.contains(needle_str.as_str()) {
+                if hay.contains(needle) {
                     return Ok(());
                 }
-                return Err(diag::eval_assert_contains_str_mismatch(
-                    verb,
-                    &needle_str,
-                    hay,
-                ));
+                return Err(diag::eval_assert_contains_str_mismatch(verb, needle, hay));
             }
             if let Some(items) = v.as_list() {
-                if items
-                    .iter()
-                    .any(|e| e.as_str() == Some(needle_str.as_str()))
-                {
+                if items.iter().any(|e| e.as_str() == Some(needle)) {
                     return Ok(());
                 }
-                return Err(diag::eval_assert_contains_value_mismatch(
-                    verb,
-                    &needle_str,
-                    v,
-                ));
+                return Err(diag::eval_assert_contains_value_mismatch(verb, needle, v));
             }
             if let Some(map) = v.as_map() {
-                if map.contains_key(needle_str.as_str()) {
+                if map.contains_key(needle) {
                     return Ok(());
                 }
-                return Err(diag::eval_assert_contains_missing(verb, &needle_str));
+                return Err(diag::eval_assert_contains_missing(verb, needle));
             }
             Err(diag::eval_assert_contains_needs_haystack(verb, v))
         }
@@ -2119,7 +2107,7 @@ pub(super) fn assert_contains<P: ProcessManager>(
                 let mut guard = input_stream
                     .lock()
                     .map_err(|_| diag::eval_stdin_lock_failed(verb))?;
-                let mut window = super::io::SlidingWindow::new(needle_str.as_bytes().to_vec());
+                let mut window = super::io::SlidingWindow::new(needle.as_bytes().to_vec());
                 let mut buf = [0u8; super::io::CHUNK_SIZE];
                 let mut read_any = false;
                 loop {
@@ -2143,9 +2131,7 @@ pub(super) fn assert_contains<P: ProcessManager>(
                     }
                     let emitted = String::from_utf8_lossy(&window.ring_buffer()).into_owned();
                     return Err(diag::eval_assert_contains_emitted_mismatch(
-                        verb,
-                        &needle_str,
-                        &emitted,
+                        verb, needle, &emitted,
                     ));
                 }
             }
@@ -2160,12 +2146,10 @@ pub(super) fn assert_contains<P: ProcessManager>(
                 Some(w) => {
                     let emitted = String::from_utf8_lossy(&w.ring_buffer()).into_owned();
                     Err(diag::eval_assert_contains_emitted_mismatch(
-                        verb,
-                        &needle_str,
-                        &emitted,
+                        verb, needle, &emitted,
                     ))
                 }
-                _ => Err(diag::eval_assert_contains_missing(verb, &needle_str)),
+                _ => Err(diag::eval_assert_contains_missing(verb, needle)),
             }
         }
         ResolvedAssertTarget::Stderr => {
@@ -2181,25 +2165,19 @@ pub(super) fn assert_contains<P: ProcessManager>(
                 Some(w) => {
                     let emitted = String::from_utf8_lossy(&w.ring_buffer()).into_owned();
                     Err(diag::eval_assert_contains_emitted_mismatch(
-                        verb,
-                        &needle_str,
-                        &emitted,
+                        verb, needle, &emitted,
                     ))
                 }
-                _ => Err(diag::eval_assert_contains_missing(verb, &needle_str)),
+                _ => Err(diag::eval_assert_contains_missing(verb, needle)),
             }
         }
         ResolvedAssertTarget::Pipe(bytes) => {
             let hay =
                 String::from_utf8(bytes.clone()).map_err(|e| diag::eval_pipe_not_utf8(verb, &e))?;
-            if hay.contains(needle_str.as_str()) {
+            if hay.contains(needle) {
                 Ok(())
             } else {
-                Err(diag::eval_assert_contains_pipe_mismatch(
-                    verb,
-                    &needle_str,
-                    &hay,
-                ))
+                Err(diag::eval_assert_contains_pipe_mismatch(verb, needle, &hay))
             }
         }
     }
@@ -4699,7 +4677,8 @@ pub(crate) fn dispatch_assert_contains<P: ProcessManager>(
         unreachable!()
     };
     let target = super::steps::resolve_assert_target(haystack, cx)?;
-    assert_contains(cx, 0, 0, &target, needle)
+    let needle = super::args::resolve_arg(needle, cx)?;
+    assert_contains(cx, 0, 0, &target, &needle)
 }
 
 pub(crate) fn dispatch_exit<P: ProcessManager>(

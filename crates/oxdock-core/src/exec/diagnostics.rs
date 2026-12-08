@@ -5667,6 +5667,43 @@ pub fn eval_bound_legacy_list_append(step: &super::type_binder::BoundStep) -> Di
     eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_LIST_APPEND, "ListAppend", step)
 }
 
+pub const KEY_DSL_EVAL_BOUND_LEGACY_ASSERT_EQ: &str = "dsl.eval.bound_legacy_assert_eq";
+
+/// Bound program holds a raw `AssertEq` step: the binder never emits
+/// `Legacy` around `StepKind::AssertEq`, so bound dispatch reaching
+/// one is a binder bug. Takes the bound step for its header
+/// coordinates. Fail-closed: the caller never silently runs it through
+/// the raw arm.
+pub fn eval_bound_legacy_assert_eq(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_ASSERT_EQ, "AssertEq", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_ASSERT_NE: &str = "dsl.eval.bound_legacy_assert_ne";
+
+/// Bound program holds a raw `AssertNe` step: the binder never emits
+/// `Legacy` around `StepKind::AssertNe`, so bound dispatch reaching
+/// one is a binder bug. Takes the bound step for its header
+/// coordinates. Fail-closed: the caller never silently runs it through
+/// the raw arm.
+pub fn eval_bound_legacy_assert_ne(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_ASSERT_NE, "AssertNe", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_ASSERT_CONTAINS: &str = "dsl.eval.bound_legacy_assert_contains";
+
+/// Bound program holds a raw `AssertContains` step: the binder never
+/// emits `Legacy` around `StepKind::AssertContains`, so bound dispatch
+/// reaching one is a binder bug. Takes the bound step for its header
+/// coordinates. Fail-closed: the caller never silently runs it through
+/// the raw arm.
+pub fn eval_bound_legacy_assert_contains(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(
+        KEY_DSL_EVAL_BOUND_LEGACY_ASSERT_CONTAINS,
+        "AssertContains",
+        step,
+    )
+}
+
 pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";
 
 /// Bare word in template expansion where only `$` reads a binding.

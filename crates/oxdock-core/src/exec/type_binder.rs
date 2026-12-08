@@ -391,6 +391,20 @@ pub enum BoundStepKind {
         list: String,
         item: BoundArg,
     },
+    AssertEq {
+        hash: Option<String>,
+        actual: BoundAssertTarget,
+        expected: Option<BoundArg>,
+    },
+    AssertNe {
+        hash: Option<String>,
+        actual: BoundAssertTarget,
+        expected: Option<BoundArg>,
+    },
+    AssertContains {
+        haystack: BoundAssertTarget,
+        needle: BoundArg,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -432,6 +446,9 @@ impl BoundStep {
             | BoundStepKind::Copy { .. }
             | BoundStepKind::RunExec { .. }
             | BoundStepKind::ListAppend { .. }
+            | BoundStepKind::AssertEq { .. }
+            | BoundStepKind::AssertNe { .. }
+            | BoundStepKind::AssertContains { .. }
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -457,6 +474,27 @@ pub(crate) fn lower_bound_arg(arg: &Arg) -> BoundArg {
                 .collect(),
         ),
         Arg::Expr(expr) => BoundArg::Expr(expr.clone()),
+    }
+}
+
+/// One pre-lowered assertion target: the bound mirror of
+/// `oxdock_parser::AssertTarget`. `Value` carries the pre-bound
+/// operand (a `$var` holding a `PIPE` still peeks its backend bytes
+/// at runtime, exactly like raw); stream markers ride verbatim.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundAssertTarget {
+    Value(BoundArg),
+    Stdout,
+    Stderr,
+}
+
+/// Single lowering owner for one assertion target: values pre-lower
+/// via `lower_bound_arg`, stream markers ride verbatim.
+pub(crate) fn lower_bound_assert_target(target: &oxdock_parser::AssertTarget) -> BoundAssertTarget {
+    match target {
+        oxdock_parser::AssertTarget::Value(arg) => BoundAssertTarget::Value(lower_bound_arg(arg)),
+        oxdock_parser::AssertTarget::Stdout => BoundAssertTarget::Stdout,
+        oxdock_parser::AssertTarget::Stderr => BoundAssertTarget::Stderr,
     }
 }
 
@@ -582,6 +620,28 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
                 StepKind::ListAppend { list, item } => BoundStepKind::ListAppend {
                     list: list.clone(),
                     item: lower_bound_arg(item),
+                },
+                StepKind::AssertEq {
+                    hash,
+                    actual,
+                    expected,
+                } => BoundStepKind::AssertEq {
+                    hash: hash.clone(),
+                    actual: lower_bound_assert_target(actual),
+                    expected: expected.as_ref().map(lower_bound_arg),
+                },
+                StepKind::AssertNe {
+                    hash,
+                    actual,
+                    expected,
+                } => BoundStepKind::AssertNe {
+                    hash: hash.clone(),
+                    actual: lower_bound_assert_target(actual),
+                    expected: expected.as_ref().map(lower_bound_arg),
+                },
+                StepKind::AssertContains { haystack, needle } => BoundStepKind::AssertContains {
+                    haystack: lower_bound_assert_target(haystack),
+                    needle: lower_bound_arg(needle),
                 },
                 _ => BoundStepKind::Legacy(step.kind.clone()),
             };

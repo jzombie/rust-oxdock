@@ -2094,6 +2094,76 @@ sources ok), `cargo doc --workspace --no-deps
 --document-private-items` clean. B2-B16 SHAs stamp on explicit user
 commit request.
 
+Slice B17 landed (uncommitted, AssertEq/AssertNe/AssertContains bound
+end to end): strict-assert trio with bound target resolver, no new
+handler body. `BoundStepKind` gains `AssertEq`/`AssertNe` (`hash:
+Option<String>` clones verbatim, `actual: BoundAssertTarget`,
+`expected: Option<BoundArg>`) plus `AssertContains { haystack:
+BoundAssertTarget, needle: BoundArg }`; new `BoundAssertTarget`
+(`Value(BoundArg)` via `lower_bound_arg`, `Stdout`/`Stderr` markers
+verbatim) with `lower_bound_assert_target` owner; lowering adds three
+arms; `sync_env_needles` lists all three under `false` (needle
+pre-registration and env-mutation re-sync keep walking the raw steps,
+which stay 1:1 with bound by construction). `steps.rs` owns
+`resolve_bound_assert_target` next to raw `resolve_assert_target`
+(same pipe-peek plus marker rule, value branch rides the B16
+`evaluate_bound_assert_operand`); bound dispatch mirrors raw
+byte-identical: Eq/Ne resolve target plus optional expected then call
+`handlers::assert_equality` with the arm's verb/polarity and
+`step_idx`/`step_generation` (two `Copy` scalars copied out of `view`
+before it moves into the driver, since `dispatch` takes only state
+plus process), Contains resolves bound target plus bound needle then
+calls `handlers::assert_contains`. Needle now resolves at dispatch:
+`assert_contains` takes `needle: &str` (raw arm resolves via
+`resolve_arg`, wrapper `dispatch_assert_contains` resolves first),
+so the bound arm resolves via `resolve_bound_arg` with zero body
+duplication (no unconditional `to_string`: the `&str` borrows
+directly at every use). `Legacy` gains three gate arms with new
+`dsl.eval.bound_legacy_assert_eq/ne/contains` keys via one-line
+delegators. Shared pipe-peek owner: `finalize_assert_target_value`
+(value in, `Pipe`-peek or typed value out) rides both raw and bound
+target resolvers, so the semantics cannot drift until
+`execute_steps` retires. Pins (two-phase plus dual-slot tampers:
+phase 1 runs the untampered bound and asserts the rejection key,
+phase 2 tampers both retained embeds and runs the tampered bound on
+a fresh state; re-lowered sources fail at least one phase):
+`bound_assert_eq_serves_embedded_template` (phase 1 rejects `A-`
+vs `B-` with the value-mismatch key; phase 2 converges both
+prefixes to `C-` and runs green; serving either slot stale keeps the
+mismatch);
+`bound_assert_ne_serves_embedded_template` (three phases pin each
+slot individually, since polarity makes a two-phase proof impossible:
+from equal renders any single stale slot still differs and passes, so
+convergence and divergence are observed in separate steps. Phase 1
+rejects the untampered equal pair with the unexpected-equal key;
+phase 2 tampers `actual` alone to `C-` and runs green on a fresh
+state, pinning `actual` serve; phase 3 converges `expected` onto the
+tampered `actual` (`C-`) and rejects again with the unexpected-equal
+key, pinning `expected` serve);
+`bound_assert_contains_serves_embedded_needle` (phase 1 rejects the
+absent `world-B-log` needle with the str-mismatch key; phase 2
+converges haystack `A-log` and needle `B-log` markers to `C` and
+runs green; serving either slot stale keeps the needle absent);
+three fail-closed pins via the shared compiling harness; shared
+`tamper_bound_template` plus `tamper_bound_value_template` owners so
+each slot proves embed-serve through one helper (a miswired slot
+never lowers to a template and fails the tamper assert). Neuters:
+no-op dispatch on each arm fails its pin at phase 1 (a dropped arm
+returns `Ok` and breaks the `expect_err`); stale-`actual` neuter
+(raw-step `actual` resolution in the Ne arm) fails the Ne pin at phase
+2; stale-`expected` neuter (raw-step `expected` resolution in the Ne
+arm) fails the Ne pin at phase 3; flipped Eq polarity fails
+the Eq pin; flipped Ne polarity fails the Ne pin; fixed wrong needle
+fails the Contains pin; each swapped key fails its fail-closed pin;
+byte-clean restores verified (md5, `cp` restore, never `git
+checkout`). Seventy bound pins green. Gates: `cargo test --workspace
+--tests --no-fail-fast` 3074/0 across 69 suites, `cargo clippy
+--workspace --all-targets --all-features -- -D warnings` clean,
+`cargo fmt --check` clean, `cargo deny check` green (advisories ok,
+bans ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
+--document-private-items` clean. B2-B17 SHAs stamp on explicit user
+commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

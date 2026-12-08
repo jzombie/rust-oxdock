@@ -9657,6 +9657,432 @@ fn bound_legacy_list_append_fails_closed() {
     );
 }
 
+/// Tamper every literal span of a retained bound template: replaces
+/// `from` with `to`, asserting at least one hit. Assert pins share this
+/// so each operand slot proves embed-serve through one owner: a slot
+/// the binder miswired never lowers to a template (or never contains
+/// the marker) and fails here instead of silently passing.
+fn tamper_bound_template(arg: &mut super::type_binder::BoundArg, from: &str, to: &str) {
+    let super::type_binder::BoundArg::Template(template) = arg else {
+        panic!("expected a template embed, got {arg:?}");
+    };
+    let mut tampered = false;
+    for part in &mut template.parts {
+        if let super::type_binder::BoundTemplatePart::Lit { text } = part
+            && text.contains(from)
+        {
+            *text = text.replace(from, to);
+            tampered = true;
+        }
+    }
+    assert!(
+        tampered,
+        "the {from} spelling lives in a retained literal part"
+    );
+}
+
+/// Tamper the template inside a retained bound assertion target: value
+/// targets lower from strings, so a stream marker here is a binder bug
+/// and fails closed instead of silently skipping the tamper.
+fn tamper_bound_value_template(
+    target: &mut super::type_binder::BoundAssertTarget,
+    from: &str,
+    to: &str,
+) {
+    let super::type_binder::BoundAssertTarget::Value(arg) = target else {
+        panic!("string operand lowers to a value target");
+    };
+    tamper_bound_template(arg, from, to);
+}
+
+#[test]
+fn bound_assert_eq_serves_embedded_template() {
+    // Bound-AssertEq pin: the entry unit lowers both `actual` and
+    // `expected` once at bind; the test tampers both retained embeds
+    // and executes through the bound program, proving dispatch serves
+    // both embeds rather than re-lowering the step sources. Two-phase
+    // by construction: the untampered bound rejects with the value
+    // mismatch key (load-bearing against no-op dispatch: a dropped arm
+    // returns `Ok` here and fails the `expect_err`), and the tampered
+    // bound runs green (serving either slot stale keeps the mismatch
+    // and fails the `expect`).
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $who: STRING = "world"
+        ASSERT_EQ "A-{{ $who }}-log" "B-{{ $who }}-log"
+    "#})
+    .expect("parse ok");
+    let mut state = create_exec_state(MockFs::new());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Phase 1: the untampered renders differ, so the assert rejects.
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    assert!(
+        !bound[2].sync_env_needles(),
+        "assert-eq never syncs assertion needles"
+    );
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("untampered renders differ, so the assert rejects");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_ASSERT_VALUE_MISMATCH,
+        "the rejection names the value mismatch: {err:?}"
+    );
+    // Tamper both retained embeds in place: converging the static
+    // prefixes makes the served renders equal.
+    let retained = Arc::get_mut(&mut state.closure).expect("retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let (actual, expected) = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::AssertEq {
+                actual, expected, ..
+            } = &mut step.kind
+            {
+                Some((actual, expected))
+            } else {
+                None
+            }
+        })
+        .expect("assert-eq lowers to BoundStep::AssertEq");
+    tamper_bound_value_template(actual, "A-", "C-");
+    let Some(expected) = expected else {
+        panic!("expected lowers alongside actual");
+    };
+    tamper_bound_template(expected, "B-", "C-");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    // Phase 2: a fresh state runs the tampered bound green.
+    let mut served = create_exec_state(MockFs::new());
+    super::closure::compile_closure(&mut served, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut served,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound assert-eq serves both embedded templates");
+}
+
+#[test]
+fn bound_legacy_assert_eq_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around
+    // `AssertEq`, so a hand-built `Legacy(AssertEq)` at top-level bound
+    // dispatch fails with the bound-legacy key instead of silently
+    // running the raw arm. Nested compound bodies stay raw and never
+    // reach this gate.
+    assert_bound_legacy_fails_closed(
+        "ASSERT_EQ \"a\" \"a\"\n",
+        "AssertEq",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_ASSERT_EQ,
+    );
+}
+
+#[test]
+fn bound_assert_ne_serves_embedded_template() {
+    // Bound-AssertNe pin: the entry unit lowers both `actual` and
+    // `expected` once at bind; the test tampers the two retained embeds
+    // sequentially and executes through the bound program, proving
+    // dispatch serves each embed rather than re-lowering the step
+    // sources. Three phases pin each slot individually (polarity makes
+    // a two-phase proof impossible: from equal renders, any single
+    // stale slot still differs and passes, so convergence and
+    // divergence must be observed in separate steps): phase 1 rejects
+    // the untampered equal pair (load-bearing against no-op dispatch),
+    // phase 2 diverges `actual` alone and runs green (serving `actual`
+    // stale keeps the pair equal and fails the `expect`), phase 3
+    // converges `expected` onto the tampered `actual` and rejects again
+    // (serving `expected` stale keeps the pair diverged and fails the
+    // `expect_err`).
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $who: STRING = "world"
+        ASSERT_NE "A-{{ $who }}-log" "A-{{ $who }}-log"
+    "#})
+    .expect("parse ok");
+    let mut state = create_exec_state(MockFs::new());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Phase 1: the untampered renders are equal, so the assert rejects.
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    assert!(
+        !bound[2].sync_env_needles(),
+        "assert-ne never syncs assertion needles"
+    );
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("untampered renders are equal, so the assert rejects");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_ASSERT_VALUE_UNEXPECTED_EQUAL,
+        "the rejection names the unexpected equal: {err:?}"
+    );
+    // Phase 2: tamper `actual` alone. The served renders diverge, so a
+    // fresh state runs green; a stale `actual` stays equal and fails.
+    let retained = Arc::get_mut(&mut state.closure).expect("retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let actual = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::AssertNe { actual, .. } = &mut step.kind {
+                Some(actual)
+            } else {
+                None
+            }
+        })
+        .expect("assert-ne lowers to BoundStep::AssertNe");
+    tamper_bound_value_template(actual, "A-", "C-");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut diverged = create_exec_state(MockFs::new());
+    super::closure::compile_closure(&mut diverged, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut diverged,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("diverged actual serves the embedded template");
+    // Phase 3: tamper `expected` onto the tampered `actual`. The served
+    // renders converge, so a fresh state rejects again; a stale
+    // `expected` stays diverged and fails the `expect_err`.
+    let retained = Arc::get_mut(&mut state.closure).expect("retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let expected = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::AssertNe { expected, .. } = &mut step.kind {
+                Some(expected)
+            } else {
+                None
+            }
+        })
+        .expect("assert-ne lowers to BoundStep::AssertNe");
+    let Some(expected) = expected else {
+        panic!("expected lowers alongside actual");
+    };
+    tamper_bound_template(expected, "A-", "C-");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut converged = create_exec_state(MockFs::new());
+    super::closure::compile_closure(&mut converged, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut converged,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("converged renders are equal, so the assert rejects");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_ASSERT_VALUE_UNEXPECTED_EQUAL,
+        "the rejection names the unexpected equal: {err:?}"
+    );
+}
+
+#[test]
+fn bound_legacy_assert_ne_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around
+    // `AssertNe`, so a hand-built `Legacy(AssertNe)` at top-level bound
+    // dispatch fails with the bound-legacy key instead of silently
+    // running the raw arm. Nested compound bodies stay raw and never
+    // reach this gate.
+    assert_bound_legacy_fails_closed(
+        "ASSERT_NE \"a\" \"b\"\n",
+        "AssertNe",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_ASSERT_NE,
+    );
+}
+
+#[test]
+fn bound_assert_contains_serves_embedded_needle() {
+    // Bound-AssertContains pin: the entry unit lowers both `haystack`
+    // and `needle` once at bind; the test tampers both retained embeds
+    // and executes through the bound program, proving dispatch serves
+    // both embeds rather than re-lowering the step sources. Two-phase
+    // by construction: the untampered needle appears nowhere in the
+    // untampered haystack, so the assert rejects with the str mismatch
+    // key (load-bearing against no-op dispatch), and the tampered pair
+    // matches (serving either slot stale keeps the needle absent and
+    // fails the `expect`).
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $who: STRING = "world"
+        ASSERT_CONTAINS "prefix-{{ $who }}-A-log-suffix" "{{ $who }}-B-log"
+    "#})
+    .expect("parse ok");
+    let mut state = create_exec_state(MockFs::new());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Phase 1: the untampered needle is absent, so the assert rejects.
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    assert!(
+        !bound[2].sync_env_needles(),
+        "assert-contains never syncs assertion needles"
+    );
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("untampered needle is absent, so the assert rejects");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_ASSERT_CONTAINS_STR_MISMATCH,
+        "the rejection names the str mismatch: {err:?}"
+    );
+    // Tamper both retained embeds in place: converging the markers
+    // makes the served needle a substring of the served haystack.
+    let retained = Arc::get_mut(&mut state.closure).expect("retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let (haystack, needle) = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::AssertContains { haystack, needle } =
+                &mut step.kind
+            {
+                Some((haystack, needle))
+            } else {
+                None
+            }
+        })
+        .expect("assert-contains lowers to BoundStep::AssertContains");
+    tamper_bound_value_template(haystack, "A-log", "C");
+    tamper_bound_template(needle, "B-log", "C");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    // Phase 2: a fresh state runs the tampered bound green.
+    let mut served = create_exec_state(MockFs::new());
+    super::closure::compile_closure(&mut served, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut served,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound assert-contains serves both embedded templates");
+}
+
+#[test]
+fn bound_legacy_assert_contains_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around
+    // `AssertContains`, so a hand-built `Legacy(AssertContains)` at
+    // top-level bound dispatch fails with the bound-legacy key instead
+    // of silently running the raw arm. Nested compound bodies stay raw
+    // and never reach this gate.
+    assert_bound_legacy_fails_closed(
+        "ASSERT_CONTAINS \"haystack\" \"needle\"\n",
+        "AssertContains",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_ASSERT_CONTAINS,
+    );
+}
+
 #[test]
 fn bound_workspace_serves_static_target() {
     // Bound-Workspace pin: the entry unit lowers the static

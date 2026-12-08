@@ -310,18 +310,51 @@ pub(super) fn resolve_assert_target<P: ProcessManager>(
     match target {
         AssertTarget::Value(arg) => {
             let value = super::args::evaluate_assert_operand(arg, cx)?;
-            if let Some(handle) = value.as_pipe_handle() {
-                let bytes = cx
-                    .state
-                    .io
-                    .peek_pipe_content(&handle)
-                    .map_err(|e| step_diag::eval_pipe_assertion_read_failed(&e))?;
-                return Ok(ResolvedAssertTarget::Pipe(bytes));
-            }
-            Ok(ResolvedAssertTarget::Value(value))
+            finalize_assert_target_value(value, cx)
         }
         AssertTarget::Stdout => Ok(ResolvedAssertTarget::Stdout),
         AssertTarget::Stderr => Ok(ResolvedAssertTarget::Stderr),
+    }
+}
+
+/// Single owner for the evaluated-value tail of assertion-target
+/// resolution: a `$var` holding a `PIPE` peeks its backend bytes,
+/// every other value stays typed. Raw and bound target resolvers share
+/// this, so pipe-peek semantics cannot drift until `execute_steps`
+/// retires.
+fn finalize_assert_target_value<P: ProcessManager>(
+    value: Value,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<ResolvedAssertTarget> {
+    if let Some(handle) = value.as_pipe_handle() {
+        let bytes = cx
+            .state
+            .io
+            .peek_pipe_content(&handle)
+            .map_err(|e| step_diag::eval_pipe_assertion_read_failed(&e))?;
+        return Ok(ResolvedAssertTarget::Pipe(bytes));
+    }
+    Ok(ResolvedAssertTarget::Value(value))
+}
+
+/// Evaluate a pre-lowered assertion target: the bound twin of
+/// [`resolve_assert_target`], same strict rule (expressions evaluate
+/// typed through `evaluate_bound_assert_operand`, a `$var` holding a
+/// `PIPE` peeks its backend bytes, stream markers resolve to live
+/// buffers). Assert leaves ride this instead of restating the match
+/// at the dispatch site.
+pub(super) fn resolve_bound_assert_target<P: ProcessManager>(
+    target: &super::type_binder::BoundAssertTarget,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<ResolvedAssertTarget> {
+    use super::type_binder::BoundAssertTarget;
+    match target {
+        BoundAssertTarget::Value(arg) => {
+            let value = super::args::evaluate_bound_assert_operand(arg, cx)?;
+            finalize_assert_target_value(value, cx)
+        }
+        BoundAssertTarget::Stdout => Ok(ResolvedAssertTarget::Stdout),
+        BoundAssertTarget::Stderr => Ok(ResolvedAssertTarget::Stderr),
     }
 }
 
@@ -1172,7 +1205,8 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
         }
         StepKind::AssertContains { haystack, needle } => {
             let target = resolve_assert_target(haystack, &mut cx)?;
-            handlers::assert_contains(&mut cx, generation, idx, &target, needle)
+            let needle = super::args::resolve_arg(needle, &mut cx)?;
+            handlers::assert_contains(&mut cx, generation, idx, &target, &needle)
         }
         StepKind::WithIoBlock { .. } => Err(step_diag::eval_with_io_unexpanded()),
         StepKind::Exit(code) => {
@@ -1834,6 +1868,11 @@ fn execute_bound_inner<P: ProcessManager>(
             sync_env_needles: bstep.sync_env_needles(),
             steps,
         };
+        // Assert leaves need the step index and generation inside
+        // `dispatch`, which takes only state and process: copy the two
+        // `Copy` scalars out before `view` moves into the driver.
+        let step_idx = view.idx;
+        let step_generation = view.generation;
         let flow = drive_step(DriveStep {
             state,
             process,
@@ -2044,6 +2083,64 @@ fn execute_bound_inner<P: ProcessManager>(
                         handlers::push_into(&mut cx, list, value)?;
                         Ok(Flow::Done)
                     }
+                    BoundStepKind::AssertEq {
+                        hash,
+                        actual,
+                        expected,
+                    } => {
+                        let target = resolve_bound_assert_target(actual, &mut cx)?;
+                        let expected = match expected {
+                            Some(e) => {
+                                Some(super::args::evaluate_bound_assert_operand(e, &mut cx)?)
+                            }
+                            None => None,
+                        };
+                        handlers::assert_equality(
+                            &mut cx,
+                            step_generation,
+                            Command::AssertEq.as_str(),
+                            true,
+                            hash,
+                            &target,
+                            expected.as_ref(),
+                        )?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::AssertNe {
+                        hash,
+                        actual,
+                        expected,
+                    } => {
+                        let target = resolve_bound_assert_target(actual, &mut cx)?;
+                        let expected = match expected {
+                            Some(e) => {
+                                Some(super::args::evaluate_bound_assert_operand(e, &mut cx)?)
+                            }
+                            None => None,
+                        };
+                        handlers::assert_equality(
+                            &mut cx,
+                            step_generation,
+                            Command::AssertNe.as_str(),
+                            false,
+                            hash,
+                            &target,
+                            expected.as_ref(),
+                        )?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::AssertContains { haystack, needle } => {
+                        let target = resolve_bound_assert_target(haystack, &mut cx)?;
+                        let needle = super::args::resolve_bound_arg(needle, &mut cx)?;
+                        handlers::assert_contains(
+                            &mut cx,
+                            step_generation,
+                            step_idx,
+                            &target,
+                            &needle,
+                        )?;
+                        Ok(Flow::Done)
+                    }
                     BoundStepKind::Legacy(kind) => {
                         // Single gate table for migrated families: the
                         // binder never emits `Legacy` around these, so
@@ -2146,6 +2243,15 @@ fn execute_bound_inner<P: ProcessManager>(
                             }
                             StepKind::ListAppend { .. } => {
                                 return Err(step_diag::eval_bound_legacy_list_append(bstep));
+                            }
+                            StepKind::AssertEq { .. } => {
+                                return Err(step_diag::eval_bound_legacy_assert_eq(bstep));
+                            }
+                            StepKind::AssertNe { .. } => {
+                                return Err(step_diag::eval_bound_legacy_assert_ne(bstep));
+                            }
+                            StepKind::AssertContains { .. } => {
+                                return Err(step_diag::eval_bound_legacy_assert_contains(bstep));
                             }
                             _ => {}
                         }
