@@ -1256,6 +1256,29 @@ union narrowing and missing-return detection across untaken arms.
     --workspace --all-targets --all-features -- -D warnings` clean,
     `cargo fmt --check` clean, `cargo deny check` green (advisories
     ok, bans ok, licenses ok, sources ok).
+    Slice PR4-17 landed (uncommitted, single classification per Bare
+    key): the static `Bare` arm consumes the bound `bare` directly
+    through one `check_template_var(&TemplateVar::Bare(..))` call
+    (no second whole-key `classify_placeholder_key` scan via
+    `placeholder_vars(key)`, no singleton-vector loop). The top
+    match already classified the key, so the re-scan could only
+    restate the same single `Bare` var. `placeholder_vars` import
+    dropped from `static_check` (its only production caller gone;
+    the parser owner plus its pins survive); the stale
+    `check_template_var` expect now names template-var paths, not
+    the extractor. Keys preserved (bare-identifier still
+    bare-sigil, non-identifier `{{ my-key }}` still undefined-var
+    through the var owner). Pin: new static
+    `template_bare_uses_bound_key_without_rescan` covers both
+    (`{{ mykey }}` fails with the bare-sigil key,
+    `{{ my-key }}` fails with the undefined-var key). Neuter
+    verified (skipping the Bare check lets `my-key` pass silently
+    and fails the pin; byte-clean restore green). Gates:
+    `cargo test --workspace --tests --no-fail-fast` 3004/0 across
+    69 suites, `cargo clippy --workspace --all-targets
+    --all-features -- -D warnings` clean, `cargo fmt --check`
+    clean, `cargo deny check` green (advisories ok, bans ok,
+    licenses ok, sources ok).
 
 ## 7. Acceptance
 

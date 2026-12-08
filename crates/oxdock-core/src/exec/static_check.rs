@@ -3680,7 +3680,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     ) -> DiagnosticResult<()> {
         use oxdock_parser::template::{
             PlaceholderKey, TemplateSegment, TemplateSegments, TemplateVar, call_arg_vars,
-            classify_placeholder_key, parse_var_path, placeholder_vars, split_placeholder_args,
+            classify_placeholder_key, parse_var_path, split_placeholder_args,
         };
         for segment in TemplateSegments::new(text) {
             let TemplateSegment::Placeholder { key, .. } = segment else {
@@ -3741,10 +3741,18 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 | PlaceholderKey::Var(_) => {
                     return Err(check_diag::check_bare_sigil(key.trim()));
                 }
-                PlaceholderKey::Bare(_) => {
-                    for var in placeholder_vars(key) {
-                        self.check_template_var(&var, env, scope, depth)?;
-                    }
+                PlaceholderKey::Bare(bare) => {
+                    // The bound `bare` checks directly (no second
+                    // whole-key scan, no singleton-vector sentinel):
+                    // the top match already classified this key, so
+                    // re-running the whole-key extractor could only
+                    // restate the same single `Bare` var.
+                    self.check_template_var(
+                        &TemplateVar::Bare(bare.to_string()),
+                        env,
+                        scope,
+                        depth,
+                    )?;
                 }
                 PlaceholderKey::Call(call) => {
                     // One split serves var detection and callee
@@ -3789,7 +3797,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             TemplateVar::Path(parts) => {
                 let (base, rest) = parts
                     .split_first()
-                    .expect("placeholder_vars never emits empty paths");
+                    .expect("template var paths are never empty");
                 if rest.is_empty() {
                     Expr::Var { name: base.clone() }
                 } else {
@@ -7905,6 +7913,47 @@ mod tests {
         let err = checker
             .check_template_env("{{ $missing }}", &mut env, &scope, 0)
             .expect_err("undefined dollar path must fail through the var owner");
+        assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_UNDEFINED_VAR);
+    }
+
+    #[test]
+    fn template_bare_uses_bound_key_without_rescan() {
+        // The Bare arm consumes the bound `bare` directly: one
+        // classification per key (no second whole-key scan, no
+        // singleton-vector sentinel). A bare-identifier key
+        // (`{{ mykey }}`) never resolves (bare-sigil key); a
+        // non-identifier Bare shape (`{{ my-key }}`) fails through
+        // the template-var owner with the undefined-var key, never
+        // silently.
+        use oxdock_fs::MockFs;
+        let fs = MockFs::new();
+        let state: ExecState<MockProcessManager> =
+            crate::exec::new_state(Box::new(fs), crate::exec::ExecIo::new()).expect("state");
+        let mut checker = Checker::new(&state);
+        let mut env = Env {
+            frames: vec![HashMap::new()],
+            module: None,
+            env_frames: vec![HashSet::new()],
+            func_frames: vec![HashMap::new()],
+            import_frames: vec![HashMap::new()],
+            harvest_frames: vec![HashMap::new()],
+        };
+        let scope = Scope {
+            label: "test",
+            ret: RetCtx::Top,
+            loops: 0,
+            switches: 0,
+            site: None,
+            pos: super::super::type_binder::DefSite::unknown(),
+            idx: 0,
+        };
+        let err = checker
+            .check_template_env("{{ mykey }}", &mut env, &scope, 0)
+            .expect_err("bare identifier must fail with the bare-sigil key");
+        assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_BARE_SIGIL);
+        let err = checker
+            .check_template_env("{{ my-key }}", &mut env, &scope, 0)
+            .expect_err("undefined bare key must fail through the var owner");
         assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_UNDEFINED_VAR);
     }
 
