@@ -1631,6 +1631,41 @@ suites, `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
 green (advisories ok, bans ok, licenses ok, sources ok).
 
+Slice B6 landed (uncommitted, Write plus Append bound end to end):
+optional-contents file-write pair sharing one new opt resolver.
+`args.rs` gains `resolve_bound_arg_opt` (bound twin of
+`resolve_arg_opt`, same `None`-passthrough, byte-identical
+diagnostics); raw twin untouched for raw-loop callers. `BoundStepKind`
+gains `Write { path: BoundArg, contents: Option<BoundArg> }` and
+`Append { path: BoundArg, contents: Option<BoundArg> }` (mirroring the
+`StepKind` shapes); lowering applies `lower_bound_arg` to paths and
+`Option::map(lower_bound_arg)` to contents; `sync_env_needles` lists
+both under `false`; dispatch resolves path-then-contents and calls
+`handlers::write` / `handlers::append` byte-identical to raw (stdin
+`None` passthrough preserved); `Legacy(Write)` / `Legacy(Append)` fail
+closed with the new `dsl.eval.bound_legacy_write` /
+`dsl.eval.bound_legacy_append` keys via one-line delegators. Pins:
+`bound_write_serves_embedded_template` (tampers both path and contents
+lits in place, asserts snapshot `served-world.txt == "yo world"` plus
+`out-world.txt` unwritten); `bound_append_serves_embedded_template`
+(hardened per review: a bound `WRITE` seeds `served-world.txt` with
+`"a;"`, both path and contents lits tampered in place, asserts merged
+`"a;yo-world"` plus `log-world.txt` absent, proving path-embed,
+contents-embed, and merge-not-overwrite at once). Amend (review): the
+as-landed append pin templated only the path over a static `"b;"`
+(which a `write` call would also produce) and its comment falsely
+called the bound setup `WRITE` a raw-`Legacy` step; both fixed.
+Neuters: wrong-path dispatch fails both serve pins; `append`->`write`
+swap fails the merged-body assert; fixed-contents dispatch fails the
+interpolation assert; swapped keys fail both fail-closed pins;
+byte-clean restores verified (md5, `cp` restore, never `git checkout`).
+Eighteen bound pins green. Gates:
+`cargo test --workspace --tests --no-fail-fast` 3022/0 across 69
+suites, `cargo clippy --workspace --all-targets --all-features
+-- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok). B2-B6 SHAs
+stamp on explicit user commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

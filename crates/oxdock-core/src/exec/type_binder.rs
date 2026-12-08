@@ -292,12 +292,25 @@ pub struct BoundStep {
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundStepKind {
     Echo(BoundArg),
-    Env { key: String, value: BoundArg },
+    Env {
+        key: String,
+        value: BoundArg,
+    },
     Run(BoundArg),
     Workdir(BoundArg),
     Mkdir(BoundArg),
     Exit(BoundArg),
-    Sleep { duration: BoundArg },
+    Sleep {
+        duration: BoundArg,
+    },
+    Write {
+        path: BoundArg,
+        contents: Option<BoundArg>,
+    },
+    Append {
+        path: BoundArg,
+        contents: Option<BoundArg>,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -317,7 +330,9 @@ impl BoundStep {
             | BoundStepKind::Workdir(_)
             | BoundStepKind::Mkdir(_)
             | BoundStepKind::Exit(_)
-            | BoundStepKind::Sleep { .. } => false,
+            | BoundStepKind::Sleep { .. }
+            | BoundStepKind::Write { .. }
+            | BoundStepKind::Append { .. } => false,
             BoundStepKind::Env { .. } => true,
             BoundStepKind::Legacy(kind) => matches!(
                 kind,
@@ -368,6 +383,14 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
                 StepKind::Exit(arg) => BoundStepKind::Exit(lower_bound_arg(arg)),
                 StepKind::Sleep { duration } => BoundStepKind::Sleep {
                     duration: lower_bound_arg(duration),
+                },
+                StepKind::Write { path, contents } => BoundStepKind::Write {
+                    path: lower_bound_arg(path),
+                    contents: contents.as_ref().map(lower_bound_arg),
+                },
+                StepKind::Append { path, contents } => BoundStepKind::Append {
+                    path: lower_bound_arg(path),
+                    contents: contents.as_ref().map(lower_bound_arg),
                 },
                 _ => BoundStepKind::Legacy(step.kind.clone()),
             };

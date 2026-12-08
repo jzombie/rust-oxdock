@@ -565,6 +565,20 @@ pub(crate) fn resolve_arg_opt<P: ProcessManager>(
     }
 }
 
+/// Resolve an optional [`BoundArg`]: the bound twin of
+/// `resolve_arg_opt`, same `None`-passthrough, byte-identical
+/// diagnostics. Optional-contents leaves (`Write`, `Append`) ride
+/// this instead of restating the match at the dispatch site.
+pub(crate) fn resolve_bound_arg_opt<P: ProcessManager>(
+    arg: &Option<super::type_binder::BoundArg>,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<Option<String>> {
+    match arg {
+        Some(a) => resolve_bound_arg(a, cx).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Evaluate an assertion operand to a typed [`Value`]: expressions
 /// evaluate (variables, key-paths, calls, pre-typed literals); strings,
 /// templates, and parts render to `String`. This is what makes
