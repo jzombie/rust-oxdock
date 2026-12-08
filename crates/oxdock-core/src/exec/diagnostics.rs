@@ -5715,6 +5715,28 @@ pub fn eval_bound_legacy_expand(step: &super::type_binder::BoundStep) -> Diagnos
     eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_EXPAND, "Expand", step)
 }
 
+pub const KEY_DSL_EVAL_BOUND_LEGACY_BIND: &str = "dsl.eval.bound_legacy_bind";
+
+/// Bound program holds a raw `Bind` expression step: the binder never
+/// emits `Legacy` around `StepKind::Bind` with an expression rhs, so
+/// bound dispatch reaching one is a binder bug. Takes the bound step
+/// for its header coordinates. Fail-closed: the caller never silently
+/// runs it through the raw arm.
+pub fn eval_bound_legacy_bind(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_BIND, "Bind", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_BIND_AWAIT: &str = "dsl.eval.bound_legacy_bind_await";
+
+/// Bound program holds a raw `BindAwait` step: the binder never emits
+/// `Legacy` around `StepKind::Bind` with an await-capture rhs, so
+/// bound dispatch reaching one is a binder bug. Takes the bound step
+/// for its header coordinates. Fail-closed: the caller never silently
+/// runs it through the raw arm.
+pub fn eval_bound_legacy_bind_await(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_BIND_AWAIT, "BindAwait", step)
+}
+
 pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";
 
 /// Bare word in template expansion where only `$` reads a binding.

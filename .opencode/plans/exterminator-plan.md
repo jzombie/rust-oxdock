@@ -2200,6 +2200,46 @@ sources ok), `cargo doc --workspace --no-deps
 --document-private-items` clean. B2-B18 SHAs stamp on explicit user
 commit request.
 
+Slice B19 landed (uncommitted, Bind expr plus await-capture bound end
+to end): first `Bind` family slice, zero speculative fields.
+`BoundStepKind` gains `Bind { var, decl_type, is_const, expr }` (var,
+type, and const flag copy verbatim, `Expr` rides through unlowered
+like `Set`) plus `BindAwait { var, decl_type, is_const, task_var }`
+(out var, type, const flag, and task var copy verbatim like
+`Await`); `Async` and `Capture` bodies stay `Legacy` (compound bodies
+blocked on the compound migration). Lowering matches
+`StepKind::Bind` on its rhs and clones the whole step only for the
+two compound shapes; `sync_env_needles` lists both under `false`;
+dispatch calls `handlers::assign` (with `cx.site`) plus
+`handlers::dispatch_await_capture` (via `AwaitBind`) byte-identical
+to raw; `Legacy(Bind)` fails closed per rhs with the new
+`dsl.eval.bound_legacy_bind` (`Expr`) plus
+`dsl.eval.bound_legacy_bind_await` (`Await`) keys via one-line
+delegators plus two gate-table arms. Pins:
+`bound_bind_serves_expr` (`LET $x` plus `CONST $K` then
+`WRITE "{{ $x }}-{{ $K }}"`, asserting both verbatim triples and
+`log-served`); `bound_bind_await_joins_task` (`ASYNC` returning
+`served`, `LET $got = AWAIT $t`, `WRITE "{{ $got }}"`, asserting the
+verbatim quad and `served`); two fail-closed pins via the shared
+hand-held harness. Neuters: no-op dispatch on each arm fails its
+serve pin; each swapped bind key fails its fail-closed pin;
+byte-clean restores verified (md5, `cp` restore, never `git
+checkout`). Seventy-six bound pins green. Gates: `cargo test
+--workspace --tests --no-fail-fast` 3080/0 across 69 suites, `cargo
+clippy --workspace --all-targets --all-features -- -D warnings`
+clean, `cargo fmt --check` clean, `cargo deny check` green
+(advisories ok, bans ok, licenses ok, sources ok), `cargo doc
+--workspace --no-deps --document-private-items` clean. B2-B19 SHAs
+stamp on explicit user commit request.
+
+External review of this delta: PASS, no SEV-1 or SEV-2. Two
+non-blocking items deferred: (a) replace the inner `match rhs`
+wildcard with explicit `BindRhs::Async | BindRhs::Capture` arms the
+next time `Bind` is touched, so a future `BindRhs` variant surfaces
+at compile time instead of silently falling into `Legacy`; (b) stamp
+the pending SHAs when committing. Neither changes the reviewed
+delta, so neither lands in this slice.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

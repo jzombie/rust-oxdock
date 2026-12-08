@@ -10196,6 +10196,197 @@ fn bound_legacy_expand_fails_closed() {
 }
 
 #[test]
+fn bound_bind_serves_expr() {
+    // Bound-Bind pin: the var, declared type, and const flag copy
+    // verbatim (the `Expr` rides through unlowered, so there is no
+    // embed to tamper) and dispatch declares both bindings: the
+    // trailing bound `WRITE` proves the values land under the
+    // verbatim names. Covers `LET` plus `CONST` in one pin.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $x: STRING = "log"
+        CONST $K: STRING = "served"
+        WRITE out.txt "{{ $x }}-{{ $K }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let binds: Vec<(String, String, bool)> = bound
+        .iter()
+        .filter_map(|step| {
+            if let super::type_binder::BoundStepKind::Bind {
+                var,
+                decl_type,
+                is_const,
+                ..
+            } = &step.kind
+            {
+                Some((var.clone(), decl_type.clone(), *is_const))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        binds,
+        vec![
+            ("x".to_string(), "STRING".to_string(), false),
+            ("K".to_string(), "STRING".to_string(), true),
+        ],
+        "bind var, type, and const flag copy verbatim into the bound kind",
+    );
+    assert!(
+        !bound[0].sync_env_needles() && !bound[1].sync_env_needles(),
+        "bind never syncs assertion needles"
+    );
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound bind dispatches");
+    assert_eq!(
+        file_content(&fs.snapshot(), "out.txt"),
+        b"log-served",
+        "bound dispatch declares both bindings under their verbatim names"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "spawns ASYNC worker threads; thread scheduling under Miri isolation is nondeterministic"
+)]
+fn bound_bind_await_joins_task() {
+    // Bound-BindAwait pin: the out var, declared type, const flag,
+    // and task var copy verbatim and dispatch joins the task before
+    // binding its return value. The trailing bound `WRITE` proves the
+    // joined value lands under the verbatim out name; a no-op
+    // dispatch leaves `$got` unbound and the write fails.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $t: HANDLE<STRING> = ASYNC {
+            RETURN "served"
+        }
+        LET $got: STRING = AWAIT $t
+        WRITE out.txt "{{ $got }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let (var, decl_type, is_const, task_var) = bound
+        .iter()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::BindAwait {
+                var,
+                decl_type,
+                is_const,
+                task_var,
+            } = &step.kind
+            {
+                Some((var.clone(), decl_type.clone(), *is_const, task_var.clone()))
+            } else {
+                None
+            }
+        })
+        .expect("bind-await lowers to BoundStepKind::BindAwait");
+    assert_eq!(var, "got", "bind-await out var copies verbatim");
+    assert_eq!(decl_type, "STRING", "bind-await type copies verbatim");
+    assert!(!is_const, "let bind-await stays non-const");
+    assert_eq!(task_var, "t", "bind-await task var copies verbatim");
+    assert!(
+        !bound[1].sync_env_needles(),
+        "bind-await never syncs assertion needles"
+    );
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound bind-await dispatches");
+    assert_eq!(
+        file_content(&fs.snapshot(), "out.txt"),
+        b"served",
+        "bound dispatch joins the task and binds its return value"
+    );
+}
+
+#[test]
+fn bound_legacy_bind_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around a
+    // `Bind` with an expression rhs, so a hand-held `Legacy(Bind)`
+    // at top-level bound dispatch fails with the bound-legacy key
+    // instead of silently running the raw arm. Rides the shared
+    // hand-held harness (a lone `LET` still parses, but the harness
+    // keeps bind pins beside `Set`/`Await` without a second script).
+    assert_bound_legacy_kind_fails_closed(
+        StepKind::Bind {
+            var: "x".to_string(),
+            decl_type: "STRING".to_string(),
+            is_const: false,
+            rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Literal(
+                oxdock_parser::Value::string("hi".to_string()),
+            )),
+        },
+        "Bind",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_BIND,
+    );
+}
+
+#[test]
+fn bound_legacy_bind_await_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around a
+    // `Bind` with an await-capture rhs, so a hand-held
+    // `Legacy(Bind)` of that shape at top-level bound dispatch fails
+    // with the bind-await key instead of silently running the raw
+    // arm. Rides the shared hand-held harness (a lone
+    // `LET $o = AWAIT $t` names no declared task, so it cannot
+    // compile alone).
+    assert_bound_legacy_kind_fails_closed(
+        StepKind::Bind {
+            var: "got".to_string(),
+            decl_type: "STRING".to_string(),
+            is_const: false,
+            rhs: oxdock_parser::BindRhs::Await {
+                task_var: "t".to_string(),
+            },
+        },
+        "BindAwait",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_BIND_AWAIT,
+    );
+}
+
+#[test]
 fn bound_workspace_serves_static_target() {
     // Bound-Workspace pin: the entry unit lowers the static
     // `WorkspaceTarget` once at bind; the test asserts the lowered

@@ -409,6 +409,18 @@ pub enum BoundStepKind {
         path: Option<BoundArg>,
         overrides: Vec<(String, BoundArg)>,
     },
+    Bind {
+        var: String,
+        decl_type: String,
+        is_const: bool,
+        expr: oxdock_parser::Expr,
+    },
+    BindAwait {
+        var: String,
+        decl_type: String,
+        is_const: bool,
+        task_var: String,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -454,6 +466,8 @@ impl BoundStep {
             | BoundStepKind::AssertNe { .. }
             | BoundStepKind::AssertContains { .. }
             | BoundStepKind::Expand { .. }
+            | BoundStepKind::Bind { .. }
+            | BoundStepKind::BindAwait { .. }
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -654,6 +668,26 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
                         .iter()
                         .map(|(key, value)| (key.clone(), lower_bound_arg(value)))
                         .collect(),
+                },
+                StepKind::Bind {
+                    var,
+                    decl_type,
+                    is_const,
+                    rhs,
+                } => match rhs {
+                    oxdock_parser::BindRhs::Expr(expr) => BoundStepKind::Bind {
+                        var: var.clone(),
+                        decl_type: decl_type.clone(),
+                        is_const: *is_const,
+                        expr: expr.clone(),
+                    },
+                    oxdock_parser::BindRhs::Await { task_var } => BoundStepKind::BindAwait {
+                        var: var.clone(),
+                        decl_type: decl_type.clone(),
+                        is_const: *is_const,
+                        task_var: task_var.clone(),
+                    },
+                    _ => BoundStepKind::Legacy(step.kind.clone()),
                 },
                 _ => BoundStepKind::Legacy(step.kind.clone()),
             };

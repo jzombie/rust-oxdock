@@ -2147,6 +2147,35 @@ fn execute_bound_inner<P: ProcessManager>(
                         handlers::replace(&mut cx, &path, &overrides)?;
                         Ok(Flow::Done)
                     }
+                    BoundStepKind::Bind {
+                        var,
+                        decl_type,
+                        is_const,
+                        expr,
+                    } => {
+                        let site = cx.site;
+                        handlers::assign(&mut cx, var, decl_type.clone(), expr, *is_const, site)?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::BindAwait {
+                        var,
+                        decl_type,
+                        is_const,
+                        task_var,
+                    } => {
+                        let site = cx.site;
+                        handlers::dispatch_await_capture(
+                            &mut cx,
+                            handlers::AwaitBind {
+                                out_var: var,
+                                out_type: decl_type,
+                                task_var,
+                                is_const: *is_const,
+                                site,
+                            },
+                        )?;
+                        Ok(Flow::Done)
+                    }
                     BoundStepKind::Legacy(kind) => {
                         // Single gate table for migrated families: the
                         // binder never emits `Legacy` around these, so
@@ -2261,6 +2290,18 @@ fn execute_bound_inner<P: ProcessManager>(
                             }
                             StepKind::Expand { .. } => {
                                 return Err(step_diag::eval_bound_legacy_expand(bstep));
+                            }
+                            StepKind::Bind {
+                                rhs: oxdock_parser::BindRhs::Expr(_),
+                                ..
+                            } => {
+                                return Err(step_diag::eval_bound_legacy_bind(bstep));
+                            }
+                            StepKind::Bind {
+                                rhs: oxdock_parser::BindRhs::Await { .. },
+                                ..
+                            } => {
+                                return Err(step_diag::eval_bound_legacy_bind_await(bstep));
                             }
                             _ => {}
                         }
