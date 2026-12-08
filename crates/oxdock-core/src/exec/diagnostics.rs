@@ -5358,6 +5358,50 @@ pub fn eval_bound_legacy_run(step: &super::type_binder::BoundStep) -> Diagnostic
     eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_RUN, "Run", step)
 }
 
+pub const KEY_DSL_EVAL_BOUND_LEGACY_WORKDIR: &str = "dsl.eval.bound_legacy_workdir";
+
+/// Bound program holds a raw `Workdir` step: the binder never emits
+/// `Legacy` around `StepKind::Workdir`, so bound dispatch reaching
+/// one is a binder bug. Takes the bound step for its header
+/// coordinates. Fail-closed: the caller never silently runs it
+/// through the raw arm.
+pub fn eval_bound_legacy_workdir(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_WORKDIR, "Workdir", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_MKDIR: &str = "dsl.eval.bound_legacy_mkdir";
+
+/// Bound program holds a raw `Mkdir` step: the binder never emits
+/// `Legacy` around `StepKind::Mkdir`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw
+/// arm.
+pub fn eval_bound_legacy_mkdir(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_MKDIR, "Mkdir", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_EXIT: &str = "dsl.eval.bound_legacy_exit";
+
+/// Bound program holds a raw `Exit` step: the binder never emits
+/// `Legacy` around `StepKind::Exit`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw
+/// arm.
+pub fn eval_bound_legacy_exit(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_EXIT, "Exit", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_SLEEP: &str = "dsl.eval.bound_legacy_sleep";
+
+/// Bound program holds a raw `Sleep` step: the binder never emits
+/// `Legacy` around `StepKind::Sleep`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw
+/// arm.
+pub fn eval_bound_legacy_sleep(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_SLEEP, "Sleep", step)
+}
+
 pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";
 
 /// Bare word in template expansion where only `$` reads a binding.

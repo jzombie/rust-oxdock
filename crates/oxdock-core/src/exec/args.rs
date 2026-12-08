@@ -590,6 +590,18 @@ pub(crate) fn resolve_overrides<P: ProcessManager>(
         .collect()
 }
 
+/// Parse an already-resolved string to an integer, enforcing the
+/// declared `int` type. Single owner for the strip-plus-parse tail
+/// shared by the raw and bound int resolvers, so both agree on digit
+/// separators and diagnostics by construction until the raw resolver
+/// retires with `execute_steps`.
+fn parse_resolved_int(resolved: DiagnosticResult<String>) -> DiagnosticResult<i64> {
+    let resolved = resolved.map_err(|err| args_diag::eval_int_arg_resolve(&err))?;
+    oxdock_parser::command::strip_digit_separators(&resolved)
+        .parse::<i64>()
+        .map_err(|_| args_diag::eval_expected_int(&resolved))
+}
+
 /// Resolve an [`Arg`] to an integer, enforcing the declared `int` type
 /// on the interpolated value. Dynamics (`$var`, templates) validate
 /// here : lower time only sees their unevaluated form.
@@ -597,10 +609,7 @@ pub(crate) fn resolve_arg_as_int<P: ProcessManager>(
     arg: &Arg,
     cx: &mut StepCtx<'_, P>,
 ) -> DiagnosticResult<i64> {
-    let resolved = resolve_arg(arg, cx).map_err(|err| args_diag::eval_int_arg_resolve(&err))?;
-    oxdock_parser::command::strip_digit_separators(&resolved)
-        .parse::<i64>()
-        .map_err(|_| args_diag::eval_expected_int(&resolved))
+    parse_resolved_int(resolve_arg(arg, cx))
 }
 
 /// Resolve an [`Arg`] to a duration, enforcing the declared `duration`
@@ -610,6 +619,29 @@ pub(crate) fn resolve_arg_as_duration<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
 ) -> DiagnosticResult<std::time::Duration> {
     let resolved = resolve_arg(arg, cx)?;
+    oxdock_parser::command::parse_duration(&resolved)
+}
+
+/// Resolve a [`BoundArg`] to an integer: the bound twin of
+/// `resolve_arg_as_int`, sharing the strip-plus-parse tail owner,
+/// byte-identical diagnostics. Scalar-converting leaves (`Exit`) ride
+/// this instead of restating the sequence at the dispatch site.
+pub(crate) fn resolve_bound_arg_as_int<P: ProcessManager>(
+    arg: &super::type_binder::BoundArg,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<i64> {
+    parse_resolved_int(resolve_bound_arg(arg, cx))
+}
+
+/// Resolve a [`BoundArg`] to a duration: the bound twin of
+/// `resolve_arg_as_duration`, same parser owner, byte-identical
+/// diagnostics. Scalar-converting leaves (`Sleep`) ride this instead
+/// of restating the resolve-plus-parse sequence at the dispatch site.
+pub(crate) fn resolve_bound_arg_as_duration<P: ProcessManager>(
+    arg: &super::type_binder::BoundArg,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<std::time::Duration> {
+    let resolved = resolve_bound_arg(arg, cx)?;
     oxdock_parser::command::parse_duration(&resolved)
 }
 

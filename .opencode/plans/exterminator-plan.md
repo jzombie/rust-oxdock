@@ -1547,6 +1547,90 @@ suites, `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
 green (advisories ok, bans ok, licenses ok, sources ok).
 
+Slice B4 landed (uncommitted, Workdir plus Mkdir bound end to end):
+first grouped-leaf slice under the header-lifted shape, two
+single-`Arg` path leaves needing only the existing `resolve_bound_arg`
+(no new arg resolvers). `BoundStepKind` gains `Workdir(BoundArg)` and
+`Mkdir(BoundArg)`; `lower_bound_steps` lowers both; `sync_env_needles`
+lists both under `false` beside Echo/Run; dispatch resolves the embed
+and calls `handlers::workdir` / `handlers::mkdir` byte-identical to the
+raw arms (no `expand_dsl_vars` post-pass on either raw path);
+`Legacy(Workdir)` / `Legacy(Mkdir)` fail closed with the new
+`dsl.eval.bound_legacy_workdir` / `dsl.eval.bound_legacy_mkdir` keys via
+one-line `eval_bound_legacy_kind` delegators. Each arm holds only its
+3-line handler sequence inside the single `dispatch`; the three
+pre-existing pin `find_map` arms widen their `None` unions with the new
+variants (exhaustiveness, no wildcards). Pins:
+`bound_workdir_serves_embedded_template` (whole-embed replacement with
+a single-lit `BoundTemplate`, literal `MKDIR` pre-creates the tampered
+dir, post-assert on `state.cwd`; neuter: empty-path dispatch fails it)
+and `bound_mkdir_serves_embedded_template` (whole-embed replacement,
+trailing raw-`Legacy` `REMOVE --recursive` against the literal tampered
+path is the check: it errors unless the bound `MKDIR` created that
+directory; neuter: wrong-dir dispatch fails it). Mid-slice correction
+disclosed: the first mkdir pin observed via `WRITE` (then via trailing
+`WORKDIR`) and both neuters stayed green because MockFs `resolve_*`
+never checks existence (`write_file` auto-creates, workdir is pure path
+math); the pin was not load-bearing and was redesigned around
+`REMOVE --recursive`, which errors on a missing directory
+(`mock_remove_no_dir`). Fail-closed pins `bound_legacy_workdir` /
+`bound_legacy_mkdir` assert the new keys (single-step scripts: a
+two-step script trips the length-divergence gate before the legacy
+gate; neuters: swapped keys fail the pins); byte-clean restores
+verified (md5 match, `cp` restore, never `git checkout`). Ten bound pins
+green. Gates:
+`cargo test --workspace --tests --no-fail-fast` 3014/0 across 69
+suites, `cargo clippy --workspace --all-targets --all-features
+-- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok).
+
+Review follow-ups (same uncommitted tree, no behavior change): test
+`find_map` probes use `if let` instead of exhaustive `None` unions (no
+more O(N) test edits per grouped slice; production matches stay
+exhaustive without wildcards); the workdir pin tampers
+`template.parts[0]` in place Echo-style (verifying the lowered
+`[Lit, Expr]` shape) with the comment corrected (MockFs workdir is pure
+path math; load-bearingness rides the `state.cwd` post-assert, literal
+`MKDIR` kept for real-filesystem parity); the `BoundStepKind` doc
+comment speaks generically about migrated shapes. Workdir neuter
+re-verified fail-then-byte-clean-restore after the rewrite. B2/B3/B4
+SHAs stamp on explicit user commit request.
+
+Slice B5 landed (uncommitted, Exit plus Sleep bound end to end):
+scalar-converting leaf pair sharing one theme (new bound resolvers
+instead of restated sequences at dispatch). `args.rs` gains
+`resolve_bound_arg_as_int` (same `eval_int_arg_resolve` /
+`eval_expected_int` owners as the raw twin) and
+`resolve_bound_arg_as_duration` (same parser `parse_duration` owner);
+raw twins untouched for raw-loop callers. `BoundStepKind` gains
+`Exit(BoundArg)` and `Sleep { duration: BoundArg }` (mirroring the
+`StepKind` shapes: tuple versus struct); `lower_bound_steps` lowers
+both; `sync_env_needles` lists both under `false`; dispatch resolves
+via the new twins and calls `handlers::exit` / `handlers::sleep`
+byte-identical to raw (error keys and messages unchanged);
+`Legacy(Exit)` / `Legacy(Sleep)` fail closed with the new
+`dsl.eval.bound_legacy_exit` / `dsl.eval.bound_legacy_sleep` keys via
+one-line delegators. New arms needed the `?; Ok(Flow::Done)` tail
+(bound dispatch returns `Flow`; raw single-step maps to `Done` at its
+caller). Pins: `bound_exit_serves_embedded_template` (tampers lit `"4"`
+to `"9"` beside the live `$code` expr, served embed exits 97 while
+re-lowering would exit 47; asserts `KEY_EVAL_EXIT_REQUESTED` plus
+`eval_exit_requested_code == Some(97)`);
+`bound_sleep_serves_embedded_template` (error-direction by design:
+sleep has no success-observable output and timing assertions flake, so
+the tamper renders `"bogusms"` and the pin asserts the parser
+`KEY_DSL_VALIDATION_INVALID_TIMEOUT_DURATION` key a re-lowered `"1ms"`
+would never produce). Neuters: wrong-code dispatch fails the exit code
+assert; valid-duration dispatch makes the sleep run succeed (first
+attempt kept the resolve call and stayed green, proving the error fires
+in the resolver; full bypass fails the pin); swapped keys fail both
+fail-closed pins; byte-clean restores verified (md5, `cp` restore, never
+`git checkout`). Fourteen bound pins green. Gates:
+`cargo test --workspace --tests --no-fail-fast` 3018/0 across 69
+suites, `cargo clippy --workspace --all-targets --all-features
+-- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok).
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

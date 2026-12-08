@@ -282,18 +282,22 @@ pub struct BoundStep {
 /// arguments; every unmigrated kind rides `Legacy` with its verbatim
 /// `StepKind` until its own slice migrates. `Legacy` is temporary
 /// migration scaffolding, not a permanent kind: `Legacy` holding an
-/// already-migrated shape (`Echo`, `Env`, `Run`) is a binder bug and
-/// fails closed at top-level bound dispatch, and the arm is deleted
-/// entirely once the last `StepKind` family migrates (nested compound
-/// bodies stay raw until compound migration). The key stays a
-/// verbatim `String` on `Env` (never a template); the `Run` command
-/// resolves through `resolve_bound_arg` plus the existing
-/// `expand_dsl_vars` post-pass, byte-identical to raw dispatch.
+/// already-migrated shape is a binder bug and fails closed at
+/// top-level bound dispatch, and the arm is deleted entirely once the
+/// last `StepKind` family migrates (nested compound bodies stay raw
+/// until compound migration). The key stays a verbatim `String` on
+/// `Env` (never a template); the `Run` command resolves through
+/// `resolve_bound_arg` plus the existing `expand_dsl_vars` post-pass,
+/// byte-identical to raw dispatch.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundStepKind {
     Echo(BoundArg),
     Env { key: String, value: BoundArg },
     Run(BoundArg),
+    Workdir(BoundArg),
+    Mkdir(BoundArg),
+    Exit(BoundArg),
+    Sleep { duration: BoundArg },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -308,7 +312,12 @@ impl BoundStep {
     /// site.
     pub(crate) fn sync_env_needles(&self) -> bool {
         match &self.kind {
-            BoundStepKind::Echo(_) | BoundStepKind::Run(_) => false,
+            BoundStepKind::Echo(_)
+            | BoundStepKind::Run(_)
+            | BoundStepKind::Workdir(_)
+            | BoundStepKind::Mkdir(_)
+            | BoundStepKind::Exit(_)
+            | BoundStepKind::Sleep { .. } => false,
             BoundStepKind::Env { .. } => true,
             BoundStepKind::Legacy(kind) => matches!(
                 kind,
@@ -338,11 +347,11 @@ pub(crate) fn lower_bound_arg(arg: &Arg) -> BoundArg {
     }
 }
 
-/// Single lowering owner for one top-level step: `Echo`, `Env`,
-/// and `Run` pre-lower their arguments; every other kind clones its
-/// `StepKind` into `Legacy`. The header (site, guard, scope counts)
-/// lifts once per step regardless of kind, so the bound sequence
-/// stays 1:1 with the raw top-level slice by construction.
+/// Single lowering owner for one top-level step: migrated leaves
+/// pre-lower their arguments; every other kind clones its `StepKind`
+/// into `Legacy`. The header (site, guard, scope counts) lifts once
+/// per step regardless of kind, so the bound sequence stays 1:1 with
+/// the raw top-level slice by construction.
 pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep> {
     steps
         .iter()
@@ -354,6 +363,12 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
                     value: lower_bound_arg(value),
                 },
                 StepKind::Run(arg) => BoundStepKind::Run(lower_bound_arg(arg)),
+                StepKind::Workdir(arg) => BoundStepKind::Workdir(lower_bound_arg(arg)),
+                StepKind::Mkdir(arg) => BoundStepKind::Mkdir(lower_bound_arg(arg)),
+                StepKind::Exit(arg) => BoundStepKind::Exit(lower_bound_arg(arg)),
+                StepKind::Sleep { duration } => BoundStepKind::Sleep {
+                    duration: lower_bound_arg(duration),
+                },
                 _ => BoundStepKind::Legacy(step.kind.clone()),
             };
             BoundStep {

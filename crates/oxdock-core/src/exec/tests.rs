@@ -7256,11 +7256,12 @@ fn bound_echo_serves_embedded_template() {
         .expect("entry steps retained");
     let echo = bound
         .iter_mut()
-        .find_map(|step| match &mut step.kind {
-            super::type_binder::BoundStepKind::Echo(arg) => Some(arg),
-            super::type_binder::BoundStepKind::Env { .. }
-            | super::type_binder::BoundStepKind::Run(_)
-            | super::type_binder::BoundStepKind::Legacy(_) => None,
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Echo(arg) = &mut step.kind {
+                Some(arg)
+            } else {
+                None
+            }
         })
         .expect("echo lowers to BoundStep::Echo");
     let super::type_binder::BoundArg::Template(template) = echo else {
@@ -7370,11 +7371,12 @@ fn bound_env_serves_embedded_template() {
         .expect("entry steps retained");
     let env = bound
         .iter_mut()
-        .find_map(|step| match &mut step.kind {
-            super::type_binder::BoundStepKind::Env { key, value } => Some((key, value)),
-            super::type_binder::BoundStepKind::Echo(_)
-            | super::type_binder::BoundStepKind::Run(_)
-            | super::type_binder::BoundStepKind::Legacy(_) => None,
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Env { key, value } = &mut step.kind {
+                Some((key, value))
+            } else {
+                None
+            }
         })
         .expect("env lowers to BoundStep::Env");
     let (key, value) = env;
@@ -7478,11 +7480,12 @@ fn bound_run_serves_embedded_template() {
         .expect("entry steps retained");
     let run = bound
         .iter_mut()
-        .find_map(|step| match &mut step.kind {
-            super::type_binder::BoundStepKind::Run(arg) => Some(arg),
-            super::type_binder::BoundStepKind::Echo(_)
-            | super::type_binder::BoundStepKind::Env { .. }
-            | super::type_binder::BoundStepKind::Legacy(_) => None,
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Run(arg) = &mut step.kind {
+                Some(arg)
+            } else {
+                None
+            }
         })
         .expect("run lowers to BoundStep::Run");
     let super::type_binder::BoundArg::Template(template) = run else {
@@ -7561,6 +7564,466 @@ fn bound_legacy_run_fails_closed() {
         err.key(),
         super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_RUN,
         "top-level Legacy(Run) never silently runs raw: {err:?}"
+    );
+}
+
+#[test]
+fn bound_workdir_serves_embedded_template() {
+    // Bound-Workdir pin: the entry unit lowers `WORKDIR` paths once
+    // at bind; the test tampers the retained embed and executes
+    // through the bound program, proving dispatch serves the embed
+    // rather than re-lowering the step source. MockFs workdir is pure
+    // path math (never errors on missing directories), so
+    // load-bearingness rides the post-assert on `state.cwd`: the
+    // served embed lands inside `servedworld` while a re-lowered
+    // source would land inside `dir-world`. The literal `MKDIR`
+    // pre-creates the served directory for real-filesystem parity.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $who: STRING = "world"
+        MKDIR servedworld
+        WORKDIR "dir-{{ $who }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Tamper the retained embed in place: re-lowering the step source
+    // would render "dir-world", the embed renders "servedworld".
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let workdir = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Workdir(arg) = &mut step.kind {
+                Some(arg)
+            } else {
+                None
+            }
+        })
+        .expect("workdir lowers to BoundStep::Workdir");
+    let super::type_binder::BoundArg::Template(template) = workdir else {
+        panic!("workdir string lowers to a template");
+    };
+    let super::type_binder::BoundTemplatePart::Lit { text } = &mut template.parts[0] else {
+        panic!("first part is the directory literal");
+    };
+    *text = "served".to_string();
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    assert!(
+        state.cwd.as_path().ends_with("servedworld"),
+        "bound dispatch serves the embedded template, got {}",
+        state.cwd.as_path().display()
+    );
+}
+
+#[test]
+fn bound_legacy_workdir_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around
+    // `Workdir`, so a hand-built `Legacy(Workdir)` at top-level
+    // bound dispatch fails with the bound-legacy key instead of
+    // silently running the raw arm. Nested compound bodies stay raw
+    // and never reach this gate.
+    let steps = crate::parse_script(indoc! {r#"
+        WORKDIR tampered
+    "#})
+    .expect("parse ok");
+    let raw = &steps[0];
+    let bound = vec![super::type_binder::BoundStep {
+        site: super::type_binder::DefSite::from_step(raw),
+        guard: raw.guard.clone(),
+        scope_enter: raw.scope_enter,
+        scope_exit: raw.scope_exit,
+        kind: super::type_binder::BoundStepKind::Legacy(raw.kind.clone()),
+    }];
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("legacy workdir must fail closed");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_WORKDIR,
+        "top-level Legacy(Workdir) never silently runs raw: {err:?}"
+    );
+}
+
+#[test]
+fn bound_mkdir_serves_embedded_template() {
+    // Bound-Mkdir pin: the entry unit lowers `MKDIR` paths once at
+    // bind; the test replaces the retained embed and executes through
+    // the bound program, proving dispatch serves the embed rather
+    // than re-lowering the step source. The trailing `REMOVE` stays
+    // a raw `Legacy` re-dispatch against the literal tampered path,
+    // so it succeeds only when the bound `MKDIR` created that
+    // directory: a re-lowered source would create `app-world` and the
+    // remove would fail on the missing directory.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $who: STRING = "world"
+        MKDIR "app-{{ $who }}"
+        REMOVE --recursive "app-tampered"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let mkdir = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Mkdir(arg) = &mut step.kind {
+                Some(arg)
+            } else {
+                None
+            }
+        })
+        .expect("mkdir lowers to BoundStep::Mkdir");
+    *mkdir = super::type_binder::BoundArg::Template(super::type_binder::BoundTemplate {
+        parts: vec![super::type_binder::BoundTemplatePart::Lit {
+            text: "app-tampered".to_string(),
+        }],
+    });
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    // No post-assert: the in-script `REMOVE` is the check. It errors
+    // unless the bound `MKDIR` created `app-tampered`, so reaching
+    // here proves the embed was served.
+}
+
+#[test]
+fn bound_legacy_mkdir_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around `Mkdir`,
+    // so a hand-built `Legacy(Mkdir)` at top-level bound dispatch
+    // fails with the bound-legacy key instead of silently running the
+    // raw arm. Nested compound bodies stay raw and never reach this
+    // gate.
+    let steps = crate::parse_script(indoc! {r#"
+        MKDIR tampered
+    "#})
+    .expect("parse ok");
+    let raw = &steps[0];
+    let bound = vec![super::type_binder::BoundStep {
+        site: super::type_binder::DefSite::from_step(raw),
+        guard: raw.guard.clone(),
+        scope_enter: raw.scope_enter,
+        scope_exit: raw.scope_exit,
+        kind: super::type_binder::BoundStepKind::Legacy(raw.kind.clone()),
+    }];
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("legacy mkdir must fail closed");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_MKDIR,
+        "top-level Legacy(Mkdir) never silently runs raw: {err:?}"
+    );
+}
+
+#[test]
+fn bound_exit_serves_embedded_template() {
+    // Bound-Exit pin: the entry unit lowers `EXIT` codes once at bind;
+    // the test tampers the retained embed and executes through the
+    // bound program, proving dispatch serves the embed (plus the
+    // `resolve_bound_arg_as_int` post-pass) rather than re-lowering
+    // the step source. Re-lowering would render "47" and exit 47; the
+    // served embed renders "97", so the pin asserts the exit-requested
+    // code carried in the diagnostic field.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $code: STRING = "7"
+        EXIT "4{{ $code }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Tamper the retained embed in place: re-lowering the step source
+    // would render "47", the embed renders "97".
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let exit = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Exit(arg) = &mut step.kind {
+                Some(arg)
+            } else {
+                None
+            }
+        })
+        .expect("exit lowers to BoundStep::Exit");
+    let super::type_binder::BoundArg::Template(template) = exit else {
+        panic!("exit string lowers to a template");
+    };
+    let super::type_binder::BoundTemplatePart::Lit { text } = &mut template.parts[0] else {
+        panic!("first part is the code literal");
+    };
+    *text = "9".to_string();
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("bound exit requests termination");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_EVAL_EXIT_REQUESTED,
+        "bound exit carries the exit-requested key: {err:?}"
+    );
+    assert_eq!(
+        super::diagnostics::eval_exit_requested_code(&err),
+        Some(97),
+        "bound dispatch serves the embedded template: {err:?}"
+    );
+}
+
+#[test]
+fn bound_legacy_exit_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around `Exit`,
+    // so a hand-built `Legacy(Exit)` at top-level bound dispatch fails
+    // with the bound-legacy key instead of silently running the raw
+    // arm. Nested compound bodies stay raw and never reach this gate.
+    let steps = crate::parse_script(indoc! {r#"
+        EXIT 3
+    "#})
+    .expect("parse ok");
+    let raw = &steps[0];
+    let bound = vec![super::type_binder::BoundStep {
+        site: super::type_binder::DefSite::from_step(raw),
+        guard: raw.guard.clone(),
+        scope_enter: raw.scope_enter,
+        scope_exit: raw.scope_exit,
+        kind: super::type_binder::BoundStepKind::Legacy(raw.kind.clone()),
+    }];
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("legacy exit must fail closed");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_EXIT,
+        "top-level Legacy(Exit) never silently runs raw: {err:?}"
+    );
+}
+
+#[test]
+fn bound_sleep_serves_embedded_template() {
+    // Bound-Sleep pin: the entry unit lowers `SLEEP` durations once at
+    // bind; the test tampers the retained embed and executes through
+    // the bound program, proving dispatch serves the embed (plus the
+    // `resolve_bound_arg_as_duration` post-pass) rather than
+    // re-lowering the step source. Sleep has no observable success
+    // output and timing assertions flake, so the pin tampers toward an
+    // invalid duration: the served embed errors with the parser's
+    // invalid-duration key while a re-lowered source ("1ms") would
+    // sleep and succeed.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $unit: STRING = "ms"
+        SLEEP "1{{ $unit }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Tamper the retained embed in place: re-lowering the step source
+    // would render "1ms", the embed renders "bogusms".
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let sleep = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Sleep { duration } = &mut step.kind {
+                Some(duration)
+            } else {
+                None
+            }
+        })
+        .expect("sleep lowers to BoundStep::Sleep");
+    let super::type_binder::BoundArg::Template(template) = sleep else {
+        panic!("sleep string lowers to a template");
+    };
+    let super::type_binder::BoundTemplatePart::Lit { text } = &mut template.parts[0] else {
+        panic!("first part is the duration literal");
+    };
+    *text = "bogus".to_string();
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("bogus duration must fail");
+    assert_eq!(
+        err.key(),
+        oxdock_parser::diagnostics::KEY_DSL_VALIDATION_INVALID_TIMEOUT_DURATION,
+        "bound dispatch serves the embedded template: {err:?}"
+    );
+}
+
+#[test]
+fn bound_legacy_sleep_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around `Sleep`,
+    // so a hand-built `Legacy(Sleep)` at top-level bound dispatch fails
+    // with the bound-legacy key instead of silently running the raw
+    // arm. Nested compound bodies stay raw and never reach this gate.
+    let steps = crate::parse_script(indoc! {r#"
+        SLEEP 1ms
+    "#})
+    .expect("parse ok");
+    let raw = &steps[0];
+    let bound = vec![super::type_binder::BoundStep {
+        site: super::type_binder::DefSite::from_step(raw),
+        guard: raw.guard.clone(),
+        scope_enter: raw.scope_enter,
+        scope_exit: raw.scope_exit,
+        kind: super::type_binder::BoundStepKind::Legacy(raw.kind.clone()),
+    }];
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("legacy sleep must fail closed");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_SLEEP,
+        "top-level Legacy(Sleep) never silently runs raw: {err:?}"
     );
 }
 

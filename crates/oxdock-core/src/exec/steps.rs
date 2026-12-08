@@ -1849,6 +1849,27 @@ fn execute_bound_inner<P: ProcessManager>(
                         handlers::run(&mut cx, &cmd)?;
                         Ok(Flow::Done)
                     }
+                    BoundStepKind::Workdir(arg) => {
+                        let path = super::args::resolve_bound_arg(arg, &mut cx)?;
+                        handlers::workdir(&mut cx, &path)?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::Mkdir(arg) => {
+                        let path = super::args::resolve_bound_arg(arg, &mut cx)?;
+                        handlers::mkdir(&mut cx, &path)?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::Exit(arg) => {
+                        let code = super::args::resolve_bound_arg_as_int(arg, &mut cx)?;
+                        handlers::exit(&mut cx, code)?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::Sleep { duration } => {
+                        let duration =
+                            super::args::resolve_bound_arg_as_duration(duration, &mut cx)?;
+                        handlers::sleep(&mut cx, &duration)?;
+                        Ok(Flow::Done)
+                    }
                     BoundStepKind::Legacy(kind) => {
                         if matches!(kind, StepKind::Echo(_)) {
                             return Err(step_diag::eval_bound_legacy_echo(bstep));
@@ -1858,6 +1879,18 @@ fn execute_bound_inner<P: ProcessManager>(
                         }
                         if matches!(kind, StepKind::Run(_)) {
                             return Err(step_diag::eval_bound_legacy_run(bstep));
+                        }
+                        if matches!(kind, StepKind::Workdir(_)) {
+                            return Err(step_diag::eval_bound_legacy_workdir(bstep));
+                        }
+                        if matches!(kind, StepKind::Mkdir(_)) {
+                            return Err(step_diag::eval_bound_legacy_mkdir(bstep));
+                        }
+                        if matches!(kind, StepKind::Exit(_)) {
+                            return Err(step_diag::eval_bound_legacy_exit(bstep));
+                        }
+                        if matches!(kind, StepKind::Sleep { .. }) {
+                            return Err(step_diag::eval_bound_legacy_sleep(bstep));
                         }
                         let StepCtx {
                             state,
