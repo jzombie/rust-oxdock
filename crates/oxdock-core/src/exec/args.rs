@@ -508,7 +508,8 @@ pub(crate) fn resolve_arg_at<P: ProcessManager>(
 }
 
 /// Resolve a pre-lowered [`super::type_binder::BoundArg`]: the bound
-/// execution path for one `Echo` payload. `Template` and `Text`
+/// execution path for one pre-lowered argument (every `BoundStep`
+/// leaf carrying an `Arg` rides here: `Echo`, `Env`, ...). `Template` and `Text`
 /// fragments expand through the embedded `BoundTemplate` directly
 /// (no retention lookup, no re-lowering fallback: the embed is the
 /// single source); `Expr` fragments evaluate through the existing

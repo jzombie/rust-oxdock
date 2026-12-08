@@ -264,28 +264,58 @@ pub enum BoundArgPart {
     Expr(oxdock_parser::Expr),
 }
 
-/// One pre-lowered `Echo` leaf: the dispatch site, guard, scope
-/// counts, and bound argument. Every field is read by the bound
+/// One bound top-level step: the common header (dispatch site,
+/// guard, scope counts) plus the per-kind payload. The header lives
+/// once on the struct, never repeated per variant, so a new migrated
+/// leaf adds only its payload arm. Every field is read by the bound
 /// driver or dispatch; nothing speculative rides along.
 #[derive(Debug, Clone, PartialEq)]
-pub struct BoundEcho {
+pub struct BoundStep {
     pub site: DefSite,
     pub guard: Option<GuardExpr>,
     pub scope_enter: usize,
     pub scope_exit: usize,
-    pub arg: BoundArg,
+    pub kind: BoundStepKind,
 }
 
-/// One bound top-level step: the migrated `Echo` family carries its
-/// pre-lowered payload; every unmigrated kind rides `Legacy` with
-/// its verbatim `Step` until its own slice migrates. `Legacy`
-/// holding `StepKind::Echo` is a binder bug and fails closed at
-/// top-level bound dispatch (nested compound bodies stay raw until
-/// compound `BoundStep` migration).
+/// Payload of one bound step: migrated families carry pre-lowered
+/// arguments; every unmigrated kind rides `Legacy` with its verbatim
+/// `StepKind` until its own slice migrates. `Legacy` is temporary
+/// migration scaffolding, not a permanent kind: `Legacy` holding an
+/// already-migrated shape (`Echo`, `Env`, `Run`) is a binder bug and
+/// fails closed at top-level bound dispatch, and the arm is deleted
+/// entirely once the last `StepKind` family migrates (nested compound
+/// bodies stay raw until compound migration). The key stays a
+/// verbatim `String` on `Env` (never a template); the `Run` command
+/// resolves through `resolve_bound_arg` plus the existing
+/// `expand_dsl_vars` post-pass, byte-identical to raw dispatch.
 #[derive(Debug, Clone, PartialEq)]
-pub enum BoundStep {
-    Echo(BoundEcho),
-    Legacy(oxdock_parser::Step),
+pub enum BoundStepKind {
+    Echo(BoundArg),
+    Env { key: String, value: BoundArg },
+    Run(BoundArg),
+    Legacy(oxdock_parser::StepKind),
+}
+
+impl BoundStep {
+    /// Single needle-sync owner for the bound loop: migrated `Env`
+    /// keeps the raw needle rule, every other migrated leaf skips
+    /// it, and `Legacy` reuses the raw rule for the still-unmigrated
+    /// env-mutating shapes (both inherit shapes; `Env` itself is
+    /// migrated and its `Legacy` form fails closed in dispatch
+    /// before needle sync is reachable). A new migrated leaf adds
+    /// one arm here, never a restated `matches!` at the dispatch
+    /// site.
+    pub(crate) fn sync_env_needles(&self) -> bool {
+        match &self.kind {
+            BoundStepKind::Echo(_) | BoundStepKind::Run(_) => false,
+            BoundStepKind::Env { .. } => true,
+            BoundStepKind::Legacy(kind) => matches!(
+                kind,
+                StepKind::InheritEnv { .. } | StepKind::IsolatedInheritEnv { .. }
+            ),
+        }
+    }
 }
 
 /// Single lowering owner for one command argument: `String`
@@ -308,23 +338,31 @@ pub(crate) fn lower_bound_arg(arg: &Arg) -> BoundArg {
     }
 }
 
-/// Single lowering owner for one top-level step: `Echo` pre-lowers
-/// its argument with site, guard, and scope counts carried over
-/// verbatim; every other kind clones into `Legacy`. One entry per
-/// input step, same order, so the bound sequence stays 1:1 with the
-/// raw top-level slice by construction.
+/// Single lowering owner for one top-level step: `Echo`, `Env`,
+/// and `Run` pre-lower their arguments; every other kind clones its
+/// `StepKind` into `Legacy`. The header (site, guard, scope counts)
+/// lifts once per step regardless of kind, so the bound sequence
+/// stays 1:1 with the raw top-level slice by construction.
 pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep> {
     steps
         .iter()
-        .map(|step| match &step.kind {
-            StepKind::Echo(arg) => BoundStep::Echo(BoundEcho {
+        .map(|step| {
+            let kind = match &step.kind {
+                StepKind::Echo(arg) => BoundStepKind::Echo(lower_bound_arg(arg)),
+                StepKind::Env { key, value } => BoundStepKind::Env {
+                    key: key.clone(),
+                    value: lower_bound_arg(value),
+                },
+                StepKind::Run(arg) => BoundStepKind::Run(lower_bound_arg(arg)),
+                _ => BoundStepKind::Legacy(step.kind.clone()),
+            };
+            BoundStep {
                 site: DefSite::from_step(step),
                 guard: step.guard.clone(),
                 scope_enter: step.scope_enter,
                 scope_exit: step.scope_exit,
-                arg: lower_bound_arg(arg),
-            }),
-            _ => BoundStep::Legacy(step.clone()),
+                kind,
+            }
         })
         .collect()
 }

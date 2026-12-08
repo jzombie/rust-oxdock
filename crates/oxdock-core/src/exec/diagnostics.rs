@@ -5303,24 +5303,59 @@ pub fn eval_template_unbound_site(scope: &super::type_binder::ScopeViewId) -> Di
 
 pub const KEY_DSL_EVAL_BOUND_LEGACY_ECHO: &str = "dsl.eval.bound_legacy_echo";
 
-/// Bound program holds a raw `Echo` step: the binder never emits
-/// `Legacy` around `StepKind::Echo`, so bound dispatch reaching one
-/// is a binder bug. Takes the raw step for its coordinates.
-/// Fail-closed: the caller never silently runs it through the raw
-/// arm.
-pub fn eval_bound_legacy_echo(step: &oxdock_parser::Step) -> Diagnostic {
+/// Single owner for the temporary bound-legacy fail-closed
+/// diagnostics: one message shape parameterized by key and kind
+/// name. Every `eval_bound_legacy_*` constructor delegates here, so
+/// grouped leaf slices add one-line delegators instead of
+/// copy-pasted builders. Deleted with `BoundStepKind::Legacy`.
+fn eval_bound_legacy_kind(
+    key: &'static str,
+    kind: &str,
+    step: &super::type_binder::BoundStep,
+) -> Diagnostic {
     let message = format!(
-        "bound program holds a raw Echo step at {}:{}; the binder never emits Legacy(Echo)",
-        step.line, step.col
+        "bound program holds a raw {kind} step at {}:{}; the binder never emits Legacy({kind})",
+        step.site.line, step.site.col
     );
     Diagnostic::new(
-        KEY_DSL_EVAL_BOUND_LEGACY_ECHO,
+        key,
         message,
         Diagnostic::make_fields(&[
-            (FIELD_LINE, &step.line.to_string()),
-            (FIELD_COL, &step.col.to_string()),
+            (FIELD_LINE, &step.site.line.to_string()),
+            (FIELD_COL, &step.site.col.to_string()),
         ]),
     )
+}
+
+/// Bound program holds a raw `Echo` step: the binder never emits
+/// `Legacy` around `StepKind::Echo`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw
+/// arm.
+pub fn eval_bound_legacy_echo(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_ECHO, "Echo", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_ENV: &str = "dsl.eval.bound_legacy_env";
+
+/// Bound program holds a raw `Env` step: the binder never emits
+/// `Legacy` around `StepKind::Env`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw
+/// arm.
+pub fn eval_bound_legacy_env(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_ENV, "Env", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_RUN: &str = "dsl.eval.bound_legacy_run";
+
+/// Bound program holds a raw `Run` step: the binder never emits
+/// `Legacy` around `StepKind::Run`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw
+/// arm.
+pub fn eval_bound_legacy_run(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_RUN, "Run", step)
 }
 
 pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";

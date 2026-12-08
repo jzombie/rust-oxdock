@@ -1767,16 +1767,18 @@ pub(super) fn execute_bound_program<P: ProcessManager>(
 
 /// Bound pipeline body: pre-registers needles from the raw slice,
 /// drives each bound step through the shared driver, then rides the
-/// shared reap tail. `Echo` resolves its embedded payload (the embed
-/// is the single source: no retention lookup, no re-lower);
-/// `Legacy` reuses single-step dispatch on its embedded clone, and a
-/// `Legacy` holding `Echo` fails closed instead of silently running
-/// the raw arm. Length divergence between the bound sequence and the
-/// raw slice fails closed before the first dispatch.
+/// shared reap tail. One `drive_step` call per iteration over one
+/// header-built `StepView` and one `StepCtx`: migrated leaves
+/// resolve their embedded payloads (the embed is the single
+/// source: no retention lookup, no re-lower); `Legacy` reuses
+/// single-step dispatch on its embedded kind, and a `Legacy` holding a migrated kind fails closed instead
+/// of silently running the raw arm. Length divergence between the
+/// bound sequence and the raw slice fails closed before the first
+/// dispatch. New leaves add handler lines inside `dispatch` only.
 fn execute_bound_inner<P: ProcessManager>(
     args: BoundInnerArgs<'_, '_, P>,
 ) -> DiagnosticResult<Flow> {
-    use super::type_binder::BoundStep;
+    use super::type_binder::BoundStepKind;
     let BoundInnerArgs {
         state,
         process,
@@ -1798,80 +1800,97 @@ fn execute_bound_inner<P: ProcessManager>(
     pre_register_assertions(state, steps, generation)?;
 
     for (idx, bstep) in bound.iter().enumerate() {
-        let flow = match bstep {
-            BoundStep::Echo(echo) => drive_step(DriveStep {
-                state,
-                process,
-                view: StepView {
-                    site: echo.site,
-                    guard: echo.guard.as_ref(),
-                    scope_enter: echo.scope_enter,
-                    scope_exit: echo.scope_exit,
-                    idx,
-                    generation,
-                    sync_env_needles: false,
-                    steps,
-                },
-                dispatch: |state: &mut ExecState<P>, process: &mut P| {
-                    let mut cx = StepCtx {
-                        state,
-                        process,
-                        stdin: stdin.clone(),
-                        expose_stdin,
-                        out: out.clone(),
-                        err: err.clone(),
-                        out_pipe: out_pipe.clone(),
-                        stdin_pipe: stdin_pipe.clone(),
-                        tty: None,
-                        site: echo.site,
-                    };
-                    let msg = super::args::resolve_bound_arg(&echo.arg, &mut cx)?;
-                    handlers::echo(&mut cx, &msg)?;
-                    Ok(Flow::Done)
-                },
-                wrap_err: |err| step_error(steps, &steps[idx], idx, err),
-            })?,
-            BoundStep::Legacy(step) => drive_step(DriveStep {
-                state,
-                process,
-                view: StepView {
-                    site: super::type_binder::DefSite::from_step(step),
-                    guard: step.guard.as_ref(),
-                    scope_enter: step.scope_enter,
-                    scope_exit: step.scope_exit,
-                    idx,
-                    generation,
-                    sync_env_needles: matches!(
-                        &step.kind,
-                        StepKind::Env { .. }
-                            | StepKind::InheritEnv { .. }
-                            | StepKind::IsolatedInheritEnv { .. }
-                    ),
-                    steps,
-                },
-                dispatch: |state: &mut ExecState<P>, process: &mut P| {
-                    if matches!(&step.kind, StepKind::Echo(_)) {
-                        return Err(step_diag::eval_bound_legacy_echo(step));
-                    }
-                    execute_single_step_with_generation(SingleStepArgs {
-                        state,
-                        process,
-                        cmd: &step.kind,
-                        generation,
-                        idx,
-                        stdin: stdin.clone(),
-                        expose_stdin,
-                        out: out.clone(),
-                        err: err.clone(),
-                        out_pipe: out_pipe.clone(),
-                        stdin_pipe: stdin_pipe.clone(),
-                        tty: None,
-                        site: super::type_binder::DefSite::from_step(step),
-                    })
-                },
-                wrap_err: |err| step_error(steps, &steps[idx], idx, err),
-            })?,
+        // One view plus one driver call per iteration: the header
+        // feeds the view, a single `StepCtx` feeds every leaf arm,
+        // and the kind match holds only handler sequences. New
+        // leaves add 3-5 lines inside `dispatch`, never another
+        // `drive_step`, `wrap_err`, view, or context assembly.
+        let view = StepView {
+            site: bstep.site,
+            guard: bstep.guard.as_ref(),
+            scope_enter: bstep.scope_enter,
+            scope_exit: bstep.scope_exit,
+            idx,
+            generation,
+            sync_env_needles: bstep.sync_env_needles(),
+            steps,
         };
+        let flow = drive_step(DriveStep {
+            state,
+            process,
+            view,
+            dispatch: |state: &mut ExecState<P>, process: &mut P| {
+                let mut cx = StepCtx {
+                    state,
+                    process,
+                    stdin: stdin.clone(),
+                    expose_stdin,
+                    out: out.clone(),
+                    err: err.clone(),
+                    out_pipe: out_pipe.clone(),
+                    stdin_pipe: stdin_pipe.clone(),
+                    tty: None,
+                    site: bstep.site,
+                };
+                match &bstep.kind {
+                    BoundStepKind::Echo(arg) => {
+                        let msg = super::args::resolve_bound_arg(arg, &mut cx)?;
+                        handlers::echo(&mut cx, &msg)?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::Env { key, value } => {
+                        let resolved = super::args::resolve_bound_arg(value, &mut cx)?;
+                        handlers::env(&mut cx, key, &resolved)?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::Run(arg) => {
+                        let cmd = super::args::resolve_bound_arg(arg, &mut cx)?;
+                        let cmd = super::args::expand_dsl_vars(&cmd, cx.state)?;
+                        handlers::run(&mut cx, &cmd)?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::Legacy(kind) => {
+                        if matches!(kind, StepKind::Echo(_)) {
+                            return Err(step_diag::eval_bound_legacy_echo(bstep));
+                        }
+                        if matches!(kind, StepKind::Env { .. }) {
+                            return Err(step_diag::eval_bound_legacy_env(bstep));
+                        }
+                        if matches!(kind, StepKind::Run(_)) {
+                            return Err(step_diag::eval_bound_legacy_run(bstep));
+                        }
+                        let StepCtx {
+                            state,
+                            process,
+                            stdin,
+                            expose_stdin,
+                            out,
+                            err,
+                            out_pipe,
+                            stdin_pipe,
+                            tty,
+                            site,
+                        } = cx;
+                        execute_single_step_with_generation(SingleStepArgs {
+                            state,
+                            process,
+                            cmd: kind,
+                            generation,
+                            idx,
+                            stdin,
+                            expose_stdin,
+                            out,
+                            err,
+                            out_pipe,
+                            stdin_pipe,
+                            tty,
+                            site,
+                        })
+                    }
+                }
+            },
+            wrap_err: |err| step_error(steps, &steps[idx], idx, err),
+        })?;
         match flow {
             Flow::Done => {}
             Flow::Break { .. } | Flow::Continue { .. } | Flow::Return { .. } => {

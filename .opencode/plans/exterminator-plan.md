@@ -1404,7 +1404,7 @@ suites, `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
 green (advisories ok, bans ok, licenses ok, sources ok).
 
-Slice B1-b landed (uncommitted, Echo bound end to end): new
+Slice B1-b landed (committed as bdcae61e, Echo bound end to end): new
 `type_binder::BoundStep::{Echo(BoundEcho), Legacy(Step)}`,
 `BoundEcho{ site, guard, scope_enter, scope_exit, arg }`,
 `BoundArg::{Template(BoundTemplate), Parts(Vec<BoundArgPart>),
@@ -1452,6 +1452,97 @@ empty-message dispatch fails it) and
 asserts the new key; neuter: routing to raw dispatch fails the
 pin); byte-clean restores verified. Gates:
 `cargo test --workspace --tests --no-fail-fast` 3006/0 across 69
+suites, `cargo clippy --workspace --all-targets --all-features
+-- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok).
+
+Slice B2 landed (uncommitted, Env bound end to end): new
+`type_binder::BoundEnv{ site, guard, scope_enter, scope_exit, key,
+value: BoundArg }` reusing the `BoundArg` carrier with zero new
+speculative fields, plus `BoundStep::Env(BoundEnv)` beside `Echo`.
+`lower_bound_steps` lowers `StepKind::Env` (key verbatim, value via
+`lower_bound_arg`); every other unmigrated kind still clones into
+`Legacy`. `steps.rs` gains the `BoundStep::Env` arm through the
+shared `drive_step` over the same 1:1 slice (`sync_env_needles:
+true`, matching the raw Env/InheritEnv/IsolatedInheritEnv rule, so
+needle sync plus keeper expiry both ride the shared slice;
+dispatch resolves the embedded value via `resolve_bound_arg` and
+calls `handlers::env` directly, byte-identical keys). `Legacy(Env)`
+fails closed with the new `dsl.eval.bound_legacy_env` key inside
+dispatch beside the existing `Legacy(Echo)` gate, so positions wrap.
+Raw `Env` arm retained for raw-loop callers; nested bodies, MCP
+synthetics, and imports keep the raw path. Pins:
+`bound_env_serves_embedded_template` (tampered retained literal
+serves end to end through `execute_bound_program` with the key
+carried verbatim; neuter: empty-value dispatch fails it) and
+`bound_legacy_env_fails_closed` (hand-built `Legacy(Env)` asserts
+the new key; neuter: deleting the gate fails the pin); byte-clean
+restores verified (md5 match). Gates:
+`cargo test --workspace --tests --no-fail-fast` 3008/0 across 69
+suites, `cargo clippy --workspace --all-targets --all-features
+-- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok).
+Reshaped by B3 before any commit: the per-variant `BoundEnv`
+struct and `BoundStep::Env(BoundEnv)` type above are deleted
+in-tree by the B3 header lift (`BoundStepKind::Env { key, value }`
+payload under the lifted header). The behavior, pins, and neuters
+above survive verbatim under the new shape; B3 below documents
+the final tree. B2 and B3 share one uncommitted tree (B2 was never
+stamped because no commit was requested).
+
+Legacy burn-down (locked direction): `BoundStepKind::Legacy` is
+temporary migration scaffolding, not a permanent kind. It exists so
+`finish_run` runs through `execute_bound_program` today while leaf
+families migrate one slice at a time, instead of one big-bang PR
+rewriting every `StepKind` family at once. The rule is deletion,
+not parity: once the last `StepKind` family migrates, the `Legacy`
+arm, every `eval_bound_legacy_*` guard plus its key, and the
+`Legacy(StepKind)` wrap are deleted completely, leaving zero raw
+fallback inside the bound program and zero duplicate dispatch
+paths. No new permanent feature may ride `Legacy`; every leaf slice
+moves one family out of it with its pins and neuters. Remaining
+leaf families migrate in small grouped slices (most are 5-15 lines
+each under the header-lifted shape); compound bodies (`IF`/`FOR`/
+`Block`/`FUNC`/imports) migrate last.
+
+Slice B3 landed (uncommitted, header lift plus Run bound end to
+end): `BoundStep` is now the lifted-header struct
+(`site`/`guard`/`scope_enter`/`scope_exit` plain fields, populated
+once in `lower_bound_steps`) plus the `BoundStepKind` payload enum
+(`Echo(BoundArg)`, `Env { key, value }`, `Run(BoundArg)`,
+`Legacy(StepKind)`). The per-variant `BoundEcho`/`BoundEnv`/`BoundRun`
+structs and the four `site()`/`guard()`/`scope_*()` accessors are
+deleted: no header repetition on any future slice. `Legacy` wraps
+`StepKind`, not a whole cloned `Step` (the header already carries
+the coordinates). `sync_env_needles()` stays as the single
+needle-rule owner on `BoundStep`; the bound loop makes one
+`drive_step` call per iteration over one header-built `StepView`
+and one `StepCtx`, with the kind match holding only handler
+sequences inside `dispatch` (plus a `StepCtx` destructure for the
+`Legacy` raw re-dispatch), so new leaves add 3-5 lines and never
+another `drive_step`, `wrap_err`, view, or context assembly.
+Amend (review): the as-landed four `drive_step` plus three
+`StepCtx` copies are collapsed to one of each; the three 20-line
+`eval_bound_legacy_*` bodies are collapsed onto the single
+`eval_bound_legacy_kind(key, kind, step)` owner with one-line
+delegators (messages byte-identical); the dead `StepKind::Env`
+match is dropped from the `Legacy` needle arm (it fails closed in
+dispatch before sync is reachable). The three
+`eval_bound_legacy_*` constructors take
+`&BoundStep` for the header site instead of `&Step`. `Run`
+dispatch rides `resolve_bound_arg` plus the existing
+`expand_dsl_vars` post-pass, byte-identical to raw dispatch
+(`sync_env_needles: false`); `Legacy(Run)` fails closed with the
+new `dsl.eval.bound_legacy_run` key. `args::resolve_bound_arg`
+doc drops the Echo-only wording (every `Arg`-carrying leaf rides
+it). Pins: `bound_run_serves_embedded_template` (tampered retained
+literal records end to end through the mock manager; neuter:
+empty-command dispatch fails it) and `bound_legacy_run_fails_closed`
+(hand-built `Legacy(Run)` asserts the new key; neuter: deleting the
+gate fails the pin); byte-clean restores verified. All six bound
+pins (Echo/Env/Run plus three fail-closed gates) re-verified green
+under the reshaped tree. Gates:
+`cargo test --workspace --tests --no-fail-fast` 3010/0 across 69
 suites, `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
 green (advisories ok, bans ok, licenses ok, sources ok).

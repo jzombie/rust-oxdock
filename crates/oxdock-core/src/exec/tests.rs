@@ -7256,12 +7256,14 @@ fn bound_echo_serves_embedded_template() {
         .expect("entry steps retained");
     let echo = bound
         .iter_mut()
-        .find_map(|step| match step {
-            super::type_binder::BoundStep::Echo(echo) => Some(echo),
-            super::type_binder::BoundStep::Legacy(_) => None,
+        .find_map(|step| match &mut step.kind {
+            super::type_binder::BoundStepKind::Echo(arg) => Some(arg),
+            super::type_binder::BoundStepKind::Env { .. }
+            | super::type_binder::BoundStepKind::Run(_)
+            | super::type_binder::BoundStepKind::Legacy(_) => None,
         })
         .expect("echo lowers to BoundStep::Echo");
-    let super::type_binder::BoundArg::Template(template) = &mut echo.arg else {
+    let super::type_binder::BoundArg::Template(template) = echo else {
         panic!("echo string lowers to a template");
     };
     let super::type_binder::BoundTemplatePart::Lit { text } = &mut template.parts[0] else {
@@ -7308,7 +7310,14 @@ fn bound_legacy_echo_fails_closed() {
         ECHO "hi"
     "#})
     .expect("parse ok");
-    let bound = vec![super::type_binder::BoundStep::Legacy(steps[0].clone())];
+    let raw = &steps[0];
+    let bound = vec![super::type_binder::BoundStep {
+        site: super::type_binder::DefSite::from_step(raw),
+        guard: raw.guard.clone(),
+        scope_enter: raw.scope_enter,
+        scope_exit: raw.scope_exit,
+        kind: super::type_binder::BoundStepKind::Legacy(raw.kind.clone()),
+    }];
     let fs = MockFs::new();
     let mut state = create_exec_state(fs.clone());
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
@@ -7331,6 +7340,227 @@ fn bound_legacy_echo_fails_closed() {
         err.key(),
         super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_ECHO,
         "top-level Legacy(Echo) never silently runs raw: {err:?}"
+    );
+}
+
+#[test]
+fn bound_env_serves_embedded_template() {
+    // Bound-Env pin: the entry unit lowers `ENV` values once at bind;
+    // the test tampers the retained embed and executes through the
+    // bound program, proving dispatch serves the embed rather than
+    // re-lowering the step source. The assertion stays in script, so
+    // the pin executes the changed dispatch path end to end.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $who: STRING = "world"
+        ENV GREETING="hi {{ $who }}"
+        ASSERT_EQ env:GREETING "tampered world"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Tamper the retained embed: re-lowering the step source would
+    // render "hi world" and fail the assertion, the embed serves
+    // "tampered world" and the run stays green.
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let env = bound
+        .iter_mut()
+        .find_map(|step| match &mut step.kind {
+            super::type_binder::BoundStepKind::Env { key, value } => Some((key, value)),
+            super::type_binder::BoundStepKind::Echo(_)
+            | super::type_binder::BoundStepKind::Run(_)
+            | super::type_binder::BoundStepKind::Legacy(_) => None,
+        })
+        .expect("env lowers to BoundStep::Env");
+    let (key, value) = env;
+    assert_eq!(key, "GREETING", "env key carries over verbatim");
+    let super::type_binder::BoundArg::Template(template) = value else {
+        panic!("env string lowers to a template");
+    };
+    let super::type_binder::BoundTemplatePart::Lit { text } = &mut template.parts[0] else {
+        panic!("first part is the greeting literal");
+    };
+    *text = "tampered ".to_string();
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run serves the embedded template");
+}
+
+#[test]
+fn bound_legacy_env_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around `Env`,
+    // so a hand-built `Legacy(Env)` at top-level bound dispatch fails
+    // with the bound-legacy key instead of silently running the raw
+    // arm. Nested compound bodies stay raw and never reach this gate.
+    let steps = crate::parse_script(indoc! {r#"
+        ENV GREETING="hi"
+    "#})
+    .expect("parse ok");
+    let raw = &steps[0];
+    let bound = vec![super::type_binder::BoundStep {
+        site: super::type_binder::DefSite::from_step(raw),
+        guard: raw.guard.clone(),
+        scope_enter: raw.scope_enter,
+        scope_exit: raw.scope_exit,
+        kind: super::type_binder::BoundStepKind::Legacy(raw.kind.clone()),
+    }];
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("legacy env must fail closed");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_ENV,
+        "top-level Legacy(Env) never silently runs raw: {err:?}"
+    );
+}
+
+#[test]
+fn bound_run_serves_embedded_template() {
+    // Bound-Run pin: the entry unit lowers `RUN` commands once at
+    // bind; the test tampers the retained embed and executes through
+    // the bound program, proving dispatch serves the embed (plus the
+    // `expand_dsl_vars` post-pass) rather than re-lowering the step
+    // source. The mock manager records the command, so the pin reads
+    // the recorded script with no stdout plumbing.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $who: STRING = "world"
+        RUN "echo hi {{ $who }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Tamper the retained embed: re-lowering the step source would
+    // record "echo hi world", the embed records "tampered world".
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let run = bound
+        .iter_mut()
+        .find_map(|step| match &mut step.kind {
+            super::type_binder::BoundStepKind::Run(arg) => Some(arg),
+            super::type_binder::BoundStepKind::Echo(_)
+            | super::type_binder::BoundStepKind::Env { .. }
+            | super::type_binder::BoundStepKind::Legacy(_) => None,
+        })
+        .expect("run lowers to BoundStep::Run");
+    let super::type_binder::BoundArg::Template(template) = run else {
+        panic!("run string lowers to a template");
+    };
+    let super::type_binder::BoundTemplatePart::Lit { text } = &mut template.parts[0] else {
+        panic!("first part is the command literal");
+    };
+    *text = "echo tampered ".to_string();
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let runs = proc.recorded_runs();
+    assert_eq!(runs.len(), 1, "one command reaches the manager");
+    assert_eq!(
+        runs[0].script, "echo tampered world",
+        "bound dispatch serves the embedded template"
+    );
+}
+
+#[test]
+fn bound_legacy_run_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around `Run`,
+    // so a hand-built `Legacy(Run)` at top-level bound dispatch fails
+    // with the bound-legacy key instead of silently running the raw
+    // arm. Nested compound bodies stay raw and never reach this gate.
+    let steps = crate::parse_script(indoc! {r#"
+        RUN "echo hi"
+    "#})
+    .expect("parse ok");
+    let raw = &steps[0];
+    let bound = vec![super::type_binder::BoundStep {
+        site: super::type_binder::DefSite::from_step(raw),
+        guard: raw.guard.clone(),
+        scope_enter: raw.scope_enter,
+        scope_exit: raw.scope_exit,
+        kind: super::type_binder::BoundStepKind::Legacy(raw.kind.clone()),
+    }];
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("legacy run must fail closed");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_RUN,
+        "top-level Legacy(Run) never silently runs raw: {err:?}"
     );
 }
 
