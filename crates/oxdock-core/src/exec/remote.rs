@@ -261,10 +261,12 @@ fn collect_transfer_decls(body: &[Step]) -> Vec<TransferDecl> {
         }
     }
     fn visit_step(step: &Step, guarded: bool, dead: bool, out: &mut Vec<TransferDecl>) {
+        // Any present guard already marks the subtree conditional, so a
+        // separate static-false disjunct would be subsumed by `is_some`.
         visit(
             &step.kind,
             super::type_binder::DefSite::from_step(step),
-            guarded || step.guard.is_some() || statically_false_guard(step.guard.as_ref()),
+            guarded || step.guard.is_some(),
             dead,
             out,
         );
@@ -273,27 +275,6 @@ fn collect_transfer_decls(body: &[Step]) -> Vec<TransferDecl> {
         visit_step(step, false, false, &mut out);
     }
     out
-}
-
-/// True for guards that can never pass regardless of environment:
-/// `[bool:false]` (alone or conjunctively). Disjunctive and negated
-/// forms stay conservative (collected, best-effort at resolve time).
-fn statically_false_guard(guard: Option<&oxdock_parser::GuardExpr>) -> bool {
-    use oxdock_parser::{Guard, GuardExpr};
-    fn is_false(expr: &GuardExpr) -> bool {
-        match expr {
-            GuardExpr::Predicate(Guard::Attr {
-                ns: oxdock_parser::Ns::Bool,
-                val: Some(value),
-                ..
-            }) => !value.parse::<bool>().unwrap_or(true),
-            GuardExpr::Predicate(_) => false,
-            GuardExpr::All(children) => children.iter().any(is_false),
-            GuardExpr::Or(_) => false,
-            GuardExpr::Not(_) => false,
-        }
-    }
-    guard.is_some_and(is_false)
 }
 
 /// What the host hands a [`RemoteRunner`]: rendered script text, declared

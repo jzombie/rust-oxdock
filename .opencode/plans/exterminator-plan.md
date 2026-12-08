@@ -1055,7 +1055,7 @@ union narrowing and missing-return detection across untaken arms.
     --all-targets --all-features -- -D warnings` clean,
     `cargo fmt --check` clean, `cargo deny check` green
     (advisories ok, bans ok, licenses ok, sources ok).
-    Slice PR4-10 landed (uncommitted): single streaming traversal
+    Slice PR4-10 landed (committed as b1329f60): single streaming traversal
     owner. New `oxdock_process::TraverseTemplateInput`
     `{ root, base, keys }` bundle plus `traverse_template_path`
     in `expand.rs` (exported via `lib.rs`): the parser
@@ -1083,6 +1083,28 @@ union narrowing and missing-return detection across untaken arms.
     --workspace --all-targets --all-features -- -D warnings` clean,
     `cargo fmt --check` clean, `cargo deny check` green
     (advisories ok, bans ok, licenses ok, sources ok).
+    Slice PR4-11 landed (uncommitted): guard-twin deletion in
+    `remote.rs`. The `statically_false_guard` disjunct in `visit_step`
+    was subsumed by `step.guard.is_some()` (a `Some` guard already
+    marks the subtree conditional; `None` guards made the call
+    false), so the call is deleted and the now-callerless local
+    `statically_false_guard` owner plus its inner `Guard` /
+    `GuardExpr` import go with it. `oxdock_parser::guard_satisfiable`
+    is the single remaining guard-liveness owner (used in
+    `closure.rs`, `import.rs`, `static_check.rs`, `type_binder.rs`).
+    No behavior change by propositional subsumption. Pins: the
+    edited walk executes end to end through the existing remote
+    transfer pins
+    (`remote_transfer_in_compound_body_resolves_declaring_site`
+    plus the full `remote` integration suite, 20 green); full
+    workspace suite green proves no other reader depended on the
+    twin. Neuter note: re-adding the disjunct is green by
+    construction (subsumed), so safety rests on the implication
+    plus the suite, not on a failing pin. Gates: `cargo test
+    --workspace --tests --no-fail-fast` 2995/0 across 69 suites,
+    `cargo clippy --workspace --all-targets --all-features
+    -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny
+    check` green (advisories ok, bans ok, licenses ok, sources ok).
 
 ## 7. Acceptance
 
