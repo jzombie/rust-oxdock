@@ -338,8 +338,7 @@ pub type BareArgError<'a> = &'a dyn Fn(&str) -> oxdock_diagnostics::Diagnostic;
 /// plus the variable snapshot, an optional `CONST` resolver, and the
 /// bare-leaf error factory. Threaded as one struct (never positional)
 /// so source, variables, and policies cannot transpose across the
-/// inline and streaming call sites. `Copy` so recursion re-borrows
-/// the policies per level with struct-update syntax.
+/// inline and streaming call sites.
 #[derive(Clone, Copy)]
 pub struct CallArgResolveInput<'a> {
     pub src: &'a str,
@@ -356,122 +355,84 @@ pub struct CallArgResolveInput<'a> {
 /// Resolve one placeholder call argument: `$var.path`, string, int,
 /// float, and bool literals, `{...}` and `[...]` literals holding
 /// those shapes nested, plus `$ALIAS::NAME` when the caller supplies
-/// a `CONST` resolver. Single owner for both expansion paths (inline
-/// strings and streaming file templates), so the two can never
-/// disagree on traversal, depth, or map/list shapes.
+/// a `CONST` resolver. Rides the shared parser walker, so inline
+/// strings, streaming file templates, and static inference agree on
+/// traversal, depth, and map/list shapes; only the leaf policies
+/// differ per path.
 pub fn resolve_placeholder_arg(
     input: CallArgResolveInput<'_>,
 ) -> DiagnosticResult<oxdock_parser::Value> {
-    resolve_call_value(&input, 0)
-}
-
-fn resolve_call_value(
-    input: &CallArgResolveInput<'_>,
-    depth: usize,
-) -> DiagnosticResult<oxdock_parser::Value> {
-    use oxdock_parser::template::{
-        ScalarLit, TemplateArg, classify_template_arg, parse_scalar_literal, parse_string_literal,
-        parse_var_path,
+    use oxdock_diagnostics::Diagnostic;
+    use oxdock_parser::template::{CallArgFolder, ScalarLit, walk_call_arg};
+    struct RuntimeCallArg<'a> {
+        vars: &'a HashMap<String, oxdock_parser::Value>,
+        const_resolver: Option<ConstArgResolver<'a>>,
+        on_bare: BareArgError<'a>,
+    }
+    impl CallArgFolder for RuntimeCallArg<'_> {
+        type Output = oxdock_parser::Value;
+        fn depth_overflow(&self) -> Diagnostic {
+            expand_diag::call_arg_too_deep(MAX_LITERAL_DEPTH)
+        }
+        fn empty_var(&self) -> Diagnostic {
+            expand_diag::call_arg_empty_var()
+        }
+        fn invalid(&self, src: &str) -> Diagnostic {
+            expand_diag::call_arg_invalid(src)
+        }
+        fn bare(&self, src: &str) -> Diagnostic {
+            (self.on_bare)(src)
+        }
+        fn map_entry_invalid(&self, entry: &str) -> Diagnostic {
+            expand_diag::map_entry_invalid(entry)
+        }
+        fn map_duplicate(&self, key: &str) -> Diagnostic {
+            expand_diag::map_duplicate_key(key)
+        }
+        fn dollar(&mut self, path: Vec<String>) -> DiagnosticResult<oxdock_parser::Value> {
+            resolve_value_path(&path, self.vars)
+        }
+        fn dollar_qualified(
+            &mut self,
+            src: &str,
+            alias: &str,
+            name: &str,
+            keys: &[String],
+        ) -> DiagnosticResult<oxdock_parser::Value> {
+            if let Some(resolve) = self.const_resolver {
+                return resolve(alias, name, keys);
+            }
+            Err(expand_diag::call_arg_invalid(src))
+        }
+        fn string(&mut self, value: String) -> oxdock_parser::Value {
+            oxdock_parser::Value::string(value)
+        }
+        fn scalar(&mut self, lit: ScalarLit) -> oxdock_parser::Value {
+            match lit {
+                ScalarLit::Bool(value) => oxdock_parser::Value::bool(value),
+                ScalarLit::Int(value) => oxdock_parser::Value::int(value),
+                ScalarLit::Float(value) => oxdock_parser::Value::float(value),
+            }
+        }
+        fn map(
+            &mut self,
+            entries: Vec<(String, oxdock_parser::Value)>,
+        ) -> DiagnosticResult<oxdock_parser::Value> {
+            Ok(oxdock_parser::Value::map(entries.into_iter().collect()))
+        }
+        fn list(
+            &mut self,
+            items: Vec<oxdock_parser::Value>,
+        ) -> DiagnosticResult<oxdock_parser::Value> {
+            Ok(oxdock_parser::Value::list(items))
+        }
+    }
+    let mut folder = RuntimeCallArg {
+        vars: input.vars,
+        const_resolver: input.const_resolver,
+        on_bare: input.on_bare,
     };
-    if depth > MAX_LITERAL_DEPTH {
-        return Err(expand_diag::call_arg_too_deep(MAX_LITERAL_DEPTH));
-    }
-    match classify_template_arg(input.src) {
-        TemplateArg::Dollar(rest) => {
-            let Some(parts) = parse_var_path(rest) else {
-                // `$` refs split through the single template owner; the
-                // empty check below keeps the historical
-                // malformed-argument error.
-                return Err(expand_diag::call_arg_empty_var());
-            };
-            return resolve_value_path(&parts, input.vars);
-        }
-        TemplateArg::Str(literal_src) => {
-            if let Some(literal) = parse_string_literal(literal_src) {
-                return literal.map(oxdock_parser::Value::string);
-            }
-        }
-        TemplateArg::Map(inner) => {
-            return resolve_call_map(input, inner, depth);
-        }
-        TemplateArg::List(inner) => {
-            return resolve_call_list(input, inner, depth);
-        }
-        TemplateArg::Scalar(scalar_src) => match parse_scalar_literal(scalar_src) {
-            Some(ScalarLit::Bool(value)) => return Ok(oxdock_parser::Value::bool(value)),
-            Some(ScalarLit::Int(value)) => return Ok(oxdock_parser::Value::int(value)),
-            Some(ScalarLit::Float(value)) => return Ok(oxdock_parser::Value::float(value)),
-            None => {}
-        },
-        // `CONST` refs resolve only where the caller supplies the
-        // store; without one they stay invalid like every other
-        // unresolvable shape.
-        TemplateArg::DollarQualified { alias, name, keys } => {
-            if let Some(resolve) = input.const_resolver {
-                return resolve(alias, name, &keys);
-            }
-        }
-        TemplateArg::ConstRef { .. } | TemplateArg::KeyPath { .. } | TemplateArg::Var(_) => {
-            return Err((input.on_bare)(input.src));
-        }
-        TemplateArg::Invalid(_) => {}
-    }
-    Err(expand_diag::call_arg_invalid(input.src))
-}
-
-/// Resolve a `{key: value}` map literal. Keys validate through the
-/// shared key parser; values recurse through [`resolve_call_value`].
-fn resolve_call_map(
-    input: &CallArgResolveInput<'_>,
-    inner: &str,
-    depth: usize,
-) -> DiagnosticResult<oxdock_parser::Value> {
-    use oxdock_parser::template::{parse_map_key, split_map_entry, split_top_level};
-    let mut entries = std::collections::BTreeMap::new();
-    if inner.trim().is_empty() {
-        return Ok(oxdock_parser::Value::map(entries));
-    }
-    for entry in split_top_level(inner, ',') {
-        let Some((key_src, value_src)) = split_map_entry(&entry) else {
-            return Err(expand_diag::map_entry_invalid(&entry));
-        };
-        let key = parse_map_key(&key_src)?;
-        if entries.contains_key(&key) {
-            return Err(expand_diag::map_duplicate_key(&key));
-        }
-        let value = resolve_call_value(
-            &CallArgResolveInput {
-                src: &value_src,
-                ..*input
-            },
-            depth + 1,
-        )?;
-        entries.insert(key, value);
-    }
-    Ok(oxdock_parser::Value::map(entries))
-}
-
-/// Resolve a `[item]` list literal, elements recursing through
-/// [`resolve_call_value`].
-fn resolve_call_list(
-    input: &CallArgResolveInput<'_>,
-    inner: &str,
-    depth: usize,
-) -> DiagnosticResult<oxdock_parser::Value> {
-    let mut items = Vec::new();
-    if inner.trim().is_empty() {
-        return Ok(oxdock_parser::Value::list(items));
-    }
-    for item in oxdock_parser::template::split_top_level(inner, ',') {
-        items.push(resolve_call_value(
-            &CallArgResolveInput {
-                src: &item,
-                ..*input
-            },
-            depth + 1,
-        )?);
-    }
-    Ok(oxdock_parser::Value::list(items))
+    walk_call_arg(input.src, &mut folder)
 }
 
 /// Named bundle for snapshot key-path traversal: the already-resolved
@@ -1099,5 +1060,16 @@ mod tests {
         assert_eq!(first.type_name(), "MAP");
         let second = arg(&args[1], &vars).unwrap();
         assert_eq!(second.type_name(), "LIST");
+    }
+
+    #[test]
+    fn placeholder_arg_nested_map_duplicate_keeps_proc_key() {
+        // Nested `{...}` values recurse through the shared parser
+        // walker (not a local twin), while the duplicate-key error
+        // keeps the streaming `proc.expand` key: static inference
+        // reports its own `dsl.check` key for the same shape.
+        let vars = HashMap::new();
+        let err = arg("{k: {a: 1, a: 2}}", &vars).expect_err("nested dup must fail");
+        assert_eq!(err.key(), "proc.expand.map_duplicate_key");
     }
 }

@@ -14,7 +14,7 @@
 //!   ASCII, so no multibyte character can match, and every cut lands
 //!   on an ASCII boundary.
 
-use oxdock_diagnostics::DiagnosticResult;
+use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 
 use crate::constants::{KEY_PATH_SEPARATOR, VAR_SIGIL_CHAR};
 use crate::diagnostics as template_diag;
@@ -1043,6 +1043,132 @@ pub fn parse_map_key(src: &str) -> DiagnosticResult<String> {
     Err(template_diag::template_map_key_invalid(src))
 }
 
+/// One placeholder call argument folded through the shared grammar:
+/// recursion, depth budget, entry splitting, key parsing, and
+/// duplicate-key detection live here once. Leaf policies (variable
+/// reads, `CONST` resolution, literal lowering, map/list combining)
+/// and every error key belong to the folder, so static inference
+/// (`dsl.check.*`) and runtime resolution (`dsl.eval.*` /
+/// `proc.expand.*`) ride one traversal and can never disagree on
+/// shape. The folder is a trait (never positional closures) so
+/// source, policies, and outputs cannot transpose across the three
+/// call sites.
+pub trait CallArgFolder {
+    /// Folded output: `StaticTy` for static inference, `Value` for
+    /// runtime resolution.
+    type Output;
+    /// Depth budget overflowed.
+    fn depth_overflow(&self) -> Diagnostic;
+    /// `$` path failed to split.
+    fn empty_var(&self) -> Diagnostic;
+    /// Unresolvable shape (including unparseable literals).
+    fn invalid(&self, src: &str) -> Diagnostic;
+    /// Bare leaf (`ALIAS::NAME`, `NAME.key`, `NAME`): never resolves.
+    fn bare(&self, src: &str) -> Diagnostic;
+    /// Malformed `{key: value}` entry.
+    fn map_entry_invalid(&self, entry: &str) -> Diagnostic;
+    /// Repeated key in one map literal.
+    fn map_duplicate(&self, key: &str) -> Diagnostic;
+    /// `$var.path` tail: the caller owns root lookup, nested-call
+    /// guards, and traversal order, so check sequencing never moves
+    /// into the shared walk.
+    fn dollar(&mut self, path: Vec<String>) -> Result<Self::Output, Diagnostic>;
+    /// `$ALIAS::NAME` tail: the caller owns the `CONST` store (or its
+    /// absence), so `src` renders the invalid fallback verbatim.
+    fn dollar_qualified(
+        &mut self,
+        src: &str,
+        alias: &str,
+        name: &str,
+        keys: &[String],
+    ) -> Result<Self::Output, Diagnostic>;
+    /// Lowered string literal.
+    fn string(&mut self, value: String) -> Self::Output;
+    /// Bare scalar literal.
+    fn scalar(&mut self, lit: ScalarLit) -> Self::Output;
+    /// Combined map literal.
+    fn map(&mut self, entries: Vec<(String, Self::Output)>) -> Result<Self::Output, Diagnostic>;
+    /// Combined list literal.
+    fn list(&mut self, items: Vec<Self::Output>) -> Result<Self::Output, Diagnostic>;
+}
+
+/// Fold one placeholder call argument through `folder`: the single
+/// grammar, depth-budget, and map/list recursion owner for static
+/// inference and both runtime expansion paths.
+pub fn walk_call_arg<F: CallArgFolder>(src: &str, folder: &mut F) -> Result<F::Output, Diagnostic> {
+    walk_call_arg_at(src, folder, 0)
+}
+
+/// Recursive worker behind [`walk_call_arg`]: `src` is trimmed on
+/// entry at every level (depth 0, map values, and list items alike),
+/// so folders always see the canonical trimmed spelling and
+/// diagnostic payloads never leak surrounding whitespace. `depth`
+/// counts `{...}` / `[...]` nesting against the shared budget.
+/// Every error key comes from the folder; string-literal and map-key
+/// parse failures propagate their parser diagnostics directly
+/// (identical for every caller).
+fn walk_call_arg_at<F: CallArgFolder>(
+    src: &str,
+    folder: &mut F,
+    depth: usize,
+) -> Result<F::Output, Diagnostic> {
+    let src = src.trim();
+    if depth > MAX_TEMPLATE_ARG_DEPTH {
+        return Err(folder.depth_overflow());
+    }
+    match classify_template_arg(src) {
+        TemplateArg::Dollar(rest) => match parse_var_path(rest) {
+            Some(path) => folder.dollar(path),
+            None => Err(folder.empty_var()),
+        },
+        TemplateArg::DollarQualified { alias, name, keys } => {
+            folder.dollar_qualified(src, alias, name, &keys)
+        }
+        TemplateArg::Str(literal_src) => match parse_string_literal(literal_src) {
+            Some(Ok(value)) => Ok(folder.string(value)),
+            Some(Err(err)) => Err(err),
+            None => Err(folder.invalid(src)),
+        },
+        TemplateArg::Map(inner) => {
+            if inner.trim().is_empty() {
+                return folder.map(Vec::new());
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut entries = Vec::new();
+            for entry in split_top_level(inner, ',') {
+                let Some((key_src, value_src)) = split_map_entry(&entry) else {
+                    return Err(folder.map_entry_invalid(&entry));
+                };
+                let key = parse_map_key(&key_src)?;
+                if !seen.insert(key.clone()) {
+                    return Err(folder.map_duplicate(&key));
+                }
+                let value = walk_call_arg_at(&value_src, folder, depth + 1)?;
+                entries.push((key, value));
+            }
+            folder.map(entries)
+        }
+        TemplateArg::List(inner) => {
+            if inner.trim().is_empty() {
+                return folder.list(Vec::new());
+            }
+            let mut items = Vec::new();
+            for item in split_top_level(inner, ',') {
+                items.push(walk_call_arg_at(&item, folder, depth + 1)?);
+            }
+            folder.list(items)
+        }
+        TemplateArg::Scalar(scalar_src) => match parse_scalar_literal(scalar_src) {
+            Some(lit) => Ok(folder.scalar(lit)),
+            None => Err(folder.invalid(src)),
+        },
+        TemplateArg::ConstRef { .. } | TemplateArg::KeyPath { .. } | TemplateArg::Var(_) => {
+            Err(folder.bare(src))
+        }
+        TemplateArg::Invalid(_) => Err(folder.invalid(src)),
+    }
+}
+
 fn parse_dollar_path(rest: &str) -> Option<TemplateVar> {
     parse_var_path(rest).map(TemplateVar::Path)
 }
@@ -1564,5 +1690,118 @@ mod tests {
         let mut out = String::from("pre:");
         push_unescaped_template_text(&mut out, "x\\n");
         assert_eq!(out, "pre:x\n");
+    }
+
+    #[test]
+    fn walk_call_arg_delegates_nested_failures_to_folder() {
+        // Single recursion/duplicate owner: nested `{...}` values
+        // recurse through the walker (not the folder), while the
+        // duplicate key and depth errors come from the folder, so
+        // every caller keeps its own keys over one traversal.
+        use super::{CallArgFolder, ScalarLit, walk_call_arg};
+        use oxdock_diagnostics::Diagnostic;
+        struct Stub {
+            log: Vec<String>,
+        }
+        impl CallArgFolder for Stub {
+            type Output = String;
+            fn depth_overflow(&self) -> Diagnostic {
+                Diagnostic::new(
+                    "stub.depth",
+                    "depth".to_string(),
+                    Diagnostic::make_fields(&[]),
+                )
+            }
+            fn empty_var(&self) -> Diagnostic {
+                Diagnostic::new(
+                    "stub.empty",
+                    "empty".to_string(),
+                    Diagnostic::make_fields(&[]),
+                )
+            }
+            fn invalid(&self, src: &str) -> Diagnostic {
+                Diagnostic::new(
+                    "stub.invalid",
+                    format!("invalid {src}"),
+                    Diagnostic::make_fields(&[]),
+                )
+            }
+            fn bare(&self, src: &str) -> Diagnostic {
+                Diagnostic::new(
+                    "stub.bare",
+                    format!("bare {src}"),
+                    Diagnostic::make_fields(&[]),
+                )
+            }
+            fn map_entry_invalid(&self, entry: &str) -> Diagnostic {
+                Diagnostic::new(
+                    "stub.entry",
+                    format!("entry {entry}"),
+                    Diagnostic::make_fields(&[]),
+                )
+            }
+            fn map_duplicate(&self, key: &str) -> Diagnostic {
+                Diagnostic::new(
+                    "stub.dup",
+                    format!("dup {key}"),
+                    Diagnostic::make_fields(&[]),
+                )
+            }
+            fn dollar(&mut self, path: Vec<String>) -> Result<String, Diagnostic> {
+                self.log.push(format!("dollar:{}", path.join(".")));
+                Ok(path.join("."))
+            }
+            fn dollar_qualified(
+                &mut self,
+                src: &str,
+                alias: &str,
+                name: &str,
+                keys: &[String],
+            ) -> Result<String, Diagnostic> {
+                let _ = (src, alias, name, keys);
+                Ok("qualified".to_string())
+            }
+            fn string(&mut self, value: String) -> String {
+                value
+            }
+            fn scalar(&mut self, lit: ScalarLit) -> String {
+                match lit {
+                    ScalarLit::Bool(value) => value.to_string(),
+                    ScalarLit::Int(value) => value.to_string(),
+                    ScalarLit::Float(value) => value.to_string(),
+                }
+            }
+            fn map(&mut self, entries: Vec<(String, String)>) -> Result<String, Diagnostic> {
+                Ok(entries
+                    .into_iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(","))
+            }
+            fn list(&mut self, items: Vec<String>) -> Result<String, Diagnostic> {
+                Ok(items.join(","))
+            }
+        }
+        let mut folder = Stub { log: Vec::new() };
+        let err =
+            walk_call_arg("{k: {a: 1, a: 2}}", &mut folder).expect_err("nested dup must fail");
+        assert_eq!(err.key(), "stub.dup");
+        // Values recurse through the walker: a nested `$` leaf reaches
+        // the folder with its full path.
+        let mut folder = Stub { log: Vec::new() };
+        let out = walk_call_arg("{k: $a.b}", &mut folder).expect("nested dollar must fold");
+        assert_eq!(out, "k=a.b");
+        assert_eq!(folder.log, vec!["dollar:a.b".to_string()]);
+        // Trimming holds at every level: padded top-level and nested
+        // invalid leaves report the canonical spelling, never the
+        // surrounding whitespace.
+        let mut folder = Stub { log: Vec::new() };
+        let err = walk_call_arg("  @bad  ", &mut folder).expect_err("padded invalid must fail");
+        assert_eq!(err.key(), "stub.invalid");
+        assert_eq!(err.message(), "invalid @bad");
+        let mut folder = Stub { log: Vec::new() };
+        let err = walk_call_arg("[1,   @bad  ]", &mut folder).expect_err("padded nested must fail");
+        assert_eq!(err.key(), "stub.invalid");
+        assert_eq!(err.message(), "invalid @bad");
     }
 }

@@ -3911,7 +3911,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             }
             for (position, src) in args_src.iter().enumerate() {
                 let trimmed = src.trim();
-                let actual = self.infer_template_arg(trimmed, env, scope, depth, 0)?;
+                let actual = self.infer_template_arg(trimmed, env, scope, depth)?;
                 if let Some(param) = host_params.get(position) {
                     if let Some(expected) = param.param_type.clone() {
                         self.check_arg(
@@ -3938,42 +3938,54 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             return Ok(());
         }
         for src in args_src.iter() {
-            let _ = self.infer_template_arg(src.trim(), env, scope, depth, 0)?;
+            let _ = self.infer_template_arg(src.trim(), env, scope, depth)?;
         }
         Ok(())
     }
 
     /// Infer one template call argument type through the shared
-    /// argument grammar, mirroring runtime `resolve_call_value` shapes
-    /// without needing values. Depth caps at the shared literal limit.
+    /// parser call-arg walker: recursion, depth budget, entry
+    /// splitting, key parsing, and duplicate-key detection live in
+    /// `oxdock-parser::template`, while this folder supplies only the
+    /// static leaf policies (expression inference plus tag combining)
+    /// and the `dsl.check.*` keys. Runtime resolution rides the same
+    /// walker with value policies, so the two agree on every shape.
     fn infer_template_arg(
         &mut self,
         src: &str,
         env: &mut Env,
         scope: &Scope,
         depth: usize,
-        literal_depth: usize,
     ) -> DiagnosticResult<StaticTy> {
-        use oxdock_parser::template::{
-            ScalarLit, TemplateArg, classify_template_arg, parse_string_literal, parse_var_path,
-        };
-        if literal_depth > oxdock_parser::template::MAX_TEMPLATE_ARG_DEPTH {
-            return Err(check_diag::check_template_arg_depth());
+        use oxdock_parser::template::{CallArgFolder, ScalarLit, walk_call_arg};
+        struct TemplateArgInfer<'a, 'b, 'c, 'x, 'q, P: ProcessManager> {
+            checker: &'a mut Checker<'q, P>,
+            env: &'b mut Env,
+            scope: &'c Scope<'x>,
+            depth: usize,
         }
-        match classify_template_arg(src) {
-            TemplateArg::DollarQualified { alias, name, keys } => {
-                let expr = Expr::ConstRef {
-                    alias: alias.to_string(),
-                    name: name.to_string(),
-                    keys: keys.clone(),
-                };
-                self.infer_expr(&expr, env, scope, scope.idx, depth + 1)
+        impl<P: ProcessManager> CallArgFolder for TemplateArgInfer<'_, '_, '_, '_, '_, P> {
+            type Output = StaticTy;
+            fn depth_overflow(&self) -> Diagnostic {
+                check_diag::check_template_arg_depth()
             }
-            TemplateArg::Dollar(rest) => {
-                let Some(parts) = parse_var_path(rest) else {
-                    return Err(check_diag::check_empty_placeholder_arg());
-                };
-                let (base, segs) = parts.split_first().expect("split always yields one");
+            fn empty_var(&self) -> Diagnostic {
+                check_diag::check_empty_placeholder_arg()
+            }
+            fn invalid(&self, src: &str) -> Diagnostic {
+                check_diag::check_invalid_placeholder_arg(src)
+            }
+            fn bare(&self, src: &str) -> Diagnostic {
+                check_diag::check_bare_sigil(src.trim())
+            }
+            fn map_entry_invalid(&self, entry: &str) -> Diagnostic {
+                check_diag::check_invalid_map_entry(entry)
+            }
+            fn map_duplicate(&self, key: &str) -> Diagnostic {
+                check_diag::check_duplicate_map_key(key)
+            }
+            fn dollar(&mut self, path: Vec<String>) -> DiagnosticResult<StaticTy> {
+                let (base, segs) = path.split_first().expect("walker yields a non-empty path");
                 let expr = if segs.is_empty() {
                     Expr::Var { name: base.clone() }
                 } else {
@@ -3982,113 +3994,78 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         keys: segs.to_vec(),
                     }
                 };
-                self.infer_expr(&expr, env, scope, scope.idx, depth + 1)
+                self.checker
+                    .infer_expr(&expr, self.env, self.scope, self.scope.idx, self.depth + 1)
             }
-            TemplateArg::Str(literal_src) => {
-                let literal = parse_string_literal(literal_src)
-                    .expect("classify_template_arg only yields Str for string shapes");
-                let _ = literal?;
-                Ok(StaticTy::Ty(TypeTag::String))
-            }
-            TemplateArg::Map(inner) => {
-                self.infer_template_map(inner, env, scope, depth, literal_depth)
-            }
-            TemplateArg::List(inner) => {
-                self.infer_template_list(inner, env, scope, depth, literal_depth)
-            }
-            TemplateArg::Scalar(scalar_src) => {
-                let Some(lit) = oxdock_parser::template::parse_scalar_literal(scalar_src) else {
-                    return Err(check_diag::check_invalid_placeholder_arg(scalar_src));
+            fn dollar_qualified(
+                &mut self,
+                src: &str,
+                alias: &str,
+                name: &str,
+                keys: &[String],
+            ) -> DiagnosticResult<StaticTy> {
+                let _ = src;
+                let expr = Expr::ConstRef {
+                    alias: alias.to_string(),
+                    name: name.to_string(),
+                    keys: keys.to_vec(),
                 };
-                Ok(StaticTy::Ty(match lit {
+                self.checker
+                    .infer_expr(&expr, self.env, self.scope, self.scope.idx, self.depth + 1)
+            }
+            fn string(&mut self, value: String) -> StaticTy {
+                let _ = value;
+                StaticTy::Ty(TypeTag::String)
+            }
+            fn scalar(&mut self, lit: ScalarLit) -> StaticTy {
+                StaticTy::Ty(match lit {
                     ScalarLit::Bool(_) => TypeTag::Bool,
                     ScalarLit::Int(_) => TypeTag::Int,
                     ScalarLit::Float(_) => TypeTag::Float,
-                }))
+                })
             }
-            TemplateArg::ConstRef { .. } | TemplateArg::KeyPath { .. } | TemplateArg::Var(_) => {
-                Err(check_diag::check_bare_sigil(src.trim()))
+            fn map(&mut self, entries: Vec<(String, StaticTy)>) -> DiagnosticResult<StaticTy> {
+                let mut value_tags: Vec<TypeTag> = Vec::new();
+                for (_, value_ty) in entries {
+                    let StaticTy::Ty(tag) = value_ty else {
+                        return Err(check_diag::check_void_no_value());
+                    };
+                    value_tags.push(tag);
+                }
+                let mut iter = value_tags.into_iter();
+                let Some(first) = iter.next() else {
+                    return Ok(StaticTy::Ty(TypeTag::Map));
+                };
+                if iter.all(|tag| tags_equal(&tag, &first)) {
+                    return Ok(StaticTy::Ty(TypeTag::MapOf(std::sync::Arc::new(first))));
+                }
+                Ok(StaticTy::Ty(TypeTag::Map))
             }
-            TemplateArg::Invalid(invalid) => {
-                Err(check_diag::check_invalid_placeholder_arg(invalid))
+            fn list(&mut self, items: Vec<StaticTy>) -> DiagnosticResult<StaticTy> {
+                let mut element_tags: Vec<TypeTag> = Vec::new();
+                for element_ty in items {
+                    let StaticTy::Ty(tag) = element_ty else {
+                        return Err(check_diag::check_void_no_value());
+                    };
+                    element_tags.push(tag);
+                }
+                let mut iter = element_tags.into_iter();
+                let Some(first) = iter.next() else {
+                    return Ok(StaticTy::Ty(TypeTag::List));
+                };
+                if iter.all(|tag| tags_equal(&tag, &first)) {
+                    return Ok(StaticTy::Ty(TypeTag::ListOf(std::sync::Arc::new(first))));
+                }
+                Ok(StaticTy::Ty(TypeTag::List))
             }
         }
-    }
-
-    /// Infer one `{key: value}` literal: keys validate through the
-    /// shared key parser with duplicate rejection, values recurse.
-    /// Homogeneous value types yield `MapOf`, heterogeneous or empty
-    /// yield bare `Map` so `check_exact` enforces shaped parameters.
-    fn infer_template_map(
-        &mut self,
-        inner: &str,
-        env: &mut Env,
-        scope: &Scope,
-        depth: usize,
-        literal_depth: usize,
-    ) -> DiagnosticResult<StaticTy> {
-        use oxdock_parser::template::{parse_map_key, split_map_entry, split_top_level};
-        if inner.trim().is_empty() {
-            return Ok(StaticTy::Ty(TypeTag::Map));
-        }
-        let mut seen = std::collections::HashSet::new();
-        let mut value_tags: Vec<TypeTag> = Vec::new();
-        for entry in split_top_level(inner, ',') {
-            let Some((key_src, value_src)) = split_map_entry(&entry) else {
-                return Err(check_diag::check_invalid_map_entry(&entry));
-            };
-            let key = parse_map_key(&key_src)?;
-            if !seen.insert(key.clone()) {
-                return Err(check_diag::check_duplicate_map_key(&key));
-            }
-            let value_ty =
-                self.infer_template_arg(value_src.trim(), env, scope, depth, literal_depth + 1)?;
-            let StaticTy::Ty(tag) = value_ty else {
-                return Err(check_diag::check_void_no_value());
-            };
-            value_tags.push(tag);
-        }
-        let mut iter = value_tags.into_iter();
-        let Some(first) = iter.next() else {
-            return Ok(StaticTy::Ty(TypeTag::Map));
+        let mut folder = TemplateArgInfer {
+            checker: self,
+            env,
+            scope,
+            depth,
         };
-        if iter.all(|tag| tags_equal(&tag, &first)) {
-            return Ok(StaticTy::Ty(TypeTag::MapOf(std::sync::Arc::new(first))));
-        }
-        Ok(StaticTy::Ty(TypeTag::Map))
-    }
-
-    /// Infer one `[item]` literal: elements recurse, homogeneous element
-    /// types yield `ListOf`, heterogeneous or empty yield bare `List`.
-    fn infer_template_list(
-        &mut self,
-        inner: &str,
-        env: &mut Env,
-        scope: &Scope,
-        depth: usize,
-        literal_depth: usize,
-    ) -> DiagnosticResult<StaticTy> {
-        use oxdock_parser::template::split_top_level;
-        if inner.trim().is_empty() {
-            return Ok(StaticTy::Ty(TypeTag::List));
-        }
-        let mut element_tags: Vec<TypeTag> = Vec::new();
-        for item in split_top_level(inner, ',') {
-            let element_ty =
-                self.infer_template_arg(item.trim(), env, scope, depth, literal_depth + 1)?;
-            let StaticTy::Ty(tag) = element_ty else {
-                return Err(check_diag::check_void_no_value());
-            };
-            element_tags.push(tag);
-        }
-        let mut iter = element_tags.into_iter();
-        let Some(first) = iter.next() else {
-            return Ok(StaticTy::Ty(TypeTag::List));
-        };
-        if iter.all(|tag| tags_equal(&tag, &first)) {
-            return Ok(StaticTy::Ty(TypeTag::ListOf(std::sync::Arc::new(first))));
-        }
-        Ok(StaticTy::Ty(TypeTag::List))
+        walk_call_arg(src, &mut folder)
     }
 
     /// Best-effort literal string for `allowed` closed-set checks:
@@ -7796,6 +7773,41 @@ mod tests {
                 "missing collected func {want}"
             );
         }
+    }
+
+    #[test]
+    fn infer_template_arg_nested_map_duplicate_keeps_check_key() {
+        // Static inference rides the shared parser call-arg walker:
+        // nested `{...}` values recurse there (no local
+        // `infer_template_map` twin), while the duplicate-key error
+        // keeps the `dsl.check` key (runtime reports its own
+        // `proc.expand` key for the same shape).
+        use oxdock_fs::MockFs;
+        let fs = MockFs::new();
+        let state: ExecState<MockProcessManager> =
+            crate::exec::new_state(Box::new(fs), crate::exec::ExecIo::new()).expect("state");
+        let mut checker = Checker::new(&state);
+        let mut env = Env {
+            frames: vec![HashMap::new()],
+            module: None,
+            env_frames: vec![HashSet::new()],
+            func_frames: vec![HashMap::new()],
+            import_frames: vec![HashMap::new()],
+            harvest_frames: vec![HashMap::new()],
+        };
+        let scope = Scope {
+            label: "test",
+            ret: RetCtx::Top,
+            loops: 0,
+            switches: 0,
+            site: None,
+            pos: super::super::type_binder::DefSite::unknown(),
+            idx: 0,
+        };
+        let err = checker
+            .infer_template_arg("{k: {a: 1, a: 2}}", &mut env, &scope, 0)
+            .expect_err("nested dup must fail");
+        assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_DUPLICATE_MAP_KEY);
     }
 
     #[test]

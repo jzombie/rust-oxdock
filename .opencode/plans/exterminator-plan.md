@@ -1139,6 +1139,43 @@ union narrowing and missing-return detection across untaken arms.
     `cargo clippy --workspace --all-targets --all-features
     -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny
     check` green (advisories ok, bans ok, licenses ok, sources ok).
+    Slice PR4-13 landed (uncommitted, locked Option 1 static+runtime
+    walker): parser-owned `oxdock_parser::template::CallArgFolder`
+    trait plus `walk_call_arg` as the single grammar, depth-budget,
+    and map/list recursion owner for all three call-arg readers.
+    The trait carries leaf policies (`dollar`, `dollar_qualified`,
+    `string`, `scalar`, `map`, `list`) plus per-caller error
+    factories (`depth_overflow`, `empty_var`, `invalid`, `bare`,
+    `map_entry_invalid`, `map_duplicate`); string-literal and
+    map-key parse failures propagate their parser diagnostics
+    directly (identical keys). Deleted both local recursion twins:
+    `resolve_call_map` / `resolve_call_list` in `oxdock-process`
+    and `infer_template_map` / `infer_template_list` in
+    `oxdock-core`; the runtime folder preserves `$var.path`
+    check order (root lookup, then nested-call tail scan, then the
+    shared traverse owner) and the static folder preserves tag
+    combining (`MapOf` / `ListOf` vs bare, `Void` rejection).
+    Pins: parser `walk_call_arg_delegates_nested_failures_to_folder`
+    (nested dup delegates, nested `$` folds with full path),
+    process
+    `placeholder_arg_nested_map_duplicate_keeps_proc_key`, core
+    static `infer_template_arg_nested_map_duplicate_keeps_check_key`
+    (same nested shape, `proc.expand` vs `dsl.check` keys). Neuter
+    verified (dropping the walker duplicate check fails all three
+    pins; byte-clean restore green). Amend (review): deleted the
+    dead `literal_depth` parameter from `infer_template_arg` (the
+    walker owns literal depth internally; both call sites plus the
+    new pin updated); `walk_call_arg_at` trims on entry at every
+    level so nested `invalid` / `bare` / `dollar_qualified`
+    payloads carry canonical spellings, pinned by padded
+    top-level and nested invalid assertions in the parser pin.
+    Neuters re-verified under the narrowed tree (trim removal fails
+    the parser pin; duplicate-check removal fails all three pins;
+    byte-clean restores green). Gates: `cargo test
+    --workspace --tests --no-fail-fast` 3000/0 across 69 suites,
+    `cargo clippy --workspace --all-targets --all-features
+    -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny
+    check` green (advisories ok, bans ok, licenses ok, sources ok).
 
 ## 7. Acceptance
 
