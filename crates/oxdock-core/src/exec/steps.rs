@@ -422,6 +422,36 @@ pub(super) fn sync_iteration_assert_needles<P: ProcessManager>(
     Ok(())
 }
 
+/// Single owner for the `InheritEnv` inner needle sync: the raw arm
+/// runs this after `handlers::inherit_env`, and bound dispatch runs
+/// the same owner after its own `handlers::inherit_env` call. The
+/// synthetic single step carries the same keys the handler just
+/// consumed (today `extract_stream_needle` returns `None` for it, so
+/// the pass is a no-op besides the poisoned-lock error; the shared
+/// owner keeps both call sites byte-identical when that changes).
+/// The outer `drive_step` post-dispatch sync stays separate via
+/// `sync_env_needles`, exactly as raw does both.
+fn sync_inherit_env_inner_needles<P: ProcessManager>(
+    state: &ExecState<P>,
+    keys: &[String],
+    generation: usize,
+) -> DiagnosticResult<()> {
+    sync_iteration_assert_needles(
+        state,
+        &[Step {
+            guard: None,
+            kind: StepKind::InheritEnv {
+                keys: keys.to_vec(),
+            },
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 0,
+            col: 0,
+        }],
+        generation,
+    )
+}
+
 /// Pseudo-terminal request carried from `WITH_IO [tty]` bindings to
 /// the `RUN` handlers: terminal geometry for the pty master. `None`
 /// (the common case) keeps hermetic pipes. Only `with_io` populates
@@ -971,18 +1001,7 @@ pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
         }
         StepKind::InheritEnv { keys } => {
             handlers::inherit_env(&mut cx, keys)?;
-            sync_iteration_assert_needles(
-                cx.state,
-                &[Step {
-                    guard: None,
-                    kind: cmd.clone(),
-                    scope_enter: 0,
-                    scope_exit: 0,
-                    line: 0,
-                    col: 0,
-                }],
-                generation,
-            )?;
+            sync_inherit_env_inner_needles(cx.state, keys, generation)?;
             Ok(())
         }
         StepKind::IsolatedInheritEnv { keys } => {
@@ -1953,6 +1972,19 @@ fn execute_bound_inner<P: ProcessManager>(
                         handlers::copy_git(&mut cx, &rev, &from, &to, *include_dirty)?;
                         Ok(Flow::Done)
                     }
+                    BoundStepKind::Workspace(target) => {
+                        handlers::workspace(&mut cx, target)?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::InheritEnv { keys } => {
+                        handlers::inherit_env(&mut cx, keys)?;
+                        sync_inherit_env_inner_needles(cx.state, keys, generation)?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::IsolatedInheritEnv { keys } => {
+                        handlers::isolated_inherit_env(&mut cx, keys)?;
+                        Ok(Flow::Done)
+                    }
                     BoundStepKind::Legacy(kind) => {
                         // Single gate table for migrated families: the
                         // binder never emits `Legacy` around these, so
@@ -2017,6 +2049,17 @@ fn execute_bound_inner<P: ProcessManager>(
                             }
                             StepKind::CopyGit { .. } => {
                                 return Err(step_diag::eval_bound_legacy_copy_git(bstep));
+                            }
+                            StepKind::Workspace(_) => {
+                                return Err(step_diag::eval_bound_legacy_workspace(bstep));
+                            }
+                            StepKind::InheritEnv { .. } => {
+                                return Err(step_diag::eval_bound_legacy_inherit_env(bstep));
+                            }
+                            StepKind::IsolatedInheritEnv { .. } => {
+                                return Err(step_diag::eval_bound_legacy_isolated_inherit_env(
+                                    bstep,
+                                ));
                             }
                             _ => {}
                         }

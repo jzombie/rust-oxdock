@@ -9094,6 +9094,280 @@ fn bound_legacy_copy_git_fails_closed() {
 }
 
 #[test]
+fn bound_workspace_serves_static_target() {
+    // Bound-Workspace pin: the entry unit lowers the static
+    // `WorkspaceTarget` once at bind; the test asserts the lowered
+    // target verbatim and executes through the bound program, proving
+    // dispatch reaches `handlers::workspace`. The cwd is seeded off
+    // root before dispatch: `CACHE` resets it to the filesystem root
+    // (while `SYSTEM` keeps it and a no-op dispatch leaves it seeded),
+    // so the post-dispatch cwd pins the handler ran. A trailing
+    // `WRITE` proves the switched filesystem stays usable (the mock
+    // shares one namespace, so this pins parse-to-write flow rather
+    // than on-disk layout).
+    let steps = crate::parse_script(indoc! {r#"
+        WORKSPACE CACHE
+        WRITE cached.txt cached
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let target = bound.iter().find_map(|step| {
+        if let super::type_binder::BoundStepKind::Workspace(target) = &step.kind {
+            Some(target.clone())
+        } else {
+            None
+        }
+    });
+    assert_eq!(
+        target,
+        Some(oxdock_parser::WorkspaceTarget::Cache { local: false }),
+        "workspace target copies verbatim into the bound kind"
+    );
+    assert!(
+        !bound[0].sync_env_needles(),
+        "workspace never syncs assertion needles"
+    );
+    state.cwd = state.cwd.join("seeded-subdir").expect("seed cwd off root");
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound workspace dispatches");
+    assert_eq!(
+        state.cwd,
+        state.fs.root().clone(),
+        "bound CACHE dispatch resets cwd to the filesystem root"
+    );
+    assert!(
+        fs.snapshot().keys().any(|k| k.ends_with("cached.txt")),
+        "write after bound workspace lands: {:?}",
+        fs.snapshot().keys()
+    );
+}
+
+#[test]
+fn bound_inherit_env_serves_io_override() {
+    // Bound-InheritEnv pin: keys lower verbatim (no templates here);
+    // the test stages an `ExecIo` override and executes through the
+    // bound program, proving dispatch reads the engine override rather
+    // than the host environment. The shared inner-needle owner runs
+    // on the bound path exactly as raw (no-op besides the
+    // poisoned-lock error), and the outer `drive_step` sync stays
+    // armed via `sync_env_needles`.
+    let steps = crate::parse_script(indoc! {r#"
+        INHERIT_ENV [PROBE_KEY]
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    state.io.insert_inherit_env("PROBE_KEY", "served-value");
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let keys = bound.iter().find_map(|step| {
+        if let super::type_binder::BoundStepKind::InheritEnv { keys } = &step.kind {
+            Some(keys.clone())
+        } else {
+            None
+        }
+    });
+    assert_eq!(
+        keys,
+        Some(vec!["PROBE_KEY".to_string()]),
+        "inherit keys copy verbatim into the bound kind"
+    );
+    assert!(
+        bound[0].sync_env_needles(),
+        "inherit_env arms the outer needle sync"
+    );
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound inherit_env dispatches");
+    assert_eq!(
+        state.envs.get("PROBE_KEY").map(String::as_str),
+        Some("served-value"),
+        "bound dispatch serves the staged io override"
+    );
+}
+
+#[test]
+fn bound_isolated_inherit_env_serves_snapshot() {
+    // Bound-IsolatedInheritEnv pin: the parser only emits this shape
+    // inside `ISOLATED` bodies (which stay raw until compound
+    // migration), so the test hand-builds the raw step and lowers it
+    // directly, proving the binder maps it 1:1. The allowlist holds
+    // only `KEEP` while the staged snapshot holds both `KEEP` and
+    // `DROP`: dispatch must copy the allowlisted name and drop the
+    // snapshot name outside the allowlist (a whole-snapshot copy
+    // would leak `DROP`).
+    use oxdock_parser::Step;
+    let raw = vec![Step {
+        guard: None,
+        kind: StepKind::IsolatedInheritEnv {
+            keys: vec!["KEEP".to_string()],
+        },
+        scope_enter: 0,
+        scope_exit: 0,
+        line: 0,
+        col: 0,
+    }];
+    let bound = super::type_binder::lower_bound_steps(&raw);
+    let keys = bound.iter().find_map(|step| {
+        if let super::type_binder::BoundStepKind::IsolatedInheritEnv { keys } = &step.kind {
+            Some(keys.clone())
+        } else {
+            None
+        }
+    });
+    assert_eq!(
+        keys,
+        Some(vec!["KEEP".to_string()]),
+        "isolated keys copy verbatim into the bound kind"
+    );
+    assert!(
+        bound[0].sync_env_needles(),
+        "isolated_inherit_env arms the outer needle sync"
+    );
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    state.isolated_stack.push(Arc::new(HashMap::from([
+        ("KEEP".to_string(), "kept-value".to_string()),
+        ("DROP".to_string(), "dropped-value".to_string()),
+    ])));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &raw,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound isolated_inherit_env dispatches");
+    assert_eq!(
+        state.envs.get("KEEP").map(String::as_str),
+        Some("kept-value"),
+        "bound dispatch copies the allowlisted snapshot name"
+    );
+    assert!(
+        !state.envs.contains_key("DROP"),
+        "snapshot names outside the allowlist never copy: {:?}",
+        state.envs
+    );
+}
+
+#[test]
+fn bound_legacy_workspace_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around `Workspace`,
+    // so a hand-built `Legacy(Workspace)` at top-level bound dispatch
+    // fails with the bound-legacy key instead of silently running the
+    // raw arm. Nested compound bodies stay raw and never reach this
+    // gate.
+    assert_bound_legacy_fails_closed(
+        "WORKSPACE CACHE\n",
+        "Workspace",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_WORKSPACE,
+    );
+}
+
+#[test]
+fn bound_legacy_inherit_env_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around `InheritEnv`,
+    // so a hand-built `Legacy(InheritEnv)` at top-level bound dispatch
+    // fails with the bound-legacy key instead of silently running the
+    // raw arm. Nested compound bodies stay raw and never reach this
+    // gate.
+    assert_bound_legacy_fails_closed(
+        "INHERIT_ENV [KEEP]\n",
+        "InheritEnv",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_INHERIT_ENV,
+    );
+}
+
+#[test]
+fn bound_legacy_isolated_inherit_env_fails_closed() {
+    // Fail-closed pin: the parser never emits top-level
+    // `IsolatedInheritEnv` (it only appears inside `ISOLATED` bodies,
+    // which the static check rejects at top level), so the closure
+    // compiles a same-length `INHERIT_ENV` script while the bound
+    // step hand-holds `Legacy(IsolatedInheritEnv)`. The binder never
+    // emits `Legacy` around it, so bound dispatch fails with the
+    // bound-legacy key instead of silently running the raw arm.
+    let steps = crate::parse_script("INHERIT_ENV [KEEP]\n").expect("parse ok");
+    let bound = vec![super::type_binder::BoundStep {
+        site: super::type_binder::DefSite::from_step(&steps[0]),
+        guard: steps[0].guard.clone(),
+        scope_enter: steps[0].scope_enter,
+        scope_exit: steps[0].scope_exit,
+        kind: super::type_binder::BoundStepKind::Legacy(StepKind::IsolatedInheritEnv {
+            keys: vec!["KEEP".to_string()],
+        }),
+    }];
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("bound Legacy of a migrated kind must fail closed");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_ISOLATED_INHERIT_ENV,
+        "top-level Legacy(IsolatedInheritEnv) never silently runs raw: {err:?}"
+    );
+}
+
+#[test]
 fn dead_assertion_needle_expands_without_retention_miss() {
     // Liveness-blind pre-registration pin: `pre_register_assertions`
     // resolves needles on every syntactic step without `step_live`

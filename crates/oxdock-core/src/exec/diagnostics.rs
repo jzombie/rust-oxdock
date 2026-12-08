@@ -5538,6 +5538,44 @@ pub fn eval_bound_legacy_copy_git(step: &super::type_binder::BoundStep) -> Diagn
     eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_COPY_GIT, "CopyGit", step)
 }
 
+pub const KEY_DSL_EVAL_BOUND_LEGACY_WORKSPACE: &str = "dsl.eval.bound_legacy_workspace";
+
+/// Bound program holds a raw `Workspace` step: the binder never emits
+/// `Legacy` around `StepKind::Workspace`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw
+/// arm.
+pub fn eval_bound_legacy_workspace(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_WORKSPACE, "Workspace", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_INHERIT_ENV: &str = "dsl.eval.bound_legacy_inherit_env";
+
+/// Bound program holds a raw `InheritEnv` step: the binder never emits
+/// `Legacy` around `StepKind::InheritEnv`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw
+/// arm.
+pub fn eval_bound_legacy_inherit_env(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_INHERIT_ENV, "InheritEnv", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_ISOLATED_INHERIT_ENV: &str =
+    "dsl.eval.bound_legacy_isolated_inherit_env";
+
+/// Bound program holds a raw `IsolatedInheritEnv` step: the binder never
+/// emits `Legacy` around `StepKind::IsolatedInheritEnv`, so bound dispatch
+/// reaching one is a binder bug. Takes the bound step for its header
+/// coordinates. Fail-closed: the caller never silently runs it through
+/// the raw arm.
+pub fn eval_bound_legacy_isolated_inherit_env(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(
+        KEY_DSL_EVAL_BOUND_LEGACY_ISOLATED_INHERIT_ENV,
+        "IsolatedInheritEnv",
+        step,
+    )
+}
+
 pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";
 
 /// Bare word in template expansion where only `$` reads a binding.

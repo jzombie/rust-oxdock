@@ -347,18 +347,24 @@ pub enum BoundStepKind {
         to: BoundArg,
         include_dirty: bool,
     },
+    Workspace(oxdock_parser::WorkspaceTarget),
+    InheritEnv {
+        keys: Vec<String>,
+    },
+    IsolatedInheritEnv {
+        keys: Vec<String>,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
 impl BoundStep {
-    /// Single needle-sync owner for the bound loop: migrated `Env`
-    /// keeps the raw needle rule, every other migrated leaf skips
-    /// it, and `Legacy` reuses the raw rule for the still-unmigrated
-    /// env-mutating shapes (both inherit shapes; `Env` itself is
-    /// migrated and its `Legacy` form fails closed in dispatch
-    /// before needle sync is reachable). A new migrated leaf adds
-    /// one arm here, never a restated `matches!` at the dispatch
-    /// site.
+    /// Single needle-sync owner for the bound loop: migrated
+    /// env-mutating leaves keep the raw needle rule, every other
+    /// migrated leaf skips it, and `Legacy` never syncs (all three
+    /// env-mutating shapes are migrated and their `Legacy` forms fail
+    /// closed in dispatch before the post-dispatch sync is reachable).
+    /// A new migrated leaf adds one arm here, never a restated
+    /// `matches!` at the dispatch site.
     pub(crate) fn sync_env_needles(&self) -> bool {
         match &self.kind {
             BoundStepKind::Echo(_)
@@ -378,12 +384,12 @@ impl BoundStep {
             | BoundStepKind::Read(_)
             | BoundStepKind::Archive { .. }
             | BoundStepKind::Unarchive { .. }
-            | BoundStepKind::CopyGit { .. } => false,
-            BoundStepKind::Env { .. } => true,
-            BoundStepKind::Legacy(kind) => matches!(
-                kind,
-                StepKind::InheritEnv { .. } | StepKind::IsolatedInheritEnv { .. }
-            ),
+            | BoundStepKind::CopyGit { .. }
+            | BoundStepKind::Workspace(_)
+            | BoundStepKind::Legacy(_) => false,
+            BoundStepKind::Env { .. }
+            | BoundStepKind::InheritEnv { .. }
+            | BoundStepKind::IsolatedInheritEnv { .. } => true,
         }
     }
 }
@@ -489,6 +495,11 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
                     to: lower_bound_arg(to),
                     include_dirty: *include_dirty,
                 },
+                StepKind::Workspace(target) => BoundStepKind::Workspace(target.clone()),
+                StepKind::InheritEnv { keys } => BoundStepKind::InheritEnv { keys: keys.clone() },
+                StepKind::IsolatedInheritEnv { keys } => {
+                    BoundStepKind::IsolatedInheritEnv { keys: keys.clone() }
+                }
                 _ => BoundStepKind::Legacy(step.kind.clone()),
             };
             BoundStep {

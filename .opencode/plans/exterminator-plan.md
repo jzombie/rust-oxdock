@@ -1829,6 +1829,58 @@ suites, `cargo clippy --workspace --all-targets --all-features
 green (advisories ok, bans ok, licenses ok, sources ok). B2-B10
 SHAs stamp on explicit user commit request.
 
+Slice B11 landed (uncommitted, Workspace plus InheritEnv plus
+IsolatedInheritEnv bound end to end): static-payload env group with
+no new resolver. `BoundStepKind` gains `Workspace(WorkspaceTarget)`
+plus `InheritEnv { keys: Vec<String> }` plus `IsolatedInheritEnv {
+keys: Vec<String> }` (both key vectors clone verbatim, mirroring
+the raw shapes 1:1; the workspace target clones verbatim like
+`Remove`'s `recursive`); lowering adds three arms; `sync_env_needles`
+lists `Workspace` under `false` and both inherit shapes under `true`
+(the last env-mutating `Legacy` forms now fail closed before the
+post-dispatch sync is reachable); dispatch calls
+`handlers::workspace` / `handlers::inherit_env` /
+`handlers::isolated_inherit_env` byte-identical to raw; the raw
+`InheritEnv` arm and the bound arm share one new
+`sync_inherit_env_inner_needles` owner (synthetic single step with
+the consumed keys; today a no-op besides the poisoned-lock error,
+kept shared so both call sites stay byte-identical); `Legacy`
+gains three gate-table arms with three one-line delegators and three
+new `dsl.eval.bound_legacy_*` keys. `Legacy` in `sync_env_needles`
+collapses to `false`: all three env-mutating shapes are migrated, so
+no `Legacy` form syncs (their fail-closed arms run before any
+post-dispatch sync is reachable). Pins:
+`bound_workspace_serves_static_target` (static target asserts
+`Cache { local: false }` verbatim plus `sync_env_needles == false`;
+cwd is seeded off root before dispatch and `CACHE` resets it to the
+filesystem root, so the post-dispatch cwd pins `handlers::workspace`
+ran; a trailing `WRITE` proves the switched filesystem stays usable
+via the shared mock snapshot);
+`bound_inherit_env_serves_io_override` (keys assert verbatim plus
+`sync_env_needles == true`, stages `ExecIo::insert_inherit_env`,
+proves bound dispatch serves the override into `state.envs`);
+`bound_isolated_inherit_env_serves_snapshot` (hand-built raw
+`IsolatedInheritEnv` with allowlist `[KEEP]` lowers 1:1 since the
+parser only emits the shape inside `ISOLATED` bodies; the staged
+snapshot holds both `KEEP` and `DROP`, proving dispatch enforces the
+allowlist instead of copying the whole snapshot);
+three fail-closed pins (workspace and inherit ride the shared
+harness; isolated hand-holds `Legacy(IsolatedInheritEnv)` over a
+compiling `INHERIT_ENV` script since the static check rejects
+top-level isolated allowlists). Neuters: forced-System lowering
+fails the workspace target assert; workspace dispatch no-op leaves
+the seeded cwd off root and fails the cwd assert; key-ignoring bound
+inherit dispatch fails the env assert; allowlist-ignoring bound
+isolated dispatch leaks `DROP` and fails the absent assert; swapped
+workspace, inherit, and isolated keys fail all three fail-closed pins;
+byte-clean restores verified (md5, `cp` restore, never
+`git checkout`). Forty-four bound pins green. Gates:
+`cargo test --workspace --tests --no-fail-fast` 3048/0 across 69
+suites, `cargo clippy --workspace --all-targets --all-features
+-- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok). B2-B11
+SHAs stamp on explicit user commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is
