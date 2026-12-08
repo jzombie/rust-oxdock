@@ -1663,7 +1663,49 @@ Eighteen bound pins green. Gates:
 `cargo test --workspace --tests --no-fail-fast` 3022/0 across 69
 suites, `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
-green (advisories ok, bans ok, licenses ok, sources ok). B2-B6 SHAs
+green (advisories ok, bans ok, licenses ok, sources ok).
+
+Slice B7 landed (uncommitted, SetExecutable plus AppendLine plus
+Remove bound end to end): filesystem-mutation leaf trio with no new
+resolver. `BoundStepKind` gains `SetExecutable(BoundArg)`,
+`AppendLine { path: BoundArg, contents: BoundArg }` (both required,
+unlike the optional-contents `Write`/`Append` pair), and
+`Remove { path: BoundArg, recursive: bool }` (the static `recursive`
+flag passes through verbatim, no resolver of its own); lowering
+applies `lower_bound_arg` to every `Arg` field and copies the bool;
+`sync_env_needles` lists all three under `false`; dispatch resolves
+path-then-contents and calls `handlers::set_executable` /
+`handlers::append_line` / `handlers::remove` byte-identical to raw;
+`Legacy(SetExecutable)` / `Legacy(AppendLine)` / `Legacy(Remove)` fail
+closed with the new `dsl.eval.bound_legacy_set_executable` /
+`dsl.eval.bound_legacy_append_line` / `dsl.eval.bound_legacy_remove`
+keys via one-line delegators. Pins:
+`bound_set_executable_serves_embedded_template` (error-direction by
+design: MockFs rejects all permission changes, so the pin tampers the
+path lit in place and asserts the failure message names
+`served-world.txt`, which a re-lowered run would render as
+`out-world.txt`; the `path` field constant stays private to
+`diagnostics`, hence the message read);
+`bound_append_line_serves_embedded_template` (a bound `WRITE` seeds
+`served-world.txt` with `"a;"`, both path and contents lits tampered
+in place, asserts merged `"a;yo-world\n"` plus `log-world.txt`
+absent, proving path-embed, contents-embed, merge semantics, and the
+trailing-newline behavior that distinguishes `append_line` from
+`append`); `bound_remove_serves_embedded_template` (both
+`served-world.txt` and `log-world.txt` exist up front, the remove-path
+lit tampered in place, asserts the served file gone and the source
+file untouched with `"drop"`); three fail-closed pins with the new
+keys. Neuters: wrong-path dispatch fails the set-executable message
+assert; `append_line`->`write` swap fails the merged-body assert
+(overwrites to `"yo-world"` without the newline merge);
+fixed-contents dispatch fails the interpolation assert; wrong-path
+remove fails both absence and untouched asserts; swapped keys fail all
+three fail-closed pins; byte-clean restores verified (md5, `cp`
+restore, never `git checkout`). Twenty-four bound pins green. Gates:
+`cargo test --workspace --tests --no-fail-fast` 3028/0 across 69
+suites, `cargo clippy --workspace --all-targets --all-features
+-- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok). B2-B7 SHAs
 stamp on explicit user commit request.
 
 ## 7. Acceptance

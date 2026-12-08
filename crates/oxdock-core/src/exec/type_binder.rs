@@ -311,6 +311,15 @@ pub enum BoundStepKind {
         path: BoundArg,
         contents: Option<BoundArg>,
     },
+    SetExecutable(BoundArg),
+    AppendLine {
+        path: BoundArg,
+        contents: BoundArg,
+    },
+    Remove {
+        path: BoundArg,
+        recursive: bool,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -332,7 +341,10 @@ impl BoundStep {
             | BoundStepKind::Exit(_)
             | BoundStepKind::Sleep { .. }
             | BoundStepKind::Write { .. }
-            | BoundStepKind::Append { .. } => false,
+            | BoundStepKind::Append { .. }
+            | BoundStepKind::SetExecutable(_)
+            | BoundStepKind::AppendLine { .. }
+            | BoundStepKind::Remove { .. } => false,
             BoundStepKind::Env { .. } => true,
             BoundStepKind::Legacy(kind) => matches!(
                 kind,
@@ -391,6 +403,17 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
                 StepKind::Append { path, contents } => BoundStepKind::Append {
                     path: lower_bound_arg(path),
                     contents: contents.as_ref().map(lower_bound_arg),
+                },
+                StepKind::SetExecutable { path } => {
+                    BoundStepKind::SetExecutable(lower_bound_arg(path))
+                }
+                StepKind::AppendLine { path, contents } => BoundStepKind::AppendLine {
+                    path: lower_bound_arg(path),
+                    contents: lower_bound_arg(contents),
+                },
+                StepKind::Remove { path, recursive } => BoundStepKind::Remove {
+                    path: lower_bound_arg(path),
+                    recursive: *recursive,
                 },
                 _ => BoundStepKind::Legacy(step.kind.clone()),
             };

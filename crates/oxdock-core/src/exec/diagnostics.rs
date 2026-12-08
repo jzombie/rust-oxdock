@@ -5424,6 +5424,43 @@ pub fn eval_bound_legacy_append(step: &super::type_binder::BoundStep) -> Diagnos
     eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_APPEND, "Append", step)
 }
 
+pub const KEY_DSL_EVAL_BOUND_LEGACY_SET_EXECUTABLE: &str = "dsl.eval.bound_legacy_set_executable";
+
+/// Bound program holds a raw `SetExecutable` step: the binder never
+/// emits `Legacy` around `StepKind::SetExecutable`, so bound dispatch
+/// reaching one is a binder bug. Takes the bound step for its header
+/// coordinates. Fail-closed: the caller never silently runs it through
+/// the raw arm.
+pub fn eval_bound_legacy_set_executable(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(
+        KEY_DSL_EVAL_BOUND_LEGACY_SET_EXECUTABLE,
+        "SetExecutable",
+        step,
+    )
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_APPEND_LINE: &str = "dsl.eval.bound_legacy_append_line";
+
+/// Bound program holds a raw `AppendLine` step: the binder never emits
+/// `Legacy` around `StepKind::AppendLine`, so bound dispatch reaching
+/// one is a binder bug. Takes the bound step for its header
+/// coordinates. Fail-closed: the caller never silently runs it through
+/// the raw arm.
+pub fn eval_bound_legacy_append_line(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_APPEND_LINE, "AppendLine", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_REMOVE: &str = "dsl.eval.bound_legacy_remove";
+
+/// Bound program holds a raw `Remove` step: the binder never emits
+/// `Legacy` around `StepKind::Remove`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw
+/// arm.
+pub fn eval_bound_legacy_remove(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_REMOVE, "Remove", step)
+}
+
 pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";
 
 /// Bare word in template expansion where only `$` reads a binding.

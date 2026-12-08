@@ -1882,6 +1882,22 @@ fn execute_bound_inner<P: ProcessManager>(
                         handlers::append(&mut cx, &path, contents.as_deref())?;
                         Ok(Flow::Done)
                     }
+                    BoundStepKind::SetExecutable(path) => {
+                        let path = super::args::resolve_bound_arg(path, &mut cx)?;
+                        handlers::set_executable(&mut cx, &path)?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::AppendLine { path, contents } => {
+                        let path = super::args::resolve_bound_arg(path, &mut cx)?;
+                        let contents = super::args::resolve_bound_arg(contents, &mut cx)?;
+                        handlers::append_line(&mut cx, &path, &contents)?;
+                        Ok(Flow::Done)
+                    }
+                    BoundStepKind::Remove { path, recursive } => {
+                        let path = super::args::resolve_bound_arg(path, &mut cx)?;
+                        handlers::remove(&mut cx, &path, *recursive)?;
+                        Ok(Flow::Done)
+                    }
                     BoundStepKind::Legacy(kind) => {
                         if matches!(kind, StepKind::Echo(_)) {
                             return Err(step_diag::eval_bound_legacy_echo(bstep));
@@ -1909,6 +1925,15 @@ fn execute_bound_inner<P: ProcessManager>(
                         }
                         if matches!(kind, StepKind::Append { .. }) {
                             return Err(step_diag::eval_bound_legacy_append(bstep));
+                        }
+                        if matches!(kind, StepKind::SetExecutable { .. }) {
+                            return Err(step_diag::eval_bound_legacy_set_executable(bstep));
+                        }
+                        if matches!(kind, StepKind::AppendLine { .. }) {
+                            return Err(step_diag::eval_bound_legacy_append_line(bstep));
+                        }
+                        if matches!(kind, StepKind::Remove { .. }) {
+                            return Err(step_diag::eval_bound_legacy_remove(bstep));
                         }
                         let StepCtx {
                             state,

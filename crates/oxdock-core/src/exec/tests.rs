@@ -8300,6 +8300,401 @@ fn bound_legacy_append_fails_closed() {
 }
 
 #[test]
+fn bound_set_executable_serves_embedded_template() {
+    // Bound-SetExecutable pin: the entry unit lowers the path once at
+    // bind; the test tampers the retained embed and executes through
+    // the bound program, proving dispatch serves the embed rather than
+    // re-lowering the step source. Error-direction by design: MockFs
+    // rejects all permission changes (`fs.mock.perms_unsupported`), so
+    // the pin asserts the failure carries the served path
+    // (`served-world.txt`, which a re-lowered run would render as
+    // `out-world.txt`). The `path` field is set from the resolved
+    // string at the handler call site, so it names exactly the path
+    // dispatch delivered; the field constant stays private to
+    // `diagnostics`, so the pin reads the rendered message, which
+    // embeds the same path verbatim (`SET_EXECUTABLE <path>`).
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $who: STRING = "world"
+        SET_EXECUTABLE "out-{{ $who }}.txt"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Tamper the retained embed in place: re-lowering the step
+    // source would chmod the missing "out-world.txt".
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let path = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::SetExecutable(path) = &mut step.kind {
+                Some(path)
+            } else {
+                None
+            }
+        })
+        .expect("set_executable lowers to BoundStep::SetExecutable");
+    let super::type_binder::BoundArg::Template(template) = path else {
+        panic!("set_executable path lowers to a template");
+    };
+    let super::type_binder::BoundTemplatePart::Lit { text } = &mut template.parts[0] else {
+        panic!("first path part is the file literal");
+    };
+    *text = "served-".to_string();
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("mockfs rejects chmod; the served path names the failure");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_SET_EXECUTABLE_FAILED,
+        "served dispatch reaches the handler: {err:?}"
+    );
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("served-world.txt"),
+        "bound dispatch serves the embedded template, got {text}"
+    );
+    assert!(
+        !text.contains("out-world.txt"),
+        "re-lowered source path must never reach the handler"
+    );
+}
+
+#[test]
+fn bound_legacy_set_executable_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around
+    // `SetExecutable`, so a hand-built `Legacy(SetExecutable)` at
+    // top-level bound dispatch fails with the bound-legacy key instead
+    // of silently running the raw arm. Nested compound bodies stay raw
+    // and never reach this gate.
+    let steps = crate::parse_script(indoc! {r#"
+        SET_EXECUTABLE tool.sh
+    "#})
+    .expect("parse ok");
+    let raw = &steps[0];
+    let bound = vec![super::type_binder::BoundStep {
+        site: super::type_binder::DefSite::from_step(raw),
+        guard: raw.guard.clone(),
+        scope_enter: raw.scope_enter,
+        scope_exit: raw.scope_exit,
+        kind: super::type_binder::BoundStepKind::Legacy(raw.kind.clone()),
+    }];
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("legacy set_executable must fail closed");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_SET_EXECUTABLE,
+        "top-level Legacy(SetExecutable) never silently runs raw: {err:?}"
+    );
+}
+
+#[test]
+fn bound_append_line_serves_embedded_template() {
+    // Bound-AppendLine pin: the entry unit lowers `APPEND_LINE` paths
+    // and contents once at bind; the test tampers both retained embeds
+    // and executes through the bound program, proving dispatch serves
+    // the embeds rather than re-lowering the step sources. A bound
+    // `WRITE` seeds the tampered path first, so the pin proves all
+    // three properties at once: the served path lands in the seeded
+    // file, the served contents interpolate, and `handlers::append_line`
+    // merges with its trailing newline (a `write` call would leave
+    // `"yo-world\n"` alone; a re-lowered path would create
+    // `"log-world.txt"`; re-lowered contents would render `"b-world"`).
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $who: STRING = "world"
+        WRITE "served-world.txt" "a;"
+        APPEND_LINE "log-{{ $who }}.txt" "b-{{ $who }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Tamper both retained embeds in place: re-lowering the step
+    // source would render path "log-world.txt" with "b-world".
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let (path, contents) = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::AppendLine { path, contents } = &mut step.kind
+            {
+                Some((path, contents))
+            } else {
+                None
+            }
+        })
+        .expect("append_line lowers to BoundStep::AppendLine");
+    let super::type_binder::BoundArg::Template(template) = path else {
+        panic!("append_line path lowers to a template");
+    };
+    let super::type_binder::BoundTemplatePart::Lit { text } = &mut template.parts[0] else {
+        panic!("first path part is the file literal");
+    };
+    *text = "served-".to_string();
+    let super::type_binder::BoundArg::Template(template) = contents else {
+        panic!("append_line contents lower to a template");
+    };
+    let super::type_binder::BoundTemplatePart::Lit { text } = &mut template.parts[0] else {
+        panic!("first contents part is the body literal");
+    };
+    *text = "yo-".to_string();
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let files = fs.snapshot();
+    let body = |name: &str| {
+        files
+            .iter()
+            .find(|(k, _)| k.ends_with(name))
+            .map(|(_, v)| String::from_utf8_lossy(v).to_string())
+    };
+    assert_eq!(
+        body("served-world.txt"),
+        Some("a;yo-world\n".into()),
+        "bound dispatch serves both embedded templates and appends a line"
+    );
+    assert_eq!(
+        body("log-world.txt"),
+        None,
+        "re-lowered source path must stay unwritten"
+    );
+}
+
+#[test]
+fn bound_legacy_append_line_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around
+    // `AppendLine`, so a hand-built `Legacy(AppendLine)` at top-level
+    // bound dispatch fails with the bound-legacy key instead of
+    // silently running the raw arm. Nested compound bodies stay raw and
+    // never reach this gate.
+    let steps = crate::parse_script(indoc! {r#"
+        APPEND_LINE out.txt "hi"
+    "#})
+    .expect("parse ok");
+    let raw = &steps[0];
+    let bound = vec![super::type_binder::BoundStep {
+        site: super::type_binder::DefSite::from_step(raw),
+        guard: raw.guard.clone(),
+        scope_enter: raw.scope_enter,
+        scope_exit: raw.scope_exit,
+        kind: super::type_binder::BoundStepKind::Legacy(raw.kind.clone()),
+    }];
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("legacy append_line must fail closed");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_APPEND_LINE,
+        "top-level Legacy(AppendLine) never silently runs raw: {err:?}"
+    );
+}
+
+#[test]
+fn bound_remove_serves_embedded_template() {
+    // Bound-Remove pin: the entry unit lowers the `REMOVE` path once at
+    // bind; the test tampers the retained embed and executes through
+    // the bound program, proving dispatch serves the embed rather than
+    // re-lowering the step source. Both files exist up front, so only
+    // the served path disappears: re-lowering would remove
+    // `"log-world.txt"` instead of `"served-world.txt"`. The static
+    // `recursive` flag passes through untouched (plain-file removal
+    // here); flag shapes migrate with no resolver of their own.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $who: STRING = "world"
+        WRITE "served-world.txt" "keep"
+        WRITE "log-{{ $who }}.txt" "drop"
+        REMOVE "log-{{ $who }}.txt"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Tamper the retained embed in place: re-lowering the step
+    // source would remove "log-world.txt".
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let path = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Remove { path, .. } = &mut step.kind {
+                Some(path)
+            } else {
+                None
+            }
+        })
+        .expect("remove lowers to BoundStep::Remove");
+    let super::type_binder::BoundArg::Template(template) = path else {
+        panic!("remove path lowers to a template");
+    };
+    let super::type_binder::BoundTemplatePart::Lit { text } = &mut template.parts[0] else {
+        panic!("first path part is the file literal");
+    };
+    *text = "served-".to_string();
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let files = fs.snapshot();
+    let body = |name: &str| {
+        files
+            .iter()
+            .find(|(k, _)| k.ends_with(name))
+            .map(|(_, v)| String::from_utf8_lossy(v).to_string())
+    };
+    assert_eq!(
+        body("served-world.txt"),
+        None,
+        "bound dispatch serves the embedded path and removes the served file"
+    );
+    assert_eq!(
+        body("log-world.txt"),
+        Some("drop".into()),
+        "re-lowered source path must stay untouched"
+    );
+}
+
+#[test]
+fn bound_legacy_remove_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around `Remove`,
+    // so a hand-built `Legacy(Remove)` at top-level bound dispatch
+    // fails with the bound-legacy key instead of silently running the
+    // raw arm. Nested compound bodies stay raw and never reach this
+    // gate.
+    let steps = crate::parse_script(indoc! {r#"
+        REMOVE out.txt
+    "#})
+    .expect("parse ok");
+    let raw = &steps[0];
+    let bound = vec![super::type_binder::BoundStep {
+        site: super::type_binder::DefSite::from_step(raw),
+        guard: raw.guard.clone(),
+        scope_enter: raw.scope_enter,
+        scope_exit: raw.scope_exit,
+        kind: super::type_binder::BoundStepKind::Legacy(raw.kind.clone()),
+    }];
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("legacy remove must fail closed");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_REMOVE,
+        "top-level Legacy(Remove) never silently runs raw: {err:?}"
+    );
+}
+
+#[test]
 fn dead_assertion_needle_expands_without_retention_miss() {
     // Liveness-blind pre-registration pin: `pre_register_assertions`
     // resolves needles on every syntactic step without `step_live`
