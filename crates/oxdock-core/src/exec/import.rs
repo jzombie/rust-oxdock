@@ -24,7 +24,7 @@ use oxdock_parser::{
 use oxdock_process::ProcessManager;
 
 use super::state::{ExecState, RawFuncDef, ScopeSiteFrame};
-use super::steps::{ExecuteSteps, Flow, StepCtx, execute_steps};
+use super::steps::{Flow, StepCtx};
 
 /// Import-only read exemption (#310.1): the entry tree stays readable
 /// for `IMPORT` loads when the script file was explicitly named, even
@@ -1005,18 +1005,37 @@ fn ensure_module_init<P: ProcessManager>(
         // nested definitions owner-tag correctly; lexical reads still
         // resolve through the pushed frames first.
         cx.state.module_stack.push(Some(key.to_string()));
-        let flow = execute_steps(ExecuteSteps {
-            state: cx.state,
-            process: cx.process,
-            steps,
-            stdin: cx.stdin.clone(),
-            expose_stdin: false,
-            out: cx.out.clone(),
-            err: cx.err.clone(),
-            out_pipe: cx.out_pipe.clone(),
-            stdin_pipe: cx.stdin_pipe.clone(),
-            wait_at_end: false,
-        });
+        // Bound init bodies dispatch through the retained per-unit
+        // steps (length and needle bookkeeping ride the raw slice).
+        // Misses (never-bound units) and length divergence fail
+        // closed before any init step runs; no raw fallback. The
+        // `Arc` clone keeps the bound slice alive while the state
+        // borrows mutably below. Errors funnel through the shared
+        // unwind below (never early `return`), so failures never
+        // leak init state into the importer.
+        let flow = (|| {
+            let retained = Arc::clone(&cx.state.closure);
+            let bound = retained
+                .steps
+                .get(key)
+                .ok_or_else(|| super::diagnostics::eval_closure_missing(key))?;
+            if bound.len() != steps.len() {
+                return Err(super::diagnostics::eval_closure_missing_scope_diverged());
+            }
+            super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+                state: cx.state,
+                process: cx.process,
+                bound,
+                steps,
+                stdin: cx.stdin.clone(),
+                expose_stdin: false,
+                out: cx.out.clone(),
+                err: cx.err.clone(),
+                out_pipe: cx.out_pipe.clone(),
+                stdin_pipe: cx.stdin_pipe.clone(),
+                wait_at_end: false,
+            })
+        })();
         // Unwind the module context on every path: nested definitions
         // below already owner-tagged while it was up. Restore the
         // caller call depth and drain executed `INHERIT_ENV` keys

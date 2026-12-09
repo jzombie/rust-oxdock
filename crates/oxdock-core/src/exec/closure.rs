@@ -907,81 +907,123 @@ impl<'a, P: oxdock_process::ProcessManager> ClosureBuilder<'a, P> {
         mode: LoadMode,
     ) -> DiagnosticResult<()> {
         for step in steps {
-            // Same shape owner and probe discipline as the old
-            // expansion walk: `Full` needs no probe, harvests probe
-            // the live import stack, and every shape classifies
-            // through the single `ImportDirective::lower` owner.
-            if let Some(parts) = step.kind.import_parts() {
-                let (file_exists, modules_contains) = match parts.kind {
-                    StepImportKind::Full => (false, false),
-                    StepImportKind::Harvest => (
-                        super::import::top_level_file_exists(
-                            &*self.state,
-                            dir,
-                            &self.stack,
-                            parts.path,
-                        ),
-                        self.table.modules.contains_key(parts.path),
-                    ),
-                };
-                match ImportDirective::lower(&step.kind, step.span(), file_exists, modules_contains)
-                {
-                    Some(ImportDirective::FileFull { path, alias, .. }) => {
-                        let target =
-                            super::import::expand_load(&mut *self.state, dir, &self.stack, &path)?;
-                        super::import::record_site(
-                            &mut self.files,
-                            &target,
-                            path,
-                            super::import::ClosureSite {
-                                alias: Some(alias),
-                                func_names: None,
-                                type_names: None,
-                            },
-                        );
-                        let body = std::sync::Arc::clone(&target.body);
-                        let nested = target.nested.clone();
-                        self.stack.push(target.resolved);
-                        self.load_unit(&body, &nested, LoadMode::Full)?;
-                        self.stack.pop();
-                    }
-                    Some(ImportDirective::HostModule { .. }) => {}
-                    Some(ImportDirective::HostTypes { host, types, .. }) => {
-                        check_host_harvest_types(&self.state.type_env, &host, &types)?;
-                    }
-                    Some(ImportDirective::FileHarvest {
-                        path,
+            self.load_kind(&step.kind, step.span(), dir, mode)?;
+        }
+        Ok(())
+    }
+
+    /// One kind's expansion: the leaf check, then the boxed descent,
+    /// then the Full-mode body walk. Single recursion owner for every
+    /// import shape the runtime can execute, so no spelling bypasses
+    /// retention: direct leaves record via `load_import_parts`;
+    /// `WithIo` commands and capture payloads (plus their stackings,
+    /// such as `WITH_IO [stdin=$p] IMPORT ...`) reach the same leaf
+    /// check through the parser-owned `walk_boxed_kinds` descent; step
+    /// bodies plus inline expression blocks (which the `child_bodies`
+    /// owner already covers, including `Expr::Block` interiors) walk
+    /// under `LoadMode::Full` exactly like the old walk. `Timeout`
+    /// bodies ride the `child_bodies` leg (the boxed owner never
+    /// visits them); harvest-loaded files keep the existing `TopOnly`
+    /// boundary. Recursed inside the walker (which takes `FnMut`
+    /// without `Result`), so the first expansion failure stashes and
+    /// returns after the walk.
+    fn load_kind(
+        &mut self,
+        kind: &StepKind,
+        span: Span,
+        dir: &oxdock_fs::GuardedPath,
+        mode: LoadMode,
+    ) -> DiagnosticResult<()> {
+        self.load_import_parts(kind, span.clone(), dir)?;
+        let mut boxed_err: Option<oxdock_diagnostics::Diagnostic> = None;
+        kind.walk_boxed_kinds(&mut |inner| {
+            if boxed_err.is_none()
+                && let Err(e) = self.load_kind(inner, span.clone(), dir, mode)
+            {
+                boxed_err = Some(e);
+            }
+        });
+        if let Some(e) = boxed_err {
+            return Err(e);
+        }
+        if mode == LoadMode::Full {
+            for body in super::import::child_bodies(kind) {
+                self.load_unit(body, dir, LoadMode::Full)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One import leaf's expansion: probe, classify through the
+    /// single `ImportDirective::lower` owner, record the site, and
+    /// recurse into the loaded body. Reached for every kind through
+    /// `load_kind` (which early-returns here on non-import kinds),
+    /// so direct, wrapped, and capture-position leaves expand
+    /// identically.
+    fn load_import_parts(
+        &mut self,
+        kind: &StepKind,
+        span: Span,
+        dir: &oxdock_fs::GuardedPath,
+    ) -> DiagnosticResult<()> {
+        let Some(parts) = kind.import_parts() else {
+            return Ok(());
+        };
+        let (file_exists, modules_contains) = match parts.kind {
+            StepImportKind::Full => (false, false),
+            StepImportKind::Harvest => (
+                super::import::top_level_file_exists(&*self.state, dir, &self.stack, parts.path),
+                self.table.modules.contains_key(parts.path),
+            ),
+        };
+        match ImportDirective::lower(kind, span, file_exists, modules_contains) {
+            Some(ImportDirective::FileFull { path, alias, .. }) => {
+                let target = super::import::expand_load(&mut *self.state, dir, &self.stack, &path)?;
+                super::import::record_site(
+                    &mut self.files,
+                    &target,
+                    path,
+                    super::import::ClosureSite {
+                        alias: Some(alias),
+                        func_names: None,
+                        type_names: None,
+                    },
+                );
+                let body = std::sync::Arc::clone(&target.body);
+                let nested = target.nested.clone();
+                self.stack.push(target.resolved);
+                self.load_unit(&body, &nested, LoadMode::Full)?;
+                self.stack.pop();
+            }
+            Some(ImportDirective::HostModule { .. }) => {}
+            Some(ImportDirective::HostTypes { host, types, .. }) => {
+                check_host_harvest_types(&self.state.type_env, &host, &types)?;
+            }
+            Some(ImportDirective::FileHarvest {
+                path,
+                alias,
+                funcs,
+                types,
+                ..
+            }) => {
+                let target = super::import::expand_load(&mut *self.state, dir, &self.stack, &path)?;
+                super::import::record_site(
+                    &mut self.files,
+                    &target,
+                    path,
+                    super::import::ClosureSite {
                         alias,
-                        funcs,
-                        types,
-                        ..
-                    }) => {
-                        let target =
-                            super::import::expand_load(&mut *self.state, dir, &self.stack, &path)?;
-                        super::import::record_site(
-                            &mut self.files,
-                            &target,
-                            path,
-                            super::import::ClosureSite {
-                                alias,
-                                func_names: Some(funcs),
-                                type_names: Some(types),
-                            },
-                        );
-                        let body = std::sync::Arc::clone(&target.body);
-                        let nested = target.nested.clone();
-                        self.stack.push(target.resolved);
-                        self.load_unit(&body, &nested, LoadMode::TopOnly)?;
-                        self.stack.pop();
-                    }
-                    None => {}
-                }
+                        func_names: Some(funcs),
+                        type_names: Some(types),
+                    },
+                );
+                let body = std::sync::Arc::clone(&target.body);
+                let nested = target.nested.clone();
+                self.stack.push(target.resolved);
+                self.load_unit(&body, &nested, LoadMode::TopOnly)?;
+                self.stack.pop();
             }
-            if mode == LoadMode::Full {
-                for body in super::import::child_bodies(&step.kind) {
-                    self.load_unit(body, dir, LoadMode::Full)?;
-                }
-            }
+            None => {}
         }
         Ok(())
     }

@@ -3407,6 +3407,98 @@ across 69 suites (lib 804/0 = 800 + 4 block pins), `cargo clippy
 bans ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
 --document-private-items` clean (0).
 
+Raw-retirement slice R2-second (uncommitted, `ensure_module_init`
+plus `mcp` dispatch retained bound steps): the remaining two live
+raw entry points migrate; the four raw-only mirrors
+(`for_loop`, `dispatch_async_block`, `dispatch_assign_async`,
+`execute_scoped_steps`) still delete outright in the next slice
+once no live caller remains. `import.rs::ensure_module_init`
+resolves the retained per-unit steps under the module key (miss
+fails closed on `eval_closure_missing(key)`, length divergence on
+the shared diverged key), then dispatches `execute_bound_program`
+over the raw init slice with the identical `Flow` mapping and
+`wait_at_end: false`. No raw fallback anywhere on this path; the
+lookup plus dispatch sit inside the existing outcome closure so
+miss/divergence errors funnel through the shared unwind (module
+stack pop, inherit drain, call-depth restore) instead of an early
+`return` that would leak init state. `mcp.rs` extracts the entry
+top-level run into the `run_entry_top_level` single owner
+(associated function; `init` calls it), with the same miss and
+divergence gates under `ENTRY_UNIT` and the MCP flow-to-boundary
+mapping preserved. Pins (6): `bound_module_init_serves_retained_body`
+(tamper the lib retained `ECHO` template, assert
+`"tampered\nentry-done\n"`), `bound_module_init_missing_fails_closed`
+(cleared table asserts the closure-missing key),
+`bound_module_init_diverged_mirror_fails_closed` (popped body
+asserts the divergence key plus empty capture),
+`bound_mcp_entry_serves_retained_body`,
+`bound_mcp_entry_missing_fails_closed`,
+`bound_mcp_entry_diverged_mirror_fails_closed` (same shapes through
+the extracted owner). Neuters: raw re-dispatch on either site
+fails its serve pin (`"original"` vs `"tampered"`); disabling
+either entry gate still fails closed via the shared inner 1:1
+check (same key), so both gates stay as pre-dispatch
+defense-in-depth parity with `block_value` /
+`execute_call_entry`. Byte-clean restores verified (`cp` from
+backup plus `md5`, never `git checkout`).
+Discovery (load-bearing, fixed in-slice): capture-position
+whole-file imports (`LET $r = IMPORT [...]`, i.e.
+`Bind{Capture(ImportFile)}`) bypassed closure expansion entirely
+(`files: []` in the debug probe), so retention missed the file and
+the new init gate would have regressed working scripts (three
+capture-import tests failed with the gate before the fix). Fix:
+`ClosureBuilder::load_unit` also projects `Bind{Capture(inner)}`
+through a new `load_import_parts` single owner (extracted from the
+inline handling, same `ImportDirective::lower` classification, no
+new shape logic), so capture and top-level leaves record, load,
+and lower identically; `lower_all` picks newly recorded files up
+with no further change. The three capture-import tests pass
+unmodified; static `collect_sites` deliberately untouched (no
+validation-scope change in this slice). Test migrations
+(behavior-preserving, R2-direction): three direct-raw-driver
+tests (`file_import_isolates_bindings_and_env`,
+`file_import_pipe_names_do_not_cross_talk`,
+`file_import_reverts_workdir`) compile first via
+`validate_closure_for_run` (raw driver kept, assertions
+unchanged); `import_file_serves_bound_sig_without_spelling`'s
+hand-built retention gains a lowered `steps` entry, and its
+unseeded probe now asserts the closure-missing key (fail-closed
+supersedes spelling fallback; the wrong-coordinates phase still
+pins the spelling fallback). Amend (review-driven, same
+uncommitted slice): the 1-level `Bind::Capture` patch is replaced
+by a recursive `load_kind` owner (`load_unit` just calls it per
+step). `load_kind` runs the leaf check (caller-side
+`import_parts().is_some()` pre-checks removed since
+`load_import_parts` early-returns), recurses through the
+parser-owned `walk_boxed_kinds` descent (WithIo commands, capture
+payloads, and their stackings; recursed inside the walker with a
+first-error stash because the walker takes `FnMut` without
+`Result`), then walks `child_bodies` under `LoadMode::Full`
+exactly like the old walk (`Timeout` bodies ride this leg since
+the boxed owner never visits them; harvest-loaded files keep the
+`TopOnly` boundary). `Expr::Block` interiors verified covered by
+`child_bodies` by reading (Bind-Expr, Set, Return, Call-arg
+positions) rather than assumed. Empirical shape audit via
+throwaway probes (reverted): statement-level
+`WITH_IO [stdout=$p] IMPORT`, block-nested `WITH_IO` imports, and
+`LET $r = WITH_IO [stdin=$p] IMPORT` all parse but were NOT
+retained pre-fix; `TIMEOUT`-wrapped and plain captures were (via
+`child_bodies`); `WITH_IO [stdout=...]` in capture is a parse
+error (capture sink owns stdout); brace conditions do not parse.
+Post-fix all six shapes retain. New pin
+`bound_module_init_serves_wrapped_capture_body` uses the
+stdin-capture shape (no step-body indirection, so only the boxed
+leg reaches it), tampers the retained lib `RETURN`, asserts
+`"tampered\n"`; a no-boxed-walk neuter fails it at the retention
+expect (miss → closure-missing at runtime), restored byte-clean.
+Net slice diff to be stamped at commit. Gates re-run after the
+amend: `cargo test --workspace --tests --no-fail-fast` 3106/0
+across 69 suites (lib 811/0 = 804 + 7 init/mcp pins), `cargo
+clippy --workspace --all-targets --all-features -- -D warnings`
+clean (0), `cargo fmt --check` clean, `cargo deny check` green
+(advisories ok, bans ok, licenses ok, sources ok), `cargo doc
+--workspace --no-deps --document-private-items` clean (0).
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is
