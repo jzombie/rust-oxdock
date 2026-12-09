@@ -533,6 +533,21 @@ pub enum BoundStepKind {
         cases: Vec<BoundSwitchCase>,
         default_body: Option<Vec<BoundStep>>,
     },
+    /// Stream-override wrapper: `WITH_IO` binds its single wrapped
+    /// command recursively, so an inner migrated leaf dispatches bound
+    /// (an unmigrated inner rides the `Legacy` raw re-dispatch through
+    /// the carried raw command). Bindings clone verbatim: pipe
+    /// endpoints are runtime `$var` lookups against live state, never
+    /// lowered. Stream resolution plus the terminal rule stay in the
+    /// shared handler owner, byte-identical to raw; the inner runs
+    /// through the bound single-kind dispatcher with the resolved
+    /// streams, never a duplicated resolve. Assertion generation plus
+    /// index ride the parent's, so wrapped asserts key the same windows
+    /// as raw; `Flow` propagates unexamined, exactly like raw.
+    WithIo {
+        bindings: Vec<oxdock_parser::IoBinding>,
+        cmd: Box<BoundStepKind>,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -590,6 +605,7 @@ impl BoundStep {
             | BoundStepKind::Timeout { .. }
             | BoundStepKind::Fail { .. }
             | BoundStepKind::Switch { .. }
+            | BoundStepKind::WithIo { .. }
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -648,277 +664,7 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
     steps
         .iter()
         .map(|step| {
-            let kind = match &step.kind {
-                StepKind::Echo(arg) => BoundStepKind::Echo(lower_bound_arg(arg)),
-                StepKind::Env { key, value } => BoundStepKind::Env {
-                    key: key.clone(),
-                    value: lower_bound_arg(value),
-                },
-                StepKind::Run(arg) => BoundStepKind::Run(lower_bound_arg(arg)),
-                StepKind::Workdir(arg) => BoundStepKind::Workdir(lower_bound_arg(arg)),
-                StepKind::Mkdir(arg) => BoundStepKind::Mkdir(lower_bound_arg(arg)),
-                StepKind::Exit(arg) => BoundStepKind::Exit(lower_bound_arg(arg)),
-                StepKind::Sleep { duration } => BoundStepKind::Sleep {
-                    duration: lower_bound_arg(duration),
-                },
-                StepKind::Write { path, contents } => BoundStepKind::Write {
-                    path: lower_bound_arg(path),
-                    contents: contents.as_ref().map(lower_bound_arg),
-                },
-                StepKind::Append { path, contents } => BoundStepKind::Append {
-                    path: lower_bound_arg(path),
-                    contents: contents.as_ref().map(lower_bound_arg),
-                },
-                StepKind::SetExecutable { path } => {
-                    BoundStepKind::SetExecutable(lower_bound_arg(path))
-                }
-                StepKind::AppendLine { path, contents } => BoundStepKind::AppendLine {
-                    path: lower_bound_arg(path),
-                    contents: lower_bound_arg(contents),
-                },
-                StepKind::Remove { path, recursive } => BoundStepKind::Remove {
-                    path: lower_bound_arg(path),
-                    recursive: *recursive,
-                },
-                StepKind::Install { from, to } => BoundStepKind::Install {
-                    from: lower_bound_arg(from),
-                    to: lower_bound_arg(to),
-                },
-                StepKind::Symlink {
-                    from_workspace,
-                    from,
-                    to,
-                } => BoundStepKind::Symlink {
-                    from_workspace: from_workspace.clone(),
-                    from: lower_bound_arg(from),
-                    to: lower_bound_arg(to),
-                },
-                StepKind::Ls(arg) => BoundStepKind::Ls(arg.as_ref().map(lower_bound_arg)),
-                StepKind::Read(arg) => BoundStepKind::Read(arg.as_ref().map(lower_bound_arg)),
-                StepKind::Archive { src, dst, raw } => BoundStepKind::Archive {
-                    src: lower_bound_arg(src),
-                    dst: lower_bound_arg(dst),
-                    raw: *raw,
-                },
-                StepKind::Unarchive {
-                    src,
-                    dst,
-                    max_bytes,
-                } => BoundStepKind::Unarchive {
-                    src: lower_bound_arg(src),
-                    dst: lower_bound_arg(dst),
-                    max_bytes: max_bytes.as_ref().map(lower_bound_arg),
-                },
-                StepKind::CopyGit {
-                    rev,
-                    from,
-                    to,
-                    include_dirty,
-                } => BoundStepKind::CopyGit {
-                    rev: lower_bound_arg(rev),
-                    from: lower_bound_arg(from),
-                    to: lower_bound_arg(to),
-                    include_dirty: *include_dirty,
-                },
-                StepKind::Workspace(target) => BoundStepKind::Workspace(target.clone()),
-                StepKind::InheritEnv { keys } => BoundStepKind::InheritEnv { keys: keys.clone() },
-                StepKind::IsolatedInheritEnv { keys } => {
-                    BoundStepKind::IsolatedInheritEnv { keys: keys.clone() }
-                }
-                StepKind::ReadLine { var } => BoundStepKind::ReadLine { var: var.clone() },
-                StepKind::Prompt {
-                    var,
-                    message,
-                    default,
-                } => BoundStepKind::Prompt {
-                    var: var.clone(),
-                    message: lower_bound_arg(message),
-                    default: default.as_ref().map(lower_bound_arg),
-                },
-                StepKind::Set { var, expr } => BoundStepKind::Set {
-                    var: var.clone(),
-                    expr: expr.clone(),
-                },
-                StepKind::Await { var } => BoundStepKind::Await { var: var.clone() },
-                StepKind::Cancel { var } => BoundStepKind::Cancel { var: var.clone() },
-                StepKind::TypeAlias { .. } => BoundStepKind::TypeAlias,
-                StepKind::Copy {
-                    from_workspace,
-                    from_host,
-                    to_host,
-                    from,
-                    to,
-                } => BoundStepKind::Copy {
-                    from_workspace: from_workspace.clone(),
-                    from_host: *from_host,
-                    to_host: *to_host,
-                    from: lower_bound_arg(from),
-                    to: lower_bound_arg(to),
-                },
-                StepKind::RunExec { argv } => BoundStepKind::RunExec {
-                    argv: argv.iter().map(lower_bound_arg).collect(),
-                },
-                StepKind::ListAppend { list, item } => BoundStepKind::ListAppend {
-                    list: list.clone(),
-                    item: lower_bound_arg(item),
-                },
-                StepKind::AssertEq {
-                    hash,
-                    actual,
-                    expected,
-                } => BoundStepKind::AssertEq {
-                    hash: hash.clone(),
-                    actual: lower_bound_assert_target(actual),
-                    expected: expected.as_ref().map(lower_bound_arg),
-                },
-                StepKind::AssertNe {
-                    hash,
-                    actual,
-                    expected,
-                } => BoundStepKind::AssertNe {
-                    hash: hash.clone(),
-                    actual: lower_bound_assert_target(actual),
-                    expected: expected.as_ref().map(lower_bound_arg),
-                },
-                StepKind::AssertContains { haystack, needle } => BoundStepKind::AssertContains {
-                    haystack: lower_bound_assert_target(haystack),
-                    needle: lower_bound_arg(needle),
-                },
-                StepKind::Expand { path, overrides } => BoundStepKind::Expand {
-                    path: path.as_ref().map(lower_bound_arg),
-                    overrides: overrides
-                        .iter()
-                        .map(|(key, value)| (key.clone(), lower_bound_arg(value)))
-                        .collect(),
-                },
-                StepKind::Bind {
-                    var,
-                    decl_type,
-                    is_const,
-                    rhs,
-                } => match rhs {
-                    oxdock_parser::BindRhs::Expr(expr) => BoundStepKind::Bind {
-                        var: var.clone(),
-                        decl_type: decl_type.clone(),
-                        is_const: *is_const,
-                        expr: expr.clone(),
-                    },
-                    oxdock_parser::BindRhs::Await { task_var } => BoundStepKind::BindAwait {
-                        var: var.clone(),
-                        decl_type: decl_type.clone(),
-                        is_const: *is_const,
-                        task_var: task_var.clone(),
-                    },
-                    _ => BoundStepKind::Legacy(step.kind.clone()),
-                },
-                StepKind::Break => BoundStepKind::Break,
-                StepKind::Continue => BoundStepKind::Continue,
-                // `is_bare` is display-only (bare `RETURN` synthesizes
-                // the empty-string `expr` at parse): raw dispatch
-                // ignores it too, so the bound shape carries only the
-                // evaluated payload, never a dead flag.
-                StepKind::Return { expr, .. } => BoundStepKind::Return {
-                    expr: expr.as_ref().clone(),
-                },
-                // First recursive body: the inner slice lowers through
-                // the same owner, so bound and raw stay 1:1 at every
-                // depth and inner dispatch needs no second walk.
-                StepKind::Isolated { body } => BoundStepKind::Isolated {
-                    body: lower_bound_steps(body),
-                },
-                // Second recursive body: the loop condition clones once
-                // (evaluation stays in the shared arg reader,
-                // byte-identical to raw) and the inner slice lowers
-                // through the same owner, so bound and raw stay 1:1 at
-                // every depth.
-                StepKind::While { cond, body } => BoundStepKind::While {
-                    cond: cond.as_ref().clone(),
-                    body: lower_bound_steps(body),
-                },
-                // Third recursive body: the head guard clones once and
-                // every branch (each `ELSE IF` guard plus body, the
-                // `ELSE` body) lowers through the same owner, so bound
-                // and raw stay 1:1 at every depth.
-                StepKind::If {
-                    cond,
-                    then_body,
-                    else_ifs,
-                    else_body,
-                } => BoundStepKind::If {
-                    cond: cond.as_ref().clone(),
-                    then_body: lower_bound_steps(then_body),
-                    else_ifs: else_ifs
-                        .iter()
-                        .map(|(guard, body)| BoundElseIf {
-                            cond: guard.as_ref().clone(),
-                            body: lower_bound_steps(body),
-                        })
-                        .collect(),
-                    else_body: else_body.as_ref().map(|body| lower_bound_steps(body)),
-                },
-                // Fourth recursive body: the head expression clones once
-                // (evaluation stays in the shared arg reader,
-                // byte-identical to raw), the loop-variable spellings
-                // clone once, and the body lowers through the same owner,
-                // so bound and raw stay 1:1 at every depth.
-                StepKind::For {
-                    key_var,
-                    key_type,
-                    var,
-                    var_type,
-                    in_expr,
-                    body,
-                } => BoundStepKind::For {
-                    key_var: key_var.clone(),
-                    key_type: key_type.clone(),
-                    var: var.clone(),
-                    var_type: var_type.clone(),
-                    in_expr: in_expr.clone(),
-                    body: lower_bound_steps(body),
-                },
-                // Fifth recursive body: the duration pre-lowers once
-                // (resolution stays in the shared arg reader,
-                // byte-identical to raw) and the body lowers through
-                // the same owner, so bound and raw stay 1:1.
-                StepKind::Timeout { duration, body } => BoundStepKind::Timeout {
-                    duration: lower_bound_arg(duration),
-                    body: lower_bound_steps(body),
-                },
-                // Sixth recursive body: the optional code plus message
-                // pre-lower once (resolution stays in the shared arg
-                // readers, byte-identical to raw) and the body lowers
-                // through the same owner, so bound and raw stay 1:1.
-                StepKind::Fail {
-                    code,
-                    message,
-                    body,
-                } => BoundStepKind::Fail {
-                    code: code.as_ref().map(lower_bound_arg),
-                    message: message.as_ref().map(lower_bound_arg),
-                    body: lower_bound_steps(body),
-                },
-                // Seventh recursive body: the discriminant (when
-                // present) clones once and every arm (each `CASE`
-                // value list plus body, the `DEFAULT` body) lowers
-                // through the same owner, so bound and raw stay 1:1
-                // at every depth.
-                StepKind::Switch {
-                    discriminant,
-                    cases,
-                    default_body,
-                } => BoundStepKind::Switch {
-                    discriminant: discriminant.as_deref().cloned(),
-                    cases: cases
-                        .iter()
-                        .map(|(values, body)| BoundSwitchCase {
-                            values: values.clone(),
-                            body: lower_bound_steps(body),
-                        })
-                        .collect(),
-                    default_body: default_body.as_ref().map(|body| lower_bound_steps(body)),
-                },
-                _ => BoundStepKind::Legacy(step.kind.clone()),
-            };
+            let kind = lower_bound_kind(&step.kind);
             BoundStep {
                 site: DefSite::from_step(step),
                 guard: step.guard.clone(),
@@ -928,6 +674,292 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
             }
         })
         .collect()
+}
+
+/// Single kind-structure owner for the lowering walk: one `StepKind`
+/// in, one `BoundStepKind` out. Top-level steps ride it per step;
+/// single-command wrappers (`WITH_IO`) ride it for the wrapped
+/// command, so the wrapped structure lowers through the same owner
+/// and bound stays 1:1 with raw at every depth with no second walk.
+fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
+    match kind {
+        StepKind::Echo(arg) => BoundStepKind::Echo(lower_bound_arg(arg)),
+        StepKind::Env { key, value } => BoundStepKind::Env {
+            key: key.clone(),
+            value: lower_bound_arg(value),
+        },
+        StepKind::Run(arg) => BoundStepKind::Run(lower_bound_arg(arg)),
+        StepKind::Workdir(arg) => BoundStepKind::Workdir(lower_bound_arg(arg)),
+        StepKind::Mkdir(arg) => BoundStepKind::Mkdir(lower_bound_arg(arg)),
+        StepKind::Exit(arg) => BoundStepKind::Exit(lower_bound_arg(arg)),
+        StepKind::Sleep { duration } => BoundStepKind::Sleep {
+            duration: lower_bound_arg(duration),
+        },
+        StepKind::Write { path, contents } => BoundStepKind::Write {
+            path: lower_bound_arg(path),
+            contents: contents.as_ref().map(lower_bound_arg),
+        },
+        StepKind::Append { path, contents } => BoundStepKind::Append {
+            path: lower_bound_arg(path),
+            contents: contents.as_ref().map(lower_bound_arg),
+        },
+        StepKind::SetExecutable { path } => BoundStepKind::SetExecutable(lower_bound_arg(path)),
+        StepKind::AppendLine { path, contents } => BoundStepKind::AppendLine {
+            path: lower_bound_arg(path),
+            contents: lower_bound_arg(contents),
+        },
+        StepKind::Remove { path, recursive } => BoundStepKind::Remove {
+            path: lower_bound_arg(path),
+            recursive: *recursive,
+        },
+        StepKind::Install { from, to } => BoundStepKind::Install {
+            from: lower_bound_arg(from),
+            to: lower_bound_arg(to),
+        },
+        StepKind::Symlink {
+            from_workspace,
+            from,
+            to,
+        } => BoundStepKind::Symlink {
+            from_workspace: from_workspace.clone(),
+            from: lower_bound_arg(from),
+            to: lower_bound_arg(to),
+        },
+        StepKind::Ls(arg) => BoundStepKind::Ls(arg.as_ref().map(lower_bound_arg)),
+        StepKind::Read(arg) => BoundStepKind::Read(arg.as_ref().map(lower_bound_arg)),
+        StepKind::Archive { src, dst, raw } => BoundStepKind::Archive {
+            src: lower_bound_arg(src),
+            dst: lower_bound_arg(dst),
+            raw: *raw,
+        },
+        StepKind::Unarchive {
+            src,
+            dst,
+            max_bytes,
+        } => BoundStepKind::Unarchive {
+            src: lower_bound_arg(src),
+            dst: lower_bound_arg(dst),
+            max_bytes: max_bytes.as_ref().map(lower_bound_arg),
+        },
+        StepKind::CopyGit {
+            rev,
+            from,
+            to,
+            include_dirty,
+        } => BoundStepKind::CopyGit {
+            rev: lower_bound_arg(rev),
+            from: lower_bound_arg(from),
+            to: lower_bound_arg(to),
+            include_dirty: *include_dirty,
+        },
+        StepKind::Workspace(target) => BoundStepKind::Workspace(target.clone()),
+        StepKind::InheritEnv { keys } => BoundStepKind::InheritEnv { keys: keys.clone() },
+        StepKind::IsolatedInheritEnv { keys } => {
+            BoundStepKind::IsolatedInheritEnv { keys: keys.clone() }
+        }
+        StepKind::ReadLine { var } => BoundStepKind::ReadLine { var: var.clone() },
+        StepKind::Prompt {
+            var,
+            message,
+            default,
+        } => BoundStepKind::Prompt {
+            var: var.clone(),
+            message: lower_bound_arg(message),
+            default: default.as_ref().map(lower_bound_arg),
+        },
+        StepKind::Set { var, expr } => BoundStepKind::Set {
+            var: var.clone(),
+            expr: expr.clone(),
+        },
+        StepKind::Await { var } => BoundStepKind::Await { var: var.clone() },
+        StepKind::Cancel { var } => BoundStepKind::Cancel { var: var.clone() },
+        StepKind::TypeAlias { .. } => BoundStepKind::TypeAlias,
+        StepKind::Copy {
+            from_workspace,
+            from_host,
+            to_host,
+            from,
+            to,
+        } => BoundStepKind::Copy {
+            from_workspace: from_workspace.clone(),
+            from_host: *from_host,
+            to_host: *to_host,
+            from: lower_bound_arg(from),
+            to: lower_bound_arg(to),
+        },
+        StepKind::RunExec { argv } => BoundStepKind::RunExec {
+            argv: argv.iter().map(lower_bound_arg).collect(),
+        },
+        StepKind::ListAppend { list, item } => BoundStepKind::ListAppend {
+            list: list.clone(),
+            item: lower_bound_arg(item),
+        },
+        StepKind::AssertEq {
+            hash,
+            actual,
+            expected,
+        } => BoundStepKind::AssertEq {
+            hash: hash.clone(),
+            actual: lower_bound_assert_target(actual),
+            expected: expected.as_ref().map(lower_bound_arg),
+        },
+        StepKind::AssertNe {
+            hash,
+            actual,
+            expected,
+        } => BoundStepKind::AssertNe {
+            hash: hash.clone(),
+            actual: lower_bound_assert_target(actual),
+            expected: expected.as_ref().map(lower_bound_arg),
+        },
+        StepKind::AssertContains { haystack, needle } => BoundStepKind::AssertContains {
+            haystack: lower_bound_assert_target(haystack),
+            needle: lower_bound_arg(needle),
+        },
+        StepKind::Expand { path, overrides } => BoundStepKind::Expand {
+            path: path.as_ref().map(lower_bound_arg),
+            overrides: overrides
+                .iter()
+                .map(|(key, value)| (key.clone(), lower_bound_arg(value)))
+                .collect(),
+        },
+        StepKind::Bind {
+            var,
+            decl_type,
+            is_const,
+            rhs,
+        } => match rhs {
+            oxdock_parser::BindRhs::Expr(expr) => BoundStepKind::Bind {
+                var: var.clone(),
+                decl_type: decl_type.clone(),
+                is_const: *is_const,
+                expr: expr.clone(),
+            },
+            oxdock_parser::BindRhs::Await { task_var } => BoundStepKind::BindAwait {
+                var: var.clone(),
+                decl_type: decl_type.clone(),
+                is_const: *is_const,
+                task_var: task_var.clone(),
+            },
+            _ => BoundStepKind::Legacy(kind.clone()),
+        },
+        StepKind::Break => BoundStepKind::Break,
+        StepKind::Continue => BoundStepKind::Continue,
+        // `is_bare` is display-only (bare `RETURN` synthesizes
+        // the empty-string `expr` at parse): raw dispatch
+        // ignores it too, so the bound shape carries only the
+        // evaluated payload, never a dead flag.
+        StepKind::Return { expr, .. } => BoundStepKind::Return {
+            expr: expr.as_ref().clone(),
+        },
+        // First recursive body: the inner slice lowers through
+        // the same owner, so bound and raw stay 1:1 at every
+        // depth and inner dispatch needs no second walk.
+        StepKind::Isolated { body } => BoundStepKind::Isolated {
+            body: lower_bound_steps(body),
+        },
+        // Second recursive body: the loop condition clones once
+        // (evaluation stays in the shared arg reader,
+        // byte-identical to raw) and the inner slice lowers
+        // through the same owner, so bound and raw stay 1:1 at
+        // every depth.
+        StepKind::While { cond, body } => BoundStepKind::While {
+            cond: cond.as_ref().clone(),
+            body: lower_bound_steps(body),
+        },
+        // Third recursive body: the head guard clones once and
+        // every branch (each `ELSE IF` guard plus body, the
+        // `ELSE` body) lowers through the same owner, so bound
+        // and raw stay 1:1 at every depth.
+        StepKind::If {
+            cond,
+            then_body,
+            else_ifs,
+            else_body,
+        } => BoundStepKind::If {
+            cond: cond.as_ref().clone(),
+            then_body: lower_bound_steps(then_body),
+            else_ifs: else_ifs
+                .iter()
+                .map(|(guard, body)| BoundElseIf {
+                    cond: guard.as_ref().clone(),
+                    body: lower_bound_steps(body),
+                })
+                .collect(),
+            else_body: else_body.as_ref().map(|body| lower_bound_steps(body)),
+        },
+        // Fourth recursive body: the head expression clones once
+        // (evaluation stays in the shared arg reader,
+        // byte-identical to raw), the loop-variable spellings
+        // clone once, and the body lowers through the same owner,
+        // so bound and raw stay 1:1 at every depth.
+        StepKind::For {
+            key_var,
+            key_type,
+            var,
+            var_type,
+            in_expr,
+            body,
+        } => BoundStepKind::For {
+            key_var: key_var.clone(),
+            key_type: key_type.clone(),
+            var: var.clone(),
+            var_type: var_type.clone(),
+            in_expr: in_expr.clone(),
+            body: lower_bound_steps(body),
+        },
+        // Fifth recursive body: the duration pre-lowers once
+        // (resolution stays in the shared arg reader,
+        // byte-identical to raw) and the body lowers through
+        // the same owner, so bound and raw stay 1:1.
+        StepKind::Timeout { duration, body } => BoundStepKind::Timeout {
+            duration: lower_bound_arg(duration),
+            body: lower_bound_steps(body),
+        },
+        // Sixth recursive body: the optional code plus message
+        // pre-lower once (resolution stays in the shared arg
+        // readers, byte-identical to raw) and the body lowers
+        // through the same owner, so bound and raw stay 1:1.
+        StepKind::Fail {
+            code,
+            message,
+            body,
+        } => BoundStepKind::Fail {
+            code: code.as_ref().map(lower_bound_arg),
+            message: message.as_ref().map(lower_bound_arg),
+            body: lower_bound_steps(body),
+        },
+        // Seventh recursive body: the discriminant (when
+        // present) clones once and every arm (each `CASE`
+        // value list plus body, the `DEFAULT` body) lowers
+        // through the same owner, so bound and raw stay 1:1
+        // at every depth.
+        StepKind::Switch {
+            discriminant,
+            cases,
+            default_body,
+        } => BoundStepKind::Switch {
+            discriminant: discriminant.as_deref().cloned(),
+            cases: cases
+                .iter()
+                .map(|(values, body)| BoundSwitchCase {
+                    values: values.clone(),
+                    body: lower_bound_steps(body),
+                })
+                .collect(),
+            default_body: default_body.as_ref().map(|body| lower_bound_steps(body)),
+        },
+        // Eighth single-command wrapper: the bindings clone
+        // verbatim (pipe endpoints resolve against live state
+        // at dispatch, never lowered) and the wrapped command
+        // lowers through the same kind owner, so bound and raw
+        // stay 1:1 with no second walk.
+        StepKind::WithIo { bindings, cmd } => BoundStepKind::WithIo {
+            bindings: bindings.clone(),
+            cmd: Box::new(lower_bound_kind(cmd)),
+        },
+        _ => BoundStepKind::Legacy(kind.clone()),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

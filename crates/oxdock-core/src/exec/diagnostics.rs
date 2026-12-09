@@ -5845,6 +5845,17 @@ pub fn eval_bound_legacy_switch(step: &super::type_binder::BoundStep) -> Diagnos
     eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_SWITCH, "Switch", step)
 }
 
+pub const KEY_DSL_EVAL_BOUND_LEGACY_WITH_IO: &str = "dsl.eval.bound_legacy_with_io";
+
+/// Bound program holds a raw `WithIo` step: the binder never emits
+/// `Legacy` around `StepKind::WithIo`, so bound dispatch reaching one
+/// is a binder bug. Takes the bound step for its header coordinates.
+/// Fail-closed: the caller never silently runs it through the raw
+/// arm.
+pub fn eval_bound_legacy_with_io(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_WITH_IO, "WithIo", step)
+}
+
 pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";
 
 /// Bare word in template expansion where only `$` reads a binding.

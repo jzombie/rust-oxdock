@@ -37,7 +37,7 @@ use super::io::{StreamHandle, TaskTee, TeeStream, write_stderr, write_stdout};
 use super::native::FuncBody;
 use super::state::{CallSiteFrame, ExecState, MAX_CALL_DEPTH, RawFuncDef, TaskPhase};
 use super::steps::{Flow, StepCtx, TtyRequest};
-use super::type_binder::{BoundElseIf, BoundStep, BoundSwitchCase, DefSite};
+use super::type_binder::{BoundElseIf, BoundStep, BoundStepKind, BoundSwitchCase, DefSite};
 use oxdock_pipe::{KeeperGuard, PipeHandle, PipeInner, SharedOutput};
 
 /// Map a Flow reaching a context-free boundary (pipeline top, thread join)
@@ -2248,6 +2248,67 @@ pub(crate) fn with_io<P: ProcessManager>(
         tty,
         site: cx.site,
     })
+}
+
+/// Bound `WITH_IO` inputs bundled: the bound bindings plus wrapped
+/// command alongside the raw mirror command (shape inspection for
+/// stream resolution rides raw, byte-identical) and the enclosing
+/// step for fail-closed coordinates plus assertion identity. One
+/// struct parameter, never positional soup.
+pub(crate) struct WithIoBound<'a> {
+    pub bindings: &'a [IoBinding],
+    pub cmd: &'a BoundStepKind,
+    pub raw_cmd: &'a StepKind,
+    pub bstep: &'a BoundStep,
+    pub idx: usize,
+    pub generation: usize,
+}
+
+/// Bound mirror of [`with_io`]: the same stream-resolution owner over
+/// the bound single-kind dispatcher. Bindings resolve against live
+/// state exactly like raw (pipe endpoints are runtime `$var`
+/// lookups, never lowered); the inner dispatches bound (an unmigrated
+/// inner rides its `Legacy` raw re-dispatch through the carried raw
+/// command). Assertion generation plus index ride the parent's, so
+/// wrapped asserts key the same windows as raw; `Flow` propagates
+/// unexamined, exactly like raw.
+pub(crate) fn with_io_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: WithIoBound<'_>,
+) -> DiagnosticResult<Flow> {
+    let WithIoBound {
+        bindings,
+        cmd,
+        raw_cmd,
+        bstep,
+        idx,
+        generation,
+    } = args;
+    let (step_stdin, next_expose_stdin, step_stdout, step_stderr, out_pipe, stdin_pipe) =
+        resolve_io_streams(cx, bindings, raw_cmd)?;
+    let tty = tty_request(bindings, raw_cmd)?;
+    let inner = StepCtx {
+        state: cx.state,
+        process: cx.process,
+        stdin: step_stdin,
+        expose_stdin: next_expose_stdin,
+        out: step_stdout,
+        err: step_stderr,
+        out_pipe,
+        stdin_pipe,
+        tty,
+        site: cx.site,
+    };
+    super::steps::dispatch_bound_kind(
+        inner,
+        super::steps::BoundDispatch {
+            kind: cmd,
+            raw: raw_cmd,
+            bstep,
+            idx,
+            generation,
+        },
+    )
 }
 
 /// Extract the pty request from `WITH_IO` bindings, enforcing the

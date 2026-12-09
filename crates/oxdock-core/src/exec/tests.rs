@@ -12759,6 +12759,382 @@ fn bound_legacy_switch_fails_closed() {
 }
 
 #[test]
+fn bound_with_io_serves_inner_embed() {
+    // Bound-WithIo serve pin: the eighth single-command wrapper.
+    // Lowering maps the wrapped command through the same kind owner,
+    // so the retained inner `Echo` carries its pre-lowered embed; the
+    // test tampers it and executes through the bound program, proving
+    // inner dispatch serves the embed rather than re-lowering or
+    // running the raw command. The rerouted stdout lands in the pipe
+    // and `READ_LINE` plus the trailing `ECHO` carry it to the
+    // captured sink. A lowering neuter emitting `Legacy(WithIo)`
+    // fails closed at the new gate; a dispatch neuter skipping the
+    // inner serves empty output.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $p: PIPE
+        WITH_IO [stdout=$p] ECHO "hi world"
+        WITH_IO [stdin=$p] READ_LINE $got
+        ECHO "{{ $got }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Tamper the retained inner embed: the raw command still renders
+    // "hi world", the bound command serves "tampered world".
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let echo = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::WithIo { cmd, .. } = &mut step.kind {
+                if let super::type_binder::BoundStepKind::Echo(arg) = cmd.as_mut() {
+                    Some(arg)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .expect("with_io lowers its wrapped echo");
+    tamper_bound_template(echo, "hi world", "tampered world");
+    let outer_sync = bound
+        .iter()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::WithIo { .. } = &step.kind {
+                Some(step.sync_env_needles())
+            } else {
+                None
+            }
+        })
+        .expect("with_io lowers to BoundStepKind::WithIo");
+    assert!(!outer_sync, "with_io never syncs assertion needles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "tampered world\n",
+        "bound dispatch serves the wrapped embed through the pipe"
+    );
+}
+
+#[test]
+fn bound_with_io_threads_stdin_to_assert() {
+    // Bound-WithIo stdin pin: a wrapped `ASSERT_CONTAINS stdout` with
+    // piped stdin consumes the pipe through a local window (Mode 1),
+    // checking the needle against the stdin content and forwarding it
+    // to the outer sink. The bound run forwards `"hello\n"`, proving
+    // the wrapper resolves stdin from the pipe and dispatches the
+    // wrapped assert bound rather than re-lowering or running raw. A
+    // stdin-resolution neuter (Null instead of the pipe) skips Mode 1
+    // and fails on the empty pre-registered window.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $p: PIPE
+        WITH_IO [stdout=$p] ECHO "hello"
+        WITH_IO [stdin=$p] ASSERT_CONTAINS stdout "hello"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    assert!(
+        matches!(
+            bound[2].kind,
+            super::type_binder::BoundStepKind::WithIo { .. }
+        ),
+        "assert wrapper lowers to BoundStepKind::WithIo",
+    );
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "hello\n",
+        "bound dispatch forwards the consumed stdin to the outer sink"
+    );
+}
+
+#[test]
+fn bound_with_io_compound_inner_dispatches_bound() {
+    // Bound-WithIo compound pin: the wrapped command is itself a
+    // migrated compound (`WHILE`), so the wrapper pairs the bound
+    // body with the carried raw mirror through the shared dispatcher.
+    // The test tampers the retained inner-loop embed and asserts the
+    // pipe round-trips it, proving the nested pairing stays 1:1
+    // through the wrapper. A pairing neuter (raw `IF` under a bound
+    // `While`) fails closed on the scope divergence key.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $p: PIPE
+        LET $n: INT = 0
+        WITH_IO [stdout=$p] WHILE $n < 1 {
+            ECHO "hi world"
+            $n = 1
+        }
+        WITH_IO [stdin=$p] READ_LINE $got
+        ECHO "{{ $got }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let echo = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::WithIo { cmd, .. } = &mut step.kind {
+                if let super::type_binder::BoundStepKind::While { body, .. } = cmd.as_mut() {
+                    body.iter_mut().find_map(|inner| {
+                        if let super::type_binder::BoundStepKind::Echo(arg) = &mut inner.kind {
+                            Some(arg)
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .expect("with_io lowers its wrapped while body");
+    tamper_bound_template(echo, "hi world", "tampered world");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "tampered world\n",
+        "bound dispatch serves the wrapped loop embed through the pipe"
+    );
+}
+
+#[test]
+fn bound_with_io_legacy_inner_rides_raw() {
+    // Bound-WithIo legacy pin: the wrapped command is unmigrated
+    // (`Call`), so lowering keeps it as `Legacy` and the wrapper
+    // rides the raw re-dispatch with the resolved streams. The callee
+    // writes into the pipe and the outer read carries it to the sink,
+    // proving unresolved inners keep working through the wrapper. A
+    // dispatch neuter skipping the inner serves empty output.
+    let steps = crate::parse_script(indoc! {r#"
+        FUNC HELPER(): VOID {
+            ECHO "hi world"
+        }
+        LET $p: PIPE
+        WITH_IO [stdout=$p] HELPER()
+        WITH_IO [stdin=$p] READ_LINE $got
+        ECHO "{{ $got }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let inner_is_legacy = bound.iter().any(|step| {
+        if let super::type_binder::BoundStepKind::WithIo { cmd, .. } = &step.kind {
+            matches!(cmd.as_ref(), super::type_binder::BoundStepKind::Legacy(_))
+        } else {
+            false
+        }
+    });
+    assert!(inner_is_legacy, "with_io keeps its unmigrated call raw");
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "hi world\n",
+        "bound dispatch runs the legacy inner through the pipe"
+    );
+}
+
+#[test]
+fn bound_with_io_propagates_return() {
+    // Bound-WithIo return pin: `Flow` passes through the wrapper
+    // unexamined, mirroring raw. Compiles `WITH_IO [stdout=$p] ECHO
+    // "hi"`, asserts lowering produced the inner `Echo` (not
+    // `Legacy`), then swaps the inner kind for `Return` and asserts
+    // `Flow::Return` escapes the bound `WithIo` with the outer index
+    // (proving the wrapper threads the parent identity, not zero).
+    // The parser never nests `RETURN` under `WITH_IO`, so the signal
+    // is placed by hand while lowering of `Return` rides the B20 pin.
+    // A swallow neuter mapping the inner flow to `Done` runs green
+    // instead of propagating and fails the `matches!`.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $p: PIPE
+        WITH_IO [stdout=$p] ECHO "hi"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let cmd = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::WithIo { cmd, .. } = &mut step.kind {
+                Some(cmd.as_mut())
+            } else {
+                None
+            }
+        })
+        .expect("with_io lowers to BoundStepKind::WithIo");
+    assert!(
+        matches!(cmd, super::type_binder::BoundStepKind::Echo(_)),
+        "with_io lowers its wrapped echo before the return swap",
+    );
+    *cmd = super::type_binder::BoundStepKind::Return {
+        expr: oxdock_parser::Expr::Literal(oxdock_parser::Value::int(42)),
+    };
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    let flow = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    match flow {
+        super::steps::Flow::Return { idx, value } => {
+            assert_eq!(idx, 1, "return carries the outer with_io index");
+            assert_eq!(
+                value,
+                oxdock_parser::Value::int(42),
+                "bound dispatch propagates the inner return value"
+            );
+        }
+        other => panic!("expected Flow::Return, got {other:?}"),
+    }
+}
+
+#[test]
+fn bound_legacy_with_io_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around `WithIo`,
+    // so a hand-built `Legacy(WithIo)` at top-level bound dispatch fails
+    // with the bound-legacy key instead of silently running the raw
+    // arm. Rides the hand-held harness (a `WITH_IO` step needs a pipe
+    // declaration, so no one-line script form serves the shared
+    // harness).
+    assert_bound_legacy_kind_fails_closed(
+        StepKind::WithIo {
+            bindings: vec![IoBinding {
+                stream: IoStream::Stdout,
+                pipe: Some(oxdock_parser::PipeTarget::Var { name: "p".into() }),
+            }],
+            cmd: Box::new(StepKind::Echo("hi".into())),
+        },
+        "WithIo",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_WITH_IO,
+    );
+}
+
+#[test]
 fn bound_workspace_serves_static_target() {
     // Bound-Workspace pin: the entry unit lowers the static
     // `WorkspaceTarget` once at bind; the test asserts the lowered

@@ -1818,6 +1818,684 @@ pub(super) fn execute_bound_program<P: ProcessManager>(
     Ok(flow)
 }
 
+/// Bundled bound dispatch input: the bound kind plus its 1:1 raw
+/// mirror, the enclosing bound step (fail-closed coordinates), and
+/// the assertion generation plus step index. One struct parameter so
+/// the top-level loop and the `WITH_IO` single-command wrapper ride
+/// the same dispatch identity without positional soup.
+pub(super) struct BoundDispatch<'a> {
+    pub kind: &'a super::type_binder::BoundStepKind,
+    pub raw: &'a StepKind,
+    pub bstep: &'a super::type_binder::BoundStep,
+    pub idx: usize,
+    pub generation: usize,
+}
+
+/// Single owner for bound kind dispatch: every migrated leaf plus the
+/// compound bodies plus the `Legacy` gate table lives in this one
+/// match. The top-level bound loop rides it per step and the `WITH_IO`
+/// single-command wrapper rides it for the wrapped command, so inner
+/// dispatch never duplicates the match. New migrated leaves add
+/// handler lines inside this match only, never another driver.
+pub(super) fn dispatch_bound_kind<P: ProcessManager>(
+    mut cx: StepCtx<'_, P>,
+    args: BoundDispatch<'_>,
+) -> DiagnosticResult<Flow> {
+    use super::type_binder::BoundStepKind;
+    let BoundDispatch {
+        kind,
+        raw,
+        bstep,
+        idx,
+        generation,
+    } = args;
+    match kind {
+        BoundStepKind::Echo(arg) => {
+            let msg = super::args::resolve_bound_arg(arg, &mut cx)?;
+            handlers::echo(&mut cx, &msg)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Env { key, value } => {
+            let resolved = super::args::resolve_bound_arg(value, &mut cx)?;
+            handlers::env(&mut cx, key, &resolved)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Run(arg) => {
+            let cmd = super::args::resolve_bound_arg(arg, &mut cx)?;
+            let cmd = super::args::expand_dsl_vars(&cmd, cx.state)?;
+            handlers::run(&mut cx, &cmd)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Workdir(arg) => {
+            let path = super::args::resolve_bound_arg(arg, &mut cx)?;
+            handlers::workdir(&mut cx, &path)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Mkdir(arg) => {
+            let path = super::args::resolve_bound_arg(arg, &mut cx)?;
+            handlers::mkdir(&mut cx, &path)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Exit(arg) => {
+            let code = super::args::resolve_bound_arg_as_int(arg, &mut cx)?;
+            handlers::exit(&mut cx, code)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Sleep { duration } => {
+            let duration = super::args::resolve_bound_arg_as_duration(duration, &mut cx)?;
+            handlers::sleep(&mut cx, &duration)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Write { path, contents } => {
+            let path = super::args::resolve_bound_arg(path, &mut cx)?;
+            let contents = super::args::resolve_bound_arg_opt(contents, &mut cx)?;
+            handlers::write(&mut cx, &path, contents.as_deref())?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Append { path, contents } => {
+            let path = super::args::resolve_bound_arg(path, &mut cx)?;
+            let contents = super::args::resolve_bound_arg_opt(contents, &mut cx)?;
+            handlers::append(&mut cx, &path, contents.as_deref())?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::SetExecutable(path) => {
+            let path = super::args::resolve_bound_arg(path, &mut cx)?;
+            handlers::set_executable(&mut cx, &path)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::AppendLine { path, contents } => {
+            let path = super::args::resolve_bound_arg(path, &mut cx)?;
+            let contents = super::args::resolve_bound_arg(contents, &mut cx)?;
+            handlers::append_line(&mut cx, &path, &contents)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Remove { path, recursive } => {
+            let path = super::args::resolve_bound_arg(path, &mut cx)?;
+            handlers::remove(&mut cx, &path, *recursive)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Install { from, to } => {
+            let from = super::args::resolve_bound_arg(from, &mut cx)?;
+            let to = super::args::resolve_bound_arg(to, &mut cx)?;
+            handlers::install(&mut cx, &from, &to)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Symlink {
+            from_workspace,
+            from,
+            to,
+        } => {
+            let from = super::args::resolve_bound_arg(from, &mut cx)?;
+            let to = super::args::resolve_bound_arg(to, &mut cx)?;
+            handlers::symlink(&mut cx, from_workspace.clone(), &from, &to)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Ls(arg) => {
+            let resolved = super::args::resolve_bound_arg_opt(arg, &mut cx)?;
+            handlers::ls(&mut cx, &resolved)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Read(arg) => {
+            let resolved = super::args::resolve_bound_arg_opt(arg, &mut cx)?;
+            handlers::read(&mut cx, &resolved)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Archive { src, dst, raw } => {
+            let src = super::args::resolve_bound_arg(src, &mut cx)?;
+            let dst = super::args::resolve_bound_arg(dst, &mut cx)?;
+            handlers::archive(&mut cx, &src, &dst, *raw)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Unarchive {
+            src,
+            dst,
+            max_bytes,
+        } => {
+            let src = super::args::resolve_bound_arg(src, &mut cx)?;
+            let dst = super::args::resolve_bound_arg(dst, &mut cx)?;
+            let cap = super::args::resolve_bound_arg_opt(max_bytes, &mut cx)?;
+            handlers::unarchive(&mut cx, &src, &dst, cap.as_deref())?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::CopyGit {
+            rev,
+            from,
+            to,
+            include_dirty,
+        } => {
+            let rev = super::args::resolve_bound_arg(rev, &mut cx)?;
+            let from = super::args::resolve_bound_arg(from, &mut cx)?;
+            let to = super::args::resolve_bound_arg(to, &mut cx)?;
+            handlers::copy_git(&mut cx, &rev, &from, &to, *include_dirty)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Workspace(target) => {
+            handlers::workspace(&mut cx, target)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::InheritEnv { keys } => {
+            handlers::inherit_env(&mut cx, keys)?;
+            sync_inherit_env_inner_needles(cx.state, keys, generation)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::IsolatedInheritEnv { keys } => {
+            handlers::isolated_inherit_env(&mut cx, keys)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::ReadLine { var } => {
+            handlers::read_line(&mut cx, var)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Prompt {
+            var,
+            message,
+            default,
+        } => {
+            let message = super::args::resolve_bound_arg(message, &mut cx)?;
+            let default = super::args::resolve_bound_arg_opt(default, &mut cx)?;
+            handlers::prompt(&mut cx, var, &message, default.as_deref())?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Set { var, expr } => {
+            handlers::set_var_value(&mut cx, var, expr)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Await { var } => {
+            handlers::dispatch_await(var, &mut cx)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Cancel { var } => {
+            handlers::dispatch_cancel(var, &mut cx)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::TypeAlias => {
+            // Static declaration: collected before the run and
+            // resolved at first coercion. Nothing to execute.
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Copy {
+            from_workspace,
+            from_host,
+            to_host,
+            from,
+            to,
+        } => {
+            if *from_host || *to_host {
+                super::remote::copy_transfer_bound(&mut cx, *from_host, *to_host, from, to)?;
+            } else {
+                let from = super::args::resolve_bound_arg(from, &mut cx)?;
+                let to = super::args::resolve_bound_arg(to, &mut cx)?;
+                handlers::copy(&mut cx, from_workspace.clone(), &from, &to)?;
+            }
+            Ok(Flow::Done)
+        }
+        BoundStepKind::RunExec { argv } => {
+            let resolved = handlers::resolve_bound_run_exec_argv(argv, &mut cx)?;
+            handlers::run_argv(&mut cx, &resolved)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::ListAppend { list, item } => {
+            let value = super::args::evaluate_bound_assert_operand(item, &mut cx)?;
+            handlers::push_into(&mut cx, list, value)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::AssertEq {
+            hash,
+            actual,
+            expected,
+        } => {
+            let target = resolve_bound_assert_target(actual, &mut cx)?;
+            let expected = match expected {
+                Some(e) => Some(super::args::evaluate_bound_assert_operand(e, &mut cx)?),
+                None => None,
+            };
+            handlers::assert_equality(
+                &mut cx,
+                generation,
+                Command::AssertEq.as_str(),
+                true,
+                hash,
+                &target,
+                expected.as_ref(),
+            )?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::AssertNe {
+            hash,
+            actual,
+            expected,
+        } => {
+            let target = resolve_bound_assert_target(actual, &mut cx)?;
+            let expected = match expected {
+                Some(e) => Some(super::args::evaluate_bound_assert_operand(e, &mut cx)?),
+                None => None,
+            };
+            handlers::assert_equality(
+                &mut cx,
+                generation,
+                Command::AssertNe.as_str(),
+                false,
+                hash,
+                &target,
+                expected.as_ref(),
+            )?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::AssertContains { haystack, needle } => {
+            let target = resolve_bound_assert_target(haystack, &mut cx)?;
+            let needle = super::args::resolve_bound_arg(needle, &mut cx)?;
+            handlers::assert_contains(&mut cx, generation, idx, &target, &needle)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Expand { path, overrides } => {
+            let path = super::args::resolve_bound_arg_opt(path, &mut cx)?;
+            let overrides = super::args::resolve_bound_overrides(overrides, &mut cx)?;
+            handlers::replace(&mut cx, &path, &overrides)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Bind {
+            var,
+            decl_type,
+            is_const,
+            expr,
+        } => {
+            let site = cx.site;
+            handlers::assign(&mut cx, var, decl_type.clone(), expr, *is_const, site)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::BindAwait {
+            var,
+            decl_type,
+            is_const,
+            task_var,
+        } => {
+            let site = cx.site;
+            handlers::dispatch_await_capture(
+                &mut cx,
+                handlers::AwaitBind {
+                    out_var: var,
+                    out_type: decl_type,
+                    task_var,
+                    is_const: *is_const,
+                    site,
+                },
+            )?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::Break => Ok(Flow::Break { idx }),
+        BoundStepKind::Continue => Ok(Flow::Continue { idx }),
+        BoundStepKind::Return { expr } => handlers::handle_return(&mut cx, idx, expr),
+        BoundStepKind::Isolated { body } => {
+            // The carried raw slice is the binder's 1:1
+            // mirror: needle windows, keeper expiry, and
+            // error spans ride it while dispatch rides the
+            // bound body. A non-`Isolated` raw step here
+            // is a binder bug, failed closed on the scope
+            // divergence key.
+            let raw_body = match raw {
+                StepKind::Isolated { body } => body,
+                _ => return Err(step_diag::eval_closure_missing_scope_diverged()),
+            };
+            handlers::isolated_bound(&mut cx, body, raw_body)
+        }
+        BoundStepKind::While { cond, body } => {
+            // Same 1:1 mirror contract as `Isolated`: the
+            // raw body carries spans and needles while the
+            // bound body dispatches. A non-`While` raw step
+            // here is a binder bug, failed closed on the
+            // scope divergence key.
+            let raw_body = match raw {
+                StepKind::While { body, .. } => body,
+                _ => return Err(step_diag::eval_closure_missing_scope_diverged()),
+            };
+            handlers::while_loop_bound(&mut cx, cond, body, raw_body)
+        }
+        BoundStepKind::If {
+            cond,
+            then_body,
+            else_ifs,
+            else_body,
+        } => {
+            // Same 1:1 mirror contract: every raw branch
+            // carries spans and needles while its bound twin
+            // dispatches. A non-`If` raw step here is a
+            // binder bug, failed closed on the scope
+            // divergence key; inner shape mismatches fail
+            // closed inside the handler owner.
+            match raw {
+                StepKind::If {
+                    then_body: then_raw,
+                    else_ifs: else_ifs_raw,
+                    else_body: else_raw,
+                    ..
+                } => handlers::if_then_bound(
+                    &mut cx,
+                    handlers::IfBound {
+                        cond,
+                        then_bound: then_body,
+                        else_ifs,
+                        else_bound: else_body,
+                        then_raw,
+                        else_ifs_raw,
+                        else_raw,
+                    },
+                ),
+                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
+            }
+        }
+        BoundStepKind::For {
+            key_var,
+            key_type,
+            var,
+            var_type,
+            in_expr,
+            body,
+        } => {
+            // Same 1:1 mirror contract: the raw body carries
+            // spans and needles while the bound body
+            // dispatches per iteration. A non-`For` raw step
+            // here is a binder bug, failed closed on the
+            // scope divergence key.
+            let site = cx.site;
+            match raw {
+                StepKind::For { body: raw_body, .. } => handlers::for_loop_bound(
+                    &mut cx,
+                    handlers::ForLoopBound {
+                        key_var: key_var.as_deref(),
+                        key_type: key_type.as_deref(),
+                        val_var: var,
+                        val_type: var_type,
+                        in_expr,
+                        bound: body,
+                        raw: raw_body,
+                        site,
+                    },
+                ),
+                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
+            }
+        }
+        BoundStepKind::Timeout { duration, body } => {
+            // Same 1:1 mirror contract: the duration
+            // resolves through the shared bound arg reader
+            // (byte-identical to raw) and the raw body
+            // carries spans and needles while the bound body
+            // dispatches. A non-`Timeout` raw step here is a
+            // binder bug, failed closed on the scope
+            // divergence key.
+            let duration = super::args::resolve_bound_arg_as_duration(duration, &mut cx)?;
+            match raw {
+                StepKind::Timeout { body: raw_body, .. } => {
+                    handlers::timeout_bound(&mut cx, &duration, body, raw_body)
+                }
+                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
+            }
+        }
+        BoundStepKind::Fail {
+            code,
+            message,
+            body,
+        } => {
+            // Same 1:1 mirror contract: the raw body carries
+            // spans and needles while the bound body
+            // dispatches; code plus message resolve through
+            // the shared bound readers after the body,
+            // inside the handler owner. A non-`Fail` raw
+            // step here is a binder bug, failed closed on
+            // the scope divergence key.
+            match raw {
+                StepKind::Fail { body: raw_body, .. } => handlers::fail_bound(
+                    &mut cx,
+                    handlers::FailBound {
+                        code,
+                        message,
+                        bound: body,
+                        raw: raw_body,
+                    },
+                ),
+                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
+            }
+        }
+        BoundStepKind::Switch {
+            discriminant,
+            cases,
+            default_body,
+        } => {
+            // Same 1:1 mirror contract: every raw arm
+            // carries spans and needles while its bound twin
+            // dispatches. A non-`Switch` raw step here is a
+            // binder bug, failed closed on the scope
+            // divergence key; arm-count and `DEFAULT`-shape
+            // mismatches fail closed inside the handler
+            // owner before guard evaluation.
+            match raw {
+                StepKind::Switch {
+                    cases: cases_raw,
+                    default_body: default_raw,
+                    ..
+                } => handlers::switch_run_bound(
+                    &mut cx,
+                    handlers::SwitchBound {
+                        discriminant: discriminant.as_ref(),
+                        cases,
+                        default_bound: default_body,
+                        cases_raw,
+                        default_raw,
+                    },
+                ),
+                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
+            }
+        }
+        BoundStepKind::WithIo { bindings, cmd } => {
+            // Single-kind wrapper: the raw command carries spans
+            // and needles while its bound twin dispatches. A
+            // non-`WithIo` raw step here is a binder bug, failed
+            // closed on the scope divergence key.
+            match raw {
+                StepKind::WithIo { cmd: raw_cmd, .. } => handlers::with_io_bound(
+                    &mut cx,
+                    handlers::WithIoBound {
+                        bindings,
+                        cmd,
+                        raw_cmd,
+                        bstep,
+                        idx,
+                        generation,
+                    },
+                ),
+                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
+            }
+        }
+        BoundStepKind::Legacy(kind) => {
+            // Single gate table for migrated families: the
+            // binder never emits `Legacy` around these, so
+            // reaching one is a binder bug and fails closed.
+            // Every other kind falls through to the raw
+            // re-dispatch below. A new migrated leaf adds one
+            // arm here, never another `if matches!`.
+            match kind {
+                StepKind::Echo(_) => {
+                    return Err(step_diag::eval_bound_legacy_echo(bstep));
+                }
+                StepKind::Env { .. } => {
+                    return Err(step_diag::eval_bound_legacy_env(bstep));
+                }
+                StepKind::Run(_) => {
+                    return Err(step_diag::eval_bound_legacy_run(bstep));
+                }
+                StepKind::Workdir(_) => {
+                    return Err(step_diag::eval_bound_legacy_workdir(bstep));
+                }
+                StepKind::Mkdir(_) => {
+                    return Err(step_diag::eval_bound_legacy_mkdir(bstep));
+                }
+                StepKind::Exit(_) => {
+                    return Err(step_diag::eval_bound_legacy_exit(bstep));
+                }
+                StepKind::Sleep { .. } => {
+                    return Err(step_diag::eval_bound_legacy_sleep(bstep));
+                }
+                StepKind::Write { .. } => {
+                    return Err(step_diag::eval_bound_legacy_write(bstep));
+                }
+                StepKind::Append { .. } => {
+                    return Err(step_diag::eval_bound_legacy_append(bstep));
+                }
+                StepKind::SetExecutable { .. } => {
+                    return Err(step_diag::eval_bound_legacy_set_executable(bstep));
+                }
+                StepKind::AppendLine { .. } => {
+                    return Err(step_diag::eval_bound_legacy_append_line(bstep));
+                }
+                StepKind::Remove { .. } => {
+                    return Err(step_diag::eval_bound_legacy_remove(bstep));
+                }
+                StepKind::Install { .. } => {
+                    return Err(step_diag::eval_bound_legacy_install(bstep));
+                }
+                StepKind::Symlink { .. } => {
+                    return Err(step_diag::eval_bound_legacy_symlink(bstep));
+                }
+                StepKind::Ls(_) => {
+                    return Err(step_diag::eval_bound_legacy_ls(bstep));
+                }
+                StepKind::Read(_) => {
+                    return Err(step_diag::eval_bound_legacy_read(bstep));
+                }
+                StepKind::Archive { .. } => {
+                    return Err(step_diag::eval_bound_legacy_archive(bstep));
+                }
+                StepKind::Unarchive { .. } => {
+                    return Err(step_diag::eval_bound_legacy_unarchive(bstep));
+                }
+                StepKind::CopyGit { .. } => {
+                    return Err(step_diag::eval_bound_legacy_copy_git(bstep));
+                }
+                StepKind::Workspace(_) => {
+                    return Err(step_diag::eval_bound_legacy_workspace(bstep));
+                }
+                StepKind::InheritEnv { .. } => {
+                    return Err(step_diag::eval_bound_legacy_inherit_env(bstep));
+                }
+                StepKind::IsolatedInheritEnv { .. } => {
+                    return Err(step_diag::eval_bound_legacy_isolated_inherit_env(bstep));
+                }
+                StepKind::ReadLine { .. } => {
+                    return Err(step_diag::eval_bound_legacy_read_line(bstep));
+                }
+                StepKind::Prompt { .. } => {
+                    return Err(step_diag::eval_bound_legacy_prompt(bstep));
+                }
+                StepKind::Set { .. } => {
+                    return Err(step_diag::eval_bound_legacy_set(bstep));
+                }
+                StepKind::Await { .. } => {
+                    return Err(step_diag::eval_bound_legacy_await(bstep));
+                }
+                StepKind::Cancel { .. } => {
+                    return Err(step_diag::eval_bound_legacy_cancel(bstep));
+                }
+                StepKind::TypeAlias { .. } => {
+                    return Err(step_diag::eval_bound_legacy_type_alias(bstep));
+                }
+                StepKind::Copy { .. } => {
+                    return Err(step_diag::eval_bound_legacy_copy(bstep));
+                }
+                StepKind::RunExec { .. } => {
+                    return Err(step_diag::eval_bound_legacy_run_exec(bstep));
+                }
+                StepKind::ListAppend { .. } => {
+                    return Err(step_diag::eval_bound_legacy_list_append(bstep));
+                }
+                StepKind::AssertEq { .. } => {
+                    return Err(step_diag::eval_bound_legacy_assert_eq(bstep));
+                }
+                StepKind::AssertNe { .. } => {
+                    return Err(step_diag::eval_bound_legacy_assert_ne(bstep));
+                }
+                StepKind::AssertContains { .. } => {
+                    return Err(step_diag::eval_bound_legacy_assert_contains(bstep));
+                }
+                StepKind::Expand { .. } => {
+                    return Err(step_diag::eval_bound_legacy_expand(bstep));
+                }
+                StepKind::Bind {
+                    rhs: oxdock_parser::BindRhs::Expr(_),
+                    ..
+                } => {
+                    return Err(step_diag::eval_bound_legacy_bind(bstep));
+                }
+                StepKind::Bind {
+                    rhs: oxdock_parser::BindRhs::Await { .. },
+                    ..
+                } => {
+                    return Err(step_diag::eval_bound_legacy_bind_await(bstep));
+                }
+                StepKind::Break => {
+                    return Err(step_diag::eval_bound_legacy_break(bstep));
+                }
+                StepKind::Continue => {
+                    return Err(step_diag::eval_bound_legacy_continue(bstep));
+                }
+                StepKind::Return { .. } => {
+                    return Err(step_diag::eval_bound_legacy_return(bstep));
+                }
+                StepKind::Isolated { .. } => {
+                    return Err(step_diag::eval_bound_legacy_isolated(bstep));
+                }
+                StepKind::While { .. } => {
+                    return Err(step_diag::eval_bound_legacy_while(bstep));
+                }
+                StepKind::If { .. } => {
+                    return Err(step_diag::eval_bound_legacy_if(bstep));
+                }
+                StepKind::For { .. } => {
+                    return Err(step_diag::eval_bound_legacy_for(bstep));
+                }
+                StepKind::Timeout { .. } => {
+                    return Err(step_diag::eval_bound_legacy_timeout(bstep));
+                }
+                StepKind::Fail { .. } => {
+                    return Err(step_diag::eval_bound_legacy_fail(bstep));
+                }
+                StepKind::Switch { .. } => {
+                    return Err(step_diag::eval_bound_legacy_switch(bstep));
+                }
+                StepKind::WithIo { .. } => {
+                    return Err(step_diag::eval_bound_legacy_with_io(bstep));
+                }
+                _ => {}
+            }
+            let StepCtx {
+                state,
+                process,
+                stdin,
+                expose_stdin,
+                out,
+                err,
+                out_pipe,
+                stdin_pipe,
+                tty,
+                site,
+            } = cx;
+            execute_single_step_with_generation(SingleStepArgs {
+                state,
+                process,
+                cmd: kind,
+                generation,
+                idx,
+                stdin,
+                expose_stdin,
+                out,
+                err,
+                out_pipe,
+                stdin_pipe,
+                tty,
+                site,
+            })
+        }
+    }
+}
+
 /// Bound pipeline body: pre-registers needles from the raw slice,
 /// drives each bound step through the shared driver, then rides the
 /// shared reap tail. One `drive_step` call per iteration over one
@@ -1827,11 +2505,11 @@ pub(super) fn execute_bound_program<P: ProcessManager>(
 /// single-step dispatch on its embedded kind, and a `Legacy` holding a migrated kind fails closed instead
 /// of silently running the raw arm. Length divergence between the
 /// bound sequence and the raw slice fails closed before the first
-/// dispatch. New leaves add handler lines inside `dispatch` only.
+/// dispatch. New leaves add handler lines inside `dispatch_bound_kind`
+/// only.
 fn execute_bound_inner<P: ProcessManager>(
     args: BoundInnerArgs<'_, '_, P>,
 ) -> DiagnosticResult<Flow> {
-    use super::type_binder::BoundStepKind;
     let BoundInnerArgs {
         state,
         process,
@@ -1878,7 +2556,7 @@ fn execute_bound_inner<P: ProcessManager>(
             process,
             view,
             dispatch: |state: &mut ExecState<P>, process: &mut P| {
-                let mut cx = StepCtx {
+                let cx = StepCtx {
                     state,
                     process,
                     stdin: stdin.clone(),
@@ -1890,646 +2568,16 @@ fn execute_bound_inner<P: ProcessManager>(
                     tty: None,
                     site: bstep.site,
                 };
-                match &bstep.kind {
-                    BoundStepKind::Echo(arg) => {
-                        let msg = super::args::resolve_bound_arg(arg, &mut cx)?;
-                        handlers::echo(&mut cx, &msg)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Env { key, value } => {
-                        let resolved = super::args::resolve_bound_arg(value, &mut cx)?;
-                        handlers::env(&mut cx, key, &resolved)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Run(arg) => {
-                        let cmd = super::args::resolve_bound_arg(arg, &mut cx)?;
-                        let cmd = super::args::expand_dsl_vars(&cmd, cx.state)?;
-                        handlers::run(&mut cx, &cmd)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Workdir(arg) => {
-                        let path = super::args::resolve_bound_arg(arg, &mut cx)?;
-                        handlers::workdir(&mut cx, &path)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Mkdir(arg) => {
-                        let path = super::args::resolve_bound_arg(arg, &mut cx)?;
-                        handlers::mkdir(&mut cx, &path)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Exit(arg) => {
-                        let code = super::args::resolve_bound_arg_as_int(arg, &mut cx)?;
-                        handlers::exit(&mut cx, code)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Sleep { duration } => {
-                        let duration =
-                            super::args::resolve_bound_arg_as_duration(duration, &mut cx)?;
-                        handlers::sleep(&mut cx, &duration)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Write { path, contents } => {
-                        let path = super::args::resolve_bound_arg(path, &mut cx)?;
-                        let contents = super::args::resolve_bound_arg_opt(contents, &mut cx)?;
-                        handlers::write(&mut cx, &path, contents.as_deref())?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Append { path, contents } => {
-                        let path = super::args::resolve_bound_arg(path, &mut cx)?;
-                        let contents = super::args::resolve_bound_arg_opt(contents, &mut cx)?;
-                        handlers::append(&mut cx, &path, contents.as_deref())?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::SetExecutable(path) => {
-                        let path = super::args::resolve_bound_arg(path, &mut cx)?;
-                        handlers::set_executable(&mut cx, &path)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::AppendLine { path, contents } => {
-                        let path = super::args::resolve_bound_arg(path, &mut cx)?;
-                        let contents = super::args::resolve_bound_arg(contents, &mut cx)?;
-                        handlers::append_line(&mut cx, &path, &contents)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Remove { path, recursive } => {
-                        let path = super::args::resolve_bound_arg(path, &mut cx)?;
-                        handlers::remove(&mut cx, &path, *recursive)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Install { from, to } => {
-                        let from = super::args::resolve_bound_arg(from, &mut cx)?;
-                        let to = super::args::resolve_bound_arg(to, &mut cx)?;
-                        handlers::install(&mut cx, &from, &to)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Symlink {
-                        from_workspace,
-                        from,
-                        to,
-                    } => {
-                        let from = super::args::resolve_bound_arg(from, &mut cx)?;
-                        let to = super::args::resolve_bound_arg(to, &mut cx)?;
-                        handlers::symlink(&mut cx, from_workspace.clone(), &from, &to)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Ls(arg) => {
-                        let resolved = super::args::resolve_bound_arg_opt(arg, &mut cx)?;
-                        handlers::ls(&mut cx, &resolved)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Read(arg) => {
-                        let resolved = super::args::resolve_bound_arg_opt(arg, &mut cx)?;
-                        handlers::read(&mut cx, &resolved)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Archive { src, dst, raw } => {
-                        let src = super::args::resolve_bound_arg(src, &mut cx)?;
-                        let dst = super::args::resolve_bound_arg(dst, &mut cx)?;
-                        handlers::archive(&mut cx, &src, &dst, *raw)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Unarchive {
-                        src,
-                        dst,
-                        max_bytes,
-                    } => {
-                        let src = super::args::resolve_bound_arg(src, &mut cx)?;
-                        let dst = super::args::resolve_bound_arg(dst, &mut cx)?;
-                        let cap = super::args::resolve_bound_arg_opt(max_bytes, &mut cx)?;
-                        handlers::unarchive(&mut cx, &src, &dst, cap.as_deref())?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::CopyGit {
-                        rev,
-                        from,
-                        to,
-                        include_dirty,
-                    } => {
-                        let rev = super::args::resolve_bound_arg(rev, &mut cx)?;
-                        let from = super::args::resolve_bound_arg(from, &mut cx)?;
-                        let to = super::args::resolve_bound_arg(to, &mut cx)?;
-                        handlers::copy_git(&mut cx, &rev, &from, &to, *include_dirty)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Workspace(target) => {
-                        handlers::workspace(&mut cx, target)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::InheritEnv { keys } => {
-                        handlers::inherit_env(&mut cx, keys)?;
-                        sync_inherit_env_inner_needles(cx.state, keys, generation)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::IsolatedInheritEnv { keys } => {
-                        handlers::isolated_inherit_env(&mut cx, keys)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::ReadLine { var } => {
-                        handlers::read_line(&mut cx, var)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Prompt {
-                        var,
-                        message,
-                        default,
-                    } => {
-                        let message = super::args::resolve_bound_arg(message, &mut cx)?;
-                        let default = super::args::resolve_bound_arg_opt(default, &mut cx)?;
-                        handlers::prompt(&mut cx, var, &message, default.as_deref())?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Set { var, expr } => {
-                        handlers::set_var_value(&mut cx, var, expr)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Await { var } => {
-                        handlers::dispatch_await(var, &mut cx)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Cancel { var } => {
-                        handlers::dispatch_cancel(var, &mut cx)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::TypeAlias => {
-                        // Static declaration: collected before the run and
-                        // resolved at first coercion. Nothing to execute.
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Copy {
-                        from_workspace,
-                        from_host,
-                        to_host,
-                        from,
-                        to,
-                    } => {
-                        if *from_host || *to_host {
-                            super::remote::copy_transfer_bound(
-                                &mut cx, *from_host, *to_host, from, to,
-                            )?;
-                        } else {
-                            let from = super::args::resolve_bound_arg(from, &mut cx)?;
-                            let to = super::args::resolve_bound_arg(to, &mut cx)?;
-                            handlers::copy(&mut cx, from_workspace.clone(), &from, &to)?;
-                        }
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::RunExec { argv } => {
-                        let resolved = handlers::resolve_bound_run_exec_argv(argv, &mut cx)?;
-                        handlers::run_argv(&mut cx, &resolved)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::ListAppend { list, item } => {
-                        let value = super::args::evaluate_bound_assert_operand(item, &mut cx)?;
-                        handlers::push_into(&mut cx, list, value)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::AssertEq {
-                        hash,
-                        actual,
-                        expected,
-                    } => {
-                        let target = resolve_bound_assert_target(actual, &mut cx)?;
-                        let expected = match expected {
-                            Some(e) => {
-                                Some(super::args::evaluate_bound_assert_operand(e, &mut cx)?)
-                            }
-                            None => None,
-                        };
-                        handlers::assert_equality(
-                            &mut cx,
-                            step_generation,
-                            Command::AssertEq.as_str(),
-                            true,
-                            hash,
-                            &target,
-                            expected.as_ref(),
-                        )?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::AssertNe {
-                        hash,
-                        actual,
-                        expected,
-                    } => {
-                        let target = resolve_bound_assert_target(actual, &mut cx)?;
-                        let expected = match expected {
-                            Some(e) => {
-                                Some(super::args::evaluate_bound_assert_operand(e, &mut cx)?)
-                            }
-                            None => None,
-                        };
-                        handlers::assert_equality(
-                            &mut cx,
-                            step_generation,
-                            Command::AssertNe.as_str(),
-                            false,
-                            hash,
-                            &target,
-                            expected.as_ref(),
-                        )?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::AssertContains { haystack, needle } => {
-                        let target = resolve_bound_assert_target(haystack, &mut cx)?;
-                        let needle = super::args::resolve_bound_arg(needle, &mut cx)?;
-                        handlers::assert_contains(
-                            &mut cx,
-                            step_generation,
-                            step_idx,
-                            &target,
-                            &needle,
-                        )?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Expand { path, overrides } => {
-                        let path = super::args::resolve_bound_arg_opt(path, &mut cx)?;
-                        let overrides = super::args::resolve_bound_overrides(overrides, &mut cx)?;
-                        handlers::replace(&mut cx, &path, &overrides)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Bind {
-                        var,
-                        decl_type,
-                        is_const,
-                        expr,
-                    } => {
-                        let site = cx.site;
-                        handlers::assign(&mut cx, var, decl_type.clone(), expr, *is_const, site)?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::BindAwait {
-                        var,
-                        decl_type,
-                        is_const,
-                        task_var,
-                    } => {
-                        let site = cx.site;
-                        handlers::dispatch_await_capture(
-                            &mut cx,
-                            handlers::AwaitBind {
-                                out_var: var,
-                                out_type: decl_type,
-                                task_var,
-                                is_const: *is_const,
-                                site,
-                            },
-                        )?;
-                        Ok(Flow::Done)
-                    }
-                    BoundStepKind::Break => Ok(Flow::Break { idx: step_idx }),
-                    BoundStepKind::Continue => Ok(Flow::Continue { idx: step_idx }),
-                    BoundStepKind::Return { expr } => {
-                        handlers::handle_return(&mut cx, step_idx, expr)
-                    }
-                    BoundStepKind::Isolated { body } => {
-                        // The carried raw slice is the binder's 1:1
-                        // mirror: needle windows, keeper expiry, and
-                        // error spans ride it while dispatch rides the
-                        // bound body. A non-`Isolated` raw step here
-                        // is a binder bug, failed closed on the scope
-                        // divergence key.
-                        let raw_body = match &steps[step_idx].kind {
-                            StepKind::Isolated { body } => body,
-                            _ => return Err(step_diag::eval_closure_missing_scope_diverged()),
-                        };
-                        handlers::isolated_bound(&mut cx, body, raw_body)
-                    }
-                    BoundStepKind::While { cond, body } => {
-                        // Same 1:1 mirror contract as `Isolated`: the
-                        // raw body carries spans and needles while the
-                        // bound body dispatches. A non-`While` raw step
-                        // here is a binder bug, failed closed on the
-                        // scope divergence key.
-                        let raw_body = match &steps[step_idx].kind {
-                            StepKind::While { body, .. } => body,
-                            _ => return Err(step_diag::eval_closure_missing_scope_diverged()),
-                        };
-                        handlers::while_loop_bound(&mut cx, cond, body, raw_body)
-                    }
-                    BoundStepKind::If {
-                        cond,
-                        then_body,
-                        else_ifs,
-                        else_body,
-                    } => {
-                        // Same 1:1 mirror contract: every raw branch
-                        // carries spans and needles while its bound twin
-                        // dispatches. A non-`If` raw step here is a
-                        // binder bug, failed closed on the scope
-                        // divergence key; inner shape mismatches fail
-                        // closed inside the handler owner.
-                        match &steps[step_idx].kind {
-                            StepKind::If {
-                                then_body: then_raw,
-                                else_ifs: else_ifs_raw,
-                                else_body: else_raw,
-                                ..
-                            } => handlers::if_then_bound(
-                                &mut cx,
-                                handlers::IfBound {
-                                    cond,
-                                    then_bound: then_body,
-                                    else_ifs,
-                                    else_bound: else_body,
-                                    then_raw,
-                                    else_ifs_raw,
-                                    else_raw,
-                                },
-                            ),
-                            _ => Err(step_diag::eval_closure_missing_scope_diverged()),
-                        }
-                    }
-                    BoundStepKind::For {
-                        key_var,
-                        key_type,
-                        var,
-                        var_type,
-                        in_expr,
-                        body,
-                    } => {
-                        // Same 1:1 mirror contract: the raw body carries
-                        // spans and needles while the bound body
-                        // dispatches per iteration. A non-`For` raw step
-                        // here is a binder bug, failed closed on the
-                        // scope divergence key.
-                        let site = cx.site;
-                        match &steps[step_idx].kind {
-                            StepKind::For { body: raw_body, .. } => handlers::for_loop_bound(
-                                &mut cx,
-                                handlers::ForLoopBound {
-                                    key_var: key_var.as_deref(),
-                                    key_type: key_type.as_deref(),
-                                    val_var: var,
-                                    val_type: var_type,
-                                    in_expr,
-                                    bound: body,
-                                    raw: raw_body,
-                                    site,
-                                },
-                            ),
-                            _ => Err(step_diag::eval_closure_missing_scope_diverged()),
-                        }
-                    }
-                    BoundStepKind::Timeout { duration, body } => {
-                        // Same 1:1 mirror contract: the duration
-                        // resolves through the shared bound arg reader
-                        // (byte-identical to raw) and the raw body
-                        // carries spans and needles while the bound body
-                        // dispatches. A non-`Timeout` raw step here is a
-                        // binder bug, failed closed on the scope
-                        // divergence key.
-                        let duration =
-                            super::args::resolve_bound_arg_as_duration(duration, &mut cx)?;
-                        match &steps[step_idx].kind {
-                            StepKind::Timeout { body: raw_body, .. } => {
-                                handlers::timeout_bound(&mut cx, &duration, body, raw_body)
-                            }
-                            _ => Err(step_diag::eval_closure_missing_scope_diverged()),
-                        }
-                    }
-                    BoundStepKind::Fail {
-                        code,
-                        message,
-                        body,
-                    } => {
-                        // Same 1:1 mirror contract: the raw body carries
-                        // spans and needles while the bound body
-                        // dispatches; code plus message resolve through
-                        // the shared bound readers after the body,
-                        // inside the handler owner. A non-`Fail` raw
-                        // step here is a binder bug, failed closed on
-                        // the scope divergence key.
-                        match &steps[step_idx].kind {
-                            StepKind::Fail { body: raw_body, .. } => handlers::fail_bound(
-                                &mut cx,
-                                handlers::FailBound {
-                                    code,
-                                    message,
-                                    bound: body,
-                                    raw: raw_body,
-                                },
-                            ),
-                            _ => Err(step_diag::eval_closure_missing_scope_diverged()),
-                        }
-                    }
-                    BoundStepKind::Switch {
-                        discriminant,
-                        cases,
-                        default_body,
-                    } => {
-                        // Same 1:1 mirror contract: every raw arm
-                        // carries spans and needles while its bound twin
-                        // dispatches. A non-`Switch` raw step here is a
-                        // binder bug, failed closed on the scope
-                        // divergence key; arm-count and `DEFAULT`-shape
-                        // mismatches fail closed inside the handler
-                        // owner before guard evaluation.
-                        match &steps[step_idx].kind {
-                            StepKind::Switch {
-                                cases: cases_raw,
-                                default_body: default_raw,
-                                ..
-                            } => handlers::switch_run_bound(
-                                &mut cx,
-                                handlers::SwitchBound {
-                                    discriminant: discriminant.as_ref(),
-                                    cases,
-                                    default_bound: default_body,
-                                    cases_raw,
-                                    default_raw,
-                                },
-                            ),
-                            _ => Err(step_diag::eval_closure_missing_scope_diverged()),
-                        }
-                    }
-                    BoundStepKind::Legacy(kind) => {
-                        // Single gate table for migrated families: the
-                        // binder never emits `Legacy` around these, so
-                        // reaching one is a binder bug and fails closed.
-                        // Every other kind falls through to the raw
-                        // re-dispatch below. A new migrated leaf adds one
-                        // arm here, never another `if matches!`.
-                        match kind {
-                            StepKind::Echo(_) => {
-                                return Err(step_diag::eval_bound_legacy_echo(bstep));
-                            }
-                            StepKind::Env { .. } => {
-                                return Err(step_diag::eval_bound_legacy_env(bstep));
-                            }
-                            StepKind::Run(_) => {
-                                return Err(step_diag::eval_bound_legacy_run(bstep));
-                            }
-                            StepKind::Workdir(_) => {
-                                return Err(step_diag::eval_bound_legacy_workdir(bstep));
-                            }
-                            StepKind::Mkdir(_) => {
-                                return Err(step_diag::eval_bound_legacy_mkdir(bstep));
-                            }
-                            StepKind::Exit(_) => {
-                                return Err(step_diag::eval_bound_legacy_exit(bstep));
-                            }
-                            StepKind::Sleep { .. } => {
-                                return Err(step_diag::eval_bound_legacy_sleep(bstep));
-                            }
-                            StepKind::Write { .. } => {
-                                return Err(step_diag::eval_bound_legacy_write(bstep));
-                            }
-                            StepKind::Append { .. } => {
-                                return Err(step_diag::eval_bound_legacy_append(bstep));
-                            }
-                            StepKind::SetExecutable { .. } => {
-                                return Err(step_diag::eval_bound_legacy_set_executable(bstep));
-                            }
-                            StepKind::AppendLine { .. } => {
-                                return Err(step_diag::eval_bound_legacy_append_line(bstep));
-                            }
-                            StepKind::Remove { .. } => {
-                                return Err(step_diag::eval_bound_legacy_remove(bstep));
-                            }
-                            StepKind::Install { .. } => {
-                                return Err(step_diag::eval_bound_legacy_install(bstep));
-                            }
-                            StepKind::Symlink { .. } => {
-                                return Err(step_diag::eval_bound_legacy_symlink(bstep));
-                            }
-                            StepKind::Ls(_) => {
-                                return Err(step_diag::eval_bound_legacy_ls(bstep));
-                            }
-                            StepKind::Read(_) => {
-                                return Err(step_diag::eval_bound_legacy_read(bstep));
-                            }
-                            StepKind::Archive { .. } => {
-                                return Err(step_diag::eval_bound_legacy_archive(bstep));
-                            }
-                            StepKind::Unarchive { .. } => {
-                                return Err(step_diag::eval_bound_legacy_unarchive(bstep));
-                            }
-                            StepKind::CopyGit { .. } => {
-                                return Err(step_diag::eval_bound_legacy_copy_git(bstep));
-                            }
-                            StepKind::Workspace(_) => {
-                                return Err(step_diag::eval_bound_legacy_workspace(bstep));
-                            }
-                            StepKind::InheritEnv { .. } => {
-                                return Err(step_diag::eval_bound_legacy_inherit_env(bstep));
-                            }
-                            StepKind::IsolatedInheritEnv { .. } => {
-                                return Err(step_diag::eval_bound_legacy_isolated_inherit_env(
-                                    bstep,
-                                ));
-                            }
-                            StepKind::ReadLine { .. } => {
-                                return Err(step_diag::eval_bound_legacy_read_line(bstep));
-                            }
-                            StepKind::Prompt { .. } => {
-                                return Err(step_diag::eval_bound_legacy_prompt(bstep));
-                            }
-                            StepKind::Set { .. } => {
-                                return Err(step_diag::eval_bound_legacy_set(bstep));
-                            }
-                            StepKind::Await { .. } => {
-                                return Err(step_diag::eval_bound_legacy_await(bstep));
-                            }
-                            StepKind::Cancel { .. } => {
-                                return Err(step_diag::eval_bound_legacy_cancel(bstep));
-                            }
-                            StepKind::TypeAlias { .. } => {
-                                return Err(step_diag::eval_bound_legacy_type_alias(bstep));
-                            }
-                            StepKind::Copy { .. } => {
-                                return Err(step_diag::eval_bound_legacy_copy(bstep));
-                            }
-                            StepKind::RunExec { .. } => {
-                                return Err(step_diag::eval_bound_legacy_run_exec(bstep));
-                            }
-                            StepKind::ListAppend { .. } => {
-                                return Err(step_diag::eval_bound_legacy_list_append(bstep));
-                            }
-                            StepKind::AssertEq { .. } => {
-                                return Err(step_diag::eval_bound_legacy_assert_eq(bstep));
-                            }
-                            StepKind::AssertNe { .. } => {
-                                return Err(step_diag::eval_bound_legacy_assert_ne(bstep));
-                            }
-                            StepKind::AssertContains { .. } => {
-                                return Err(step_diag::eval_bound_legacy_assert_contains(bstep));
-                            }
-                            StepKind::Expand { .. } => {
-                                return Err(step_diag::eval_bound_legacy_expand(bstep));
-                            }
-                            StepKind::Bind {
-                                rhs: oxdock_parser::BindRhs::Expr(_),
-                                ..
-                            } => {
-                                return Err(step_diag::eval_bound_legacy_bind(bstep));
-                            }
-                            StepKind::Bind {
-                                rhs: oxdock_parser::BindRhs::Await { .. },
-                                ..
-                            } => {
-                                return Err(step_diag::eval_bound_legacy_bind_await(bstep));
-                            }
-                            StepKind::Break => {
-                                return Err(step_diag::eval_bound_legacy_break(bstep));
-                            }
-                            StepKind::Continue => {
-                                return Err(step_diag::eval_bound_legacy_continue(bstep));
-                            }
-                            StepKind::Return { .. } => {
-                                return Err(step_diag::eval_bound_legacy_return(bstep));
-                            }
-                            StepKind::Isolated { .. } => {
-                                return Err(step_diag::eval_bound_legacy_isolated(bstep));
-                            }
-                            StepKind::While { .. } => {
-                                return Err(step_diag::eval_bound_legacy_while(bstep));
-                            }
-                            StepKind::If { .. } => {
-                                return Err(step_diag::eval_bound_legacy_if(bstep));
-                            }
-                            StepKind::For { .. } => {
-                                return Err(step_diag::eval_bound_legacy_for(bstep));
-                            }
-                            StepKind::Timeout { .. } => {
-                                return Err(step_diag::eval_bound_legacy_timeout(bstep));
-                            }
-                            StepKind::Fail { .. } => {
-                                return Err(step_diag::eval_bound_legacy_fail(bstep));
-                            }
-                            StepKind::Switch { .. } => {
-                                return Err(step_diag::eval_bound_legacy_switch(bstep));
-                            }
-                            _ => {}
-                        }
-                        let StepCtx {
-                            state,
-                            process,
-                            stdin,
-                            expose_stdin,
-                            out,
-                            err,
-                            out_pipe,
-                            stdin_pipe,
-                            tty,
-                            site,
-                        } = cx;
-                        execute_single_step_with_generation(SingleStepArgs {
-                            state,
-                            process,
-                            cmd: kind,
-                            generation,
-                            idx,
-                            stdin,
-                            expose_stdin,
-                            out,
-                            err,
-                            out_pipe,
-                            stdin_pipe,
-                            tty,
-                            site,
-                        })
-                    }
-                }
+                dispatch_bound_kind(
+                    cx,
+                    BoundDispatch {
+                        kind: &bstep.kind,
+                        raw: &steps[step_idx].kind,
+                        bstep,
+                        idx: step_idx,
+                        generation: step_generation,
+                    },
+                )
             },
             wrap_err: |err| step_error(steps, &steps[idx], idx, err),
         })?;

@@ -2729,6 +2729,92 @@ bans ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
 --document-private-items` clean. B2-B27 SHAs stamp on explicit user
 commit request.
 
+Slice B28 landed (uncommitted, WithIo bound end to end): the eighth
+single-command wrapper and first non-body compound. `BoundStepKind`
+gains `WithIo { bindings: Vec<IoBinding>, cmd: Box<BoundStepKind> }`:
+bindings clone verbatim (pipe endpoints are runtime `$var` lookups
+against live state, never lowered) and the wrapped command lowers
+through the same kind owner, so bound and raw stay 1:1 with no second
+walk; `sync_env_needles` lists it under `false` (raw never syncs the
+outer step either: the verbatim `matches!` names only `Env` /
+`InheritEnv` / `IsolatedInheritEnv`, never the wrapper). Two
+single-owner extractions carry the slice. First, `lower_bound_steps`
+splits into the per-step header lifter plus the new `lower_bound_kind`
+kind-structure owner (one `StepKind` in, one `BoundStepKind` out);
+top-level steps and the wrapped command ride the same owner, and the
+`WithIo` arm rides it recursively. Second, the bound dispatch match
+moves out of the `execute_bound_inner` closure into the new
+`steps::dispatch_bound_kind` (bundled `steps::BoundDispatch`: bound
+kind plus 1:1 raw mirror plus enclosing step for fail-closed
+coordinates plus assertion generation plus index); the top-level loop
+rides it per step and the wrapper rides it for the wrapped command,
+so inner dispatch never duplicates the match. The move is mechanical
+(`steps[step_idx]` to the carried `raw`, `step_idx` / `step_generation`
+to `idx` / `generation`, plus a clippy-driven `{ idx }` shorthand on
+the two flow arms) and the full lib suite stays green on the moved
+match before any new arm lands. Dispatch resolves the raw command from
+the carried 1:1 raw `WithIo` (a non-`WithIo` raw step there is a binder
+bug, failed closed on the existing
+`dsl.eval.closure_missing_scope_diverged` key) and calls the new
+`handlers::with_io_bound` with the bundled `handlers::WithIoBound`
+(bound bindings plus command alongside the raw mirror command and the
+enclosing step plus parent identity in one struct parameter, never
+positional soup). Raw `with_io` is untouched; bound `with_io_bound`
+shares the same `resolve_io_streams` plus `tty_request` owners with the
+raw mirror command as the shape probe (single owner stays on
+`StepKind`: bound and raw are 1:1 by construction, so the
+`run_terminated` judgment is byte-identical), builds the inner `StepCtx`
+with the resolved streams plus the outer site, and dispatches the inner
+bound kind with the raw mirror through `dispatch_bound_kind` (an
+unmigrated inner rides its `Legacy` raw re-dispatch). Assertion
+generation plus index ride the parent's, so wrapped asserts key the
+same windows as raw; `Flow` propagates unexamined, exactly like raw.
+`Legacy(WithIo)` fails closed with the new
+`dsl.eval.bound_legacy_with_io` key via the one-line delegator plus one
+gate-table arm. Pins: `bound_with_io_serves_inner_embed` (pipe
+round-trip `ECHO` / `READ_LINE` / trailing `ECHO` to the captured sink,
+tamper the retained inner embed, assert `"tampered world\n"`, plus
+`sync_env_needles: false`); `bound_with_io_threads_stdin_to_assert` (a
+wrapped `ASSERT_CONTAINS stdout` with piped stdin consumes the pipe
+through Mode 1 and forwards `"hello\n"` to the sink, assert it —
+pinning stdin resolution plus bound assert dispatch; stream-content
+windows cannot serve pins in this harness because explicit sinks bypass
+the tee that feeds them, so Mode 1 is the load-bearing shape);
+`bound_with_io_compound_inner_dispatches_bound` (wrapped `WHILE` with
+a tampered loop embed, assert the pipe round-trips it — pinning the
+nested bound-plus-raw pairing through the wrapper);
+`bound_with_io_legacy_inner_rides_raw` (wrapped `Call` of a `VOID`
+func stays `Legacy`, assert the pipe round-trips `"hi world\n"` —
+pinning the raw re-dispatch with resolved streams);
+`bound_with_io_propagates_return` (hand-swapped inner `Return`, assert
+`Flow::Return` escapes with the outer index 1 and value 42 — the parser
+never nests `RETURN` under `WITH_IO`, so hand placement mirrors B27
+while proving parent-identity threading);
+`bound_legacy_with_io_fails_closed` via the hand-held harness (a
+`WITH_IO` step needs a pipe declaration, so no one-line script form
+serves the shared harness). Neuters: lowering neuter (emit
+`Legacy(WithIo)`) fails all five serve pins at the fail-closed gate;
+skip-inner neuter fails all five (the return pin gets `Done`);
+stale-inner neuter (raw single-step dispatch of the raw command) fails
+the two embed pins plus return and leaves the legacy-inner plus
+stdin-assert pins green (raw is the legacy path, the raw assert rides
+identical streams — documented complementary); wrong-index neuter
+(`idx + 1`) fails only the return pin (idx 2 vs 1) and leaves the rest
+green (no other pin observes the index — documented complementary);
+swapped key fails the fail-closed pin; byte-clean restores verified
+(md5, `cp` restore, never `git checkout`). One mid-slice repair: the
+mechanical match move first landed with stale splice indices (two
+edits above the splice point shifted positions); the damage was
+localized to the call site, repaired to the intended text, and verified
+by the green suite plus diff review. Two `cargo fmt` passes (match
+reindent, pin whitespace). One hundred twenty-two bound pins green.
+Gates: `cargo test --workspace --tests --no-fail-fast` 3126/0 across 69
+suites, `cargo clippy --workspace --all-targets --all-features -- -D
+warnings` clean, `cargo fmt --check` clean, `cargo deny check` green
+(advisories ok, bans ok, licenses ok, sources ok), `cargo doc
+--workspace --no-deps --document-private-items` clean. B2-B28 SHAs stamp
+on explicit user commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is
