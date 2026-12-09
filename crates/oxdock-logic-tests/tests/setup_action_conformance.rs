@@ -163,7 +163,6 @@ fn execute(run: &CiTailRun) -> Result<()> {
         oxdock_process::default_process_manager(),
         run.io.clone(),
         Vec::new(),
-        Vec::new(),
     )?;
     Ok(())
 }

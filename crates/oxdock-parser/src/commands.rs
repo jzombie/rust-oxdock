@@ -17,7 +17,7 @@ use std::fmt;
 
 use crate::ast::{
     Arg, ArgPart, ArithOp, Command, CompareOp, Expr, GuardExpr, IoBinding, IoStream, MathOp,
-    ModuleTable, PipeTarget, Step, Value, WorkspaceTarget,
+    ModuleTable, PipeTarget, SpelledParam, Step, Value, WorkspaceTarget,
 };
 use crate::command::{
     ArgSpec, ArgType, CommandMeta, Example, FlagSpec, FlagValueType, IoDirection, Stream,
@@ -934,6 +934,61 @@ macro_rules! define_expr_walkers {
     };
 }
 
+/// Full-vs-harvest shape of an `IMPORT` leaf: whole-file inline
+/// (`ImportFile`) or nested-harvests-only (`ImportFuncs`). Single
+/// owner for the `StepKind` side of the file-kind split, so core
+/// readers never restate the discriminant to derive it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepImportKind {
+    Full,
+    Harvest,
+}
+
+/// Borrowed path plus full-vs-harvest shape of one `IMPORT` leaf.
+/// Named struct, never a tuple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepImportParts<'a> {
+    pub path: &'a str,
+    pub kind: StepImportKind,
+}
+
+/// Borrowed import payload of one `IMPORT` leaf: whole-file (`Full`)
+/// or harvest (`Harvest`, bare markers included). Single
+/// destructuring owner for the `ImportFile` / `ImportFuncs` payloads,
+/// so core walkers that need alias and name lists never restate the
+/// two-arm match. Probe-free and zero-clone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepImport<'a> {
+    Full {
+        path: &'a str,
+        alias: &'a str,
+    },
+    Harvest {
+        path: &'a str,
+        alias: Option<&'a str>,
+        func_names: &'a [String],
+        type_names: &'a [String],
+    },
+}
+
+impl<'a> StepImport<'a> {
+    /// Thin shape tag plus path over the borrowed payload, so
+    /// [`StepKind::import_parts`] delegates here and the
+    /// which-variants-carry-a-path rule lives once.
+    pub fn parts(self) -> StepImportParts<'a> {
+        match self {
+            StepImport::Full { path, .. } => StepImportParts {
+                path,
+                kind: StepImportKind::Full,
+            },
+            StepImport::Harvest { path, .. } => StepImportParts {
+                path,
+                kind: StepImportKind::Harvest,
+            },
+        }
+    }
+}
+
 impl StepKind {
     define_expr_walkers!(f, walk_arg, walk_opt, walk_target, {
             StepKind::Bind { rhs: BindRhs::Expr(expr), .. } | StepKind::Set { expr, .. } => f(expr),
@@ -1169,20 +1224,101 @@ impl StepKind {
     });
 
     /// Visit every immediate child kind: boxed sub-commands and the kinds
-    /// of every body step. Exhaustive like [`walk_exprs`](Self::walk_exprs):
-    /// new block shapes fail compilation here.
+    /// of every body step. Delegates to the partition visitors so the
+    /// two traversals can never disagree: [`walk_boxed_kinds`](Self::walk_boxed_kinds)
+    /// first (payloads execute in place), then [`walk_child_steps`](Self::walk_child_steps)
+    /// projected back to kinds (bodies dispatch under their own sites).
     pub fn walk_child_kinds(&self, f: &mut impl FnMut(&StepKind)) {
-        fn walk_body(body: &[Step], f: &mut impl FnMut(&StepKind)) {
-            for step in body {
-                f(&step.kind);
-            }
-        }
+        self.walk_boxed_kinds(f);
+        self.walk_child_steps(&mut |step| f(&step.kind));
+    }
+
+    /// Visit every immediate boxed sub-command: unsited `Box<StepKind>`
+    /// payloads that execute in place under the enclosing dispatch
+    /// site (`WithIo` commands, `Bind` captures). Sited child steps
+    /// are NOT visited here; [`walk_child_steps`](Self::walk_child_steps)
+    /// owns those. Exhaustive like
+    /// [`walk_child_kinds`](Self::walk_child_kinds): a new boxed
+    /// wrapper fails compilation here instead of silently skipping
+    /// bind-time lowering.
+    pub fn walk_boxed_kinds(&self, f: &mut impl FnMut(&StepKind)) {
         match self {
             StepKind::WithIo { cmd, .. } => f(cmd),
             StepKind::Bind { rhs, .. } => match rhs {
                 BindRhs::Capture(cmd) => f(cmd),
+                BindRhs::Async(_) | BindRhs::Expr(_) | BindRhs::Await { .. } => {}
+            },
+            StepKind::For { .. }
+            | StepKind::While { .. }
+            | StepKind::FuncDef { .. }
+            | StepKind::Timeout { .. }
+            | StepKind::Fail { .. }
+            | StepKind::Isolated { .. }
+            | StepKind::AsyncBlock { .. }
+            | StepKind::RemoteBlock { .. }
+            | StepKind::If { .. }
+            | StepKind::Switch { .. }
+            | StepKind::InheritEnv { .. }
+            | StepKind::IsolatedInheritEnv { .. }
+            | StepKind::TypeAlias { .. }
+            | StepKind::Workdir(_)
+            | StepKind::Workspace(_)
+            | StepKind::Env { .. }
+            | StepKind::Echo(_)
+            | StepKind::Run(_)
+            | StepKind::RunExec { .. }
+            | StepKind::Copy { .. }
+            | StepKind::CopyGit { .. }
+            | StepKind::Symlink { .. }
+            | StepKind::Archive { .. }
+            | StepKind::Unarchive { .. }
+            | StepKind::Install { .. }
+            | StepKind::SetExecutable { .. }
+            | StepKind::Mkdir(_)
+            | StepKind::Ls(_)
+            | StepKind::Read(_)
+            | StepKind::ReadLine { .. }
+            | StepKind::Prompt { .. }
+            | StepKind::Write { .. }
+            | StepKind::Append { .. }
+            | StepKind::AppendLine { .. }
+            | StepKind::Remove { .. }
+            | StepKind::Expand { .. }
+            | StepKind::AssertEq { .. }
+            | StepKind::AssertNe { .. }
+            | StepKind::AssertContains { .. }
+            | StepKind::Exit(_)
+            | StepKind::WithIoBlock { .. }
+            | StepKind::Set { .. }
+            | StepKind::Await { .. }
+            | StepKind::Cancel { .. }
+            | StepKind::Sleep { .. }
+            | StepKind::ListAppend { .. }
+            | StepKind::Call { .. }
+            | StepKind::ImportFile { .. }
+            | StepKind::ImportFuncs { .. }
+            | StepKind::Return { .. }
+            | StepKind::Break
+            | StepKind::Continue => {}
+        }
+    }
+
+    /// Visit every immediate child step: sited `&[Step]` bodies whose
+    /// coordinates the runtime dispatches under. Boxed sub-commands
+    /// are NOT visited here; [`walk_boxed_kinds`](Self::walk_boxed_kinds)
+    /// owns those. Exhaustive: a new block shape fails compilation
+    /// here instead of silently skipping traversal.
+    pub fn walk_child_steps(&self, f: &mut impl FnMut(&Step)) {
+        fn walk_body(body: &[Step], f: &mut impl FnMut(&Step)) {
+            for step in body {
+                f(step);
+            }
+        }
+        match self {
+            StepKind::WithIo { .. } => {}
+            StepKind::Bind { rhs, .. } => match rhs {
                 BindRhs::Async(body) => walk_body(body, f),
-                BindRhs::Expr(_) | BindRhs::Await { .. } => {}
+                BindRhs::Capture(_) | BindRhs::Expr(_) | BindRhs::Await { .. } => {}
             },
             StepKind::For { body, .. }
             | StepKind::While { body, .. }
@@ -1271,6 +1407,115 @@ impl StepKind {
         self.walk_exprs(&mut |expr| expr.walk(f));
         self.walk_child_kinds(&mut |kind| kind.walk_step_exprs(f));
     }
+
+    /// Bare host-module import marker (`IMPORT [MOD]` lowers to
+    /// `ImportFuncs { path: MOD, alias: None, no names }`): a scope
+    /// directive, never a file load. Single owner for the sentinel
+    /// shape so parser emission and every core consumer (expansion,
+    /// dry-run, static, runtime) cannot disagree on what counts.
+    /// Returns the module name when `self` is a marker.
+    pub fn bare_module_marker(&self) -> Option<&str> {
+        match self {
+            StepKind::ImportFuncs {
+                path,
+                alias,
+                func_names,
+                type_names,
+            } if is_bare_module_parts(path, alias.as_deref(), func_names, type_names) => {
+                Some(path.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// Borrowed import payload of one `IMPORT` leaf (`Full` plus
+    /// every `ImportFuncs` shape, bare markers included). Single
+    /// owner for the `ImportFile` / `ImportFuncs` match, so core
+    /// walkers never restate the discriminant to read payloads.
+    /// Probe-free and zero-clone.
+    pub fn as_import(&self) -> Option<StepImport<'_>> {
+        match self {
+            StepKind::ImportFile { path, alias } => Some(StepImport::Full {
+                path: path.as_str(),
+                alias: alias.as_str(),
+            }),
+            StepKind::ImportFuncs {
+                path,
+                alias,
+                func_names,
+                type_names,
+            } => Some(StepImport::Harvest {
+                path: path.as_str(),
+                alias: alias.as_deref(),
+                func_names: func_names.as_slice(),
+                type_names: type_names.as_slice(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Borrowed path plus full-vs-harvest shape for `IMPORT` leaves.
+    /// Thin projection over [`StepKind::as_import`] via
+    /// [`StepImport::parts`], so the which-variants-carry-a-path
+    /// rule lives once. Probe-free and zero-clone.
+    pub fn import_parts(&self) -> Option<StepImportParts<'_>> {
+        self.as_import().map(StepImport::parts)
+    }
+
+    /// Borrowed import path for `IMPORT` leaves. Thin projection over
+    /// [`StepKind::import_parts`], so the variant rule lives once.
+    pub fn import_path(&self) -> Option<&str> {
+        self.import_parts().map(|parts| parts.path)
+    }
+}
+
+/// Parts-level owner for [`StepKind::bare_module_marker`]: true when
+/// `(path, alias, func_names, type_names)` is a bare module marker.
+/// Callers holding components (runtime `import_funcs`, expansion)
+/// run here instead of restating the emptiness check.
+pub fn is_bare_module_parts(
+    _path: &str,
+    alias: Option<&str>,
+    func_names: &[String],
+    type_names: &[String],
+) -> bool {
+    alias.is_none() && func_names.is_empty() && type_names.is_empty()
+}
+
+/// Parts-level owner for unaliased `TYPE` harvests (`IMPORT [TYPE T
+/// FROM ...]`, mixed func+type harvests included): true when the
+/// harvest binds bare names into the importing unit. The static
+/// harvest scan and the walk's lexical accumulation both run here
+/// instead of restating the shape, so collection and visibility
+/// cannot disagree on what counts.
+pub fn is_bare_type_harvest_parts(alias: Option<&str>, type_names: &[String]) -> bool {
+    alias.is_none() && !type_names.is_empty()
+}
+
+/// Parts-level owner for unaliased `FUNC` harvests (`IMPORT [F FROM
+/// ...]`, mixed func+type harvests included): true when the harvest
+/// binds bare names into the importing unit. Mirrors
+/// [`is_bare_type_harvest_parts`]: the static func-edge scan and the
+/// retained-closure func recording both run here instead of restating
+/// the shape, so collection and retention cannot disagree on what counts.
+pub fn is_bare_func_harvest_parts(alias: Option<&str>, func_names: &[String]) -> bool {
+    alias.is_none() && !func_names.is_empty()
+}
+
+/// User-visible step number for `steps[idx]`: bare module markers
+/// (`IMPORT [MOD]` directives) never count, so diagnostics name the
+/// script position the user sees. Single owner so runtime and static
+/// checks cannot drift.
+pub fn visible_step_number(steps: &[Step], idx: usize) -> usize {
+    if idx >= steps.len() {
+        return idx + 1;
+    }
+    steps
+        .iter()
+        .take(idx.saturating_add(1))
+        .filter(|s| s.kind.bare_module_marker().is_none())
+        .count()
+        .max(1)
 }
 
 /// First-argument target for `ASSERT_EQ` / `ASSERT_CONTAINS`.
@@ -1439,7 +1684,7 @@ declare_commands! {
         IsolatedInheritEnv { keys: Vec<String> },
         RemoteBlock { target: String, vars: Vec<String>, env: Vec<String>, body: Vec<Step> },
         RunExec { argv: Vec<Arg> },
-        FuncDef { name: String, params: Vec<(String, String, bool)>, return_type: String, is_async: bool, body: Vec<Step>, docs: Option<(String, String)> },
+        FuncDef { name: String, params: Vec<SpelledParam>, return_type: String, is_async: bool, body: Vec<Step>, docs: Option<(String, String)> },
         Call { name: String, args: Vec<Expr> },
         Return { expr: Box<Expr>, is_bare: bool },
         ImportFile { path: String, alias: String },
@@ -6104,12 +6349,12 @@ impl fmt::Display for StepKind {
                 }
                 let ps: Vec<String> = params
                     .iter()
-                    .map(|(p, t, optional)| {
+                    .map(|param| {
                         format!(
                             "{}{}: {}",
-                            sigil_var(p),
-                            if *optional { "?" } else { "" },
-                            t
+                            sigil_var(&param.name),
+                            if param.optional { "?" } else { "" },
+                            param.type_spelling
                         )
                     })
                     .collect();
@@ -6151,6 +6396,13 @@ impl fmt::Display for StepKind {
                 func_names,
                 type_names,
             } => {
+                // Modules-only self-import markers round-trip as the
+                // directive that produced them (`IMPORT [MOD]`), never
+                // the harvest shape (which needs at least one name).
+                if alias.is_none() && func_names.is_empty() && type_names.is_empty() {
+                    write!(f, "{KEYWORD_IMPORT} [{path}]")?;
+                    return Ok(());
+                }
                 let mut parts: Vec<String> = Vec::new();
                 for t in type_names {
                     parts.push(format!("{KEYWORD_TYPE} {t}"));
@@ -7818,7 +8070,11 @@ mod tests {
         assert_eq!(name, "GREET");
         assert_eq!(
             params,
-            &vec![("name".to_string(), "STRING".to_string(), false)],
+            &vec![SpelledParam {
+                name: "name".to_string(),
+                type_spelling: "STRING".to_string(),
+                optional: false,
+            }],
             "{params:?}"
         );
         assert_eq!(return_type, "STRING", "{return_type:?}");
@@ -7846,8 +8102,16 @@ mod tests {
         assert_eq!(
             params,
             &vec![
-                ("a".to_string(), "STRING".to_string(), false),
-                ("b".to_string(), "INT".to_string(), true),
+                SpelledParam {
+                    name: "a".to_string(),
+                    type_spelling: "STRING".to_string(),
+                    optional: false,
+                },
+                SpelledParam {
+                    name: "b".to_string(),
+                    type_spelling: "INT".to_string(),
+                    optional: true,
+                },
             ],
             "{params:?}"
         );

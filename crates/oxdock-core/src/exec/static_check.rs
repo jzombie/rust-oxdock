@@ -77,6 +77,46 @@ use std::collections::{HashMap, HashSet};
 /// overloads. Single alias so the complex type appears once.
 type HomeFuncs = HashMap<(String, String), Vec<(Option<GuardExpr>, FuncInfo)>>;
 
+/// Function definition site: base name plus definition site.
+/// A struct (not a `(name, DefSite)` tuple) so call sites cannot
+/// swap the fields: the bundle carries the name with its site.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct FuncSite {
+    name: String,
+    site: super::type_binder::DefSite,
+}
+
+impl FuncSite {
+    fn new(name: String, site: super::type_binder::DefSite) -> Self {
+        Self { name, site }
+    }
+
+    /// Lift this site into its owning unit.
+    fn in_unit(&self, unit: String) -> UnitFuncSite {
+        UnitFuncSite {
+            unit,
+            name: self.name.clone(),
+            site: self.site,
+        }
+    }
+}
+
+/// Unit-scoped function definition site: owning unit plus definition
+/// site. A struct (not a `(unit, name, DefSite)` tuple) so the two
+/// `String` fields (`unit`, `name`) cannot be swapped silently.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct UnitFuncSite {
+    unit: String,
+    name: String,
+    site: super::type_binder::DefSite,
+}
+
+impl UnitFuncSite {
+    fn new(unit: String, name: String, site: super::type_binder::DefSite) -> Self {
+        Self { unit, name, site }
+    }
+}
+
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 use oxdock_fs::GuardedPath;
 use oxdock_parser::constants::{
@@ -95,6 +135,7 @@ use super::{
     ExecState, FuncMeta, FuncParam, diagnostics as check_diag,
     import::{ClosureFile, ClosureSite},
     required_arity,
+    type_binder::DefSite,
 };
 
 /// Maximum expression nesting and nested-body descent. Parser-bounded
@@ -120,6 +161,18 @@ enum StaticTy {
     Void,
 }
 
+/// One probed `FUNC` definition as collected: owned spellings plus
+/// return spelling, async flag, body, and definition site. Single owner
+/// for the probe shape, so the module-touch walk never indexes tuple
+/// positions.
+struct CollectedProbe {
+    params: Vec<oxdock_parser::SpelledParam>,
+    return_type: String,
+    is_async: bool,
+    body: Vec<Step>,
+    site: super::type_binder::DefSite,
+}
+
 /// One collected script function: resolved params, body, and owning
 /// file module (#115, `None` for entry/REPL functions). The owner
 /// decides whose shared store the body resolves against.
@@ -136,8 +189,7 @@ struct FuncInfo {
     name: String,
     /// Definition site: distinguishes same-named block-local
     /// functions in different blocks of one unit.
-    line: usize,
-    col: usize,
+    site: super::type_binder::DefSite,
 }
 
 /// One top-level binding with its guard and constness. Guards ride along
@@ -223,6 +275,23 @@ struct Env {
     /// separately; reads merge outer-to-inner over the checker's
     /// unit-top table.
     import_frames: Vec<super::native::AliasTargets>,
+    /// Block-scoped bare-harvest shapes, one map per lexical frame:
+    /// an `IMPORT [TYPE T FROM ...]` inside a block opens `T` for
+    /// the rest of that block only, mirroring the runtime harvest
+    /// scope-frame unwind. Each entry carries the defining-namespace
+    /// shape when known (`None` for builtins and single-file unknowns,
+    /// which resolve through the frozen table and builtin branches),
+    /// so disjoint sibling scopes (`IF`/`ELSE`, sibling `FUNC`s)
+    /// reuse one bare name with distinct shapes and resolve per
+    /// scope exactly like the runtime leaf bindings. The frozen
+    /// registry holds the first shape unit-wide (tags never depend
+    /// on position for error listings); these frames select which
+    /// shape each position sees, so a use before its `IMPORT`
+    /// fails closed exactly like runtime execution order. Pushed and
+    /// popped with every other frame, never separately; reads merge
+    /// outer-to-inner with innermost winning, over the (empty) walk
+    /// base.
+    harvest_frames: Vec<HashMap<String, Option<TypeTag>>>,
 }
 
 /// Module-shared bindings plus a fork-shared touch flag. `Rc` (not
@@ -264,13 +333,12 @@ struct Scope<'x> {
     loops: usize,
     switches: usize,
     site: Option<GuardExpr>,
-    /// Position of the current step for error attribution: source
-    /// line/column plus the walk index. Set per step by the body
+    /// Position of the current step for error attribution: the
+    /// definition site plus the walk index. Set per step by the body
     /// walk; nested walks overwrite it for their steps. Rendered only
     /// at the error site via [`step_pos`], exactly like the runtime
     /// `step_error` context.
-    line: usize,
-    col: usize,
+    pos: super::type_binder::DefSite,
     idx: usize,
 }
 
@@ -280,7 +348,7 @@ struct Scope<'x> {
 fn template_arg_ctx(scope: &Scope, qualified: &str, param: &str) -> String {
     format!(
         "{} in {}: {}() argument `${param}`",
-        step_pos(scope.line, scope.col, scope.idx),
+        step_pos(scope.pos, scope.idx),
         scope.label,
         qualified,
     )
@@ -303,12 +371,12 @@ fn step_ctx(idx: usize) -> String {
 /// rendering one for one: `step N` plus `line L` / `col C` when the
 /// step carries coordinates (parsed scripts do; hand-built steps keep
 /// the historical bare rendering).
-fn step_pos(line: usize, col: usize, idx: usize) -> String {
+fn step_pos(site: super::type_binder::DefSite, idx: usize) -> String {
     let mut loc = format!("step {}", idx + 1);
-    if line > 0 {
-        loc.push_str(&format!(", line {line}"));
-        if col > 0 {
-            loc.push_str(&format!(", col {col}"));
+    if site.line > 0 {
+        loc.push_str(&format!(", line {}", site.line));
+        if site.col > 0 {
+            loc.push_str(&format!(", col {}", site.col));
         }
     }
     loc
@@ -335,10 +403,21 @@ struct Checker<'a, P: ProcessManager> {
     entry_lets: Vec<GuardedLet>,
     /// Per-entry-function top-level `LET` view: bindings declared
     /// before the function's earliest reachable call site, keyed by
-    /// (name, line, col) like `body_scopes`. Missing entries (uncalled
+    /// [`FuncSite`] like `body_scopes`. Missing entries (uncalled
     /// dead code, single-file probes) fall back to the full
     /// `entry_lets` union.
-    entry_let_scopes: HashMap<(String, usize, usize), Vec<GuardedLet>>,
+    entry_let_scopes: HashMap<FuncSite, Vec<GuardedLet>>,
+    /// Per-entry-function top-level harvest view: unit-top harvest
+    /// origins executed before the function's earliest reachable call
+    /// site, keyed by [`FuncSite`] like `body_scopes`. Missing
+    /// entries (uncalled, single-file probes) fall back to the full
+    /// `top_harvests` union.
+    entry_harvest_scopes: HashMap<FuncSite, HashMap<String, super::state::TypeHarvestOrigin>>,
+    /// Per-file-function top-level harvest view for calls during the
+    /// file's own init: keyed by [`UnitFuncSite`]. Calls from
+    /// outside observe the whole file (init already ran), so missing
+    /// entries fall back to the full union like entry functions do.
+    file_harvest_scopes: HashMap<UnitFuncSite, HashMap<String, super::state::TypeHarvestOrigin>>,
     /// The entry's top-level `ENV` / `INHERIT_ENV` union, plus one per
     /// module key. Function bodies seed from the union covering their
     /// file: a module function sees its own file's prelude
@@ -391,6 +470,20 @@ struct Checker<'a, P: ProcessManager> {
     /// the importing unit like the runtime harvest map. Entry imports
     /// key under `"entry"`.
     harvested: HashMap<(String, String), String>,
+    /// Top-level bare-harvest origins per unit: the subset of harvested
+    /// names imported at the unit's top level (outside any `FUNC`
+    /// body or block), each with its defining file or owning host.
+    /// Function bodies seed their walk from exactly these (call-time
+    /// leniency), so one function's local harvest never leaks into a
+    /// sibling body, mirroring the per-function import overlays. The
+    /// top-level walk itself starts empty and accumulates in execution
+    /// order instead of reading this map.
+    top_harvests: HashMap<String, HashMap<String, super::state::TypeHarvestOrigin>>,
+    /// Precomputed leaf bindings per unit from `top_harvests`, built
+    /// once per closure after the unit tables exist. Collection reads
+    /// the active unit's map instead of rebuilding origins on every
+    /// type lookup and function definition.
+    harvest_bindings: HashMap<String, super::state::HarvestBindings>,
     /// Outbound alias targets for the checked unit: `ALIAS` to
     /// (defining file, import guard) pairs. `resolve_call` requires a
     /// unique resolvable target, so same-alias different-file imports
@@ -442,6 +535,14 @@ struct Checker<'a, P: ProcessManager> {
     /// `ALIAS::NAME` fails closed per unit instead of leaking via the
     /// shared `ExecState`.
     active_unit: String,
+    /// Enclosing-function harvest seeds: the unit-top shapes each active
+    /// `check_function_body` seeded, innermost last. Nested `FUNC`
+    /// definitions inherit the enclosing truncation instead of resetting
+    /// to the full union, so calling the outer before an `IMPORT`
+    /// gates the inner exactly like the runtime call floor does.
+    /// Uncalled tops keep the full union (lenient); the stack only
+    /// narrows, never widens.
+    func_harvest_stack: Vec<HashMap<String, Option<TypeTag>>>,
 }
 
 /// Closure tables plus the unit under check, so an `IMPORT` step
@@ -489,38 +590,6 @@ impl super::native::ModuleGraphView for CheckerConstView<'_> {
     }
 }
 
-/// Run the static pass over an imported file's body (#115). The
-/// imported top level is function-like: `RETURN` is the value channel
-/// back to the importer (allowed here, unlike entry scripts), and
-/// falling off the end yields `""` instead of failing. Nested `FUNC`
-/// bodies are fully checked like entry functions. `module` names the
-/// file's module record: top-level `LET`s seed the module environment
-/// that module-owned functions resolve against, mirroring the runtime
-/// store drain on first initialization.
-pub fn validate_import_body_types<P: ProcessManager>(
-    steps: &[Step],
-    exec: &ExecState<P>,
-    module: &str,
-) -> DiagnosticResult<()> {
-    let mut checker = Checker::new(exec);
-    checker.active_unit = super::import::unit_key(Some(module)).to_string();
-    checker.module_lets.insert(
-        module.to_string(),
-        module_lets_for_unit(steps, exec, super::import::unit_key(Some(module)))?
-            .into_iter()
-            .collect(),
-    );
-    checker
-        .module_env_unions
-        .insert(module.to_string(), file_env_union(steps));
-    checker.collect_owned(steps, Some(module))?;
-    checker.check_import_body("import", steps, Some(module))?;
-    for key in checker.func_keys() {
-        checker.func_return(&key, 0)?;
-    }
-    Ok(())
-}
-
 /// Probe whether harvesting `names` from a module body would observe
 /// module state (#115): returns the first state-touching name, if any.
 /// The file body never executes on harvest, so a stateful harvest has
@@ -544,40 +613,135 @@ pub(crate) fn harvest_touches_module<P: ProcessManager>(
         .module_env_unions
         .insert(module.to_string(), file_env_union(steps));
     for name in names {
-        let Some((params, return_type, is_async, body)) =
-            steps.iter().find_map(|step| match &step.kind {
-                StepKind::FuncDef {
-                    name: def_name,
-                    params,
-                    return_type,
-                    is_async,
-                    body,
-                    ..
-                } if def_name == name => {
-                    Some((params.clone(), return_type.clone(), *is_async, body.clone()))
-                }
-                _ => None,
-            })
-        else {
+        let Some(probe) = steps.iter().find_map(|step| match &step.kind {
+            StepKind::FuncDef {
+                name: def_name,
+                params,
+                return_type,
+                is_async,
+                body,
+                ..
+            } if def_name == name => Some(CollectedProbe {
+                params: params.clone(),
+                return_type: return_type.clone(),
+                is_async: *is_async,
+                body: body.clone(),
+                site: DefSite::from_step(step),
+            }),
+            _ => None,
+        }) else {
             continue;
         };
         let probe_key = format!("__probe__{MODULE_SEPARATOR}{name}");
         checker.define_collected(
             &probe_key,
             vec![probe_key.clone()],
-            &params,
-            &return_type,
-            is_async,
-            &body,
+            &probe.params,
+            &probe.return_type,
+            probe.is_async,
+            &probe.body,
             Some(module),
-            0,
-            0,
+            probe.site,
         )?;
         if checker.func_touches_module(&probe_key)? {
             return Ok(Some(name.clone()));
         }
     }
     Ok(None)
+}
+
+/// Defining-namespace shape for one harvest origin: file harvests
+/// resolve in the defining file's unit table, host harvests through
+/// the shared host-ownership rule, builtins and unresolvable names
+/// yield `None`. Snapshot-pure (no live execution state), so static
+/// validation never observes a prior run's retained closure. Single
+/// owner for the origin leaf so body seeding, collection, and the
+/// walk-time shape cannot disagree.
+fn harvest_origin_shape(
+    snapshot: &super::state::TypeSnapshot,
+    name: &str,
+    origin: &super::state::TypeHarvestOrigin,
+) -> Option<TypeTag> {
+    if TypeTag::builtin(name).is_some() {
+        return None;
+    }
+    match origin {
+        super::state::TypeHarvestOrigin::File { file } => snapshot
+            .type_registry
+            .units
+            .get(file)
+            .and_then(|m| m.get(name))
+            .cloned(),
+        super::state::TypeHarvestOrigin::Host { host } => snapshot.host_owned_tag_free(host, name),
+    }
+}
+
+/// Live leaf bindings from walk shapes: the runtime
+/// `HarvestBindings` single owner shared here so static leaf
+/// resolution cannot drift from execution. `from_host` stays
+/// false (tag resolution needs shapes only; host reporting
+/// reads `is_host_harvest_for_unit` at runtime).
+fn harvest_entries_from_shapes(shapes: &HashMap<String, TypeTag>) -> super::state::HarvestBindings {
+    let mut out = super::state::HarvestBindings::new();
+    for (name, tag) in shapes {
+        out.insert(
+            name.clone(),
+            super::state::HarvestEntry {
+                raw: super::state::RawTarget(String::new()),
+                shape: Some(tag.clone()),
+                from_host: false,
+            },
+        );
+    }
+    out
+}
+
+/// Live harvest bindings for a top-level origin set: resolvable
+/// shapes become leaf entries, builtins and unresolvable names stay
+/// absent and fall through to the builtin/unknown branches. Single
+/// owner for the origin-to-binding projection so collection and body
+/// seeding serve identical shapes.
+fn harvest_entries_for_origins(
+    snapshot: &super::state::TypeSnapshot,
+    origins: &HashMap<String, super::state::TypeHarvestOrigin>,
+) -> super::state::HarvestBindings {
+    let mut shapes: HashMap<String, TypeTag> = HashMap::new();
+    for (name, origin) in origins {
+        if let Some(tag) = harvest_origin_shape(snapshot, name, origin) {
+            shapes.insert(name.clone(), tag);
+        }
+    }
+    harvest_entries_from_shapes(&shapes)
+}
+
+/// Precomputed leaf bindings for every unit's top-level origins:
+/// built once per closure after the unit tables exist, so collection
+/// never rebuilds origins per lookup. Single owner for the per-unit
+/// projection; checkers clone the map instead of restating the loop.
+fn build_harvest_bindings(
+    snapshot: &super::state::TypeSnapshot,
+    top_harvests: &HashMap<String, HashMap<String, super::state::TypeHarvestOrigin>>,
+) -> HashMap<String, super::state::HarvestBindings> {
+    let mut out = HashMap::new();
+    for (unit, origins) in top_harvests {
+        out.insert(unit.clone(), harvest_entries_for_origins(snapshot, origins));
+    }
+    out
+}
+
+/// Input bundle for indexed top-level `LET` collection: the folded
+/// blocks to scan plus the namespace they resolve against.
+/// `harvest_bindings` carries the unit's precomputed top-level leaf
+/// bindings (`None` on single-file probes, which fail closed for
+/// harvests); when present, they serve harvested shapes exactly like
+/// execution does.
+struct ModuleLetsInput<'a, P: ProcessManager> {
+    exec: &'a ExecState<P>,
+    lowered: &'a [super::closure::LoweredStep],
+    unit: &'a str,
+    alias_targets: &'a super::native::AliasTargets,
+    type_exports: &'a HashMap<String, Vec<String>>,
+    harvest_bindings: Option<&'a super::state::HarvestBindings>,
 }
 
 /// Top-level `LET` bindings of one file body: the declarations that
@@ -592,260 +756,263 @@ fn module_lets_for_unit<P: ProcessManager>(
     exec: &ExecState<P>,
     unit: &str,
 ) -> DiagnosticResult<Vec<GuardedLet>> {
-    Ok(module_lets_indexed_for_unit(steps, exec, unit)?
+    // Single-file / runtime path: live `AliasTargets` for the unit.
+    // Harvests fail closed on probes (no origins), so unimported and
+    // unexecuted names fail per file exactly like closure validation.
+    // Fold once here so the core below only ever walks lowered blocks.
+    let lowered = super::closure::lower_blocks(steps);
+    let alias_targets = super::import::unit_alias_targets(exec, unit);
+    let exports = super::typing::module_type_exports_map(exec);
+    module_lets_for_unit_with_input(ModuleLetsInput {
+        exec,
+        lowered: &lowered,
+        unit,
+        alias_targets: &alias_targets,
+        type_exports: &exports,
+        harvest_bindings: None,
+    })
+}
+
+fn module_lets_for_unit_with_input<P: ProcessManager>(
+    input: ModuleLetsInput<'_, P>,
+) -> DiagnosticResult<Vec<GuardedLet>> {
+    Ok(module_lets_indexed_for_unit_with_input(input)?
         .into_iter()
         .map(|(binding, _)| binding)
         .collect())
 }
 
-fn module_lets_for_unit_with_targets<P: ProcessManager>(
-    steps: &[Step],
-    exec: &ExecState<P>,
-    unit: &str,
-    alias_targets: &super::native::AliasTargets,
-    type_exports: &HashMap<String, Vec<String>>,
-) -> DiagnosticResult<Vec<GuardedLet>> {
-    Ok(
-        module_lets_indexed_for_unit_with_targets(steps, exec, unit, alias_targets, type_exports)?
-            .into_iter()
-            .map(|(binding, _)| binding)
-            .collect(),
-    )
-}
-
-fn module_lets_indexed_for_unit<P: ProcessManager>(
-    steps: &[Step],
-    exec: &ExecState<P>,
-    unit: &str,
-) -> DiagnosticResult<Vec<(GuardedLet, usize)>> {
-    // Single-file / runtime path: live `AliasTargets` for the unit.
-    // Closure validation passes explicit file targets via the
-    // `_with_targets` twin below, so unimported names fail per file.
-    let alias_targets = super::import::unit_alias_targets(exec, unit);
-    let exports = super::typing::module_type_exports_map(exec);
-    module_lets_indexed_for_unit_with_targets(steps, exec, unit, &alias_targets, &exports)
-}
-
-fn module_lets_indexed_for_unit_with_targets<P: ProcessManager>(
-    steps: &[Step],
-    exec: &ExecState<P>,
-    unit: &str,
-    alias_targets: &super::native::AliasTargets,
-    type_exports: &HashMap<String, Vec<String>>,
+fn module_lets_indexed_for_unit_with_input<P: ProcessManager>(
+    input: ModuleLetsInput<'_, P>,
 ) -> DiagnosticResult<Vec<(GuardedLet, usize)>> {
     let mut out = Vec::new();
-    for (idx, step) in steps.iter().enumerate() {
-        if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
-            continue;
-        }
-        // Every top-level binding counts, whatever its right-hand
-        // side, so capture/async/readline initializers resolve
-        // exactly like plain `LET`/`CONST`.
-        match &step.kind {
-            StepKind::Bind {
-                var,
-                decl_type,
-                is_const,
-                ..
-            } => {
-                let tag = exec
-                    .resolve_tag_with_targets(unit, alias_targets, type_exports, decl_type)
-                    .map_err(|err| check_diag::check_var_tag(var, err))?;
-                out.push((
-                    GuardedLet {
-                        name: clean_var(var),
-                        tag,
-                        guard: step.guard.clone(),
-                        is_const: *is_const,
-                    },
-                    idx,
-                ));
-            }
-            StepKind::ReadLine { var } | StepKind::Prompt { var, .. } => {
-                out.push((
-                    GuardedLet {
-                        name: clean_var(var),
-                        tag: TypeTag::String,
-                        guard: step.guard.clone(),
-                        is_const: false,
-                    },
-                    idx,
-                ));
-            }
-            _ => {}
-        }
-    }
+    let mut idx = 0usize;
+    collect_module_lets_lowered(&input, input.lowered, &mut idx, &mut out)?;
     Ok(out)
 }
 
-/// Run `f` with `aliases` merged into the global type directory,
-/// restoring the previous bindings afterward (stack discipline, so
-/// nested scopes combine). The closure pass checks every file with
-/// exactly its own aliases plus the shared harvests visible, never
-/// another file's defs.
-fn with_scope_aliases<P: ProcessManager, R>(
-    exec: &mut ExecState<P>,
-    aliases: &[(String, String)],
-    f: impl FnOnce(&mut ExecState<P>) -> DiagnosticResult<R>,
-) -> DiagnosticResult<R> {
-    let saved: Vec<(String, Option<String>)> = aliases
-        .iter()
-        .map(|(name, _)| (name.clone(), exec.type_env.type_aliases.get(name).cloned()))
-        .collect();
-    for (name, target) in aliases {
-        exec.register_alias(name.clone(), target.clone());
-    }
-    let outcome = f(&mut *exec);
-    for (name, prev) in saved {
-        match prev {
-            Some(target) => {
-                exec.register_alias(name, target);
+/// One lowered walk behind `module_lets_indexed_for_unit_with_input`:
+/// block recursion plus per-leaf binding collection. Flat positions
+/// advance past every leaf (definitions included, dead guards
+/// skipped) via the shared `lowered_leaf_count` owner, so the
+/// indices stay aligned with the `step_idx` values the import and
+/// call lowerers record for the same unit. Dead blocks contribute
+/// nothing, like the unit walks.
+fn collect_module_lets_lowered<P: ProcessManager>(
+    input: &ModuleLetsInput<'_, P>,
+    lowered: &[super::closure::LoweredStep],
+    idx: &mut usize,
+    out: &mut Vec<(GuardedLet, usize)>,
+) -> DiagnosticResult<()> {
+    for node in lowered {
+        match node {
+            super::closure::LoweredStep::Block { body, guard, .. } => {
+                if guard
+                    .as_ref()
+                    .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                {
+                    // Dead blocks never execute, but their leaves still
+                    // occupy flat `steps` positions: advance past them
+                    // so later indices stay aligned. `lower_blocks`
+                    // never emits guarded blocks today, so this fires
+                    // only for synthetic trees.
+                    *idx += super::closure::lowered_leaf_count(body);
+                    continue;
+                }
+                collect_module_lets_lowered(input, body, idx, out)?;
             }
-            None => {
-                exec.remove_alias(&name);
+            super::closure::LoweredStep::Leaf(step) => {
+                let pos = *idx;
+                *idx += 1;
+                if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
+                    continue;
+                }
+                // Every top-level binding counts, whatever its
+                // right-hand side, so capture/async/readline
+                // initializers resolve exactly like plain `LET`/`CONST`.
+                match &step.kind {
+                    StepKind::Bind {
+                        var,
+                        decl_type,
+                        is_const,
+                        ..
+                    } => {
+                        // Snapshot-pure on both paths: `None` bindings
+                        // fail closed for harvests exactly like
+                        // unresolvable names, so single-file probes
+                        // never observe live runtime state.
+                        let tag = input
+                            .exec
+                            .type_env
+                            .resolve_tag_with_targets_visible(
+                                input.unit,
+                                input.alias_targets,
+                                input.type_exports,
+                                decl_type,
+                                super::typing::ResolveVisibility {
+                                    harvest_visible: None,
+                                    harvest_entries: input.harvest_bindings,
+                                    // Static collection stays snapshot-pure.
+                                    local_aliases: None,
+                                    defining_aliases: None,
+                                },
+                            )
+                            .map_err(|err| check_diag::check_var_tag(var, err))?;
+                        out.push((
+                            GuardedLet {
+                                name: clean_var(var),
+                                tag,
+                                guard: step.guard.clone(),
+                                is_const: *is_const,
+                            },
+                            pos,
+                        ));
+                    }
+                    StepKind::ReadLine { var } | StepKind::Prompt { var, .. } => {
+                        out.push((
+                            GuardedLet {
+                                name: clean_var(var),
+                                tag: TypeTag::String,
+                                guard: step.guard.clone(),
+                                is_const: false,
+                            },
+                            pos,
+                        ));
+                    }
+                    _ => {}
+                }
             }
         }
     }
-    outcome
+    Ok(())
 }
 
-/// Merge one `IMPORT [TYPE ...]` harvest into the global directory:
-/// resolve the path against the importing file's directory through
-/// the closure (no filesystem; expansion already loaded everything),
-/// EXPORT-gate each name, collision-checked loud like the runtime.
-/// Harvests are explicit global requests, so they merge globally;
-/// file-local defs never do. Host-module harvests validate globally
-/// and record nothing.
-fn merge_harvest<P: ProcessManager>(
-    exec: &mut ExecState<P>,
+/// Validate one `IMPORT [TYPE ...]` harvest: resolve the path against
+/// the importing file's directory through the closure (no filesystem;
+/// expansion already loaded everything) and EXPORT-gate each name.
+/// Collision checking lives in `build_unit_tables` (top-level only);
+/// persistence belongs to execution, so this records nothing and
+/// leaves runtime harvest state empty for `execute_steps`.
+/// Validate one `FileHarvest` site's type names against the defining
+/// file's exports. Strict file resolution: the builder already
+/// classified this site as a file harvest and resolved its defining
+/// key, so a missing key fails closed instead of falling back to
+/// host.
+fn merge_file_harvest(
     files: &[ClosureFile],
-    dir: &GuardedPath,
+    raw_bare: &HashMap<String, HashMap<String, super::typing::SpelledTypeAlias>>,
     path: &str,
-    alias: Option<&str>,
+    defining: Option<&str>,
     type_names: &[String],
-    is_entry: bool,
 ) -> DiagnosticResult<()> {
-    // Entry-first resolution shared with expansion: `resolve_static_top_level`
-    // probes the entry dir before `dir` for entry-unit imports, so an
-    // outside-workspace entry finds its sibling lib instead of aborting
-    // with "not in the import closure". Nested file units resolve purely
-    // against their own directory.
-    let entry_parent = exec.entry_file.as_ref().and_then(|entry| entry.parent());
-    let Some(key) =
-        super::import::resolve_static_top_level(entry_parent.as_ref(), dir, files, path, is_entry)
-    else {
-        if exec.module_table.modules.contains_key(path) {
-            for name in type_names {
-                exec.resolve_tag(name)
-                    .map_err(|err| check_diag::import_unknown_type(path, name, Some(err)))?;
-            }
-            return Ok(());
-        }
+    // Entry-first resolution ran once in the builder (`finish` probes
+    // the entry dir before the unit dir for entry-unit imports, so an
+    // outside-workspace entry finds its sibling lib instead of
+    // aborting with "not in the import closure"). Nested file units
+    // resolve purely against their own directory. Validation reuses
+    // the recorded key, never re-probes.
+    let Some(key) = defining else {
         return Err(check_diag::import_not_in_closure(path));
     };
     let Some(file) = files.iter().find(|f| f.key == key) else {
         return Err(check_diag::import_not_in_closure(path));
     };
-    let aliases = super::typing::collect_type_aliases(&file.steps, &exec.type_env)?;
+    let Some(aliases) = raw_bare.get(&file.key) else {
+        return Err(check_diag::import_not_in_closure(path));
+    };
     for name in type_names {
         // Harvest validity lives in `super::import::gate_harvested_name`
-        // (single owner, shared with the runtime): gate first, persist
-        // after. The fetch below cannot miss (gated), but keeps loud
-        // failure instead of restating the scan.
-        super::import::gate_harvested_name(
-            ExportKind::Type,
-            &file.steps,
-            &file.exports,
+        // (single owner, shared with the runtime): export gate first,
+        // then the defined check, so static and runtime fail
+        // identically. Defined-ness reads the precomputed lowered set
+        // (same guard-blind coverage as the runtime raw scan).
+        // Persistence belongs to execution (`insert_imported_type_*`)
+        // and the unit-table build (`build_unit_tables` collision
+        // check), so validation never pre-populates runtime harvest
+        // state that would leak unexecuted or function-local names
+        // into `TYPES()` or sibling scopes.
+        super::import::gate_harvested_name(&super::import::HarvestGateInput {
+            kind: ExportKind::Type,
+            exports: &file.exports,
             name,
             path,
-        )?;
-        let Some(target) = aliases.get(name) else {
-            return Err(check_diag::import_unknown_type(path, name, None));
-        };
-        super::import::insert_imported_type(exec, name, target, alias, path)?;
+            defined: aliases.contains_key(name),
+        })?;
+        // No second presence check: the gate already failed closed
+        // above on the same predicate, so reaching here proves the
+        // alias present.
     }
     Ok(())
+}
+
+/// Validate one `HostTypes` site's type names against the host
+/// module. Strict host check: the walk already classified this site
+/// as a host harvest, so resolution never probes the filesystem.
+/// Delegates to the closure-owned host check, so build-time and
+/// validation-time failures share one key.
+fn merge_host_harvest<P: ProcessManager>(
+    exec: &ExecState<P>,
+    path: &str,
+    type_names: &[String],
+) -> DiagnosticResult<()> {
+    if exec.module_table.modules.contains_key(path) {
+        return super::closure::check_host_harvest_types(&exec.type_env, path, type_names);
+    }
+    Err(check_diag::import_not_in_closure(path))
 }
 
 /// Bare-harvest edges (#322): (importing unit, base) to defining
-/// file, walked per importing file (entry keyed `"entry"`). Path
-/// resolution reuses the shared static top-level resolver, so
-/// defining keys match the runtime harvest map exactly. Host-module
-/// paths are skipped: host funcs resolve through the host map.
-/// Nested bodies included: validation is conservative, like
-/// expansion; unexecuted conditional harvests fail loud at runtime.
+/// file, read off the builder's conservative recording (entry keyed
+/// `"entry"`). Host paths are skipped: host funcs resolve through
+/// the host map. Single conservative owner with `merge_harvests_in`:
+/// nested and dead-guard bodies validate like expansion, so
+/// unexecuted conditional harvests fail loud at runtime.
 fn collect_func_harvest_edges<P: ProcessManager>(
     exec: &ExecState<P>,
-    files: &[super::import::ClosureFile],
-    dir: &GuardedPath,
-    steps: &[Step],
+    site: &super::closure::ConservativeSite,
     unit: &str,
-    is_entry: bool,
     out: &mut HashMap<(String, String), String>,
 ) -> DiagnosticResult<()> {
-    for step in steps {
-        if let StepKind::ImportFuncs {
-            path,
-            alias: None,
-            func_names,
-            ..
-        } = &step.kind
-            && !func_names.is_empty()
-            && !exec.module_table.modules.contains_key(path)
-        {
-            let entry_parent = exec.entry_file.as_ref().and_then(|entry| entry.parent());
-            let Some(key) = super::import::resolve_static_top_level(
-                entry_parent.as_ref(),
-                dir,
-                files,
-                path,
-                is_entry,
-            ) else {
-                return Err(check_diag::import_not_in_closure(path));
-            };
-            for name in func_names {
-                out.insert((unit.to_string(), name.clone()), key.clone());
-            }
-        }
-        for body in super::import::child_bodies(&step.kind) {
-            collect_func_harvest_edges(exec, files, dir, body, unit, is_entry, out)?;
-        }
+    let Some(harvest) = site.directive.bare_func_harvest() else {
+        return Ok(());
+    };
+    if exec.module_table.modules.contains_key(harvest.path) {
+        return Ok(());
+    }
+    let Some(key) = site.defining.as_deref() else {
+        return Err(check_diag::import_not_in_closure(harvest.path));
+    };
+    for name in harvest.funcs {
+        out.insert((unit.to_string(), name.clone()), key.to_string());
     }
     Ok(())
 }
 
-/// Merge every `IMPORT [TYPE ...]` harvest in `steps` (including
-/// nested bodies: validation is conservative, like expansion).
-/// `is_entry` selects entry-first closure-key resolution for the entry
-/// unit; file units resolve purely against their own directory.
-fn merge_harvests_in<P: ProcessManager>(
-    exec: &mut ExecState<P>,
+/// Validate every `IMPORT [TYPE ...]` harvest in the conservative
+/// recording (live, dead, and nested bodies alike: validation is
+/// conservative, like expansion). Each arm consumes the compiled
+/// classification without re-arbitrating: file sites resolve strictly
+/// as files, host sites check strictly as hosts.
+fn merge_harvests_from_conservative<P: ProcessManager>(
+    exec: &ExecState<P>,
     files: &[ClosureFile],
-    dir: &GuardedPath,
-    steps: &[Step],
-    is_entry: bool,
+    raw_bare: &HashMap<String, HashMap<String, super::typing::SpelledTypeAlias>>,
+    conservative: &HashMap<super::closure::UnitId, Vec<super::closure::ConservativeSite>>,
 ) -> DiagnosticResult<()> {
-    for step in steps {
-        if let StepKind::ImportFuncs {
-            path,
-            alias,
-            type_names,
-            ..
-        } = &step.kind
-            && !type_names.is_empty()
-        {
-            merge_harvest(
-                exec,
-                files,
-                dir,
-                path,
-                alias.as_deref(),
-                type_names,
-                is_entry,
-            )?;
-        }
-        for body in super::import::child_bodies(&step.kind) {
-            merge_harvests_in(exec, files, dir, body, is_entry)?;
+    // Sorted for deterministic diagnostics across units.
+    let mut units: Vec<super::closure::UnitId> = conservative.keys().copied().collect();
+    units.sort_by_key(|unit| unit.0);
+    for unit in units {
+        for site in &conservative[&unit] {
+            match site.directive.type_harvest() {
+                Some(super::closure::TypeHarvestSite::File { path, types, .. }) => {
+                    merge_file_harvest(files, raw_bare, path, site.defining.as_deref(), types)?;
+                }
+                Some(super::closure::TypeHarvestSite::Host { host, types, .. }) => {
+                    merge_host_harvest(exec, host, types)?;
+                }
+                None => {}
+            }
         }
     }
     Ok(())
@@ -864,36 +1031,76 @@ fn merge_harvests_in<P: ProcessManager>(
 /// explicit global requests (collision-checked loud); a bare `IMPORT`
 /// of a file exposes its exports only as `ALIAS::NAME`.
 ///
+pub struct ClosureTargets {
+    pub targets_all: HashMap<String, super::native::AliasTargets>,
+    pub type_exports: HashMap<String, Vec<String>>,
+    pub type_aliases: HashMap<String, Vec<super::type_binder::BoundTypeAlias>>,
+}
+
 pub fn validate_script_closure<P: ProcessManager>(
-    entry: &[Step],
     files: &[super::import::ClosureFile],
+    blocks: &HashMap<super::closure::UnitId, Vec<super::closure::LoweredStep>>,
+    directives: &HashMap<super::closure::UnitId, Vec<super::closure::SitedDirective>>,
+    conservative: &HashMap<super::closure::UnitId, Vec<super::closure::ConservativeSite>>,
     exec: &mut ExecState<P>,
-) -> DiagnosticResult<()> {
+) -> DiagnosticResult<ClosureTargets> {
+    // Single-pass per-unit defined harvest: every unit's spelled
+    // aliases collected once from its pre-folded blocks (entry under
+    // `UnitId::ENTRY`, files under their index units), plus
+    // guard-blind func names for file units only (only file sites
+    // pass through `collect_site_lowered`), serving the export
+    // check, harvest gating, and every scope below. Block bodies
+    // count guard-blind (raw steps hold them as flat scope-marked
+    // siblings); structured interiors stay excluded.
+    let mut raw_bare: HashMap<String, HashMap<String, super::typing::SpelledTypeAlias>> =
+        HashMap::new();
+    let mut func_defined: HashMap<String, HashSet<String>> = HashMap::new();
+    let entry_defined = super::typing::collect_unit_defined_lowered(
+        blocks
+            .get(&super::closure::UnitId::ENTRY)
+            .map_or(&[][..], Vec::as_slice),
+        &exec.type_env,
+    )?;
+    raw_bare.insert(super::import::ENTRY_UNIT.to_string(), entry_defined.aliases);
+    for (idx, file) in files.iter().enumerate() {
+        let unit = super::closure::UnitId((idx as u32).saturating_add(1));
+        let file_defined = super::typing::collect_unit_defined_lowered(
+            blocks.get(&unit).map_or(&[][..], Vec::as_slice),
+            &exec.type_env,
+        )?;
+        raw_bare.insert(file.key.clone(), file_defined.aliases);
+        func_defined.insert(file.key.clone(), file_defined.funcs);
+    }
     for file in files {
-        let mut local = std::collections::HashSet::new();
-        for step in &file.steps {
-            if let StepKind::TypeAlias { name, .. } = &step.kind {
-                local.insert(name.clone());
-            }
-        }
+        let local = raw_bare.get(&file.key);
         for name in &file.exports.types {
-            if !local.contains(name) {
+            if local.is_none_or(|map| !map.contains_key(name)) {
                 return Err(check_diag::import_export_type_mismatch(&file.path, name));
             }
         }
     }
-    // Global harvests first: every `IMPORT [TYPE ...]` across entry and
-    // files resolves through the closure (host modules validate
-    // globally), EXPORT-gated, collision-checked loud. Explicit
-    // harvests are global requests; file-local defs stay per-file
-    // below, so same-named types in different files coexist.
-    let saved_global = exec.type_env.type_aliases.clone();
-    let outcome: DiagnosticResult<()> = (|| {
-        let entry_base = super::import::import_base(exec);
-        merge_harvests_in(exec, files, &entry_base, entry, true)?;
-        for file in files {
-            merge_harvests_in(exec, files, &file.dir, &file.steps, false)?;
-        }
+    // Per-unit scope defs projected once from the precomputed spelled
+    // maps, serving every alias scope below without re-walking blocks
+    // per function.
+    let unit_defs: HashMap<String, Vec<(String, String)>> = raw_bare
+        .iter()
+        .map(|(unit, map)| {
+            (
+                unit.clone(),
+                map.iter()
+                    .map(|(name, spelled)| (name.clone(), spelled.target.clone()))
+                    .collect(),
+            )
+        })
+        .collect();
+    // Per-unit harvests first: every `IMPORT [TYPE ...]` across entry
+    // and files resolves through the closure, EXPORT-gated,
+    // collision-checked loud. Harvests land under their importer unit;
+    // file-local defs stay per-file, so same-named types coexist.
+    let entry_base = super::import::import_base(exec);
+    let entry_parent = exec.entry_file.as_ref().and_then(|entry| entry.parent());
+    let outcome: DiagnosticResult<ClosureTargets> = (|| {
+        merge_harvests_from_conservative(exec, files, &raw_bare, conservative)?;
         // Collect funcs per unit so params resolve in the defining
         // file's scope. Harvested funcs land under their import alias
         // (bare harvests stay bare); bodies check below.
@@ -920,40 +1127,37 @@ pub fn validate_script_closure<P: ProcessManager>(
         // the alias set (not a func-key prefix scan) proves the
         // namespace known. Scoped per unit so sibling modules cannot
         // cross-resolve each other's `AS` aliases.
-        let entry_base = super::import::import_base(exec);
-        let entry_parent = exec.entry_file.as_ref().and_then(|entry| entry.parent());
         let mut entry_targets: super::native::AliasTargets = HashMap::new();
-        unit_imports(
-            entry,
-            &entry_base,
-            files,
-            entry_parent.as_ref(),
+        unit_imports_from_directives(
+            directives
+                .get(&super::closure::UnitId::ENTRY)
+                .map_or(&[][..], Vec::as_slice),
+            &exec.module_table,
             &mut entry_targets,
+            None,
         );
         let mut file_targets: HashMap<String, super::native::AliasTargets> = HashMap::new();
-        for file in files {
+        for (idx, file) in files.iter().enumerate() {
+            let unit = super::closure::UnitId((idx as u32).saturating_add(1));
+            let unit_directives = directives.get(&unit).map_or(&[][..], Vec::as_slice);
             let mut targets = HashMap::new();
-            unit_imports(&file.steps, &file.dir, files, None, &mut targets);
+            unit_imports_from_directives(unit_directives, &exec.module_table, &mut targets, None);
             file_targets.insert(file.key.clone(), targets);
         }
+        // Top-level bare-harvest origins per unit, filled alongside
+        // the table build below: function bodies seed their walk from
+        // exactly these (call-time leniency), while nested harvests
+        // stay scoped to their own walk.
+        let mut top_harvests: HashMap<String, HashMap<String, super::state::TypeHarvestOrigin>> =
+            HashMap::new();
         // Per-unit canonical type tables: each importer's qualified
         // `ALIAS::NAME` resolves in the defining file's own namespace
         // (never the importer's), storing `TypeTag` directly so
         // defaults and aliases survive. Scoped lookup keeps unimported
         // names unknown per unit (dry-run fails closed) and lets
         // independent files reuse the same alias without colliding.
+        let bound_type_aliases: HashMap<String, Vec<super::type_binder::BoundTypeAlias>>;
         {
-            let mut raw_bare: HashMap<String, HashMap<String, String>> = HashMap::new();
-            raw_bare.insert(
-                super::import::ENTRY_UNIT.to_string(),
-                super::typing::collect_type_aliases(entry, &exec.type_env)?,
-            );
-            for file in files {
-                raw_bare.insert(
-                    file.key.clone(),
-                    super::typing::collect_type_aliases(&file.steps, &exec.type_env)?,
-                );
-            }
             let mut targets_all: HashMap<String, super::native::AliasTargets> = HashMap::new();
             targets_all.insert(super::import::ENTRY_UNIT.to_string(), entry_targets.clone());
             for (k, v) in &file_targets {
@@ -963,176 +1167,230 @@ pub fn validate_script_closure<P: ProcessManager>(
             for file in files {
                 exports_map.insert(file.key.clone(), file.exports.types.clone());
             }
-            // Harvested bare globals: explicit bare `TYPE T` harvests
-            // resolve in their defining file's namespace on demand
-            // inside the single unit-table build below, then stay
-            // visible everywhere. No second pass: the request list is
-            // scanned first and handed to the builder, so locals
+            // Per-unit harvested bare imports: explicit bare `TYPE T`
+            // harvests resolve in their defining file's namespace on
+            // demand inside the single unit-table build below, then stay
+            // visible to their importer unit. No second pass: the request
+            // list is scanned first and handed to the builder, so locals
             // referencing harvests resolve in the same pass that
             // defines them. Every failure propagates: a broken harvest
             // fails the closure even when unused.
             let mut to_harvest: Vec<super::typing::HarvestRequest> = Vec::new();
             {
-                let mut scan_steps =
-                    |importer: &str, steps: &[Step], dir: &GuardedPath, is_entry: bool| {
-                        for step in steps {
-                            if let StepKind::ImportFuncs {
-                                path,
-                                alias,
-                                type_names,
-                                ..
-                            } = &step.kind
-                                && !type_names.is_empty()
-                                && alias.is_none()
-                            {
-                                let defining = super::import::resolve_static_top_level(
-                                    entry_parent.as_ref(),
-                                    dir,
-                                    files,
-                                    path,
-                                    is_entry,
-                                );
-                                for t in type_names {
+                // Bare-harvest universe read off the compiled live
+                // directives: every unit-top and nested bare site with
+                // its recorded defining key, never re-lowering blocks
+                // or re-resolving paths. Unresolved file paths fall
+                // back to host names exactly like the previous step
+                // scan, failing closed later when no host owns the
+                // name. `is_unit_top` marks top-level harvests.
+                let mut units: Vec<super::closure::UnitId> = directives.keys().copied().collect();
+                units.sort_by_key(|unit| unit.0);
+                for unit in units {
+                    let importer: &str = if unit == super::closure::UnitId::ENTRY {
+                        super::import::ENTRY_UNIT
+                    } else {
+                        let Some(file) = files.get(unit.0 as usize - 1) else {
+                            continue;
+                        };
+                        file.key.as_str()
+                    };
+                    for sited in &directives[&unit] {
+                        // Single projection owner: the file arm reuses
+                        // the recorded defining key (falling back to
+                        // host), the host arm names its owner directly.
+                        match sited.directive.bare_type_harvest() {
+                            Some(super::closure::BareHarvestSite::File { path, types }) => {
+                                let origin = match sited.defining.as_deref() {
+                                    Some(file) => super::state::TypeHarvestOrigin::File {
+                                        file: file.to_string(),
+                                    },
+                                    None => super::state::TypeHarvestOrigin::Host {
+                                        host: path.to_string(),
+                                    },
+                                };
+                                for name in types {
                                     to_harvest.push(super::typing::HarvestRequest {
                                         importer: importer.to_string(),
-                                        defining: defining.clone(),
-                                        host: defining.is_none().then(|| path.clone()),
-                                        name: t.clone(),
+                                        origin: origin.clone(),
+                                        name: name.clone(),
+                                        top_level: sited.is_unit_top,
                                     });
                                 }
                             }
+                            Some(super::closure::BareHarvestSite::Host { host, types }) => {
+                                for name in types {
+                                    to_harvest.push(super::typing::HarvestRequest {
+                                        importer: importer.to_string(),
+                                        origin: super::state::TypeHarvestOrigin::Host {
+                                            host: host.to_string(),
+                                        },
+                                        name: name.clone(),
+                                        top_level: sited.is_unit_top,
+                                    });
+                                }
+                            }
+                            None => {}
                         }
-                    };
-                scan_steps(super::import::ENTRY_UNIT, entry, &entry_base, true);
-                for file in files {
-                    scan_steps(&file.key, &file.steps, &file.dir, false);
+                    }
                 }
             }
-            super::typing::build_unit_tables(
+            // Top-level harvest origins per unit for body seeding:
+            // function bodies resolve harvests call-time leniently,
+            // but only top-level harvests are visible there; nested
+            // (function- or block-local) harvests stay scoped to
+            // their own walk, mirroring the per-function overlays.
+            for req in &to_harvest {
+                if req.top_level {
+                    top_harvests
+                        .entry(req.importer.clone())
+                        .or_default()
+                        .insert(req.name.clone(), req.origin.clone());
+                }
+            }
+            bound_type_aliases = super::typing::build_unit_tables(
                 &mut exec.type_env,
-                &raw_bare,
-                &targets_all,
-                &exports_map,
-                &to_harvest,
+                &super::typing::BuildUnitTablesInput {
+                    raw_bare: &raw_bare,
+                    targets: &targets_all,
+                    exports: &exports_map,
+                    harvests: &to_harvest,
+                },
             )?;
+            // Persist per-unit raws for introspection (`TYPE_DESCRIBE`):
+            // resolved tables drive resolution, raws drive target text.
+            // Project spelled values to target strings; coordinates stay
+            // on the bound vectors, never in the raw directory.
+            for (unit, map) in raw_bare {
+                exec.set_raw_aliases_for_unit(
+                    &unit,
+                    map.into_iter()
+                        .map(|(name, spelled)| (name, spelled.target))
+                        .collect(),
+                );
+            }
             // Direct host harvests (`IMPORT [HOST AS HM]` type-only) still
             // need `HM::HOST_TYPE` entries for the importing unit: the
             // table builder already binds host-owned types per alias, so
             // no global insertion here (which previously leaked across
             // units and collided on same-alias reuse).
         }
+        // Leaf bindings once per closure: built here after the unit
+        // tables exist, then cloned into every checker instead of
+        // rebuilding origins per file (`O(N)`, never `O(N^2)`).
+        let harvest_bindings = build_harvest_bindings(&exec.type_env, &top_harvests);
         // Per-function overlays: file-top imports plus each body
         // subtree, so function-local imports resolve inside their
         // function without leaking into sibling functions or the
         // top level (mirroring the runtime dynamic scope).
         let mut body_scopes: BodyScopes = HashMap::new();
-        collect_body_scopes(
-            entry,
+        collect_body_scopes_lowered(
+            blocks
+                .get(&super::closure::UnitId::ENTRY)
+                .map_or(&[][..], Vec::as_slice),
             super::import::ENTRY_UNIT,
             &entry_targets,
             &mut body_scopes,
         );
-        for file in files {
-            collect_body_scopes(
-                &file.steps,
+        for (idx, file) in files.iter().enumerate() {
+            let unit = super::closure::UnitId((idx as u32).saturating_add(1));
+            collect_body_scopes_lowered(
+                blocks.get(&unit).map_or(&[][..], Vec::as_slice),
                 &file.key,
                 &file_targets.get(&file.key).cloned().unwrap_or_default(),
                 &mut body_scopes,
             );
         }
-        let entry_defs: Vec<(String, String)> =
-            super::typing::collect_type_aliases(entry, &exec.type_env)?
-                .into_iter()
-                .collect();
-        let mut entry_lets: Vec<GuardedLet> = Vec::new();
-        with_scope_aliases(exec, &entry_defs, |exec| {
+        let entry_lets: Vec<GuardedLet>;
+        {
             let mut checker = Checker::new(exec);
             checker.active_unit = super::import::ENTRY_UNIT.to_string();
             checker.alias_targets = entry_targets.clone();
             checker.file_targets = file_targets.clone();
+            checker.top_harvests = top_harvests.clone();
+            checker.harvest_bindings = harvest_bindings.clone();
             checker.module_type_exports = files
                 .iter()
                 .map(|f| (f.key.clone(), f.exports.types.clone()))
                 .collect();
-            checker.collect(entry)?;
+            checker.collect_lowered(
+                blocks
+                    .get(&super::closure::UnitId::ENTRY)
+                    .map_or(&[][..], Vec::as_slice),
+            )?;
             // Entry file frame (#322): index the entry top-level
             // `FUNC`s under the entry unit key, mirroring
             // `collect_home` for files (dead-guarded defs skipped).
-            for step in entry {
-                if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
-                    continue;
-                }
-                if let StepKind::FuncDef {
-                    name,
-                    params,
-                    return_type,
-                    is_async,
-                    body,
-                    ..
-                } = &step.kind
-                {
-                    let info = checker.make_func_info(
-                        name,
-                        params,
-                        return_type,
-                        *is_async,
-                        body,
-                        None,
-                        step.line,
-                        step.col,
-                    )?;
-                    checker
-                        .home_funcs
-                        .entry((super::import::ENTRY_UNIT.to_string(), name.clone()))
-                        .or_default()
-                        .push((step.guard.clone(), info));
-                }
-            }
+            checker.collect_home_entry_lowered(
+                blocks
+                    .get(&super::closure::UnitId::ENTRY)
+                    .map_or(&[][..], Vec::as_slice),
+            )?;
             extend_funcs_checked(&mut all_funcs, checker.funcs, "entry")?;
             home_funcs.extend(checker.home_funcs);
-            entry_lets = module_lets_for_unit_with_targets(
-                entry,
+            entry_lets = module_lets_for_unit_with_input(ModuleLetsInput {
                 exec,
-                super::import::ENTRY_UNIT,
-                &entry_targets,
-                &checker.module_type_exports,
-            )?;
-            Ok(())
-        })?;
-        for file in files {
-            let defs: Vec<(String, String)> =
-                super::typing::collect_type_aliases(&file.steps, &exec.type_env)?
-                    .into_iter()
-                    .collect();
-            with_scope_aliases(exec, &defs, |exec| {
+                lowered: blocks
+                    .get(&super::closure::UnitId::ENTRY)
+                    .map_or(&[][..], Vec::as_slice),
+                unit: super::import::ENTRY_UNIT,
+                alias_targets: &entry_targets,
+                type_exports: &checker.module_type_exports,
+                harvest_bindings: harvest_bindings.get(super::import::ENTRY_UNIT),
+            })?;
+        }
+        for (idx, file) in files.iter().enumerate() {
+            let unit = super::closure::UnitId((idx as u32).saturating_add(1));
+            let defs = unit_defs.get(&file.key).map_or(&[][..], Vec::as_slice);
+            {
                 let mut checker = Checker::new(exec);
                 checker.active_unit = file.key.clone();
                 checker.alias_targets = file_targets.get(&file.key).cloned().unwrap_or_default();
                 checker.file_targets = file_targets.clone();
+                checker.top_harvests = top_harvests.clone();
+                checker.harvest_bindings = harvest_bindings.clone();
                 checker.module_type_exports = files
                     .iter()
                     .map(|f| (f.key.clone(), f.exports.types.clone()))
                     .collect();
+                let file_lets = module_lets_for_unit_with_input(ModuleLetsInput {
+                    exec,
+                    lowered: blocks.get(&unit).map_or(&[][..], Vec::as_slice),
+                    unit: &file.key,
+                    alias_targets: &checker.alias_targets,
+                    type_exports: &checker.module_type_exports,
+                    harvest_bindings: harvest_bindings.get(&file.key),
+                })?;
+                checker.module_lets.insert(file.key.clone(), file_lets);
+                // Site-invariant gate inputs resolve once per file:
+                // neither the defined sets nor the defs slice moves
+                // across sites.
+                let Some(gate_funcs) = func_defined.get(&file.key) else {
+                    return Err(check_diag::import_not_in_closure(&file.path));
+                };
+                let gates = SiteGateSets {
+                    funcs: gate_funcs,
+                    aliases: defs,
+                };
                 for site in &file.sites {
-                    checker.collect_site(site, file)?;
+                    checker.collect_site_lowered(
+                        site,
+                        file,
+                        blocks.get(&unit).map_or(&[][..], Vec::as_slice),
+                        &gates,
+                    )?;
                 }
-                checker.collect_home(file)?;
+                checker
+                    .collect_home_lowered(file, blocks.get(&unit).map_or(&[][..], Vec::as_slice))?;
                 extend_funcs_checked(&mut all_funcs, checker.funcs, &file.path)?;
                 home_funcs.extend(checker.home_funcs);
                 harvest_first.extend(checker.harvest_first);
                 all_lets.insert(
                     file.key.clone(),
-                    module_lets_for_unit_with_targets(
-                        &file.steps,
-                        exec,
-                        &file.key,
-                        &checker.alias_targets,
-                        &checker.module_type_exports,
-                    )?,
+                    checker.module_lets.remove(&file.key).unwrap_or_default(),
                 );
                 all_const_exports.insert(file.key.clone(), file.exports.consts.clone());
-                Ok(())
-            })?;
+            }
         }
         // Eager forward check: every qualified `EXPORT CONST
         // ALIAS::NAME` must resolve through the shared walk now, even
@@ -1154,28 +1412,24 @@ pub fn validate_script_closure<P: ProcessManager>(
                 }
             }
         }
-        // Bare-harvest edges (#322): walk the entry and every file for
-        // unaliased harvests, attributed to the file holding the step.
+        // Bare-harvest edges (#322): every conservative site for the
+        // entry and every file, attributed to the importing unit.
         // Entry imports key under the entry unit.
-        collect_func_harvest_edges(
-            exec,
-            files,
-            &entry_base,
-            entry,
-            super::import::ENTRY_UNIT,
-            true,
-            &mut harvested,
-        )?;
-        for file in files {
-            collect_func_harvest_edges(
-                exec,
-                files,
-                &file.dir,
-                &file.steps,
-                &file.key,
-                false,
-                &mut harvested,
-            )?;
+        {
+            let entry_sites: &[super::closure::ConservativeSite] = conservative
+                .get(&super::closure::UnitId::ENTRY)
+                .map_or(&[][..], Vec::as_slice);
+            for site in entry_sites {
+                collect_func_harvest_edges(exec, site, super::import::ENTRY_UNIT, &mut harvested)?;
+            }
+            for (idx, file) in files.iter().enumerate() {
+                let unit = super::closure::UnitId((idx as u32).saturating_add(1));
+                let unit_sites: &[super::closure::ConservativeSite] =
+                    conservative.get(&unit).map_or(&[][..], Vec::as_slice);
+                for site in unit_sites {
+                    collect_func_harvest_edges(exec, site, &file.key, &mut harvested)?;
+                }
+            }
         }
         // Earliest-call LET views for entry functions (entry runs
         // top level sequentially, so calls only observe earlier
@@ -1184,13 +1438,60 @@ pub fn validate_script_closure<P: ProcessManager>(
             .iter()
             .map(|f| (f.key.clone(), f.exports.types.clone()))
             .collect();
-        let entry_let_scopes = entry_let_scopes(
-            entry,
+        let entry_let_scopes = entry_let_scopes(EntryLetScopesInput {
+            all_funcs: &all_funcs,
+            lets: ModuleLetsInput {
+                exec,
+                lowered: blocks
+                    .get(&super::closure::UnitId::ENTRY)
+                    .map_or(&[][..], Vec::as_slice),
+                unit: super::import::ENTRY_UNIT,
+                alias_targets: &entry_targets,
+                type_exports: &type_exports_for_scopes,
+                harvest_bindings: harvest_bindings.get(super::import::ENTRY_UNIT),
+            },
+        })?;
+        let entry_harvest_scopes = entry_harvest_scopes(
+            directives
+                .get(&super::closure::UnitId::ENTRY)
+                .map_or(&[][..], Vec::as_slice),
+            blocks
+                .get(&super::closure::UnitId::ENTRY)
+                .map_or(&[][..], Vec::as_slice),
             &all_funcs,
-            exec,
-            &entry_targets,
-            &type_exports_for_scopes,
-        )?;
+            &top_harvests,
+        );
+        // Per-file harvest views for module functions called during
+        // their own file's init: lexical like the entry. Calls from
+        // outside observe the whole file (init already ran), so
+        // missing entries fall back to the full union.
+        let mut file_harvest_scopes: HashMap<
+            UnitFuncSite,
+            HashMap<String, super::state::TypeHarvestOrigin>,
+        > = HashMap::new();
+        for (idx, file) in files.iter().enumerate() {
+            let unit = super::closure::UnitId((idx as u32).saturating_add(1));
+            for (key, scoped) in unit_harvest_scopes(
+                directives.get(&unit).map_or(&[][..], Vec::as_slice),
+                blocks.get(&unit).map_or(&[][..], Vec::as_slice),
+                &all_funcs,
+                &top_harvests,
+                &file.key,
+            ) {
+                file_harvest_scopes.insert(key.in_unit(file.key.clone()), scoped);
+            }
+        }
+        // Earliest-call alias gating: a top-level call before an
+        // import fails at runtime, so called bodies observe only
+        // earlier imports instead of the full unit table.
+        patch_body_scopes_earliest_calls(
+            blocks,
+            files,
+            directives,
+            &all_funcs,
+            &exec.module_table,
+            &mut body_scopes,
+        );
         // Infer every collected function under its owner's scope
         // FIRST, into one shared memo, so call sites reuse
         // owner-checked signatures instead of inferring in whatever
@@ -1201,18 +1502,6 @@ pub fn validate_script_closure<P: ProcessManager>(
         keys.sort();
         for key in keys {
             let owner = all_funcs.get(&key).and_then(|info| info.module.clone());
-            let defs: Vec<(String, String)> = match &owner {
-                None => entry_defs.clone(),
-                Some(module) => files
-                    .iter()
-                    .find(|f| f.key == *module)
-                    .map(|file| {
-                        super::typing::collect_type_aliases(&file.steps, &exec.type_env)
-                            .map(|aliases| aliases.into_iter().collect())
-                    })
-                    .transpose()?
-                    .unwrap_or_default(),
-            };
             // Inference runs under the owner's own alias scope, so a
             // sibling module's alias never makes an unknown callee look
             // known while inferring.
@@ -1220,7 +1509,7 @@ pub fn validate_script_closure<P: ProcessManager>(
                 None => entry_targets.clone(),
                 Some(module) => file_targets.get(module).cloned().unwrap_or_default(),
             };
-            with_scope_aliases(exec, &defs, |exec| {
+            {
                 let import_ctx = match &owner {
                     None => Some(ImportResolveCtx {
                         files,
@@ -1250,19 +1539,22 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &all_const_exports,
                     &entry_lets,
                     &inferred,
-                    entry,
                     files,
                     &owner_targets,
                     &body_scopes,
                     &entry_let_scopes,
+                    &entry_harvest_scopes,
+                    &file_harvest_scopes,
                     &file_targets,
                     import_ctx,
+                    &top_harvests,
+                    &harvest_bindings,
+                    blocks,
                 );
                 checker.active_unit = super::import::unit_key(owner.as_deref()).to_string();
                 let ty = checker.func_return(&key, 0)?;
                 inferred.insert(key.clone(), ty);
-                Ok(())
-            })?;
+            }
         }
         // Infer private home entries under the same owner scope, so a
         // broken unexported helper fails here like any collected
@@ -1282,18 +1574,9 @@ pub fn validate_script_closure<P: ProcessManager>(
             let Some((_, info)) = overloads.last().cloned() else {
                 continue;
             };
-            let defs: Vec<(String, String)> = files
-                .iter()
-                .find(|f| f.key == module)
-                .map(|file| {
-                    super::typing::collect_type_aliases(&file.steps, &exec.type_env)
-                        .map(|aliases| aliases.into_iter().collect())
-                })
-                .transpose()?
-                .unwrap_or_default();
             let owner_targets: super::native::AliasTargets =
                 file_targets.get(&module).cloned().unwrap_or_default();
-            with_scope_aliases(exec, &defs, |exec| {
+            {
                 let import_ctx = if module == super::import::ENTRY_UNIT {
                     Some(ImportResolveCtx {
                         files,
@@ -1322,19 +1605,22 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &all_const_exports,
                     &entry_lets,
                     &inferred,
-                    entry,
                     files,
                     &owner_targets,
                     &body_scopes,
                     &entry_let_scopes,
+                    &entry_harvest_scopes,
+                    &file_harvest_scopes,
                     &file_targets,
                     import_ctx,
+                    &top_harvests,
+                    &harvest_bindings,
+                    blocks,
                 );
                 checker.active_unit = module.clone();
                 let ty = checker.func_return_owned(&info, &canonical, 0)?;
                 inferred.insert(canonical.clone(), ty);
-                Ok(())
-            })?;
+            }
         }
         // Check every body with exactly its own scope visible: entry
         // defs for the entry, file defs for each file. Calls resolve
@@ -1355,13 +1641,23 @@ pub fn validate_script_closure<P: ProcessManager>(
             const_exports: &HashMap<String, Vec<String>>,
             entry_lets: &[GuardedLet],
             inferred: &HashMap<String, StaticTy>,
-            entry: &[Step],
             files: &'a [ClosureFile],
             alias_targets: &super::native::AliasTargets,
             body_scopes: &BodyScopes,
-            entry_let_scopes: &HashMap<(String, usize, usize), Vec<GuardedLet>>,
+            entry_let_scopes: &HashMap<FuncSite, Vec<GuardedLet>>,
+            entry_harvest_scopes: &HashMap<
+                FuncSite,
+                HashMap<String, super::state::TypeHarvestOrigin>,
+            >,
+            file_harvest_scopes: &HashMap<
+                UnitFuncSite,
+                HashMap<String, super::state::TypeHarvestOrigin>,
+            >,
             file_targets: &HashMap<String, super::native::AliasTargets>,
             import_ctx: Option<ImportResolveCtx<'a>>,
+            top_harvests: &HashMap<String, HashMap<String, super::state::TypeHarvestOrigin>>,
+            harvest_bindings: &HashMap<String, super::state::HarvestBindings>,
+            blocks: &HashMap<super::closure::UnitId, Vec<super::closure::LoweredStep>>,
         ) -> Checker<'a, P> {
             let mut checker = Checker::new(exec);
             checker.funcs = funcs.clone();
@@ -1380,16 +1676,27 @@ pub fn validate_script_closure<P: ProcessManager>(
                 .collect();
             checker.entry_lets = entry_lets.to_vec();
             checker.entry_let_scopes = entry_let_scopes.clone();
+            checker.entry_harvest_scopes = entry_harvest_scopes.clone();
+            checker.file_harvest_scopes = file_harvest_scopes.clone();
             checker.inferred = inferred.clone();
             checker.strict_qualified = true;
             checker.alias_targets = alias_targets.clone();
             checker.import_ctx = import_ctx;
             checker.file_targets = file_targets.clone();
             checker.body_scopes = body_scopes.clone();
-            checker.build_env_unions(entry, files);
+            checker.top_harvests = top_harvests.clone();
+            checker.harvest_bindings = harvest_bindings.clone();
+            checker.build_env_unions(files, blocks);
             checker
         }
-        with_scope_aliases(exec, &entry_defs, |exec| {
+        {
+            // Lexical order: top-level walks start from an empty base
+            // and accumulate imports in walk order (`record_walk_import`
+            // appends as steps are visited), so a use before its
+            // `IMPORT` fails closed exactly like runtime (which records
+            // on execution). Function bodies stay lenient via the
+            // full `body_scopes` overlays swapped in per body.
+            let empty_targets: super::native::AliasTargets = HashMap::new();
             seeded_checker(
                 exec,
                 &all_funcs,
@@ -1400,11 +1707,12 @@ pub fn validate_script_closure<P: ProcessManager>(
                 &all_const_exports,
                 &entry_lets,
                 &inferred,
-                entry,
                 files,
-                &entry_targets,
+                &empty_targets,
                 &body_scopes,
                 &entry_let_scopes,
+                &entry_harvest_scopes,
+                &file_harvest_scopes,
                 &file_targets,
                 Some(ImportResolveCtx {
                     files,
@@ -1412,16 +1720,20 @@ pub fn validate_script_closure<P: ProcessManager>(
                     dir: &entry_base,
                     is_entry: true,
                 }),
+                &top_harvests,
+                &harvest_bindings,
+                blocks,
             )
-            .check_top_level(entry)
-        })?;
-        for file in files {
-            let defs: Vec<(String, String)> =
-                super::typing::collect_type_aliases(&file.steps, &exec.type_env)?
-                    .into_iter()
-                    .collect();
-            let targets = file_targets.get(&file.key).cloned().unwrap_or_default();
-            with_scope_aliases(exec, &defs, |exec| {
+            .check_top_level_lowered(
+                blocks
+                    .get(&super::closure::UnitId::ENTRY)
+                    .map_or(&[][..], Vec::as_slice),
+            )?;
+        }
+        for (idx, file) in files.iter().enumerate() {
+            let unit = super::closure::UnitId((idx as u32).saturating_add(1));
+            {
+                let empty_targets: super::native::AliasTargets = HashMap::new();
                 seeded_checker(
                     exec,
                     &all_funcs,
@@ -1432,11 +1744,12 @@ pub fn validate_script_closure<P: ProcessManager>(
                     &all_const_exports,
                     &entry_lets,
                     &inferred,
-                    entry,
                     files,
-                    &targets,
+                    &empty_targets,
                     &body_scopes,
                     &entry_let_scopes,
+                    &entry_harvest_scopes,
+                    &file_harvest_scopes,
                     &file_targets,
                     Some(ImportResolveCtx {
                         files,
@@ -1444,25 +1757,29 @@ pub fn validate_script_closure<P: ProcessManager>(
                         dir: &file.dir,
                         is_entry: false,
                     }),
+                    &top_harvests,
+                    &harvest_bindings,
+                    blocks,
                 )
-                .check_import_body(&file.key, &file.steps, Some(&file.key))
-            })?;
+                .check_import_body_lowered(
+                    &file.key,
+                    blocks.get(&unit).map_or(&[][..], Vec::as_slice),
+                    Some(&file.key),
+                )?;
+            }
         }
-        Ok(())
+        let mut targets_all = file_targets;
+        targets_all.insert(super::import::ENTRY_UNIT.to_string(), entry_targets);
+        let type_exports: HashMap<String, Vec<String>> = files
+            .iter()
+            .map(|f| (f.key.clone(), f.exports.types.clone()))
+            .collect();
+        Ok(ClosureTargets {
+            targets_all,
+            type_exports,
+            type_aliases: bound_type_aliases,
+        })
     })();
-    exec.restore_aliases(saved_global);
-    if outcome.is_ok() {
-        // Proven once, trusted thereafter: every file in the closure
-        // passed with full nested-import knowledge, and the registry
-        // cache pins the same parsed bodies for execution. Runtime
-        // re-validation would only false-positive on nested calls, so
-        // imports skip the single-file re-proof for these keys.
-        // Unseen files (direct API use, no static pass) still
-        // validate at import time.
-        for file in files {
-            exec.validated_modules.insert(file.key.clone());
-        }
-    }
     outcome
 }
 
@@ -1477,12 +1794,46 @@ pub fn validate_script_types_counted<P: ProcessManager>(
     let mut checker = Checker::new(exec);
     checker.entry_env_union = file_env_union(steps);
     checker.entry_lets = module_lets_for_unit(steps, exec, super::import::ENTRY_UNIT)?;
-    checker.collect(steps)?;
-    checker.check_top_level(steps)?;
+    let lowered = super::closure::lower_blocks(steps);
+    checker.collect_lowered(&lowered)?;
+    checker.check_top_level_lowered(&lowered)?;
     for key in checker.func_keys() {
         checker.func_return(&key, 0)?;
     }
     Ok(checker.visits)
+}
+
+/// Test-only lowered top-level walk over a caller-built tree: synthetic
+/// `Block` guards (which the parser never emits) pin the folded walk
+/// directly. Production calls `validate_script_closure`.
+#[cfg(test)]
+pub(crate) fn check_top_level_lowered_for_test<P: ProcessManager>(
+    exec: &ExecState<P>,
+    lowered: &[super::closure::LoweredStep],
+) -> DiagnosticResult<()> {
+    let mut checker = Checker::new(exec);
+    checker.check_top_level_lowered(lowered)
+}
+
+/// Test-only file home walk over a caller-built tree: synthetic
+/// `Block` guards (which the parser never emits) pin harvest
+/// recording directly. Reports whether the named def landed in
+/// `harvest_first` and in `home_funcs` (owned bools, no retention).
+/// Production calls `validate_script_closure`.
+#[cfg(test)]
+pub(crate) fn collect_home_lowered_for_test<P: ProcessManager>(
+    exec: &ExecState<P>,
+    file: &super::import::ClosureFile,
+    lowered: &[super::closure::LoweredStep],
+    name: &str,
+) -> DiagnosticResult<(bool, bool)> {
+    let mut checker = Checker::new(exec);
+    checker.collect_home_lowered(file, lowered)?;
+    let key = (file.key.clone(), name.to_string());
+    Ok((
+        checker.harvest_first.contains_key(&key),
+        checker.home_funcs.contains_key(&key),
+    ))
 }
 
 /// Pointer-identity-aware tag equality. `TypeTag` carries no
@@ -1491,95 +1842,7 @@ pub fn validate_script_types_counted<P: ProcessManager>(
 /// `'static` singletons, so pointer equality is the sound rule.
 /// Shared with the union resolve path for member deduplication.
 pub(super) fn tags_equal(left: &TypeTag, right: &TypeTag) -> bool {
-    // Different constructors never equate: one comparison up front,
-    // so below each variant lists once and a new variant fails to
-    // compile here until its rule is explicit. The `let-else`
-    // rejections are unreachable through the discriminant check;
-    // they stay loud (never panic) rather than assumed.
-    if std::mem::discriminant(left) != std::mem::discriminant(right) {
-        return false;
-    }
-    match left {
-        TypeTag::String
-        | TypeTag::Int
-        | TypeTag::Float
-        | TypeTag::Bool
-        | TypeTag::List
-        | TypeTag::Map
-        | TypeTag::Pipe
-        | TypeTag::Handle
-        | TypeTag::Void
-        | TypeTag::Duration
-        | TypeTag::Path
-        | TypeTag::Semaphore
-        | TypeTag::Permit
-        | TypeTag::Any => true,
-        TypeTag::Custom(a) => {
-            let TypeTag::Custom(b) = right else {
-                return false;
-            };
-            std::ptr::eq(*a, *b)
-        }
-        TypeTag::ListOf(a) => {
-            let TypeTag::ListOf(b) = right else {
-                return false;
-            };
-            tags_equal(a, b)
-        }
-        TypeTag::HandleOf(a) => {
-            let TypeTag::HandleOf(b) = right else {
-                return false;
-            };
-            tags_equal(a, b)
-        }
-        TypeTag::MapOf(a) => {
-            let TypeTag::MapOf(b) = right else {
-                return false;
-            };
-            tags_equal(a, b)
-        }
-        TypeTag::Record(a) => {
-            let TypeTag::Record(b) = right else {
-                return false;
-            };
-            std::sync::Arc::ptr_eq(a, b)
-        }
-        // Member sets compare order-free: construction deduplicates,
-        // so equal length plus full containment is set equality.
-        TypeTag::Union(_, a) => {
-            let TypeTag::Union(_, b) = right else {
-                return false;
-            };
-            a.len() == b.len()
-                && a.iter()
-                    .all(|member| b.iter().any(|other| tags_equal(member, other)))
-        }
-    }
-}
-
-/// Scalar pairs the runtime coercion admits by value. Single table
-/// shared by `check_arg`: static and runtime agree by construction
-/// instead of one promising what the other rejects. Deliberately
-/// excludes `STRING` into `INT`/`FLOAT` and `FLOAT` into `INT`:
-/// those need the explicit converter at the call site.
-fn coercible_pair(actual: &TypeTag, expected: &TypeTag) -> bool {
-    matches!(
-        (actual, expected),
-        (TypeTag::String, TypeTag::Bool)
-            | (TypeTag::String, TypeTag::Duration)
-            | (TypeTag::String, TypeTag::Path)
-            | (TypeTag::Int, TypeTag::String)
-            | (TypeTag::Int, TypeTag::Float)
-            | (TypeTag::Float, TypeTag::String)
-            | (TypeTag::Bool, TypeTag::String)
-            | (TypeTag::Duration, TypeTag::String)
-            | (TypeTag::Path, TypeTag::String)
-            | (TypeTag::ListOf(_), TypeTag::List)
-            | (TypeTag::List, TypeTag::ListOf(_))
-            | (TypeTag::Record(_), TypeTag::Map)
-            | (TypeTag::MapOf(_), TypeTag::Map)
-            | (TypeTag::Map, TypeTag::MapOf(_))
-    )
+    super::typing::tags_equal(left, right)
 }
 
 /// Single mismatch constructor for exact shape checks: names both
@@ -1997,6 +2260,15 @@ struct Callee {
     host_params: Option<Vec<FuncParam>>,
 }
 
+/// One yielded value `RETURN`: its tag plus the definition site of
+/// the yielding step. A struct (never a bare `(TypeTag, usize,
+/// usize)` tuple) so the tag cannot transpose with the coordinates.
+#[derive(Clone, Debug)]
+struct YieldedTy {
+    tag: TypeTag,
+    site: super::type_binder::DefSite,
+}
+
 /// Outcome of walking one body: whether fallthrough is reachable,
 /// whether a live `RETURN` exists on some path, and the collected
 /// terminal types.
@@ -2004,30 +2276,53 @@ struct WalkOut {
     falls_through: bool,
     has_return: bool,
     bare_return: bool,
-    types: Vec<(TypeTag, usize, usize)>,
+    types: Vec<YieldedTy>,
 }
 
-/// Union of env names declared by direct top-level steps (never
+/// Union of env names declared by direct top-level leaves (never
 /// descending into bodies): `FUNC` bodies are function-local,
 /// branch/loop/block/`ISOLATED` interiors are scope-local at
 /// runtime, so only linear top-level `ENV` / `INHERIT_ENV` names
 /// seed the file's functions. Order-free by design: a function
 /// may run after any top-level step, so the union over-approximates
-/// visibility instead of tracking call sites.
-fn file_env_union(steps: &[Step]) -> HashSet<String> {
+/// visibility instead of tracking call sites. Consumes pre-folded
+/// blocks: `Block` bodies are scope-local (pushed/popped like
+/// execution), so their `ENV`s never seed; dead leaves never
+/// execute, so they contribute nothing either.
+fn file_env_union_lowered(lowered: &[super::closure::LoweredStep]) -> HashSet<String> {
     let mut union = HashSet::new();
-    for step in steps {
-        match &step.kind {
-            StepKind::Env { key, .. } => {
-                union.insert(key.clone());
+    for node in lowered {
+        match node {
+            super::closure::LoweredStep::Block { .. } => {
+                // Scope-local interior: runtime pushes a scope for
+                // the block and pops it after, so declarations
+                // inside never reach later functions.
+                continue;
             }
-            StepKind::InheritEnv { keys } | StepKind::IsolatedInheritEnv { keys } => {
-                union.extend(keys.iter().cloned());
+            super::closure::LoweredStep::Leaf(step) => {
+                if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
+                    continue;
+                }
+                match &step.kind {
+                    StepKind::Env { key, .. } => {
+                        union.insert(key.clone());
+                    }
+                    StepKind::InheritEnv { keys } | StepKind::IsolatedInheritEnv { keys } => {
+                        union.extend(keys.iter().cloned());
+                    }
+                    _ => {}
+                }
             }
-            _ => {}
         }
     }
     union
+}
+
+fn file_env_union(steps: &[Step]) -> HashSet<String> {
+    // Single-file / runtime seam: fold once here so the core below
+    // only ever walks lowered blocks.
+    let lowered = super::closure::lower_blocks(steps);
+    file_env_union_lowered(&lowered)
 }
 
 /// Outbound imports of one unit's top-level steps: each visible
@@ -2037,68 +2332,101 @@ fn file_env_union(steps: &[Step]) -> HashSet<String> {
 /// resolve from the walk's lexical frames instead — a read past the
 /// block fails closed instead of seeing a binding whose step may
 /// never execute. `FUNC` bodies never land here either (their
-/// overlays in `collect_body_scopes` start from this same table).
-/// `entry_parent` enables entry-first key matching for the entry
-/// unit; file units pass `None`. Single owner for the closure's
-/// per-unit import view; dead steps register nowhere. The target
-/// map's key set is the alias set: no parallel `HashSet` is kept.
-fn unit_imports(
-    steps: &[Step],
-    dir: &GuardedPath,
-    files: &[ClosureFile],
-    entry_parent: Option<&GuardedPath>,
+/// overlays in `collect_body_scopes_lowered` start from this same table).
+/// Consumes compiled `SitedDirective`s: file targets ride `defining`,
+/// host fallback when `defining` is absent. Single owner for the
+/// closure's per-unit import view; dead steps register nowhere. The
+/// target map's key set is the alias set: no parallel `HashSet` is kept.
+fn unit_imports_from_directives(
+    directives: &[super::closure::SitedDirective],
+    table: &oxdock_parser::ModuleTable,
     targets: &mut super::native::AliasTargets,
+    cutoff: Option<usize>,
 ) {
-    // Marker depth mirrors the runtime scope stack step for step:
-    // the walk pushes a frame per `scope_enter` and pops per
-    // `scope_exit`, so collection tracks the same nesting to decide
-    // what counts as top level. Bare guard blocks lower to flat
-    // steps carrying markers (no `StepKind` body to recurse into),
-    // and only depth zero is the unit top level.
-    let mut depth: usize = 0;
-    for step in steps {
-        depth = depth.saturating_add(step.scope_enter);
-        // Only depth zero counts, and only for live steps:
-        // marker-scoped and dead steps never seed the unit table,
-        // resolving from the walk frames instead (or nowhere).
-        let live_top_level =
-            depth == 0 && !matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead);
-        let import = if live_top_level && !matches!(step.kind, StepKind::FuncDef { .. }) {
-            match &step.kind {
-                StepKind::ImportFile { path, alias } => Some((path.clone(), alias.clone())),
-                StepKind::ImportFuncs {
-                    path,
-                    alias: Some(alias),
-                    ..
-                } => Some((path.clone(), alias.clone())),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        depth = depth.saturating_sub(step.scope_exit);
-        let Some((path, alias)) = import else {
+    // Single consumer of the compiled graph: live unit-top sites seed
+    // the table with their compiled defining keys, never re-resolving
+    // paths or re-lowering blocks. Truncation callers pass the
+    // earliest-call flat index so only imports before the call seed
+    // the overlay; full tables pass `None`.
+    for sited in directives {
+        if !sited.is_unit_top {
             continue;
-        };
-        let unit = targets.entry(alias).or_default();
-        let is_entry = entry_parent.is_some();
-        // Host harvests have no closure file: record an explicit
-        // host branch so disjoint file+host aliases never collapse
-        // to `Canonical` (see `classify_alias_call`). The host name
-        // rides along so type binding filters to that host's own
-        // types (never every host module's).
-        let defining =
-            super::import::resolve_static_top_level(entry_parent, dir, files, &path, is_entry);
-        let host = if defining.is_none() {
-            Some(path.clone())
-        } else {
-            None
-        };
-        unit.push(super::native::AliasTarget {
-            file: defining,
-            host,
-            guard: step.guard.clone(),
-        });
+        }
+        if cutoff.is_some_and(|at| sited.step_idx >= at) {
+            continue;
+        }
+        match &sited.directive {
+            super::closure::ImportDirective::HostModule { host, .. } => {
+                // Opaque (unknown-host) markers are no-ops, never file loads.
+                if !table.modules.contains_key(host) {
+                    continue;
+                }
+                let unit = targets.entry(host.clone()).or_default();
+                unit.push(super::native::AliasTarget {
+                    file: None,
+                    host: Some(host.clone()),
+                    guard: sited.guard.clone(),
+                    allowed: None,
+                });
+            }
+            super::closure::ImportDirective::FileFull { path, alias, .. } => {
+                let file = sited.defining.clone();
+                let host = if file.is_none() {
+                    Some(path.clone())
+                } else {
+                    None
+                };
+                let unit = targets.entry(alias.clone()).or_default();
+                unit.push(super::native::AliasTarget {
+                    file,
+                    host,
+                    guard: sited.guard.clone(),
+                    allowed: None,
+                });
+            }
+            super::closure::ImportDirective::FileHarvest {
+                path, alias, types, ..
+            } => {
+                // Bare harvests (no alias) seed the harvest map, never the
+                // alias table.
+                let Some(alias) = alias else { continue };
+                let file = sited.defining.clone();
+                let host = if file.is_none() {
+                    Some(path.clone())
+                } else {
+                    None
+                };
+                let allowed = if host.is_some() && !types.is_empty() {
+                    Some(types.clone())
+                } else {
+                    None
+                };
+                let unit = targets.entry(alias.clone()).or_default();
+                unit.push(super::native::AliasTarget {
+                    file,
+                    host,
+                    guard: sited.guard.clone(),
+                    allowed,
+                });
+            }
+            super::closure::ImportDirective::HostTypes {
+                host, alias, types, ..
+            } => {
+                let Some(alias) = alias else { continue };
+                let allowed = if types.is_empty() {
+                    None
+                } else {
+                    Some(types.clone())
+                };
+                let unit = targets.entry(alias.clone()).or_default();
+                unit.push(super::native::AliasTarget {
+                    file: None,
+                    host: Some(host.clone()),
+                    guard: sited.guard.clone(),
+                    allowed,
+                });
+            }
+        }
     }
 }
 
@@ -2110,7 +2438,7 @@ fn unit_imports(
 /// whose bodies run at call time, not at their step). Single owner
 /// for the entry call graph behind earliest-call seeding: a new call
 /// position arrives here, not in a second walker.
-fn step_call_names(kind: &StepKind, enter_funcdefs: bool, out: &mut Vec<String>) {
+pub(crate) fn step_call_names(kind: &StepKind, enter_funcdefs: bool, out: &mut Vec<String>) {
     if !enter_funcdefs && matches!(kind, StepKind::FuncDef { .. }) {
         return;
     }
@@ -2193,7 +2521,7 @@ fn expr_call_names(expr: &Expr, enter_funcdefs: bool, out: &mut Vec<String>) {
 
 /// One call spelling snapped to entry-namespace names: bare heads and
 /// `SCRIPT::` heads; file aliases and hosts belong to other units.
-fn push_entry_call_name(name: &str, out: &mut Vec<String>) {
+pub(crate) fn push_entry_call_name(name: &str, out: &mut Vec<String>) {
     if let Some((module, base)) = split_qualified(name) {
         if module == oxdock_parser::SCRIPT_MODULE_NAME {
             out.push(base.to_string());
@@ -2228,91 +2556,27 @@ fn template_call_names(text: &str, out: &mut Vec<String>) {
 /// instead of seeding the full union. Uncalled functions keep the
 /// full union: dead code observes nothing, so it stays lenient like
 /// the single-file probes.
+struct EntryLetScopesInput<'a, P: ProcessManager> {
+    all_funcs: &'a HashMap<String, FuncInfo>,
+    lets: ModuleLetsInput<'a, P>,
+}
+
 fn entry_let_scopes<P: ProcessManager>(
-    entry: &[Step],
-    all_funcs: &HashMap<String, FuncInfo>,
-    exec: &ExecState<P>,
-    alias_targets: &super::native::AliasTargets,
-    type_exports: &HashMap<String, Vec<String>>,
-) -> DiagnosticResult<HashMap<(String, usize, usize), Vec<GuardedLet>>> {
-    let indexed = module_lets_indexed_for_unit_with_targets(
-        entry,
-        exec,
-        super::import::ENTRY_UNIT,
-        alias_targets,
-        type_exports,
-    )?;
-    // Direct top-level mentions per bare name (definitions excluded:
-    // their bodies run at call time, not at their step).
-    let mut top_direct: HashMap<String, usize> = HashMap::new();
-    for (idx, step) in entry.iter().enumerate() {
-        if matches!(step.kind, StepKind::FuncDef { .. }) {
-            continue;
-        }
-        let mut names = Vec::new();
-        step_call_names(&step.kind, false, &mut names);
-        for name in names {
-            top_direct
-                .entry(name)
-                .and_modify(|at| *at = (*at).min(idx))
-                .or_insert(idx);
-        }
-    }
-    // Caller edges among entry functions (module-owned bodies belong
-    // to other units and never read entry lets).
-    let mut funcs: Vec<(String, usize, usize)> = Vec::new();
-    let mut callees: HashMap<(String, usize, usize), Vec<String>> = HashMap::new();
-    for info in all_funcs.values() {
-        if info.module.is_some() {
-            continue;
-        }
-        let key = (info.name.clone(), info.line, info.col);
-        if callees.contains_key(&key) {
-            continue;
-        }
-        let mut names = Vec::new();
-        for step in &info.body {
-            step_call_names(&step.kind, true, &mut names);
-        }
-        funcs.push(key.clone());
-        callees.insert(key, names);
-    }
-    // Least fixpoint: a callee runs no later than its earliest caller.
-    let mut earliest: HashMap<(String, usize, usize), usize> = HashMap::new();
-    for key in &funcs {
-        earliest.insert(
-            key.clone(),
-            top_direct.get(&key.0).copied().unwrap_or(usize::MAX),
-        );
-    }
-    for _ in 0..funcs.len() {
-        let mut changed = false;
-        for caller in &funcs {
-            let at = earliest[caller];
-            if at == usize::MAX {
-                continue;
-            }
-            for callee_name in callees[caller].clone() {
-                for callee in funcs.iter().filter(|key| key.0 == callee_name) {
-                    if earliest[callee] > at {
-                        earliest.insert(callee.clone(), at);
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+    input: EntryLetScopesInput<'_, P>,
+) -> DiagnosticResult<HashMap<FuncSite, Vec<GuardedLet>>> {
+    let EntryLetScopesInput { all_funcs, lets } = input;
+    // Earliest reachable call per entry function shares the single
+    // fixpoint owner with harvest scoping and alias truncation
+    // (`unit_earliest_calls` over the same folded blocks), so
+    // dead-guarded calls pin neither view and the indices stay
+    // aligned with the lets below by construction.
+    let earliest = unit_earliest_calls(lets.lowered, all_funcs, super::import::ENTRY_UNIT);
+    let indexed = module_lets_indexed_for_unit_with_input(lets)?;
     // Seed each reachable function with the bindings declared before
     // its earliest call; the `LET $v = F()` step's own `$v` is
     // excluded (it binds after the call returns), matching execution.
     let mut out = HashMap::new();
-    for key in &funcs {
-        let Some(&at) = earliest.get(key) else {
-            continue;
-        };
+    for (key, &at) in &earliest {
         if at == usize::MAX {
             continue;
         }
@@ -2325,7 +2589,208 @@ fn entry_let_scopes<P: ProcessManager>(
     }
     Ok(out)
 }
-/// Per-function import overlay: the enclosing unit's top-level imports.
+/// Earliest top-level call position per function defined in
+/// `unit`: direct top-level mentions plus caller-to-callee
+/// propagation to a least fixpoint. Entry scripts run top level
+/// sequentially and each file's init runs lexically, so a call
+/// before an import reads uninitialized state at runtime; the
+/// static gate truncates what the body observes to the call
+/// position. Uncalled functions keep `usize::MAX` (callers fall
+/// back to the full union): dead code stays lenient like the
+/// single-file probes. Single owner for the call graph; harvest
+/// and alias gating share it so neither can drift.
+/// Direct top-level call mentions of one unit's steps: (name, step
+/// idx) in textual order. Definitions never count as call sites;
+/// dead leaves never execute. Both still occupy their flat positions,
+/// and pruned dead blocks advance past their bodies via the shared
+/// `lowered_leaf_count` owner, so the indices stay aligned with the
+/// `step_idx` values the import lowerer records for the same unit
+/// (compared directly in `unit_harvest_scopes`).
+fn collect_unit_top_calls(
+    lowered: &[super::closure::LoweredStep],
+    idx: &mut usize,
+    out: &mut HashMap<String, usize>,
+) {
+    for node in lowered {
+        match node {
+            super::closure::LoweredStep::Block { body, guard, .. } => {
+                if guard
+                    .as_ref()
+                    .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                {
+                    // Dead blocks never execute, but their leaves still
+                    // occupy flat `steps` positions: advance past them so
+                    // later call indices stay aligned with import order.
+                    // `lower_blocks` never emits guarded blocks today, so
+                    // this fires only for synthetic trees.
+                    *idx += super::closure::lowered_leaf_count(body);
+                    continue;
+                }
+                collect_unit_top_calls(body, idx, out);
+            }
+            super::closure::LoweredStep::Leaf(step) => {
+                let pos = *idx;
+                *idx += 1;
+                if matches!(step.kind, StepKind::FuncDef { .. }) {
+                    continue;
+                }
+                if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
+                    continue;
+                }
+                let mut names = Vec::new();
+                step_call_names(&step.kind, false, &mut names);
+                for name in names {
+                    out.entry(name)
+                        .and_modify(|at| *at = (*at).min(pos))
+                        .or_insert(pos);
+                }
+            }
+        }
+    }
+}
+
+fn unit_earliest_calls(
+    lowered: &[super::closure::LoweredStep],
+    all_funcs: &HashMap<String, FuncInfo>,
+    unit: &str,
+) -> HashMap<FuncSite, usize> {
+    // Single enumeration owner: the caller passes pre-folded blocks,
+    // then `step_call_names` runs per live leaf (definitions
+    // excluded, dead guards skipped, flat positions preserved
+    // across pruned sites exactly like the import lowerer).
+    // Dead-guarded steps never execute, so their calls must not pin
+    // `earliest` before a later import.
+    let mut top_direct: HashMap<String, usize> = HashMap::new();
+    let mut idx = 0usize;
+    collect_unit_top_calls(lowered, &mut idx, &mut top_direct);
+    let mut funcs: Vec<FuncSite> = Vec::new();
+    let mut callees: HashMap<FuncSite, Vec<String>> = HashMap::new();
+    for info in all_funcs.values() {
+        if super::import::unit_key(info.module.as_deref()) != unit {
+            continue;
+        }
+        let key = FuncSite::new(info.name.clone(), info.site);
+        if callees.contains_key(&key) {
+            continue;
+        }
+        let mut names = Vec::new();
+        for step in &info.body {
+            step_call_names(&step.kind, true, &mut names);
+        }
+        funcs.push(key.clone());
+        callees.insert(key, names);
+    }
+    let mut earliest: HashMap<FuncSite, usize> = HashMap::new();
+    for key in &funcs {
+        earliest.insert(
+            key.clone(),
+            top_direct.get(&key.name).copied().unwrap_or(usize::MAX),
+        );
+    }
+    for _ in 0..funcs.len() {
+        let mut changed = false;
+        for caller in &funcs {
+            let at = earliest[caller];
+            if at == usize::MAX {
+                continue;
+            }
+            for callee_name in callees[caller].clone() {
+                for callee in funcs.iter().filter(|key| key.name == callee_name) {
+                    if earliest[callee] > at {
+                        earliest.insert(callee.clone(), at);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    earliest
+}
+
+/// Ordered top-level bare-harvest imports of one unit's compiled
+/// directives: (name, step idx) in walk order. Block-local harvests
+/// never land here: only depth-zero top-level harvests seed
+/// functions, so a block-defined `FUNC` can never observe an
+/// enclosing `IF` block harvest that its runtime call floor would
+/// hide. Reads the compiled `SitedDirective`s directly (live-only,
+/// walk-ordered like `lower_imports`), so the file-vs-host decision
+/// never re-runs through a table or probe.
+fn unit_ordered_harvests(directives: &[super::closure::SitedDirective]) -> Vec<(String, usize)> {
+    let mut ordered: Vec<(String, usize)> = Vec::new();
+    for sited in directives {
+        if !sited.is_unit_top {
+            continue;
+        }
+        // Single projection owner: file and host bare sites feed the
+        // same name order, so positions stay probe-independent.
+        let Some(site) = sited.directive.bare_type_harvest() else {
+            continue;
+        };
+        for t in site.types() {
+            if !ordered.iter().any(|(n, _)| n == t) {
+                ordered.push((t.clone(), sited.step_idx));
+            }
+        }
+    }
+    ordered
+}
+
+/// Per-function top-level harvest view for one unit: unit-top
+/// harvest origins executed before the function's earliest reachable
+/// call site, keyed by [`FuncSite`]. Missing entries
+/// (uncalled, single-file probes) fall back to the full union:
+/// dead code stays lenient like the single-file probes.
+fn unit_harvest_scopes(
+    directives: &[super::closure::SitedDirective],
+    lowered: &[super::closure::LoweredStep],
+    all_funcs: &HashMap<String, FuncInfo>,
+    top_harvests: &HashMap<String, HashMap<String, super::state::TypeHarvestOrigin>>,
+    unit: &str,
+) -> HashMap<FuncSite, HashMap<String, super::state::TypeHarvestOrigin>> {
+    let ordered = unit_ordered_harvests(directives);
+    if ordered.is_empty() {
+        return HashMap::new();
+    }
+    let earliest = unit_earliest_calls(lowered, all_funcs, unit);
+    let unit_top: HashMap<String, super::state::TypeHarvestOrigin> =
+        top_harvests.get(unit).cloned().unwrap_or_default();
+    let mut out = HashMap::new();
+    for (key, at) in &earliest {
+        if *at == usize::MAX {
+            continue;
+        }
+        let mut scoped: HashMap<String, super::state::TypeHarvestOrigin> = HashMap::new();
+        for (name, _) in ordered.iter().filter(|(_, hidx)| *hidx < *at) {
+            if let Some(origin) = unit_top.get(name) {
+                scoped.insert(name.clone(), origin.clone());
+            }
+        }
+        out.insert(key.clone(), scoped);
+    }
+    out
+}
+
+/// Per-entry-function top-level harvest view: the entry-unit case
+/// of [`unit_harvest_scopes`]. Single owner for the entry path so
+/// the closure build and the checkers cannot drift.
+fn entry_harvest_scopes(
+    directives: &[super::closure::SitedDirective],
+    lowered: &[super::closure::LoweredStep],
+    all_funcs: &HashMap<String, FuncInfo>,
+    top_harvests: &HashMap<String, HashMap<String, super::state::TypeHarvestOrigin>>,
+) -> HashMap<FuncSite, HashMap<String, super::state::TypeHarvestOrigin>> {
+    unit_harvest_scopes(
+        directives,
+        lowered,
+        all_funcs,
+        top_harvests,
+        super::import::ENTRY_UNIT,
+    )
+}
+
 /// The walk appends the body's own imports to its lexical frame when
 /// the body is checked (block-nested imports land in deeper frames),
 /// so function-local imports resolve inside their function without
@@ -2333,47 +2798,146 @@ fn entry_let_scopes<P: ProcessManager>(
 /// definitions get their own overlays isolated to the unit top-level
 /// (never the lexically enclosing function's locals), matching the
 /// runtime call frames where each invocation pushes a fresh frame.
-/// Keyed by (owner module key, function name, definition line,
-/// definition column) so same-named block-local functions in distinct
-/// blocks never overwrite each other's overlays. Single owner for
-/// function-local alias visibility; `check_function_body_probed`
+/// Keyed by [`UnitFuncSite`] so same-named block-local functions in
+/// distinct blocks never overwrite each other's overlays. Single owner
+/// for function-local alias visibility; `check_function_body_probed`
 /// swaps it in while checking that body.
-type BodyScopes = HashMap<(String, String, usize, usize), super::native::AliasTargets>;
+type BodyScopes = HashMap<UnitFuncSite, super::native::AliasTargets>;
 
-/// Collect one overlay per `FUNC` definition under `steps`: the unit
-/// top-level, cloned. The walk records each body's own imports into
-/// its frame as it checks the body, so overlays stay order-free while
-/// reads observe execution order. `unit_top` is the unit's own table
-/// (never an enclosing function's overlay), so nested definitions stay
-/// isolated exactly like the runtime frames. Dead steps contribute
-/// nothing, like the unit walk.
-fn collect_body_scopes(
-    steps: &[Step],
+/// Collect one overlay per `FUNC` definition over pre-folded blocks:
+/// block recursion plus per-leaf definition collection. `FUNC` bodies
+/// and structured arms lower through the shared
+/// [`super::closure::lowered_children`] owner, so marker folding never
+/// drifts between levels. Dead leaves and dead blocks contribute nothing.
+fn collect_body_scopes_lowered(
+    lowered: &[super::closure::LoweredStep],
     module_key: &str,
     unit_top: &super::native::AliasTargets,
     out: &mut BodyScopes,
 ) {
-    for step in steps {
-        if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
-            continue;
-        }
-        if let StepKind::FuncDef { name, body, .. } = &step.kind {
-            out.insert(
-                (module_key.to_string(), name.clone(), step.line, step.col),
-                unit_top.clone(),
-            );
-            // Nested definitions isolate to the unit top-level too:
-            // at runtime the nested body runs under its own fresh
-            // frame, never the enclosing function's frame.
-            collect_body_scopes(body, module_key, unit_top, out);
-        } else {
-            for nested in super::import::child_bodies(&step.kind) {
-                collect_body_scopes(nested, module_key, unit_top, out);
+    for node in lowered {
+        match node {
+            super::closure::LoweredStep::Block { body, guard, .. } => {
+                if guard
+                    .as_ref()
+                    .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                {
+                    continue;
+                }
+                collect_body_scopes_lowered(body, module_key, unit_top, out);
+            }
+            super::closure::LoweredStep::Leaf(step) => {
+                if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
+                    continue;
+                }
+                if let StepKind::FuncDef { name, .. } = &step.kind {
+                    out.insert(
+                        UnitFuncSite::new(
+                            module_key.to_string(),
+                            name.clone(),
+                            DefSite::from_step(step),
+                        ),
+                        unit_top.clone(),
+                    );
+                }
+                // Nested definitions isolate to the unit top-level too:
+                // at runtime the nested body runs under its own fresh
+                // frame, never the enclosing function's frame.
+                for nested_lowered in super::closure::lowered_children(&step.kind) {
+                    collect_body_scopes_lowered(&nested_lowered, module_key, unit_top, out);
+                }
             }
         }
     }
 }
 
+/// Patch per-function alias overlays by earliest reachable call:
+/// a call before an import reads uninitialized state at runtime,
+/// so the body must observe only imports executed before the call.
+/// Runs per unit over the unit's own top-level order (entry order
+/// for the entry, init order for each file). Uncalled functions
+/// keep the full union (lenient dead code). Nested and
+/// block-local defs inherit their outermost caller's earliest
+/// truncation (their runtime frame isolates to the unit top
+/// level, never the enclosing function locals), so called nested
+/// bodies observe the same pre-call imports as their caller.
+/// Truncation filters the compiled directives by `step_idx`, so the
+/// gated view cannot drift from the full table's rule.
+fn patch_body_scopes_earliest_calls(
+    blocks: &HashMap<super::closure::UnitId, Vec<super::closure::LoweredStep>>,
+    files: &[super::import::ClosureFile],
+    directives: &HashMap<super::closure::UnitId, Vec<super::closure::SitedDirective>>,
+    all_funcs: &HashMap<String, FuncInfo>,
+    table: &oxdock_parser::ModuleTable,
+    body_scopes: &mut BodyScopes,
+) {
+    // All defined identities for one unit (top-level plus nested /
+    // block-local), deduplicated. Nested defs isolate to the unit
+    // top level at runtime, so their call-site truncation is the
+    // same top-level prefix up to the earliest reachable call that
+    // `unit_earliest_calls` propagated through caller edges. Single
+    // owner for the identity set: top-level and nested share one
+    // loop, so truncation cannot drift between them.
+    fn all_identities(all_funcs: &HashMap<String, FuncInfo>, unit: &str) -> Vec<FuncSite> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for info in all_funcs.values() {
+            if super::import::unit_key(info.module.as_deref()) != unit {
+                continue;
+            }
+            let key = FuncSite::new(info.name.clone(), info.site);
+            if seen.insert(key.clone()) {
+                out.push(key);
+            }
+        }
+        out
+    }
+    let entry_earliest = unit_earliest_calls(
+        blocks
+            .get(&super::closure::UnitId::ENTRY)
+            .map_or(&[][..], Vec::as_slice),
+        all_funcs,
+        super::import::ENTRY_UNIT,
+    );
+    let entry_directives = directives
+        .get(&super::closure::UnitId::ENTRY)
+        .map_or(&[][..], Vec::as_slice);
+    for (idx, file) in files.iter().enumerate() {
+        let unit = super::closure::UnitId((idx as u32).saturating_add(1));
+        let unit_directives = directives.get(&unit).map_or(&[][..], Vec::as_slice);
+        let earliest = unit_earliest_calls(
+            blocks.get(&unit).map_or(&[][..], Vec::as_slice),
+            all_funcs,
+            &file.key,
+        );
+        // Nested / block-local defs inherit the caller's earliest
+        // truncation (same top-level prefix). Uncalled stay full
+        // (lenient).
+        for key in all_identities(all_funcs, &file.key) {
+            if earliest.get(&key).copied().unwrap_or(usize::MAX) == usize::MAX {
+                continue;
+            }
+            let at = earliest[&key];
+            let mut truncated: super::native::AliasTargets = HashMap::new();
+            unit_imports_from_directives(unit_directives, table, &mut truncated, Some(at));
+            body_scopes.insert(key.in_unit(file.key.clone()), truncated);
+        }
+    }
+    // Entry nested defs inherit the same way.
+    for key in all_identities(all_funcs, super::import::ENTRY_UNIT) {
+        if entry_earliest.get(&key).copied().unwrap_or(usize::MAX) == usize::MAX {
+            continue;
+        }
+        // Top-level already patched above; re-inserting is idempotent.
+        let at = entry_earliest[&key];
+        let mut truncated: super::native::AliasTargets = HashMap::new();
+        unit_imports_from_directives(entry_directives, table, &mut truncated, Some(at));
+        body_scopes.insert(
+            key.in_unit(super::import::ENTRY_UNIT.to_string()),
+            truncated,
+        );
+    }
+}
 /// Merge one collected map into `all_funcs`, failing loud on same-name
 /// different-owner collisions instead of last-wins overwrite. Only
 /// global-namespace keys (bare, `SCRIPT::`) can collide now: aliased
@@ -2417,17 +2981,20 @@ impl Env {
             env_frames: vec![HashSet::new()],
             func_frames: vec![HashMap::new()],
             import_frames: vec![HashMap::new()],
+            harvest_frames: vec![HashMap::new()],
         }
     }
 
     /// Push one lexical frame across every stack (bindings, env
-    /// names, nested functions, block imports): single owner mirroring
-    /// runtime `push_scope`, so none of them can ever desync.
+    /// names, nested functions, block imports, bare harvests):
+    /// single owner mirroring runtime `push_scope`, so none of them
+    /// can ever desync.
     fn push_frame(&mut self) {
         self.frames.push(HashMap::new());
         self.env_frames.push(HashSet::new());
         self.func_frames.push(HashMap::new());
         self.import_frames.push(HashMap::new());
+        self.harvest_frames.push(HashMap::new());
     }
 
     /// Fork for a scoped body: clone the stack and push a fresh frame,
@@ -2459,6 +3026,7 @@ impl Env {
         defining: Option<String>,
         host: Option<String>,
         guard: Option<GuardExpr>,
+        allowed: Option<Vec<String>>,
     ) {
         if let Some(frame) = self.import_frames.last_mut() {
             frame
@@ -2468,7 +3036,89 @@ impl Env {
                     file: defining,
                     host,
                     guard,
+                    allowed,
                 });
+        }
+    }
+
+    /// Append one executed bare `TYPE` harvest to the innermost
+    /// lexical frame with its defining-namespace shape (`None` for
+    /// builtins and single-file unknowns, which fall back to the
+    /// frozen table and builtin branches). Single owner for
+    /// walk-order harvest visibility, mirroring `append_import_target`
+    /// for qualified imports. Same-frame distinct shapes fail closed
+    /// (like the runtime scope-frame collision); same-shape or
+    /// shape-unknown stays idempotent; disjoint sibling frames reuse
+    /// one bare name freely with per-scope shapes.
+    fn append_harvest(
+        &mut self,
+        name: String,
+        tag: Option<TypeTag>,
+        new_source: &str,
+    ) -> DiagnosticResult<()> {
+        if let Some(frame) = self.harvest_frames.last_mut() {
+            if let Some(existing) = frame.get(&name) {
+                match (existing, &tag) {
+                    (Some(prev), Some(next)) if !super::typing::tags_equal(prev, next) => {
+                        return Err(super::diagnostics::typing_harvest_collision(
+                            &name,
+                            "previous import in same block",
+                            new_source,
+                        ));
+                    }
+                    _ => return Ok(()),
+                }
+            }
+            frame.insert(name, tag);
+        }
+        Ok(())
+    }
+
+    /// Bare-harvest names visible in this scope: every live frame
+    /// outer-to-inner. The top-level walk starts empty and
+    /// accumulates in execution order, so a use before its `IMPORT`
+    /// finds nothing here and fails closed; function bodies seed the
+    /// base frame with the unit's full set (call-time leniency).
+    fn visible_harvests(&self) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for frame in &self.harvest_frames {
+            out.extend(frame.keys().cloned());
+        }
+        out
+    }
+
+    /// Per-scope harvest shapes visible here: outer-to-inner with
+    /// innermost winning, mirroring the runtime newest-first
+    /// first-wins merge. Entries without shapes (builtins, unknowns)
+    /// contribute gating only and no shape here. Disjoint sibling
+    /// scopes never coexist (forks discard), so one bare name carries
+    /// each branch's own shape exactly like
+    /// `visible_harvest_entries_for_unit`.
+    fn visible_harvest_shapes(&self) -> HashMap<String, TypeTag> {
+        let mut out = HashMap::new();
+        for frame in &self.harvest_frames {
+            for (name, tag) in frame {
+                if let Some(tag) = tag {
+                    out.insert(name.clone(), tag.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Seed the base frame from the unit's top-level harvested set:
+    /// function bodies resolve harvests call-time leniently, but one
+    /// function's local harvest never leaks into a sibling body.
+    /// Single owner for the leniency with `visible_harvests` (which
+    /// the top-level walk leaves empty and accumulates itself).
+    /// Shapes ride alongside names so `LIST<T>` and siblings resolve
+    /// per scope instead of always reading the frozen first shape.
+    /// `None` shapes (builtins) seed gating only.
+    fn seed_full_harvests(&mut self, shapes: &HashMap<String, Option<TypeTag>>) {
+        if let Some(frame) = self.harvest_frames.first_mut() {
+            for (name, tag) in shapes {
+                frame.entry(name.clone()).or_insert_with(|| tag.clone());
+            }
         }
     }
 
@@ -2720,6 +3370,16 @@ impl Env {
     }
 }
 
+/// Per-file precomputed harvest-gate inputs: guard-blind defined
+/// func and alias names, borrowed per site so the static gates never
+/// re-walk raw steps or lowered blocks. `aliases` borrows the
+/// `unit_defs` projection (names only); `merge_file_harvest` reads
+/// the same precompute via the map directly.
+struct SiteGateSets<'a> {
+    funcs: &'a HashSet<String>,
+    aliases: &'a [(String, String)],
+}
+
 impl<'a, P: ProcessManager> Checker<'a, P> {
     fn new(exec: &'a ExecState<P>) -> Self {
         let mut hosts = HashMap::new();
@@ -2750,7 +3410,11 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             home_funcs: HashMap::new(),
             harvest_first: HashMap::new(),
             harvested: HashMap::new(),
+            top_harvests: HashMap::new(),
+            harvest_bindings: HashMap::new(),
             entry_let_scopes: HashMap::new(),
+            entry_harvest_scopes: HashMap::new(),
+            file_harvest_scopes: HashMap::new(),
             alias_targets: HashMap::new(),
             import_ctx: None,
             module_const_exports: HashMap::new(),
@@ -2760,39 +3424,126 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             module_type_exports: HashMap::new(),
             isolated_depth: 0,
             active_unit: super::import::ENTRY_UNIT.to_string(),
+            func_harvest_stack: Vec::new(),
         }
     }
 
+    #[cfg(test)]
     fn func_keys(&self) -> Vec<String> {
         self.funcs.keys().cloned().collect()
     }
 
     /// Unit-scoped type resolution for this walk: the owning unit's
-    /// frozen tables plus this walk's unit-top alias targets (never
-    /// caller globals), so unimported `ALIAS::NAME` fails closed per
-    /// body. Function-local and block-local `IMPORT`s resolve via
-    /// `effective_alias_targets` at walk sites; this top-level entry
-    /// covers collection and other unit-top-only paths.
+    /// local tables plus top-level harvest origins plus this walk's
+    /// unit-top alias targets (never caller globals), so unimported
+    /// `ALIAS::NAME` fails closed per body. Function-local and
+    /// block-local `IMPORT`s resolve via `effective_alias_targets`
+    /// at walk sites; this top-level entry covers collection and
+    /// other unit-top-only paths.
     fn resolve_tag(&self, name: &str) -> DiagnosticResult<TypeTag> {
-        self.exec.resolve_tag_with_targets(
+        self.exec.type_env.resolve_tag_with_targets_visible(
             &self.active_unit,
             &self.alias_targets,
             &self.module_type_exports,
             name,
+            super::typing::ResolveVisibility {
+                harvest_visible: None,
+                harvest_entries: self.harvest_bindings.get(&self.active_unit),
+                // Static walk stays snapshot-pure: tables stay.
+                local_aliases: None,
+                defining_aliases: None,
+            },
         )
     }
 
     /// Walk-site resolution with block imports layered: what every
     /// qualified read in a body scope resolves against. Single owner
     /// with `effective_alias_targets` so calls, consts, and types
-    /// agree on the namespace.
+    /// agree on the namespace. Bare harvests gate on walk order: only
+    /// names whose `IMPORT` the walk has already visited resolve, so
+    /// a use before its import fails closed exactly like runtime
+    /// execution order. Function bodies seed the full unit set (see
+    /// `seed_full_harvests`), keeping call-time leniency. Per-scope
+    /// shapes ride as leaf bindings (like the runtime
+    /// `visible_harvest_entries_for_unit`), so `LIST<T>`, unions,
+    /// and sibling branches resolve each scope's own shape instead
+    /// of the frozen first shape.
     fn resolve_tag_in_env(&self, env: &Env, name: &str) -> DiagnosticResult<TypeTag> {
-        self.exec.resolve_tag_with_targets(
+        let visible = env.visible_harvests();
+        let entries = harvest_entries_from_shapes(&env.visible_harvest_shapes());
+        self.exec.type_env.resolve_tag_with_targets_visible(
             &self.active_unit,
             &self.effective_alias_targets(env),
             &self.module_type_exports,
             name,
+            super::typing::ResolveVisibility {
+                harvest_visible: Some(&visible),
+                harvest_entries: Some(&entries),
+                // Static walk stays snapshot-pure: tables stay.
+                local_aliases: None,
+                defining_aliases: None,
+            },
         )
+    }
+
+    /// Defining-namespace shapes for an origin set: each top-level
+    /// harvest resolves in its defining file's unit (or owning host)
+    /// for body seeding (call-time leniency). Missing entries
+    /// (builtins, which bypass host tables, and unresolvable names)
+    /// seed `None` gating only and resolve through the builtin
+    /// branch exactly like unharvested names. Single owner for the
+    /// seed lookup so body seeding cannot drift from walk-time
+    /// shapes.
+    fn harvest_shapes_for_names(
+        &self,
+        harvests: &HashMap<String, super::state::TypeHarvestOrigin>,
+    ) -> HashMap<String, Option<TypeTag>> {
+        let mut out = HashMap::new();
+        for (name, origin) in harvests {
+            out.insert(
+                name.clone(),
+                harvest_origin_shape(&self.exec.type_env, name, origin),
+            );
+        }
+        out
+    }
+
+    /// Defining-namespace shape for one bare harvest seen at walk
+    /// time: file harvests resolve in the defining file's unit table,
+    /// host harvests through the shared host-ownership rule. Single
+    /// owner for walk-time shapes so `IF`/`ELSE` siblings resolve
+    /// each branch's own shape instead of a shared first shape.
+    /// Builtins bypass host tables everywhere (a bare `PIPE` is the
+    /// builtin tag, never STD's `Custom` descriptor), so builtin
+    /// harvests return `None` here and resolve through the builtin
+    /// branch exactly like unharvested names. Returns `None`
+    /// when unresolvable here: callers gate the name and fall back
+    /// to the builtin branch, failing closed like unimported names.
+    fn static_harvest_shape(&self, path: &str, name: &str) -> Option<TypeTag> {
+        // Builtins never shadow: `TYPE FOO = LIST<PIPE>` with a `PIPE`
+        // harvest resolves the element to the builtin tag, never the
+        // host `Custom` descriptor.
+        if super::typing::TypeTag::builtin(name).is_some() {
+            return None;
+        }
+        if let Some(ctx) = self.import_ctx.as_ref() {
+            let defining = super::import::resolve_static_top_level(
+                ctx.parent,
+                ctx.dir,
+                ctx.files,
+                path,
+                ctx.is_entry,
+            );
+            let origin = match defining {
+                Some(file) => super::state::TypeHarvestOrigin::File { file },
+                None => super::state::TypeHarvestOrigin::Host {
+                    host: path.to_string(),
+                },
+            };
+            harvest_origin_shape(&self.exec.type_env, name, &origin)
+        } else {
+            self.exec.type_env.host_owned_tag_free(path, name)
+        }
     }
 
     /// Phase A: collect every `FuncDef` in the tree, resolving param
@@ -2811,9 +3562,41 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         Ok(())
     }
 
-    /// Entry shorthand: ownerless collection for entry scripts.
-    fn collect(&mut self, steps: &[Step]) -> DiagnosticResult<()> {
-        self.collect_owned(steps, None)
+    /// Lowered collection owner: walks pre-folded blocks and collects
+    /// each live leaf through the shared `collect_step`, so block-nested
+    /// `FUNC` defs register exactly like the flat walk (blocks scope
+    /// execution frames, never definition visibility). Dead blocks
+    /// contribute nothing, like the unit walks.
+    fn collect_owned_lowered(
+        &mut self,
+        lowered: &[super::closure::LoweredStep],
+        module: Option<&str>,
+    ) -> DiagnosticResult<()> {
+        for node in lowered {
+            match node {
+                super::closure::LoweredStep::Block { body, guard, .. } => {
+                    if guard
+                        .as_ref()
+                        .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                    {
+                        continue;
+                    }
+                    self.collect_owned_lowered(body, module)?;
+                }
+                super::closure::LoweredStep::Leaf(step) => {
+                    if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
+                        continue;
+                    }
+                    self.collect_step(step, module)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Entry shorthand over pre-folded blocks.
+    fn collect_lowered(&mut self, lowered: &[super::closure::LoweredStep]) -> DiagnosticResult<()> {
+        self.collect_owned_lowered(lowered, None)
     }
 
     /// Seed env unions for function-body seeding: the entry's union
@@ -2821,11 +3604,24 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// on their own file's prelude declarations (textual, per-file);
     /// at runtime those calls execute isolated (seed plus init
     /// contributions), so declarations are load-bearing, not advisory.
-    fn build_env_unions(&mut self, entry: &[Step], files: &[super::import::ClosureFile]) {
-        self.entry_env_union = file_env_union(entry);
-        for file in files {
-            self.module_env_unions
-                .insert(file.key.clone(), file_env_union(&file.steps));
+    /// Consumes pre-folded blocks so block-nested declarations stay
+    /// scope-local exactly like execution.
+    fn build_env_unions(
+        &mut self,
+        files: &[super::import::ClosureFile],
+        blocks: &HashMap<super::closure::UnitId, Vec<super::closure::LoweredStep>>,
+    ) {
+        self.entry_env_union = file_env_union_lowered(
+            blocks
+                .get(&super::closure::UnitId::ENTRY)
+                .map_or(&[][..], Vec::as_slice),
+        );
+        for (idx, file) in files.iter().enumerate() {
+            let unit = super::closure::UnitId((idx as u32).saturating_add(1));
+            self.module_env_unions.insert(
+                file.key.clone(),
+                file_env_union_lowered(blocks.get(&unit).map_or(&[][..], Vec::as_slice)),
+            );
         }
     }
 
@@ -2855,7 +3651,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     ) -> DiagnosticResult<()> {
         if !self.env_declared(env, name) {
             return Err(check_diag::check_undeclared_env(
-                &step_pos(scope.line, scope.col, scope.idx),
+                &step_pos(scope.pos, scope.idx),
                 scope.label,
                 prefix,
                 name,
@@ -2870,10 +3666,11 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// splitter, so what counts as a placeholder here is exactly what
     /// expands at runtime. Call shapes use the shared
     /// `template::parse_placeholder_call` grammar (also behind
-    /// parse-time qualification and runtime dispatch), and call args
-    /// use the shared `template::placeholder_vars` extraction, so var
+    /// parse-time qualification and runtime dispatch); each call
+    /// splits once via `split_placeholder_args` and every pre-split
+    /// arg rides the shared `template::call_arg_vars` owner, so var
     /// detection can never disagree with call detection on what
-    /// counts as one call or one variable.
+    /// counts as one call, one arg, or one variable.
     fn check_template_env(
         &mut self,
         text: &str,
@@ -2882,8 +3679,8 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         depth: usize,
     ) -> DiagnosticResult<()> {
         use oxdock_parser::template::{
-            PlaceholderKey, TemplateSegment, TemplateSegments, classify_placeholder_key,
-            placeholder_vars,
+            PlaceholderKey, TemplateSegment, TemplateSegments, TemplateVar, call_arg_vars,
+            classify_placeholder_key, parse_var_path, split_placeholder_args,
         };
         for segment in TemplateSegments::new(text) {
             let TemplateSegment::Placeholder { key, .. } = segment else {
@@ -2924,12 +3721,17 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     let _ = self.infer_expr(&expr, env, scope, idx, depth + 1)?;
                 }
                 PlaceholderKey::Dollar(rest) => {
-                    if oxdock_parser::template::parse_var_path(rest).is_none() {
+                    // One classification plus one path parse per `$`
+                    // key: the bound `rest` parses directly (no second
+                    // whole-key scan, no singleton-vector sentinel).
+                    // Malformed paths (empty segments like `{{ $ }}`)
+                    // fail here like they do in template call
+                    // arguments; valid paths check through the single
+                    // template-var owner exactly like the `Bare` arm.
+                    let Some(path) = parse_var_path(rest) else {
                         return Err(check_diag::check_empty_placeholder_var());
-                    }
-                    for var in placeholder_vars(key) {
-                        self.check_template_var(&var, env, scope, depth)?;
-                    }
+                    };
+                    self.check_template_var(&TemplateVar::Path(path), env, scope, depth)?;
                 }
                 PlaceholderKey::Invalid(rest) => {
                     return Err(check_diag::check_invalid_placeholder_key(rest));
@@ -2939,19 +3741,37 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 | PlaceholderKey::Var(_) => {
                     return Err(check_diag::check_bare_sigil(key.trim()));
                 }
-                PlaceholderKey::Bare(_) => {
-                    for var in placeholder_vars(key) {
-                        self.check_template_var(&var, env, scope, depth)?;
-                    }
+                PlaceholderKey::Bare(bare) => {
+                    // The bound `bare` checks directly (no second
+                    // whole-key scan, no singleton-vector sentinel):
+                    // the top match already classified this key, so
+                    // re-running the whole-key extractor could only
+                    // restate the same single `Bare` var.
+                    self.check_template_var(
+                        &TemplateVar::Bare(bare.to_string()),
+                        env,
+                        scope,
+                        depth,
+                    )?;
                 }
                 PlaceholderKey::Call(call) => {
-                    for var in placeholder_vars(key) {
-                        self.check_template_var(&var, env, scope, depth)?;
+                    // One split serves var detection and callee
+                    // checking: every pre-split arg rides the shared
+                    // per-arg var owner (the whole-key extractor
+                    // delegates there, so boundaries agree by
+                    // construction). Vars still gate before the
+                    // callee: bare nested args fail before
+                    // unknown-callee wording.
+                    let args = split_placeholder_args(call.args_raw);
+                    for arg in &args {
+                        for var in call_arg_vars(arg) {
+                            self.check_template_var(&var, env, scope, depth)?;
+                        }
                     }
                     let Some(module) = call.module else {
                         return Err(check_diag::check_undefined_script_var(key));
                     };
-                    self.check_template_call(module, call.name, call.args_raw, env, scope, depth)?;
+                    self.check_template_call(module, call.name, &args, env, scope, depth)?;
                 }
             }
         }
@@ -2977,7 +3797,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             TemplateVar::Path(parts) => {
                 let (base, rest) = parts
                     .split_first()
-                    .expect("placeholder_vars never emits empty paths");
+                    .expect("template var paths are never empty");
                 if rest.is_empty() {
                     Expr::Var { name: base.clone() }
                 } else {
@@ -3013,12 +3833,15 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// in templates; each names the culprit plus the supported path
     /// (only genuinely unknown names keep the runtime `unknown
     /// placeholder function` diagnostic), and arity plus argument types
-    /// enforce through `check_arg`.
+    /// enforce through `check_arg`. Takes the caller-split arg slice
+    /// (one `split_placeholder_args` per call site, shared with var
+    /// detection), so the callee never re-splits what the caller
+    /// already split.
     fn check_template_call(
         &mut self,
         module: &str,
         name: &str,
-        args_raw: &str,
+        args: &[String],
         env: &mut Env,
         scope: &Scope,
         depth: usize,
@@ -3090,32 +3913,31 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             }
             return Err(check_diag::check_placeholder_unknown(&qualified));
         };
-        let args_src = oxdock_parser::template::split_placeholder_args(args_raw);
         if let Some(host_params) = meta.params.as_deref() {
             let required = super::required_arity(host_params);
             let total = host_params.len();
-            if args_src.len() < required || args_src.len() > total {
+            if args.len() < required || args.len() > total {
                 if required == total {
                     return Err(check_diag::check_template_arity_exact(
-                        &step_pos(scope.line, scope.col, scope.idx),
+                        &step_pos(scope.pos, scope.idx),
                         scope.label,
                         &qualified,
                         total,
-                        args_src.len(),
+                        args.len(),
                     ));
                 }
                 return Err(check_diag::check_template_arity_range(
-                    &step_pos(scope.line, scope.col, scope.idx),
+                    &step_pos(scope.pos, scope.idx),
                     scope.label,
                     &qualified,
                     required,
                     total,
-                    args_src.len(),
+                    args.len(),
                 ));
             }
-            for (position, src) in args_src.iter().enumerate() {
+            for (position, src) in args.iter().enumerate() {
                 let trimmed = src.trim();
-                let actual = self.infer_template_arg(trimmed, env, scope, depth, 0)?;
+                let actual = self.infer_template_arg(trimmed, env, scope, depth)?;
                 if let Some(param) = host_params.get(position) {
                     if let Some(expected) = param.param_type.clone() {
                         self.check_arg(
@@ -3129,7 +3951,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         && !allowed.contains(&s.as_str())
                     {
                         return Err(check_diag::check_template_arg_allowed(
-                            &step_pos(scope.line, scope.col, scope.idx),
+                            &step_pos(scope.pos, scope.idx),
                             scope.label,
                             &qualified,
                             &param.name,
@@ -3141,43 +3963,55 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             }
             return Ok(());
         }
-        for src in args_src.iter() {
-            let _ = self.infer_template_arg(src.trim(), env, scope, depth, 0)?;
+        for src in args.iter() {
+            let _ = self.infer_template_arg(src.trim(), env, scope, depth)?;
         }
         Ok(())
     }
 
     /// Infer one template call argument type through the shared
-    /// argument grammar, mirroring runtime `resolve_call_value` shapes
-    /// without needing values. Depth caps at the shared literal limit.
+    /// parser call-arg walker: recursion, depth budget, entry
+    /// splitting, key parsing, and duplicate-key detection live in
+    /// `oxdock-parser::template`, while this folder supplies only the
+    /// static leaf policies (expression inference plus tag combining)
+    /// and the `dsl.check.*` keys. Runtime resolution rides the same
+    /// walker with value policies, so the two agree on every shape.
     fn infer_template_arg(
         &mut self,
         src: &str,
         env: &mut Env,
         scope: &Scope,
         depth: usize,
-        literal_depth: usize,
     ) -> DiagnosticResult<StaticTy> {
-        use oxdock_parser::template::{
-            ScalarLit, TemplateArg, classify_template_arg, parse_string_literal, parse_var_path,
-        };
-        if literal_depth > oxdock_parser::template::MAX_TEMPLATE_ARG_DEPTH {
-            return Err(check_diag::check_template_arg_depth());
+        use oxdock_parser::template::{CallArgFolder, ScalarLit, walk_call_arg};
+        struct TemplateArgInfer<'a, 'b, 'c, 'x, 'q, P: ProcessManager> {
+            checker: &'a mut Checker<'q, P>,
+            env: &'b mut Env,
+            scope: &'c Scope<'x>,
+            depth: usize,
         }
-        match classify_template_arg(src) {
-            TemplateArg::DollarQualified { alias, name, keys } => {
-                let expr = Expr::ConstRef {
-                    alias: alias.to_string(),
-                    name: name.to_string(),
-                    keys: keys.clone(),
-                };
-                self.infer_expr(&expr, env, scope, scope.idx, depth + 1)
+        impl<P: ProcessManager> CallArgFolder for TemplateArgInfer<'_, '_, '_, '_, '_, P> {
+            type Output = StaticTy;
+            fn depth_overflow(&self) -> Diagnostic {
+                check_diag::check_template_arg_depth()
             }
-            TemplateArg::Dollar(rest) => {
-                let Some(parts) = parse_var_path(rest) else {
-                    return Err(check_diag::check_empty_placeholder_arg());
-                };
-                let (base, segs) = parts.split_first().expect("split always yields one");
+            fn empty_var(&self) -> Diagnostic {
+                check_diag::check_empty_placeholder_arg()
+            }
+            fn invalid(&self, src: &str) -> Diagnostic {
+                check_diag::check_invalid_placeholder_arg(src)
+            }
+            fn bare(&self, src: &str) -> Diagnostic {
+                check_diag::check_bare_sigil(src.trim())
+            }
+            fn map_entry_invalid(&self, entry: &str) -> Diagnostic {
+                check_diag::check_invalid_map_entry(entry)
+            }
+            fn map_duplicate(&self, key: &str) -> Diagnostic {
+                check_diag::check_duplicate_map_key(key)
+            }
+            fn dollar(&mut self, path: Vec<String>) -> DiagnosticResult<StaticTy> {
+                let (base, segs) = path.split_first().expect("walker yields a non-empty path");
                 let expr = if segs.is_empty() {
                     Expr::Var { name: base.clone() }
                 } else {
@@ -3186,113 +4020,78 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         keys: segs.to_vec(),
                     }
                 };
-                self.infer_expr(&expr, env, scope, scope.idx, depth + 1)
+                self.checker
+                    .infer_expr(&expr, self.env, self.scope, self.scope.idx, self.depth + 1)
             }
-            TemplateArg::Str(literal_src) => {
-                let literal = parse_string_literal(literal_src)
-                    .expect("classify_template_arg only yields Str for string shapes");
-                let _ = literal?;
-                Ok(StaticTy::Ty(TypeTag::String))
-            }
-            TemplateArg::Map(inner) => {
-                self.infer_template_map(inner, env, scope, depth, literal_depth)
-            }
-            TemplateArg::List(inner) => {
-                self.infer_template_list(inner, env, scope, depth, literal_depth)
-            }
-            TemplateArg::Scalar(scalar_src) => {
-                let Some(lit) = oxdock_parser::template::parse_scalar_literal(scalar_src) else {
-                    return Err(check_diag::check_invalid_placeholder_arg(scalar_src));
+            fn dollar_qualified(
+                &mut self,
+                src: &str,
+                alias: &str,
+                name: &str,
+                keys: &[String],
+            ) -> DiagnosticResult<StaticTy> {
+                let _ = src;
+                let expr = Expr::ConstRef {
+                    alias: alias.to_string(),
+                    name: name.to_string(),
+                    keys: keys.to_vec(),
                 };
-                Ok(StaticTy::Ty(match lit {
+                self.checker
+                    .infer_expr(&expr, self.env, self.scope, self.scope.idx, self.depth + 1)
+            }
+            fn string(&mut self, value: String) -> StaticTy {
+                let _ = value;
+                StaticTy::Ty(TypeTag::String)
+            }
+            fn scalar(&mut self, lit: ScalarLit) -> StaticTy {
+                StaticTy::Ty(match lit {
                     ScalarLit::Bool(_) => TypeTag::Bool,
                     ScalarLit::Int(_) => TypeTag::Int,
                     ScalarLit::Float(_) => TypeTag::Float,
-                }))
+                })
             }
-            TemplateArg::ConstRef { .. } | TemplateArg::KeyPath { .. } | TemplateArg::Var(_) => {
-                Err(check_diag::check_bare_sigil(src.trim()))
+            fn map(&mut self, entries: Vec<(String, StaticTy)>) -> DiagnosticResult<StaticTy> {
+                let mut value_tags: Vec<TypeTag> = Vec::new();
+                for (_, value_ty) in entries {
+                    let StaticTy::Ty(tag) = value_ty else {
+                        return Err(check_diag::check_void_no_value());
+                    };
+                    value_tags.push(tag);
+                }
+                let mut iter = value_tags.into_iter();
+                let Some(first) = iter.next() else {
+                    return Ok(StaticTy::Ty(TypeTag::Map));
+                };
+                if iter.all(|tag| tags_equal(&tag, &first)) {
+                    return Ok(StaticTy::Ty(TypeTag::MapOf(std::sync::Arc::new(first))));
+                }
+                Ok(StaticTy::Ty(TypeTag::Map))
             }
-            TemplateArg::Invalid(invalid) => {
-                Err(check_diag::check_invalid_placeholder_arg(invalid))
+            fn list(&mut self, items: Vec<StaticTy>) -> DiagnosticResult<StaticTy> {
+                let mut element_tags: Vec<TypeTag> = Vec::new();
+                for element_ty in items {
+                    let StaticTy::Ty(tag) = element_ty else {
+                        return Err(check_diag::check_void_no_value());
+                    };
+                    element_tags.push(tag);
+                }
+                let mut iter = element_tags.into_iter();
+                let Some(first) = iter.next() else {
+                    return Ok(StaticTy::Ty(TypeTag::List));
+                };
+                if iter.all(|tag| tags_equal(&tag, &first)) {
+                    return Ok(StaticTy::Ty(TypeTag::ListOf(std::sync::Arc::new(first))));
+                }
+                Ok(StaticTy::Ty(TypeTag::List))
             }
         }
-    }
-
-    /// Infer one `{key: value}` literal: keys validate through the
-    /// shared key parser with duplicate rejection, values recurse.
-    /// Homogeneous value types yield `MapOf`, heterogeneous or empty
-    /// yield bare `Map` so `check_exact` enforces shaped parameters.
-    fn infer_template_map(
-        &mut self,
-        inner: &str,
-        env: &mut Env,
-        scope: &Scope,
-        depth: usize,
-        literal_depth: usize,
-    ) -> DiagnosticResult<StaticTy> {
-        use oxdock_parser::template::{parse_map_key, split_map_entry, split_top_level};
-        if inner.trim().is_empty() {
-            return Ok(StaticTy::Ty(TypeTag::Map));
-        }
-        let mut seen = std::collections::HashSet::new();
-        let mut value_tags: Vec<TypeTag> = Vec::new();
-        for entry in split_top_level(inner, ',') {
-            let Some((key_src, value_src)) = split_map_entry(&entry) else {
-                return Err(check_diag::check_invalid_map_entry(&entry));
-            };
-            let key = parse_map_key(&key_src)?;
-            if !seen.insert(key.clone()) {
-                return Err(check_diag::check_duplicate_map_key(&key));
-            }
-            let value_ty =
-                self.infer_template_arg(value_src.trim(), env, scope, depth, literal_depth + 1)?;
-            let StaticTy::Ty(tag) = value_ty else {
-                return Err(check_diag::check_void_no_value());
-            };
-            value_tags.push(tag);
-        }
-        let mut iter = value_tags.into_iter();
-        let Some(first) = iter.next() else {
-            return Ok(StaticTy::Ty(TypeTag::Map));
+        let mut folder = TemplateArgInfer {
+            checker: self,
+            env,
+            scope,
+            depth,
         };
-        if iter.all(|tag| tags_equal(&tag, &first)) {
-            return Ok(StaticTy::Ty(TypeTag::MapOf(std::sync::Arc::new(first))));
-        }
-        Ok(StaticTy::Ty(TypeTag::Map))
-    }
-
-    /// Infer one `[item]` literal: elements recurse, homogeneous element
-    /// types yield `ListOf`, heterogeneous or empty yield bare `List`.
-    fn infer_template_list(
-        &mut self,
-        inner: &str,
-        env: &mut Env,
-        scope: &Scope,
-        depth: usize,
-        literal_depth: usize,
-    ) -> DiagnosticResult<StaticTy> {
-        use oxdock_parser::template::split_top_level;
-        if inner.trim().is_empty() {
-            return Ok(StaticTy::Ty(TypeTag::List));
-        }
-        let mut element_tags: Vec<TypeTag> = Vec::new();
-        for item in split_top_level(inner, ',') {
-            let element_ty =
-                self.infer_template_arg(item.trim(), env, scope, depth, literal_depth + 1)?;
-            let StaticTy::Ty(tag) = element_ty else {
-                return Err(check_diag::check_void_no_value());
-            };
-            element_tags.push(tag);
-        }
-        let mut iter = element_tags.into_iter();
-        let Some(first) = iter.next() else {
-            return Ok(StaticTy::Ty(TypeTag::List));
-        };
-        if iter.all(|tag| tags_equal(&tag, &first)) {
-            return Ok(StaticTy::Ty(TypeTag::ListOf(std::sync::Arc::new(first))));
-        }
-        Ok(StaticTy::Ty(TypeTag::List))
+        walk_call_arg(src, &mut folder)
     }
 
     /// Best-effort literal string for `allowed` closed-set checks:
@@ -3302,43 +4101,22 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         parse_string_literal(src)?.ok()
     }
 
-    /// Collect every `[env:KEY]` guard reference in a guard tree.
-    fn guard_env_names(guard: &GuardExpr, out: &mut Vec<String>) {
-        match guard {
-            GuardExpr::Predicate(pred) => {
-                if let oxdock_parser::Guard::Attr { ns, key, .. } = pred
-                    && matches!(ns, oxdock_parser::Ns::Env)
-                    && let Some(name) = key
-                {
-                    out.push(name.clone());
-                }
-            }
-            GuardExpr::All(children) | GuardExpr::Or(children) => {
-                for child in children {
-                    Self::guard_env_names(child, out);
-                }
-            }
-            GuardExpr::Not(inner) => Self::guard_env_names(inner, out),
-        }
-    }
-
     /// Define one collected function under explicit keys: resolve the
     /// param tags now (the same error execution reports), store the
     /// body for return inference, and collect nested definitions.
-    /// `FuncInfo` construction is shared with [`Self::collect_home`]:
+    /// `FuncInfo` construction is shared with [`Self::index_home_leaf`]:
     /// one owner for resolved params, declared returns, and owner
     /// tagging, so home entries check exactly like collected ones.
     #[allow(clippy::too_many_arguments)]
     fn make_func_info(
         &self,
         name: &str,
-        params: &[(String, String, bool)],
+        params: &[oxdock_parser::SpelledParam],
         return_type: &str,
         is_async: bool,
         body: &[Step],
         module: Option<&str>,
-        line: usize,
-        col: usize,
+        site: super::type_binder::DefSite,
     ) -> DiagnosticResult<FuncInfo> {
         let resolved = Self::resolve_params_with_targets(
             self.exec,
@@ -3347,6 +4125,8 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             &self.module_type_exports,
             name,
             params,
+            None,
+            self.harvest_bindings.get(&self.active_unit),
         )?;
         let declared = self
             .resolve_tag(return_type)
@@ -3361,32 +4141,59 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             body: body.to_vec(),
             module: module.map(|m| m.to_string()),
             name: name.to_string(),
-            line,
-            col,
+            site,
         })
     }
 
     /// Param resolution through explicit targets (unit-top for
     /// collection, effective for walk sites): `ptype` resolves in the
     /// defining file's namespace, so unimported qualified param types
-    /// fail per file. Delegates to `native::resolve_script_params_with_targets`
-    /// so static and runtime agree on arity and zero-value gates.
+    /// fail per file. Bare harvests gate on `harvest_visible` (`None`
+    /// keeps collection whole-file; the walk passes its accumulated
+    /// set so a signature before its import fails closed). Delegates
+    /// to the visible param entry so static and runtime agree on
+    /// arity and zero-value gates.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_params_with_targets(
         exec: &ExecState<P>,
         unit: &str,
         alias_targets: &super::native::AliasTargets,
         type_exports: &HashMap<String, Vec<String>>,
         func_name: &str,
-        params: &[(String, String, bool)],
+        params: &[oxdock_parser::SpelledParam],
+        harvest_visible: Option<&HashSet<String>>,
+        harvest_entries: Option<&super::state::HarvestBindings>,
     ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>> {
-        super::native::resolve_script_params_with_targets(
-            exec,
-            unit,
-            alias_targets,
-            type_exports,
-            func_name,
-            params,
-        )
+        // Collection (`None` entries) reuses the runtime wrapper so
+        // static and runtime build identical empty bindings; walk
+        // (`Some`) threads per-scope shapes directly for
+        // branch-precise `LIST<T>` and siblings.
+        if let Some(entries) = harvest_entries {
+            exec.type_env.resolve_script_params_visible(
+                unit,
+                alias_targets,
+                type_exports,
+                func_name,
+                params,
+                super::typing::ResolveVisibility {
+                    harvest_visible,
+                    harvest_entries: Some(entries),
+                    // Static collection stays snapshot-pure.
+                    local_aliases: None,
+                    defining_aliases: None,
+                },
+            )
+        } else {
+            super::native::resolve_script_params_with_targets_visible(
+                exec,
+                unit,
+                alias_targets,
+                type_exports,
+                func_name,
+                params,
+                harvest_visible,
+            )
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3394,16 +4201,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         &mut self,
         name: &str,
         keys: Vec<String>,
-        params: &[(String, String, bool)],
+        params: &[oxdock_parser::SpelledParam],
         return_type: &str,
         is_async: bool,
         body: &[Step],
         module: Option<&str>,
-        line: usize,
-        col: usize,
+        site: super::type_binder::DefSite,
     ) -> DiagnosticResult<()> {
-        let info =
-            self.make_func_info(name, params, return_type, is_async, body, module, line, col)?;
+        let info = self.make_func_info(name, params, return_type, is_async, body, module, site)?;
         for key in keys {
             self.funcs.insert(key, info.clone());
         }
@@ -3412,59 +4217,24 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         Ok(())
     }
 
-    /// Index every top-level `FUNC` of one closure file for home-scope
-    /// resolution (#319): exported, harvested, and private alike, keyed
-    /// by (defining file, base name). Separate from `funcs` so
-    /// `LIB::PRIVATE` stays unresolvable externally while home bodies
-    /// still validate against the sibling's declared signature.
-    /// Last definition wins, mirroring `define_collected` overwrite
-    /// and runtime definition order; statically-dead steps never
-    /// index, like collection.
-    fn collect_home(&mut self, file: &super::import::ClosureFile) -> DiagnosticResult<()> {
-        for step in &file.steps {
-            if let StepKind::FuncDef {
-                name,
-                params,
-                return_type,
-                is_async,
-                body,
-                ..
-            } = &step.kind
-            {
-                // Harvests bind the first textual definition
-                // (mirroring `import_funcs`' guard-blind first match),
-                // recorded before the dead-guard skip below so the
-                // harvest arm resolves exactly what the runtime
-                // registers. Dead defs still fail validation here
-                // rather than silently validating: a dead harvest
-                // target is a loud error, never a quiet wrong body.
-                let key = (file.key.clone(), name.clone());
-                if !self.harvest_first.contains_key(&key) {
-                    let info = self.make_func_info(
-                        name,
-                        params,
-                        return_type,
-                        *is_async,
-                        body,
-                        Some(file.key.as_str()),
-                        step.line,
-                        step.col,
-                    )?;
-                    self.harvest_first.insert(key, info);
-                }
-            }
-            if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
-                continue;
-            }
-            if let StepKind::FuncDef {
-                name,
-                params,
-                return_type,
-                is_async,
-                body,
-                ..
-            } = &step.kind
-            {
+    /// Guard-blind first-def record for harvest binding: mirrors
+    /// `import_funcs` first match, so dead targets fail loud.
+    fn record_harvest_first(
+        &mut self,
+        file: &super::import::ClosureFile,
+        step: &Step,
+    ) -> DiagnosticResult<()> {
+        if let StepKind::FuncDef {
+            name,
+            params,
+            return_type,
+            is_async,
+            body,
+            ..
+        } = &step.kind
+        {
+            let key = (file.key.clone(), name.clone());
+            if !self.harvest_first.contains_key(&key) {
                 let info = self.make_func_info(
                     name,
                     params,
@@ -3472,106 +4242,187 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     *is_async,
                     body,
                     Some(file.key.as_str()),
-                    step.line,
-                    step.col,
+                    DefSite::from_step(step),
                 )?;
-                self.home_funcs
-                    .entry((file.key.clone(), name.clone()))
-                    .or_default()
-                    .push((step.guard.clone(), info));
+                self.harvest_first.insert(key, info);
+            }
+        }
+        Ok(())
+    }
+
+    /// Live home-scope index for one leaf under its owner key.
+    fn index_home_leaf(
+        &mut self,
+        owner: &str,
+        module: Option<&str>,
+        step: &Step,
+    ) -> DiagnosticResult<()> {
+        if let StepKind::FuncDef {
+            name,
+            params,
+            return_type,
+            is_async,
+            body,
+            ..
+        } = &step.kind
+        {
+            let info = self.make_func_info(
+                name,
+                params,
+                return_type,
+                *is_async,
+                body,
+                module,
+                DefSite::from_step(step),
+            )?;
+            self.home_funcs
+                .entry((owner.to_string(), name.clone()))
+                .or_default()
+                .push((step.guard.clone(), info));
+        }
+        Ok(())
+    }
+
+    /// Harvest-only subtree walk: records first defs through dead
+    /// blocks without indexing live homes.
+    fn record_harvest_first_tree(
+        &mut self,
+        file: &super::import::ClosureFile,
+        lowered: &[super::closure::LoweredStep],
+    ) -> DiagnosticResult<()> {
+        for node in lowered {
+            match node {
+                super::closure::LoweredStep::Block { body, .. } => {
+                    self.record_harvest_first_tree(file, body)?;
+                }
+                super::closure::LoweredStep::Leaf(step) => {
+                    self.record_harvest_first(file, step)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// File home-frame index over pre-folded blocks: every live leaf
+    /// (including block-nested defs) indexes under the file key.
+    /// Harvest first-defs record guard-blind before the dead skip,
+    /// so dead targets fail loud like the runtime first match.
+    fn collect_home_lowered(
+        &mut self,
+        file: &super::import::ClosureFile,
+        lowered: &[super::closure::LoweredStep],
+    ) -> DiagnosticResult<()> {
+        for node in lowered {
+            match node {
+                super::closure::LoweredStep::Block { body, guard, .. } => {
+                    if guard
+                        .as_ref()
+                        .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                    {
+                        self.record_harvest_first_tree(file, body)?;
+                        continue;
+                    }
+                    self.collect_home_lowered(file, body)?;
+                }
+                super::closure::LoweredStep::Leaf(step) => {
+                    self.record_harvest_first(file, step)?;
+                    if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
+                        continue;
+                    }
+                    self.index_home_leaf(file.key.as_str(), Some(file.key.as_str()), step)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Entry home-frame index over pre-folded blocks: every live
+    /// top-level `FUNC` (including block-nested defs, which the
+    /// lowered walk surfaces as leaves) indexes under the entry unit
+    /// key. Dead guards skip.
+    fn collect_home_entry_lowered(
+        &mut self,
+        lowered: &[super::closure::LoweredStep],
+    ) -> DiagnosticResult<()> {
+        for node in lowered {
+            match node {
+                super::closure::LoweredStep::Block { body, guard, .. } => {
+                    if guard
+                        .as_ref()
+                        .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                    {
+                        continue;
+                    }
+                    self.collect_home_entry_lowered(body)?;
+                }
+                super::closure::LoweredStep::Leaf(step) => {
+                    if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
+                        continue;
+                    }
+                    self.index_home_leaf(super::import::ENTRY_UNIT, None, step)?;
+                }
             }
         }
         Ok(())
     }
 
     fn collect_step(&mut self, step: &Step, module: Option<&str>) -> DiagnosticResult<()> {
-        match &step.kind {
-            StepKind::FuncDef {
+        if let StepKind::FuncDef {
+            name,
+            params,
+            return_type,
+            is_async,
+            body,
+            ..
+        } = &step.kind
+        {
+            self.define_collected(
                 name,
+                vec![
+                    name.clone(),
+                    oxdock_parser::qualify(oxdock_parser::SCRIPT_MODULE_NAME, name),
+                ],
                 params,
                 return_type,
-                is_async,
+                *is_async,
                 body,
-                ..
-            } => {
-                self.define_collected(
-                    name,
-                    vec![
-                        name.clone(),
-                        oxdock_parser::qualify(oxdock_parser::SCRIPT_MODULE_NAME, name),
-                    ],
-                    params,
-                    return_type,
-                    *is_async,
-                    body,
-                    module,
-                    step.line,
-                    step.col,
-                )?;
-            }
-            StepKind::If {
-                then_body,
-                else_ifs,
-                else_body,
-                ..
-            } => {
-                self.collect_owned(then_body, module)?;
-                for (_, arm) in else_ifs {
-                    self.collect_owned(arm, module)?;
-                }
-                if let Some(arm) = else_body {
-                    self.collect_owned(arm, module)?;
-                }
-            }
-            StepKind::Switch {
-                cases,
-                default_body,
-                ..
-            } => {
-                for (_, arm) in cases {
-                    self.collect_owned(arm, module)?;
-                }
-                if let Some(arm) = default_body {
-                    self.collect_owned(arm, module)?;
-                }
-            }
-            StepKind::For { body, .. } | StepKind::While { body, .. } => {
-                self.collect_owned(body, module)?;
-            }
-            StepKind::AsyncBlock { body } => self.collect_owned(body, module)?,
-            _ => {}
+                module,
+                DefSite::from_step(step),
+            )?;
+            return Ok(());
+        }
+        // Single traversal owner: every nested body (conditional arms,
+        // loops, `WithIo`, `Bind` captures, `Timeout` / `Fail` /
+        // `Isolated` / `Remote` blocks, inline `Expr` blocks) routes
+        // through `child_bodies`, so collection cannot drift from
+        // expansion and import walks. `FuncDef` bodies stay above:
+        // `define_collected` already walks them.
+        for nested in super::import::child_bodies(&step.kind) {
+            self.collect_owned(nested, module)?;
         }
         Ok(())
     }
 
-    /// Collect one import site (#115): every wanted *exported* top-level
-    /// `FUNC` registers under the site's namespace (bare `SCRIPT::` names
-    /// for alias-free harvests), owner-tagged with the module so static
-    /// resolution sees the same shared store as the runtime. Unexported
-    /// means private: full imports skip unexported functions, and
-    /// harvesting one fails upfront. Harvesting a state-touching
-    /// function fails too: the body never runs, so there is no
-    /// initialized state for it to observe. The harvest gate itself
-    /// (exported plus defined, both kinds) lives in
-    /// [`super::import::gate_harvested_name`], shared with the runtime,
-    /// so static and runtime fail identically. Shadowing follows the
-    /// last-wins rule as [`collect_owned`](Self::collect_owned); the
-    /// runtime registry remains the enforcer for true duplicates.
-    /// Types persist bare globally for later `resolve_tag` calls, which
-    /// read the global alias map.
-    fn collect_site(&mut self, site: &ClosureSite, file: &ClosureFile) -> DiagnosticResult<()> {
+    /// Collect one import site over pre-folded blocks (#115): every
+    /// wanted *exported* live leaf registers under the site namespace.
+    /// Block-nested defs surface as leaves through the lowered walk.
+    /// Defined-ness rides the precomputed `gates` (same guard-blind
+    /// coverage as the runtime raw scan); messages stay on the
+    /// shared runtime-owned gate. Dead blocks and leaves skip like
+    /// collection.
+    fn collect_site_lowered(
+        &mut self,
+        site: &ClosureSite,
+        file: &super::import::ClosureFile,
+        lowered: &[super::closure::LoweredStep],
+        gates: &SiteGateSets<'_>,
+    ) -> DiagnosticResult<()> {
         let module = file.key.as_str();
-        let steps = file.steps.as_slice();
         let alias = site.alias.as_deref();
         let func_names = site.func_names.as_deref();
         let type_names = site.type_names.as_deref();
         let func_exports = &file.exports.funcs;
         let file_path = file.path.as_str();
-        if !self.module_lets.contains_key(module) {
-            let lets =
-                module_lets_for_unit(steps, self.exec, super::import::unit_key(Some(module)))?;
-            self.module_lets.insert(module.to_string(), lets);
-        }
         if let Some(names) = func_names {
             // Harvest validity lives in `super::import::gate_harvested_name`
             // (single owner, shared with the runtime): export gate first,
@@ -3579,90 +4430,29 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             // identically. This also fixes the old order here
             // (defined-first) to match every other site.
             for name in names {
-                super::import::gate_harvested_name(
-                    ExportKind::Func,
-                    steps,
-                    &file.exports,
+                super::import::gate_harvested_name(&super::import::HarvestGateInput {
+                    kind: ExportKind::Func,
+                    exports: &file.exports,
                     name,
-                    file_path,
-                )?;
+                    path: file_path,
+                    defined: gates.funcs.contains(name),
+                })?;
             }
         }
         if let Some(type_names) = type_names {
             for name in type_names {
-                super::import::gate_harvested_name(
-                    ExportKind::Type,
-                    steps,
-                    &file.exports,
+                super::import::gate_harvested_name(&super::import::HarvestGateInput {
+                    kind: ExportKind::Type,
+                    exports: &file.exports,
                     name,
-                    file_path,
-                )?;
+                    path: file_path,
+                    defined: gates.aliases.iter().any(|(alias, _)| alias == name),
+                })?;
             }
         }
         let func_exported: std::collections::HashSet<&str> =
             func_exports.iter().map(|e| e.as_str()).collect();
-        for step in steps {
-            if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
-                continue;
-            }
-            if let StepKind::FuncDef {
-                name,
-                params,
-                return_type,
-                is_async,
-                body,
-                ..
-            } = &step.kind
-            {
-                if !func_exported.contains(name.as_str()) {
-                    continue;
-                }
-                if let Some(names) = func_names
-                    && !names.iter().any(|n| n == name)
-                {
-                    continue;
-                }
-                match alias {
-                    Some(_) => {
-                        // Canonical file key, never the importer alias:
-                        // independent units reuse local aliases without
-                        // colliding; resolution maps each unit's alias to
-                        // this key through its own targets.
-                        self.define_collected(
-                            name,
-                            vec![super::native::file_func_key(module, name)],
-                            params,
-                            return_type,
-                            *is_async,
-                            body,
-                            Some(module),
-                            step.line,
-                            step.col,
-                        )?;
-                    }
-                    None => {
-                        self.define_collected(
-                            name,
-                            vec![
-                                name.clone(),
-                                oxdock_parser::qualify(oxdock_parser::SCRIPT_MODULE_NAME, name),
-                            ],
-                            params,
-                            return_type,
-                            *is_async,
-                            body,
-                            Some(module),
-                            step.line,
-                            step.col,
-                        )?;
-                    }
-                }
-            } else {
-                // Control-flow bodies can nest definitions; collect
-                // those under the same module owner.
-                self.collect_step(step, Some(module))?;
-            }
-        }
+        self.collect_site_leaves_lowered(site, file, lowered, &func_exported)?;
         // Harvests never execute the file body: any wanted function
         // that observes module state has nothing to read, so fail the
         // site with the fix attached. Keys are canonical (defining
@@ -3681,16 +4471,106 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         Ok(())
     }
 
-    /// Check an imported file's top-level steps (#115): function-like,
-    /// so `RETURN` is the value channel back and falling off the end
-    /// yields `""` instead of failing. The label names the file for
-    /// error attribution. The walk env carries the module's shared
-    /// bindings beneath the top frame, so nested definitions resolve
-    /// (and owner-tag) exactly like collected ones.
-    fn check_import_body(
+    /// Leaf walk behind `collect_site_lowered`: block recursion plus
+    /// per-leaf exported/wanted registration. Single owner so live
+    /// and nested defs cannot drift.
+    fn collect_site_leaves_lowered(
+        &mut self,
+        site: &ClosureSite,
+        file: &super::import::ClosureFile,
+        lowered: &[super::closure::LoweredStep],
+        func_exported: &std::collections::HashSet<&str>,
+    ) -> DiagnosticResult<()> {
+        let module = file.key.as_str();
+        let alias = site.alias.as_deref();
+        let func_names = site.func_names.as_deref();
+        for node in lowered {
+            match node {
+                super::closure::LoweredStep::Block { body, guard, .. } => {
+                    if guard
+                        .as_ref()
+                        .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                    {
+                        continue;
+                    }
+                    self.collect_site_leaves_lowered(site, file, body, func_exported)?;
+                }
+                super::closure::LoweredStep::Leaf(step) => {
+                    if matches!(classify_guard(step.guard.as_ref()), GuardClass::Dead) {
+                        continue;
+                    }
+                    if let StepKind::FuncDef {
+                        name,
+                        params,
+                        return_type,
+                        is_async,
+                        body,
+                        ..
+                    } = &step.kind
+                    {
+                        if !func_exported.contains(name.as_str()) {
+                            continue;
+                        }
+                        if let Some(names) = func_names
+                            && !names.iter().any(|n| n == name)
+                        {
+                            continue;
+                        }
+                        match alias {
+                            Some(_) => {
+                                // Canonical file key, never the importer alias:
+                                // independent units reuse local aliases without
+                                // colliding; resolution maps each unit's alias to
+                                // this key through its own targets.
+                                self.define_collected(
+                                    name,
+                                    vec![super::native::file_func_key(module, name)],
+                                    params,
+                                    return_type,
+                                    *is_async,
+                                    body,
+                                    Some(module),
+                                    DefSite::from_step(step),
+                                )?;
+                            }
+                            None => {
+                                self.define_collected(
+                                    name,
+                                    vec![
+                                        name.clone(),
+                                        oxdock_parser::qualify(
+                                            oxdock_parser::SCRIPT_MODULE_NAME,
+                                            name,
+                                        ),
+                                    ],
+                                    params,
+                                    return_type,
+                                    *is_async,
+                                    body,
+                                    Some(module),
+                                    DefSite::from_step(step),
+                                )?;
+                            }
+                        }
+                    } else {
+                        // Control-flow bodies can nest definitions; collect
+                        // those under the same module owner.
+                        self.collect_step(step, Some(module))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check an imported file over pre-folded blocks (#115):
+    /// function-like, so `RETURN` is the value channel back and
+    /// falling off the end yields `""`. Block frames push and pop
+    /// like execution, so block-local bindings never leak.
+    fn check_import_body_lowered(
         &mut self,
         label: &str,
-        steps: &[Step],
+        lowered: &[super::closure::LoweredStep],
         module: Option<&str>,
     ) -> DiagnosticResult<()> {
         let unit = super::import::unit_key(module).to_string();
@@ -3718,11 +4598,11 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 loops: 0,
                 switches: 0,
                 site: None,
-                line: 0,
-                col: 0,
+                pos: DefSite::unknown(),
                 idx: 0,
             };
-            let out = self.walk_body(steps, &mut env, &scope, 0)?;
+            let mut visible = 0usize;
+            let out = self.walk_body_lowered(lowered, &mut env, &scope, 0, &mut visible)?;
             let _ = out;
             Ok(())
         })();
@@ -3730,10 +4610,13 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         outcome
     }
 
-    /// Top-level steps run with an empty environment: undeclared
-    /// variables, bad arities, and mistyped arguments fail here, the
-    /// same as inside any function.
-    fn check_top_level(&mut self, steps: &[Step]) -> DiagnosticResult<()> {
+    /// Lowered top-level check: walks pre-folded blocks through
+    /// `walk_body_lowered`, so block-scoped frames push and pop
+    /// exactly like execution. Bare markers never shift numbering.
+    fn check_top_level_lowered(
+        &mut self,
+        lowered: &[super::closure::LoweredStep],
+    ) -> DiagnosticResult<()> {
         let mut env = Env::one_frame(Vec::new());
         let scope = Scope {
             label: "top level",
@@ -3741,11 +4624,11 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             loops: 0,
             switches: 0,
             site: None,
-            line: 0,
-            col: 0,
+            pos: DefSite::unknown(),
             idx: 0,
         };
-        let out = self.walk_body(steps, &mut env, &scope, 0)?;
+        let mut visible = 0usize;
+        let out = self.walk_body_lowered(lowered, &mut env, &scope, 0, &mut visible)?;
         let _ = out;
         Ok(())
     }
@@ -3842,7 +4725,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             // caller bottom const frame; keep the two in lockstep.
             let scoped = self
                 .entry_let_scopes
-                .get(&(info.name.clone(), info.line, info.col));
+                .get(&FuncSite::new(info.name.clone(), info.site));
             let source: &[GuardedLet] = match scoped {
                 Some(scope) => scope,
                 None => &self.entry_lets,
@@ -3864,8 +4747,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             loops: 0,
             switches: 0,
             site: None,
-            line: 0,
-            col: 0,
+            pos: DefSite::unknown(),
             idx: 0,
         };
         // Function-local imports scope to this body (mirroring the
@@ -3873,14 +4755,78 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         // restoring the unit sets afterward on every path. Type
         // resolution also scopes to the owning unit so unimported
         // qualified names fail per body, never via caller globals.
+        // Bare harvests seed from call-site visibility: entry
+        // functions observe only unit-top harvests executed before
+        // their earliest reachable call (mirroring runtime execution
+        // order, like `entry_let_scopes`); uncalled bodies and
+        // single-file probes keep the full union (dead code stays
+        // lenient). Calls from outside observe the whole file (init
+        // already ran), so missing entries fall back to the full
+        // union. No per-definition seed: collection and walk agree
+        // by construction, precision lives only in the earliest-call
+        // scopes above. The body's
+        // own harvests accumulate in walk order on top of this seed.
+        // Sibling-local harvests never leak (mirroring the runtime
+        // call floor), and block-local harvests never seed functions.
+        // Nested definitions inherit the enclosing truncation: the stack
+        // top holds the outer's seeded unit-top set, so a nested body
+        // called via its outer before an `IMPORT` observes only
+        // pre-call harvests instead of resetting to the full union.
         let unit = super::import::unit_key(info.module.as_deref());
+        let mut own_shapes: Option<HashMap<String, Option<TypeTag>>> = None;
+        if info.module.is_none() {
+            if let Some(scoped) = self
+                .entry_harvest_scopes
+                .get(&FuncSite::new(info.name.clone(), info.site))
+            {
+                own_shapes = Some(self.harvest_shapes_for_names(scoped));
+            } else if let Some(top) = self.top_harvests.get(unit) {
+                own_shapes = Some(self.harvest_shapes_for_names(top));
+            }
+        } else if let Some(scoped) = self.file_harvest_scopes.get(&UnitFuncSite::new(
+            unit.to_string(),
+            info.name.clone(),
+            info.site,
+        )) {
+            // Called during the file's own init: observe only
+            // harvests executed before the earliest in-file call.
+            own_shapes = Some(self.harvest_shapes_for_names(scoped));
+        } else if let Some(top) = self.top_harvests.get(unit) {
+            own_shapes = Some(self.harvest_shapes_for_names(top));
+        }
+        let mut pushed_harvest = false;
+        if let Some(mut shapes) = own_shapes {
+            // Narrow by the enclosing function when nested: never widen
+            // beyond what the outer observes at its call site.
+            if let Some(parent) = self.func_harvest_stack.last() {
+                shapes.retain(|k, _| parent.contains_key(k));
+                // Preserve parent shapes for retained names so the nested
+                // view matches the outer exactly (same origin source).
+                for (k, v) in parent.iter() {
+                    if shapes.contains_key(k) {
+                        shapes.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            let pushed = shapes.clone();
+            env.seed_full_harvests(&shapes);
+            self.func_harvest_stack.push(pushed);
+            pushed_harvest = true;
+        }
         let saved_unit = std::mem::replace(&mut self.active_unit, unit.to_string());
         let overlay = self
             .body_scopes
-            .get(&(unit.to_string(), info.name.clone(), info.line, info.col))
+            .get(&UnitFuncSite::new(
+                unit.to_string(),
+                info.name.clone(),
+                info.site,
+            ))
             .cloned();
         let saved = overlay.map(|targets| std::mem::replace(&mut self.alias_targets, targets));
         let out = self.walk_body(&info.body, &mut env, &scope, depth + 1);
+        if pushed_harvest {
+            let _ = self.func_harvest_stack.pop();
+        }
         if let Some(targets) = saved {
             self.alias_targets = targets;
         }
@@ -3910,18 +4856,25 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             return Err(check_diag::check_func_bare_return(key, declared));
         }
         if is_void {
-            if let Some((ty, line, _col)) = out.types.first() {
-                return Err(check_diag::check_func_void_yield(key, *line, ty));
+            if let Some(yielded) = out.types.first() {
+                return Err(check_diag::check_func_void_yield(
+                    key,
+                    yielded.site,
+                    &yielded.tag,
+                ));
             }
             return Ok(StaticTy::Void);
         }
         if out.types.is_empty() {
             return Err(check_diag::check_func_no_value_return(key, declared));
         }
-        for (ty, line, _col) in &out.types {
-            if !is_compatible(ty, declared) {
+        for yielded in &out.types {
+            if !is_compatible(&yielded.tag, declared) {
                 return Err(check_diag::check_func_return_mismatch(
-                    key, declared, *line, ty,
+                    key,
+                    declared,
+                    yielded.site,
+                    &yielded.tag,
                 ));
             }
         }
@@ -3934,6 +4887,217 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// discard it (arm and loop declarations are scope-local at
     /// runtime); `$var = <expr>` reassignment cannot change types (runtime
     /// coerces), so no merge is needed — discarding is exact.
+    /// Single leaf owner behind `walk_body` and `walk_body_lowered`:
+    /// site conjunction, guard-env gating, classification, and the
+    /// `walk_step` dispatch live here, so the flat and folded walks
+    /// cannot drift. Returns true when the walk terminates here.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_checked_leaf(
+        &mut self,
+        step: &Step,
+        env: &mut Env,
+        scope: &Scope,
+        depth: usize,
+        visible_idx: usize,
+        out: &mut WalkOut,
+    ) -> DiagnosticResult<bool> {
+        let site = match (&scope.site, &step.guard) {
+            (None, None) => None,
+            (Some(rule), None) | (None, Some(rule)) => Some(rule.clone()),
+            (Some(outer), Some(own)) => Some(GuardExpr::all(vec![outer.clone(), own.clone()])),
+        };
+        let scoped = Scope {
+            label: scope.label,
+            ret: scope.ret.clone(),
+            loops: scope.loops,
+            switches: scope.switches,
+            site,
+            pos: DefSite::from_step(step),
+            idx: visible_idx,
+        };
+        let scope = &scoped;
+        if let Some(guard) = step.guard.as_ref()
+            && !matches!(classify_guard(Some(guard)), GuardClass::Dead)
+        {
+            let mut names = Vec::new();
+            oxdock_parser::guard_env_names(guard, &mut names);
+            for name in names {
+                self.check_env_name(env, name, "env:", scope)?;
+            }
+        }
+        match classify_guard(step.guard.as_ref()) {
+            GuardClass::Dead => Ok(false),
+            GuardClass::Conditional => {
+                let inner = self.walk_step(step, env, scope, visible_idx, depth)?;
+                out.has_return |= inner.has_return;
+                out.bare_return |= inner.bare_return;
+                out.types.extend(inner.types);
+                Ok(false)
+            }
+            GuardClass::Unconditional => {
+                let inner = self.walk_step(step, env, scope, visible_idx, depth)?;
+                out.has_return |= inner.has_return;
+                out.bare_return |= inner.bare_return;
+                out.types.extend(inner.types);
+                if !inner.falls_through {
+                    out.falls_through = false;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Count visible top-level leaves under folded blocks: bare module
+    /// markers never count, so dead-block skips advance numbering
+    /// exactly like the live walk.
+    fn visible_leaves_in_lowered(lowered: &[super::closure::LoweredStep]) -> usize {
+        let mut count = 0usize;
+        for node in lowered {
+            match node {
+                super::closure::LoweredStep::Block { body, .. } => {
+                    count += Self::visible_leaves_in_lowered(body);
+                }
+                super::closure::LoweredStep::Leaf(step) => {
+                    if step.kind.bare_module_marker().is_none() {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    /// Folded top-level walk: one `push_frame` per `Block`, which is the
+    /// same count execution pushes (`lower_blocks` nests one `Block` per
+    /// `scope_enter` level; runtime pushes once per level in `steps.rs`).
+    /// Frame mechanics stay owned by `Env::push_frame`, leaves by the
+    /// shared `walk_checked_leaf`, so neither is restated here. Dead
+    /// blocks advance visible numbering and contribute nothing; dead
+    /// leaves behave exactly like the flat walk.
+    fn walk_body_lowered(
+        &mut self,
+        lowered: &[super::closure::LoweredStep],
+        env: &mut Env,
+        scope: &Scope,
+        depth: usize,
+        visible: &mut usize,
+    ) -> DiagnosticResult<WalkOut> {
+        if depth > MAX_STATIC_DEPTH {
+            return Err(check_diag::check_depth_scope(scope.label));
+        }
+        let base_frames = env.frames.len();
+        let base_env_frames = env.env_frames.len();
+        let base_func_frames = env.func_frames.len();
+        let base_import_frames = env.import_frames.len();
+        let base_harvest_frames = env.harvest_frames.len();
+        let mut out = WalkOut {
+            falls_through: true,
+            has_return: false,
+            bare_return: false,
+            types: Vec::new(),
+        };
+        for node in lowered {
+            match node {
+                super::closure::LoweredStep::Block {
+                    body,
+                    guard,
+                    site: block_site,
+                } => {
+                    if guard
+                        .as_ref()
+                        .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                    {
+                        *visible += Self::visible_leaves_in_lowered(body);
+                        continue;
+                    }
+                    let site = match (&scope.site, guard) {
+                        (None, None) => None,
+                        (Some(rule), None) | (None, Some(rule)) => Some(rule.clone()),
+                        (Some(outer), Some(own)) => {
+                            Some(GuardExpr::all(vec![outer.clone(), own.clone()]))
+                        }
+                    };
+                    if let Some(block_guard) = guard.as_ref()
+                        && oxdock_parser::guard_satisfiable(block_guard)
+                    {
+                        let mut names = Vec::new();
+                        oxdock_parser::guard_env_names(block_guard, &mut names);
+                        let probe = Scope {
+                            label: scope.label,
+                            ret: scope.ret.clone(),
+                            loops: scope.loops,
+                            switches: scope.switches,
+                            site: site.clone(),
+                            pos: *block_site,
+                            idx: scope.idx,
+                        };
+                        for name in names {
+                            self.check_env_name(env, name, "env:", &probe)?;
+                        }
+                    }
+                    env.push_frame();
+                    let inner_scope = Scope {
+                        label: scope.label,
+                        ret: scope.ret.clone(),
+                        loops: scope.loops,
+                        switches: scope.switches,
+                        site,
+                        pos: scope.pos,
+                        idx: scope.idx,
+                    };
+                    let inner =
+                        self.walk_body_lowered(body, env, &inner_scope, depth + 1, visible)?;
+                    out.has_return |= inner.has_return;
+                    out.bare_return |= inner.bare_return;
+                    out.types.extend(inner.types);
+                    // The pushed frame always pops, even on terminal
+                    // blocks, or the bindings leak onto the caller.
+                    if env.frames.len() > base_frames {
+                        env.frames.pop();
+                    }
+                    if env.env_frames.len() > base_env_frames {
+                        env.env_frames.pop();
+                    }
+                    if env.func_frames.len() > base_func_frames {
+                        env.func_frames.pop();
+                    }
+                    if env.import_frames.len() > base_import_frames {
+                        env.import_frames.pop();
+                    }
+                    if env.harvest_frames.len() > base_harvest_frames {
+                        env.harvest_frames.pop();
+                    }
+                    // A conditional block never terminates the enclosing
+                    // walk: some path passes through it. Only an
+                    // unconditional terminal block ends the walk, exactly
+                    // like the flat walk's guard semantics.
+                    if !inner.falls_through
+                        && matches!(classify_guard(guard.as_ref()), GuardClass::Unconditional)
+                    {
+                        out.falls_through = false;
+                        return Ok(out);
+                    }
+                }
+                super::closure::LoweredStep::Leaf(step) => {
+                    self.visits += 1;
+                    let bare = step.kind.bare_module_marker().is_some();
+                    let visible_idx = if bare {
+                        visible.saturating_sub(1)
+                    } else {
+                        *visible
+                    };
+                    if self.walk_checked_leaf(step, env, scope, depth, visible_idx, &mut out)? {
+                        return Ok(out);
+                    }
+                    if !bare {
+                        *visible += 1;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
     #[allow(clippy::too_many_lines)]
     fn walk_body(
         &mut self,
@@ -3949,6 +5113,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         let base_env_frames = env.env_frames.len();
         let base_func_frames = env.func_frames.len();
         let base_import_frames = env.import_frames.len();
+        let base_harvest_frames = env.harvest_frames.len();
         let mut out = WalkOut {
             falls_through: true,
             has_return: false,
@@ -3957,63 +5122,17 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         };
         for (idx, step) in steps.iter().enumerate() {
             self.visits += 1;
-            // The read site carries the conjunction of every enclosing
-            // guard, not just the step's own: a loop variable declared
-            // under a block guard reads cleanly anywhere beneath it.
-            // A bare step under no guard keeps a bare site, so
-            // top-level coverage is unchanged.
-            let site = match (&scope.site, &step.guard) {
-                (None, None) => None,
-                (Some(rule), None) | (None, Some(rule)) => Some(rule.clone()),
-                (Some(outer), Some(own)) => Some(GuardExpr::all(vec![outer.clone(), own.clone()])),
-            };
-            let scoped = Scope {
-                label: scope.label,
-                ret: scope.ret.clone(),
-                loops: scope.loops,
-                switches: scope.switches,
-                site,
-                line: step.line,
-                col: step.col,
-                idx,
-            };
-            let scope = &scoped;
+            // User-visible numbering skips bare module markers so
+            // `IMPORT [MOD]` directives never shift `step N` in errors.
+            let visible_idx = oxdock_parser::visible_step_number(steps, idx).saturating_sub(1);
             // Positional scopes mirror execution exactly: pushed
             // before the guard check, restored after the step, even
             // for dead steps (net effect zero there).
             for _ in 0..step.scope_enter {
                 env.push_frame();
             }
-            // Guard `[env:KEY]` references read the environment: they
-            // need the same declaration as any other use. Checked
-            // before the step runs, mirroring evaluation order.
-            if let Some(guard) = step.guard.as_ref()
-                && !matches!(classify_guard(Some(guard)), GuardClass::Dead)
-            {
-                let mut names = Vec::new();
-                Self::guard_env_names(guard, &mut names);
-                for name in names {
-                    self.check_env_name(env, &name, "env:", scope)?;
-                }
-            }
-            match classify_guard(step.guard.as_ref()) {
-                GuardClass::Dead => {}
-                GuardClass::Conditional => {
-                    let inner = self.walk_step(step, env, scope, idx, depth)?;
-                    out.has_return |= inner.has_return;
-                    out.bare_return |= inner.bare_return;
-                    out.types.extend(inner.types);
-                }
-                GuardClass::Unconditional => {
-                    let inner = self.walk_step(step, env, scope, idx, depth)?;
-                    out.has_return |= inner.has_return;
-                    out.bare_return |= inner.bare_return;
-                    out.types.extend(inner.types);
-                    if !inner.falls_through {
-                        out.falls_through = false;
-                        return Ok(out);
-                    }
-                }
+            if self.walk_checked_leaf(step, env, scope, depth, visible_idx, &mut out)? {
+                return Ok(out);
             }
             for _ in 0..step.scope_exit {
                 if env.frames.len() > base_frames {
@@ -4027,6 +5146,9 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 }
                 if env.import_frames.len() > base_import_frames {
                     env.import_frames.pop();
+                }
+                if env.harvest_frames.len() > base_harvest_frames {
+                    env.harvest_frames.pop();
                 }
             }
             // Early terminal returns above skip the pops and discard
@@ -4065,7 +5187,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         // naming the full union); only the narrow mirror-stream
         // `STRING|PIPE` pair admits existentially here, matching the
         // runtime stream coercion.
-        self.check_value_against(tag, rhs, &step_ctx(idx))?;
+        self.check_value_against(tag, rhs, &step_ctx(scope.idx))?;
         Ok(())
     }
 
@@ -4125,7 +5247,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         // declaration and fails only at runtime coercion.
         if let Some(yield_tag) = self.capture_yield(cmd, env, scope.site.as_ref(), depth)?
             && self
-                .check_arg(tag, StaticTy::Ty(yield_tag.clone()), &step_ctx(idx))
+                .check_arg(tag, StaticTy::Ty(yield_tag.clone()), &step_ctx(scope.idx))
                 .is_err()
         {
             let kw = if is_const { KEYWORD_CONST } else { KEYWORD_LET };
@@ -4156,7 +5278,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         // The handle resolves before the output declares.
         let key = clean_var(task_var);
         let handle_tag =
-            check_var_binding_access(env, &key, scope.site.as_ref(), &step_prefix(idx))?;
+            check_var_binding_access(env, &key, scope.site.as_ref(), &step_prefix(scope.idx))?;
         let payload = match handle_tag {
             TypeTag::Handle => TypeTag::Any,
             TypeTag::HandleOf(inner) => (*inner).clone(),
@@ -4179,7 +5301,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             // Top-down: capture type must accept the task payload.
             // Allow coercible pairs via check_arg shape.
             if self
-                .check_arg(tag, StaticTy::Ty(payload.clone()), &step_ctx(idx))
+                .check_arg(tag, StaticTy::Ty(payload.clone()), &step_ctx(scope.idx))
                 .is_err()
             {
                 return Err(check_diag::check_await_yield_mismatch(
@@ -4218,8 +5340,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             loops: 0,
             switches: 0,
             site: scope.site.clone(),
-            line: scope.line,
-            col: scope.col,
+            pos: scope.pos,
             idx: scope.idx,
         };
         let inner = self.walk_body(body, &mut fork, &task, depth + 1)?;
@@ -4245,8 +5366,12 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             ));
         }
         if matches!(payload, TypeTag::Void) {
-            if let Some((ty, line, _col)) = inner.types.first() {
-                return Err(check_diag::check_async_void_yield(idx + 1, *line, ty));
+            if let Some(yielded) = inner.types.first() {
+                return Err(check_diag::check_async_void_yield(
+                    idx + 1,
+                    yielded.site,
+                    &yielded.tag,
+                ));
             }
         } else if inner.types.is_empty() {
             if !matches!(payload, TypeTag::Any) {
@@ -4257,14 +5382,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 ));
             }
         } else {
-            for (ty, line, _col) in &inner.types {
-                if !is_compatible(ty, &payload) {
+            for yielded in &inner.types {
+                if !is_compatible(&yielded.tag, &payload) {
                     return Err(check_diag::check_async_return_mismatch(
                         idx + 1,
                         &clean_var(var),
                         tag,
-                        *line,
-                        ty,
+                        yielded.site,
+                        &yielded.tag,
                     ));
                 }
             }
@@ -4305,6 +5430,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         path: &str,
         guard: Option<&GuardExpr>,
         env: &mut Env,
+        allowed: Option<Vec<String>>,
     ) {
         let Some(rctx) = &self.import_ctx else {
             return;
@@ -4321,7 +5447,8 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         } else {
             None
         };
-        env.append_import_target(alias.to_string(), defining, host, guard.cloned());
+        let allowed = if host.is_some() { allowed } else { None };
+        env.append_import_target(alias.to_string(), defining, host, guard.cloned(), allowed);
     }
 
     fn walk_step(
@@ -4338,6 +5465,83 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             bare_return: false,
             types: Vec::new(),
         };
+        // Single payload owner (`StepKind::as_import`, shared with
+        // the pre-pass record path and dispatch): the `ImportFile` /
+        // `ImportFuncs` match lives once in the parser, so the static
+        // walk never restates the discriminant to read payloads.
+        // `Full` scopes like a file import; `Harvest` scopes an
+        // aliased harvest, self-records a bare module marker, and
+        // accumulates bare `TYPE` harvests. Exhaustive with no
+        // wildcard and zero `unreachable!()`: a future import shape
+        // fails compilation at this match.
+        if let Some(import) = step.kind.as_import() {
+            self.check_step_args(&step.kind, env, scope, idx, depth)?;
+            match import {
+                oxdock_parser::StepImport::Full { path, alias } => {
+                    // Block-scoped linkage: the import resolves here
+                    // (in execution order) and unwinds with the
+                    // enclosing frame, instead of leaking into the
+                    // unit table.
+                    self.record_walk_import(alias, path, step.guard.as_ref(), env, None);
+                }
+                oxdock_parser::StepImport::Harvest {
+                    path,
+                    alias,
+                    type_names,
+                    ..
+                } => {
+                    // Aliased harvests scope like file imports; bare
+                    // module markers (`IMPORT [TEST]`) self-record
+                    // `TEST -> host TEST` so host-type gating sees them.
+                    // Bare `TYPE` harvests accumulate into the walk's
+                    // harvest frames in execution order (file and host
+                    // alike), so a use before its `IMPORT` finds nothing
+                    // visible and fails closed; the frozen table behind
+                    // the gate still validates every name unit-wide.
+                    if let Some(alias) = alias {
+                        let allowed = if type_names.is_empty() {
+                            None
+                        } else {
+                            Some(type_names.to_vec())
+                        };
+                        self.record_walk_import(alias, path, step.guard.as_ref(), env, allowed);
+                    } else if super::closure::ImportDirective::host_module(&step.kind).is_some()
+                        && self.exec.module_table.modules.contains_key(path)
+                    {
+                        // Bare marker binds host-directly without file
+                        // resolution: a sibling file named like the host
+                        // must never hijack `IMPORT [TEST]` here, mirroring
+                        // runtime and `unit_imports`. Single shape owner:
+                        // `host_module` (via parser `bare_module_marker`)
+                        // decides the marker shape, so the walk cannot
+                        // disagree with lowering on what counts.
+                        env.append_import_target(
+                            path.to_string(),
+                            None,
+                            Some(path.to_string()),
+                            step.guard.clone(),
+                            None,
+                        );
+                    }
+                    if oxdock_parser::is_bare_type_harvest_parts(alias, type_names) {
+                        for name in type_names {
+                            // Per-scope shape: defining-namespace tag for
+                            // this branch, so `IF`/`ELSE` siblings reuse
+                            // one bare name with distinct shapes. Same-block
+                            // distinct shapes fail closed in `append_harvest`
+                            // (like the runtime scope-frame collision);
+                            // disjoint siblings never meet (forks discard).
+                            // `None` (builtins, single-file unknowns) gates
+                            // the name and falls back to the frozen table
+                            // and builtin branches.
+                            let tag = self.static_harvest_shape(path, name);
+                            env.append_harvest(name.clone(), tag, path)?;
+                        }
+                    }
+                }
+            }
+            return Ok(live);
+        }
         match &step.kind {
             StepKind::Return { expr, is_bare } => {
                 match &scope.ret {
@@ -4363,7 +5567,10 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 out.has_return = true;
                 out.falls_through = false;
                 if let StaticTy::Ty(tag) = ty {
-                    out.types.push((tag, scope.line, scope.col));
+                    out.types.push(YieldedTy {
+                        tag,
+                        site: scope.pos,
+                    });
                 }
                 Ok(out)
             }
@@ -4506,6 +5713,8 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 ..
             } => {
                 let effective = self.effective_alias_targets(env);
+                let visible = env.visible_harvests();
+                let entries = harvest_entries_from_shapes(&env.visible_harvest_shapes());
                 let resolved = Self::resolve_params_with_targets(
                     self.exec,
                     &self.active_unit,
@@ -4513,6 +5722,8 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     &self.module_type_exports,
                     name,
                     params,
+                    Some(&visible),
+                    Some(&entries),
                 )?;
                 let declared = self
                     .resolve_tag_in_env(env, return_type)
@@ -4520,6 +5731,13 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 self.exec
                     .check_return_tag(&format!("function `{name}` returns"), &declared)
                     .map_err(|err| check_diag::check_func_tag(name, err))?;
+                // No per-definition harvest seed: collection (`None`)
+                // and walk agree by construction. Precision for called
+                // bodies lives in `entry_harvest_scopes` /
+                // `file_harvest_scopes`; uncalled and single-file
+                // probes keep the full unit-top union (dead code stays
+                // lenient). Nested bodies isolate to the unit top
+                // level like the runtime call frames.
                 let info = FuncInfo {
                     params: resolved,
                     declared,
@@ -4527,8 +5745,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     body: body.clone(),
                     module: env.module.as_ref().map(|scope| scope.key.clone()),
                     name: name.clone(),
-                    line: step.line,
-                    col: step.col,
+                    site: DefSite::from_step(step),
                 };
                 // Register before validating the body: later steps in
                 // this walk resolve the nested def (mirroring runtime
@@ -4612,7 +5829,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 // coerces through `mutate_var`, so the static gate
                 // shares `check_value_against` with `LET` exactly
                 // instead of inferring without checking.
-                self.check_value_against(&declared, rhs, &step_ctx(idx))?;
+                self.check_value_against(&declared, rhs, &step_ctx(scope.idx))?;
                 Ok(live)
             }
             StepKind::AsyncBlock { body } => {
@@ -4625,8 +5842,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     loops: 0,
                     switches: 0,
                     site: scope.site.clone(),
-                    line: scope.line,
-                    col: scope.col,
+                    pos: scope.pos,
                     idx: scope.idx,
                 };
                 self.walk_body(body, &mut fork, &task, depth + 1)?;
@@ -4636,16 +5852,19 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 // A dynamic duration evaluates before the body runs.
                 self.check_step_args(&step.kind, env, scope, idx, depth)?;
                 // Scoped body: the runtime runs it under a pushed
-                // scope, so imports (and bindings) unwind on exit
-                // exactly like a braced block. Frames pop before `?`
-                // propagates, matching the restore discipline below.
+                // scope, so imports (and bindings and harvests) unwind
+                // on exit exactly like a braced block. Frames pop
+                // before `?` propagates, matching the restore
+                // discipline below.
                 env.frames.push(HashMap::new());
                 env.func_frames.push(HashMap::new());
                 env.import_frames.push(HashMap::new());
+                env.harvest_frames.push(HashMap::new());
                 let inner = self.walk_body(body, env, scope, depth + 1);
                 env.frames.pop();
                 env.func_frames.pop();
                 env.import_frames.pop();
+                env.harvest_frames.pop();
                 let inner = inner?;
                 let mut out = live;
                 // TIMEOUT bounds execution in place: a `RETURN`
@@ -4662,15 +5881,18 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             StepKind::Fail { body, .. } => {
                 self.check_step_args(&step.kind, env, scope, idx, depth)?;
                 // Scoped body like `TIMEOUT`: the runtime runs it
-                // under a pushed scope, so imports (and bindings)
-                // unwind on exit. Frames pop before `?` propagates.
+                // under a pushed scope, so imports (and bindings and
+                // harvests) unwind on exit. Frames pop before `?`
+                // propagates.
                 env.frames.push(HashMap::new());
                 env.func_frames.push(HashMap::new());
                 env.import_frames.push(HashMap::new());
+                env.harvest_frames.push(HashMap::new());
                 let inner = self.walk_body(body, env, scope, depth + 1);
                 env.frames.pop();
                 env.func_frames.pop();
                 env.import_frames.pop();
+                env.harvest_frames.pop();
                 let inner = inner?;
                 let mut out = live;
                 // FAIL never yields a value (it exits or propagates
@@ -4703,10 +5925,12 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 env.frames.push(HashMap::new());
                 env.func_frames.push(HashMap::new());
                 env.import_frames.push(HashMap::new());
+                env.harvest_frames.push(HashMap::new());
                 let inner = self.walk_body(body, env, scope, depth + 1);
                 env.frames.pop();
                 env.func_frames.pop();
                 env.import_frames.pop();
+                env.harvest_frames.pop();
                 env.env_frames = saved;
                 let inner = inner?;
                 self.isolated_depth -= 1;
@@ -4770,7 +5994,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 for name in header_env {
                     self.check_env_name(env, name, "env:", scope).map_err(|_| {
                         check_diag::check_remote_undeclared_env(
-                            &step_pos(scope.line, scope.col, scope.idx),
+                            &step_pos(scope.pos, scope.idx),
                             scope.label,
                             target,
                             name,
@@ -4787,8 +6011,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     loops: 0,
                     switches: 0,
                     site: None,
-                    line: scope.line,
-                    col: scope.col,
+                    pos: scope.pos,
                     idx: scope.idx,
                 };
                 self.walk_body(body, &mut sealed, &remote, depth + 1)?;
@@ -4832,23 +6055,6 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 env.declare_env(key.clone());
                 Ok(live)
             }
-            StepKind::ImportFile { path, alias } => {
-                // Block-scoped linkage: the import resolves here (in
-                // execution order) and unwinds with the enclosing
-                // frame, instead of leaking into the unit table.
-                self.check_step_args(&step.kind, env, scope, idx, depth)?;
-                self.record_walk_import(alias, path, step.guard.as_ref(), env);
-                Ok(live)
-            }
-            StepKind::ImportFuncs { path, alias, .. } => {
-                // Aliased harvests scope like file imports; bare
-                // harvests stay global (see `harvested`), untouched.
-                self.check_step_args(&step.kind, env, scope, idx, depth)?;
-                if let Some(alias) = alias {
-                    self.record_walk_import(alias, path, step.guard.as_ref(), env);
-                }
-                Ok(live)
-            }
             _ => {
                 // Every remaining variant is a simple command: all its
                 // argument expressions (including `{{ }}` template
@@ -4864,7 +6070,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                             env,
                             &key,
                             scope.site.as_ref(),
-                            &step_prefix(idx),
+                            &step_prefix(scope.idx),
                         )?;
                     }
                     StepKind::WithIoBlock { bindings } => {
@@ -4925,7 +6131,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                                     &clean_var(list),
                                 ));
                             };
-                            self.check_exact(&expected, &actual, &step_ctx(idx))?;
+                            self.check_exact(&expected, &actual, &step_ctx(scope.idx))?;
                         }
                     }
                     _ => {}
@@ -4990,8 +6196,9 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         scope: &Scope,
         idx: usize,
     ) -> DiagnosticResult<TypeTag> {
+        let _ = idx;
         let key = clean_var(name);
-        check_var_binding_access(env, &key, scope.site.as_ref(), &step_prefix(idx))
+        check_var_binding_access(env, &key, scope.site.as_ref(), &step_prefix(scope.idx))
     }
 
     /// Static counterpart of `resolve_pipe_handle`: a pipe endpoint
@@ -5001,15 +6208,19 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         env: &Env,
         bindings: &[IoBinding],
         scope: &Scope,
-        idx: usize,
+        _idx: usize,
     ) -> DiagnosticResult<()> {
         for binding in bindings {
             if let Some(PipeTarget::Var { name }) = &binding.pipe {
                 let key = clean_var(name);
-                let tag =
-                    check_var_binding_access(env, &key, scope.site.as_ref(), &step_prefix(idx))?;
+                let tag = check_var_binding_access(
+                    env,
+                    &key,
+                    scope.site.as_ref(),
+                    &step_prefix(scope.idx),
+                )?;
                 if !tags_equal(&tag, &TypeTag::Pipe) {
-                    return Err(check_diag::check_pipe_mismatch(idx + 1, tag.name()));
+                    return Err(check_diag::check_pipe_mismatch(scope.idx + 1, tag.name()));
                 }
             }
         }
@@ -5078,11 +6289,12 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// Yield type of a `LET $x: T = <command>` capture, mirroring
     /// runtime `assign_capture`: a `Call` (under `WithIo`/`TIMEOUT`
     /// layers, single-command bodies only) binds the callee's
-    /// `RETURN` type; an `ImportFile` binds a pipeline value the
+    /// `RETURN` type; a whole-file import binds a pipeline value the
     /// checker cannot spell, so it defers (`None`); anything else
-    /// binds captured stdout `TEXT`. `TIMEOUT` peels exactly where
-    /// the runtime peels, so a deadline never changes the checked
-    /// type — only whether the binding happens before it fires.
+    /// (harvests included) binds captured stdout `TEXT`. `TIMEOUT`
+    /// peels exactly where the runtime peels, so a deadline never
+    /// changes the checked type — only whether the binding happens
+    /// before it fires.
     fn capture_yield(
         &mut self,
         cmd: &StepKind,
@@ -5106,8 +6318,24 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         StaticTy::Void => None,
                     });
                 }
-                StepKind::ImportFile { .. } => return Ok(None),
-                _ => return Ok(Some(TypeTag::String)),
+                _ => {
+                    // Only whole-file imports defer (the pipeline value
+                    // the checker cannot spell); harvests check as
+                    // captured stdout `TEXT` like any other command.
+                    // Single payload owner (`StepKind::as_import`,
+                    // shared with dispatch, the static walk, and the
+                    // runtime peel): the `ImportFile` / `ImportFuncs`
+                    // match lives once in the parser. Exhaustive with
+                    // no wildcard, so a future import shape fails
+                    // compilation here instead of silently checking
+                    // as `TEXT`.
+                    match current.as_import() {
+                        Some(oxdock_parser::StepImport::Full { .. }) => return Ok(None),
+                        Some(oxdock_parser::StepImport::Harvest { .. }) | None => {
+                            return Ok(Some(TypeTag::String));
+                        }
+                    }
+                }
             }
         }
     }
@@ -5170,21 +6398,26 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             }
             return Err(exact_mismatch(ctx, expected, &actual));
         }
-        // Mirror coerce_value/coerce_scalar: allow pairs the runtime
-        // decides by value; reject pairs that always bail. `STRING`
-        // never coerces into `INT` or `FLOAT`, and `FLOAT` never
-        // narrows into `INT`: those need the explicit `INT()` or
-        // `FLOAT()` converter at the call site. Shaped values satisfy
-        // bare words (a record IS a map); bare words never satisfy
-        // fixed shapes, except the unknown list shape: an empty or
-        // heterogeneous literal infers bare `LIST`, which enters
-        // `LIST<...>` vacuously (mirroring the bare `MAP` into
-        // `MAP<...>` arm). Literals infer their own shapes, so
-        // dynamic values still gate through `LET` instead of slipping
-        // into shaped positions. Same-constructor shapes compare
-        // exactly below; the runtime walk re-validates every element,
-        // so a mixed literal still fails loudly at execution.
-        if coercible_pair(&actual, expected) {
+        // Planned coercions admit pairs the runtime decides by value;
+        // rejected pairs always bail. `STRING` never coerces into
+        // `INT` or `FLOAT`, and `FLOAT` never narrows into `INT`:
+        // those need the explicit `INT()` or `FLOAT()` converter at
+        // the call site. Shaped values satisfy bare words (a record
+        // IS a map); bare words never satisfy fixed shapes, except
+        // the unknown list shape: an empty or heterogeneous literal
+        // infers bare `LIST`, which enters `LIST<...>` vacuously
+        // (mirroring the bare `MAP` into `MAP<...>` arm). Literals
+        // infer their own shapes, so dynamic values still gate
+        // through `LET` instead of slipping into shaped positions.
+        // Same-constructor shapes compare exactly below; the runtime
+        // walk re-validates every element, so a mixed literal still
+        // fails loudly at execution.
+        if super::typing::plan_coercion(&super::typing::CoercionPlanInput {
+            actual: &actual,
+            expected,
+        })
+        .is_some()
+        {
             return Ok(());
         }
         // Handles delegate to the canonical relation so the gates
@@ -5273,7 +6506,10 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 for frame in self.nested.iter().rev() {
                     if let Some(info) = frame.get(base) {
                         let info = info.clone();
-                        let key = format!("nested:{}:{base}:{}:{}", self.unit, info.line, info.col);
+                        let key = format!(
+                            "nested:{}:{base}:{}:{}",
+                            self.unit, info.site.line, info.site.col
+                        );
                         return Some((info, key));
                     }
                 }
@@ -5551,7 +6787,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         use super::native::{
             ConstWalkError, const_terminal_files, missing_const_hint, unified_const_tag,
         };
-        let at = || step_pos(scope.line, scope.col, scope.idx);
+        let at = || step_pos(scope.pos, scope.idx);
         let qualified = oxdock_parser::qualify(alias, name);
         let view = CheckerConstView {
             exports: &self.module_const_exports,
@@ -5678,6 +6914,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         idx: usize,
         depth: usize,
     ) -> DiagnosticResult<StaticTy> {
+        let _ = idx;
         // Order mirrors execution: the arity gate fires before any
         // argument evaluates, so undeclared names in extra arguments
         // never surface. (`native_arity_failure_...` pins this.)
@@ -5696,14 +6933,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         if args.len() < required || args.len() > total {
             if required == total {
                 return Err(check_diag::check_call_arity_exact(
-                    idx + 1,
+                    scope.idx + 1,
                     base_name(name),
                     total,
                     args.len(),
                 ));
             }
             return Err(check_diag::check_call_arity_range(
-                idx + 1,
+                scope.idx + 1,
                 base_name(name),
                 required,
                 total,
@@ -5713,7 +6950,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         let mut tys = Vec::with_capacity(args.len());
         let mut literals: Vec<Option<&str>> = Vec::with_capacity(args.len());
         for arg in args.iter() {
-            let actual = self.infer_expr(arg, env, scope, idx, depth + 1)?;
+            let actual = self.infer_expr(arg, env, scope, scope.idx, depth + 1)?;
             let literal = match arg {
                 Expr::Literal(value) => value.as_str(),
                 _ => None,
@@ -5726,7 +6963,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             &callee,
             &tys,
             &literals,
-            Some(&format!("step {}", idx + 1)),
+            Some(&format!("step {}", scope.idx + 1)),
         )
     }
 
@@ -6032,8 +7269,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         loops: 0,
                         switches: 0,
                         site: scope.site.clone(),
-                        line: scope.line,
-                        col: scope.col,
+                        pos: scope.pos,
                         idx: scope.idx,
                     },
                     depth + 1,
@@ -6048,10 +7284,10 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     return Ok(StaticTy::Void);
                 }
                 let mut unified: Option<TypeTag> = None;
-                for (ty, _, _) in out.types {
+                for yielded in out.types {
                     unified = Some(match unified {
-                        None => ty,
-                        Some(acc) => unify(acc, ty, &at())?,
+                        None => yielded.tag,
+                        Some(acc) => unify(acc, yielded.tag, &at())?,
                     });
                 }
                 Ok(StaticTy::Ty(unified.expect("has_return implies a type")))
@@ -6248,6 +7484,477 @@ mod tests {
             classify_guard(Some(&GuardExpr::Not(Box::new(static_bool("false"))))),
             GuardClass::Unconditional
         );
+    }
+
+    #[test]
+    fn pruned_dead_block_advances_top_call_index() {
+        // Pruned dead-guarded blocks still occupy flat positions:
+        // `collect_unit_top_calls` advances past their leaves so later
+        // call indices stay aligned with the `step_idx` values the
+        // import lowerer records for the same unit. `lower_blocks`
+        // never emits guarded blocks today, so the tree is synthetic;
+        // without the advance the trailing call stamps 0 instead of 2.
+        // (`step_call_names` never records a bare `Call` head, so the
+        // trailing leaf binds the call like production scripts do.)
+        let dead = static_bool("false");
+        assert!(!oxdock_parser::guard_satisfiable(&dead));
+        fn break_leaf() -> super::super::closure::LoweredStep {
+            super::super::closure::LoweredStep::Leaf(Box::new(Step {
+                guard: None,
+                kind: StepKind::Break,
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 0,
+                col: 0,
+            }))
+        }
+        let lowered = vec![
+            super::super::closure::LoweredStep::Block {
+                body: vec![break_leaf(), break_leaf()],
+                guard: Some(dead),
+                site: super::super::type_binder::DefSite::unknown(),
+            },
+            super::super::closure::LoweredStep::Leaf(Box::new(Step {
+                guard: None,
+                kind: StepKind::Bind {
+                    var: "$got".to_string(),
+                    decl_type: "STRING".to_string(),
+                    is_const: false,
+                    rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Call {
+                        name: "F".to_string(),
+                        args: Vec::new(),
+                    }),
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 0,
+                col: 0,
+            })),
+        ];
+        let mut out = HashMap::new();
+        let mut idx = 0usize;
+        collect_unit_top_calls(&lowered, &mut idx, &mut out);
+        assert_eq!(
+            out.get("F"),
+            Some(&2),
+            "trailing call must keep its flat index"
+        );
+    }
+
+    #[test]
+    fn body_scopes_find_block_and_conditional_nested_defs() {
+        // `collect_body_scopes_lowered` walks pre-folded blocks,
+        // conditional arms, and nested function bodies: a `FUNC` inside
+        // a braced block, one inside an `IF` arm, and one nested in
+        // another `FUNC` body all keep overlays, while a dead-guarded
+        // `FUNC` contributes nothing like the unit walk. Dropping the block recursion
+        // misses the block-nested def; dropping the dead filter leaks
+        // the dead def; dropping the child-bodies walk misses the
+        // conditional def; dropping the `FuncDef`-body recursion
+        // misses the nested def.
+        fn func_step(name: &str, line: usize) -> Step {
+            Step {
+                guard: None,
+                kind: StepKind::FuncDef {
+                    name: name.to_string(),
+                    params: Vec::new(),
+                    return_type: "STRING".to_string(),
+                    is_async: false,
+                    body: Vec::new(),
+                    docs: None,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line,
+                col: 0,
+            }
+        }
+        fn marker(enter: usize, exit: usize) -> Step {
+            Step {
+                guard: None,
+                kind: StepKind::Break,
+                scope_enter: enter,
+                scope_exit: exit,
+                line: 0,
+                col: 0,
+            }
+        }
+        let dead = static_bool("false");
+        assert!(!oxdock_parser::guard_satisfiable(&dead));
+        let top = Step {
+            guard: None,
+            kind: StepKind::FuncDef {
+                name: "TOP".to_string(),
+                params: Vec::new(),
+                return_type: "STRING".to_string(),
+                is_async: false,
+                body: vec![func_step("NESTED", 2)],
+                docs: None,
+            },
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 1,
+            col: 0,
+        };
+        let steps = vec![
+            top,
+            marker(1, 0),
+            func_step("INNER", 3),
+            marker(0, 1),
+            Step {
+                guard: None,
+                kind: StepKind::If {
+                    cond: Box::new(oxdock_parser::Expr::Var {
+                        name: "$flag".to_string(),
+                    }),
+                    then_body: vec![func_step("COND", 5)],
+                    else_ifs: Vec::new(),
+                    else_body: None,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 0,
+                col: 0,
+            },
+            Step {
+                guard: Some(dead.clone()),
+                kind: StepKind::FuncDef {
+                    name: "DEAD".to_string(),
+                    params: Vec::new(),
+                    return_type: "STRING".to_string(),
+                    is_async: false,
+                    body: Vec::new(),
+                    docs: None,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 7,
+                col: 0,
+            },
+        ];
+        let mut out: BodyScopes = HashMap::new();
+        collect_body_scopes_lowered(
+            &super::super::closure::lower_blocks(&steps),
+            "entry",
+            &HashMap::new(),
+            &mut out,
+        );
+        assert_eq!(
+            out.len(),
+            4,
+            "top, nested, block-nested, and conditional defs only"
+        );
+        for want in ["TOP", "NESTED", "INNER", "COND"] {
+            assert!(
+                out.keys().any(|site| site.name == want),
+                "missing overlay for {want}"
+            );
+        }
+        assert!(
+            out.keys().all(|site| site.name != "DEAD"),
+            "dead-guarded def must not seed an overlay"
+        );
+        // Synthetic dead block: `lower_blocks` never emits guarded
+        // blocks today, so this covers the prune branch directly;
+        // without it the block-nested def would leak an overlay.
+        let dead_block = vec![super::super::closure::LoweredStep::Block {
+            body: vec![super::super::closure::LoweredStep::Leaf(Box::new(
+                func_step("BLOCK_DEAD", 9),
+            ))],
+            guard: Some(dead),
+            site: super::super::type_binder::DefSite::unknown(),
+        }];
+        let mut dead_out: BodyScopes = HashMap::new();
+        collect_body_scopes_lowered(&dead_block, "entry", &HashMap::new(), &mut dead_out);
+        assert!(
+            dead_out.is_empty(),
+            "dead-guarded block must seed no overlays"
+        );
+    }
+
+    #[test]
+    fn module_lets_lowered_dead_block_advances_index() {
+        // Pruned dead-guarded blocks still occupy flat positions:
+        // `collect_module_lets_lowered` advances past their leaves
+        // via the shared `lowered_leaf_count` owner, so a trailing
+        // let's index stays aligned with the call indices
+        // `collect_unit_top_calls` records for the same unit.
+        // `lower_blocks` never emits guarded blocks today, so the
+        // tree is synthetic; without the advance the trailing let
+        // stamps 0 instead of 2, collapsing the `idx < at`
+        // truncation window against the call order.
+        use oxdock_fs::MockFs;
+        fn bind_leaf(var: &str) -> super::super::closure::LoweredStep {
+            super::super::closure::LoweredStep::Leaf(Box::new(Step {
+                guard: None,
+                kind: StepKind::Bind {
+                    var: var.to_string(),
+                    decl_type: "STRING".to_string(),
+                    is_const: false,
+                    rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Var {
+                        name: "$other".to_string(),
+                    }),
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 0,
+                col: 0,
+            }))
+        }
+        let fs = MockFs::new();
+        let state: ExecState<MockProcessManager> =
+            crate::exec::new_state(Box::new(fs), crate::exec::ExecIo::new()).expect("state");
+        let dead = static_bool("false");
+        let lowered = vec![
+            super::super::closure::LoweredStep::Block {
+                body: vec![bind_leaf("$a"), bind_leaf("$b")],
+                guard: Some(dead),
+                site: super::super::type_binder::DefSite::unknown(),
+            },
+            bind_leaf("$c"),
+        ];
+        let targets: super::super::native::AliasTargets = Default::default();
+        let exports: HashMap<String, Vec<String>> = HashMap::new();
+        let input = ModuleLetsInput {
+            exec: &state,
+            lowered: &lowered,
+            unit: super::super::import::ENTRY_UNIT,
+            alias_targets: &targets,
+            type_exports: &exports,
+            harvest_bindings: None,
+        };
+        let indexed = module_lets_indexed_for_unit_with_input(input).expect("lets collect");
+        assert_eq!(
+            indexed.len(),
+            1,
+            "dead-block lets stay invisible, trailing let only"
+        );
+        assert_eq!(indexed[0].0.name, "c");
+        assert_eq!(indexed[0].1, 2, "trailing let keeps its flat index");
+    }
+
+    #[test]
+    fn collect_step_finds_timeout_nested_func() {
+        // `collect_step` routes every nested body through the shared
+        // `child_bodies` owner instead of restating `If` / `Switch` /
+        // loop arms: a `FUNC` inside a `Timeout` body (no manual arm
+        // ever covered it) collects like the conditional-arm defs.
+        // Restoring the manual arms misses the timeout def.
+        use oxdock_fs::MockFs;
+        use oxdock_process::MockProcessManager;
+        fn func_step(name: &str, line: usize) -> Step {
+            Step {
+                guard: None,
+                kind: StepKind::FuncDef {
+                    name: name.to_string(),
+                    params: Vec::new(),
+                    return_type: "STRING".to_string(),
+                    is_async: false,
+                    body: Vec::new(),
+                    docs: None,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line,
+                col: 0,
+            }
+        }
+        let fs = MockFs::new();
+        let state: ExecState<MockProcessManager> =
+            crate::exec::new_state(Box::new(fs), crate::exec::ExecIo::new()).expect("state");
+        let mut checker = Checker::new(&state);
+        let steps = vec![
+            func_step("TOP", 1),
+            Step {
+                guard: None,
+                kind: StepKind::If {
+                    cond: Box::new(oxdock_parser::Expr::Var {
+                        name: "$flag".to_string(),
+                    }),
+                    then_body: vec![func_step("COND", 3)],
+                    else_ifs: Vec::new(),
+                    else_body: None,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 0,
+                col: 0,
+            },
+            Step {
+                guard: None,
+                kind: StepKind::Timeout {
+                    duration: oxdock_parser::Arg::String("1s".to_string(), false),
+                    body: vec![func_step("TIMEOUT_NESTED", 5)],
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 0,
+                col: 0,
+            },
+        ];
+        checker.collect_owned(&steps, None).expect("collect");
+        for want in ["TOP", "COND", "TIMEOUT_NESTED"] {
+            assert!(
+                checker.funcs.contains_key(want),
+                "missing collected func {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn infer_template_arg_nested_map_duplicate_keeps_check_key() {
+        // Static inference rides the shared parser call-arg walker:
+        // nested `{...}` values recurse there (no local
+        // `infer_template_map` twin), while the duplicate-key error
+        // keeps the `dsl.check` key (runtime reports its own
+        // `proc.expand` key for the same shape).
+        use oxdock_fs::MockFs;
+        let fs = MockFs::new();
+        let state: ExecState<MockProcessManager> =
+            crate::exec::new_state(Box::new(fs), crate::exec::ExecIo::new()).expect("state");
+        let mut checker = Checker::new(&state);
+        let mut env = Env {
+            frames: vec![HashMap::new()],
+            module: None,
+            env_frames: vec![HashSet::new()],
+            func_frames: vec![HashMap::new()],
+            import_frames: vec![HashMap::new()],
+            harvest_frames: vec![HashMap::new()],
+        };
+        let scope = Scope {
+            label: "test",
+            ret: RetCtx::Top,
+            loops: 0,
+            switches: 0,
+            site: None,
+            pos: super::super::type_binder::DefSite::unknown(),
+            idx: 0,
+        };
+        let err = checker
+            .infer_template_arg("{k: {a: 1, a: 2}}", &mut env, &scope, 0)
+            .expect_err("nested dup must fail");
+        assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_DUPLICATE_MAP_KEY);
+    }
+
+    #[test]
+    fn template_call_checks_nested_vars_before_unknown_callee() {
+        // One split serves var detection and callee checking: every
+        // pre-split arg rides the shared per-arg var owner, and vars
+        // gate before the callee. A bare nested arg fails with the
+        // bare-sigil key even when the callee is unknown (which
+        // would otherwise report placeholder-unknown), proving the
+        // pre-split var pass executes on the new path.
+        use oxdock_fs::MockFs;
+        let fs = MockFs::new();
+        let state: ExecState<MockProcessManager> =
+            crate::exec::new_state(Box::new(fs), crate::exec::ExecIo::new()).expect("state");
+        let mut checker = Checker::new(&state);
+        let mut env = Env {
+            frames: vec![HashMap::new()],
+            module: None,
+            env_frames: vec![HashSet::new()],
+            func_frames: vec![HashMap::new()],
+            import_frames: vec![HashMap::new()],
+            harvest_frames: vec![HashMap::new()],
+        };
+        let scope = Scope {
+            label: "test",
+            ret: RetCtx::Top,
+            loops: 0,
+            switches: 0,
+            site: None,
+            pos: super::super::type_binder::DefSite::unknown(),
+            idx: 0,
+        };
+        let err = checker
+            .check_template_env("{{ NOPE::F(bare) }}", &mut env, &scope, 0)
+            .expect_err("bare nested arg must fail before callee check");
+        assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_BARE_SIGIL);
+    }
+
+    #[test]
+    fn template_dollar_malformed_fails_closed_without_reparse() {
+        // The Dollar arm consumes the bound `rest` directly: one
+        // classification plus one path parse per `$` key (no second
+        // whole-key scan, no singleton-vector sentinel). Both
+        // branches pinned: malformed shapes fail with the empty-var
+        // key, and a valid-syntax undefined path delegates to the
+        // template-var owner (undefined-var key, never empty-var).
+        // No declarations needed: all shapes fail before any host
+        // lookup.
+        use oxdock_fs::MockFs;
+        let fs = MockFs::new();
+        let state: ExecState<MockProcessManager> =
+            crate::exec::new_state(Box::new(fs), crate::exec::ExecIo::new()).expect("state");
+        let mut checker = Checker::new(&state);
+        let mut env = Env {
+            frames: vec![HashMap::new()],
+            module: None,
+            env_frames: vec![HashSet::new()],
+            func_frames: vec![HashMap::new()],
+            import_frames: vec![HashMap::new()],
+            harvest_frames: vec![HashMap::new()],
+        };
+        let scope = Scope {
+            label: "test",
+            ret: RetCtx::Top,
+            loops: 0,
+            switches: 0,
+            site: None,
+            pos: super::super::type_binder::DefSite::unknown(),
+            idx: 0,
+        };
+        for text in ["{{ $ }}", "{{ $a. }}", "{{ $.a }}"] {
+            let err = checker
+                .check_template_env(text, &mut env, &scope, 0)
+                .expect_err("malformed dollar must fail closed");
+            assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_EMPTY_PLACEHOLDER_VAR);
+        }
+        let err = checker
+            .check_template_env("{{ $missing }}", &mut env, &scope, 0)
+            .expect_err("undefined dollar path must fail through the var owner");
+        assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_UNDEFINED_VAR);
+    }
+
+    #[test]
+    fn template_bare_uses_bound_key_without_rescan() {
+        // The Bare arm consumes the bound `bare` directly: one
+        // classification per key (no second whole-key scan, no
+        // singleton-vector sentinel). A bare-identifier key
+        // (`{{ mykey }}`) never resolves (bare-sigil key); a
+        // non-identifier Bare shape (`{{ my-key }}`) fails through
+        // the template-var owner with the undefined-var key, never
+        // silently.
+        use oxdock_fs::MockFs;
+        let fs = MockFs::new();
+        let state: ExecState<MockProcessManager> =
+            crate::exec::new_state(Box::new(fs), crate::exec::ExecIo::new()).expect("state");
+        let mut checker = Checker::new(&state);
+        let mut env = Env {
+            frames: vec![HashMap::new()],
+            module: None,
+            env_frames: vec![HashSet::new()],
+            func_frames: vec![HashMap::new()],
+            import_frames: vec![HashMap::new()],
+            harvest_frames: vec![HashMap::new()],
+        };
+        let scope = Scope {
+            label: "test",
+            ret: RetCtx::Top,
+            loops: 0,
+            switches: 0,
+            site: None,
+            pos: super::super::type_binder::DefSite::unknown(),
+            idx: 0,
+        };
+        let err = checker
+            .check_template_env("{{ mykey }}", &mut env, &scope, 0)
+            .expect_err("bare identifier must fail with the bare-sigil key");
+        assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_BARE_SIGIL);
+        let err = checker
+            .check_template_env("{{ my-key }}", &mut env, &scope, 0)
+            .expect_err("undefined bare key must fail through the var owner");
+        assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_UNDEFINED_VAR);
     }
 
     #[test]
@@ -6736,6 +8443,90 @@ mod tests {
             checker
                 .check_exact(&void_handle(), &TypeTag::Handle, "ctx")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn unit_imports_from_directives_reads_compiled_defining() {
+        // Single consumer of the compiled graph: targets ride the
+        // compiled `defining` keys, never re-resolve; non-unit-top
+        // sites never seed; truncation filters by `step_idx`.
+        use super::super::closure::{ImportDirective, ImportSiteId, SitedDirective, UnitId};
+        let table = oxdock_parser::ModuleTable::default();
+        let directives = vec![
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(0),
+                step_idx: 0,
+                is_unit_top: true,
+                guard: None,
+                defining: Some("lib.oxfile".to_string()),
+                directive: ImportDirective::FileFull {
+                    path: "lib.oxfile".to_string(),
+                    alias: "L".to_string(),
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(1),
+                step_idx: 1,
+                is_unit_top: false,
+                guard: None,
+                defining: Some("lib.oxfile".to_string()),
+                directive: ImportDirective::FileFull {
+                    path: "lib.oxfile".to_string(),
+                    alias: "NEST".to_string(),
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+            SitedDirective {
+                unit: UnitId::ENTRY,
+                site: ImportSiteId(2),
+                step_idx: 2,
+                is_unit_top: true,
+                guard: None,
+                defining: None,
+                directive: ImportDirective::FileFull {
+                    path: "missing.oxfile".to_string(),
+                    alias: "M".to_string(),
+                    span: oxdock_diagnostics::Span::default(),
+                },
+            },
+        ];
+        let mut targets = HashMap::new();
+        unit_imports_from_directives(&directives, &table, &mut targets, None);
+        assert_eq!(
+            targets["L"][0].file.as_deref(),
+            Some("lib.oxfile"),
+            "compiled defining serves the target"
+        );
+        assert!(
+            targets["L"][0].host.is_none(),
+            "resolved file leaves no host fallback"
+        );
+        assert!(
+            !targets.contains_key("NEST"),
+            "non-unit-top sites never seed the table"
+        );
+        assert_eq!(
+            targets["M"][0].file, None,
+            "unresolvable defining falls back, never resolves"
+        );
+        assert_eq!(
+            targets["M"][0].host.as_deref(),
+            Some("missing.oxfile"),
+            "missing file falls back to host"
+        );
+        let mut cut = HashMap::new();
+        unit_imports_from_directives(&directives, &table, &mut cut, Some(2));
+        assert!(
+            cut.contains_key("L"),
+            "pre-call import stays in the truncated overlay"
+        );
+        assert!(
+            !cut.contains_key("M"),
+            "post-call import stays out of the truncated overlay"
         );
     }
 }

@@ -112,7 +112,6 @@ pub fn describe_exit_status(status: &std::process::ExitStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::{ExitRequest, exit_code_of_diag};
-    use oxdock_diagnostics::Diagnostic;
     use std::sync::Arc;
 
     #[test]
@@ -125,12 +124,8 @@ mod tests {
 
     #[test]
     fn diag_finds_code_through_source_chain() {
-        let inner = Diagnostic::new(
-            "dsl.eval.async_cancelled",
-            "ASYNC task cancelled".to_string(),
-            Diagnostic::make_fields(&[]),
-        )
-        .with_source(Arc::new(ExitRequest::new(7)));
+        let inner = crate::exec::diagnostics::eval_async_cancelled()
+            .with_source(Arc::new(ExitRequest::new(7)));
         assert_eq!(exit_code_of_diag(&inner), Some(7));
     }
 
@@ -146,12 +141,7 @@ mod tests {
             .downcast_ref::<std::io::Error>()
             .expect("prior cause keeps its type");
         assert_eq!(prior.kind(), std::io::ErrorKind::NotFound);
-        let diag = Diagnostic::new(
-            "dsl.eval.async_cancelled",
-            "ASYNC task cancelled".to_string(),
-            Diagnostic::make_fields(&[]),
-        )
-        .with_source(Arc::new(exit));
+        let diag = crate::exec::diagnostics::eval_async_cancelled().with_source(Arc::new(exit));
         assert_eq!(exit_code_of_diag(&diag), Some(7));
         assert!(
             diag.source()
@@ -169,11 +159,7 @@ mod tests {
 
     #[test]
     fn diag_none_without_exit() {
-        let diag = Diagnostic::new(
-            "dsl.eval.async_cancelled",
-            "ASYNC task cancelled".to_string(),
-            Diagnostic::make_fields(&[]),
-        );
+        let diag = crate::exec::diagnostics::eval_async_cancelled();
         assert_eq!(exit_code_of_diag(&diag), None);
     }
 
@@ -181,9 +167,15 @@ mod tests {
     fn keyed_exit_requested_carries_code_without_source() {
         use std::error::Error as _;
         let diag = crate::exec::diagnostics::eval_exit_requested(7);
-        assert_eq!(diag.key(), "dsl.eval.exit_requested");
+        assert_eq!(
+            diag.key(),
+            crate::exec::diagnostics::KEY_EVAL_EXIT_REQUESTED
+        );
         assert_eq!(diag.message(), "EXIT requested with code 7");
-        assert_eq!(diag.fields().get("code"), Some(&"7".to_string()));
+        assert_eq!(
+            diag.fields().get(crate::exec::diagnostics::FIELD_CODE),
+            Some(&"7".to_string())
+        );
         assert!(
             diag.source().is_none(),
             "no identical source to duplicate rendering"

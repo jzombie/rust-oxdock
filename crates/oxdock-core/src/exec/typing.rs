@@ -1,10 +1,11 @@
 //! Type-system integration for the executor.
 //!
-//! Name directories (which descriptor answers for `"TAG"`) live per
-//! execution state: one `HashMap` seeded with the startup descriptors,
-//! extended by the run's host descriptors. Words carry their own vtable,
-//! so lifecycle never consults any table; only name resolution (declaration
-//! checking, `TYPES()`, `TYPE_DESCRIBE`) reads the state map.
+//! Host types live per owning module (`host_modules`: `STD` plus every
+//! `HostModule`, one `RegisteredType` per `(module, name)`), never in a
+//! flat global map. Words carry their own vtable, so lifecycle never
+//! consults any table; only name resolution (declaration checking,
+//! `TYPES()`, `TYPE_DESCRIBE`) reads the per-module tables plus the
+//! per-unit frozen tables built for the closure.
 
 pub use oxdock_parser::{
     Field, HANDLE_TYPE_NAME, LIST_TAG, LIST_TYPE_NAME, MAP_TAG, MAP_TYPE_NAME, OxDockType,
@@ -19,24 +20,51 @@ use std::collections::{HashMap, HashSet};
 use oxdock_diagnostics::DiagnosticResult;
 use oxdock_parser::{
     MAX_GENERIC_DEPTH, MODULE_SEPARATOR, Spelled, SpelledField, Step, StepKind,
-    canonicalize_spelling, intern_rendered, lookup_rendered, parse_spelling, render_structural,
+    canonicalize_spelling, parse_spelling, qualify, render_structural,
 };
 use oxdock_process::ProcessManager;
 
+use super::closure::LoweredStep;
 use super::diagnostics as typing_diag;
 use super::native::AliasTargets;
 use super::state::ExecState;
 use super::state::TypeSnapshot;
 
+/// Single owner for resolved-tag nesting: maximum container
+/// depth inside a built `TypeTag` (scalars and customs are 0,
+/// every `LIST`/`MAP`/`HANDLE`/`RECORD` level adds one).
+/// Unions add nothing: `resolve_spelled_shared` resolves union
+/// members at the same depth, so a cached `INT | STRING` costs
+/// exactly like its inline expansion. Cached and prebuilt hits
+/// enforce `depth + nesting > MAX` so depth limits never depend
+/// on cache state or evaluation order.
+pub(super) fn tag_nesting_depth(tag: &TypeTag) -> usize {
+    match tag {
+        TypeTag::ListOf(inner) | TypeTag::MapOf(inner) | TypeTag::HandleOf(inner) => {
+            1 + tag_nesting_depth(inner)
+        }
+        TypeTag::Record(fields) => {
+            fields
+                .iter()
+                .map(|f| tag_nesting_depth(&f.ty))
+                .max()
+                .unwrap_or(0)
+                + 1
+        }
+        TypeTag::Union(_, members) => members.iter().map(tag_nesting_depth).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 /// Site label for declaration-position tag validation. Single owner
 /// so resolve paths never restate the string.
-const DECLARATION_SITE: &str = "declaration";
+pub(super) const DECLARATION_SITE: &str = "declaration";
 
 /// Single owner for bare `LIST`/`MAP`/`HANDLE` rejection. Every bare
 /// and qualified-base lookup routes here, so a new bare container
 /// spells its error once. Returns `Err` for bare containers, `Ok`
 /// otherwise.
-fn check_bare_payload(name: &str) -> DiagnosticResult<()> {
+pub(super) fn check_bare_payload(name: &str) -> DiagnosticResult<()> {
     if name == MAP_TYPE_NAME {
         return Err(typing_diag::typing_bare_map());
     }
@@ -81,34 +109,179 @@ pub fn check_options(
     Ok(())
 }
 
-/// Pure entry hash for the environment digest: the namespace byte
-/// names the collection (`b'a'` aliases, `b's'` schemas, `b't'`
-/// custom types), never the action. Set and removal of the same
-/// entry hash identically, so removal backs the insertion out
-/// exactly and the digest always mirrors current content.
-fn hash_env_entry(namespace: u8, name: &str, value: &str) -> u64 {
-    use std::hash::{DefaultHasher, Hasher};
-    let mut hasher = DefaultHasher::new();
-    hasher.write_u8(namespace);
-    hasher.write(name.as_bytes());
-    hasher.write(value.as_bytes());
-    hasher.finish()
+/// Single owner for tag identity: `Custom` compares descriptor
+/// identity (pointer), never the erased bare `desc.name` string, so
+/// `TEST::TAG` and `OTHER::TAG` with distinct descriptors never
+/// collapse. Records compare via [`record_fields_equal`]; all other
+/// tags compare structurally. Every same-shape collapse across
+/// imports runs here instead of restating `render_structural`.
+pub(crate) fn tags_equal(a: &TypeTag, b: &TypeTag) -> bool {
+    if std::mem::discriminant(a) != std::mem::discriminant(b) {
+        return false;
+    }
+    match (a, b) {
+        (TypeTag::Custom(x), TypeTag::Custom(y)) => std::ptr::eq(*x, *y),
+        (TypeTag::Record(f1), TypeTag::Record(f2)) => record_fields_equal(f1, f2),
+        (TypeTag::ListOf(x), TypeTag::ListOf(y))
+        | (TypeTag::MapOf(x), TypeTag::MapOf(y))
+        | (TypeTag::HandleOf(x), TypeTag::HandleOf(y)) => tags_equal(x, y),
+        (TypeTag::Union(_, xs), TypeTag::Union(_, ys)) => {
+            xs.len() == ys.len()
+                && xs.iter().all(|x| ys.iter().any(|y| tags_equal(x, y)))
+                && ys.iter().all(|y| xs.iter().any(|x| tags_equal(x, y)))
+        }
+        (TypeTag::String, TypeTag::String)
+        | (TypeTag::Int, TypeTag::Int)
+        | (TypeTag::Float, TypeTag::Float)
+        | (TypeTag::Bool, TypeTag::Bool)
+        | (TypeTag::List, TypeTag::List)
+        | (TypeTag::Map, TypeTag::Map)
+        | (TypeTag::Pipe, TypeTag::Pipe)
+        | (TypeTag::Handle, TypeTag::Handle)
+        | (TypeTag::Void, TypeTag::Void)
+        | (TypeTag::Duration, TypeTag::Duration)
+        | (TypeTag::Path, TypeTag::Path)
+        | (TypeTag::Semaphore, TypeTag::Semaphore)
+        | (TypeTag::Permit, TypeTag::Permit)
+        | (TypeTag::Any, TypeTag::Any) => true,
+        // Discriminant guard makes cross-variant unreachable; fail closed.
+        _ => false,
+    }
 }
 
-/// Fresh name directory seeded with the startup descriptors.
-pub(super) fn startup_type_map() -> HashMap<String, super::state::HostTypeEntry> {
-    startup_descriptors()
-        .into_iter()
-        .map(|(name, descriptor)| {
-            (
-                name.to_string(),
-                super::state::HostTypeEntry {
-                    descriptor,
-                    module: String::new(),
-                },
-            )
+/// Explicit runtime value conversion. Single enum so the static
+/// admission table and the runtime executor cannot drift: every
+/// scalar pair the binder admits names the op applied at execution.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CoercionOp {
+    Identity,
+    VerifyShape,
+    StringToBool,
+    StringToDuration,
+    StringToPath,
+    IntToString,
+    IntToFloat,
+    IntToBool,
+    FloatToString,
+    BoolToString,
+    DurationToString,
+    PathToString,
+}
+
+/// Bundled inputs for [`plan_coercion`]: the flowing tag and the
+/// declared slot. One struct so call sites never restate the pair.
+pub(crate) struct CoercionPlanInput<'a> {
+    pub(crate) actual: &'a TypeTag,
+    pub(crate) expected: &'a TypeTag,
+}
+
+/// Single owner for scalar coercion admission. Returns the op when
+/// the pair converts by value, `None` otherwise. Covers exact
+/// identity, `ANY` target, the scalar pairs the runtime executor
+/// applies, and bare-into-shaped narrowing through `VerifyShape`.
+/// `VOID` never plans on either side: it carries no runtime value.
+/// Unions, handles, and same-constructor shapes stay with their
+/// owners; they report `None` here and their own checks admit them
+/// downstream.
+pub(crate) fn plan_coercion(input: &CoercionPlanInput<'_>) -> Option<CoercionOp> {
+    if matches!(input.actual, TypeTag::Void) || matches!(input.expected, TypeTag::Void) {
+        return None;
+    }
+    if matches!(input.expected, TypeTag::Any) {
+        return Some(CoercionOp::Identity);
+    }
+    if tags_equal(input.actual, input.expected) {
+        return Some(CoercionOp::Identity);
+    }
+    match (input.actual, input.expected) {
+        (TypeTag::String, TypeTag::Bool) => Some(CoercionOp::StringToBool),
+        (TypeTag::String, TypeTag::Duration) => Some(CoercionOp::StringToDuration),
+        (TypeTag::String, TypeTag::Path) => Some(CoercionOp::StringToPath),
+        (TypeTag::Int, TypeTag::String) => Some(CoercionOp::IntToString),
+        (TypeTag::Int, TypeTag::Float) => Some(CoercionOp::IntToFloat),
+        (TypeTag::Int, TypeTag::Bool) => Some(CoercionOp::IntToBool),
+        (TypeTag::Float, TypeTag::String) => Some(CoercionOp::FloatToString),
+        (TypeTag::Bool, TypeTag::String) => Some(CoercionOp::BoolToString),
+        (TypeTag::Duration, TypeTag::String) => Some(CoercionOp::DurationToString),
+        (TypeTag::Path, TypeTag::String) => Some(CoercionOp::PathToString),
+        (TypeTag::ListOf(_), TypeTag::List)
+        | (TypeTag::Record(_), TypeTag::Map)
+        | (TypeTag::MapOf(_), TypeTag::Map) => Some(CoercionOp::Identity),
+        (TypeTag::List, TypeTag::ListOf(_)) | (TypeTag::Map, TypeTag::MapOf(_)) => {
+            Some(CoercionOp::VerifyShape)
+        }
+        _ => None,
+    }
+}
+
+/// Single owner for qualified-match collapse: 0 matches unknown, 1 shape
+/// returns it, distinct shapes ambiguous. Both frozen and clean resolvers
+/// run here so the bodies cannot drift.
+pub(super) fn collapse_qualified_matches(
+    matches: Vec<(TypeTag, Option<oxdock_parser::GuardExpr>)>,
+    alias: &str,
+    base: &str,
+    unknown: impl FnOnce() -> oxdock_diagnostics::Diagnostic,
+) -> DiagnosticResult<TypeTag> {
+    if matches.is_empty() {
+        return Err(unknown());
+    }
+    if matches.iter().all(|(t, _)| tags_equal(t, &matches[0].0)) {
+        return Ok(matches.into_iter().next().expect("nonempty checked").0);
+    }
+    Err(typing_diag::typing_ambiguous(alias, base))
+}
+
+/// Single owner for record-schema shape equality: exact field
+/// identity (name, type, optionality, default, alias). Field types
+/// compare via [`tags_equal`] so nested customs keep descriptor
+/// identity instead of collapsing on bare names. Every
+/// registration path runs here instead of restating field scans,
+/// so same-module conflicting shapes can never silently merge.
+pub(crate) fn record_fields_equal(
+    live: &std::sync::Arc<[Field]>,
+    next: &std::sync::Arc<[Field]>,
+) -> bool {
+    live.len() == next.len()
+        && live.iter().zip(next.iter()).all(|(a, b)| {
+            a.name == b.name
+                && tags_equal(&a.ty, &b.ty)
+                && a.optional == b.optional
+                && a.default == b.default
+                && a.alias == b.alias
         })
-        .collect()
+}
+
+/// Validate one host type or schema name at registration: non-empty,
+/// no `::`, not a builtin primitive or container keyword. Single
+/// owner so staging and runtime reject the same spellings.
+pub(crate) fn check_host_type_name(module: &str, name: &str, kind: &str) -> Result<(), String> {
+    if module.is_empty() {
+        return Err(format!("{kind} module name must be non-empty"));
+    }
+    if module.contains(MODULE_SEPARATOR) {
+        return Err(format!(
+            "{kind} module name `{module}` must not contain `{MODULE_SEPARATOR}`"
+        ));
+    }
+    if name.is_empty() {
+        return Err(format!("{kind} name must be non-empty"));
+    }
+    if name.contains(MODULE_SEPARATOR) {
+        return Err(format!(
+            "{kind} name `{name}` must not contain `{MODULE_SEPARATOR}`"
+        ));
+    }
+    if TypeTag::builtin(name).is_some() {
+        return Err(format!("{kind} name `{name}` shadows a builtin type"));
+    }
+    Ok(())
+}
+
+/// Fresh startup descriptors for the `STD` module seed.
+/// Single owner so `TypeSnapshot::new` cannot drift.
+pub(super) fn startup_type_map() -> Vec<(&'static str, &'static TypeDescriptor)> {
+    startup_descriptors().into_iter().collect()
 }
 
 /// Type exports per file key from live modules: shared helper so
@@ -129,92 +302,329 @@ pub(crate) fn module_type_exports_map<P: ProcessManager>(
 /// type-export table. One param for the whole `*_with_targets`
 /// family instead of three restated at every hop, so the recursion
 /// stays under the argument-count lint without an `allow`.
+/// `harvest_visible` gates bare file-harvest names: `None` leaves
+/// every harvested name visible (build phase, body checking, LSP,
+/// import-time validation), while `Some` restricts to the names
+/// harvested so far in execution/walk order, so a use before its
+/// `IMPORT` fails closed exactly like an unimported name.
+/// `harvest_entries` carries the live scoped bindings (unit-top
+/// plus live scope frames): when present, the frozen leaf serves
+/// their defining-namespace shapes directly, so `LIST<T>`,
+/// `MAP<k: T>`, unions, and `FUNC` params resolve on direct
+/// execution and lazy-rebuild paths exactly like bare uses do.
+/// `local_aliases` carries the live unit-local alias view
+/// (`LiveLocalAliases` in `typing.rs`): when present
+/// (post-compile execution), the frozen leaf serves bound tags
+/// instead of the projected registry table; when absent (bind,
+/// static walk, hand-built test tables, unseeded units), the
+/// legacy table read stays.
+/// `defining_aliases` carries the retained bound vectors for every
+/// unit (`RetainedClosure::type_aliases`): when present
+/// (post-compile execution), the qualified file-target branch
+/// serves the defining file's live unit-top tag instead of the
+/// projected registry table; when absent (bind, static walk,
+/// hand-built test tables), the legacy table read stays.
 struct TargetScope<'a> {
+    snapshot: &'a TypeSnapshot,
     unit: &'a str,
     alias_targets: &'a AliasTargets,
     exports: &'a HashMap<String, Vec<String>>,
+    harvest_visible: Option<&'a HashSet<String>>,
+    harvest_entries: Option<&'a super::state::HarvestBindings>,
+    local_aliases: Option<LiveLocalAliases<'a>>,
+    defining_aliases: Option<&'a HashMap<String, Vec<super::type_binder::BoundTypeAlias>>>,
+}
+
+impl TargetScope<'_> {
+    /// Retention-aware `unknown type` diagnostic for this scope:
+    /// runtime scopes (`Some` locals) list the live retention
+    /// names so hints match `TYPES()`; bind/static scopes (`None`)
+    /// keep the legacy table read. Single owner for every frozen
+    /// miss, so bare, qualified, and spelled paths cannot drift.
+    fn unknown_diag(&self, spelling: &str) -> oxdock_diagnostics::Diagnostic {
+        if let Some(locals) = self.local_aliases {
+            let names = locals.names();
+            self.snapshot.unknown_type_diag_with_alias_names(
+                spelling,
+                &names,
+                Some(self.alias_targets),
+                self.harvest_visible,
+            )
+        } else {
+            self.snapshot.unknown_type_diag(
+                self.unit,
+                spelling,
+                Some(self.alias_targets),
+                self.harvest_visible,
+            )
+        }
+    }
+}
+
+impl SpelledLookup for TargetScope<'_> {
+    fn resolve_bare_leaf(
+        &mut self,
+        unit: &str,
+        name: &str,
+        depth: usize,
+    ) -> DiagnosticResult<TypeTag> {
+        let _ = unit;
+        self.snapshot.resolve_bare_frozen(self, name, depth)
+    }
+
+    fn resolve_qualified_leaf(
+        &mut self,
+        importer_unit: &str,
+        alias: &str,
+        base: &str,
+        depth: usize,
+    ) -> DiagnosticResult<TypeTag> {
+        let _ = importer_unit;
+        if depth > MAX_GENERIC_DEPTH {
+            return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, base));
+        }
+        let tag = self.snapshot.resolve_qualified_frozen(self, alias, base)?;
+        if depth.saturating_add(tag_nesting_depth(&tag)) > MAX_GENERIC_DEPTH {
+            return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, base));
+        }
+        Ok(tag)
+    }
+
+    fn unknown(&self, unit: &str, spelling: &str) -> DiagnosticResult<TypeTag> {
+        let _ = unit;
+        Err(self.unknown_diag(spelling))
+    }
+}
+
+/// Borrowed view of a unit's live unit-local aliases: the retained
+/// bound vector plus the execution live set. Zero-allocation: the
+/// frozen leaf scans for its one name and clones only on a hit, so
+/// builtins and qualified spellings never pay for the projection.
+#[derive(Clone, Copy)]
+pub struct LiveLocalAliases<'a> {
+    pub bound: &'a [super::type_binder::BoundTypeAlias],
+    pub live: &'a super::type_binder::ScopeSet,
+}
+
+impl LiveLocalAliases<'_> {
+    /// Sorted bare alias names whose declaring scope is live.
+    /// Single owner for the retention name projection: every
+    /// listing and diagnostic projects from here, never a restated
+    /// loop, so `TYPES()` and `unknown type` hints cannot drift.
+    pub(super) fn names(&self) -> Vec<String> {
+        if self.live.is_empty() || self.bound.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for alias in self.bound.iter() {
+            if alias.scope.is_some_and(|s| self.live.contains(s)) {
+                out.push(alias.name.clone());
+            }
+        }
+        out.sort();
+        out
+    }
+}
+
+/// Single owner for startup-plus-aliases type-name assembly:
+/// startup descriptors plus the caller-supplied alias names, deduped
+/// unsorted (callers sort). Every listing and diagnostic projects
+/// from here, so `TYPES()` and `unknown type` hints cannot drift.
+fn type_names_from_aliases(alias_names: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = startup_descriptors()
+        .into_iter()
+        .map(|(name, _)| name.to_string())
+        .collect();
+    for name in alias_names {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    names
+}
+
+/// Visibility inputs for target-explicit type resolution: which
+/// names the frozen leaf may serve. One bundle for the whole
+/// `*_with_targets` family instead of three restated `Option`
+/// params at every hop, so the signatures stay under the
+/// argument-count lint without an `allow`.
+/// `harvest_visible` gates bare file-harvest names (`None` keeps
+/// every harvest visible; build phase, body checking, LSP,
+/// import-time validation); `harvest_entries` carries the live
+/// scoped bindings whose defining-namespace shapes the frozen leaf
+/// serves directly; `local_aliases` carries the live unit-local
+/// alias view (`LiveLocalAliases` above): `Some` (post-compile
+/// execution) serves bound tags instead of the projected registry
+/// table, `None` (bind, static walk, hand-built test tables,
+/// unseeded units) keeps the legacy table read; `defining_aliases`
+/// carries the retained bound vectors for every unit: `Some`
+/// (post-compile execution) serves the defining file's live
+/// unit-top tag on the qualified file-target branch, `None`
+/// (bind, static walk, hand-built test tables) keeps the legacy
+/// table read.
+#[derive(Clone, Copy, Default)]
+pub struct ResolveVisibility<'a> {
+    pub harvest_visible: Option<&'a HashSet<String>>,
+    pub harvest_entries: Option<&'a super::state::HarvestBindings>,
+    pub local_aliases: Option<LiveLocalAliases<'a>>,
+    pub defining_aliases: Option<&'a HashMap<String, Vec<super::type_binder::BoundTypeAlias>>>,
 }
 
 impl TypeSnapshot {
-    /// Register a host-defined type descriptor (usually `T::descriptor()`
-    /// for a `#[oxdock_type]` payload). Makes the name visible to `TYPES()`
-    /// and valid for `LET $x: NAME` declarations carrying same-named
-    /// payloads. Re-registering a name returns silently when the descriptor
-    /// is identical; a different descriptor under a live name panics
-    /// instead of aliasing two layouts.
-    pub fn register_type(&mut self, descriptor: &'static TypeDescriptor) {
-        if let Some(live) = self.types.get(descriptor.name) {
-            if !std::ptr::eq(live.descriptor, descriptor) {
-                panic!(
-                    "type name `{}` already registered for a different descriptor",
-                    descriptor.name
-                );
+    /// Single gatekeeper for host type/schema registration.
+    /// `(module, name)` keys one `RegisteredType`; a live entry with a
+    /// non-identical tag panics, identical re-registration is idempotent.
+    /// Identifier invariants (`check_host_type_name`) run here, so
+    /// staging and runtime cannot disagree.
+    pub(crate) fn insert_host_type(&mut self, module: &str, name: &str, tag: TypeTag) {
+        if let Err(msg) = check_host_type_name(module, name, "type") {
+            panic!("{msg}");
+        }
+        let owned = self.host_modules.entry(module.to_string()).or_default();
+        if let Some(live) = owned.types.get(name) {
+            if !tags_equal(&live.tag, &tag) {
+                panic!("type name `{module}::{name}` already registered with different shape");
             }
             return;
         }
-        self.types.insert(
-            descriptor.name.to_string(),
-            super::state::HostTypeEntry {
-                descriptor,
-                module: String::new(),
-            },
-        );
-        self.type_env_digest ^= hash_env_entry(b't', descriptor.name, descriptor.name);
+        owned
+            .types
+            .insert(name.to_string(), super::state::RegisteredType { tag });
     }
 
-    /// True when `name` names a registered type (startup or host).
-    pub fn is_known_type(&self, name: &str) -> bool {
-        self.types.contains_key(name)
-    }
-
-    /// Register a named record schema for shaped MAP bindings (usually
-    /// alongside the module that produces them). Makes the name valid
-    /// for `LET $x: NAME` declarations carrying conforming maps. A
-    /// different field table under a live name panics instead of
-    /// aliasing two shapes.
-    pub fn register_record_schema(&mut self, name: &'static str, fields: std::sync::Arc<[Field]>) {
-        if let Some(live) = self.record_schemas.get(name) {
-            if live.fields.len() != fields.len()
-                || live
-                    .fields
-                    .iter()
-                    .zip(fields.iter())
-                    .any(|(a, b)| a.name != b.name)
-            {
-                panic!("record schema `{name}` already registered with different fields");
-            }
-            return;
-        }
-        let rendered = render_structural(&TypeTag::Record(fields.clone()));
-        self.record_schemas.insert(
-            name.to_string(),
-            super::state::RecordSchemaEntry {
-                fields,
-                module: String::new(),
-            },
-        );
-        self.type_env_digest ^= hash_env_entry(b's', name, &rendered);
-    }
-
-    /// Every registered schema name, sorted. Backs discovery listings.
+    /// Every registered schema name: STD record shapes only, so
+    /// unknown-type errors never teach a `MODULE::` prefix. Scoped
+    /// listings (`TYPES()`) show bare for imports.
     pub fn schema_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.record_schemas.keys().cloned().collect();
+        let mut bare: Vec<String> = self
+            .host_modules
+            .get(crate::STD_MODULE_NAME)
+            .map(|owned| {
+                owned
+                    .types
+                    .iter()
+                    .filter_map(|(name, entry)| match &entry.tag {
+                        TypeTag::Record(_) => Some(name.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        bare.sort();
+        bare
+    }
+
+    /// Unit-scoped alias names: only local aliases defined in `unit`.
+    /// Harvested bare names are position-sensitive and live in scope
+    /// frames, so they never appear here; callers union this with
+    /// `harvest_visible_for_unit` for the live view. Qualified
+    /// `ALIAS::TYPE` keys are excluded: `TYPES()` lists bare names.
+    /// Single source is the raw directory: the persist loop writes
+    /// the same `raw_bare` keys the table builder projects, so the
+    /// table union could only restate it.
+    pub fn alias_names_for_unit(&self, unit: &str) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        if let Some(map) = self.raw_aliases.get(unit) {
+            names.extend(
+                map.keys()
+                    .filter(|k| !k.contains(MODULE_SEPARATOR))
+                    .cloned(),
+            );
+        }
         names.sort();
         names
     }
 
-    /// Every script alias name, sorted. Backs discovery listings
-    /// and unknown-type errors alongside schemas.
-    pub fn alias_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.type_aliases.keys().cloned().collect();
+    /// Imported host-module type names for error listings: every type
+    /// owned by an imported host module that resolves unambiguously
+    /// as a bare name, so `unknown type` hints match what `TYPES()`
+    /// lists (conflicting cross-module names stay qualified-only).
+    /// Single owner so frozen and clean paths cannot drift.
+    pub fn imported_host_type_names(&self, alias_targets: &AliasTargets) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for module in Self::imported_host_modules(alias_targets) {
+            if let Some(owned) = self.host_modules.get(&module) {
+                for name in owned.types.keys() {
+                    if !names.contains(name)
+                        && matches!(self.bare_across_imports(alias_targets, name), Some(Ok(_)))
+                    {
+                        names.push(name.clone());
+                    }
+                }
+            }
+        }
         names.sort();
         names
     }
 
-    /// The canonical target spelling of one script alias, if defined.
-    /// Backs `TYPE_DESCRIBE` so aliases introspect like named types.
-    pub fn alias_target(&self, name: &str) -> Option<String> {
-        self.type_aliases.get(name).cloned()
+    /// Visible harvested bare names for error listings: the live
+    /// visible set itself, gated by `harvest_visible` when present.
+    /// `None` lists nothing (no live view on build/LSP paths), so
+    /// listings match `TYPES()` which projects the same live set.
+    /// Single owner so diagnostics match `TYPES()`.
+    pub fn visible_harvest_names(&self, harvest_visible: Option<&HashSet<String>>) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        if let Some(visible) = harvest_visible {
+            for name in visible {
+                if name.contains(MODULE_SEPARATOR) || names.contains(name) {
+                    continue;
+                }
+                names.push(name.clone());
+            }
+        }
+        names.sort();
+        names
+    }
+
+    /// Single owner for `unknown type` diagnostics: known types are
+    /// startup plus local aliases plus unambiguous bare host imports;
+    /// known aliases add visible harvests. Every frozen and clean
+    /// call site routes here, so `TYPE X = NOPE` and `LET $x: NOPE`
+    /// on consecutive lines list identical hints.
+    pub fn unknown_type_diag(
+        &self,
+        unit: &str,
+        spelling: &str,
+        alias_targets: Option<&AliasTargets>,
+        harvest_visible: Option<&HashSet<String>>,
+    ) -> oxdock_diagnostics::Diagnostic {
+        self.unknown_type_diag_with_alias_names(
+            spelling,
+            &self.alias_names_for_unit(unit),
+            alias_targets,
+            harvest_visible,
+        )
+    }
+
+    /// Retention-aware `unknown type` diagnostic: known types and
+    /// aliases project from the caller-supplied alias names instead
+    /// of the projected registry table, so runtime failures list
+    /// what `TYPES()` lists. Single owner for the host-import merge
+    /// and constructor call; the table path above delegates here.
+    pub fn unknown_type_diag_with_alias_names(
+        &self,
+        spelling: &str,
+        alias_names: &[String],
+        alias_targets: Option<&AliasTargets>,
+        harvest_visible: Option<&HashSet<String>>,
+    ) -> oxdock_diagnostics::Diagnostic {
+        let mut known_types = type_names_from_aliases(alias_names);
+        if let Some(targets) = alias_targets {
+            for imported in self.imported_host_type_names(targets) {
+                if !known_types.contains(&imported) {
+                    known_types.push(imported);
+                }
+            }
+        }
+        known_types.sort();
+        let mut known_aliases: Vec<String> = alias_names.to_vec();
+        for harvested in self.visible_harvest_names(harvest_visible) {
+            if !known_aliases.contains(&harvested) {
+                known_aliases.push(harvested);
+            }
+        }
+        known_aliases.sort();
+        typing_diag::typing_unknown(spelling, &known_types, &self.schema_names(), &known_aliases)
     }
 
     /// Resolve a source-level type name to its tag: builtins by closed
@@ -222,7 +632,7 @@ impl TypeSnapshot {
     /// the schema directory, script aliases through the alias directory,
     /// generic spellings (`LIST<MAP>`, `MAP<name: STRING>`) rendered
     /// structurally, and unions (`STRING|PIPE`, including inside
-    /// generics) with one interned entry per distinct spelling.
+    /// generics) rendered structurally per call.
     /// Anything else bails listing every known type, schema, and alias.
     /// Single choke for every `LET`/`FUNC` declaration. Signature is
     /// stable: alias cycles and shared depth accounting thread
@@ -232,6 +642,9 @@ impl TypeSnapshot {
     /// `effective_alias_targets` (unit-top plus walk frames). Single
     /// owner for the bare/qualified split so the twins cannot drift.
     /// Pure query over a closure snapshot for LSP hover and completion.
+    /// Bare file harvests stay unrestricted here (build phase, LSP,
+    /// import-time validation); order-sensitive paths run through
+    /// [`TypeSnapshot::resolve_tag_with_targets_visible`] instead.
     pub fn resolve_tag_with_targets(
         &self,
         unit: &str,
@@ -239,468 +652,548 @@ impl TypeSnapshot {
         exports: &HashMap<String, Vec<String>>,
         name: &str,
     ) -> DiagnosticResult<TypeTag> {
-        let canonical = canonicalize_spelling(name);
-        let scope = TargetScope {
+        self.resolve_tag_with_targets_visible(
             unit,
             alias_targets,
             exports,
+            name,
+            ResolveVisibility::default(),
+        )
+    }
+
+    /// Order-sensitive resolution: the visibility bundle names the
+    /// bare file-harvest set visible at this execution/walk position
+    /// plus the live scoped bindings and (on post-compile paths)
+    /// the live unit-local alias tags. The visibility rule itself
+    /// lives in `resolve_bare_frozen`, so both layers share one
+    /// owner; this entry point only threads the position.
+    pub fn resolve_tag_with_targets_visible(
+        &self,
+        unit: &str,
+        alias_targets: &AliasTargets,
+        exports: &HashMap<String, Vec<String>>,
+        name: &str,
+        visibility: ResolveVisibility<'_>,
+    ) -> DiagnosticResult<TypeTag> {
+        let canonical = canonicalize_spelling(name);
+        let ResolveVisibility {
+            harvest_visible,
+            harvest_entries,
+            local_aliases,
+            defining_aliases,
+        } = visibility;
+        let mut scope = TargetScope {
+            snapshot: self,
+            unit,
+            alias_targets,
+            exports,
+            harvest_visible,
+            harvest_entries,
+            local_aliases,
+            defining_aliases,
         };
         if canonical.contains('<') || canonical.contains('|') {
-            return self.resolve_spelling_with_targets(&scope, &canonical, &mut Vec::new(), 0);
+            let spelled = parse_spelling(&canonical)?;
+            return resolve_spelled_shared(&mut scope, unit, &spelled, 0);
         }
-        self.resolve_named_with_targets(&scope, &canonical, &mut Vec::new(), 0)
+        resolve_leaf_shared(&mut scope, unit, &canonical, 0)
     }
 
-    /// Host-owned tag for `HM::T`: builtins always, plus the named
-    /// custom or schema when its entry module matches `host` or is
-    /// empty. Empty module means global registration (`register_type`,
-    /// startup descriptors): globally visible, so any host alias may
-    /// serve it. A non-empty foreign module never leaks across hosts.
-    /// Ownership lives on the descriptor entry, never a side map.
-    /// Single owner for host-module attribution: qualified reads and
-    /// harvest roots both run here.
+    /// Partitioned module-owned tag for `HOST` + bare `NAME`:
+    /// reads `host_modules[HOST]` only. Builtins answer here too so
+    /// harvest roots share one owner. Single owner for
+    /// module-partition reads.
+    pub(super) fn host_module_tag(&self, host: &str, name: &str) -> Option<TypeTag> {
+        let owned = self.host_modules.get(host)?;
+        owned.types.get(name).map(|entry| entry.tag.clone())
+    }
+
+    /// Host-owned tag for `HM::T`: one owner, no global fallback.
+    /// Builtins plus the partitioned `host_modules[HM]` entry only.
+    /// Single owner for host-module attribution.
     pub(super) fn host_owned_tag_free(&self, host: &str, name: &str) -> Option<TypeTag> {
-        if let Some(tag) = TypeTag::builtin(name) {
-            return Some(tag);
-        }
-        if let Some(entry) = self.types.get(name) {
-            if entry.module == host || entry.module.is_empty() {
-                return Some(TypeTag::Custom(entry.descriptor));
-            }
-            return None;
-        }
-        if let Some(entry) = self.record_schemas.get(name) {
-            if entry.module == host || entry.module.is_empty() {
-                return Some(TypeTag::Record(entry.fields.clone()));
-            }
-            return None;
-        }
-        None
+        self.host_module_tag(host, name)
     }
 
-    /// Bare global lookup: builtins, host customs, record schemas.
-    /// Single owner for this prefix so scoped and legacy paths plus
-    /// the clean resolver never restate it. Returns the raw tag;
-    /// callers run `check_tag_known` for records.
-    fn bare_builtin_host_schema(&self, name: &str) -> Option<TypeTag> {
-        if let Some(tag) = TypeTag::builtin(name) {
-            return Some(tag);
+    /// Imported host modules for one unit: every `host` branch in its
+    /// live `AliasTargets` (self-imports `TEST -> host TEST` from
+    /// `IMPORT [TEST]` plus `IMPORT [TYPE X FROM "TEST"]` harvest
+    /// aliases). Sorted, deduped. Single owner so frozen and clean
+    /// resolvers collect the same set.
+    pub(super) fn imported_host_modules(alias_targets: &AliasTargets) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (alias, targets) in alias_targets {
+            for target in targets {
+                if let Some(host) = &target.host
+                    && alias == host
+                    && target.file.is_none()
+                    && target.allowed.is_none()
+                    && !out.iter().any(|m| m == host)
+                {
+                    out.push(host.clone());
+                }
+            }
         }
-        if let Some(entry) = self.types.get(name) {
-            return Some(TypeTag::Custom(entry.descriptor));
+        out.sort();
+        out
+    }
+
+    /// Bare `NAME` across one unit's imported host modules: 0 matches
+    /// unknown, 1 returns, same-shape collapses, distinct shapes are
+    /// ambiguous naming every `MOD::NAME` holder. Never first-winner:
+    /// registration order must not pick the answer. Globals (builtins
+    /// plus `entry.module.is_empty()`) answer underneath imports.
+    pub(super) fn bare_across_imports(
+        &self,
+        alias_targets: &AliasTargets,
+        name: &str,
+    ) -> Option<DiagnosticResult<TypeTag>> {
+        // Builtins are global, never per-module: skip host tables so STD's
+        // startup Custom descriptors never shadow the builtin tags.
+        if TypeTag::builtin(name).is_some() {
+            return None;
         }
-        if let Some(entry) = self.record_schemas.get(name) {
-            return Some(TypeTag::Record(entry.fields.clone()));
+        let modules = Self::imported_host_modules(alias_targets);
+        if modules.is_empty() {
+            return None;
         }
-        None
+        let mut matches: Vec<(String, TypeTag)> = Vec::new();
+        for module in &modules {
+            if let Some(tag) = self.host_module_tag(module, name) {
+                matches.push((module.clone(), tag));
+            }
+        }
+        if matches.is_empty() {
+            return None;
+        }
+        if matches.iter().all(|(_, t)| tags_equal(t, &matches[0].1)) {
+            return Some(Ok(matches.into_iter().next().expect("nonempty checked").1));
+        }
+        let mut holders: Vec<String> = matches.iter().map(|(m, _)| qualify(m, name)).collect();
+        holders.sort();
+        let existing = holders.first().cloned().unwrap_or_default();
+        let target = holders[1..].join(", ");
+        Some(Err(typing_diag::typing_harvest_collision(
+            name, &existing, &target,
+        )))
+    }
+
+    /// Bare builtin lookup: builtins only. No global fallback:
+    /// every non-builtin needs an import. Single owner so the scoped
+    /// frozen path and the clean resolver never restate it.
+    pub(super) fn bare_builtin_host_schema(&self, name: &str) -> Option<TypeTag> {
+        TypeTag::builtin(name)
     }
 
     /// Qualified `ALIAS::BASE` through the active `AliasTargets`:
-    /// every target exporting `BASE` contributes its tag plus guard;
-    /// 0 matches unknown, 1 returns, same-shape collapses, distinct
-    /// shapes are ambiguous regardless of guards: types never degrade
-    /// to `Any`, so platform-conditional branches must agree on shape.
+    /// file targets bind first, so an unimported host module can never
+    /// hijack an explicit file alias. Host branches resolve only when
+    /// `ALIAS` names an imported host module; unimported hosts stay
+    /// invisible under both bare and qualified spellings. 0 matches
+    /// unknown, 1 returns, same-shape collapses, distinct shapes are
+    /// ambiguous regardless of guards: types never degrade to `Any`.
     fn resolve_qualified_frozen(
         &self,
         scope: &TargetScope<'_>,
         alias: &str,
         base: &str,
     ) -> DiagnosticResult<TypeTag> {
-        let Some(entries) = scope.alias_targets.get(alias) else {
-            return Err(typing_diag::typing_unknown(
-                &format!(
-                    "{}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}",
-                    scope.unit
-                ),
-                &self.type_names(),
-                &self.schema_names(),
-                &self.alias_names(),
-            ));
+        let unknown = || {
+            scope.unknown_diag(&format!(
+                "{}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}",
+                scope.unit
+            ))
         };
-        let mut matches: Vec<(TypeTag, Option<oxdock_parser::GuardExpr>)> = Vec::new();
-        for target in entries {
-            if let Some(fkey) = &target.file {
-                let is_exported = scope
-                    .exports
-                    .get(fkey)
-                    .is_some_and(|v| v.iter().any(|e| e == base));
-                if !is_exported {
-                    continue;
+        // Leaf fetch only: split, bare-payload, builtin, and
+        // multi-separator checks live in `resolve_leaf_shared`.
+        // Qualified builtins never reach here; bare builtins stay
+        // global via `bare_builtin_host_schema`.
+        let Some(entries) = scope.alias_targets.get(alias) else {
+            // No alias binding: unimported hosts stay invisible. Fail
+            // closed instead of falling back to a global host map.
+            return Err(unknown());
+        };
+        {
+            // File and host targets bound across conditional branches
+            // all feed the match set: file-before-host precedence
+            // applies at single-site target binding, never by silently
+            // discarding a branch here. Distinct shapes fail closed as
+            // ambiguous.
+            let mut matches: Vec<(TypeTag, Option<oxdock_parser::GuardExpr>)> = Vec::new();
+            for target in entries {
+                if let Some(fkey) = &target.file {
+                    let is_exported = scope
+                        .exports
+                        .get(fkey)
+                        .is_some_and(|v| v.iter().any(|e| e == base));
+                    if !is_exported {
+                        continue;
+                    }
+                    // Retained bound vectors first when the caller
+                    // proves retention authoritative: the defining
+                    // file's live unit-top tag, so a poisoned table
+                    // cannot change the answer. Projects from the
+                    // single `unit_top_alias_entry` owner, so dead and
+                    // block-nested rows never match. `continue` keeps
+                    // multi-target scanning: a non-live row in one
+                    // target simply contributes no match while later
+                    // targets still bind; an empty match set fails
+                    // closed below. No retained vectors for this file
+                    // (bind, static walk, hand-built tables) keeps the
+                    // legacy table read.
+                    if let Some(defining) = scope.defining_aliases
+                        && let Some(bound) = defining.get(fkey)
+                    {
+                        if let Some(alias) =
+                            super::type_binder::unit_top_alias_entry(bound.as_slice(), base)
+                        {
+                            matches.push((alias.tag.clone(), target.guard.clone()));
+                        }
+                        continue;
+                    }
+                    if let Some(tag) = self
+                        .type_registry
+                        .units
+                        .get(fkey)
+                        .and_then(|m| m.get(base))
+                        .cloned()
+                    {
+                        matches.push((tag, target.guard.clone()));
+                        continue;
+                    }
+                    // Exported but absent from the unit table: a broken
+                    // export with no local definition. Fail closed.
+                    return Err(unknown());
+                } else if let Some(host) = &target.host {
+                    if let Some(allow) = &target.allowed
+                        && !allow.iter().any(|a| a == base)
+                    {
+                        continue;
+                    }
+                    if let Some(tag) = self.host_owned_tag_free(host, base) {
+                        matches.push((tag, target.guard.clone()));
+                    }
                 }
-                if let Some(tag) = self
-                    .type_registry
-                    .units
-                    .get(fkey)
-                    .and_then(|m| m.get(base))
-                    .cloned()
-                {
-                    matches.push((tag, target.guard.clone()));
-                    continue;
-                }
-                // Exported but absent from the unit table: a broken
-                // export with no local definition. The parser gates
-                // `EXPORT TYPE` on a local `TYPE`, so no re-export path
-                // exists here; fail closed instead of consulting another
-                // unit's harvests.
-                return Err(typing_diag::typing_unknown(
-                    &format!(
-                        "{}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}",
-                        scope.unit
-                    ),
-                    &self.type_names(),
-                    &self.schema_names(),
-                    &self.alias_names(),
-                ));
-            } else if let Some(host) = &target.host
-                && let Some(tag) = self.host_owned_tag_free(host, base)
-            {
-                matches.push((tag, target.guard.clone()));
             }
+            collapse_qualified_matches(matches, alias, base, unknown)
         }
-        if matches.is_empty() {
-            return Err(typing_diag::typing_unknown(
-                &format!(
-                    "{}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}",
-                    scope.unit
-                ),
-                &self.type_names(),
-                &self.schema_names(),
-                &self.alias_names(),
-            ));
-        }
-        let first = render_structural(&matches[0].0);
-        if matches.iter().all(|(t, _)| render_structural(t) == first) {
-            return Ok(matches.into_iter().next().expect("nonempty checked").0);
-        }
-        // Distinct shapes never degrade to `Any`: no escape hatch for
-        // types. Guards decide which branch runs, never what the name
-        // means, so disjoint distinct shapes fail exactly like
-        // overlapping ones.
-        Err(typing_diag::typing_ambiguous(alias, base))
     }
 
-    /// Resolve one bare name through the frozen registry: unit table,
-    /// that unit's harvested imports, builtins and global host types.
-    /// When no table covers the unit (direct API without a closure),
-    /// falls back to the legacy global alias directory.
+    /// Resolve one bare name through the frozen registry: retained
+    /// live unit-top aliases (when the caller proves retention
+    /// authoritative), live harvest entries, imported host modules
+    /// (never first-winner: distinct shapes across imports are
+    /// ambiguous), then builtins. One rule for every unit, table or
+    /// not: host shapes need an import and file aliases live per
+    /// unit, so a unit without a table fails closed exactly like one
+    /// with it. Direct-API callers build tables like every other
+    /// path. Harvested names additionally gate on `harvest_visible`:
+    /// when the scope restricts visibility, a harvest not yet
+    /// imported at this position falls through to unknown instead of
+    /// resolving from live bindings. Single owner for the gate, so
+    /// static walk order and runtime execution order cannot disagree.
     fn resolve_bare_frozen(
         &self,
         scope: &TargetScope<'_>,
         name: &str,
-        resolving: &mut Vec<String>,
         depth: usize,
     ) -> DiagnosticResult<TypeTag> {
         if depth > MAX_GENERIC_DEPTH {
             return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
         }
         check_bare_payload(name)?;
-        if let Some(tag) = self
+        // Retained live unit-top aliases first when authoritative:
+        // post-compile execution serves bound tags without
+        // re-resolving spellings. The borrowed view scans for the
+        // one name and clones only on a hit. Misses fall through to
+        // harvests, hosts, and builtins exactly like a table miss,
+        // never back to the projected table, so retention and
+        // registry cannot disagree silently. `None` (bind, static
+        // walk, hand-built test tables, unseeded units) keeps the
+        // legacy projected-table read.
+        if let Some(locals) = scope.local_aliases {
+            if let Some(tag) = locals
+                .bound
+                .iter()
+                .find(|alias| {
+                    alias.name == name && alias.scope.is_some_and(|s| locals.live.contains(s))
+                })
+                .map(|alias| alias.tag.clone())
+            {
+                if depth.saturating_add(tag_nesting_depth(&tag)) > MAX_GENERIC_DEPTH {
+                    return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
+                }
+                return Ok(tag);
+            }
+        } else if let Some(tag) = self
             .type_registry
             .units
             .get(scope.unit)
             .and_then(|m| m.get(name))
             .cloned()
         {
-            return Ok(tag);
-        }
-        if let Some(tag) = self
-            .type_registry
-            .harvested
-            .get(scope.unit)
-            .and_then(|m| m.get(name))
-            .cloned()
-        {
-            return Ok(tag);
-        }
-        if self.type_registry.units.contains_key(scope.unit) {
-            if let Some(tag) = self.bare_builtin_host_schema(name) {
-                if matches!(tag, TypeTag::Record(_)) {
-                    self.check_tag_known(DECLARATION_SITE, &tag, false)?;
-                }
-                return Ok(tag);
+            if depth.saturating_add(tag_nesting_depth(&tag)) > MAX_GENERIC_DEPTH {
+                return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
             }
-            // Tables built: file-private aliases stay per unit, never
-            // global. Qualified handled by caller; bare misses here.
-            return Err(typing_diag::typing_unknown(
-                name,
-                &self.type_names(),
-                &self.schema_names(),
-                &self.alias_names(),
-            ));
+            return Ok(tag);
         }
-        // No table: legacy single-file path with global aliases.
+        // Live scoped bindings: unit-top plus live scope frames.
+        // Gated by `harvest_visible` so a use before its `IMPORT`
+        // falls through to unknown instead of resolving. Served here
+        // at the leaf level so `LIST<T>`, `MAP<k: T>`, unions, and
+        // `FUNC` params resolve on direct execution paths exactly
+        // like bare uses do. Entries without a shape (builtins,
+        // lazy unknowns) fall through to the branches below. Local
+        // `TYPE` aliases above still win: the unit table answered
+        // first.
+        if let Some(entries) = scope.harvest_entries
+            && let Some(entry) = entries.get(name)
+            && scope.harvest_visible.is_none_or(|v| v.contains(name))
+            && let Some(tag) = entry.shape.clone()
+        {
+            if depth.saturating_add(tag_nesting_depth(&tag)) > MAX_GENERIC_DEPTH {
+                return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
+            }
+            return Ok(tag);
+        }
+        if let Some(outcome) = self.bare_across_imports(scope.alias_targets, name) {
+            let tag = outcome?;
+            if depth.saturating_add(tag_nesting_depth(&tag)) > MAX_GENERIC_DEPTH {
+                return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
+            }
+            if matches!(tag, TypeTag::Record(_)) {
+                self.check_tag_known(DECLARATION_SITE, &tag, false)?;
+            }
+            return Ok(tag);
+        }
+        // Builtins stay global; everything else needed a table, a
+        // harvest, or an import above. Bare misses fail closed here
+        // for table-less units exactly as for table-covered ones.
+        // Qualified spellings are handled by the caller, never here.
         if let Some(tag) = self.bare_builtin_host_schema(name) {
             if matches!(tag, TypeTag::Record(_)) {
                 self.check_tag_known(DECLARATION_SITE, &tag, false)?;
             }
             return Ok(tag);
         }
-        if let Some(target) = self.type_aliases.get(name).cloned() {
-            if resolving.iter().any(|s| s.as_str() == name) {
-                resolving.push(name.to_string());
-                return Err(typing_diag::alias_cycle(resolving));
-            }
-            resolving.push(name.to_string());
-            let out = self.resolve_spelling_with_targets(scope, &target, resolving, depth + 1);
-            resolving.pop();
-            return out;
-        }
-        Err(typing_diag::typing_unknown(
-            name,
-            &self.type_names(),
-            &self.schema_names(),
-            &self.alias_names(),
-        ))
+        Err(scope.unknown_diag(name))
     }
 
-    /// Resolve one bare or qualified leaf through the frozen tables.
-    /// Alias targets loop back through the spelling path, so
-    /// `LIST<PERSON>` combines; each alias hop costs 1 of the shared
-    /// depth budget and repeats bail naming the cycle.
-    fn resolve_named_with_targets(
-        &self,
-        scope: &TargetScope<'_>,
-        name: &str,
-        resolving: &mut Vec<String>,
-        depth: usize,
-    ) -> DiagnosticResult<TypeTag> {
-        if depth > MAX_GENERIC_DEPTH {
-            return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
-        }
-        if let Some((alias, base)) = name.split_once(MODULE_SEPARATOR) {
-            // Bare LIST/MAP/HANDLE never qualified: reject like bare.
-            check_bare_payload(base)?;
-            return self.resolve_qualified_frozen(scope, alias, base);
-        }
-        self.resolve_bare_frozen(scope, name, resolving, depth)
-    }
-
-    /// Resolve one canonical spelling that may carry `<...>` args.
-    /// Frozen units never touch the process-global intern table:
-    /// that table keys on spelling plus run digest only, so one
-    /// unit's `LIST<INNER>` would poison another unit (or another
-    /// function-local `IMPORT` frame) sharing the spelling. Scoped
-    /// resolution builds fresh tags per call instead; the legacy
-    /// single-file path (empty registry) keeps interning.
-    fn resolve_spelling_with_targets(
-        &self,
-        scope: &TargetScope<'_>,
-        canonical: &str,
-        resolving: &mut Vec<String>,
-        depth: usize,
-    ) -> DiagnosticResult<TypeTag> {
-        if !self.type_registry.units.is_empty() {
-            let spelled = parse_spelling(canonical)?;
-            return self.build_rendered_with_targets(scope, &spelled, resolving, depth);
-        }
-        let key = format!("{}\x1f{:016x}", canonical, self.type_env_digest);
-        if let Some(hit) = lookup_rendered(&key) {
-            return Ok(hit);
-        }
-        let spelled = parse_spelling(canonical)?;
-        let tag = self.build_rendered_with_targets(scope, &spelled, resolving, depth)?;
-        Ok(intern_rendered(key, tag))
-    }
-
-    /// Record one alias binding, folding it into the digest. An
-    /// overwrite backs the old target out before mixing the new one
-    /// in, so the digest always mirrors current content; identical
-    /// re-registration folds nothing, so re-importing the same file
-    /// shares cache entries instead of forking them.
-    pub(super) fn register_alias(&mut self, name: String, target: String) {
-        if let Some(old) = self.type_aliases.insert(name.clone(), target.clone()) {
-            if old == target {
-                return;
-            }
-            self.type_env_digest ^= hash_env_entry(b'a', &name, &old);
-        }
-        self.type_env_digest ^= hash_env_entry(b'a', &name, &target);
-    }
-
-    /// Drop one alias binding, backing its hash out of the digest.
-    /// Absent names change nothing and fold nothing.
-    pub(super) fn remove_alias(&mut self, name: &str) {
-        if let Some(old) = self.type_aliases.remove(name) {
-            self.type_env_digest ^= hash_env_entry(b'a', name, &old);
-        }
-    }
-
-    /// Replace the whole alias directory (save/restore paths). Backs
-    /// the entire current directory out and mixes the entire next
-    /// one in: swaps are bounded and infrequent next to lookups, and
-    /// the digest stays an exact mirror of content either way.
-    pub(super) fn restore_aliases(&mut self, next: HashMap<String, String>) {
-        for (name, target) in &self.type_aliases {
-            self.type_env_digest ^= hash_env_entry(b'a', name, target);
-        }
-        for (name, target) in &next {
-            self.type_env_digest ^= hash_env_entry(b'a', name, target);
-        }
-        self.type_aliases = next;
-    }
-
-    /// Target-explicit rendering shared by runtime and static check.
-    fn build_rendered_with_targets(
-        &self,
-        scope: &TargetScope<'_>,
-        spelled: &Spelled,
-        resolving: &mut Vec<String>,
-        depth: usize,
-    ) -> DiagnosticResult<TypeTag> {
-        if depth > MAX_GENERIC_DEPTH {
-            return Err(typing_diag::typing_max_depth_spelled(
-                MAX_GENERIC_DEPTH,
-                spelled,
-            ));
-        }
-        match spelled {
-            Spelled::Named(name) => self.resolve_named_with_targets(scope, name, resolving, depth),
-            Spelled::Generic { name, args } => {
-                self.build_generic_with_targets(scope, name, args, resolving, depth)
-            }
-            Spelled::Union(members) => {
-                let mut resolved = Vec::with_capacity(members.len());
-                for member in members {
-                    resolved
-                        .push(self.build_rendered_with_targets(scope, member, resolving, depth)?);
-                }
-                Ok(finish_union(resolved)?)
-            }
-        }
-    }
-
-    /// Target-explicit generic builder shared by runtime and static.
-    #[allow(clippy::disallowed_methods)]
-    fn build_generic_with_targets(
-        &self,
-        scope: &TargetScope<'_>,
-        name: &str,
-        args: &[SpelledField],
-        resolving: &mut Vec<String>,
-        depth: usize,
-    ) -> DiagnosticResult<TypeTag> {
-        // Qualified `ALIAS::BASE` heads never build builtins and never
-        // strip `ALIAS` blindly. Multi-separator names fail unknown;
-        // `LIST`/`MAP`/`HANDLE` heads resolve to name the real problem
-        // then fail `no_args`: file-owned `BASE` is a custom type taking
-        // no args, and host aliases never own builtin constructors, so
-        // the bare `LIST<...>` spelling is the only builder. Single
-        // owner with `CleanResolver::resolve_spelled` below.
-        if let Some((_alias, base)) = name.split_once(MODULE_SEPARATOR) {
-            if base.contains(MODULE_SEPARATOR) {
-                return Err(typing_diag::typing_unknown(
-                    name,
-                    &self.type_names(),
-                    &self.schema_names(),
-                    &self.alias_names(),
-                ));
-            }
-            self.resolve_named_with_targets(scope, name, resolving, depth)?;
-            return Err(typing_diag::typing_no_args(name));
-        }
-        if name != LIST_TYPE_NAME && name != MAP_TYPE_NAME && name != HANDLE_TYPE_NAME {
-            self.resolve_named_with_targets(scope, name, resolving, depth)?;
-            return Err(typing_diag::typing_no_args(name));
-        }
-        if name == HANDLE_TYPE_NAME {
-            let [
-                SpelledField {
-                    name: None,
-                    ty: payload,
-                    ..
-                },
-            ] = args
-            else {
-                return Err(typing_diag::typing_handle_arity());
-            };
-            let payload = self.build_rendered_with_targets(scope, payload, resolving, depth + 1)?;
-            return Ok(TypeTag::HandleOf(std::sync::Arc::new(payload)));
-        }
-        if name == LIST_TYPE_NAME {
-            let [
-                SpelledField {
-                    name: None,
-                    ty: element,
-                    ..
-                },
-            ] = args
-            else {
-                return Err(typing_diag::typing_list_arity());
-            };
-            let element = self.build_rendered_with_targets(scope, element, resolving, depth + 1)?;
-            return Ok(TypeTag::ListOf(std::sync::Arc::new(element)));
-        }
-        if name == MAP_TYPE_NAME
-            && let [
-                SpelledField {
-                    name: None,
-                    ty: inner,
-                    ..
-                },
-            ] = args
-        {
-            // Homogeneous map: a single bare value type (`MAP<INT>`,
-            // `MAP<STRING>`, `MAP<ANY>`) is the unknown-key map with
-            // that value type. Named `name: TYPE` fields still build
-            // records below; plain `MAP` never resolves.
-            let value_tag = self.build_rendered_with_targets(scope, inner, resolving, depth + 1)?;
-            return Ok(TypeTag::MapOf(std::sync::Arc::new(value_tag)));
-        }
-        let mut fields = Vec::with_capacity(args.len());
-        for arg in args {
-            let Some(field_name) = arg.name.as_ref() else {
-                return Err(typing_diag::typing_map_bare(name));
-            };
-            let ty = self.build_rendered_with_targets(scope, &arg.ty, resolving, depth + 1)?;
-            let default = match &arg.default {
-                None => None,
-                Some(lit) => {
-                    let value = lit.to_value();
-                    check_value(&ty, &value).map_err(|_| {
-                        typing_diag::typing_default_mismatch(
-                            field_name,
-                            &oxdock_parser::render_structural(&ty),
-                        )
-                    })?;
-                    Some(value)
-                }
-            };
-            fields.push(Field {
-                name: field_name.clone(),
-                ty,
-                docs: "",
-                optional: arg.optional,
-                default,
-                alias: arg.alias.clone(),
-            });
-        }
-        // Alias uniqueness: one spelling maps to one field. Canonical
-        // names and aliases share one namespace, so a clash fails here
-        // naming both sides instead of shadowing at parse time.
-        // Owner: typing. Single constructors, stable keys, no ad hoc
-        // strings at call sites.
-        {
-            use std::collections::HashMap;
-            let mut seen: HashMap<&str, &str> = HashMap::new();
-            for field in &fields {
-                if let Some(prev) = seen.insert(field.name.as_str(), field.name.as_str()) {
-                    let _ = prev;
-                    return Err(typing_diag::map_duplicate_field(&field.name));
-                }
-                if let Some(alias) = field.alias.as_ref() {
-                    if alias == &field.name {
-                        return Err(typing_diag::alias_self(&field.name, alias));
-                    }
-                    if let Some(owner) = seen.insert(alias.as_str(), field.name.as_str()) {
-                        return Err(typing_diag::alias_clash(alias, &field.name, owner));
-                    }
-                }
-            }
-        }
-        Ok(TypeTag::Record(std::sync::Arc::from(fields)))
+    /// Replace a unit's local alias definitions. Locals only:
+    /// harvested bare imports project from retained edges plus
+    /// executed sites, never here, so a blind replace cannot erase
+    /// harvests.
+    pub(super) fn set_raw_aliases_for_unit(&mut self, unit: &str, next: HashMap<String, String>) {
+        self.raw_aliases.insert(unit.to_string(), next);
     }
 }
 
+/// Single `Spelled` walker behind a leaf-lookup trait: one owner
+/// for the bare/qualified split, qualified builtin rejection,
+/// multi-separator rejection, generic heads (`LIST`/`MAP`/`HANDLE`
+/// build, anything else names then fails `no_args`), unions, and
+/// depth gating. `TypeAliasResolver` in `super::type_binder`
+/// (build-time, raw spellings plus on-demand harvests) and
+/// `TargetScope` (run-time, prebuilt tags) differ only in leaf
+/// fetches, never in shape logic.
+pub(super) trait SpelledLookup {
+    /// Bare `NAME` leaf (no `::`, no `<...>`): table, harvest, host,
+    /// or builtin. Alias targets may recurse into the shared walker.
+    fn resolve_bare_leaf(
+        &mut self,
+        unit: &str,
+        name: &str,
+        depth: usize,
+    ) -> DiagnosticResult<TypeTag>;
+    /// Qualified `ALIAS::BASE` leaf: `BASE` is already checked (bare
+    /// payload rejected, builtins rejected, single separator). File
+    /// targets bind first, host branches only without files.
+    fn resolve_qualified_leaf(
+        &mut self,
+        importer_unit: &str,
+        alias: &str,
+        base: &str,
+        depth: usize,
+    ) -> DiagnosticResult<TypeTag>;
+    /// Unknown-spelling error with per-unit listings. Always `Err`.
+    fn unknown(&self, unit: &str, spelling: &str) -> DiagnosticResult<TypeTag>;
+}
+
+/// One leaf split for every resolver: `ALIAS::BASE` checks bare
+/// payload, rejects builtins, rejects multi-separator, then
+/// delegates; bare delegates directly. Depth gate lives here so
+/// both walkers share one budget check.
+fn resolve_leaf_shared<L: SpelledLookup>(
+    lookup: &mut L,
+    unit: &str,
+    name: &str,
+    depth: usize,
+) -> DiagnosticResult<TypeTag> {
+    if depth > MAX_GENERIC_DEPTH {
+        return Err(typing_diag::typing_max_depth(MAX_GENERIC_DEPTH, name));
+    }
+    if let Some((alias, base)) = name.split_once(MODULE_SEPARATOR) {
+        // Builtins never qualify: `S::PIPE` and `TEST::LIST` fail as
+        // unknown before payload or generic-head checks, so the error
+        // names the qualified spelling instead of claiming a bare
+        // payload is missing.
+        if TypeTag::builtin(base).is_some() {
+            return lookup.unknown(unit, name);
+        }
+        check_bare_payload(base)?;
+        if base.contains(MODULE_SEPARATOR) {
+            return lookup.unknown(unit, name);
+        }
+        return lookup.resolve_qualified_leaf(unit, alias, base, depth);
+    }
+    lookup.resolve_bare_leaf(unit, name, depth)
+}
+
+/// One spelling walker for every resolver: named leaves via the
+/// trait, generics via the shared builder, unions flattened via
+/// `finish_union`. Depth threads through alias hops and nesting.
+pub(super) fn resolve_spelled_shared<L: SpelledLookup>(
+    lookup: &mut L,
+    unit: &str,
+    spelled: &Spelled,
+    depth: usize,
+) -> DiagnosticResult<TypeTag> {
+    if depth > MAX_GENERIC_DEPTH {
+        return Err(typing_diag::typing_max_depth_spelled(
+            MAX_GENERIC_DEPTH,
+            spelled,
+        ));
+    }
+    match spelled {
+        Spelled::Named(name) => resolve_leaf_shared(lookup, unit, name, depth),
+        Spelled::Generic { name, args } => build_generic_shared(lookup, unit, name, args, depth),
+        Spelled::Union(members) => {
+            let mut out = Vec::with_capacity(members.len());
+            for member in members {
+                out.push(resolve_spelled_shared(lookup, unit, member, depth)?);
+            }
+            finish_union(out)
+        }
+    }
+}
+
+/// One generic builder for every resolver: qualified heads never
+/// build builtins and never strip `ALIAS` blindly; non-container
+/// heads resolve to name the real problem then fail `no_args`;
+/// `LIST`/`HANDLE`/homogeneous-`MAP` build directly, record forms
+/// build field-wise with shared duplicate/alias checks.
+fn build_generic_shared<L: SpelledLookup>(
+    lookup: &mut L,
+    unit: &str,
+    name: &str,
+    args: &[SpelledField],
+    depth: usize,
+) -> DiagnosticResult<TypeTag> {
+    if let Some((_alias, base)) = name.split_once(MODULE_SEPARATOR) {
+        if base.contains(MODULE_SEPARATOR) {
+            return lookup.unknown(unit, name);
+        }
+        // Qualified generic heads (`TEST::LIST<INT>`) never build:
+        // fail as unknown qualified constructors instead of claiming
+        // a bare payload is missing. Single owner with the builtin
+        // rejection in `resolve_leaf_shared`.
+        if base == LIST_TYPE_NAME || base == MAP_TYPE_NAME || base == HANDLE_TYPE_NAME {
+            return lookup.unknown(unit, name);
+        }
+        resolve_leaf_shared(lookup, unit, name, depth)?;
+        return Err(typing_diag::typing_no_args(name));
+    }
+    if name != LIST_TYPE_NAME && name != MAP_TYPE_NAME && name != HANDLE_TYPE_NAME {
+        resolve_leaf_shared(lookup, unit, name, depth)?;
+        return Err(typing_diag::typing_no_args(name));
+    }
+    if name == HANDLE_TYPE_NAME {
+        let [
+            SpelledField {
+                name: None,
+                ty: payload,
+                ..
+            },
+        ] = args
+        else {
+            return Err(typing_diag::typing_handle_arity());
+        };
+        let payload = resolve_spelled_shared(lookup, unit, payload, depth + 1)?;
+        return Ok(TypeTag::HandleOf(std::sync::Arc::new(payload)));
+    }
+    if name == LIST_TYPE_NAME {
+        let [
+            SpelledField {
+                name: None,
+                ty: element,
+                ..
+            },
+        ] = args
+        else {
+            return Err(typing_diag::typing_list_arity());
+        };
+        let element = resolve_spelled_shared(lookup, unit, element, depth + 1)?;
+        return Ok(TypeTag::ListOf(std::sync::Arc::new(element)));
+    }
+    if let [
+        SpelledField {
+            name: None,
+            ty: inner,
+            ..
+        },
+    ] = args
+    {
+        let value_tag = resolve_spelled_shared(lookup, unit, inner, depth + 1)?;
+        return Ok(TypeTag::MapOf(std::sync::Arc::new(value_tag)));
+    }
+    let mut fields = Vec::with_capacity(args.len());
+    for arg in args {
+        let Some(field_name) = arg.name.as_ref() else {
+            return Err(typing_diag::typing_map_bare(name));
+        };
+        let ty = resolve_spelled_shared(lookup, unit, &arg.ty, depth + 1)?;
+        let default = match &arg.default {
+            None => None,
+            Some(lit) => {
+                let value = lit.to_value();
+                check_value(&ty, &value).map_err(|_| {
+                    typing_diag::typing_default_mismatch(field_name, &render_structural(&ty))
+                })?;
+                Some(value)
+            }
+        };
+        fields.push(Field {
+            name: field_name.clone(),
+            ty,
+            docs: "",
+            optional: arg.optional,
+            default,
+            alias: arg.alias.clone(),
+        });
+    }
+    {
+        use std::collections::HashMap;
+        let mut seen: HashMap<&str, &str> = HashMap::new();
+        for field in &fields {
+            if let Some(prev) = seen.insert(field.name.as_str(), field.name.as_str()) {
+                let _ = prev;
+                return Err(typing_diag::map_duplicate_field(&field.name));
+            }
+            if let Some(alias) = field.alias.as_ref() {
+                if alias == &field.name {
+                    return Err(typing_diag::alias_self(&field.name, alias));
+                }
+                if let Some(owner) = seen.insert(alias.as_str(), field.name.as_str()) {
+                    return Err(typing_diag::alias_clash(alias, &field.name, owner));
+                }
+            }
+        }
+    }
+    Ok(TypeTag::Record(std::sync::Arc::from(fields)))
+}
+
+/// `TargetScope` is the frozen leaf adapter: `TypeSnapshot` plus
+/// one unit's live targets and exports behind the shared walker.
 /// Normalize resolved union members into one tag: flatten nested
 /// unions, absorb on `ANY`, deduplicate, collapse lone survivors.
 /// Members keep written order while every comparison stays
@@ -742,537 +1235,219 @@ fn finish_union(members: Vec<TypeTag>) -> DiagnosticResult<TypeTag> {
     Ok(TypeTag::union(unique))
 }
 
+/// One top-level `TYPE` alias spelling: name plus its raw target
+/// spelling and definition site. Single enumeration owner for
+/// every `TypeAlias` step scan: flat top-level only (dead-guarded
+/// included, nested bodies excluded), matching the flat per-unit
+/// table. Both `collect_type_aliases` and the bound projector
+/// consume this, so coverage can never drift between them.
+#[derive(Debug, Clone, Copy)]
+pub struct TypeAliasSpelling<'a> {
+    pub name: &'a str,
+    pub target: &'a str,
+    pub site: super::type_binder::DefSite,
+}
+
+/// Enumerate top-level `TYPE` alias steps in order.
+pub fn type_alias_spellings(steps: &[Step]) -> impl Iterator<Item = TypeAliasSpelling<'_>> {
+    steps.iter().filter_map(|step| match &step.kind {
+        StepKind::TypeAlias { name, target } => Some(TypeAliasSpelling {
+            name: name.as_str(),
+            target: target.as_str(),
+            site: super::type_binder::DefSite::from_step(step),
+        }),
+        _ => None,
+    })
+}
+
+/// One top-level `TYPE` alias value: canonical target spelling plus
+/// definition site. Single value type for the `(unit, name)`
+/// domain, so raw maps and bound vectors share one owner instead of
+/// parallel `target` / site maps that can skew.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpelledTypeAlias {
+    pub target: String,
+    pub site: super::type_binder::DefSite,
+}
+
 /// Collect top-level `TYPE` alias definitions into the run's
-/// alias directory: name to canonical target spelling. Runs
-/// before the static pass so forward references resolve
-/// run-wide. Duplicates and collisions with builtin, host,
+/// alias directory: name to spelled value (canonical target plus
+/// coordinates). Runs before the static pass so forward references
+/// resolve run-wide. Duplicates and collisions with builtin, host,
 /// schema, and top-level `FUNC` names are static errors
 /// naming the offender. Nested `TYPE` steps cannot occur
 /// (the parser rejects them); hand-built ones never resolve.
 /// Takes only the snapshot so LSP builds aliases without an
-/// `ExecState`.
-pub fn collect_type_aliases(
+/// `ExecState`. Single enumeration over `type_alias_spellings`,
+/// so coverage can never drift between targets and coordinates.
+pub fn collect_spelled_type_aliases(
     steps: &[Step],
     type_env: &TypeSnapshot,
-) -> DiagnosticResult<HashMap<String, String>> {
+) -> DiagnosticResult<HashMap<String, SpelledTypeAlias>> {
     let mut func_names = HashSet::new();
     for step in steps {
         if let StepKind::FuncDef { name, .. } = &step.kind {
             func_names.insert(name.clone());
         }
     }
+    check_spelled_aliases(type_alias_spellings(steps), &func_names, type_env)
+}
+
+/// One unit's harvest-gate inputs over pre-folded blocks: the
+/// validated spelled alias table plus every guard-blind top-level
+/// `FUNC` name. One walk serves both projections, so the alias
+/// table and the func gate can never disagree on coverage.
+#[derive(Debug, Clone)]
+pub struct LoweredUnitDefined {
+    pub aliases: HashMap<String, SpelledTypeAlias>,
+    pub funcs: HashSet<String>,
+}
+
+/// Lowered twin of `collect_spelled_type_aliases`: same table from
+/// pre-folded blocks, plus the func-name projection the static
+/// harvest gates consume instead of re-walking raw steps.
+/// `Block` bodies recurse guard-blind (raw steps hold them as flat
+/// scope-marked siblings, so the flat scan sees them); structured
+/// interiors stay excluded (the flat scan never descends into
+/// `step.kind`). Dead leaves count exactly like the raw walk, so
+/// dead-guarded duplicates still fail closed and dead-guarded defs
+/// still satisfy harvest gates.
+pub fn collect_unit_defined_lowered(
+    lowered: &[LoweredStep],
+    type_env: &TypeSnapshot,
+) -> DiagnosticResult<LoweredUnitDefined> {
+    let mut spellings = Vec::new();
+    let mut func_names = HashSet::new();
+    walk_defined_lowered(lowered, &mut spellings, &mut func_names);
+    Ok(LoweredUnitDefined {
+        aliases: check_spelled_aliases(spellings, &func_names, type_env)?,
+        funcs: func_names,
+    })
+}
+
+/// Shared lowered enumeration for the alias table and the func
+/// gate: top-level leaves plus guard-blind `Block` bodies.
+fn walk_defined_lowered<'a>(
+    nodes: &'a [LoweredStep],
+    spellings: &mut Vec<TypeAliasSpelling<'a>>,
+    func_names: &mut HashSet<String>,
+) {
+    for node in nodes {
+        match node {
+            LoweredStep::Leaf(step) => match &step.kind {
+                StepKind::FuncDef { name, .. } => {
+                    func_names.insert(name.clone());
+                }
+                StepKind::TypeAlias { name, target } => {
+                    spellings.push(TypeAliasSpelling {
+                        name: name.as_str(),
+                        target: target.as_str(),
+                        site: super::type_binder::DefSite::from_step(step),
+                    });
+                }
+                _ => {}
+            },
+            LoweredStep::Block { body, .. } => walk_defined_lowered(body, spellings, func_names),
+        }
+    }
+}
+
+/// Shared alias-table validation for the raw and lowered
+/// collectors: duplicates and builtin, host, and `FUNC`
+/// collisions fail closed with the same keys whichever walk
+/// found the spellings.
+fn check_spelled_aliases<'a>(
+    spellings: impl IntoIterator<Item = TypeAliasSpelling<'a>>,
+    func_names: &HashSet<String>,
+    type_env: &TypeSnapshot,
+) -> DiagnosticResult<HashMap<String, SpelledTypeAlias>> {
     let mut aliases = HashMap::new();
-    for step in steps {
-        let StepKind::TypeAlias { name, target } = &step.kind else {
-            continue;
-        };
-        if aliases.contains_key(name) {
-            return Err(typing_diag::alias_already_defined(name));
+    for spelling in spellings {
+        if aliases.contains_key(spelling.name) {
+            return Err(typing_diag::alias_already_defined(spelling.name));
         }
-        if TypeTag::builtin(name).is_some() {
-            return Err(typing_diag::alias_builtin_collision(name));
+        if TypeTag::builtin(spelling.name).is_some() {
+            return Err(typing_diag::alias_builtin_collision(spelling.name));
         }
-        if type_env.types.contains_key(name) {
-            return Err(typing_diag::alias_host_collision(name));
+        // Script aliases collide with STD host types only: module-owned
+        // types need an import and never block a bare alias.
+        if let Some(std_types) = type_env.host_modules.get(crate::STD_MODULE_NAME)
+            && std_types.types.contains_key(spelling.name)
+        {
+            return Err(typing_diag::alias_host_collision(spelling.name));
         }
-        if type_env.record_schemas.contains_key(name) {
-            return Err(typing_diag::alias_schema_collision(name));
+        if func_names.contains(spelling.name) {
+            return Err(typing_diag::alias_func_collision(spelling.name));
         }
-        if func_names.contains(name) {
-            return Err(typing_diag::alias_func_collision(name));
-        }
-        aliases.insert(name.clone(), canonicalize_spelling(target));
+        aliases.insert(
+            spelling.name.to_string(),
+            SpelledTypeAlias {
+                target: canonicalize_spelling(spelling.target),
+                site: spelling.site,
+            },
+        );
     }
     Ok(aliases)
 }
 
+/// Collect top-level `TYPE` alias definitions into the run's
+/// alias directory: name to canonical target spelling. Thin
+/// projection over `collect_spelled_type_aliases` for callers that
+/// need target text only (harvest gating, raw introspection);
+/// validation and enumeration live in the spelled owner.
+pub fn collect_type_aliases(
+    steps: &[Step],
+    type_env: &TypeSnapshot,
+) -> DiagnosticResult<HashMap<String, String>> {
+    Ok(collect_spelled_type_aliases(steps, type_env)?
+        .into_iter()
+        .map(|(name, spelled)| (name, spelled.target))
+        .collect())
+}
+
 /// One bare `IMPORT [TYPE T FROM "file"]` harvest request: the
-/// importing unit, the defining file key and the host module name
-/// (`None` for file harvests, `Some` for host harvests; exactly one
-/// is set). Bare names collide closure-wide across units (mirroring the
-/// runtime bare-global merge) while resolution stays per importing unit.
+/// importing unit plus the harvest origin (defining file key or
+/// owning host module) and the harvested name. Bare names collide
+/// per importing unit at top level (mirroring the runtime per-unit
+/// check) while resolution stays per importing unit.
+/// `top_level` marks harvests at the unit's top level (outside any
+/// `FUNC` body or block): function bodies seed leniently from exactly
+/// these, so one function's local harvest never leaks into a sibling
+/// body, mirroring the per-function import overlays.
+#[derive(Debug, Clone)]
 pub struct HarvestRequest {
     pub importer: String,
-    pub defining: Option<String>,
-    pub host: Option<String>,
+    pub origin: super::state::TypeHarvestOrigin,
     pub name: String,
+    pub top_level: bool,
 }
 
-/// Clean per-unit resolver: resolves a bare name in its defining
-/// unit's namespace (locals plus that unit's own qualified imports
-/// plus harvested globals plus host/builtins), never caller entries.
-/// Stores `TypeTag` directly so defaults and field aliases survive.
-/// Every failure propagates: broken exports fail the closure even
-/// when unused, so no dead code hides a bad shape.
-struct CleanResolver<'a> {
-    state: &'a TypeSnapshot,
-    raw_bare: &'a HashMap<String, HashMap<String, String>>,
-    targets: &'a HashMap<String, super::native::AliasTargets>,
-    exports: &'a HashMap<String, Vec<String>>,
-    harvests: HashMap<(String, String), (Option<String>, Option<String>)>,
-    bare_cache: HashMap<(String, String), TypeTag>,
-    stack: Vec<(String, String)>,
-    harvested: HashMap<(String, String), TypeTag>,
-}
-
-impl<'a> CleanResolver<'a> {
-    fn builtin_or_host(&self, name: &str) -> Option<TypeTag> {
-        // Bare LIST/MAP/HANDLE never resolve here: they need payloads.
-        // Returning them would let `TYPE H = HANDLE` slip through the
-        // per-unit tables and pass the declaration gate later.
-        if check_bare_payload(name).is_err() {
-            return None;
-        }
-        self.state.bare_builtin_host_schema(name)
-    }
-
-    /// Host-owned tag for the resolver: the shared
-    /// [`TypeSnapshot::host_owned_tag_free`] rule, minus bare
-    /// `LIST`/`MAP`/`HANDLE`, which need payloads and fail with their
-    /// declaration errors instead of resolving here.
-    fn host_owned_tag(&self, host: &str, name: &str) -> Option<TypeTag> {
-        // Bare LIST/MAP/HANDLE need payloads: fail with the
-        // declaration error downstream instead of resolving here.
-        if check_bare_payload(name).is_err() {
-            return None;
-        }
-        self.state.host_owned_tag_free(host, name)
-    }
-
-    /// Resolve one bare harvest request in its home namespace:
-    /// file harvests resolve in the defining file (recursing through
-    /// further harvests with cycle detection). Host harvests resolve
-    /// through the shared host-ownership rule, so `HOST_A` can never
-    /// lift a type owned by `HOST_B`, while empty-module (global)
-    /// registrations stay visible everywhere. Single owner for
-    /// harvest roots: the build pre-pass and the on-demand use-site
-    /// path both run here, so eager and lazy harvests cannot drift.
-    /// Anything unresolvable fails closed.
-    fn harvest_tag(
-        &mut self,
-        defining: &Option<String>,
-        host: &Option<String>,
-        name: &str,
-    ) -> DiagnosticResult<TypeTag> {
-        if let Some(fkey) = defining {
-            // Export gate: a bare harvest only serves exported types,
-            // mirroring the runtime import gate. Unexported names fail
-            // closed here instead of leaking file-private aliases.
-            let exported = self
-                .exports
-                .get(fkey)
-                .is_some_and(|v| v.iter().any(|e| e == name));
-            if !exported {
-                return Err(typing_diag::typing_unknown(
-                    name,
-                    &self.state.type_names(),
-                    &self.state.schema_names(),
-                    &self.state.alias_names(),
-                ));
-            }
-            return self.resolve_bare(fkey, name);
-        }
-        if let Some(host_name) = host
-            && let Some(tag) = self.host_owned_tag(host_name, name)
-        {
-            return Ok(tag);
-        }
-        // No defining file and no owning host answers: fail closed.
-        // (Unresolvable bare harvest lines with no referencing
-        // definition never reach here; the runtime import gate reports
-        // those naming the host.)
-        Err(typing_diag::typing_unknown(
-            name,
-            &self.state.type_names(),
-            &self.state.schema_names(),
-            &self.state.alias_names(),
-        ))
-    }
-
-    fn resolve_bare(&mut self, unit: &str, name: &str) -> DiagnosticResult<TypeTag> {
-        let key = (unit.to_string(), name.to_string());
-        if let Some(hit) = self.bare_cache.get(&key) {
-            return Ok(hit.clone());
-        }
-        if self.stack.iter().any(|(u, n)| u == unit && n == name) {
-            let mut chain: Vec<String> = self
-                .stack
-                .iter()
-                .map(|(u, n)| format!("{u}{MODULE_SEPARATOR}{n}"))
-                .collect();
-            chain.push(format!("{unit}{MODULE_SEPARATOR}{name}"));
-            return Err(typing_diag::alias_cycle(&chain));
-        }
-        if let Some(target) = self.raw_bare.get(unit).and_then(|m| m.get(name)).cloned() {
-            self.stack.push((unit.to_string(), name.to_string()));
-            let spelled = parse_spelling(&target)?;
-            let out = self.resolve_spelled(unit, &spelled, 0);
-            self.stack.pop();
-            let tag = out?;
-            self.bare_cache.insert(key, tag.clone());
-            return Ok(tag);
-        }
-        if let Some(tag) = self.harvested.get(&key).cloned() {
-            return Ok(tag);
-        }
-        // Bare harvests resolve on demand in the importing unit's
-        // namespace (single pass: no build-then-lift-then-rebuild).
-        // Cycles thread through `self.stack` like every other alias
-        // hop; genuinely unknown names fail closed below with zero
-        // suppression. Harvests stay per-unit, so one file's bare
-        // import never leaks into a sibling.
-        if let Some((defining, host)) = self.harvests.get(&key).cloned() {
-            self.stack.push((unit.to_string(), name.to_string()));
-            let out = self.harvest_tag(&defining, &host, name);
-            self.stack.pop();
-            let tag = out?;
-            self.harvested.insert(key.clone(), tag.clone());
-            return Ok(tag);
-        }
-        // Bare LIST/MAP/HANDLE need payloads: fail here with the
-        // declaration error so `TYPE H = HANDLE` names the rule
-        // instead of falling through to `unknown type`.
-        check_bare_payload(name)?;
-        if let Some(tag) = self.builtin_or_host(name) {
-            // Bare host/builtins are global; collapsing across units is
-            // intended (they are not file-private). Every composite
-            // tag validates like the frozen path, so unknown nested
-            // customs fail here instead of slipping through.
-            self.state.check_tag_known(DECLARATION_SITE, &tag, false)?;
-            return Ok(tag);
-        }
-        // Missing bare name fails closed here; the closure propagates
-        // it even when unused, so no broken export hides. Cycles use
-        // `alias_cycle` above and propagate the same way.
-        Err(typing_diag::typing_unknown(
-            &format!("{unit}{MODULE_SEPARATOR}{name}"),
-            &self.state.type_names(),
-            &self.state.schema_names(),
-            &self.state.alias_names(),
-        ))
-    }
-
-    fn resolve_spelled(
-        &mut self,
-        unit: &str,
-        spelled: &Spelled,
-        depth: usize,
-    ) -> DiagnosticResult<TypeTag> {
-        if depth > MAX_GENERIC_DEPTH {
-            return Err(typing_diag::typing_max_depth_spelled(
-                MAX_GENERIC_DEPTH,
-                spelled,
-            ));
-        }
-        match spelled {
-            Spelled::Named(name) => {
-                if let Some((alias, base)) = name.split_once(MODULE_SEPARATOR) {
-                    self.resolve_qualified(unit, alias, base)
-                } else {
-                    self.resolve_bare(unit, name)
-                }
-            }
-            Spelled::Generic { name, args } => {
-                if name == LIST_TYPE_NAME {
-                    let [field] = args.as_slice() else {
-                        return Err(typing_diag::typing_list_arity());
-                    };
-                    if field.name.is_some() {
-                        return Err(typing_diag::typing_list_arity());
-                    }
-                    let inner = self.resolve_spelled(unit, &field.ty, depth + 1)?;
-                    return Ok(TypeTag::ListOf(std::sync::Arc::new(inner)));
-                }
-                if name == HANDLE_TYPE_NAME {
-                    let [field] = args.as_slice() else {
-                        return Err(typing_diag::typing_handle_arity());
-                    };
-                    if field.name.is_some() {
-                        return Err(typing_diag::typing_handle_arity());
-                    }
-                    let inner = self.resolve_spelled(unit, &field.ty, depth + 1)?;
-                    return Ok(TypeTag::HandleOf(std::sync::Arc::new(inner)));
-                }
-                if name == MAP_TYPE_NAME {
-                    if let [field] = args.as_slice()
-                        && field.name.is_none()
-                    {
-                        let inner = self.resolve_spelled(unit, &field.ty, depth + 1)?;
-                        return Ok(TypeTag::MapOf(std::sync::Arc::new(inner)));
-                    }
-                    let mut fields = Vec::with_capacity(args.len());
-                    for arg in args {
-                        let Some(fname) = arg.name.as_ref() else {
-                            return Err(typing_diag::typing_map_bare(name));
-                        };
-                        let ty = self.resolve_spelled(unit, &arg.ty, depth + 1)?;
-                        let default = match &arg.default {
-                            None => None,
-                            Some(lit) => {
-                                let v = lit.to_value();
-                                check_value(&ty, &v).map_err(|_| {
-                                    typing_diag::typing_default_mismatch(
-                                        fname,
-                                        &render_structural(&ty),
-                                    )
-                                })?;
-                                Some(v)
-                            }
-                        };
-                        fields.push(Field {
-                            name: fname.clone(),
-                            ty,
-                            docs: "",
-                            optional: arg.optional,
-                            default,
-                            alias: arg.alias.clone(),
-                        });
-                    }
-                    // Alias uniqueness mirrors `build_rendered`.
-                    {
-                        use std::collections::HashSet;
-                        let mut seen = HashSet::new();
-                        for f in &fields {
-                            if !seen.insert(f.name.clone()) {
-                                return Err(typing_diag::alias_func_collision(&f.name));
-                            }
-                            if let Some(a) = &f.alias
-                                && !seen.insert(a.clone())
-                            {
-                                return Err(typing_diag::alias_func_collision(a));
-                            }
-                        }
-                    }
-                    return Ok(TypeTag::Record(std::sync::Arc::from(fields)));
-                }
-                // Any other head resolves to name the real problem.
-                // Qualified heads never strip `ALIAS` blindly and never
-                // build builtins: multi-separator names fail unknown, and
-                // `LIST`/`MAP`/`HANDLE` heads resolve to name the real
-                // problem then fail `no_args`. Host aliases never own
-                // builtin constructors, so bare `LIST<...>` is the only
-                // builder. Single owner with
-                // `ExecState::build_generic_with_targets` above.
-                if let Some((alias, base)) = name.split_once(MODULE_SEPARATOR) {
-                    if base.contains(MODULE_SEPARATOR) {
-                        return Err(typing_diag::typing_unknown(
-                            name,
-                            &self.state.type_names(),
-                            &self.state.schema_names(),
-                            &self.state.alias_names(),
-                        ));
-                    }
-                    let _ = self.resolve_qualified(unit, alias, base)?;
-                    return Err(typing_diag::typing_no_args(name));
-                }
-                let _ = self.resolve_bare(unit, name)?;
-                Err(typing_diag::typing_no_args(name))
-            }
-            Spelled::Union(members) => {
-                let mut out = Vec::with_capacity(members.len());
-                for m in members {
-                    out.push(self.resolve_spelled(unit, m, depth)?);
-                }
-                finish_union(out)
-            }
-        }
-    }
-
-    fn resolve_qualified(
-        &mut self,
-        importer_unit: &str,
-        alias: &str,
-        base: &str,
-    ) -> DiagnosticResult<TypeTag> {
-        let targets = self.targets.get(importer_unit);
-        let Some(entries) = targets.and_then(|m| m.get(alias)) else {
-            return Err(typing_diag::typing_unknown(
-                &format!("{importer_unit}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}"),
-                &self.state.type_names(),
-                &self.state.schema_names(),
-                &self.state.alias_names(),
-            ));
-        };
-        // Collect every target exporting FOO: 0 matches unknown,
-        // 1 match returns, same-shape collapses, distinct shapes are
-        // ambiguous regardless of guards (no `Any` escape hatch for
-        // types). Every failure propagates: no poison, no silent
-        // skips, so broken exports fail the closure even when unused.
-        // Same-shape matches collapse regardless of guards.
-        let mut matches: Vec<(TypeTag, Option<oxdock_parser::GuardExpr>)> = Vec::new();
-        for target in entries {
-            if let Some(fkey) = &target.file {
-                let exported = self.exports.get(fkey);
-                let is_exported = exported.is_some_and(|v| v.iter().any(|e| e == base));
-                if !is_exported {
-                    continue;
-                }
-                let tag = self.resolve_bare(fkey, base)?;
-                matches.push((tag, target.guard.clone()));
-            } else if let Some(host) = &target.host
-                && let Some(tag) = self.host_owned_tag(host, base)
-            {
-                matches.push((tag, target.guard.clone()));
-            }
-        }
-        if matches.is_empty() {
-            return Err(typing_diag::typing_unknown(
-                &format!("{importer_unit}{MODULE_SEPARATOR}{alias}{MODULE_SEPARATOR}{base}"),
-                &self.state.type_names(),
-                &self.state.schema_names(),
-                &self.state.alias_names(),
-            ));
-        }
-        // Same shape everywhere: one tag regardless of guards.
-        let first_render = render_structural(&matches[0].0);
-        if matches
-            .iter()
-            .all(|(tag, _)| render_structural(tag) == first_render)
-        {
-            return Ok(matches.into_iter().next().expect("nonempty checked").0);
-        }
-        // Distinct shapes never degrade to `Any`: no escape hatch for
-        // types. Guards decide which branch runs, never what the name
-        // means, so disjoint distinct shapes fail exactly like
-        // overlapping ones.
-        Err(typing_diag::typing_ambiguous(alias, base))
-    }
-}
-
-/// Frozen per-unit type registry: each unit's bare names resolve to
-/// `TypeTag` directly in the defining file's namespace (never the
-/// importer's), preserving defaults and field aliases without string
-/// round-tripping. Built once per closure in a single pass:
-/// `harvests` lets bare `IMPORT [TYPE T FROM "f"]` names resolve on
-/// demand in their defining file's namespace, so no
-/// build-then-lift-then-rebuild race. Qualified `ALIAS::NAME`
-/// resolves on demand through live `AliasTargets`, never from a
-/// precomputed table. Every failure propagates: broken exports fail
-/// the closure even when unused, so no dead code hides a bad shape.
-fn describe_harvest_source(defining: &Option<String>, host: &Option<String>) -> String {
-    if let Some(defining) = defining {
-        defining.clone()
-    } else if let Some(host) = host {
-        host.clone()
-    } else {
-        String::new()
-    }
+/// `TYPE` alias resolution lives in `super::type_binder`
+/// (`TypeAliasResolver` backing `bind_type_aliases` / `bind_program`):
+/// this module keeps only the spelled collectors and the thin
+/// `build_unit_tables` wrapper so tables and bound vectors never drift.
+/// Input bundle for `build_unit_tables`: spelled alias values plus
+/// the import graph they resolve against. One struct so future
+/// call sites (directives) never grow positional args.
+#[derive(Debug, Clone, Copy)]
+pub struct BuildUnitTablesInput<'a> {
+    pub raw_bare: &'a HashMap<String, HashMap<String, SpelledTypeAlias>>,
+    pub targets: &'a HashMap<String, super::native::AliasTargets>,
+    pub exports: &'a HashMap<String, Vec<String>>,
+    pub harvests: &'a [HarvestRequest],
 }
 
 /// Build per-unit bare tables directly on a snapshot so LSP can
-/// construct type environments without an `ExecState`.
+/// construct type environments without an `ExecState`. Thin wrapper
+/// over the single alias owner in `super::type_binder`
+/// (`bind_type_aliases` backing `bind_program`) so tables and bound
+/// vectors never drift. Returns the bound vectors per unit key for
+/// `ClosureGraph` retention without a second table lookup.
 pub fn build_unit_tables(
     type_env: &mut TypeSnapshot,
-    raw_bare: &HashMap<String, HashMap<String, String>>,
-    targets: &HashMap<String, super::native::AliasTargets>,
-    exports: &HashMap<String, Vec<String>>,
-    harvests: &[HarvestRequest],
-) -> DiagnosticResult<()> {
-    let mut bare_tags: HashMap<String, HashMap<String, TypeTag>> = HashMap::new();
-    // Bare namespace is global at runtime (`type_aliases` merges bare
-    // harvests globally, collision-checked). Static mirrors that: the
-    // same bare name from distinct sources collides closure-wide,
-    // even across units. Resolution stays per-unit below so qualified
-    // reads never leak through unrelated harvests.
-    let mut harvest_sources: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
-    for req in harvests {
-        match harvest_sources.get(&req.name) {
-            None => {
-                harvest_sources.insert(req.name.clone(), (req.defining.clone(), req.host.clone()));
-            }
-            Some((defining, host)) if defining == &req.defining && host == &req.host => {
-                // Same source harvested twice: idempotent.
-            }
-            Some((defining, host)) => {
-                return Err(typing_diag::typing_harvest_collision(
-                    &req.name,
-                    &describe_harvest_source(defining, host),
-                    &describe_harvest_source(&req.defining, &req.host),
-                ));
-            }
-        }
-    }
-    let mut harvest_map: HashMap<(String, String), (Option<String>, Option<String>)> =
-        HashMap::new();
-    for req in harvests {
-        harvest_map.insert(
-            (req.importer.clone(), req.name.clone()),
-            (req.defining.clone(), req.host.clone()),
-        );
-    }
-    let mut resolver = CleanResolver {
-        state: &*type_env,
-        raw_bare,
-        targets,
-        exports,
-        harvests: harvest_map,
-        bare_cache: HashMap::new(),
-        stack: Vec::new(),
-        harvested: type_env
-            .type_registry
-            .harvested
-            .iter()
-            .flat_map(|(unit, map)| {
-                map.iter()
-                    .map(|(name, tag)| ((unit.clone(), name.clone()), tag.clone()))
-            })
-            .collect(),
-    };
-    // Eager file-harvest roots first: every file harvest resolves up
-    // front through the same `harvest_tag` owner the on-demand path
-    // uses, so both `TYPE` definitions referencing harvests and later
-    // use sites (`LET`, params) see them in this single pass. Nested
-    // harvests recurse with cycle detection; anything unresolvable
-    // fails the closure here even when unused. Host harvests skip
-    // this pass: the runtime import gate owns their "no such TYPE"
-    // report, and use sites resolve them per-unit on demand.
-    for req in harvests {
-        if req.defining.is_none() {
-            continue;
-        }
-        let key = (req.importer.clone(), req.name.clone());
-        if resolver.harvested.contains_key(&key) {
-            continue;
-        }
-        let tag = resolver.harvest_tag(&req.defining, &req.host, &req.name)?;
-        resolver.harvested.insert(key, tag);
-    }
-    for (unit, names) in raw_bare {
-        for name in names.keys() {
-            // Every failure propagates: broken exports fail the closure
-            // even when unused. No poison, no silent skips.
-            let tag = resolver.resolve_bare(unit, name)?;
-            bare_tags
-                .entry(unit.clone())
-                .or_default()
-                .insert(name.clone(), tag);
-        }
-    }
-    let harvested = std::mem::take(&mut resolver.harvested);
-    // Ensure every unit has an entry (even empty) so scoped lookup
-    // fails closed instead of falling back to global aliases.
-    for unit in raw_bare.keys() {
-        bare_tags.entry(unit.clone()).or_default();
-    }
-    for importer in targets.keys() {
-        bare_tags.entry(importer.clone()).or_default();
-    }
-    // Entry unit always present for the `None` path.
-    bare_tags
-        .entry(super::import::ENTRY_UNIT.to_string())
-        .or_default();
-    drop(resolver);
-    type_env.type_registry.units = bare_tags;
-    // Merge per-unit harvested imports back into the registry.
-    for ((unit, name), tag) in harvested {
-        type_env
-            .type_registry
-            .harvested
-            .entry(unit)
-            .or_default()
-            .insert(name, tag);
-    }
-    Ok(())
+    input: &BuildUnitTablesInput<'_>,
+) -> DiagnosticResult<HashMap<String, Vec<super::type_binder::BoundTypeAlias>>> {
+    super::type_binder::bind_type_aliases(type_env, input)
 }
 
 impl TypeSnapshot {
@@ -1289,14 +1464,38 @@ impl TypeSnapshot {
     /// deeper. One recursion serves all declaration sites, so the
     /// rule cannot drift between LET, params, returns, schemas, and
     /// aliases: resolve first, then validate here.
-    fn check_tag_known(&self, what: &str, tag: &TypeTag, top_void: bool) -> DiagnosticResult<()> {
+    pub(super) fn check_tag_known(
+        &self,
+        what: &str,
+        tag: &TypeTag,
+        top_void: bool,
+    ) -> DiagnosticResult<()> {
         match tag {
             TypeTag::Custom(descriptor) => {
-                if !self.types.contains_key(descriptor.name) {
+                // Identity against the unified table: a descriptor is
+                // known when any module holds its pointer. Never
+                // round-trips through bare `desc.name`.
+                let mut known = false;
+                for owned in self.host_modules.values() {
+                    if owned.types.values().any(|entry| match &entry.tag {
+                        TypeTag::Custom(live) => std::ptr::eq(*live, *descriptor),
+                        _ => false,
+                    }) {
+                        known = true;
+                        break;
+                    }
+                }
+                if !known {
+                    // Registration check lists startup descriptors only:
+                    // file aliases never belong in the global registry view.
+                    let startup: Vec<String> = startup_descriptors()
+                        .into_iter()
+                        .map(|(name, _)| name.to_string())
+                        .collect();
                     return Err(typing_diag::typing_unregistered(
                         what,
                         descriptor.name,
-                        &self.type_names(),
+                        &startup,
                     ));
                 }
             }
@@ -1357,29 +1556,76 @@ impl TypeSnapshot {
         self.check_tag_known(what, tag, true)
     }
 
-    /// Resolve a descriptor by name, or `None` when unregistered.
+    /// Resolve a descriptor by qualified `MODULE::NAME`, or `None`.
+    /// Bare names never resolve here, except builtins: callers resolve
+    /// bare via imports first, then confirm identity via
+    /// `check_tag_known`. Builtins describe through the gated `STD`
+    /// entries so `TYPE_DESCRIBE("STRING")` keeps working.
     pub fn describe_type(&self, name: &str) -> Option<&'static TypeDescriptor> {
-        self.types.get(name).map(|e| e.descriptor)
+        if let Some((module, base)) = name.split_once(MODULE_SEPARATOR) {
+            if base.contains(MODULE_SEPARATOR) {
+                return None;
+            }
+            let owned = self.host_modules.get(module)?;
+            return match owned.types.get(base).map(|entry| entry.tag.clone())? {
+                TypeTag::Custom(descriptor) => Some(descriptor),
+                _ => None,
+            };
+        }
+        TypeTag::builtin(name)?;
+        match self
+            .host_modules
+            .get(crate::STD_MODULE_NAME)?
+            .types
+            .get(name)
+            .map(|entry| entry.tag.clone())?
+        {
+            TypeTag::Custom(descriptor) => Some(descriptor),
+            _ => None,
+        }
     }
 
-    /// Every registered type name: startup descriptors first, then hosts in
-    /// registration order, then script aliases.
-    pub fn type_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = startup_descriptors()
-            .into_iter()
-            .map(|(name, _)| name.to_string())
-            .collect();
-        for name in self.types.keys() {
-            if !names.iter().any(|n| n == name) {
-                names.push(name.clone());
-            }
+    /// Every registered type name: startup descriptors plus script
+    /// aliases. Module-owned types never list here. Scoped listings
+    /// (`TYPES()`) show bare for imports.
+    /// Unit-scoped type names for error listings: startup descriptors
+    /// plus only that unit's aliases. Prevents cross-file leakage in
+    /// `unknown type` diagnostics.
+    pub fn type_names_for_unit(&self, unit: &str) -> Vec<String> {
+        type_names_from_aliases(&self.alias_names_for_unit(unit))
+    }
+
+    /// Direct qualified host tag for `MODULE::NAME` from the unified
+    /// per-module table. Single owner for the direct qualified read.
+    pub(crate) fn qualified_host_tag(&self, qualified: &str) -> Option<TypeTag> {
+        let (module, base) = qualified.split_once(MODULE_SEPARATOR)?;
+        if base.contains(MODULE_SEPARATOR) {
+            return None;
         }
-        for name in self.alias_names() {
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
+        let owned = self.host_modules.get(module)?;
+        owned.types.get(base).map(|entry| entry.tag.clone())
+    }
+
+    /// Single owner for host-type harvest validation: ownership only,
+    /// never caller-scope `resolve_tag`. Returns the owned tag when
+    /// `module` owns `name`, `None` otherwise. STD seeds builtin
+    /// descriptors, so bare `PIPE` harvests validate and then resolve
+    /// to the builtin tag (never the `Custom` descriptor) via the
+    /// bypass guards; qualified `S::PIPE` still fails at use.
+    pub(super) fn host_harvest_tag(&self, module: &str, name: &str) -> Option<TypeTag> {
+        self.qualified_host_tag(&qualify(module, name))
+    }
+
+    /// Single owner for host-harvest validation over a name list:
+    /// returns the first name `module` does not own, `None` when all
+    /// are owned. Ownership-only, never caller-scope `resolve_tag`,
+    /// so `STRING` or caller-visible aliases cannot validate a
+    /// foreign harvest and no `expect_err` can panic.
+    pub(super) fn missing_host_harvest(&self, module: &str, names: &[String]) -> Option<String> {
         names
+            .iter()
+            .find(|name| self.host_harvest_tag(module, name).is_none())
+            .cloned()
     }
 }
 
@@ -1388,22 +1634,136 @@ impl<P: ProcessManager> ExecState<P> {
     /// Impure wrapper around the pure snapshot query: derives
     /// targets from import state, then delegates to
     /// `TypeSnapshot::resolve_tag_with_targets` so LSP and runtime
-    /// share one owner.
+    /// share one owner. Bare file harvests gate on execution order:
+    /// only harvests whose `IMPORT` has run (unit-top raws plus live
+    /// scope frames) resolve, so a use before its import fails closed
+    /// exactly like the static walk's lexical base.
     pub fn resolve_tag(&self, name: &str) -> DiagnosticResult<TypeTag> {
         let unit = super::import::active_unit_key(self);
         let alias_targets = super::import::unit_alias_targets(self, &unit);
         let exports = Self::module_type_exports(self);
-        self.type_env
-            .resolve_tag_with_targets(&unit, &alias_targets, &exports, name)
+        let visible = super::import::harvest_visible_for_unit(self, &unit);
+        let entries = self.visible_harvest_entries_for_unit(&unit);
+        // Live scoped bindings resolve at the leaf level inside the
+        // snapshot query, so composite spellings (`LIST<T>`,
+        // `MAP<k: T>`, unions) and `FUNC` params serve harvested
+        // shapes on every path with no verbatim-only fallback.
+        // Live unit-local aliases ride the same query when the unit
+        // is execution-ready (retained vectors plus a seeded live
+        // set); otherwise the legacy table read stays.
+        let locals = self.live_local_aliases(&unit);
+        self.type_env.resolve_tag_with_targets_visible(
+            &unit,
+            &alias_targets,
+            &exports,
+            name,
+            ResolveVisibility {
+                harvest_visible: Some(&visible),
+                harvest_entries: Some(&entries),
+                local_aliases: locals,
+                defining_aliases: Some(&self.closure.type_aliases),
+            },
+        )
     }
 
     /// Unit-scoped resolution for checkers holding only `&ExecState`.
     /// Derives live targets for `unit`, then delegates to the snapshot.
+    /// Compile-once fast paths run first: verified unit-top aliases
+    /// and executed sited type harvests read retained bound vectors
+    /// directly, so post-compile callers serve bound tags without
+    /// re-resolving spellings. Misses fall back to the snapshot
+    /// query and fail closed there, keeping uncompiled unit tests
+    /// and pre-retention compile paths green.
     pub fn resolve_tag_for_unit(&self, unit: &str, name: &str) -> DiagnosticResult<TypeTag> {
+        // Bare-name fast path only: the parser owns the spelling
+        // shapes (`Spelled::Named` vs generic/union), so qualified
+        // and composite spellings fall through to the shared walker
+        // instead of restating its `<...>` / `|` syntax here.
+        // `MODULE_SEPARATOR` stays the single owner for `::`.
+        if let Ok(Spelled::Named(bare)) = parse_spelling(name)
+            && !bare.contains(MODULE_SEPARATOR)
+        {
+            // Builtins never touch harvest state: they resolve
+            // globally without heap allocation, so skip both the
+            // verified alias probe and the executed-site build.
+            if let Some(tag) = TypeTag::builtin(&bare) {
+                return Ok(tag);
+            }
+            if let Some(tag) =
+                self.closure
+                    .verified_unit_top_alias_tag(unit, &self.executed_import_sites, &bare)
+            {
+                return Ok(tag.clone());
+            }
+            // Non-harvesting units skip the executed-site build
+            // entirely: no edges, no heap set, straight to the
+            // snapshot query below.
+            if self
+                .closure
+                .type_harvests
+                .get(unit)
+                .is_some_and(|edges| !edges.is_empty())
+            {
+                let executed = super::import::executed_import_sites_for_unit(self, unit);
+                if let Some(tag) =
+                    self.closure
+                        .executed_type_harvest_tag(&self.type_env, unit, &executed, &bare)
+                {
+                    return Ok(tag);
+                }
+            }
+        }
         let alias_targets = super::import::unit_alias_targets(self, unit);
         let exports = Self::module_type_exports(self);
-        self.type_env
-            .resolve_tag_with_targets(unit, &alias_targets, &exports, name)
+        let entries = self.visible_harvest_entries_for_unit(unit);
+        let locals = self.live_local_aliases(unit);
+        self.type_env.resolve_tag_with_targets_visible(
+            unit,
+            &alias_targets,
+            &exports,
+            name,
+            ResolveVisibility {
+                harvest_visible: None,
+                harvest_entries: Some(&entries),
+                local_aliases: locals,
+                defining_aliases: Some(&self.closure.type_aliases),
+            },
+        )
+    }
+
+    /// Harvest-collision spelling fallback: distinct raw spellings
+    /// that resolve to equal tags in `unit` stay idempotent. Single
+    /// owner so the site-record collision gate never restates the
+    /// resolve-plus-compare pair; unresolvable spellings compare
+    /// unequal and fail closed at the gate.
+    pub(crate) fn harvest_fallback_shapes_equal(&self, unit: &str, a: &str, b: &str) -> bool {
+        self.resolve_tag_for_unit(unit, a)
+            .ok()
+            .zip(self.resolve_tag_for_unit(unit, b).ok())
+            .is_some_and(|(x, y)| tags_equal(&x, &y))
+    }
+
+    /// Bound unit-top `LET`/`CONST`/`FOR`-header tag or spelling fallback:
+    /// exact `site` selects the bound tag through the
+    /// unit-top cache gate; misses fall back to spelling resolve and fail
+    /// closed there. Single owner for every unit-top declaration
+    /// (`Bind` right-hand sides, `FOR` headers with unit-top statements)
+    /// so the forms can never disagree. Block, branch, loop-body, and
+    /// `FUNC` declarations always miss (their binds carry
+    /// `is_unit_top: false`) and resolve spellings at runtime.
+    /// The fallback reads the active unit's live namespace, so bare
+    /// harvests gate on execution position exactly like before.
+    pub(crate) fn bound_bind_tag_or_resolve(
+        &self,
+        clean_var: &str,
+        decl_type: &str,
+        site: super::type_binder::DefSite,
+    ) -> DiagnosticResult<TypeTag> {
+        let unit = super::import::active_unit_key(self);
+        self.closure
+            .verified_unit_top_bind_tag(&unit, &self.executed_import_sites, clean_var, site)
+            .cloned()
+            .map_or_else(|| self.resolve_tag(decl_type), Ok)
     }
 
     /// Type exports per file key from live modules.
@@ -1411,31 +1771,166 @@ impl<P: ProcessManager> ExecState<P> {
         module_type_exports_map(state)
     }
 
-    /// Explicit delegation to the embedded snapshot: `ExecState` is
-    /// not a smart pointer to `TypeSnapshot`, so each forwarded query
-    /// names its owner instead of relying on `Deref` coercion.
-    pub fn register_type(&mut self, descriptor: &'static TypeDescriptor) {
-        self.type_env.register_type(descriptor);
-    }
-
-    pub fn is_known_type(&self, name: &str) -> bool {
-        self.type_env.is_known_type(name)
-    }
-
-    pub fn register_record_schema(&mut self, name: &'static str, fields: std::sync::Arc<[Field]>) {
-        self.type_env.register_record_schema(name, fields);
-    }
-
     pub fn schema_names(&self) -> Vec<String> {
         self.type_env.schema_names()
     }
 
-    pub fn alias_names(&self) -> Vec<String> {
-        self.type_env.alias_names()
+    pub fn alias_names_for_unit(&self, unit: &str) -> Vec<String> {
+        // Runtime listings serve retention when the unit is
+        // execution-ready (retained vectors plus a seeded live set),
+        // so a poisoned table cannot change `TYPES()` hints.
+        // Unseeded units (bind, hand-built test tables) keep the
+        // legacy table read.
+        if let Some(locals) = self.live_local_aliases(unit) {
+            return locals.names();
+        }
+        self.type_env.alias_names_for_unit(unit)
     }
 
-    pub fn alias_target(&self, name: &str) -> Option<String> {
-        self.type_env.alias_target(name)
+    /// Single owner for visible harvest-entry lookup: projected
+    /// retained edges filtered by executed sites (block-local shadows
+    /// unit-top, last wins). Every reader projects from the returned
+    /// entry instead of restating the walk, so frame order cannot
+    /// drift between them. Single-name projection: clones only the
+    /// hit's raw/shape, never the whole sibling map.
+    pub(super) fn harvest_entry_for_unit(
+        &self,
+        unit: &str,
+        name: &str,
+    ) -> Option<super::state::HarvestEntry> {
+        let executed = super::import::executed_import_sites_for_unit(self, unit);
+        let query = super::state::HarvestQuery {
+            snapshot: &self.type_env,
+            unit,
+            executed: &executed,
+        };
+        self.closure.harvest_entry_for_name(&query, name)
+    }
+
+    /// Visible live harvest bindings for `unit`: retained edges
+    /// filtered by executed sites, plus qualified `ALIAS::TYPE` entries
+    /// for executed aliased file harvests. Pre-gated, so snapshot leaf
+    /// resolution serves shapes without re-checking visibility. Single
+    /// owner for the merge; snapshot queries project from here instead
+    /// of restating the frame walk.
+    pub(crate) fn visible_harvest_entries_for_unit(
+        &self,
+        unit: &str,
+    ) -> super::state::HarvestBindings {
+        let executed = super::import::executed_import_sites_for_unit(self, unit);
+        self.closure
+            .harvest_bindings_for_executed(&self.type_env, unit, &executed)
+    }
+
+    /// Retained pre-lowered template for one static arg text: single
+    /// owner for every retention read, so bind-time collection and
+    /// runtime expansion can never disagree on identity. Matches the
+    /// scope view's site plus the verbatim source text within the
+    /// view's unit table; same site plus same text means the same
+    /// static scope. `None` when the unit was never compiled (dynamic
+    /// and test paths re-lower) or the site holds no such source (the
+    /// caller fails closed, never silently re-scans).
+    pub(crate) fn bound_template(
+        &self,
+        scope: &super::type_binder::ScopeViewId,
+        source: &str,
+    ) -> Option<&super::type_binder::BoundTemplate> {
+        self.closure
+            .templates
+            .get(&scope.unit)?
+            .iter()
+            .find(|entry| entry.site == scope.site && entry.source == source)
+            .map(|entry| &entry.template)
+    }
+
+    pub fn alias_target_for_unit(&self, unit: &str, name: &str) -> Option<String> {
+        // Single owner for every `TYPE_DESCRIBE` spelling: qualified
+        // `ALIAS::TYPE` reads resolve through the retained harvest
+        // projection (executed `FileFull` exports and aliased
+        // `FileHarvest` subsets share that one owner, so shadowing,
+        // call floors, and subset gating agree with collision
+        // checks); bare names check the unit-local retained live gate
+        // first and fall back to the same harvest projection. Never
+        // the runtime raw tables: `native.rs` introspection projects
+        // retention only; the remaining raw-table readers are the
+        // resolution core and diagnostics (`resolve_bare_frozen`,
+        // `alias_names_for_unit`), which migrate on a later slice.
+        if let Some((_alias, base)) = name.split_once(MODULE_SEPARATOR) {
+            if base.contains(MODULE_SEPARATOR) {
+                return None;
+            }
+            if let Some(entry) = self.harvest_entry_for_unit(unit, name)
+                && !entry.raw.0.is_empty()
+            {
+                return Some(entry.raw.0.clone());
+            }
+            return None;
+        }
+        // Bare names introspect when visible: live unit-local aliases
+        // first (scope-gated, so describing and `TYPES()` agree), then
+        // live harvests. Unimported, unwound, or hidden caller frames
+        // stay invisible.
+        {
+            let empty = super::type_binder::ScopeSet::new();
+            let live = self.active_scopes.get(unit).unwrap_or(&empty);
+            if let Some(target) = self.closure.live_type_alias_target(unit, live, name) {
+                return Some(target.to_string());
+            }
+        }
+        // Entry existence is visibility: the owner already unions live
+        // frames with unit-top harvests, so no separate visible-set
+        // check is needed here. Empty raws never describe: they mark
+        // harvested names with no spelling behind them.
+        if let Some(entry) = self.harvest_entry_for_unit(unit, name)
+            && !entry.raw.0.is_empty()
+        {
+            return Some(entry.raw.0.clone());
+        }
+        None
+    }
+
+    /// Whether `base` names a live unit-local `TYPE` alias in `unit`:
+    /// single owner for every local-alias existence read in
+    /// introspection (`TYPES()` dedup, `TYPE_DESCRIBE` `SCRIPT::`
+    /// normalization and alias branching, spelled visibility gates).
+    /// Projects the retained bound vectors through the execution
+    /// `ScopeSet`, never the runtime raw tables. Unit-top aliases
+    /// declare the permanently live root, so this answers exactly
+    /// like the old unit-wide table read.
+    pub(crate) fn is_live_local_alias(&self, unit: &str, base: &str) -> bool {
+        self.active_scopes.get(unit).is_some_and(|live| {
+            self.closure
+                .live_type_alias_target(unit, live, base)
+                .is_some()
+        })
+    }
+
+    /// Borrowed view of `unit`'s live unit-local aliases for the
+    /// resolution query: retained bound vectors plus the execution
+    /// live set, with no heap allocation. `None` when the unit has
+    /// no retained vectors (bind, hand-built test tables) or no
+    /// seeded `active_scopes` entry (uninitialized harvested
+    /// libraries): an unseeded module is not a module with zero
+    /// live scopes, so the frozen leaf falls back to the tables
+    /// instead of serving an authoritative empty map. Single owner
+    /// for the authoritative-projection probe; all three runtime
+    /// entry points (`resolve_tag`, `resolve_tag_for_unit`,
+    /// `resolve_script_params_for_unit`) project from here.
+    pub(crate) fn live_local_aliases(&self, unit: &str) -> Option<LiveLocalAliases<'_>> {
+        let bound = self.closure.type_aliases.get(unit)?.as_slice();
+        let live = self.active_scopes.get(unit)?;
+        Some(LiveLocalAliases { bound, live })
+    }
+
+    /// Whether the visible harvest entry for `(unit, name)` came from
+    /// a host module. Checks live scope frames (at/above the call
+    /// floor) first, then unit-top harvests: a bare-harvested host
+    /// `RecordSchema` reports as record schema in `TYPE_DESCRIBE`,
+    /// while file harvests and local aliases report as script
+    /// aliases even when raw spellings coincide.
+    pub fn is_host_harvest_for_unit(&self, unit: &str, name: &str) -> bool {
+        self.harvest_entry_for_unit(unit, name)
+            .is_some_and(|entry| entry.from_host)
     }
 
     pub fn resolve_tag_with_targets(
@@ -1445,20 +1940,48 @@ impl<P: ProcessManager> ExecState<P> {
         exports: &HashMap<String, Vec<String>>,
         name: &str,
     ) -> DiagnosticResult<TypeTag> {
+        // No retained projection: target-explicit callers serve
+        // bind/static/test-table phases; the legacy table read stays
+        // until those phases source retention.
         self.type_env
             .resolve_tag_with_targets(unit, alias_targets, exports, name)
     }
 
-    pub(super) fn register_alias(&mut self, name: String, target: String) {
-        self.type_env.register_alias(name, target);
+    /// Order-sensitive target-explicit resolution: `harvest_visible`
+    /// names the bare file-harvest names visible at this position
+    /// (`None` keeps every harvest visible), plus the live scoped
+    /// bindings for leaf-level shapes. The static top-level
+    /// walk passes its accumulated walk-order set; every other path
+    /// keeps the unrestricted query above. No retained projection:
+    /// target-explicit callers serve bind/static/test-table phases,
+    /// so both `resolve_tag_with_targets*` methods keep the legacy
+    /// table read; `resolve_tag` and `resolve_tag_for_unit` are the
+    /// authoritative runtime retention readers.
+    pub fn resolve_tag_with_targets_visible(
+        &self,
+        unit: &str,
+        alias_targets: &AliasTargets,
+        exports: &HashMap<String, Vec<String>>,
+        name: &str,
+        harvest_visible: Option<&HashSet<String>>,
+    ) -> DiagnosticResult<TypeTag> {
+        let entries = self.visible_harvest_entries_for_unit(unit);
+        self.type_env.resolve_tag_with_targets_visible(
+            unit,
+            alias_targets,
+            exports,
+            name,
+            ResolveVisibility {
+                harvest_visible,
+                harvest_entries: Some(&entries),
+                local_aliases: None,
+                defining_aliases: None,
+            },
+        )
     }
 
-    pub(super) fn remove_alias(&mut self, name: &str) {
-        self.type_env.remove_alias(name);
-    }
-
-    pub(super) fn restore_aliases(&mut self, next: HashMap<String, String>) {
-        self.type_env.restore_aliases(next);
+    pub(super) fn set_raw_aliases_for_unit(&mut self, unit: &str, next: HashMap<String, String>) {
+        self.type_env.set_raw_aliases_for_unit(unit, next);
     }
 
     pub fn check_declaration_tag(&self, what: &str, tag: &TypeTag) -> DiagnosticResult<()> {
@@ -1473,8 +1996,10 @@ impl<P: ProcessManager> ExecState<P> {
         self.type_env.describe_type(name)
     }
 
-    pub fn type_names(&self) -> Vec<String> {
-        self.type_env.type_names()
+    pub fn type_names_for_unit(&self, unit: &str) -> Vec<String> {
+        // Retention-aware (see `alias_names_for_unit` above): startup
+        // plus the live retention names, so diagnostics match `TYPES()`.
+        type_names_from_aliases(&self.alias_names_for_unit(unit))
     }
 
     /// Fail fast when any registered function declares param or return

@@ -35,8 +35,9 @@ use super::diagnostics as diag;
 use super::fs_ops::copy_entry;
 use super::io::{StreamHandle, TaskTee, TeeStream, write_stderr, write_stdout};
 use super::native::FuncBody;
-use super::state::{CallAliasFrame, ExecState, MAX_CALL_DEPTH, RawFuncDef, TaskPhase};
+use super::state::{CallSiteFrame, ExecState, MAX_CALL_DEPTH, RawFuncDef, TaskPhase};
 use super::steps::{Flow, StepCtx, TtyRequest};
+use super::type_binder::{BoundElseIf, BoundStep, BoundStepKind, BoundSwitchCase, DefSite};
 use oxdock_pipe::{KeeperGuard, PipeHandle, PipeInner, SharedOutput};
 
 /// Map a Flow reaching a context-free boundary (pipeline top, thread join)
@@ -85,23 +86,34 @@ pub(super) fn inherit_env<P: ProcessManager>(
     if track_entry {
         // Entry prelude capture: the entry record's init store holds
         // the top-level names and values re-read from the engine on
-        // every entry call, mirroring module init capture.
+        // every entry call, mirroring module init capture. `make_mut`
+        // mutates in place when unshared and detaches copy-on-write
+        // to isolate any live `ASYNC` fork sharing `modules`; the
+        // non-empty gate below keeps no-op `INHERIT_ENV` steps from
+        // detaching a fork-shared map.
         if let Some(init) = cx
             .state
             .modules
             .get_mut(super::import::ENTRY_UNIT)
             .and_then(|record| record.init.as_mut())
         {
-            for key in &removals {
-                init.envs.remove(key);
-            }
-            for (key, value) in &inserts {
-                init.envs.insert(key.clone(), value.clone());
-            }
-            for key in keys {
-                if !init.inherit_names.contains(key) {
-                    init.inherit_names.push(key.clone());
+            if !removals.is_empty() || !inserts.is_empty() {
+                let init_envs = Arc::make_mut(&mut init.envs);
+                for key in &removals {
+                    init_envs.remove(key);
                 }
+                for (key, value) in &inserts {
+                    init_envs.insert(key.clone(), value.clone());
+                }
+            }
+            if keys.iter().any(|key| !init.inherit_names.contains(key)) {
+                let mut names = init.inherit_names.to_vec();
+                for key in keys {
+                    if !names.contains(key) {
+                        names.push(key.clone());
+                    }
+                }
+                init.inherit_names = Arc::from(names);
             }
         }
     }
@@ -186,7 +198,7 @@ pub(super) fn env<P: ProcessManager>(
             .get_mut(super::import::ENTRY_UNIT)
             .and_then(|record| record.init.as_mut())
     {
-        init.envs.insert(key.to_owned(), value.to_owned());
+        Arc::make_mut(&mut init.envs).insert(key.to_owned(), value.to_owned());
     }
     Ok(())
 }
@@ -579,10 +591,8 @@ fn tty_shell_argv(cmd: &str) -> Vec<String> {
 
 /// Resolve exec-form (`RUN [...]`) argv elements with explicit coercion:
 /// `Arg::String`/`Arg::Parts` resolve to exactly one entry each;
-/// `Arg::Expr` evaluates and coerces by value : `String`/`Int`/`Bool` push
-/// one entry, `List` flattens recursively (each scalar becomes its own
-/// entry), `Map`/`TaskHandle` bail with a type error.
-/// Template expansion applies strictly to script-literal source text
+/// `Arg::Expr` rides the shared [`push_exec_expr`] owner. Template
+/// expansion applies strictly to script-literal source text
 /// (`Arg::String`/`Arg::Parts` via `resolve_arg`, string literals inline
 /// below). Evaluated runtime values are opaque data and are never
 /// re-expanded: a variable holding `{{ ... }}` text passes through
@@ -598,20 +608,67 @@ pub(super) fn resolve_run_exec_argv<P: ProcessManager>(
             Arg::String(_, _) | Arg::Parts(_) => {
                 out.push(super::args::resolve_arg(arg, cx)?);
             }
-            Arg::Expr(Expr::Literal(v)) if v.as_str().is_some() => {
-                let s = v.as_str().unwrap_or_default().to_string();
-                out.push(super::args::expand_string(&s, &cx.state.envs, cx.state)?);
-            }
-            Arg::Expr(e) => {
-                let val = super::args::evaluate_expr(e, cx)?;
-                flatten_exec_value(&val, &mut out)?;
-            }
+            Arg::Expr(e) => push_exec_expr(e, cx, &mut out)?,
         }
     }
+    ensure_exec_argv_nonempty(&out)?;
+    Ok(out)
+}
+
+/// Bound twin of [`resolve_run_exec_argv`]: resolves pre-lowered
+/// `BoundArg` elements through the same coercion rule (templates via
+/// `resolve_bound_arg`, expressions via the shared [`push_exec_expr`]
+/// owner). Never shell-joins, never runs `expand_dsl_vars`. One vector
+/// leaf (`RunExec`) rides here.
+pub(super) fn resolve_bound_run_exec_argv<P: ProcessManager>(
+    argv: &[super::type_binder::BoundArg],
+    cx: &mut StepCtx<'_, P>,
+) -> oxdock_diagnostics::DiagnosticResult<Vec<String>> {
+    use super::type_binder::BoundArg;
+    let mut out = Vec::new();
+    for arg in argv {
+        match arg {
+            BoundArg::Template(_) | BoundArg::Parts(_) => {
+                out.push(super::args::resolve_bound_arg(arg, cx)?);
+            }
+            BoundArg::Expr(e) => push_exec_expr(e, cx, &mut out)?,
+        }
+    }
+    ensure_exec_argv_nonempty(&out)?;
+    Ok(out)
+}
+
+/// Single owner for one exec-form expression element: string literals
+/// expand once via `expand_string` (script-literal source text only),
+/// every other expression evaluates through `evaluate_expr` plus the
+/// shared `flatten_exec_value` owner (`String`/`Int`/`Bool` push one
+/// entry, `List` flattens recursively, `Map`/`TaskHandle` bail).
+/// Raw and bound argv resolvers share this, so literal and flatten
+/// semantics cannot drift. The borrow is direct: `argv` and `cx` are
+/// disjoint, so no intermediate allocation is needed.
+fn push_exec_expr<P: ProcessManager>(
+    expr: &Expr,
+    cx: &mut StepCtx<'_, P>,
+    out: &mut Vec<String>,
+) -> oxdock_diagnostics::DiagnosticResult<()> {
+    if let Expr::Literal(v) = expr
+        && let Some(s) = v.as_str()
+    {
+        out.push(super::args::expand_string(s, &cx.state.envs, cx.state)?);
+        return Ok(());
+    }
+    let val = super::args::evaluate_expr(expr, cx)?;
+    flatten_exec_value(&val, out)
+}
+
+/// Single owner for the exec-form empty-argv guard: raw and bound
+/// resolvers share this, so `RUN []` fails with one key on both paths
+/// until `execute_steps` retires.
+fn ensure_exec_argv_nonempty(out: &[String]) -> oxdock_diagnostics::DiagnosticResult<()> {
     if out.is_empty() {
         return Err(diag::eval_run_exec_requires_arg());
     }
-    Ok(out)
+    Ok(())
 }
 
 fn flatten_exec_value(
@@ -1725,7 +1782,7 @@ pub(super) fn replace<P: ProcessManager>(
         .functions
         .placeholder_snapshot(&super::import::active_unit_alias_targets(cx.state));
     let inner = super::native::placeholder_resolver(table);
-    let calls: oxdock_process::PlaceholderCall =
+    let calls: super::native::TemplateCallResolver =
         std::sync::Arc::new(move |module, func, args| match inner(module, func, args) {
             Ok(value) => Ok(value),
             Err(err) => {
@@ -1736,9 +1793,14 @@ pub(super) fn replace<P: ProcessManager>(
             }
         });
 
-    let mut expander = oxdock_process::StreamingExpand::new(overrides, ctx.envs())
-        .with_vars(&vars)
-        .with_call_resolver(calls);
+    let raw = super::native::streaming_placeholder_resolver(super::native::StreamingResolveInput {
+        overrides: overrides.iter().cloned().collect(),
+        env: ctx.envs().as_ref().clone(),
+        vars,
+        calls: Some(calls),
+    });
+    let mut expander =
+        oxdock_process::StreamingExpand::writer(oxdock_process::TemplateDelimiters::default(), raw);
     let mut out_buf = Vec::with_capacity(super::io::CHUNK_SIZE);
 
     write_stdout(cx.out.clone(), |w| {
@@ -2012,41 +2074,29 @@ pub(super) fn assert_contains<P: ProcessManager>(
     generation: usize,
     idx_step: usize,
     haystack: &super::steps::ResolvedAssertTarget,
-    needle: &Arg,
+    needle: &str,
 ) -> oxdock_diagnostics::DiagnosticResult<()> {
     use super::steps::ResolvedAssertTarget;
     let verb = Command::AssertContains.as_str();
-    let needle_str = super::args::resolve_arg(needle, cx)?;
     match haystack {
         ResolvedAssertTarget::Value(v) => {
             if let Some(hay) = v.as_str() {
-                if hay.contains(needle_str.as_str()) {
+                if hay.contains(needle) {
                     return Ok(());
                 }
-                return Err(diag::eval_assert_contains_str_mismatch(
-                    verb,
-                    &needle_str,
-                    hay,
-                ));
+                return Err(diag::eval_assert_contains_str_mismatch(verb, needle, hay));
             }
             if let Some(items) = v.as_list() {
-                if items
-                    .iter()
-                    .any(|e| e.as_str() == Some(needle_str.as_str()))
-                {
+                if items.iter().any(|e| e.as_str() == Some(needle)) {
                     return Ok(());
                 }
-                return Err(diag::eval_assert_contains_value_mismatch(
-                    verb,
-                    &needle_str,
-                    v,
-                ));
+                return Err(diag::eval_assert_contains_value_mismatch(verb, needle, v));
             }
             if let Some(map) = v.as_map() {
-                if map.contains_key(needle_str.as_str()) {
+                if map.contains_key(needle) {
                     return Ok(());
                 }
-                return Err(diag::eval_assert_contains_missing(verb, &needle_str));
+                return Err(diag::eval_assert_contains_missing(verb, needle));
             }
             Err(diag::eval_assert_contains_needs_haystack(verb, v))
         }
@@ -2057,7 +2107,7 @@ pub(super) fn assert_contains<P: ProcessManager>(
                 let mut guard = input_stream
                     .lock()
                     .map_err(|_| diag::eval_stdin_lock_failed(verb))?;
-                let mut window = super::io::SlidingWindow::new(needle_str.as_bytes().to_vec());
+                let mut window = super::io::SlidingWindow::new(needle.as_bytes().to_vec());
                 let mut buf = [0u8; super::io::CHUNK_SIZE];
                 let mut read_any = false;
                 loop {
@@ -2081,9 +2131,7 @@ pub(super) fn assert_contains<P: ProcessManager>(
                     }
                     let emitted = String::from_utf8_lossy(&window.ring_buffer()).into_owned();
                     return Err(diag::eval_assert_contains_emitted_mismatch(
-                        verb,
-                        &needle_str,
-                        &emitted,
+                        verb, needle, &emitted,
                     ));
                 }
             }
@@ -2098,12 +2146,10 @@ pub(super) fn assert_contains<P: ProcessManager>(
                 Some(w) => {
                     let emitted = String::from_utf8_lossy(&w.ring_buffer()).into_owned();
                     Err(diag::eval_assert_contains_emitted_mismatch(
-                        verb,
-                        &needle_str,
-                        &emitted,
+                        verb, needle, &emitted,
                     ))
                 }
-                _ => Err(diag::eval_assert_contains_missing(verb, &needle_str)),
+                _ => Err(diag::eval_assert_contains_missing(verb, needle)),
             }
         }
         ResolvedAssertTarget::Stderr => {
@@ -2119,25 +2165,19 @@ pub(super) fn assert_contains<P: ProcessManager>(
                 Some(w) => {
                     let emitted = String::from_utf8_lossy(&w.ring_buffer()).into_owned();
                     Err(diag::eval_assert_contains_emitted_mismatch(
-                        verb,
-                        &needle_str,
-                        &emitted,
+                        verb, needle, &emitted,
                     ))
                 }
-                _ => Err(diag::eval_assert_contains_missing(verb, &needle_str)),
+                _ => Err(diag::eval_assert_contains_missing(verb, needle)),
             }
         }
         ResolvedAssertTarget::Pipe(bytes) => {
             let hay =
                 String::from_utf8(bytes.clone()).map_err(|e| diag::eval_pipe_not_utf8(verb, &e))?;
-            if hay.contains(needle_str.as_str()) {
+            if hay.contains(needle) {
                 Ok(())
             } else {
-                Err(diag::eval_assert_contains_pipe_mismatch(
-                    verb,
-                    &needle_str,
-                    &hay,
-                ))
+                Err(diag::eval_assert_contains_pipe_mismatch(verb, needle, &hay))
             }
         }
     }
@@ -2193,19 +2233,77 @@ pub(crate) fn with_io<P: ProcessManager>(
         resolve_io_streams(cx, bindings, cmd)?;
     let tty = tty_request(bindings, cmd)?;
 
-    super::steps::execute_single_step_with_generation(
-        cx.state,
-        cx.process,
+    super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+        state: cx.state,
+        process: cx.process,
         cmd,
         generation,
         idx,
-        step_stdin,
-        next_expose_stdin,
-        step_stdout,
-        step_stderr,
+        stdin: step_stdin,
+        expose_stdin: next_expose_stdin,
+        out: step_stdout,
+        err: step_stderr,
         out_pipe,
         stdin_pipe,
         tty,
+        site: cx.site,
+    })
+}
+
+/// Bound `WITH_IO` inputs bundled: the bound bindings plus wrapped
+/// command alongside the raw mirror command (shape inspection for
+/// stream resolution rides raw, byte-identical) plus assertion
+/// identity. One struct parameter, never positional soup.
+pub(crate) struct WithIoBound<'a> {
+    pub bindings: &'a [IoBinding],
+    pub cmd: &'a BoundStepKind,
+    pub raw_cmd: &'a StepKind,
+    pub idx: usize,
+    pub generation: usize,
+}
+
+/// Bound mirror of [`with_io`]: the same stream-resolution owner over
+/// the bound single-kind dispatcher. Bindings resolve against live
+/// state exactly like raw (pipe endpoints are runtime `$var`
+/// lookups, never lowered); the inner dispatches bound (an unmigrated
+/// inner rides its `Legacy` raw re-dispatch through the carried raw
+/// command). Assertion generation plus index ride the parent's, so
+/// wrapped asserts key the same windows as raw; `Flow` propagates
+/// unexamined, exactly like raw.
+pub(crate) fn with_io_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: WithIoBound<'_>,
+) -> DiagnosticResult<Flow> {
+    let WithIoBound {
+        bindings,
+        cmd,
+        raw_cmd,
+        idx,
+        generation,
+    } = args;
+    let (step_stdin, next_expose_stdin, step_stdout, step_stderr, out_pipe, stdin_pipe) =
+        resolve_io_streams(cx, bindings, raw_cmd)?;
+    let tty = tty_request(bindings, raw_cmd)?;
+    let inner = StepCtx {
+        state: cx.state,
+        process: cx.process,
+        stdin: step_stdin,
+        expose_stdin: next_expose_stdin,
+        out: step_stdout,
+        err: step_stderr,
+        out_pipe,
+        stdin_pipe,
+        tty,
+        site: cx.site,
+    };
+    super::steps::dispatch_bound_kind(
+        inner,
+        super::steps::BoundDispatch {
+            kind: cmd,
+            raw: raw_cmd,
+            idx,
+            generation,
+        },
     )
 }
 
@@ -2411,9 +2509,9 @@ fn resolve_pipe_handle<P: ProcessManager>(
 }
 
 /// Peel a `LET $x: T = <command>` capture body to its value source,
-/// mirroring the runtime binding rule: a `Call` (or single `IMPORT`)
-/// binds its `RETURN` value; anything else binds captured stdout
-/// text. `WITH_IO` layers merge outermost-first (inner wins per
+/// mirroring the runtime binding rule: a `Call` (or whole-file
+/// `IMPORT`) binds its `RETURN` value; anything else binds captured
+/// stdout text. `WITH_IO` layers merge outermost-first (inner wins per
 /// stream); `TIMEOUT` layers peel through single-command bodies with
 /// the tightest deadline winning, so a `TIMEOUT`-wrapped command
 /// captures exactly what the bare command captures — the deadline
@@ -2478,7 +2576,69 @@ fn peel_capture_command<'a, P: ProcessManager>(
                     deadline,
                 });
             }
-            StepKind::ImportFile { path, alias } => {
+            _ => {
+                // Only whole-file imports capture a pipeline value
+                // (the imported `RETURN`, like `CALL`); harvests bind
+                // captured stdout like any other command. Single
+                // payload owner (`StepKind::as_import`, shared with
+                // dispatch and the static walk): the `ImportFile` /
+                // `ImportFuncs` match lives once in the parser.
+                // Exhaustive with no wildcard, so a future import
+                // shape fails compilation here instead of silently
+                // sinking.
+                match current.as_import() {
+                    Some(oxdock_parser::StepImport::Full { path, alias }) => {
+                        return Ok(PeeledCapture::Import {
+                            bindings: merge_io_layers(&layers),
+                            path,
+                            alias,
+                            deadline,
+                        });
+                    }
+                    Some(oxdock_parser::StepImport::Harvest { .. }) | None => {
+                        return Ok(PeeledCapture::Sink);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Bound mirror of [`peel_capture_command`]: the same `WITH_IO` plus
+/// single-`TIMEOUT` peel over the bound wrapper, so bound dispatch
+/// reaches the same fast-path split with no second walk. Durations
+/// resolve through the bound arg reader; `ImportFuncs` plus every
+/// other shape takes the sink path, exactly like raw.
+fn peel_capture_bound<'a, P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    cmd: &'a BoundStepKind,
+) -> oxdock_diagnostics::DiagnosticResult<PeeledCapture<'a>> {
+    let mut layers: Vec<&Vec<IoBinding>> = Vec::new();
+    let mut deadline: Option<std::time::Duration> = None;
+    let mut current = cmd;
+    loop {
+        match current {
+            BoundStepKind::WithIo { bindings, cmd } => {
+                layers.push(bindings);
+                current = cmd;
+            }
+            BoundStepKind::Timeout { duration, body } if body.len() == 1 => {
+                let dur = super::args::resolve_bound_arg_as_duration(duration, cx)?;
+                deadline = Some(match deadline {
+                    Some(d) => d.min(dur),
+                    None => dur,
+                });
+                current = &body[0].kind;
+            }
+            BoundStepKind::Call { name, args } => {
+                return Ok(PeeledCapture::Call {
+                    bindings: merge_io_layers(&layers),
+                    name,
+                    args,
+                    deadline,
+                });
+            }
+            BoundStepKind::ImportFile { path, alias } => {
                 return Ok(PeeledCapture::Import {
                     bindings: merge_io_layers(&layers),
                     path,
@@ -2486,7 +2646,9 @@ fn peel_capture_command<'a, P: ProcessManager>(
                     deadline,
                 });
             }
-            _ => return Ok(PeeledCapture::Sink),
+            _ => {
+                return Ok(PeeledCapture::Sink);
+            }
         }
     }
 }
@@ -2505,31 +2667,105 @@ pub(super) fn exit<P: ProcessManager>(
     Err(diag::eval_exit_requested(code))
 }
 
-pub(crate) fn for_loop<P: ProcessManager>(
+pub(crate) struct ForLoop<'a> {
+    pub(crate) key_var: Option<&'a str>,
+    pub(crate) key_type: Option<&'a str>,
+    pub(crate) val_var: &'a str,
+    pub(crate) val_type: &'a str,
+    pub(crate) in_expr: &'a Expr,
+    pub(crate) body: &'a [Step],
+    pub(crate) site: DefSite,
+}
+
+/// Shared `FOR` enumeration inputs: loop-variable spellings, the
+/// head expression, and the step site. Raw and bound project into it
+/// once, so enumeration, declaration, and flow-mapping rules live in
+/// one `for_with` owner instead of twinning per executor.
+#[derive(Clone, Copy)]
+struct ForDrive<'a> {
+    key_var: Option<&'a str>,
+    key_type: Option<&'a str>,
+    val_var: &'a str,
+    val_type: &'a str,
+    in_expr: &'a Expr,
+    site: DefSite,
+}
+
+/// Single owner for one `FOR` iteration: runs the body, restores the
+/// iteration scope, and maps the flow. Returns the exit flow when the
+/// loop must stop (`Break` consumed into `Done`, `Return` propagated)
+/// or `None` to continue. Both list and map arms share it, so the
+/// restore-plus-mapping rule lives once.
+fn run_for_iteration<P, F>(
     cx: &mut StepCtx<'_, P>,
-    key_var: Option<&str>,
-    key_type: Option<String>,
-    val_var: &str,
-    val_type: String,
-    in_expr: &Expr,
-    body: &[Step],
-) -> oxdock_diagnostics::DiagnosticResult<Flow> {
+    run_body: F,
+) -> oxdock_diagnostics::DiagnosticResult<Option<Flow>>
+where
+    P: ProcessManager,
+    F: FnOnce(&mut StepCtx<'_, P>) -> oxdock_diagnostics::DiagnosticResult<Flow>,
+{
+    let res = run_body(cx);
+    // Restore the iteration scope even when the body failed, but never
+    // let an unwinding failure mask the body's own error.
+    let pop_res = cx.state.pop_scope();
+    let flow = match (res, pop_res) {
+        (Ok(flow), Ok(())) => flow,
+        (Err(e), _) => return Err(e),
+        (Ok(_), Err(e)) => return Err(e),
+    };
+    match flow {
+        Flow::Done | Flow::Continue { .. } => Ok(None),
+        Flow::Break { .. } => Ok(Some(Flow::Done)),
+        flow @ Flow::Return { .. } => Ok(Some(flow)),
+    }
+}
+
+/// Single owner for the `FOR` enumeration lifecycle: head-expression
+/// evaluation, list/map arm selection, per-iteration scope entry plus
+/// loop-variable declarations, body run, scope restore, and the
+/// `Break`-consumes / `Return`-propagates mapping. Raw and bound share
+/// it, so enumeration and declaration rules live once no matter how
+/// many executors ride below; each caller passes only its inner run.
+/// (Declare failures return before the restore, exactly like the raw
+/// owner they replace: the error aborts the run, so no iteration
+/// outlives it.)
+fn for_with<P, F>(
+    cx: &mut StepCtx<'_, P>,
+    drive: &ForDrive<'_>,
+    mut run_body: F,
+) -> oxdock_diagnostics::DiagnosticResult<Flow>
+where
+    P: ProcessManager,
+    F: FnMut(&mut StepCtx<'_, P>) -> oxdock_diagnostics::DiagnosticResult<Flow>,
+{
+    let ForDrive {
+        key_var,
+        key_type,
+        val_var,
+        val_type,
+        in_expr,
+        site,
+    } = *drive;
     let iterable = super::args::evaluate_expr(in_expr, cx)?;
     let clean_val_var = strip_sigil(val_var).to_string();
-    let val_tag = cx.state.resolve_tag(&val_type)?;
+    let val_tag = cx
+        .state
+        .bound_bind_tag_or_resolve(&clean_val_var, val_type, site)?;
 
     if let Some(items) = iterable.as_list() {
         for (i, item) in items.iter().enumerate() {
             // Each iteration is a scope (same rule as every other
             // block): loop vars live inside it, and ENV/WORKDIR/
             // WORKSPACE mutations revert on every iteration boundary.
-            cx.state.push_scope();
+            // The header opens at the FOR step (the binder's
+            // header-scope rule); re-marking an already-live header
+            // is idempotent, and the per-iteration pop clears it.
+            let unit = super::import::active_unit_key(cx.state);
+            cx.state.enter_scope(&unit, site);
             if let Some(idx_name) = key_var {
                 let clean_idx = strip_sigil(idx_name).to_string();
-                let kt = match &key_type {
-                    Some(name) => cx.state.resolve_tag(name)?,
-                    None => TypeTag::Int,
-                };
+                let kt = resolve_for_key_tag(cx.state, &clean_idx, key_type, site)?
+                    .unwrap_or(TypeTag::Int);
                 cx.state.declare_var(
                     clean_idx,
                     kt.clone(),
@@ -2542,28 +2778,8 @@ pub(crate) fn for_loop<P: ProcessManager>(
                 super::args::coerce_value(item.clone(), &val_tag)?,
             )?;
 
-            let res = super::steps::execute_steps(
-                cx.state,
-                cx.process,
-                body,
-                cx.stdin.clone(),
-                false,
-                cx.out.clone(),
-                cx.err.clone(),
-                cx.out_pipe.clone(),
-                cx.stdin_pipe.clone(),
-                false,
-            );
-            let pop_res = cx.state.pop_scope();
-            let flow = match (res, pop_res) {
-                (Ok(flow), Ok(())) => flow,
-                (Err(e), _) => return Err(e),
-                (Ok(_), Err(e)) => return Err(e),
-            };
-            match flow {
-                Flow::Done | Flow::Continue { .. } => {}
-                Flow::Break { .. } => return Ok(Flow::Done),
-                Flow::Return { .. } => return Ok(flow),
+            if let Some(exit) = run_for_iteration(cx, &mut run_body)? {
+                return Ok(exit);
             }
         }
         return Ok(Flow::Done);
@@ -2575,16 +2791,17 @@ pub(crate) fn for_loop<P: ProcessManager>(
         keys.sort();
 
         // Map keys are strings: only a STRING key binding is valid here.
-        let kt = match &key_type {
-            Some(name) => cx.state.resolve_tag(name)?,
-            None => TypeTag::String,
-        };
+        let kt = resolve_for_key_tag(cx.state, &clean_key_var, key_type, site)?
+            .unwrap_or(TypeTag::String);
         if !matches!(kt, TypeTag::String) {
             return Err(diag::eval_for_map_key_type(kt.name()));
         }
         for k in keys {
             let v = map[&k].clone();
-            cx.state.push_scope();
+            // Same header-scope rule as the list arm: the FOR step
+            // opens the scope the binder walked.
+            let unit = super::import::active_unit_key(cx.state);
+            cx.state.enter_scope(&unit, site);
             cx.state.declare_var(
                 clean_key_var.clone(),
                 TypeTag::String,
@@ -2596,28 +2813,8 @@ pub(crate) fn for_loop<P: ProcessManager>(
                 super::args::coerce_value(v, &val_tag)?,
             )?;
 
-            let res = super::steps::execute_steps(
-                cx.state,
-                cx.process,
-                body,
-                cx.stdin.clone(),
-                false,
-                cx.out.clone(),
-                cx.err.clone(),
-                cx.out_pipe.clone(),
-                cx.stdin_pipe.clone(),
-                false,
-            );
-            let pop_res = cx.state.pop_scope();
-            let flow = match (res, pop_res) {
-                (Ok(flow), Ok(())) => flow,
-                (Err(e), _) => return Err(e),
-                (Ok(_), Err(e)) => return Err(e),
-            };
-            match flow {
-                Flow::Done | Flow::Continue { .. } => {}
-                Flow::Break { .. } => return Ok(Flow::Done),
-                Flow::Return { .. } => return Ok(flow),
+            if let Some(exit) = run_for_iteration(cx, &mut run_body)? {
+                return Ok(exit);
             }
         }
         return Ok(Flow::Done);
@@ -2625,28 +2822,149 @@ pub(crate) fn for_loop<P: ProcessManager>(
     Err(diag::eval_for_needs_list_or_map(&iterable))
 }
 
+pub(crate) fn for_loop<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: ForLoop<'_>,
+) -> oxdock_diagnostics::DiagnosticResult<Flow> {
+    let ForLoop {
+        key_var,
+        key_type,
+        val_var,
+        val_type,
+        in_expr,
+        body,
+        site,
+    } = args;
+    let drive = ForDrive {
+        key_var,
+        key_type,
+        val_var,
+        val_type,
+        in_expr,
+        site,
+    };
+    for_with(cx, &drive, |cx| {
+        super::steps::execute_steps(super::steps::ExecuteSteps {
+            state: cx.state,
+            process: cx.process,
+            steps: body,
+            stdin: cx.stdin.clone(),
+            expose_stdin: false,
+            out: cx.out.clone(),
+            err: cx.err.clone(),
+            out_pipe: cx.out_pipe.clone(),
+            stdin_pipe: cx.stdin_pipe.clone(),
+            wait_at_end: false,
+        })
+    })
+}
+
+/// Bound `FOR` inputs: the bound head expression plus body alongside
+/// their 1:1 raw mirrors (needle windows and error spans ride raw),
+/// with the loop-variable spellings borrowed from the bound payload.
+/// One struct parameter so the loop shape never becomes positional
+/// soup.
+pub(crate) struct ForLoopBound<'a> {
+    pub(crate) key_var: Option<&'a str>,
+    pub(crate) key_type: Option<&'a str>,
+    pub(crate) val_var: &'a str,
+    pub(crate) val_type: &'a str,
+    pub(crate) in_expr: &'a Expr,
+    pub(crate) bound: &'a [BoundStep],
+    pub(crate) raw: &'a [Step],
+    pub(crate) site: DefSite,
+}
+
+/// Bound mirror of [`for_loop`]: the same enumeration lifecycle over
+/// the bound executor. The bound body dispatches (unmigrated inner
+/// compounds ride the carried raw slice through the `Legacy`
+/// re-dispatch); declarations evaluate against live state exactly like
+/// the raw owner. `Break` is consumed into `Done`, `Return` propagates
+/// unexamined.
+pub(crate) fn for_loop_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: ForLoopBound<'_>,
+) -> oxdock_diagnostics::DiagnosticResult<Flow> {
+    let ForLoopBound {
+        key_var,
+        key_type,
+        val_var,
+        val_type,
+        in_expr,
+        bound,
+        raw,
+        site,
+    } = args;
+    let drive = ForDrive {
+        key_var,
+        key_type,
+        val_var,
+        val_type,
+        in_expr,
+        site,
+    };
+    for_with(cx, &drive, |cx| {
+        super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+            state: cx.state,
+            process: cx.process,
+            bound,
+            steps: raw,
+            stdin: cx.stdin.clone(),
+            expose_stdin: false,
+            out: cx.out.clone(),
+            err: cx.err.clone(),
+            out_pipe: cx.out_pipe.clone(),
+            stdin_pipe: cx.stdin_pipe.clone(),
+            wait_at_end: false,
+        })
+    })
+}
+
 /// Define a user function (`FUNC NAME($p: TYPE, ...) { ... }}).
 /// Copy-on-write into a fresh registry Arc so `fork()` sharers keep the
 /// old view, while `push_scope`/`pop_scope` snapshots revert nested
 /// definitions on block exit.
+pub(crate) struct DefineFunc<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) params: &'a [oxdock_parser::SpelledParam],
+    pub(crate) return_type: &'a str,
+    pub(crate) is_async: bool,
+    pub(crate) body: &'a [Step],
+    pub(crate) bound_body: Option<std::sync::Arc<[BoundStep]>>,
+    pub(crate) site: DefSite,
+}
+
 pub(crate) fn define_func<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
-    name: &str,
-    params: &[(String, String, bool)],
-    return_type: &str,
-    is_async: bool,
-    body: &[Step],
+    def: DefineFunc<'_>,
 ) -> DiagnosticResult<()> {
-    // Resolve param and return type names where the directory lives, so the
-    // registry only ever holds tags. Unknown names fail here naming
-    // the function and every known type and schema. Resolution scopes
-    // to the defining file's unit (owner on the module stack), never
-    // the importer's active unit, so `CONFIG` in lib resolves in lib.
+    let DefineFunc {
+        name,
+        params,
+        return_type,
+        is_async,
+        body,
+        bound_body,
+        site,
+    } = def;
+    // Resolution scopes to the defining file's unit (owner on the
+    // module stack), never the importer's active unit. Exact
+    // `site` coordinates select the bound signature; the
+    // unit-top cache gate enforces unconditional executed imports.
     let owner_unit = super::import::unit_key(cx.state.current_module().as_deref()).to_string();
-    let resolved = super::resolve_script_params_for_unit(cx.state, &owner_unit, name, params)?;
-    let return_tag = cx.state.resolve_tag_for_unit(&owner_unit, return_type)?;
-    cx.state
-        .check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
+    let super::native::ResolvedFuncSig {
+        params: resolved,
+        return_tag,
+    } = super::native::bound_func_sig_or_resolve_for_unit(
+        cx.state,
+        &super::native::FuncSigResolve {
+            unit: &owner_unit,
+            name,
+            params,
+            return_spelling: return_type,
+            site,
+        },
+    )?;
     // Runtime counterpart of the parse-time scope validation; the single
     // registry owns the reserved, duplicate, and shadowing rules. The
     // owner is the innermost module on the stack (lexically enclosing
@@ -2670,30 +2988,45 @@ pub(crate) fn define_func<P: ProcessManager>(
         && cx.state.functions.scope_depth()
             == cx.state.func_floors.last().copied().unwrap_or(0) + 1;
     let def_jail = at_file_top.then(|| (cx.state.fs.selection(), cx.state.cwd.clone()));
+    // Share the unit's `top_funcs` body for this exact definition
+    // site (allocated once at load), instead of cloning the step
+    // vector per definition execution. Nested and block-local defs
+    // match no top-level frame and take the fresh-`Arc` fallback.
+    let shared_body: Arc<[Step]> = cx
+        .state
+        .modules
+        .get(&owner_unit)
+        .and_then(|record| record.top_funcs.get(name))
+        .and_then(|defs| defs.iter().find(|raw| raw.site == site))
+        .map(|raw| Arc::clone(&raw.body))
+        .unwrap_or_else(|| Arc::from(body));
     cx.state.functions.define_script(
         name,
         &resolved,
         return_tag,
         return_type,
         is_async,
-        body,
+        shared_body,
+        bound_body,
         owner.as_deref(),
         def_jail.clone(),
+        site,
     )?;
     if let Some(jail) = def_jail {
         // One unit lookup: the entry record lives under the sentinel
         // like any module, so jail sealing shares the frame-walk view.
+        // The seal keys on the executing definition site,
+        // the same identity the body lookup above and the bound
+        // signature use: a guard-skipped sibling with identical
+        // params stays unsealed, and re-execution never seals a
+        // never-run overload.
         let bucket = cx
             .state
             .modules
-            .get_mut(super::import::unit_key(owner.as_deref()))
+            .get_mut(&owner_unit)
             .map(|record| &mut record.top_funcs);
         if let Some(defs) = bucket.and_then(|tops| tops.get_mut(name))
-            && let Some(raw) = defs.iter_mut().find(|r| {
-                r.jail.is_none()
-                    && r.params == params
-                    && oxdock_parser::guard_option_allows(r.guard.as_ref(), &cx.state.envs)
-            })
+            && let Some(raw) = defs.iter_mut().find(|r| r.jail.is_none() && r.site == site)
         {
             raw.jail = Some(jail.clone());
         }
@@ -2714,18 +3047,37 @@ pub(crate) fn define_func<P: ProcessManager>(
 /// frame-walk hits, so arity, tags, and metadata can never disagree
 /// across lookup paths.
 fn build_script_entry<P: ProcessManager>(
-    state: &mut ExecState<P>,
+    state: &ExecState<P>,
     name: &str,
     raw: &RawFuncDef,
     module: Option<String>,
 ) -> oxdock_diagnostics::DiagnosticResult<super::native::FuncEntry<P>> {
-    let resolved_params = super::native::resolve_script_params(state, name, &raw.params)?;
-    let return_tag = state
-        .resolve_tag(&raw.return_spelling)
-        .map_err(|err| diag::eval_call_return_tag_failed(name, err))?;
-    state.check_return_tag(&format!("function `{name}` returns"), &return_tag)?;
+    // Unit-top frame hits reuse compile-once signatures and proofs;
+    // forward refs and skipped harvests fall back to defining-unit
+    // spelling resolve. Exact `site` coordinates prevent
+    // shadowed `L::T` functions from aliasing; the cache gate
+    // enforces unconditional executed imports.
+    let unit = super::import::unit_key(module.as_deref()).to_string();
+    let super::native::ResolvedFuncSig {
+        params: resolved_params,
+        return_tag,
+    } = super::native::bound_func_sig_or_resolve_for_unit(
+        state,
+        &super::native::FuncSigResolve {
+            unit: &unit,
+            name,
+            params: &raw.params,
+            return_spelling: &raw.return_spelling,
+            site: raw.site,
+        },
+    )?;
+    // Retained bound body for this exact definition site: file
+    // imports and harvests share the same lookup, so frame-walk
+    // materializations dispatch bound exactly like executed
+    // definitions. `None` for never-bound paths, which run raw.
+    let bound_body = state.closure.bound_func_body(&unit, name, raw.site);
     Ok(super::native::FuncEntry {
-        meta: super::native::FuncMeta {
+        meta: Arc::new(super::native::FuncMeta {
             name: name.to_string(),
             module: module.clone().unwrap_or_default(),
             kind: super::native::FuncKind::Script,
@@ -2747,20 +3099,24 @@ fn build_script_entry<P: ProcessManager>(
             summary: "DSL-defined function.",
             docs: "Defined via FUNC in script.",
             examples: &[],
-        },
-        body: FuncBody::Script(super::native::FuncDefData {
-            params: resolved_params,
-            return_type: return_tag,
-            return_spelling: raw.return_spelling.clone(),
-            is_async: raw.is_async,
-            body: raw.body.clone(),
-            module,
-            // Sealed at definition execution, carried here: the frame
-            // walk serves the def as its file left it, never caller
-            // ambient. `None` for never-executed defs (forward refs,
-            // skipped harvests); the file fallback applies instead.
-            def_jail: raw.jail.clone(),
         }),
+        body: FuncBody::Script(super::native::SharedFuncDef::new(
+            super::native::FuncDefData {
+                params: resolved_params,
+                return_type: return_tag,
+                return_spelling: raw.return_spelling.clone(),
+                is_async: raw.is_async,
+                body: Arc::clone(&raw.body),
+                bound_body,
+                site: raw.site,
+                module,
+                // Sealed at definition execution, carried here: the frame
+                // walk serves the def as its file left it, never caller
+                // ambient. `None` for never-executed defs (forward refs,
+                // skipped harvests); the file fallback applies instead.
+                def_jail: raw.jail.clone(),
+            },
+        )),
     })
 }
 
@@ -2812,7 +3168,7 @@ pub(crate) fn resolve_call_entry<P: ProcessManager>(
             _ => match super::import::find_script_site(cx.state, name)? {
                 Some(super::import::ScriptSite::Live(entry)) => entry,
                 Some(super::import::ScriptSite::File { raw, unit }) => {
-                    build_script_entry(cx.state, name, &raw, unit)?
+                    build_script_entry(cx.state, name, raw, unit)?
                 }
                 None => {
                     return Err(diag::eval_call_unknown(
@@ -2883,6 +3239,28 @@ pub(crate) fn call_func_value<P: ProcessManager>(
     execute_call_entry(cx, name, entry, arg_vals, false)
 }
 
+/// Single owner for the call-body flow mapping: a completed body
+/// yields `""`, `RETURN` yields its value, while stray `BREAK` /
+/// `CONTINUE` crossing the function boundary become step-numbered
+/// errors naming the callee. Raw and bound callee bodies share it,
+/// so the arms live once no matter how many executors ride below.
+fn map_call_body_flow(flow: Flow, name: &str) -> DiagnosticResult<Value> {
+    match flow {
+        Flow::Done => Ok(Value::string(String::new())),
+        Flow::Return { value, .. } => Ok(value),
+        Flow::Break { idx } => Err(diag::eval_call_flow_crosses_func(
+            idx + 1,
+            KEYWORD_BREAK,
+            name,
+        )),
+        Flow::Continue { idx } => Err(diag::eval_call_flow_crosses_func(
+            idx + 1,
+            KEYWORD_CONTINUE,
+            name,
+        )),
+    }
+}
+
 /// Execute a resolved entry with evaluated arguments. Single owner
 /// for the call body; every routed call (statement, expression, RPN
 /// math) ends here. `rpn_only` restricts stateful bodies to RPN-opted
@@ -2931,7 +3309,30 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
             // `ISOLATED` snapshots belong to the caller: the callee
             // env resets below, so inherited scrubs must not leak in.
             let saved_isolated = std::mem::take(&mut cx.state.isolated_stack);
-            cx.state.push_scope();
+            // Lexical scope isolation: the callee executes with
+            // strictly `{owner_root, func}` (see
+            // `park_unit_scopes`), never the caller's block-local
+            // scopes. Same-unit calls from inside a block or arm
+            // would otherwise leave caller bits set throughout the
+            // callee body (and cloned into any `ASYNC` child the
+            // callee spawns). Restored after the call frame pops
+            // below on every exit path.
+            let owner_unit = super::import::unit_key(module_key.as_deref()).to_string();
+            let parked_cursor = cx.state.park_scope_cursor();
+            let saved_owner_scopes = cx.state.park_unit_scopes(&owner_unit);
+            // FuncBody scope marking: resolve the definition's exact
+            // scope in the defining unit's graph, so the callee body
+            // marks its own compile-time scope instead of the
+            // caller's. Unresolvable definitions (nested and
+            // block-local defs, never-bound entries) push a bare
+            // frame, exactly like expression blocks.
+            let func_scope = cx.state.closure.scopes.get(&owner_unit).and_then(|graph| {
+                super::type_binder::func_scope_id(graph, super::base_name(name), def.site)
+            });
+            match func_scope {
+                Some(id) => cx.state.push_mapped_scope(&owner_unit, id),
+                None => cx.state.push_scope(),
+            }
             // Entry file `CONST`s are visible by fallback (#318):
             // `ExecState::entry_const_store` serves the entry init
             // filtered to consts when the caller is entry, so no
@@ -2960,52 +3361,10 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
             // already see the pushed call frame, so no clone, diff,
             // wipe, or restore here: function-local and block-local
             // `IMPORT`s work for types exactly like `FUNC` calls.
-            let owner_unit = super::import::unit_key(module_key.as_deref()).to_string();
-            // Scope resolution to the callee unit. Tables were built
-            // during the static closure; direct-API runs without a
-            // closure build them lazily here from live modules.
-            if !cx
-                .state
-                .type_env
-                .type_registry
-                .units
-                .contains_key(&owner_unit)
-            {
-                let mut raw_bare: HashMap<String, HashMap<String, String>> = HashMap::new();
-                for (unit, record) in cx.state.modules.iter() {
-                    // `ENTRY_UNIT` record holds entry steps when present.
-                    let aliases =
-                        super::typing::collect_type_aliases(&record.steps, &cx.state.type_env)?;
-                    raw_bare.insert(unit.clone(), aliases);
-                }
-                let mut targets_all: HashMap<String, super::native::AliasTargets> = HashMap::new();
-                for unit in raw_bare.keys() {
-                    targets_all.insert(
-                        unit.clone(),
-                        super::import::unit_alias_targets(cx.state, unit),
-                    );
-                }
-                targets_all.insert(
-                    owner_unit.clone(),
-                    super::import::unit_alias_targets(cx.state, &owner_unit),
-                );
-                let mut exports_map: HashMap<String, Vec<String>> = HashMap::new();
-                for (unit, record) in cx.state.modules.iter() {
-                    exports_map.insert(unit.clone(), record.exports.types.clone());
-                }
-                // Direct-API lazy build: no closure harvest scan here,
-                // so bare `IMPORT [TYPE T FROM "f"]` harvests have no
-                // requests to resolve on demand. Anything referencing
-                // such a name fails closed as unknown instead of
-                // silently missing: the closure path above is the
-                // owner for harvest-aware builds.
-                super::typing::build_unit_tables(
-                    &mut cx.state.type_env,
-                    &raw_bare,
-                    &targets_all,
-                    &exports_map,
-                    &[],
-                )?;
+            // (`owner_unit` resolved once at the call-frame push
+            // above; the frozen namespace reads the same key.)
+            if !cx.state.closure.type_aliases.contains_key(&owner_unit) {
+                return Err(diag::eval_closure_missing(&owner_unit));
             }
             // Module-owned bodies execute with their module on the
             // context stack, so name resolution falls back to the
@@ -3057,10 +3416,10 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                 // pattern with no unsafe.
                 let unit_key = super::import::unit_key(def.module.as_deref()).to_string();
                 let call_depth = cx.state.scope_stack.len();
-                cx.state.call_alias_frames.push(CallAliasFrame {
+                cx.state.call_site_frames.push(CallSiteFrame {
                     unit: unit_key,
                     depth: call_depth,
-                    targets: HashMap::new(),
+                    sites: super::closure::ImportSiteSet::new(),
                 });
                 // Frame floor for the nested walk (#322): scope frames
                 // at or above this index belong to the current call;
@@ -3073,41 +3432,53 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                     for ((pname, ptype, _), pval) in def.params.iter().zip(arg_vals) {
                         cx.state.declare_var(pname.clone(), ptype.clone(), pval)?;
                     }
-                    super::steps::execute_steps(
-                        cx.state,
-                        cx.process,
-                        &def.body,
-                        cx.stdin.clone(),
-                        false,
-                        cx.out.clone(),
-                        cx.err.clone(),
-                        cx.out_pipe.clone(),
-                        cx.stdin_pipe.clone(),
-                        false,
-                    )
+                    // Bound callee bodies dispatch through the bound
+                    // program over the carried raw slice (length and
+                    // needle bookkeeping ride raw); never-bound
+                    // definitions (raw-only tests, forward refs without
+                    // retention) run the raw body. Length divergence
+                    // fails closed before any body step runs.
+                    if let Some(bound_body) = def.bound_body.as_deref() {
+                        if bound_body.len() != def.body.len() {
+                            return Err(diag::eval_closure_missing_scope_diverged());
+                        }
+                        super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+                            state: cx.state,
+                            process: cx.process,
+                            bound: bound_body,
+                            steps: &def.body,
+                            stdin: cx.stdin.clone(),
+                            expose_stdin: false,
+                            out: cx.out.clone(),
+                            err: cx.err.clone(),
+                            out_pipe: cx.out_pipe.clone(),
+                            stdin_pipe: cx.stdin_pipe.clone(),
+                            wait_at_end: false,
+                        })
+                    } else {
+                        super::steps::execute_steps(super::steps::ExecuteSteps {
+                            state: cx.state,
+                            process: cx.process,
+                            steps: &def.body,
+                            stdin: cx.stdin.clone(),
+                            expose_stdin: false,
+                            out: cx.out.clone(),
+                            err: cx.err.clone(),
+                            out_pipe: cx.out_pipe.clone(),
+                            stdin_pipe: cx.stdin_pipe.clone(),
+                            wait_at_end: false,
+                        })
+                    }
                 })();
                 // Unconditional pops before `?` propagates: errors and
                 // early boundary exits never leak frames, matching
                 // `pop_scope` below. (Panics propagate without popping,
                 // exactly like the scope stack: no `catch_unwind`
                 // anywhere unwraps them.)
-                let _ = cx.state.call_alias_frames.pop();
+                let _ = cx.state.call_site_frames.pop();
                 let _ = cx.state.func_floors.pop();
                 let flow = flow?;
-                match flow {
-                    Flow::Done => Ok(Value::string(String::new())),
-                    Flow::Return { value, .. } => Ok(value),
-                    Flow::Break { idx } => Err(diag::eval_call_flow_crosses_func(
-                        idx + 1,
-                        KEYWORD_BREAK,
-                        name,
-                    )),
-                    Flow::Continue { idx } => Err(diag::eval_call_flow_crosses_func(
-                        idx + 1,
-                        KEYWORD_CONTINUE,
-                        name,
-                    )),
-                }
+                map_call_body_flow(flow, name)
             })();
             let pop_res = cx.state.pop_scope();
             if let Some(saved) = saved_vars {
@@ -3117,6 +3488,12 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                 cx.state.const_scopes = saved;
             }
             cx.state.isolated_stack = saved_isolated;
+            // Lexical scope restore: the caller's exact cursor and
+            // unit set return (including across recursive calls),
+            // discarding whatever the callee marked.
+            cx.state.restore_scope_cursor(parked_cursor);
+            cx.state
+                .restore_unit_scopes(&owner_unit, saved_owner_scopes);
             cx.state.call_depth -= 1;
             let _ = cx.state.module_stack.pop();
             return match (outcome, pop_res) {
@@ -3156,31 +3533,52 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
 }
 
 /// Evaluate an inline block to a value (`LET $a: STRING = { ... }`): the
-/// zero-arg sibling of [`call_func_value`]. The body runs inline on the
-/// current thread with inherited stdio in a fresh variable scope; the
-/// nearest `RETURN` is the block's value and fallthrough yields `""`
-/// (both type-checked by the caller's `declare_var`/`mutate_var`).
-/// `BREAK`/`CONTINUE` escaping the body are boundary errors, and inner
-/// `CALL`s keep their own function boundary, so a `RETURN` inside one
-/// never leaks into the block.
+/// zero-arg sibling of [`call_func_value`]. The bound body runs inline
+/// on the current thread with inherited stdio in a fresh variable
+/// scope; the nearest `RETURN` is the block's value and fallthrough
+/// yields `""` (both type-checked by the caller's
+/// `declare_var`/`mutate_var`). `BREAK`/`CONTINUE` escaping the body
+/// are boundary errors, and inner `CALL`s keep their own function
+/// boundary, so a `RETURN` inside one never leaks into the block.
+/// Empty bodies yield `""` without retention; non-empty bodies resolve
+/// the pre-lowered body through the retained block table (first-step
+/// site under the active unit) and fail closed on miss or length
+/// divergence, never raw.
 pub(crate) fn block_value<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     body: &[Step],
 ) -> oxdock_diagnostics::DiagnosticResult<Value> {
+    if body.is_empty() {
+        cx.state.push_scope();
+        let pop_res = cx.state.pop_scope();
+        return match pop_res {
+            Ok(()) => Ok(Value::string(String::new())),
+            Err(e) => Err(e),
+        };
+    }
+    let unit = super::import::active_unit_key(cx.state);
+    let site = super::type_binder::DefSite::from_step(&body[0]);
+    let Some(bound) = cx.state.closure.bound_block(&unit, site) else {
+        return Err(super::diagnostics::eval_closure_missing_block(&unit, &site));
+    };
+    if bound.len() != body.len() {
+        return Err(super::diagnostics::eval_closure_missing_scope_diverged());
+    }
     cx.state.push_scope();
     let outcome: oxdock_diagnostics::DiagnosticResult<Value> = (|| {
-        let flow = super::steps::execute_steps(
-            cx.state,
-            cx.process,
-            body,
-            cx.stdin.clone(),
-            false,
-            cx.out.clone(),
-            cx.err.clone(),
-            cx.out_pipe.clone(),
-            cx.stdin_pipe.clone(),
-            false,
-        )?;
+        let flow = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+            state: cx.state,
+            process: cx.process,
+            bound: &bound,
+            steps: body,
+            stdin: cx.stdin.clone(),
+            expose_stdin: false,
+            out: cx.out.clone(),
+            err: cx.err.clone(),
+            out_pipe: cx.out_pipe.clone(),
+            stdin_pipe: cx.stdin_pipe.clone(),
+            wait_at_end: false,
+        })?;
         match flow {
             Flow::Done => Ok(Value::string(String::new())),
             Flow::Return { value, .. } => Ok(value),
@@ -3217,11 +3615,23 @@ pub(crate) fn handle_return<P: ProcessManager>(
 /// execute the body in a fresh per-iteration scope, and honor
 /// `BREAK`/`CONTINUE`. A `RETURN` inside propagates to the enclosing
 /// `call_func`; anything else yields Done.
-pub(crate) fn while_loop<P: ProcessManager>(
+/// Single owner for the `WHILE` loop lifecycle: cancel check,
+/// condition evaluation, per-iteration body run, and the
+/// `Break`-consumes / `Return`-propagates mapping. Raw and bound
+/// bodies share it, so the loop rule lives once no matter how many
+/// executors ride below; each caller passes only its inner run. The
+/// per-iteration scope frame rides the shared scoped runners (which
+/// own the arm-open rule via `with_body_scope`), so no arm-marking
+/// logic duplicates here.
+fn while_with<P, F>(
     cx: &mut StepCtx<'_, P>,
     cond: &Expr,
-    body: &[Step],
-) -> oxdock_diagnostics::DiagnosticResult<Flow> {
+    mut run_body: F,
+) -> oxdock_diagnostics::DiagnosticResult<Flow>
+where
+    P: ProcessManager,
+    F: FnMut(&mut StepCtx<'_, P>) -> oxdock_diagnostics::DiagnosticResult<Flow>,
+{
     use std::sync::atomic::Ordering;
     loop {
         if cx.state.cancel_token.load(Ordering::SeqCst) {
@@ -3231,31 +3641,77 @@ pub(crate) fn while_loop<P: ProcessManager>(
         if !super::args::is_truthy(&val)? {
             return Ok(Flow::Done);
         }
-        cx.state.push_scope();
-        let res = super::steps::execute_steps(
-            cx.state,
-            cx.process,
-            body,
-            cx.stdin.clone(),
-            false,
-            cx.out.clone(),
-            cx.err.clone(),
-            cx.out_pipe.clone(),
-            cx.stdin_pipe.clone(),
-            false,
-        );
-        let pop_res = cx.state.pop_scope();
-        let flow = match (res, pop_res) {
-            (Ok(flow), Ok(())) => flow,
-            (Err(e), _) => return Err(e),
-            (Ok(_), Err(e)) => return Err(e),
-        };
-        match flow {
+        match run_body(cx)? {
             Flow::Done | Flow::Continue { .. } => {}
             Flow::Break { .. } => return Ok(Flow::Done),
-            Flow::Return { .. } => return Ok(flow),
+            flow @ Flow::Return { .. } => return Ok(flow),
         }
     }
+}
+
+pub(crate) fn while_loop<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    cond: &Expr,
+    body: &[Step],
+) -> oxdock_diagnostics::DiagnosticResult<Flow> {
+    while_with(cx, cond, |scoped| {
+        super::steps::execute_scoped_steps(
+            scoped.state,
+            scoped.process,
+            body,
+            scoped.stdin.clone(),
+            false,
+            scoped.out.clone(),
+            scoped.err.clone(),
+            scoped.out_pipe.clone(),
+            scoped.stdin_pipe.clone(),
+            false,
+        )
+    })
+}
+
+/// Bound mirror of [`while_loop`]: the same loop lifecycle over the
+/// bound scoped executor. The bound body dispatches (unmigrated inner
+/// compounds ride the carried raw slice through the `Legacy`
+/// re-dispatch); the raw body carries needle windows and error
+/// spans. `Break` is consumed into `Done`, `Return` propagates
+/// unexamined, exactly like the raw owner.
+pub(crate) fn while_loop_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    cond: &Expr,
+    bound: &[BoundStep],
+    raw: &[Step],
+) -> oxdock_diagnostics::DiagnosticResult<Flow> {
+    while_with(cx, cond, |scoped| {
+        super::steps::execute_bound_scoped_steps(super::steps::BoundProgramArgs {
+            state: scoped.state,
+            process: scoped.process,
+            bound,
+            steps: raw,
+            stdin: scoped.stdin.clone(),
+            expose_stdin: false,
+            out: scoped.out.clone(),
+            err: scoped.err.clone(),
+            out_pipe: scoped.out_pipe.clone(),
+            stdin_pipe: scoped.stdin_pipe.clone(),
+            wait_at_end: false,
+        })
+    })
+}
+
+/// Single owner for `FOR` key tags: typed keys serve the bound tag
+/// through the unit-top gate, untyped keys iterate positionally and
+/// never resolve. Both the list and map arms share it, so the two
+/// spellings can never disagree on the tag rule.
+fn resolve_for_key_tag<P: ProcessManager>(
+    state: &ExecState<P>,
+    clean_key: &str,
+    key_type: Option<&str>,
+    site: DefSite,
+) -> DiagnosticResult<Option<TypeTag>> {
+    key_type
+        .map(|spelling| state.bound_bind_tag_or_resolve(clean_key, spelling, site))
+        .transpose()
 }
 
 pub(crate) fn assign<P: ProcessManager>(
@@ -3264,10 +3720,13 @@ pub(crate) fn assign<P: ProcessManager>(
     decl_type: String,
     expr: &Expr,
     is_const: bool,
+    site: DefSite,
 ) -> DiagnosticResult<()> {
     let value = super::args::evaluate_expr(expr, cx)?;
     let clean_var = strip_sigil(var).to_string();
-    let tag = cx.state.resolve_tag(&decl_type)?;
+    let tag = cx
+        .state
+        .bound_bind_tag_or_resolve(&clean_var, &decl_type, site)?;
     cx.state.declare_binding(clean_var, tag, value, is_const)?;
     Ok(())
 }
@@ -3303,19 +3762,60 @@ pub(crate) fn set_var_value<P: ProcessManager>(
 /// payload (or `""` on fallthrough), coerced to the declared type.
 /// A `TIMEOUT`-wrapped single command captures exactly what the bare
 /// command captures, with the tightest deadline enforced around it.
-pub(crate) fn assign_capture<P: ProcessManager>(
-    cx: &mut StepCtx<'_, P>,
-    generation: usize,
-    idx: usize,
-    var: &str,
-    decl_type: String,
-    cmd: &StepKind,
+/// Capture-bind inputs bundled so the flow and pipeline call sites
+/// share one signature: coordinates ride alongside the declaration
+/// for the bound-tag lookup, never as positional extras.
+pub(crate) struct AssignCapture<'a> {
+    pub(crate) generation: usize,
+    pub(crate) idx: usize,
+    pub(crate) var: &'a str,
+    pub(crate) decl_type: &'a str,
+    pub(crate) cmd: &'a StepKind,
+    pub(crate) is_const: bool,
+    pub(crate) site: DefSite,
+}
+
+/// Capture declaration header shared by the raw and bound capture
+/// owners: the declared name plus type, const flag, and definition
+/// site for the bound-tag lookup. One struct parameter so the fast
+/// paths plus the sink tail never restate the header per executor.
+struct CaptureHeader<'a> {
+    var: &'a str,
+    decl_type: &'a str,
     is_const: bool,
-) -> oxdock_diagnostics::DiagnosticResult<Flow> {
+    site: DefSite,
+}
+
+/// Single owner for the capture lifecycle: the `RETURN`-payload
+/// shortcut for `CALL` plus whole-file `IMPORT` (stdout-pipe guard,
+/// deadline arm/disarm, stream resolution against the raw shape
+/// probe, binding declaration) and the stdout-sink tail (spill
+/// buffer, flow mapping, strict UTF-8 drain, binding declaration).
+/// Raw and bound share it, so the guard plus ordering rules live
+/// once; each caller passes only its peel over its own kind, the raw
+/// command for the shape probe, and its inner run over its own
+/// executor.
+fn assign_capture_with<P, F>(
+    cx: &mut StepCtx<'_, P>,
+    header: CaptureHeader<'_>,
+    peeled: PeeledCapture<'_>,
+    raw_cmd: &StepKind,
+    run_sink: F,
+) -> oxdock_diagnostics::DiagnosticResult<Flow>
+where
+    P: ProcessManager,
+    F: FnOnce(StepCtx<'_, P>) -> oxdock_diagnostics::DiagnosticResult<Flow>,
+{
     use std::sync::Arc;
 
+    let CaptureHeader {
+        var,
+        decl_type,
+        is_const,
+        site,
+    } = header;
     let kw = if is_const { KEYWORD_CONST } else { KEYWORD_LET };
-    match peel_capture_command(cx, cmd)? {
+    match peeled {
         PeeledCapture::Import {
             bindings,
             path,
@@ -3338,7 +3838,7 @@ pub(crate) fn assign_capture<P: ProcessManager>(
             } else {
                 (|| {
                     let (step_stdin, expose_stdin, step_stdout, step_stderr, out_pipe, stdin_pipe) =
-                        resolve_io_streams(cx, &bindings, cmd)?;
+                        resolve_io_streams(cx, &bindings, raw_cmd)?;
                     let state = &mut *cx.state;
                     let process = &mut *cx.process;
                     let mut sub_cx = super::steps::StepCtx {
@@ -3353,13 +3853,18 @@ pub(crate) fn assign_capture<P: ProcessManager>(
                         // `IMPORT` layers never carry a terminal: lowering rejects
                         // `tty` outside `RUN` before execution reaches them.
                         tty: None,
+                        // Same step under IO layers: the sub-context
+                        // resolves the step's own site, never unknown.
+                        site: cx.site,
                     };
                     super::import::import_file(&mut sub_cx, path, alias)
                 })()
             };
             let value = disarm_deadline(cx, guard, deadline, result)?;
             let clean_var = strip_sigil(var).to_string();
-            let tag = cx.state.resolve_tag(&decl_type)?;
+            let tag = cx
+                .state
+                .bound_bind_tag_or_resolve(&clean_var, decl_type, site)?;
             cx.state.declare_binding(clean_var, tag, value, is_const)?;
             return Ok(Flow::Done);
         }
@@ -3385,7 +3890,7 @@ pub(crate) fn assign_capture<P: ProcessManager>(
             } else {
                 (|| {
                     let (step_stdin, expose_stdin, step_stdout, step_stderr, out_pipe, stdin_pipe) =
-                        resolve_io_streams(cx, &bindings, cmd)?;
+                        resolve_io_streams(cx, &bindings, raw_cmd)?;
                     // Reborrow state/process for the sub-context; `cx` is unused below.
                     let state = &mut *cx.state;
                     let process = &mut *cx.process;
@@ -3401,13 +3906,18 @@ pub(crate) fn assign_capture<P: ProcessManager>(
                         // `CALL` layers never carry a terminal: lowering rejects
                         // `tty` outside `RUN` before execution reaches them.
                         tty: None,
+                        // Same step under IO layers: the sub-context
+                        // resolves the step's own site, never unknown.
+                        site: cx.site,
                     };
                     call_func_value(&mut sub_cx, name, args)
                 })()
             };
             let value = disarm_deadline(cx, guard, deadline, result)?;
             let clean_var = strip_sigil(var).to_string();
-            let tag = cx.state.resolve_tag(&decl_type)?;
+            let tag = cx
+                .state
+                .bound_bind_tag_or_resolve(&clean_var, decl_type, site)?;
             cx.state.declare_binding(clean_var, tag, value, is_const)?;
             return Ok(Flow::Done);
         }
@@ -3415,24 +3925,25 @@ pub(crate) fn assign_capture<P: ProcessManager>(
     }
     let sink = Arc::new(super::capture::new_spill_buffer());
     let capture_out = Some(StreamHandle::Stream(sink.writer()));
-    let flow = super::steps::execute_single_step_with_generation(
-        cx.state,
-        cx.process,
-        cmd,
-        generation,
-        idx,
-        cx.stdin.clone(),
-        cx.expose_stdin,
-        capture_out,
-        cx.err.clone(),
+    let inner = StepCtx {
+        state: cx.state,
+        process: cx.process,
+        stdin: cx.stdin.clone(),
+        expose_stdin: cx.expose_stdin,
+        out: capture_out,
+        err: cx.err.clone(),
         // Capture owns stdout (parse rejects stdout pipes here), so there
         // is no backend to carry.
-        None,
-        None,
+        out_pipe: None,
+        stdin_pipe: None,
         // A `WITH_IO [tty]` capture re-resolves its own request when the
         // inner step runs through `with_io`; ambient carriage stays empty.
-        cx.tty,
-    )?;
+        tty: cx.tty,
+        // Same step under capture: the inner dispatch resolves the
+        // step's own site, never unknown.
+        site: cx.site,
+    };
+    let flow = run_sink(inner)?;
     match flow {
         Flow::Done => {}
         Flow::Break { idx } => {
@@ -3452,10 +3963,142 @@ pub(crate) fn assign_capture<P: ProcessManager>(
         .drain_string_strict()
         .map_err(|err| diag::eval_capture_not_utf8(kw, var, err))?;
     let clean_var = strip_sigil(var).to_string();
-    let tag = cx.state.resolve_tag(&decl_type)?;
+    let tag = cx
+        .state
+        .bound_bind_tag_or_resolve(&clean_var, decl_type, site)?;
     cx.state
         .declare_binding(clean_var, tag, Value::string(text), is_const)?;
     Ok(Flow::Done)
+}
+
+pub(crate) fn assign_capture<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: AssignCapture<'_>,
+) -> oxdock_diagnostics::DiagnosticResult<Flow> {
+    let AssignCapture {
+        generation,
+        idx,
+        var,
+        decl_type,
+        cmd,
+        is_const,
+        site,
+    } = args;
+    let peeled = peel_capture_command(cx, cmd)?;
+    assign_capture_with(
+        cx,
+        CaptureHeader {
+            var,
+            decl_type,
+            is_const,
+            site,
+        },
+        peeled,
+        cmd,
+        |inner| {
+            super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+                state: inner.state,
+                process: inner.process,
+                cmd,
+                generation,
+                idx,
+                stdin: inner.stdin,
+                expose_stdin: inner.expose_stdin,
+                out: inner.out,
+                err: inner.err,
+                out_pipe: inner.out_pipe,
+                stdin_pipe: inner.stdin_pipe,
+                tty: inner.tty,
+                site: inner.site,
+            })
+        },
+    )
+}
+
+/// Bound capture-bind inputs bundled: the bound declaration header
+/// plus the bound inner command alongside its 1:1 raw mirror (stream
+/// resolution plus the terminal rule ride raw, byte-identical) and
+/// the enclosing step for fail-closed coordinates plus assertion
+/// identity. One struct parameter, never positional soup.
+pub(crate) struct AssignCaptureBound<'a> {
+    pub(crate) generation: usize,
+    pub(crate) idx: usize,
+    pub(crate) var: &'a str,
+    pub(crate) decl_type: &'a str,
+    pub(crate) cmd: &'a BoundStepKind,
+    pub(crate) raw_cmd: &'a StepKind,
+    pub(crate) is_const: bool,
+    pub(crate) site: DefSite,
+}
+
+/// Bound mirror of [`assign_capture`]: the same `RETURN`-payload
+/// shortcut for `CALL` plus whole-file `IMPORT` over the bound peel,
+/// otherwise the same stdout-sink path through the bound single-kind
+/// dispatcher. Bindings resolve against live state exactly like raw
+/// (pipe endpoints are runtime lookups, never lowered); the inner
+/// dispatches bound with the carried raw mirror. Assertion generation plus
+/// index ride the parent's, so wrapped asserts key the same windows
+/// as raw; `Flow` maps exactly like raw.
+pub(crate) fn assign_capture_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: AssignCaptureBound<'_>,
+) -> oxdock_diagnostics::DiagnosticResult<Flow> {
+    let AssignCaptureBound {
+        generation,
+        idx,
+        var,
+        decl_type,
+        cmd,
+        raw_cmd,
+        is_const,
+        site,
+    } = args;
+    let peeled = peel_capture_bound(cx, cmd)?;
+    assign_capture_with(
+        cx,
+        CaptureHeader {
+            var,
+            decl_type,
+            is_const,
+            site,
+        },
+        peeled,
+        raw_cmd,
+        |inner| {
+            super::steps::dispatch_bound_kind(
+                inner,
+                super::steps::BoundDispatch {
+                    kind: cmd,
+                    raw: raw_cmd,
+                    idx,
+                    generation,
+                },
+            )
+        },
+    )
+}
+
+/// Single owner for `IF` branch selection: evaluates the head guard
+/// then each `ELSE IF` guard in order, returning the winning branch
+/// (0 = `THEN`, 1-based `ELSE IF` index) or `None` when nothing is
+/// truthy. Raw and bound share it, so evaluation order and
+/// short-circuiting live once; each caller maps the index to its own
+/// body and runs it through its scoped runner, with `ELSE` as the
+/// `None` fallback.
+fn select_if_branch<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    cond: &Expr,
+    else_conds: &[&Expr],
+) -> DiagnosticResult<Option<usize>> {
+    if super::args::is_truthy(&super::args::evaluate_expr(cond, cx)?)? {
+        return Ok(Some(0));
+    }
+    for (idx, else_cond) in else_conds.iter().enumerate() {
+        if super::args::is_truthy(&super::args::evaluate_expr(else_cond, cx)?)? {
+            return Ok(Some(idx + 1));
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn if_then<P: ProcessManager>(
@@ -3465,9 +4108,9 @@ pub(crate) fn if_then<P: ProcessManager>(
     else_ifs: &[(Box<Expr>, Vec<Step>)],
     else_body: &Option<Vec<Step>>,
 ) -> DiagnosticResult<Flow> {
-    let val = super::args::evaluate_expr(cond, cx)?;
-    if super::args::is_truthy(&val)? {
-        return super::steps::execute_scoped_steps(
+    let else_conds: Vec<&Expr> = else_ifs.iter().map(|(guard, _)| guard.as_ref()).collect();
+    match select_if_branch(cx, cond, &else_conds)? {
+        Some(0) => super::steps::execute_scoped_steps(
             cx.state,
             cx.process,
             then_body,
@@ -3478,15 +4121,13 @@ pub(crate) fn if_then<P: ProcessManager>(
             cx.out_pipe.clone(),
             cx.stdin_pipe.clone(),
             false,
-        );
-    }
-    for (else_cond, else_block) in else_ifs {
-        let val = super::args::evaluate_expr(else_cond.as_ref(), cx)?;
-        if super::args::is_truthy(&val)? {
-            return super::steps::execute_scoped_steps(
+        ),
+        Some(idx) => {
+            let (_, body) = &else_ifs[idx - 1];
+            super::steps::execute_scoped_steps(
                 cx.state,
                 cx.process,
-                else_block,
+                body,
                 cx.stdin.clone(),
                 false,
                 cx.out.clone(),
@@ -3494,24 +4135,142 @@ pub(crate) fn if_then<P: ProcessManager>(
                 cx.out_pipe.clone(),
                 cx.stdin_pipe.clone(),
                 false,
-            );
+            )
+        }
+        None => match else_body {
+            Some(body) => super::steps::execute_scoped_steps(
+                cx.state,
+                cx.process,
+                body,
+                cx.stdin.clone(),
+                false,
+                cx.out.clone(),
+                cx.err.clone(),
+                cx.out_pipe.clone(),
+                cx.stdin_pipe.clone(),
+                false,
+            ),
+            None => Ok(Flow::Done),
+        },
+    }
+}
+
+/// Bound `IF` inputs bundled: the bound head guard plus branch bodies
+/// alongside their 1:1 raw mirrors (needle windows and error spans
+/// ride raw). One struct parameter so the branch count never becomes
+/// positional soup.
+pub(crate) struct IfBound<'a> {
+    pub cond: &'a Expr,
+    pub then_bound: &'a [BoundStep],
+    pub else_ifs: &'a [BoundElseIf],
+    pub else_bound: &'a Option<Vec<BoundStep>>,
+    pub then_raw: &'a [Step],
+    pub else_ifs_raw: &'a [(Box<Expr>, Vec<Step>)],
+    pub else_raw: &'a Option<Vec<Step>>,
+}
+
+/// Bound mirror of [`if_then`]: the same branch-selection owner over
+/// the bound scoped executor. Each winning body dispatches bound
+/// (unmigrated inner compounds ride the carried raw slice through the
+/// `Legacy` re-dispatch); a guard-count or `ELSE`-shape mismatch
+/// against the raw mirror is a binder bug, failed closed upfront on
+/// the scope divergence key before guard evaluation. `Flow`
+/// propagates unexamined, exactly like raw.
+pub(crate) fn if_then_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: IfBound<'_>,
+) -> DiagnosticResult<Flow> {
+    let IfBound {
+        cond,
+        then_bound,
+        else_ifs,
+        else_bound,
+        then_raw,
+        else_ifs_raw,
+        else_raw,
+    } = args;
+    if else_ifs.len() != else_ifs_raw.len() || else_bound.is_some() != else_raw.is_some() {
+        return Err(diag::eval_closure_missing_scope_diverged());
+    }
+    let else_conds: Vec<&Expr> = else_ifs.iter().map(|branch| &branch.cond).collect();
+    let run_bound = |cx: &mut StepCtx<'_, P>, bound: &[BoundStep], raw: &[Step]| {
+        super::steps::execute_bound_scoped_steps(super::steps::BoundProgramArgs {
+            state: cx.state,
+            process: cx.process,
+            bound,
+            steps: raw,
+            stdin: cx.stdin.clone(),
+            expose_stdin: false,
+            out: cx.out.clone(),
+            err: cx.err.clone(),
+            out_pipe: cx.out_pipe.clone(),
+            stdin_pipe: cx.stdin_pipe.clone(),
+            wait_at_end: false,
+        })
+    };
+    match select_if_branch(cx, cond, &else_conds)? {
+        Some(0) => run_bound(cx, then_bound, then_raw),
+        Some(idx) => run_bound(cx, &else_ifs[idx - 1].body, &else_ifs_raw[idx - 1].1),
+        None => match (else_bound, else_raw) {
+            (Some(bound), Some(raw)) => run_bound(cx, bound, raw),
+            (None, None) => Ok(Flow::Done),
+            // Unreachable: the shape check above fails closed on any
+            // `Some` / `None` mismatch before guard evaluation.
+            _ => Err(diag::eval_closure_missing_scope_diverged()),
+        },
+    }
+}
+
+/// Single owner for `SWITCH` arm selection: with a discriminant, the
+/// first `CASE` value strictly equal to it wins (values evaluate in
+/// order and stop at the hit, so later calls never run); bare, the
+/// first truthy `CASE` condition wins. Returns the winning arm index,
+/// or `None` when no arm fires (the caller falls back to `DEFAULT`).
+/// Raw and bound share it, so the guard order plus short-circuiting
+/// lives once no matter how many executors ride below; each caller
+/// passes only its guard view.
+fn select_switch_branch<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    discriminant: Option<&Expr>,
+    cases: &[&[Expr]],
+) -> DiagnosticResult<Option<usize>> {
+    if let Some(disc) = discriminant {
+        let target = super::args::evaluate_expr(disc, cx)?;
+        for (idx, values) in cases.iter().enumerate() {
+            for value in values.iter() {
+                let candidate = super::args::evaluate_expr(value, cx)?;
+                if super::args::values_equal(&target, &candidate) {
+                    return Ok(Some(idx));
+                }
+            }
+        }
+    } else {
+        for (idx, conds) in cases.iter().enumerate() {
+            for cond in conds.iter() {
+                let val = super::args::evaluate_expr(cond, cx)?;
+                if super::args::is_truthy(&val)? {
+                    return Ok(Some(idx));
+                }
+            }
         }
     }
-    if let Some(body) = else_body {
-        return super::steps::execute_scoped_steps(
-            cx.state,
-            cx.process,
-            body,
-            cx.stdin.clone(),
-            false,
-            cx.out.clone(),
-            cx.err.clone(),
-            cx.out_pipe.clone(),
-            cx.stdin_pipe.clone(),
-            false,
-        );
+    Ok(None)
+}
+
+/// Single owner for the `SWITCH` arm-run mapping: the winning body
+/// runs, `BREAK` is consumed into `Done` (so an enclosing loop never
+/// sees it), and `CONTINUE` plus `RETURN` propagate unexamined.
+/// Raw and bound share it, so the consume rule lives once; each
+/// caller passes only its inner run.
+fn switch_body_flow<P, F>(cx: &mut StepCtx<'_, P>, run_body: F) -> DiagnosticResult<Flow>
+where
+    P: ProcessManager,
+    F: FnOnce(&mut StepCtx<'_, P>) -> DiagnosticResult<Flow>,
+{
+    match run_body(cx)? {
+        Flow::Break { .. } => Ok(Flow::Done),
+        flow => Ok(flow),
     }
-    Ok(Flow::Done)
 }
 
 /// Execute a `SWITCH`: with a discriminant, the first `CASE` value
@@ -3526,47 +4285,95 @@ pub(crate) fn switch_run<P: ProcessManager>(
     cases: &[(Vec<Expr>, Vec<Step>)],
     default_body: &Option<Vec<Step>>,
 ) -> DiagnosticResult<Flow> {
-    let mut chosen: Option<&Vec<Step>> = None;
-    if let Some(disc) = discriminant {
-        let target = super::args::evaluate_expr(disc, cx)?;
-        'arms: for (values, body) in cases {
-            for value in values {
-                let candidate = super::args::evaluate_expr(value, cx)?;
-                if super::args::values_equal(&target, &candidate) {
-                    chosen = Some(body);
-                    break 'arms;
-                }
-            }
-        }
-    } else {
-        'arms: for (conds, body) in cases {
-            for cond in conds {
-                let val = super::args::evaluate_expr(cond, cx)?;
-                if super::args::is_truthy(&val)? {
-                    chosen = Some(body);
-                    break 'arms;
-                }
-            }
-        }
-    }
-    let body = match chosen.or(default_body.as_ref()) {
-        Some(body) => body,
-        None => return Ok(Flow::Done),
+    let arms: Vec<&[Expr]> = cases.iter().map(|(values, _)| values.as_slice()).collect();
+    let run_raw = |cx: &mut StepCtx<'_, P>, body: &[Step]| {
+        super::steps::execute_scoped_steps(
+            cx.state,
+            cx.process,
+            body,
+            cx.stdin.clone(),
+            false,
+            cx.out.clone(),
+            cx.err.clone(),
+            cx.out_pipe.clone(),
+            cx.stdin_pipe.clone(),
+            false,
+        )
     };
-    match super::steps::execute_scoped_steps(
-        cx.state,
-        cx.process,
-        body,
-        cx.stdin.clone(),
-        false,
-        cx.out.clone(),
-        cx.err.clone(),
-        cx.out_pipe.clone(),
-        cx.stdin_pipe.clone(),
-        false,
-    )? {
-        Flow::Break { .. } => Ok(Flow::Done),
-        flow => Ok(flow),
+    match select_switch_branch(cx, discriminant.as_deref(), &arms)? {
+        Some(idx) => switch_body_flow(cx, |cx| run_raw(cx, &cases[idx].1)),
+        None => match default_body {
+            Some(body) => switch_body_flow(cx, |cx| run_raw(cx, body)),
+            None => Ok(Flow::Done),
+        },
+    }
+}
+
+/// Bound `SWITCH` inputs bundled: the bound discriminant plus arms
+/// alongside their 1:1 raw mirrors (needle windows and error spans
+/// ride raw). One struct parameter so the arm count never becomes
+/// positional soup.
+pub(crate) struct SwitchBound<'a> {
+    pub discriminant: Option<&'a Expr>,
+    pub cases: &'a [BoundSwitchCase],
+    pub default_bound: &'a Option<Vec<BoundStep>>,
+    pub cases_raw: &'a [(Vec<Expr>, Vec<Step>)],
+    pub default_raw: &'a Option<Vec<Step>>,
+}
+
+/// Bound mirror of [`switch_run`]: the same arm-selection owner over
+/// the bound scoped executor. Each winning body dispatches bound
+/// (unmigrated inner compounds ride the carried raw slice through the
+/// `Legacy` re-dispatch); a case-count, per-case value-count, or
+/// `DEFAULT`-shape mismatch against the raw mirror is a binder bug,
+/// failed closed upfront before guard evaluation. `BREAK` is consumed
+/// into `Done` and `CONTINUE` plus `RETURN` propagate unexamined,
+/// exactly like raw.
+pub(crate) fn switch_run_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: SwitchBound<'_>,
+) -> DiagnosticResult<Flow> {
+    let SwitchBound {
+        discriminant,
+        cases,
+        default_bound,
+        cases_raw,
+        default_raw,
+    } = args;
+    if cases.len() != cases_raw.len()
+        || cases
+            .iter()
+            .zip(cases_raw.iter())
+            .any(|(bound_case, raw_case)| bound_case.values.len() != raw_case.0.len())
+        || default_bound.is_some() != default_raw.is_some()
+    {
+        return Err(diag::eval_closure_missing_scope_diverged());
+    }
+    let arms: Vec<&[Expr]> = cases.iter().map(|case| case.values.as_slice()).collect();
+    let run_bound = |cx: &mut StepCtx<'_, P>, bound: &[BoundStep], raw: &[Step]| {
+        super::steps::execute_bound_scoped_steps(super::steps::BoundProgramArgs {
+            state: cx.state,
+            process: cx.process,
+            bound,
+            steps: raw,
+            stdin: cx.stdin.clone(),
+            expose_stdin: false,
+            out: cx.out.clone(),
+            err: cx.err.clone(),
+            out_pipe: cx.out_pipe.clone(),
+            stdin_pipe: cx.stdin_pipe.clone(),
+            wait_at_end: false,
+        })
+    };
+    match select_switch_branch(cx, discriminant, &arms)? {
+        Some(idx) => switch_body_flow(cx, |cx| run_bound(cx, &cases[idx].body, &cases_raw[idx].1)),
+        None => match (default_bound, default_raw) {
+            (Some(bound), Some(raw)) => switch_body_flow(cx, |cx| run_bound(cx, bound, raw)),
+            (None, None) => Ok(Flow::Done),
+            // Unreachable: the shape check above fails closed on any
+            // `Some` / `None` mismatch before guard evaluation.
+            _ => Err(diag::eval_closure_missing_scope_diverged()),
+        },
     }
 }
 
@@ -3789,27 +4596,45 @@ pub(crate) fn dispatch_run_exec<P: ProcessManager>(
     run_argv(cx, &resolved)
 }
 
-pub(crate) fn dispatch_async_block<P: ProcessManager>(
-    step: &StepKind,
+/// Single owner for the anonymous-spawn lifecycle: task-id allocation
+/// (keeper-walk perspective only, never declared), keeper
+/// pre-allocation over the owned raw mirror, state fork plus
+/// pipe-escape marking, stream wiring, slot guard plus keepalive,
+/// thread spawn, the flow-crosses-async mapping, and `bg_children`
+/// registration. Raw and bound share it, so the teardown and
+/// stray-flow rules live once; each caller passes only the owned raw
+/// body and its body runner over its own executor (raw
+/// `execute_steps`, bound `execute_bound_program` over the owned
+/// bound body plus the loaned raw slice) as a `run_body` closure.
+/// The owner pins keepers over the owned raw body before the spawn
+/// and moves that same allocation into the thread, so the worker
+/// discharges expiry against the identical slice (keeper discharge is
+/// pointer-gated: a copy would never match and the consumer would
+/// hang on EOF). The closure owns only its bound body vec, so no
+/// caller clones across the boundary twice.
+fn async_block_with<P, F>(
     cx: &mut StepCtx<'_, P>,
-) -> DiagnosticResult<()> {
-    let StepKind::AsyncBlock { body } = step else {
-        unreachable!()
-    };
-
+    raw_body: Vec<Step>,
+    run_body: F,
+) -> DiagnosticResult<()>
+where
+    P: ProcessManager,
+    F: FnOnce(AsyncWorker<P>, &[Step]) -> DiagnosticResult<Flow> + Send + 'static,
+{
     // Pre-allocate keeper handles synchronously on this thread, before the
     // worker exists, so pipes the block produces to can never observe a
     // transient-only zero-writer window. Guards expire by step index as
     // the worker completes its final producer steps, then ride out the
-    // thread in forked state.
-    let body = body.clone();
+    // thread in forked state. The pins ride the owned body that moves
+    // into the thread below, so the worker's discharge matches by slice
+    // identity.
     // Anonymous workers get an identity up front: the pin walk judges
     // promotion from the worker's perspective, and pipes the worker mints
     // carry this id as their declaration origin. Allocation runs the
     // retained-finished sweep so anonymous spawns share the single
     // capacity gate.
     let worker_task_id = cx.state.alloc_task_id()?;
-    let expiry = pin_async_keepers(cx, &body, worker_task_id)?;
+    let expiry = pin_async_keepers(cx, &raw_body, worker_task_id)?;
 
     // Fork the execution state for the child thread.
     // This clones the fs (via clone_box), envs, cwd, var_scopes, etc.
@@ -3856,19 +4681,22 @@ pub(crate) fn dispatch_async_block<P: ProcessManager>(
             super::state::TaskSlotGuard::new(std::sync::Arc::clone(&forked_state.live_tasks));
         *worker_child.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
         let _out_keepalive = out_keepalive;
-        let mut child_state = forked_state;
-        let mut child_process = forked_process;
-        let flow = super::steps::execute_steps(
-            &mut child_state,
-            &mut child_process,
-            &body,
-            stdin,
-            expose_stdin,
-            out,
-            err,
-            out_pipe,
-            stdin_pipe,
-            true, // wait_at_end: child waits for its own bg_children
+        let child_state = forked_state;
+        let child_process = forked_process;
+        // Loan the pinned raw body to the runner: the pins above rode
+        // this same allocation, so keeper discharge matches.
+        let flow = run_body(
+            AsyncWorker {
+                state: child_state,
+                process: child_process,
+                stdin,
+                expose_stdin,
+                out,
+                err,
+                out_pipe,
+                stdin_pipe,
+            },
+            &raw_body,
         )?;
         match flow {
             Flow::Done => Ok(()),
@@ -3895,6 +4723,95 @@ pub(crate) fn dispatch_async_block<P: ProcessManager>(
         task_id: worker_task_id,
     });
     Ok(())
+}
+
+pub(crate) fn dispatch_async_block<P: ProcessManager>(
+    step: &StepKind,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<()> {
+    let StepKind::AsyncBlock { body } = step else {
+        unreachable!()
+    };
+    async_block_with(cx, body.to_vec(), move |worker, raw| {
+        let AsyncWorker {
+            mut state,
+            mut process,
+            stdin,
+            expose_stdin,
+            out,
+            err,
+            out_pipe,
+            stdin_pipe,
+        } = worker;
+        super::steps::execute_steps(super::steps::ExecuteSteps {
+            state: &mut state,
+            process: &mut process,
+            steps: raw,
+            stdin,
+            expose_stdin,
+            out,
+            err,
+            out_pipe,
+            stdin_pipe,
+            wait_at_end: true,
+        })
+    })
+}
+
+/// Bound block inputs bundled: the bound body alongside its 1:1 raw
+/// mirror (keeper expiry, spans, and needle bookkeeping ride raw,
+/// byte-identical) for the worker thread. One struct parameter, never
+/// positional soup.
+pub(crate) struct AsyncBlockBound<'a> {
+    pub(crate) body: &'a [BoundStep],
+    pub(crate) raw_body: &'a [Step],
+}
+
+/// Bound mirror of [`dispatch_async_block`]: the same spawn lifecycle
+/// over the bound body, so the worker thread dispatches bound leaves
+/// (an unmigrated inner rides its `Legacy` raw re-dispatch through
+/// the carried raw body). Keeper expiry reads the raw mirror exactly
+/// like raw; the stray-flow mapping stays in the shared owner.
+pub(crate) fn async_block_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: AsyncBlockBound<'_>,
+) -> DiagnosticResult<()> {
+    let AsyncBlockBound { body, raw_body } = args;
+    // Fail closed synchronously before any spawn side effect (task-id
+    // allocation, keeper pinning, state fork, thread creation): a
+    // length-diverged mirror is a binder bug, and deferring it into
+    // the worker thread would surface only when the background join
+    // reaps it, after later steps already ran. Same 1:1 contract as
+    // the branch carriers.
+    if body.len() != raw_body.len() {
+        return Err(diag::eval_closure_missing_scope_diverged());
+    }
+    let bound_owned = body.to_vec();
+    async_block_with(cx, raw_body.to_vec(), move |worker, raw| {
+        let AsyncWorker {
+            mut state,
+            mut process,
+            stdin,
+            expose_stdin,
+            out,
+            err,
+            out_pipe,
+            stdin_pipe,
+        } = worker;
+        super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+            state: &mut state,
+            process: &mut process,
+            bound: &bound_owned,
+            steps: raw,
+            stdin,
+            expose_stdin,
+            out,
+            err,
+            out_pipe,
+            stdin_pipe,
+            wait_at_end: true,
+        })
+    })
 }
 
 pub(crate) fn dispatch_echo<P: ProcessManager>(
@@ -3929,6 +4846,33 @@ pub(crate) fn dispatch_workspace<P: ProcessManager>(
     workspace(cx, target)
 }
 
+/// Single owner for the remote guest/host routing: guest mode runs
+/// the caller's body runner locally through the shared scoped
+/// machinery; host mode ships from the raw mirror through the shared
+/// remote owner. Raw and bound share it, so the mode predicate and
+/// the host call live once; each caller passes only its header, the
+/// raw mirror, and its synchronous guest runner over its own
+/// executor. The runner borrows the context back, so no caller
+/// clones across the boundary.
+fn remote_with<'a, P, F>(
+    cx: &mut StepCtx<'a, P>,
+    target: &str,
+    vars: &[String],
+    env: &[String],
+    raw_body: &[Step],
+    run_guest: F,
+) -> DiagnosticResult<()>
+where
+    P: ProcessManager,
+    F: FnOnce(&mut StepCtx<'a, P>) -> DiagnosticResult<()>,
+{
+    if cx.state.io.is_remote_guest() {
+        return run_guest(cx);
+    }
+    super::remote::run_remote_block(cx, target, vars, env, raw_body)?;
+    Ok(())
+}
+
 pub(crate) fn dispatch_remote<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
@@ -3942,8 +4886,73 @@ pub(crate) fn dispatch_remote<P: ProcessManager>(
     else {
         unreachable!()
     };
-    super::remote::run_remote_block(cx, target, vars, env, body)?;
-    Ok(())
+    remote_with(cx, target, vars, env, body, |cx| {
+        super::steps::execute_scoped_remote_body(
+            cx.state,
+            cx.process,
+            body,
+            cx.stdin.clone(),
+            cx.expose_stdin,
+            cx.out.clone(),
+            cx.err.clone(),
+            cx.out_pipe.clone(),
+            cx.stdin_pipe.clone(),
+        )
+    })
+}
+
+/// Bound remote inputs bundled: the header borrows plus the bound
+/// body alongside its 1:1 raw mirror (shipping render, transfer
+/// declarations, spans, and needle bookkeeping ride raw,
+/// byte-identical). One struct parameter, never positional soup.
+pub(crate) struct RemoteBound<'a> {
+    pub(crate) target: &'a str,
+    pub(crate) vars: &'a [String],
+    pub(crate) env: &'a [String],
+    pub(crate) body: &'a [BoundStep],
+    pub(crate) raw_body: &'a [Step],
+}
+
+/// Bound mirror of [`dispatch_remote`]: guest mode dispatches the
+/// bound body locally through the shared scoped machinery (an
+/// unmigrated inner rides its `Legacy` raw re-dispatch through the
+/// carried raw body); host mode ships from the raw mirror through
+/// the shared remote owner, byte-identical to raw. The guest/host
+/// routing stays in the shared owner.
+pub(crate) fn remote_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: RemoteBound<'_>,
+) -> DiagnosticResult<()> {
+    let RemoteBound {
+        target,
+        vars,
+        env,
+        body,
+        raw_body,
+    } = args;
+    // Fail closed synchronously before any remote side effect
+    // (session lookup, header resolution, transfer staging,
+    // transport): a length-diverged mirror is a binder bug, and host
+    // mode would otherwise ship raw text the bound body no longer
+    // matches. Same 1:1 contract as the branch carriers.
+    if body.len() != raw_body.len() {
+        return Err(diag::eval_closure_missing_scope_diverged());
+    }
+    remote_with(cx, target, vars, env, raw_body, |cx| {
+        super::steps::execute_bound_scoped_remote_body(super::steps::BoundProgramArgs {
+            state: cx.state,
+            process: cx.process,
+            bound: body,
+            steps: raw_body,
+            stdin: cx.stdin.clone(),
+            expose_stdin: cx.expose_stdin,
+            out: cx.out.clone(),
+            err: cx.err.clone(),
+            out_pipe: cx.out_pipe.clone(),
+            stdin_pipe: cx.stdin_pipe.clone(),
+            wait_at_end: true,
+        })
+    })
 }
 
 pub(crate) fn dispatch_env<P: ProcessManager>(
@@ -4504,7 +5513,8 @@ pub(crate) fn dispatch_assert_contains<P: ProcessManager>(
         unreachable!()
     };
     let target = super::steps::resolve_assert_target(haystack, cx)?;
-    assert_contains(cx, 0, 0, &target, needle)
+    let needle = super::args::resolve_arg(needle, cx)?;
+    assert_contains(cx, 0, 0, &target, &needle)
 }
 
 pub(crate) fn dispatch_exit<P: ProcessManager>(
@@ -4546,7 +5556,118 @@ pub(crate) fn fail<P: ProcessManager>(
     message: &Option<Arg>,
     body: &[Step],
 ) -> DiagnosticResult<Flow> {
-    if !body.is_empty() {
+    fail_with(
+        cx,
+        !body.is_empty(),
+        |cx, body_out| {
+            super::steps::execute_scoped_steps(
+                cx.state,
+                cx.process,
+                body,
+                cx.stdin.clone(),
+                cx.expose_stdin,
+                body_out,
+                cx.err.clone(),
+                None,
+                cx.stdin_pipe.clone(),
+                false,
+            )
+        },
+        |cx| {
+            let code = match code {
+                Some(arg) => super::args::resolve_arg_as_int(arg, cx)?,
+                None => 1,
+            };
+            let message = match message {
+                Some(arg) => Some(super::args::resolve_arg(arg, cx)?),
+                None => None,
+            };
+            Ok((code, message))
+        },
+    )
+}
+
+/// Bound `FAIL` inputs: the pre-lowered optional code plus message
+/// alongside the bound body and its 1:1 raw mirror (needle windows
+/// and error spans ride raw). One struct parameter so the failure
+/// shape never becomes positional soup.
+pub(crate) struct FailBound<'a> {
+    pub(crate) code: &'a Option<super::type_binder::BoundArg>,
+    pub(crate) message: &'a Option<super::type_binder::BoundArg>,
+    pub(crate) bound: &'a [BoundStep],
+    pub(crate) raw: &'a [Step],
+}
+
+/// Bound mirror of [`fail`]: the same reroute-plus-ordering lifecycle
+/// around the bound scoped executor. The bound body dispatches
+/// (unmigrated inner compounds ride the carried raw slice through the
+/// `Legacy` re-dispatch); code plus message resolve through the shared
+/// bound readers after the body, exactly like the raw owner. A
+/// non-`Done` body flow returns before arg resolution; otherwise the
+/// message prints and the pipeline exits, exactly like raw.
+pub(crate) fn fail_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: FailBound<'_>,
+) -> DiagnosticResult<Flow> {
+    let FailBound {
+        code,
+        message,
+        bound,
+        raw,
+    } = args;
+    fail_with(
+        cx,
+        !bound.is_empty(),
+        |cx, body_out| {
+            super::steps::execute_bound_scoped_steps(super::steps::BoundProgramArgs {
+                state: cx.state,
+                process: cx.process,
+                bound,
+                steps: raw,
+                stdin: cx.stdin.clone(),
+                expose_stdin: cx.expose_stdin,
+                out: body_out,
+                err: cx.err.clone(),
+                out_pipe: None,
+                stdin_pipe: cx.stdin_pipe.clone(),
+                wait_at_end: false,
+            })
+        },
+        |cx| {
+            let code = match code {
+                Some(arg) => super::args::resolve_bound_arg_as_int(arg, cx)?,
+                None => 1,
+            };
+            let message = match message {
+                Some(arg) => Some(super::args::resolve_bound_arg(arg, cx)?),
+                None => None,
+            };
+            Ok((code, message))
+        },
+    )
+}
+
+/// Single owner for the `FAIL` lifecycle: the optional body runs with
+/// stdout rerouted to the error stream, a non-`Done` body flow returns
+/// before arg resolution, then code plus message resolve (after the
+/// body, so a body mutation of the code variable takes effect and an
+/// invalid code cannot skip cleanup), the message prints, and the
+/// pipeline exits through the shared [`exit`] path. Raw and bound
+/// share it, so the reroute-plus-ordering rule lives once no matter
+/// how many executors ride below; each caller passes only its inner
+/// run and its arg resolution.
+fn fail_with<P, F, G>(
+    cx: &mut StepCtx<'_, P>,
+    has_body: bool,
+    run_body: F,
+    resolve_args: G,
+) -> DiagnosticResult<Flow>
+where
+    P: ProcessManager,
+    F: FnOnce(&mut StepCtx<'_, P>, Option<StreamHandle>) -> DiagnosticResult<Flow>,
+    G: FnOnce(&mut StepCtx<'_, P>) -> DiagnosticResult<(i64, Option<String>)>,
+{
+    if has_body {
         // Rerouted body stdout must not leak into the caller's
         // stdout pipe: `None` carries no backend, so a nested
         // `REMOTE` (or any future `out_pipe` consumer) has no
@@ -4564,18 +5685,7 @@ pub(crate) fn fail<P: ProcessManager>(
                 Mutex::new(std::io::stderr()),
             ))),
         };
-        let flow = super::steps::execute_scoped_steps(
-            cx.state,
-            cx.process,
-            body,
-            cx.stdin.clone(),
-            cx.expose_stdin,
-            body_out,
-            cx.err.clone(),
-            None,
-            cx.stdin_pipe.clone(),
-            false,
-        )?;
+        let flow = run_body(cx, body_out)?;
         if !matches!(flow, Flow::Done) {
             return Ok(flow);
         }
@@ -4583,12 +5693,8 @@ pub(crate) fn fail<P: ProcessManager>(
     // Argument resolution runs after the block: the block executes
     // first, so a body mutation of the code variable takes effect
     // and an invalid code cannot skip cleanup.
-    let code = match code {
-        Some(arg) => super::args::resolve_arg_as_int(arg, cx)?,
-        None => 1,
-    };
+    let (code, message) = resolve_args(cx)?;
     if let Some(msg) = message {
-        let msg = super::args::resolve_arg(msg, cx)?;
         fail_message(cx, &msg)?;
     }
     exit(cx, code).map(|()| Flow::Done)
@@ -4648,12 +5754,15 @@ pub(crate) fn dispatch_for_loop<P: ProcessManager>(
     };
     top_level_flow(for_loop(
         cx,
-        key_var.as_deref(),
-        key_type.clone(),
-        var,
-        var_type.clone(),
-        in_expr,
-        body,
+        ForLoop {
+            key_var: key_var.as_deref(),
+            key_type: key_type.as_deref(),
+            val_var: var,
+            val_type: var_type,
+            in_expr,
+            body,
+            site: DefSite::unknown(),
+        },
     )?)
 }
 
@@ -4733,33 +5842,114 @@ pub(crate) fn dispatch_func_def<P: ProcessManager>(
     else {
         unreachable!()
     };
-    define_func(cx, name, params, return_type, *is_async, body)
+    define_func(
+        cx,
+        DefineFunc {
+            name,
+            params,
+            return_type,
+            is_async: *is_async,
+            body,
+            bound_body: None,
+            site: DefSite::unknown(),
+        },
+    )
 }
 
-pub(crate) fn dispatch_import_file<P: ProcessManager>(
+/// Bound definition inputs bundled: the header borrows plus the bound
+/// body alongside its 1:1 raw mirror (spans, keeper walks, and needle
+/// bookkeeping ride raw, byte-identical). One struct parameter, never
+/// positional soup.
+pub(crate) struct FuncDefBound<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) params: &'a [oxdock_parser::SpelledParam],
+    pub(crate) return_type: &'a str,
+    pub(crate) is_async: bool,
+    pub(crate) body: &'a [BoundStep],
+    pub(crate) raw_body: &'a [Step],
+    pub(crate) site: DefSite,
+}
+
+/// Bound mirror of [`dispatch_func_def`]: the same registration
+/// lifecycle over the bound body, so calls dispatch bound leaves (an
+/// unmigrated inner would ride its `Legacy` raw re-dispatch through
+/// the carried raw body, but no unmigrated family remains). Stores
+/// both mirrors so call-time execution shares the raw spans with
+/// bound dispatch.
+pub(crate) fn func_def_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: FuncDefBound<'_>,
+) -> DiagnosticResult<()> {
+    let FuncDefBound {
+        name,
+        params,
+        return_type,
+        is_async,
+        body,
+        raw_body,
+        site,
+    } = args;
+    // Fail closed synchronously before any registry side effect
+    // (signature resolution, jail sealing, entry insert): a
+    // length-diverged mirror is a binder bug, and registering raw
+    // text the bound body no longer matches would split definition
+    // from execution. Same 1:1 contract as the branch carriers.
+    if body.len() != raw_body.len() {
+        return Err(diag::eval_closure_missing_scope_diverged());
+    }
+    let bound_shared = std::sync::Arc::from(body);
+    define_func(
+        cx,
+        DefineFunc {
+            name,
+            params,
+            return_type,
+            is_async,
+            body: raw_body,
+            bound_body: Some(bound_shared),
+            site,
+        },
+    )
+}
+
+/// Single import-dispatch owner: routes either `IMPORT` shape to its
+/// import runner straight from the borrowed payload, no-op for every
+/// other step. The `ImportFile` / `ImportFuncs` match lives once in
+/// parser-owned `StepKind::as_import` (the same owner Slices 39-40
+/// unified on); the `StepImport` match is exhaustive with no wildcard
+/// and zero `unreachable!()`, so a future import shape fails
+/// compilation here instead of panicking at runtime. The flow executor
+/// (`steps.rs`), the `import_funcs` nested pre-pass, and the pipeline
+/// table (both variants map here) share it.
+pub(crate) fn dispatch_import<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
 ) -> DiagnosticResult<()> {
-    let StepKind::ImportFile { path, alias } = step else {
-        unreachable!()
+    let Some(import) = step.as_import() else {
+        return Ok(());
     };
-    super::import::import_file(cx, path, alias).map(|_| ())
+    run_import(import, cx)
 }
 
-pub(crate) fn dispatch_import_funcs<P: ProcessManager>(
-    step: &StepKind,
+/// Payload-accepting import runner: executes one borrowed `StepImport`
+/// with zero re-matching. `dispatch_import` adapts `&StepKind` for the
+/// pipeline table; `dispatch_flow_step` passes the payload straight
+/// from its gate, so `as_import()` evaluates once per import.
+pub(crate) fn run_import<P: ProcessManager>(
+    import: oxdock_parser::StepImport<'_>,
     cx: &mut StepCtx<'_, P>,
 ) -> DiagnosticResult<()> {
-    let StepKind::ImportFuncs {
-        path,
-        alias,
-        func_names,
-        type_names,
-    } = step
-    else {
-        unreachable!()
-    };
-    super::import::import_funcs(cx, path, alias.as_deref(), func_names, type_names)
+    match import {
+        oxdock_parser::StepImport::Full { path, alias } => {
+            super::import::import_file(cx, path, alias).map(|_| ())
+        }
+        oxdock_parser::StepImport::Harvest {
+            path,
+            alias,
+            func_names,
+            type_names,
+        } => super::import::import_funcs(cx, path, alias, func_names, type_names),
+    }
 }
 
 pub(crate) fn dispatch_call<P: ProcessManager>(
@@ -4866,13 +6056,79 @@ fn step_returns_value(kind: &StepKind) -> bool {
 
 /// Dispatch `LET $var: TYPE = ASYNC { ... }` : spawn a background task and store
 /// the handle in the variable scope.
-pub(crate) fn dispatch_assign_async<P: ProcessManager>(
-    var: &str,
-    decl_type: String,
-    body: &[Step],
-    cx: &mut StepCtx<'_, P>,
+/// Async-bind inputs bundled so flow and pipeline sites share one
+/// signature: coordinates ride alongside the declaration for the
+/// bound-tag lookup, never as positional extras.
+pub(crate) struct AssignAsync<'a> {
+    pub(crate) var: &'a str,
+    pub(crate) decl_type: &'a str,
+    pub(crate) body: &'a [Step],
+    pub(crate) is_const: bool,
+    pub(crate) site: DefSite,
+}
+
+/// Async-bind declaration header shared by the raw and bound task
+/// owners: the declared name plus type, const flag, and definition
+/// site for the bound-tag lookup. One struct parameter so the spawn
+/// prologue plus the handle declaration never restate the header per
+/// executor.
+struct AsyncHeader<'a> {
+    var: &'a str,
+    decl_type: &'a str,
     is_const: bool,
-) -> oxdock_diagnostics::DiagnosticResult<()> {
+    site: DefSite,
+}
+
+/// Owned worker inputs for a spawned worker thread: the forked state
+/// plus process alongside the cloned stream wiring the parent held at
+/// spawn. One struct parameter so the raw and bound executors cross
+/// the thread boundary through the same bundle, never positional
+/// soup. Everything is owned (`'static`), so the bundle moves into
+/// `thread::spawn` with the body runner.
+struct AsyncWorker<P: ProcessManager> {
+    state: ExecState<P>,
+    process: P,
+    stdin: CommandStdin,
+    expose_stdin: bool,
+    out: Option<StreamHandle>,
+    err: Option<StreamHandle>,
+    out_pipe: Option<Arc<PipeInner>>,
+    stdin_pipe: Option<Arc<PipeInner>>,
+}
+
+/// Single owner for the async-bind spawn lifecycle: task-id
+/// allocation, keeper pre-allocation over the owned raw mirror, state
+/// fork plus pipe-escape marking, shared-writer tee wiring, slot guard
+/// plus keepalive, entry channel, thread spawn, registry insert, and
+/// handle declaration. Raw and bound share it, so the teardown and
+/// `RETURN`-publishes-value rules live once; each caller passes only
+/// its header, the owned raw body, and its body runner over its own
+/// executor (raw `execute_steps`, bound `execute_bound_program`
+/// over the owned bound body plus the loaned raw slice) as a
+/// `run_body` closure. The owner pins keepers over the owned raw body
+/// before the spawn and moves that same allocation into the thread,
+/// so the worker discharges expiry against the identical slice
+/// (keeper discharge is pointer-gated: a copy would never match and
+/// the consumer would hang on EOF). The closure owns only its bound
+/// body vec, so no caller clones across the boundary twice.
+fn assign_async_with<P, F>(
+    cx: &mut StepCtx<'_, P>,
+    header: AsyncHeader<'_>,
+    raw_body: Vec<Step>,
+    run_body: F,
+) -> oxdock_diagnostics::DiagnosticResult<()>
+where
+    P: ProcessManager,
+    F: FnOnce(AsyncWorker<P>, &[Step]) -> oxdock_diagnostics::DiagnosticResult<Flow>
+        + Send
+        + 'static,
+{
+    let AsyncHeader {
+        var,
+        decl_type,
+        is_const,
+        site,
+    } = header;
     // Generate a unique task ID. Allocation refuses past the live-task
     // cap, so a spawn storm fails the step loudly instead of wedging
     // the host.
@@ -4884,8 +6140,9 @@ pub(crate) fn dispatch_assign_async<P: ProcessManager>(
     // transient-only zero-writer window. Guards expire by step index as
     // the worker completes its final producer steps. The pin walk judges
     // promotion from the worker's perspective (task_id is already drawn).
-    let body = body.to_vec();
-    let expiry = pin_async_keepers(cx, &body, task_id)?;
+    // The pins ride the owned body that moves into the thread below, so
+    // the worker's discharge matches by slice identity.
+    let expiry = pin_async_keepers(cx, &raw_body, task_id)?;
 
     // Fork the execution state for the child thread
     let mut forked_state = cx.state.fork();
@@ -4932,7 +6189,7 @@ pub(crate) fn dispatch_assign_async<P: ProcessManager>(
     // A task publishes a value only through an explicit `RETURN`.
     // Recorded on the entry so a later capture can tell "void task"
     // (binds 0) from "fell off the end" (loud error).
-    let returns_value = body_returns_value(&body);
+    let returns_value = body_returns_value(&raw_body);
     let (entry_tx, entry_rx) = std::sync::mpsc::channel::<Arc<super::state::TaskEntry>>();
     let join = std::thread::spawn(move || {
         // Slot guard first: dropping on return or unwind releases the
@@ -4942,22 +6199,25 @@ pub(crate) fn dispatch_assign_async<P: ProcessManager>(
             super::state::TaskSlotGuard::new(std::sync::Arc::clone(&forked_state.live_tasks));
         *worker_child.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
         let _out_keepalive = out_keepalive;
-        let mut child_state = forked_state;
-        let mut child_process = forked_process;
+        let child_state = forked_state;
+        let child_process = forked_process;
         let entry = entry_rx
             .recv()
             .map_err(|_| diag::eval_async_entry_unavailable())?;
-        let flow = super::steps::execute_steps(
-            &mut child_state,
-            &mut child_process,
-            &body,
-            stdin,
-            expose_stdin,
-            out,
-            err,
-            out_pipe,
-            stdin_pipe,
-            true,
+        // Loan the pinned raw body to the runner: the pins above rode
+        // this same allocation, so keeper discharge matches.
+        let flow = run_body(
+            AsyncWorker {
+                state: child_state,
+                process: child_process,
+                stdin,
+                expose_stdin,
+                out,
+                err,
+                out_pipe,
+                stdin_pipe,
+            },
+            &raw_body,
         )?;
         match flow {
             Flow::Done => Ok(()),
@@ -5005,10 +6265,139 @@ pub(crate) fn dispatch_assign_async<P: ProcessManager>(
     }
 
     // Store the task handle in the variable scope
-    let tag = cx.state.resolve_tag(&decl_type)?;
+    let clean_var = strip_sigil(var).to_string();
+    let tag = cx
+        .state
+        .bound_bind_tag_or_resolve(&clean_var, decl_type, site)?;
     cx.state
-        .declare_binding(var.to_string(), tag, Value::handle(task_id), is_const)?;
+        .declare_binding(clean_var, tag, Value::handle(task_id), is_const)?;
     Ok(())
+}
+
+pub(crate) fn dispatch_assign_async<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: AssignAsync<'_>,
+) -> oxdock_diagnostics::DiagnosticResult<()> {
+    let AssignAsync {
+        var,
+        decl_type,
+        body,
+        is_const,
+        site,
+    } = args;
+    assign_async_with(
+        cx,
+        AsyncHeader {
+            var,
+            decl_type,
+            is_const,
+            site,
+        },
+        body.to_vec(),
+        move |worker, raw| {
+            let AsyncWorker {
+                mut state,
+                mut process,
+                stdin,
+                expose_stdin,
+                out,
+                err,
+                out_pipe,
+                stdin_pipe,
+            } = worker;
+            super::steps::execute_steps(super::steps::ExecuteSteps {
+                state: &mut state,
+                process: &mut process,
+                steps: raw,
+                stdin,
+                expose_stdin,
+                out,
+                err,
+                out_pipe,
+                stdin_pipe,
+                wait_at_end: true,
+            })
+        },
+    )
+}
+
+/// Bound async-bind inputs bundled: the bound declaration header plus
+/// the bound task body alongside its 1:1 raw mirror (keeper expiry,
+/// the returns-value walk, spans, and needle bookkeeping ride raw,
+/// byte-identical) for the worker thread. One struct parameter, never
+/// positional soup.
+pub(crate) struct AssignAsyncBound<'a> {
+    pub(crate) var: &'a str,
+    pub(crate) decl_type: &'a str,
+    pub(crate) body: &'a [BoundStep],
+    pub(crate) raw_body: &'a [Step],
+    pub(crate) is_const: bool,
+    pub(crate) site: DefSite,
+}
+
+/// Bound mirror of [`dispatch_assign_async`]: the same spawn
+/// lifecycle over the bound body, so the worker thread dispatches
+/// bound leaves (an unmigrated inner rides its `Legacy` raw
+/// re-dispatch through the carried raw body). Keeper expiry plus the
+/// returns-value walk read the raw mirror exactly like raw; the
+/// `RETURN`-publishes-value plus stray-flow mapping stays in the
+/// shared owner.
+pub(crate) fn assign_async_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: AssignAsyncBound<'_>,
+) -> oxdock_diagnostics::DiagnosticResult<()> {
+    let AssignAsyncBound {
+        var,
+        decl_type,
+        body,
+        raw_body,
+        is_const,
+        site,
+    } = args;
+    // Fail closed synchronously before any spawn side effect (task-id
+    // allocation, keeper pinning, state fork, thread creation): a
+    // length-diverged mirror is a binder bug, and deferring it into
+    // the worker thread would lose it if the handle is cancelled or
+    // never awaited. Same 1:1 contract as the branch carriers.
+    if body.len() != raw_body.len() {
+        return Err(diag::eval_closure_missing_scope_diverged());
+    }
+    let bound_owned = body.to_vec();
+    assign_async_with(
+        cx,
+        AsyncHeader {
+            var,
+            decl_type,
+            is_const,
+            site,
+        },
+        raw_body.to_vec(),
+        move |worker, raw| {
+            let AsyncWorker {
+                mut state,
+                mut process,
+                stdin,
+                expose_stdin,
+                out,
+                err,
+                out_pipe,
+                stdin_pipe,
+            } = worker;
+            super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+                state: &mut state,
+                process: &mut process,
+                bound: &bound_owned,
+                steps: raw,
+                stdin,
+                expose_stdin,
+                out,
+                err,
+                out_pipe,
+                stdin_pipe,
+                wait_at_end: true,
+            })
+        },
+    )
 }
 
 /// Dispatch `AWAIT $var` : block until the named task completes, propagate
@@ -5229,13 +6618,28 @@ pub(crate) fn dispatch_await<P: ProcessManager>(
 /// without one fails loudly, so a missing fallback branch can never
 /// silently bind zero. Failed tasks bail above, so a bound value always
 /// means success. Task stdout streams live and is never sniffed.
+/// Await-bind inputs bundled so flow and pipeline sites share one
+/// signature: coordinates ride alongside the declaration for the
+/// bound-tag lookup, never as positional extras.
+pub(crate) struct AwaitBind<'a> {
+    pub(crate) out_var: &'a str,
+    pub(crate) out_type: &'a str,
+    pub(crate) task_var: &'a str,
+    pub(crate) is_const: bool,
+    pub(crate) site: DefSite,
+}
+
 pub(crate) fn dispatch_await_capture<P: ProcessManager>(
-    out_var: &str,
-    out_type: String,
-    task_var: &str,
     cx: &mut StepCtx<'_, P>,
-    is_const: bool,
+    args: AwaitBind<'_>,
 ) -> oxdock_diagnostics::DiagnosticResult<()> {
+    let AwaitBind {
+        out_var,
+        out_type,
+        task_var,
+        is_const,
+        site,
+    } = args;
     let kw = if is_const { KEYWORD_CONST } else { KEYWORD_LET };
     let entry = resolve_task_entry(task_var, cx)?;
     await_task_entry(&entry, &cx.state.cancel_token, task_var)?;
@@ -5243,22 +6647,20 @@ pub(crate) fn dispatch_await_capture<P: ProcessManager>(
         let guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
         (guard.return_value.clone(), guard.returns_value)
     };
-    if let Some(value) = return_value {
-        let tag = cx.state.resolve_tag(&out_type)?;
-        cx.state
-            .declare_binding(strip_sigil(out_var).to_string(), tag, value, is_const)?;
-        return Ok(());
-    }
-    if returns_value {
-        return Err(diag::eval_await_fell_off(kw, out_var, task_var));
-    }
-    let tag = cx.state.resolve_tag(&out_type)?;
-    cx.state.declare_binding(
-        strip_sigil(out_var).to_string(),
-        tag,
-        Value::int(0),
-        is_const,
-    )?;
+    // One tail binds both join outcomes, so the return-value and
+    // zero-value branches can never disagree on the tag rule.
+    let value = match return_value {
+        Some(value) => value,
+        None if returns_value => {
+            return Err(diag::eval_await_fell_off(kw, out_var, task_var));
+        }
+        None => Value::int(0),
+    };
+    let clean_out = strip_sigil(out_var).to_string();
+    let tag = cx
+        .state
+        .bound_bind_tag_or_resolve(&clean_out, out_type, site)?;
+    cx.state.declare_binding(clean_out, tag, value, is_const)?;
     Ok(())
 }
 
@@ -5338,29 +6740,45 @@ pub(crate) fn dispatch_bind_step<P: ProcessManager>(
     };
     use oxdock_parser::BindRhs;
     match rhs {
-        BindRhs::Expr(expr) => assign(cx, var, decl_type.clone(), expr, *is_const),
+        BindRhs::Expr(expr) => assign(
+            cx,
+            var,
+            decl_type.clone(),
+            expr,
+            *is_const,
+            DefSite::unknown(),
+        ),
         BindRhs::Capture(cmd) => Ok(top_level_flow(assign_capture(
             cx,
-            super::steps::allocate_assert_generation(),
-            0,
-            var,
-            decl_type.clone(),
-            cmd,
-            *is_const,
+            AssignCapture {
+                generation: super::steps::allocate_assert_generation(),
+                idx: 0,
+                var,
+                decl_type,
+                cmd,
+                is_const: *is_const,
+                site: DefSite::unknown(),
+            },
         )?)?),
         BindRhs::Async(body) => Ok(dispatch_assign_async(
-            var,
-            decl_type.clone(),
-            body,
             cx,
-            *is_const,
+            AssignAsync {
+                var,
+                decl_type,
+                body,
+                is_const: *is_const,
+                site: DefSite::unknown(),
+            },
         )?),
         BindRhs::Await { task_var, .. } => Ok(dispatch_await_capture(
-            var,
-            decl_type.clone(),
-            task_var,
             cx,
-            *is_const,
+            AwaitBind {
+                out_var: var,
+                out_type: decl_type,
+                task_var,
+                is_const: *is_const,
+                site: DefSite::unknown(),
+            },
         )?),
     }
 }
@@ -5557,20 +6975,68 @@ pub(crate) fn timeout<P: ProcessManager>(
     duration: &std::time::Duration,
     body: &[Step],
 ) -> DiagnosticResult<Flow> {
-    let guard = arm_deadline(cx, Some(*duration));
-    let result = super::steps::execute_scoped_steps(
-        cx.state,
-        cx.process,
-        body,
-        cx.stdin.clone(),
-        cx.expose_stdin,
-        cx.out.clone(),
-        cx.err.clone(),
-        cx.out_pipe.clone(),
-        cx.stdin_pipe.clone(),
-        true,
-    );
-    disarm_deadline(cx, guard, Some(*duration), result)
+    timeout_with(cx, *duration, |cx| {
+        super::steps::execute_scoped_steps(
+            cx.state,
+            cx.process,
+            body,
+            cx.stdin.clone(),
+            cx.expose_stdin,
+            cx.out.clone(),
+            cx.err.clone(),
+            cx.out_pipe.clone(),
+            cx.stdin_pipe.clone(),
+            true,
+        )
+    })
+}
+
+/// Single owner for the `TIMEOUT` deadline lifecycle: arm the
+/// watchdog, run the body, disarm (joining the watchdog and turning a
+/// fired deadline into the standard deadline error). Raw and bound
+/// share it, so the arm-plus-disarm rule lives once no matter how many
+/// executors ride below; each caller passes only its inner run.
+fn timeout_with<P, F>(
+    cx: &mut StepCtx<'_, P>,
+    duration: std::time::Duration,
+    run_body: F,
+) -> DiagnosticResult<Flow>
+where
+    P: ProcessManager,
+    F: FnOnce(&mut StepCtx<'_, P>) -> DiagnosticResult<Flow>,
+{
+    let guard = arm_deadline(cx, Some(duration));
+    let result = run_body(cx);
+    disarm_deadline(cx, guard, Some(duration), result)
+}
+
+/// Bound mirror of [`timeout`]: the same deadline lifecycle around the
+/// bound scoped executor. The bound body dispatches (unmigrated inner
+/// compounds ride the carried raw slice through the `Legacy`
+/// re-dispatch); the raw slice carries needle windows and error spans.
+/// `Flow` propagates unexamined and the deadline disarms on every
+/// path, exactly like the raw owner.
+pub(crate) fn timeout_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    duration: &std::time::Duration,
+    bound: &[BoundStep],
+    raw: &[Step],
+) -> DiagnosticResult<Flow> {
+    timeout_with(cx, *duration, |cx| {
+        super::steps::execute_bound_scoped_steps(super::steps::BoundProgramArgs {
+            state: cx.state,
+            process: cx.process,
+            bound,
+            steps: raw,
+            stdin: cx.stdin.clone(),
+            expose_stdin: cx.expose_stdin,
+            out: cx.out.clone(),
+            err: cx.err.clone(),
+            out_pipe: cx.out_pipe.clone(),
+            stdin_pipe: cx.stdin_pipe.clone(),
+            wait_at_end: true,
+        })
+    })
 }
 
 /// RAII scope for `ISOLATED` bodies: snapshots the script env, clears it,
@@ -5618,6 +7084,30 @@ impl<P: ProcessManager> Drop for IsolatedScopeGuard<'_, '_, P> {
     }
 }
 
+/// Single owner for the `ISOLATED` guard lifecycle: seeded-environment
+/// entry, the one reborrow, guard drop, and the `inside ISOLATED`
+/// error boundary. Raw and bound bodies share it, so the guard rule
+/// lives once no matter how many executors ride below; each caller
+/// passes only its inner run.
+fn isolated_with<P, F>(cx: &mut StepCtx<'_, P>, run: F) -> DiagnosticResult<Flow>
+where
+    P: ProcessManager,
+    F: FnOnce(&mut StepCtx<'_, P>) -> DiagnosticResult<Flow>,
+{
+    let mut guard = IsolatedScopeGuard::enter(cx);
+    // Reborrow through the guard once: field borrows off a direct `&mut`
+    // place stay disjoint (unlike repeated `DerefMut` autorefs), so the
+    // borrows below coexist. The guard outlives the call and its
+    // `Drop` restores on every exit path, including `Err` returns.
+    let scoped: &mut StepCtx<'_, P> = &mut guard;
+    let result = run(scoped);
+    drop(guard);
+    // Inner steps number from the block, not the script: name the
+    // boundary so `step 1: RUN ...` inside ISOLATED never reads as the
+    // script's first step.
+    result.map_err(|e| e.with_contexts(vec![diag::eval_inside_isolated().to_string()]))
+}
+
 /// Execute an `ISOLATED` body with the seeded script environment:
 /// the map resets to the session seed, and only names the block
 /// re-adds through its leading allowlist reach spawned children on
@@ -5628,29 +7118,48 @@ pub(crate) fn isolated<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     body: &[Step],
 ) -> DiagnosticResult<Flow> {
-    let mut guard = IsolatedScopeGuard::enter(cx);
-    // Reborrow through the guard once: field borrows off a direct `&mut`
-    // place stay disjoint (unlike repeated `DerefMut` autorefs), so the
-    // ten borrows below coexist. The guard outlives the call and its
-    // `Drop` restores on every exit path, including `Err` returns.
-    let scoped: &mut StepCtx<'_, P> = &mut guard;
-    let result = super::steps::execute_scoped_steps(
-        scoped.state,
-        scoped.process,
-        body,
-        scoped.stdin.clone(),
-        scoped.expose_stdin,
-        scoped.out.clone(),
-        scoped.err.clone(),
-        scoped.out_pipe.clone(),
-        scoped.stdin_pipe.clone(),
-        false,
-    );
-    drop(guard);
-    // Inner steps number from the block, not the script: name the
-    // boundary so `step 1: RUN ...` inside ISOLATED never reads as the
-    // script's first step.
-    result.map_err(|e| e.with_contexts(vec![diag::eval_inside_isolated().to_string()]))
+    isolated_with(cx, |scoped| {
+        super::steps::execute_scoped_steps(
+            scoped.state,
+            scoped.process,
+            body,
+            scoped.stdin.clone(),
+            scoped.expose_stdin,
+            scoped.out.clone(),
+            scoped.err.clone(),
+            scoped.out_pipe.clone(),
+            scoped.stdin_pipe.clone(),
+            false,
+        )
+    })
+}
+
+/// Bound mirror of [`isolated`]: the same guard lifecycle around the
+/// bound scoped executor. The bound body dispatches (unmigrated inner
+/// compounds ride the carried raw slice through the `Legacy`
+/// re-dispatch); the raw body carries needle windows and error
+/// spans. `Flow` propagates unexamined and the guard restores on
+/// every path, exactly like the raw owner.
+pub(crate) fn isolated_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    bound: &[BoundStep],
+    raw: &[Step],
+) -> DiagnosticResult<Flow> {
+    isolated_with(cx, |scoped| {
+        super::steps::execute_bound_scoped_steps(super::steps::BoundProgramArgs {
+            state: scoped.state,
+            process: scoped.process,
+            bound,
+            steps: raw,
+            stdin: scoped.stdin.clone(),
+            expose_stdin: scoped.expose_stdin,
+            out: scoped.out.clone(),
+            err: scoped.err.clone(),
+            out_pipe: scoped.out_pipe.clone(),
+            stdin_pipe: scoped.stdin_pipe.clone(),
+            wait_at_end: false,
+        })
+    })
 }
 
 /// Resolve a block allowlist against the enclosing `ISOLATED` snapshot

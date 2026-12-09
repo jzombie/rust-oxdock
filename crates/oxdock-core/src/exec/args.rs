@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::diagnostics as args_diag;
 use super::state::ExecState;
 use super::steps::StepCtx;
+use super::typing::{CoercionOp, CoercionPlanInput, plan_coercion};
 
 /// Single mismatch constructor for the coercion path: names the
 /// expected tag structurally and the word the value holds. All
@@ -155,6 +156,85 @@ fn fill_record(expected: &TypeTag, value: &Value) -> Option<Value> {
     }
 }
 
+/// Bundled inputs for [`apply_coercion`]: the planned op, the
+/// runtime word, the declared slot, and the call-site context naming
+/// mismatch diagnostics. One struct so conversions never restate it.
+pub(crate) struct CoercionApplyInput<'a> {
+    pub(crate) operation: CoercionOp,
+    pub(crate) value: &'a Value,
+    pub(crate) expected: &'a TypeTag,
+    pub(crate) context: &'a str,
+}
+
+/// Single runtime executor for scalar coercions. Runs the op planned
+/// by [`plan_coercion`]: value-dependent refusals (unparseable bool,
+/// duration, non-0/1 int, mistyped narrowing elements) report the
+/// same diagnostics the direct arms did. `Identity` passes through;
+/// `VerifyShape` re-validates elements, so every op is self-contained.
+pub(crate) fn apply_coercion(input: &CoercionApplyInput<'_>) -> DiagnosticResult<Value> {
+    let mismatch = || args_diag::coerce_type_mismatch(input.context, input.expected, input.value);
+    match input.operation {
+        CoercionOp::Identity => Ok(input.value.clone()),
+        CoercionOp::VerifyShape => {
+            oxdock_parser::check_value(input.expected, input.value)
+                .map_err(|err| args_diag::coerce_check_failed(&err))?;
+            Ok(input.value.clone())
+        }
+        CoercionOp::StringToBool => match input.value.as_str() {
+            Some(s) => match parse_bool_str(s) {
+                Some(b) => Ok(Value::bool(b)),
+                None => Err(mismatch()),
+            },
+            None => Err(mismatch()),
+        },
+        CoercionOp::StringToDuration => match input.value.as_str() {
+            Some(s) => oxdock_parser::command::parse_duration(s.trim())
+                .map(Value::duration)
+                .map_err(|_| mismatch()),
+            None => Err(mismatch()),
+        },
+        CoercionOp::StringToPath => match input.value.as_str() {
+            Some(s) => {
+                // Narrow exception: materializing the PATH payload. Guard checks
+                // still run through oxdock-fs at use time.
+                #[allow(clippy::disallowed_types)]
+                let path = std::path::PathBuf::from(s.trim());
+                Ok(Value::path(path))
+            }
+            None => Err(mismatch()),
+        },
+        CoercionOp::IntToString => match input.value.as_i64() {
+            Some(n) => Ok(Value::string(n.to_string())),
+            None => Err(mismatch()),
+        },
+        CoercionOp::IntToFloat => match input.value.as_i64() {
+            Some(n) => Ok(Value::float(n as f64)),
+            None => Err(mismatch()),
+        },
+        CoercionOp::IntToBool => match input.value.as_i64() {
+            Some(1) => Ok(Value::bool(true)),
+            Some(0) => Ok(Value::bool(false)),
+            _ => Err(mismatch()),
+        },
+        CoercionOp::FloatToString => match input.value.as_f64() {
+            Some(f) => Ok(Value::string(f.to_string())),
+            None => Err(mismatch()),
+        },
+        CoercionOp::BoolToString => match input.value.as_bool() {
+            Some(b) => Ok(Value::string(b.to_string())),
+            None => Err(mismatch()),
+        },
+        CoercionOp::DurationToString => match input.value.as_duration() {
+            Some(d) => Ok(Value::string(oxdock_parser::command::format_duration(&d))),
+            None => Err(mismatch()),
+        },
+        CoercionOp::PathToString => match input.value.as_path() {
+            Some(p) => Ok(Value::string(p.to_string_lossy().to_string())),
+            None => Err(mismatch()),
+        },
+    }
+}
+
 /// Coerce a runtime [`Value`] word into a declared type name. Single
 /// coercion point. Type references are plain names resolved against the
 /// run's name directory here (not at parse time, where host descriptors
@@ -204,113 +284,47 @@ pub(crate) fn coerce_value(value: Value, expected: &TypeTag) -> DiagnosticResult
     // Values of other shapes never cross-coerce; the mismatch below
     // reports both names through the tag.
     if let Some(s) = value.as_str() {
-        return match expected {
-            // Strict integer slots: strings never parse here. The
-            // explicit `INT()` converter owns string parsing, so a
-            // string at an `INT` position fails naming both instead
-            // of silently re-parsing at every consumer.
-            TypeTag::Bool => match parse_bool_str(s) {
-                Some(b) => Ok(Value::bool(b)),
-                None => Err(args_diag::coerce_type_mismatch(
+        if let TypeTag::Pipe = expected {
+            // Strict: plain strings never coerce to pipes, so a handle is
+            // always created explicitly via `LET $p: PIPE`. Anything else
+            // is a TypeMismatch.
+            return Err(args_diag::coerce_string_to_pipe(s));
+        }
+        // Admission runs through the single planned table so static
+        // and runtime agree by construction instead of one promising
+        // what the other rejects. `STRING` into `INT`/`FLOAT` stays
+        // rejected here: parsing belongs to the explicit converters.
+        let actual = TypeTag::String;
+        match plan_coercion(&CoercionPlanInput {
+            actual: &actual,
+            expected,
+        }) {
+            Some(operation) => {
+                return apply_coercion(&CoercionApplyInput {
+                    operation,
+                    value: &value,
+                    expected,
+                    context: "coercion",
+                });
+            }
+            None => {
+                return Err(args_diag::coerce_type_mismatch(
                     "coercion", expected, &value,
-                )),
-            },
-            TypeTag::Pipe => {
-                // Strict: plain strings never coerce to pipes, so a handle is
-                // always created explicitly via `LET $p: PIPE`. Anything else
-                // is a TypeMismatch.
-                Err(args_diag::coerce_string_to_pipe(s))
+                ));
             }
-            TypeTag::Duration => oxdock_parser::command::parse_duration(s.trim())
-                .map(Value::duration)
-                .map_err(|_| args_diag::coerce_type_mismatch("coercion", expected, &value)),
-            TypeTag::Path => {
-                // Narrow exception: materializing the PATH payload. Guard checks
-                // still run through oxdock-fs at use time.
-                #[allow(clippy::disallowed_types)]
-                let path = std::path::PathBuf::from(s.trim());
-                Ok(Value::path(path))
-            }
-            // Every other tag rejects strings here: values that
-            // already conform returned through `check_value` above,
-            // so this arm only sees genuine mismatches. Each tag is
-            // listed so a new word kind fails to compile until its
-            // string-coercion rule is explicit. `INT` and `FLOAT`
-            // stay in this list deliberately: string parsing belongs
-            // to the explicit converters, never to coercion.
-            TypeTag::String
-            | TypeTag::Int
-            | TypeTag::Float
-            | TypeTag::List
-            | TypeTag::Map
-            | TypeTag::Handle
-            | TypeTag::HandleOf(_)
-            | TypeTag::Void
-            | TypeTag::Semaphore
-            | TypeTag::Permit
-            | TypeTag::Any
-            | TypeTag::Custom(_)
-            | TypeTag::ListOf(_)
-            | TypeTag::Record(_)
-            | TypeTag::MapOf(_)
-            | TypeTag::Union(..) => Err(args_diag::coerce_type_mismatch(
-                "coercion", expected, &value,
-            )),
-        };
+        }
     }
     coerce_scalar(&value, expected)
 }
 
 /// Scalar cross-coercions between numeric, boolean, duration, path, and
-/// pipe-name words. Anything else is a `TypeMismatch`. Admissions are
-/// explicit `if`s; the fallthrough rejects closed, so a new tag is
-/// refused here until its coercion rule is written.
+/// pipe-name words. Anything else is a `TypeMismatch`. Admissions run
+/// through the planned table; the fallthrough rejects closed, so a
+/// new tag is refused here until its coercion rule is written.
 fn coerce_scalar(value: &Value, expected: &TypeTag) -> DiagnosticResult<Value> {
-    if let Some(n) = value.as_i64() {
-        if matches!(expected, TypeTag::String) {
-            return Ok(Value::string(n.to_string()));
-        }
-        if matches!(expected, TypeTag::Float) {
-            return Ok(Value::float(n as f64));
-        }
-        if matches!(expected, TypeTag::Bool) {
-            match n {
-                1 => return Ok(Value::bool(true)),
-                0 => return Ok(Value::bool(false)),
-                _ => {
-                    return Err(args_diag::coerce_type_mismatch("coercion", expected, value));
-                }
-            }
-        }
-        return Err(args_diag::coerce_type_mismatch("coercion", expected, value));
-    }
-    if let Some(f) = value.as_f64() {
-        if matches!(expected, TypeTag::String) {
-            return Ok(Value::string(f.to_string()));
-        }
-        // Strict: floats never narrow to integers here. Whole floats
-        // pass through the explicit `INT()` converter instead, so an
-        // `INT` slot names the mismatch rather than truncating.
-        return Err(args_diag::coerce_type_mismatch("coercion", expected, value));
-    }
-    if let Some(b) = value.as_bool() {
-        if matches!(expected, TypeTag::String) {
-            return Ok(Value::string(b.to_string()));
-        }
-        return Err(args_diag::coerce_type_mismatch("coercion", expected, value));
-    }
-    if let Some(d) = value.as_duration() {
-        if matches!(expected, TypeTag::String) {
-            return Ok(Value::string(oxdock_parser::command::format_duration(&d)));
-        }
-        return Err(args_diag::coerce_type_mismatch("coercion", expected, value));
-    }
-    if let Some(p) = value.as_path() {
-        if matches!(expected, TypeTag::String) {
-            return Ok(Value::string(p.to_string_lossy().to_string()));
-        }
-        return Err(args_diag::coerce_type_mismatch("coercion", expected, value));
-    }
+    // Strict: floats never narrow to integers here. Whole floats
+    // pass through the explicit `INT()` converter instead, so an
+    // `INT` slot names the mismatch rather than truncating.
     if value.as_pipe_handle().is_some() {
         // Pipes are refused in string slots: they carry streams between
         // steps, not text, and silently rendering a handle hides a bug.
@@ -320,7 +334,78 @@ fn coerce_scalar(value: &Value, expected: &TypeTag) -> DiagnosticResult<Value> {
         }
         return Err(args_diag::coerce_type_mismatch("coercion", expected, value));
     }
-    Err(args_diag::coerce_type_mismatch("coercion", expected, value))
+    let actual = if value.as_i64().is_some() {
+        TypeTag::Int
+    } else if value.as_f64().is_some() {
+        TypeTag::Float
+    } else if value.as_bool().is_some() {
+        TypeTag::Bool
+    } else if value.as_duration().is_some() {
+        TypeTag::Duration
+    } else if value.as_path().is_some() {
+        TypeTag::Path
+    } else {
+        return Err(args_diag::coerce_type_mismatch("coercion", expected, value));
+    };
+    match plan_coercion(&CoercionPlanInput {
+        actual: &actual,
+        expected,
+    }) {
+        Some(operation) => apply_coercion(&CoercionApplyInput {
+            operation,
+            value,
+            expected,
+            context: "coercion",
+        }),
+        None => Err(args_diag::coerce_type_mismatch("coercion", expected, value)),
+    }
+}
+
+/// Bundled static-template resolution input: the verbatim source
+/// text plus the executing step's site, the script env snapshot,
+/// and the executing state. Threaded as one struct (never
+/// positional) so a future scope parameter cannot transpose the
+/// group.
+pub(crate) struct ResolveStaticTemplate<'a, P: ProcessManager> {
+    pub text: &'a str,
+    pub site: super::type_binder::DefSite,
+    pub env: &'a std::collections::HashMap<String, String>,
+    pub state: &'a ExecState<P>,
+}
+
+/// Resolve one static template text through retention when the unit
+/// compiled, else through the dynamic lower-then-expand path.
+/// Single owner for the retention-or-fallback policy, so every
+/// static arg evaluation agrees: unknown sites (synthetic steps with
+/// no static identity) and uncompiled units re-lower via
+/// `expand_string`; compiled units read the retained `BoundTemplate`
+/// and fail closed on a miss instead of silently re-scanning.
+pub(crate) fn resolve_static_template<P: ProcessManager>(
+    input: ResolveStaticTemplate<'_, P>,
+) -> DiagnosticResult<String> {
+    let site = input.site;
+    if site == super::type_binder::DefSite::unknown() {
+        return expand_string(input.text, input.env, input.state);
+    }
+    let state = input.state;
+    let scope = super::type_binder::ScopeViewId {
+        unit: super::import::active_unit_key(state),
+        site,
+    };
+    if !state.closure.templates.contains_key(&scope.unit) {
+        return expand_string(input.text, input.env, state);
+    }
+    let Some(bound) = state.bound_template(&scope, input.text) else {
+        // Compiled unit with no entry for this site plus text: the
+        // bind walk never saw this template, so the run bypassed
+        // template binding. Fail closed, never silently re-lower.
+        return Err(args_diag::eval_template_unbound_site(&scope));
+    };
+    expand_bound_template(ExpandBoundTemplate {
+        template: bound,
+        env: input.env,
+        state,
+    })
 }
 
 /// Resolve an [`Arg`] using an [`ExecState`] directly (no [`StepCtx`] needed).
@@ -332,11 +417,16 @@ fn coerce_scalar(value: &Value, expected: &TypeTag) -> DiagnosticResult<Value> {
 pub(crate) fn resolve_arg_state<P: ProcessManager>(
     arg: &Arg,
     state: &ExecState<P>,
+    site: super::type_binder::DefSite,
 ) -> DiagnosticResult<String> {
     match arg {
-        Arg::String(s, _) => {
-            Ok(expand_string(s, &state.envs, state).map_err(args_diag::eval_arg_expand_failed)?)
-        }
+        Arg::String(s, _) => Ok(resolve_static_template(ResolveStaticTemplate {
+            text: s,
+            site,
+            env: &state.envs,
+            state,
+        })
+        .map_err(args_diag::eval_arg_expand_failed)?),
         Arg::Expr(e) => Err(args_diag::eval_arg_expr_needs_step_ctx(e)),
         Arg::Parts(parts) => {
             let mut out = String::new();
@@ -344,8 +434,13 @@ pub(crate) fn resolve_arg_state<P: ProcessManager>(
                 match part {
                     ArgPart::Text(s, _) => {
                         out.push_str(
-                            &expand_string(s, &state.envs, state)
-                                .map_err(args_diag::eval_arg_expand_failed)?,
+                            &resolve_static_template(ResolveStaticTemplate {
+                                text: s,
+                                site,
+                                env: &state.envs,
+                                state,
+                            })
+                            .map_err(args_diag::eval_arg_expand_failed)?,
                         );
                     }
                     ArgPart::Expr(e) => {
@@ -363,8 +458,28 @@ pub(crate) fn resolve_arg<P: ProcessManager>(
     arg: &Arg,
     cx: &mut StepCtx<'_, P>,
 ) -> DiagnosticResult<String> {
+    let site = cx.site;
+    resolve_arg_at(arg, site, cx)
+}
+
+/// Resolve an [`Arg`] as if executing at `site`: single owner for
+/// site-override resolution alongside [`resolve_arg`], so the two
+/// can never disagree on variant handling. Remote transfer
+/// declarations evaluate body-step args under their declaring
+/// step's site while the dispatch site names the `REMOTE` wrapper;
+/// every other caller resolves under its own dispatch site.
+pub(crate) fn resolve_arg_at<P: ProcessManager>(
+    arg: &Arg,
+    site: super::type_binder::DefSite,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<String> {
     match arg {
-        Arg::String(s, _) => Ok(expand_string(s, &cx.state.envs, cx.state)?),
+        Arg::String(s, _) => resolve_static_template(ResolveStaticTemplate {
+            text: s,
+            site,
+            env: &cx.state.envs,
+            state: cx.state,
+        }),
         Arg::Expr(e) => {
             let val = evaluate_expr(e, cx)?;
             Ok(format_value_for_string(&val)?)
@@ -374,10 +489,62 @@ pub(crate) fn resolve_arg<P: ProcessManager>(
             for part in parts {
                 match part {
                     ArgPart::Text(s, _) => {
-                        out.push_str(&expand_string(s, &cx.state.envs, cx.state)?);
+                        out.push_str(&resolve_static_template(ResolveStaticTemplate {
+                            text: s,
+                            site,
+                            env: &cx.state.envs,
+                            state: cx.state,
+                        })?);
                     }
                     ArgPart::Expr(e) => {
                         let val = evaluate_expr(e, cx)?;
+                        out.push_str(&format_value_for_string(&val)?);
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Resolve a pre-lowered [`super::type_binder::BoundArg`]: the bound
+/// execution path for one pre-lowered argument (every `BoundStep`
+/// leaf carrying an `Arg` rides here: `Echo`, `Env`, ...). `Template` and `Text`
+/// fragments expand through the embedded `BoundTemplate` directly
+/// (no retention lookup, no re-lowering fallback: the embed is the
+/// single source); `Expr` fragments evaluate through the existing
+/// `evaluate_expr` plus `format_value_for_string` owners. Diagnostics
+/// and formatting stay byte-identical to `resolve_arg_at` by
+/// construction: same expanding reader, same expression evaluator,
+/// same stringifier.
+pub(crate) fn resolve_bound_arg<P: ProcessManager>(
+    arg: &super::type_binder::BoundArg,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<String> {
+    use super::type_binder::{BoundArg, BoundArgPart};
+    match arg {
+        BoundArg::Template(template) => expand_bound_template(ExpandBoundTemplate {
+            template,
+            env: &cx.state.envs,
+            state: cx.state,
+        }),
+        BoundArg::Expr(expr) => {
+            let val = evaluate_expr(expr, cx)?;
+            Ok(format_value_for_string(&val)?)
+        }
+        BoundArg::Parts(parts) => {
+            let mut out = String::new();
+            for part in parts {
+                match part {
+                    BoundArgPart::Text(template) => {
+                        out.push_str(&expand_bound_template(ExpandBoundTemplate {
+                            template,
+                            env: &cx.state.envs,
+                            state: cx.state,
+                        })?);
+                    }
+                    BoundArgPart::Expr(expr) => {
+                        let val = evaluate_expr(expr, cx)?;
                         out.push_str(&format_value_for_string(&val)?);
                     }
                 }
@@ -398,6 +565,20 @@ pub(crate) fn resolve_arg_opt<P: ProcessManager>(
     }
 }
 
+/// Resolve an optional [`super::type_binder::BoundArg`]: the bound twin of
+/// `resolve_arg_opt`, same `None`-passthrough, byte-identical
+/// diagnostics. Optional-contents leaves (`Write`, `Append`) ride
+/// this instead of restating the match at the dispatch site.
+pub(crate) fn resolve_bound_arg_opt<P: ProcessManager>(
+    arg: &Option<super::type_binder::BoundArg>,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<Option<String>> {
+    match arg {
+        Some(a) => resolve_bound_arg(a, cx).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Evaluate an assertion operand to a typed [`Value`]: expressions
 /// evaluate (variables, key-paths, calls, pre-typed literals); strings,
 /// templates, and parts render to `String`. This is what makes
@@ -412,6 +593,21 @@ pub(crate) fn evaluate_assert_operand<P: ProcessManager>(
     }
 }
 
+/// Evaluate a pre-lowered assertion operand to a typed [`Value`]: the
+/// bound twin of [`evaluate_assert_operand`], same strict rule
+/// (expressions evaluate, templates render to `String`, no coercion).
+/// Operand leaves (`ListAppend`, later asserts) ride this instead of
+/// restating the match at the dispatch site.
+pub(crate) fn evaluate_bound_assert_operand<P: ProcessManager>(
+    arg: &super::type_binder::BoundArg,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<Value> {
+    match arg {
+        super::type_binder::BoundArg::Expr(expr) => evaluate_expr(expr, cx),
+        _ => Ok(Value::string(resolve_bound_arg(arg, cx)?)),
+    }
+}
+
 /// Resolve a list of `(name, Arg)` override pairs.
 pub(crate) fn resolve_overrides<P: ProcessManager>(
     overrides: &[(String, Arg)],
@@ -423,6 +619,32 @@ pub(crate) fn resolve_overrides<P: ProcessManager>(
         .collect()
 }
 
+/// Resolve a list of pre-lowered `(name, BoundArg)` override pairs:
+/// the bound twin of `resolve_overrides`, same order plus key clone,
+/// byte-identical diagnostics. `Expand` rides this instead of
+/// restating the map at the dispatch site.
+pub(crate) fn resolve_bound_overrides<P: ProcessManager>(
+    overrides: &[(String, super::type_binder::BoundArg)],
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<Vec<(String, String)>> {
+    overrides
+        .iter()
+        .map(|(k, v)| resolve_bound_arg(v, cx).map(|val| (k.clone(), val)))
+        .collect()
+}
+
+/// Parse an already-resolved string to an integer, enforcing the
+/// declared `int` type. Single owner for the strip-plus-parse tail
+/// shared by the raw and bound int resolvers, so both agree on digit
+/// separators and diagnostics by construction until the raw resolver
+/// retires with `execute_steps`.
+fn parse_resolved_int(resolved: DiagnosticResult<String>) -> DiagnosticResult<i64> {
+    let resolved = resolved.map_err(|err| args_diag::eval_int_arg_resolve(&err))?;
+    oxdock_parser::command::strip_digit_separators(&resolved)
+        .parse::<i64>()
+        .map_err(|_| args_diag::eval_expected_int(&resolved))
+}
+
 /// Resolve an [`Arg`] to an integer, enforcing the declared `int` type
 /// on the interpolated value. Dynamics (`$var`, templates) validate
 /// here : lower time only sees their unevaluated form.
@@ -430,10 +652,7 @@ pub(crate) fn resolve_arg_as_int<P: ProcessManager>(
     arg: &Arg,
     cx: &mut StepCtx<'_, P>,
 ) -> DiagnosticResult<i64> {
-    let resolved = resolve_arg(arg, cx).map_err(|err| args_diag::eval_int_arg_resolve(&err))?;
-    oxdock_parser::command::strip_digit_separators(&resolved)
-        .parse::<i64>()
-        .map_err(|_| args_diag::eval_expected_int(&resolved))
+    parse_resolved_int(resolve_arg(arg, cx))
 }
 
 /// Resolve an [`Arg`] to a duration, enforcing the declared `duration`
@@ -443,6 +662,29 @@ pub(crate) fn resolve_arg_as_duration<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
 ) -> DiagnosticResult<std::time::Duration> {
     let resolved = resolve_arg(arg, cx)?;
+    oxdock_parser::command::parse_duration(&resolved)
+}
+
+/// Resolve a [`super::type_binder::BoundArg`] to an integer: the bound twin of
+/// `resolve_arg_as_int`, sharing the strip-plus-parse tail owner,
+/// byte-identical diagnostics. Scalar-converting leaves (`Exit`) ride
+/// this instead of restating the sequence at the dispatch site.
+pub(crate) fn resolve_bound_arg_as_int<P: ProcessManager>(
+    arg: &super::type_binder::BoundArg,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<i64> {
+    parse_resolved_int(resolve_bound_arg(arg, cx))
+}
+
+/// Resolve a [`super::type_binder::BoundArg`] to a duration: the bound twin of
+/// `resolve_arg_as_duration`, same parser owner, byte-identical
+/// diagnostics. Scalar-converting leaves (`Sleep`) ride this instead
+/// of restating the resolve-plus-parse sequence at the dispatch site.
+pub(crate) fn resolve_bound_arg_as_duration<P: ProcessManager>(
+    arg: &super::type_binder::BoundArg,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<std::time::Duration> {
+    let resolved = resolve_bound_arg(arg, cx)?;
     oxdock_parser::command::parse_duration(&resolved)
 }
 
@@ -1234,94 +1476,26 @@ pub fn value_to_json(value: &Value) -> DiagnosticResult<serde_json::Value> {
     Err(args_diag::std_to_json_unencodable(value.type_name()))
 }
 
-/// One template call argument with nested `CONST` awareness: top-level
-/// and nested `$ALIAS::NAME.key` shapes resolve through the `CONST`
-/// store with the shared descend owner, while every other leaf
-/// delegates to the shared override-expansion resolver so `$var`,
-/// literals, and bare leaves behave identically. Map/list literals
-/// recurse here (not in the override crate, which has no `CONST`
-/// store), mirroring `infer_template_arg`/`infer_template_map`/
-/// `infer_template_list` so static and runtime agree on every nested
-/// shape. Depth shares `MAX_TEMPLATE_ARG_DEPTH` with both.
-fn resolve_template_call_arg<P: ProcessManager>(
-    state: &ExecState<P>,
-    src: &str,
-    vars: &std::collections::HashMap<String, Value>,
-    depth: usize,
-) -> DiagnosticResult<Value> {
-    use oxdock_parser::template::{
-        MAX_TEMPLATE_ARG_DEPTH, TemplateArg, classify_template_arg, parse_map_key, split_map_entry,
-        split_top_level,
-    };
-    if depth > MAX_TEMPLATE_ARG_DEPTH {
-        return Err(oxdock_process::diagnostics::call_arg_too_deep(
-            MAX_TEMPLATE_ARG_DEPTH,
-        ));
-    }
-    match classify_template_arg(src) {
-        TemplateArg::DollarQualified { alias, name, keys } => {
-            let base = super::import::resolve_const_ref(state, alias, name)?;
-            descend_value(base, &keys)
-        }
-        TemplateArg::Map(inner) => {
-            let mut entries = BTreeMap::new();
-            if !inner.trim().is_empty() {
-                for entry in split_top_level(inner, ',') {
-                    let Some((key_src, value_src)) = split_map_entry(&entry) else {
-                        return Err(oxdock_process::diagnostics::map_entry_invalid(&entry));
-                    };
-                    let key = parse_map_key(&key_src)?;
-                    if entries.contains_key(&key) {
-                        return Err(oxdock_process::diagnostics::map_duplicate_key(&key));
-                    }
-                    let value = resolve_template_call_arg(state, &value_src, vars, depth + 1)?;
-                    entries.insert(key, value);
-                }
-            }
-            Ok(Value::map(entries))
-        }
-        TemplateArg::List(inner) => {
-            let mut items = Vec::new();
-            if !inner.trim().is_empty() {
-                for item in split_top_level(inner, ',') {
-                    items.push(resolve_template_call_arg(state, &item, vars, depth + 1)?);
-                }
-            }
-            Ok(Value::list(items))
-        }
-        TemplateArg::ConstRef { .. } | TemplateArg::KeyPath { .. } | TemplateArg::Var(_) => {
-            Err(args_diag::eval_const_arg_bare_sigil(src.trim()))
-        }
-        _ => oxdock_process::resolve_placeholder_arg(src, vars),
-    }
-}
-
 /// Descend one value through map keys / list indices: the shared
 /// traversal behind every key-path read (AST, RPN, and templates),
 /// so all report the same hard errors on missing keys instead of
 /// rendering empty. Callers fetch the base through
 /// [`load_var_binding`], the single read owner.
 fn descend_value(current: Value, keys: &[String]) -> DiagnosticResult<Value> {
-    let mut current = current;
-    for key in keys {
-        if let Some(map) = current.as_map() {
-            current = map
-                .get(key)
-                .cloned()
-                .ok_or_else(|| args_diag::eval_key_not_found(key))?;
-        } else if let Some(list) = current.as_list() {
-            let idx: usize = key
-                .parse()
-                .map_err(|_| args_diag::eval_invalid_array_index(key))?;
-            current = list
-                .get(idx)
-                .cloned()
-                .ok_or_else(|| args_diag::eval_index_out_of_bounds(idx))?;
-        } else {
-            return Err(args_diag::eval_traverse_scalar(key));
-        }
-    }
-    Ok(current)
+    // One shared walk behind every key-path read: the parser-owned
+    // traversal does the stepping, this maps its shapes to eval
+    // diagnostics so messages stay byte-identical.
+    use oxdock_parser::value::TraverseError;
+    Value::traverse_key_path(&current, keys)
+        .cloned()
+        .map_err(|err| match err {
+            TraverseError::MissingKey { key } => args_diag::eval_key_not_found(&key),
+            TraverseError::BadIndex { segment } => args_diag::eval_invalid_array_index(&segment),
+            TraverseError::IndexOutOfBounds { index, .. } => {
+                args_diag::eval_index_out_of_bounds(index)
+            }
+            TraverseError::OnPrimitive { segment } => args_diag::eval_traverse_scalar(&segment),
+        })
 }
 
 /// Execute flat `CompiledMath` RPN with a local stack loop. All pops are
@@ -1725,60 +1899,175 @@ pub fn json_to_value(v: serde_json::Value) -> Value {
     }
 }
 
-/// Emit literal template text with the historical backslash escapes.
-/// Braces are always literal here because the shared template splitter
-/// already pulled every live placeholder out. See
-/// [`TemplateSegments`](oxdock_parser::template::TemplateSegments).
-fn push_escaped_text(output: &mut String, text: &str) {
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.peek() {
-                Some(&'\\') => {
-                    output.push('\\');
-                    chars.next();
-                }
-                Some(&'{') => {
-                    // Check for \{{ (literal {{)
-                    let mut lookahead = chars.clone();
-                    lookahead.next(); // skip first {
-                    if lookahead.next() == Some('{') {
-                        output.push_str("{{");
-                        chars.next(); // skip first {
-                        chars.next(); // skip second {
-                    } else {
-                        output.push('\\');
-                    }
-                }
-                Some(&'n') => {
-                    output.push('\n');
-                    chars.next();
-                }
-                Some(&'t') => {
-                    output.push('\t');
-                    chars.next();
-                }
-                Some(&'r') => {
-                    output.push('\r');
-                    chars.next();
-                }
-                Some(&'"') => {
-                    output.push('"');
-                    chars.next();
-                }
-                _ => {
-                    output.push('\\');
-                }
-            },
-            _ => {
-                output.push(c);
-            }
-        }
-    }
+/// Bundled bound-template expansion input: the pre-lowered template
+/// plus its environment snapshot and executing state. Threaded as one
+/// struct (never positional) so future site/scope threading cannot
+/// transpose the triple.
+pub(crate) struct ExpandBoundTemplate<'a, P: ProcessManager> {
+    pub template: &'a super::type_binder::BoundTemplate,
+    pub env: &'a std::collections::HashMap<String, String>,
+    pub state: &'a ExecState<P>,
 }
 
-/// Single-pass string expansion: handles escapes and `{{ }}` tags,
-/// split by the shared template scanner.
+/// Single expanding reader for pre-lowered inline templates: iterates
+/// `BoundTemplate` parts snapshot-pure (no source re-scan, no
+/// re-classification). Literal parts arrive already unescaped from
+/// `lower_inline_template`; environment reads arrive pre-split with
+/// their trimmed key; expression bodies arrive pre-bound through
+/// `lower_placeholder`, so the reader matches `BoundExpr` directly.
+/// Diagnostics and keys are byte-identical to the legacy string loop
+/// by construction.
+pub(crate) fn expand_bound_template<P: ProcessManager>(
+    input: ExpandBoundTemplate<'_, P>,
+) -> DiagnosticResult<String> {
+    use super::type_binder::{BoundExpr, BoundTemplatePart};
+    let template = input.template;
+    let env = input.env;
+    let state = input.state;
+    let mut output = String::with_capacity(
+        template
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                BoundTemplatePart::Lit { text } => Some(text.len()),
+                BoundTemplatePart::Env { .. } | BoundTemplatePart::Expr { .. } => None,
+            })
+            .sum::<usize>()
+            .max(template.parts.len()),
+    );
+    // One diagnostic for every unresolvable bare key: missing keys
+    // never render empty. Bare keys read the same store as $vars, so
+    // a miss suggests the sigil form (or the env form when the host
+    // bridges that name).
+    let missing_key = |key: &str| {
+        let env_hint = env.contains_key(key) || state.get_env(key).is_some();
+        args_diag::eval_template_missing_key(key, env_hint)
+    };
+    for part in &template.parts {
+        match part {
+            BoundTemplatePart::Lit { text } => output.push_str(text),
+            // `{{ env:KEY }}` reads the script env: absent names
+            // read empty. Undeclared names never reach here: the
+            // static gate rejects them before any step runs, so
+            // a runtime miss is always a declared name the host
+            // did not bridge. `{{ script_env:KEY }}` reads the
+            // explicit script env only. Keys arrive trimmed once
+            // from lowering, so the reader never re-trims; empty
+            // names bail like the streaming layer instead of
+            // reading empty.
+            BoundTemplatePart::Env { key, script_only } => {
+                if key.is_empty() {
+                    return Err(args_diag::eval_template_empty_env());
+                }
+                if *script_only {
+                    if let Some(v) = env.get(key.as_str()).map(String::as_str) {
+                        output.push_str(v);
+                    }
+                } else if let Some(v) = env
+                    .get(key.as_str())
+                    .map(String::as_str)
+                    .or_else(|| state.get_env(key.as_str()))
+                {
+                    output.push_str(v);
+                }
+            }
+            BoundTemplatePart::Expr { expr } => match expr {
+                BoundExpr::Empty => {
+                    return Err(args_diag::eval_template_empty_placeholder());
+                }
+                BoundExpr::DollarQualified { alias, name, keys } => {
+                    let base = super::import::resolve_const_ref(state, alias, name)?;
+                    let value = descend_value(base, keys)?;
+                    output.push_str(&format_value_for_string(&value)?);
+                }
+                BoundExpr::Dollar { base, keys } => {
+                    // {{ $var }} or {{ $var.path.0 }} : same hard
+                    // resolution as expression-position key paths, so
+                    // templates and code agree on every error. Bare
+                    // $var never reads the environment; use {{ env:KEY }}.
+                    // Base plus tail split once at bind time, so the
+                    // reader loads directly with no fallback.
+                    let base_value = load_var_binding(state, base)?;
+                    let value = descend_value(base_value, keys)?;
+                    output.push_str(&format_value_for_string(&value)?);
+                }
+                BoundExpr::Invalid { rest } => {
+                    return Err(args_diag::eval_template_invalid_key(rest));
+                }
+                // Bare-sigil spellings never resolve (use the `$`
+                // form): one wording owner for every shape.
+                BoundExpr::BareSigil { key } => {
+                    return Err(args_diag::eval_template_bare_sigil(key));
+                }
+                BoundExpr::Bare { key } => {
+                    return Err(missing_key(key));
+                }
+                BoundExpr::Call {
+                    module,
+                    name,
+                    args: arg_srcs,
+                } => {
+                    // `{{ MODULE::FUNC(args) }}` through the shared
+                    // pure table: the same registry EXPAND
+                    // templates resolve, so ordinary strings and
+                    // file templates agree. Shape detection ran once
+                    // at bind time through the shared template
+                    // grammar (also behind parse-time
+                    // qualification), so the two can never disagree
+                    // on what counts as one call.
+                    // Dispatch and the unknown-name error live in
+                    // [`super::native::placeholder_resolver`]; known
+                    // script, stateful, and aliased callees get the
+                    // descriptive static-gate wording instead of the
+                    // unknown-function listing (file-backed templates
+                    // skip static validation, so runtime names them).
+                    let resolve = super::native::placeholder_resolver(state.pure_function_table());
+                    let vars = state.all_vars();
+                    // Args arrive pre-split from the binder; the
+                    // shared call-arg vector owner resolves each one
+                    // with the live-`CONST` store plus the shared
+                    // descend owner and the `dsl.eval.*` bare-leaf
+                    // key, so ordinary strings and file templates
+                    // agree on arity and order by construction.
+                    let args =
+                        oxdock_process::resolve_call_arg_vec(oxdock_process::CallArgVecInput {
+                            arg_srcs,
+                            vars: &vars,
+                            const_resolver: Some(&|alias, name, keys| {
+                                let base = super::import::resolve_const_ref(state, alias, name)?;
+                                descend_value(base, keys)
+                            }),
+                            on_bare: &|bare| args_diag::eval_const_arg_bare_sigil(bare.trim()),
+                        })?;
+                    let result = match resolve(module, name, args) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            // Lazy miss classification on resolver failure.
+                            if let Some(text) = state.functions.describe_unit_placeholder_miss(
+                                &super::import::active_unit_alias_targets(state),
+                                module,
+                                name,
+                            ) {
+                                return Err(args_diag::eval_template_placeholder_miss(&text));
+                            }
+                            return Err(err);
+                        }
+                    };
+                    output.push_str(&format_value_for_string(&result)?);
+                }
+            },
+        }
+    }
+    Ok(output)
+}
+
+/// Single-pass string expansion: thin wrapper over the bound path.
+/// Lowers via the single `lower_inline_template` owner (segmentation
+/// plus DSL unescape) then expands via `expand_bound_template`.
+/// Dynamic fallback only: static step-bound readers resolve through
+/// retention (`resolve_static_template`) without re-scanning; this
+/// stays for genuinely dynamic text (expression-internal literals,
+/// streaming paths) and unbound test phases.
 ///
 /// `{{ $var }}` : interpolates script variable (supports key-paths:
 /// `{{ $d.name.0 }}`); unknown names are a hard error.
@@ -1798,7 +2087,7 @@ fn push_escaped_text(output: &mut String, text: &str) {
 /// whose host bridged nothing — which reads empty, exactly like a
 /// host-provided empty value.
 ///
-/// Escape rules:
+/// Escape rules (applied once at lowering):
 /// - `\\` is a literal backslash
 /// - `\{{` is a literal opener (skip template expansion)
 /// - `\n`, `\t`, `\r`, `\"` are control characters
@@ -1808,145 +2097,12 @@ pub(crate) fn expand_string<P: ProcessManager>(
     env: &std::collections::HashMap<String, String>,
     state: &ExecState<P>,
 ) -> DiagnosticResult<String> {
-    use oxdock_parser::template::{
-        PlaceholderKey, TemplateSegment, TemplateSegments, classify_placeholder_key,
-    };
-    let mut output = String::with_capacity(input.len());
-    // One diagnostic for every unresolvable bare key: missing keys
-    // never render empty. Bare keys read the same store as $vars, so
-    // a miss suggests the sigil form (or the env form when the host
-    // bridges that name).
-    let missing_key = |key: &str| {
-        let env_hint = env.contains_key(key) || state.get_env(key).is_some();
-        args_diag::eval_template_missing_key(key, env_hint)
-    };
-    for segment in TemplateSegments::new(input) {
-        match segment {
-            TemplateSegment::Text(text) => push_escaped_text(&mut output, text),
-            TemplateSegment::Placeholder { key, .. } => match classify_placeholder_key(key) {
-                PlaceholderKey::Empty => {
-                    return Err(args_diag::eval_template_empty_placeholder());
-                }
-                PlaceholderKey::DollarQualified { alias, name, keys } => {
-                    let base = super::import::resolve_const_ref(state, alias, name)?;
-                    let value = descend_value(base, &keys)?;
-                    output.push_str(&format_value_for_string(&value)?);
-                }
-                PlaceholderKey::Dollar(rest) => {
-                    // {{ $var }} or {{ $var.path.0 }} : same hard
-                    // resolution as expression-position key paths, so
-                    // templates and code agree on every error. Bare
-                    // $var never reads the environment; use {{ env:KEY }}.
-                    // Malformed `$ALIAS::NAME` shapes never land here
-                    // (see `PlaceholderKey::Invalid`): `parse_var_path`
-                    // below only ever sees bare `$` paths.
-                    let Some(parts) = oxdock_parser::template::parse_var_path(rest) else {
-                        return Err(args_diag::eval_template_invalid_key(rest));
-                    };
-                    let (base, segs) = parts.split_first().expect("split always yields one");
-                    let base_value = load_var_binding(state, base)?;
-                    let value = descend_value(base_value, segs)?;
-                    output.push_str(&format_value_for_string(&value)?);
-                }
-                PlaceholderKey::Invalid(rest) => {
-                    return Err(args_diag::eval_template_invalid_key(rest));
-                }
-                // `{{ env:KEY }}` reads the script env: absent names
-                // read empty. Undeclared names never reach here: the
-                // static gate rejects them before any step runs, so
-                // a runtime miss is always a declared name the host
-                // did not bridge.
-                PlaceholderKey::Env(env_key) => {
-                    // Whitespace-tolerant like the static gate: the
-                    // shared splitter trims the whole key, and the
-                    // name trims here, so `{{ env: FOO }}` resolves
-                    // exactly what the checker admitted. Empty names
-                    // bail like the streaming layer instead of reading
-                    // empty: the static gate rejects them before any
-                    // step runs.
-                    let env_key = env_key.trim();
-                    if env_key.is_empty() {
-                        return Err(args_diag::eval_template_empty_env());
-                    }
-                    let val = env
-                        .get(env_key)
-                        .map(String::as_str)
-                        .or_else(|| state.get_env(env_key));
-                    // Absent reads empty: undeclared names never
-                    // reach here, the static gate rejects them
-                    // before any step runs.
-                    if let Some(v) = val {
-                        output.push_str(v);
-                    }
-                }
-                // `{{ script_env:KEY }}` reads the explicit
-                // script env only. Empty names bail like `env:` and
-                // the streaming layer instead of reading empty.
-                PlaceholderKey::ScriptEnv(env_key) => {
-                    let env_key = env_key.trim();
-                    if env_key.is_empty() {
-                        return Err(args_diag::eval_template_empty_env());
-                    }
-                    if let Some(v) = env.get(env_key).map(String::as_str) {
-                        output.push_str(v);
-                    }
-                }
-                // `{{ $NAME }}` reads either binding family; bare
-                // shapes never resolve (use the `$` form).
-                PlaceholderKey::ConstRef { .. }
-                | PlaceholderKey::KeyPath { .. }
-                | PlaceholderKey::Var(_) => {
-                    return Err(args_diag::eval_template_bare_sigil(key.trim()));
-                }
-                PlaceholderKey::Bare(key) => {
-                    return Err(missing_key(key));
-                }
-                PlaceholderKey::Call(call) => {
-                    let Some(module) = call.module else {
-                        // Bare heads fall through to the missing-key
-                        // error, sharing its single diagnostic.
-                        return Err(missing_key(key));
-                    };
-                    // `{{ MODULE::FUNC(args) }}` through the shared
-                    // pure table: the same registry EXPAND
-                    // templates resolve, so ordinary strings and
-                    // file templates agree. Shape detection is the
-                    // shared template grammar (also behind
-                    // parse-time qualification), so the two can
-                    // never disagree on what counts as one call.
-                    // Dispatch and the unknown-name error live in
-                    // [`super::native::placeholder_resolver`]; known
-                    // script, stateful, and aliased callees get the
-                    // descriptive static-gate wording instead of the
-                    // unknown-function listing (file-backed templates
-                    // skip static validation, so runtime names them).
-                    let resolve = super::native::placeholder_resolver(state.pure_function_table());
-                    let vars = state.all_vars();
-                    let args_src = oxdock_parser::template::split_placeholder_args(call.args_raw);
-                    let mut args = Vec::with_capacity(args_src.len());
-                    for src in args_src {
-                        args.push(resolve_template_call_arg(state, &src, &vars, 0)?);
-                    }
-                    let result = match resolve(module, call.name, args) {
-                        Ok(value) => value,
-                        Err(err) => {
-                            // Lazy miss classification on resolver failure.
-                            if let Some(text) = state.functions.describe_unit_placeholder_miss(
-                                &super::import::active_unit_alias_targets(state),
-                                module,
-                                call.name,
-                            ) {
-                                return Err(args_diag::eval_template_placeholder_miss(&text));
-                            }
-                            return Err(err);
-                        }
-                    };
-                    output.push_str(&format_value_for_string(&result)?);
-                }
-            },
-        }
-    }
-    Ok(output)
+    let bound = super::type_binder::lower_inline_template(input);
+    expand_bound_template(ExpandBoundTemplate {
+        template: &bound,
+        env,
+        state,
+    })
 }
 
 /// Expand bare `$var` references in a string using DSL scope.
@@ -3184,6 +3340,207 @@ mod tests {
     }
 
     #[test]
+    fn planned_coercions_agree_with_runtime() {
+        use std::time::Duration;
+        struct PlannedCase {
+            actual: TypeTag,
+            expected: TypeTag,
+            operation: CoercionOp,
+            value: Value,
+        }
+        // String-to-path through production coercion: no direct
+        // path construction here, so the disallowed path type never
+        // appears in test code.
+        let path_value =
+            coerce_value(Value::string("x".to_string()), &TypeTag::Path).expect("string to path");
+        let cases = vec![
+            PlannedCase {
+                actual: TypeTag::String,
+                expected: TypeTag::Bool,
+                operation: CoercionOp::StringToBool,
+                value: Value::string("true".to_string()),
+            },
+            PlannedCase {
+                actual: TypeTag::String,
+                expected: TypeTag::Duration,
+                operation: CoercionOp::StringToDuration,
+                value: Value::string("10s".to_string()),
+            },
+            PlannedCase {
+                actual: TypeTag::String,
+                expected: TypeTag::Path,
+                operation: CoercionOp::StringToPath,
+                value: Value::string("x".to_string()),
+            },
+            PlannedCase {
+                actual: TypeTag::Int,
+                expected: TypeTag::String,
+                operation: CoercionOp::IntToString,
+                value: Value::int(7),
+            },
+            PlannedCase {
+                actual: TypeTag::Int,
+                expected: TypeTag::Float,
+                operation: CoercionOp::IntToFloat,
+                value: Value::int(7),
+            },
+            PlannedCase {
+                actual: TypeTag::Int,
+                expected: TypeTag::Bool,
+                operation: CoercionOp::IntToBool,
+                value: Value::int(1),
+            },
+            PlannedCase {
+                actual: TypeTag::Float,
+                expected: TypeTag::String,
+                operation: CoercionOp::FloatToString,
+                value: Value::float(2.5),
+            },
+            PlannedCase {
+                actual: TypeTag::Bool,
+                expected: TypeTag::String,
+                operation: CoercionOp::BoolToString,
+                value: Value::bool(true),
+            },
+            PlannedCase {
+                actual: TypeTag::Duration,
+                expected: TypeTag::String,
+                operation: CoercionOp::DurationToString,
+                value: Value::duration(Duration::from_secs(1)),
+            },
+            PlannedCase {
+                actual: TypeTag::Path,
+                expected: TypeTag::String,
+                operation: CoercionOp::PathToString,
+                value: path_value,
+            },
+        ];
+        for case in &cases {
+            let planned = plan_coercion(&CoercionPlanInput {
+                actual: &case.actual,
+                expected: &case.expected,
+            });
+            assert_eq!(planned, Some(case.operation), "plan must admit the pair");
+            let applied = apply_coercion(&CoercionApplyInput {
+                operation: case.operation,
+                value: &case.value,
+                expected: &case.expected,
+                context: "coercion",
+            })
+            .expect("planned op applies");
+            let coerced = coerce_value(case.value.clone(), &case.expected).expect("runtime agrees");
+            assert_eq!(applied, coerced, "apply must match coercion");
+        }
+        // Value-dependent refusals plan but fail at runtime with the
+        // same mismatch key as direct coercion.
+        for (value, expected) in [
+            (Value::string("maybe".to_string()), TypeTag::Bool),
+            (Value::string("junk".to_string()), TypeTag::Duration),
+            (Value::int(2), TypeTag::Bool),
+        ] {
+            let err = coerce_value(value, &expected).expect_err("must refuse");
+            assert_eq!(err.key(), args_diag::KEY_DSL_COERCE_TYPE_MISMATCH);
+        }
+        // Refused pairs plan nothing and fail with keyed diagnostics.
+        let actual = TypeTag::String;
+        assert!(
+            plan_coercion(&CoercionPlanInput {
+                actual: &actual,
+                expected: &TypeTag::Int,
+            })
+            .is_none()
+        );
+        let err =
+            coerce_value(Value::string("123".to_string()), &TypeTag::Int).expect_err("must refuse");
+        assert_eq!(err.key(), args_diag::KEY_DSL_COERCE_TYPE_MISMATCH);
+        let actual = TypeTag::Float;
+        assert!(
+            plan_coercion(&CoercionPlanInput {
+                actual: &actual,
+                expected: &TypeTag::Int,
+            })
+            .is_none()
+        );
+        let err = coerce_value(Value::float(2.5), &TypeTag::Int).expect_err("must refuse");
+        assert_eq!(err.key(), args_diag::KEY_DSL_COERCE_TYPE_MISMATCH);
+        let actual = TypeTag::String;
+        assert!(
+            plan_coercion(&CoercionPlanInput {
+                actual: &actual,
+                expected: &TypeTag::Pipe,
+            })
+            .is_none()
+        );
+        let err =
+            coerce_value(Value::string("x".to_string()), &TypeTag::Pipe).expect_err("must refuse");
+        assert_eq!(err.key(), args_diag::KEY_DSL_COERCE_STRING_TO_PIPE);
+        let actual = TypeTag::Pipe;
+        assert!(
+            plan_coercion(&CoercionPlanInput {
+                actual: &actual,
+                expected: &TypeTag::String,
+            })
+            .is_none()
+        );
+        let err = coerce_value(Value::pipe_fresh(), &TypeTag::String).expect_err("must refuse");
+        assert_eq!(err.key(), args_diag::KEY_DSL_COERCE_PIPE_TO_STRING);
+        // Narrowing plans shape verification: valid elements pass,
+        // mistyped elements fail with the shape-check key.
+        let list_of_int = TypeTag::ListOf(std::sync::Arc::new(TypeTag::Int));
+        let actual = TypeTag::List;
+        assert_eq!(
+            plan_coercion(&CoercionPlanInput {
+                actual: &actual,
+                expected: &list_of_int,
+            }),
+            Some(CoercionOp::VerifyShape)
+        );
+        let good = Value::list(vec![Value::int(1)]);
+        let applied = apply_coercion(&CoercionApplyInput {
+            operation: CoercionOp::VerifyShape,
+            value: &good,
+            expected: &list_of_int,
+            context: "coercion",
+        })
+        .expect("valid elements pass");
+        assert_eq!(applied, good);
+        let bad = Value::list(vec![Value::bool(true)]);
+        let err = apply_coercion(&CoercionApplyInput {
+            operation: CoercionOp::VerifyShape,
+            value: &bad,
+            expected: &list_of_int,
+            context: "coercion",
+        })
+        .expect_err("mistyped elements fail");
+        assert_eq!(err.key(), args_diag::KEY_DSL_COERCE_CHECK_FAILED);
+        let map_of_int = TypeTag::MapOf(std::sync::Arc::new(TypeTag::Int));
+        let actual = TypeTag::Map;
+        assert_eq!(
+            plan_coercion(&CoercionPlanInput {
+                actual: &actual,
+                expected: &map_of_int,
+            }),
+            Some(CoercionOp::VerifyShape)
+        );
+        // `VOID` carries no runtime value, so it never plans on
+        // either side, even against itself or `ANY`.
+        for (actual, expected) in [
+            (TypeTag::Void, TypeTag::Any),
+            (TypeTag::Void, TypeTag::Void),
+            (TypeTag::Int, TypeTag::Void),
+        ] {
+            assert!(
+                plan_coercion(&CoercionPlanInput {
+                    actual: &actual,
+                    expected: &expected,
+                })
+                .is_none(),
+                "void must never plan"
+            );
+        }
+    }
+
+    #[test]
     fn text_helpers_cover_table_ops() {
         assert_eq!(text_trim_str("  hello  "), "hello");
         assert_eq!(text_trim_prefix_str("v1.2.3", "v"), "1.2.3");
@@ -3412,11 +3769,115 @@ mod tests {
         let env = std::collections::HashMap::new();
         for bad in ["{{ $LIB::LIMITS. }}", "{{ $LIB::LIMITS.bad-seg }}"] {
             let err = expand_string(bad, &env, &state).expect_err("must fail");
-            assert_eq!(err.key(), "dsl.eval.template_invalid_key", "{bad}");
+            assert_eq!(
+                err.key(),
+                crate::exec::diagnostics::KEY_EVAL_TEMPLATE_INVALID_KEY,
+                "{bad}"
+            );
             let rest = bad.trim_start_matches('{').trim().trim_start_matches('$');
             let rest = rest.trim_end_matches('}').trim();
             let expected = crate::exec::diagnostics::check_invalid_placeholder_key(rest);
             assert_eq!(err.to_string(), expected.to_string(), "{bad}");
         }
+    }
+
+    #[test]
+    fn expand_bound_template_rides_lowered_parts() {
+        // Production-reader pin for the bound seam: the pre-lowered
+        // template expands snapshot-pure. The `Ok` arm proves literal
+        // unescape plus a trimmed live `env:` resolve; the
+        // `script_env:` arm proves isolation from the state fallback;
+        // the `Err` arms pin the empty-placeholder and empty-env keys
+        // directly.
+        use oxdock_fs::{MockFs, WorkspaceFs};
+        let fs: Box<dyn WorkspaceFs> = Box::new(MockFs::new());
+        let state: ExecState<oxdock_process::MockProcessManager> =
+            crate::exec::new_state(fs, crate::exec::io::ExecIo::new()).expect("state");
+        let env = std::collections::HashMap::from([("GREETING".to_string(), "hi".to_string())]);
+        let bound =
+            crate::exec::type_binder::lower_inline_template("a\\n{{ env: GREETING }}b\\{{c");
+        let rendered = expand_bound_template(ExpandBoundTemplate {
+            template: &bound,
+            env: &env,
+            state: &state,
+        })
+        .expect("bound template expands");
+        assert_eq!(rendered, "a\nhib{{c");
+        let probe: (String, String) = state
+            .envs
+            .iter()
+            .next()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .expect("seeded script env is non-empty");
+        let empty_map = std::collections::HashMap::new();
+        let via_state =
+            crate::exec::type_binder::lower_inline_template(&format!("{{{{ env:{} }}}}", probe.0));
+        let rendered_state = expand_bound_template(ExpandBoundTemplate {
+            template: &via_state,
+            env: &empty_map,
+            state: &state,
+        })
+        .expect("env: reads the state fallback");
+        assert_eq!(rendered_state, probe.1);
+        let via_script = crate::exec::type_binder::lower_inline_template(&format!(
+            "{{{{ script_env:{} }}}}",
+            probe.0
+        ));
+        let rendered_script = expand_bound_template(ExpandBoundTemplate {
+            template: &via_script,
+            env: &empty_map,
+            state: &state,
+        })
+        .expect("script_env: absent reads empty");
+        assert_eq!(rendered_script, "");
+        let empty = crate::exec::type_binder::lower_inline_template("a\\n{{ }}");
+        let err = expand_bound_template(ExpandBoundTemplate {
+            template: &empty,
+            env: &env,
+            state: &state,
+        })
+        .expect_err("empty placeholder must fail");
+        assert_eq!(
+            err.key(),
+            crate::exec::diagnostics::KEY_DSL_EVAL_TEMPLATE_EMPTY_PLACEHOLDER
+        );
+        for bad in ["{{ env: }}", "{{ env:   }}", "{{ script_env: }}"] {
+            let lowered = crate::exec::type_binder::lower_inline_template(bad);
+            let err = expand_bound_template(ExpandBoundTemplate {
+                template: &lowered,
+                env: &env,
+                state: &state,
+            })
+            .expect_err("empty env name must fail");
+            assert_eq!(
+                err.key(),
+                crate::exec::diagnostics::KEY_DSL_EVAL_TEMPLATE_EMPTY_ENV,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn expand_bound_template_bare_call_arg_fails_with_dsl_key() {
+        // Bare leaves in call args keep the inline `dsl.eval` key
+        // through the shared walker (the streaming path reports its
+        // own `proc.expand` key for the same shape). Fails before
+        // dispatch, so no function registration is needed.
+        use oxdock_fs::{MockFs, WorkspaceFs};
+        let fs: Box<dyn WorkspaceFs> = Box::new(MockFs::new());
+        let state: ExecState<oxdock_process::MockProcessManager> =
+            crate::exec::new_state(fs, crate::exec::io::ExecIo::new()).expect("state");
+        let env = std::collections::HashMap::new();
+        let bound = crate::exec::type_binder::lower_inline_template("{{ M::F(bareword) }}");
+        let err = expand_bound_template(ExpandBoundTemplate {
+            template: &bound,
+            env: &env,
+            state: &state,
+        })
+        .expect_err("bare call arg must fail");
+        assert_eq!(
+            err.key(),
+            crate::exec::diagnostics::KEY_DSL_EVAL_CONST_ARG_BARE_SIGIL
+        );
     }
 }

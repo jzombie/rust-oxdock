@@ -32,8 +32,6 @@ pub struct McpServerConfig {
     pub script: String,
     /// extra host modules beyond STD (NET/SSH/MARKDOWN when enabled).
     pub modules: Vec<oxdock_core::HostModule<oxdock_process::DefaultProcessManager>>,
-    /// extra host types beyond startup descriptors.
-    pub types: Vec<&'static oxdock_core::TypeDescriptor>,
     /// Poll the script file and hot-swap the session on change.
     pub watch: bool,
 }
@@ -49,7 +47,6 @@ pub fn init_handler(config: McpServerConfig) -> DiagnosticResult<OxDockHandler> 
     let built = OxDockHandler::build_inner(
         &config.script,
         config.modules.clone(),
-        config.types.clone(),
         &config.workspace_root,
         Some(&config.script_path),
     )?;
@@ -61,7 +58,6 @@ pub fn init_handler(config: McpServerConfig) -> DiagnosticResult<OxDockHandler> 
             WatchConfig {
                 workspace_root: config.workspace_root,
                 modules: config.modules,
-                types: config.types,
                 poll_ms: WATCH_POLL_MS,
             },
         ))

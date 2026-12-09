@@ -13,7 +13,6 @@ use crate::contract::{
     CommandStdin, CommandStdout, ProcessManager,
 };
 use crate::diagnostics as proc_diag;
-use crate::expand::expand_with_lookup;
 use oxdock_diagnostics::DiagnosticResult;
 
 #[cfg(miri)]
@@ -510,7 +509,21 @@ fn expand_env(input: &str, ctx: &CommandContext) -> String {
     // First expand any double-brace names ({{ ... }}), then expand simple
     // shell-style `$VAR` and `${VAR}` occurrences so the synthetic Miri
     // process emulation behaves like a real shell with respect to env vars.
-    let first = expand_with_lookup(input, |name| Some(env_lookup(name, ctx)));
+    // Brace scanning runs through the parser's shared `TemplateSegments`
+    // owner, never a local re-scan, so the synthetic backend splits
+    // placeholders exactly like production.
+    use oxdock_parser::template::{TemplateSegment, TemplateSegments};
+    let mut first = String::with_capacity(input.len());
+    for segment in TemplateSegments::new(input) {
+        match segment {
+            TemplateSegment::Text(text) => first.push_str(text),
+            TemplateSegment::Placeholder { key, .. } => {
+                if !key.is_empty() {
+                    first.push_str(&env_lookup(key, ctx));
+                }
+            }
+        }
+    }
 
     let mut out = String::with_capacity(first.len());
     let mut chars = first.chars().peekable();

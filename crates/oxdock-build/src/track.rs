@@ -241,29 +241,21 @@ pub fn collect_env_references(steps: &[Step]) -> BTreeSet<String> {
     }
 
     fn walk_guard(out: &mut BTreeSet<String>, expr: &GuardExpr) {
-        match expr {
-            GuardExpr::Predicate(predicate) => match predicate {
-                oxdock_parser::Guard::Attr {
-                    ns: oxdock_parser::Ns::Env,
-                    key: Some(key),
-                    val,
-                } => {
-                    // The pair matters: same key with a different expected
-                    // value gates differently.
-                    if let Some(value) = val {
-                        out.insert(format!("{key}={value}"));
-                    }
-                    out.insert(key.clone());
+        // Pair tracking rides the parser-owned traversal: same key
+        // with a different expected value gates differently.
+        oxdock_parser::visit_guard_attrs(expr, &mut |predicate| match predicate {
+            oxdock_parser::Guard::Attr {
+                ns: oxdock_parser::Ns::Env,
+                key: Some(key),
+                val,
+            } => {
+                if let Some(value) = val {
+                    out.insert(format!("{key}={value}"));
                 }
-                oxdock_parser::Guard::Attr { .. } => {}
-            },
-            GuardExpr::All(children) | GuardExpr::Or(children) => {
-                for child in children {
-                    walk_guard(out, child);
-                }
+                out.insert(key.clone());
             }
-            GuardExpr::Not(inner) => walk_guard(out, inner),
-        }
+            oxdock_parser::Guard::Attr { .. } => {}
+        });
     }
 
     for step in steps {

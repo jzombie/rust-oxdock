@@ -873,7 +873,11 @@ fn arb_step_kind() -> impl Strategy<Value = StepKind> {
         }),
         ("FUZZ[A-Z0-9_]*", arb_body()).prop_map(|(name, body)| StepKind::FuncDef {
             name,
-            params: vec![("coverage".to_string(), "STRING".to_string(), false)],
+            params: vec![SpelledParam {
+                name: "coverage".to_string(),
+                type_spelling: "STRING".to_string(),
+                optional: false,
+            }],
             return_type: "STRING".to_string(),
             is_async: false,
             body,
@@ -2131,12 +2135,12 @@ proptest! {
                 } => {
                     assert_eq!(name, "FOO", "name mismatch: {s}");
                     assert_eq!(got.len(), types.len(), "param count mismatch: {s}");
-                    for (i, ((got_name, got_ty, _), want_ty)) in
+                    for (i, (got_param, want_ty)) in
                         got.iter().zip(types.iter()).enumerate()
                     {
-                        assert_eq!(got_name, &format!("p{i}"), "param name mismatch: {s}");
+                        assert_eq!(got_param.name, format!("p{i}"), "param name mismatch: {s}");
                         assert_eq!(
-                            squash(got_ty),
+                            squash(&got_param.type_spelling),
                             squash(want_ty),
                             "param type mismatch: {s}"
                         );
@@ -2491,7 +2495,11 @@ fn sample_covered_kinds() -> Vec<StepKind> {
         },
         StepKind::FuncDef {
             name: "COVERAGEFUNC".to_string(),
-            params: vec![("coverage".to_string(), "STRING".to_string(), false)],
+            params: vec![SpelledParam {
+                name: "coverage".to_string(),
+                type_spelling: "STRING".to_string(),
+                optional: false,
+            }],
             return_type: "STRING".to_string(),
             is_async: false,
             body: vec![Step {

@@ -1841,6 +1841,7 @@ fn statement_position_errors_carry_step_numbers() {
         .next()
         .unwrap_or_default()
         .to_string();
+    // Bare module markers never count: the failing call is step 1.
     assert_eq!(first, "step 1: INT() expects 1 argument(s), got 2", "{err}");
 }
 

@@ -3,7 +3,7 @@
 //! Core owns the keyword, the scope discipline, and the interception
 //! plumbing. Core never spawns `ssh`, never frames `muxio`, and never
 //! packs tarballs: a [`RemoteRunner`] performs the transport, registered
-//! through [`ExecIo::set_remote_runner`](super::ExecIo::set_remote_runner)
+//! per target through [`ExecIo::set_remote_runner_for_target`](super::ExecIo::set_remote_runner_for_target)
 //! (the NET plugin registers its SSH session at CLI startup; tests stage
 //! a mock). Without a runner every `REMOTE` step bails with an actionable
 //! error naming the missing feature.
@@ -63,14 +63,51 @@ pub(super) fn copy_transfer<P: ProcessManager>(
     from: &oxdock_parser::Arg,
     to: &oxdock_parser::Arg,
 ) -> DiagnosticResult<()> {
+    copy_transfer_with(cx, from_host, to_host, |cx| {
+        // Resolve now, against live scope: the manifest records what
+        // ran, not what was written. Dynamic paths evaluate normally
+        // here, strictly after the guest guard and only for `to-host`.
+        let guest_src = super::args::resolve_arg(from, cx)?;
+        let host_dst = super::args::resolve_arg(to, cx)?;
+        Ok((guest_src, host_dst))
+    })
+}
+
+/// Bound twin of [`copy_transfer`]: resolves `BoundArg`s through the
+/// same [`copy_transfer_with`] owner, so raw and bound transfer paths
+/// share the guest guard and the lazy `to-host`-only resolution. One
+/// expression, never a restated guard.
+pub(super) fn copy_transfer_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    from_host: bool,
+    to_host: bool,
+    from: &super::type_binder::BoundArg,
+    to: &super::type_binder::BoundArg,
+) -> DiagnosticResult<()> {
+    copy_transfer_with(cx, from_host, to_host, |cx| {
+        let guest_src = super::args::resolve_bound_arg(from, cx)?;
+        let host_dst = super::args::resolve_bound_arg(to, cx)?;
+        Ok((guest_src, host_dst))
+    })
+}
+
+/// Single transfer owner for flagged `COPY`: the guest guard runs
+/// first (an outside-guest step never evaluates its paths), and path
+/// resolution runs lazily inside `if to_host` (a `--from-host`
+/// acknowledgement stays a zero-resolution no-op). Raw and bound
+/// paths arrive as one `resolve` closure, so the guard precedence and
+/// the lazy boundary live once and cannot drift.
+fn copy_transfer_with<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    from_host: bool,
+    to_host: bool,
+    resolve: impl FnOnce(&mut StepCtx<'_, P>) -> DiagnosticResult<(String, String)>,
+) -> DiagnosticResult<()> {
     if !cx.state.io.is_remote_guest() {
         return Err(super::diagnostics::eval_remote_copy_outside_guest());
     }
     if to_host {
-        // Resolve now, against live scope: the manifest records what ran,
-        // not what was written. Dynamic paths evaluate normally here.
-        let guest_src = super::args::resolve_arg(from, cx)?;
-        let host_dst = super::args::resolve_arg(to, cx)?;
+        let (guest_src, host_dst) = resolve(cx)?;
         cx.state
             .push_manifest
             .push((guest_src.clone(), host_dst.clone()));
@@ -85,7 +122,9 @@ pub(super) fn copy_transfer<P: ProcessManager>(
 }
 
 /// One collected transfer declaration: direction flags plus cloned paths.
-/// Resolution against live scope happens at interception.
+/// Resolution against live scope happens at interception, under the
+/// declaring body step's site (retention keys templates per static
+/// site, so resolving under the `REMOTE` wrapper's site would miss).
 struct TransferDecl {
     from_host: bool,
     /// False under guards or control flow: missing sources skip silently
@@ -94,6 +133,7 @@ struct TransferDecl {
     from: oxdock_parser::Arg,
     to: oxdock_parser::Arg,
     from_workspace: Option<oxdock_parser::WorkspaceTarget>,
+    site: super::type_binder::DefSite,
 }
 
 /// Staging for one transfer tarball: memory below, spill file on disk
@@ -186,6 +226,7 @@ fn collect_transfer_decls(body: &[Step]) -> Vec<TransferDecl> {
     let mut out = Vec::new();
     fn visit(
         kind: &oxdock_parser::StepKind,
+        site: super::type_binder::DefSite,
         guarded: bool,
         dead: bool,
         out: &mut Vec<TransferDecl>,
@@ -208,6 +249,7 @@ fn collect_transfer_decls(body: &[Step]) -> Vec<TransferDecl> {
                 from: from.clone(),
                 to: to.clone(),
                 from_workspace: from_workspace.clone(),
+                site,
             });
         }
         // Control flow nests conditionally; a constant-false position
@@ -243,15 +285,25 @@ fn collect_transfer_decls(body: &[Step]) -> Vec<TransferDecl> {
                     }
                 }
             }
-            _ => kind.walk_child_kinds(&mut |child| {
-                visit(child, true, dead, out);
-            }),
+            _ => {
+                // Boxed payloads inherit the enclosing site (they carry
+                // no coordinates of their own, exactly like runtime
+                // resolution under the dispatch site); sited child
+                // steps keep theirs, matching the binder's per-step
+                // recording. Single owners each, so a future block
+                // shape fails compilation instead of mis-stamping.
+                kind.walk_boxed_kinds(&mut |boxed| visit(boxed, site, true, dead, out));
+                kind.walk_child_steps(&mut |step| visit_step(step, true, dead, out));
+            }
         }
     }
     fn visit_step(step: &Step, guarded: bool, dead: bool, out: &mut Vec<TransferDecl>) {
+        // Any present guard already marks the subtree conditional, so a
+        // separate static-false disjunct would be subsumed by `is_some`.
         visit(
             &step.kind,
-            guarded || step.guard.is_some() || statically_false_guard(step.guard.as_ref()),
+            super::type_binder::DefSite::from_step(step),
+            guarded || step.guard.is_some(),
             dead,
             out,
         );
@@ -260,27 +312,6 @@ fn collect_transfer_decls(body: &[Step]) -> Vec<TransferDecl> {
         visit_step(step, false, false, &mut out);
     }
     out
-}
-
-/// True for guards that can never pass regardless of environment:
-/// `[bool:false]` (alone or conjunctively). Disjunctive and negated
-/// forms stay conservative (collected, best-effort at resolve time).
-fn statically_false_guard(guard: Option<&oxdock_parser::GuardExpr>) -> bool {
-    use oxdock_parser::{Guard, GuardExpr};
-    fn is_false(expr: &GuardExpr) -> bool {
-        match expr {
-            GuardExpr::Predicate(Guard::Attr {
-                ns: oxdock_parser::Ns::Bool,
-                val: Some(value),
-                ..
-            }) => !value.parse::<bool>().unwrap_or(true),
-            GuardExpr::Predicate(_) => false,
-            GuardExpr::All(children) => children.iter().any(is_false),
-            GuardExpr::Or(_) => false,
-            GuardExpr::Not(_) => false,
-        }
-    }
-    guard.is_some_and(is_false)
 }
 
 /// What the host hands a [`RemoteRunner`]: rendered script text, declared
@@ -683,8 +714,8 @@ pub(super) fn run_remote_block<P: ProcessManager>(
     let mut fetch_decls = Vec::new();
     let mut push_decls = Vec::new();
     for decl in &raw_decls {
-        let from_resolved = super::args::resolve_arg(&decl.from, cx)?;
-        let to_resolved = super::args::resolve_arg(&decl.to, cx)?;
+        let from_resolved = super::args::resolve_arg_at(&decl.from, decl.site, cx)?;
+        let to_resolved = super::args::resolve_arg_at(&decl.to, decl.site, cx)?;
         if decl.from_host {
             // `COPY --from-host <host-path> <guest-path>`.
             fetch_decls.push(ResolvedFetch {

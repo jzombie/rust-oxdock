@@ -2548,13 +2548,14 @@ fn worker_pool_script_parses() {
         AWAIT $workers
     "#};
     let steps = oxdock_core::parse_script_with_modules(script, table).expect("pool parses");
-    // IMPORT is a directive, not a step: INHERIT_ENV, WORKSPACE, LET,
-    // ECHO, LET, LET, WHILE, AWAIT.
-    assert_eq!(steps.len(), 8, "all pool steps lower");
+    // IMPORT records one self-import marker per module, then the
+    // meaningful steps: INHERIT_ENV, WORKSPACE, LET, ECHO, LET, LET,
+    // WHILE, AWAIT.
+    assert_eq!(steps.len(), 10, "all pool steps lower");
     assert!(
-        matches!(&steps[7].kind, oxdock_core::StepKind::Await { var, .. } if var == "workers"),
+        matches!(&steps[9].kind, oxdock_core::StepKind::Await { var, .. } if var == "workers"),
         "pool ends with the group await, got {:?}",
-        steps[7].kind
+        steps[9].kind
     );
 }
 

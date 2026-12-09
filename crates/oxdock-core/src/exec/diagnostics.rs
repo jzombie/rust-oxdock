@@ -30,43 +30,129 @@ use super::function_names::{
     FUNC_PARSE_POSITIONALS, FUNC_PARSE_TOML, FUNC_PATH_BASE, FUNC_PATH_REL, FUNC_PATH_TYPE,
     FUNC_PATH_WRITABLE, FUNC_SEMAPHORE_NEW, FUNC_SHELL_SPLIT_ARGS, FUNC_TO_JSON,
 };
+use super::type_binder::DefSite;
 
 /// Structured field keys. Single spelling for the whole module:
-/// constructors reference these, never literals, so a key rename is
-/// one edit. Covers the B1 exit and snapshot family plus every key
-/// in the constructors this bulk touches; remaining keys migrate as
-/// their bulks land.
-const FIELD_ARGV: &str = "argv";
+/// constructors reference these, never literals, so a field rename is
+/// one edit. Covers every field name in the constructors.
+const FIELD_ACTUAL: &str = "actual";
+const FIELD_ALIAS: &str = "alias";
+const FIELD_ALIASES: &str = "aliases";
 const FIELD_ALLOWED: &str = "allowed";
-const FIELD_CODE: &str = "code";
+const FIELD_ARGV: &str = "argv";
+const FIELD_BASE: &str = "base";
+const FIELD_BINDING: &str = "binding";
+const FIELD_BUDGET: &str = "budget";
+const FIELD_CAP: &str = "cap";
+const FIELD_CHAIN: &str = "chain";
+const FIELD_CHILD: &str = "child";
+pub(crate) const FIELD_CODE: &str = "code";
+const FIELD_COL: &str = "col";
 const FIELD_COMMAND: &str = "command";
+const FIELD_COMPUTED: &str = "computed";
+const FIELD_COUNT: &str = "count";
+const FIELD_CTX: &str = "ctx";
 const FIELD_DECLARES: &str = "declares";
 const FIELD_DETAIL: &str = "detail";
+const FIELD_DISPLAY: &str = "display";
+const FIELD_DST: &str = "dst";
+const FIELD_EMITTED: &str = "emitted";
+const FIELD_ENTRY: &str = "entry";
+const FIELD_ENV: &str = "env";
+const FIELD_EXISTING: &str = "existing";
 const FIELD_EXPECTED: &str = "expected";
+const FIELD_EXPR: &str = "expr";
+const FIELD_FIELD: &str = "field";
+const FIELD_FLAG: &str = "flag";
+const FIELD_FLOW: &str = "flow";
+const FIELD_FOUND: &str = "found";
+const FIELD_FROM: &str = "from";
+const FIELD_FUNC: &str = "func";
 const FIELD_FUNCTION: &str = "function";
 const FIELD_GOT: &str = "got";
+const FIELD_HAY: &str = "hay";
+const FIELD_HEAD: &str = "head";
+const FIELD_HINT: &str = "hint";
+const FIELD_INDEX: &str = "index";
+const FIELD_INPUT: &str = "input";
+const FIELD_KEY: &str = "key";
+const FIELD_KEYWORD: &str = "keyword";
+const FIELD_KIND: &str = "kind";
+const FIELD_KNOWN: &str = "known";
+const FIELD_LABEL: &str = "label";
+const FIELD_LEFT: &str = "left";
+const FIELD_LINE: &str = "line";
+const FIELD_LIST: &str = "list";
+const FIELD_LOCK: &str = "lock";
 const FIELD_MAX: &str = "max";
+const FIELD_MESSAGE: &str = "message";
 const FIELD_MIN: &str = "min";
+const FIELD_MODULE: &str = "module";
+const FIELD_NAME: &str = "name";
+const FIELD_NEEDLE: &str = "needle";
+const FIELD_NOUN: &str = "noun";
+const FIELD_OFFENDER: &str = "offender";
+const FIELD_OUT: &str = "out";
+const FIELD_OWNER: &str = "owner";
 const FIELD_PARAM: &str = "param";
+const FIELD_PART: &str = "part";
+const FIELD_PATH: &str = "path";
+const FIELD_PATTERN: &str = "pattern";
+const FIELD_POS: &str = "pos";
+const FIELD_PREFIX: &str = "prefix";
+const FIELD_RAW: &str = "raw";
 const FIELD_REASON: &str = "reason";
+const FIELD_REL: &str = "rel";
+const FIELD_REV: &str = "rev";
+const FIELD_RIGHT: &str = "right";
+const FIELD_SCHEMAS: &str = "schemas";
+const FIELD_SCOPE: &str = "scope";
+const FIELD_SHA: &str = "sha";
 const FIELD_SNAPSHOT: &str = "snapshot";
+const FIELD_SPELLING: &str = "spelling";
+const FIELD_SRC: &str = "src";
 const FIELD_STATUS: &str = "status";
 const FIELD_STEP: &str = "step";
+const FIELD_STREAM: &str = "stream";
+const FIELD_SUGGESTION: &str = "suggestion";
 const FIELD_TARGET: &str = "target";
 const FIELD_TASK: &str = "task";
+const FIELD_TO: &str = "to";
+const FIELD_TOOL: &str = "tool";
+const FIELD_TYPE: &str = "type";
+const FIELD_TYPES: &str = "types";
+const FIELD_UNIT: &str = "unit";
 const FIELD_VALUE: &str = "value";
 const FIELD_VAR: &str = "var";
+const FIELD_VERB: &str = "verb";
+const FIELD_WHAT: &str = "what";
 const FIELD_YIELD: &str = "yield";
 
 /// Stable key for the pipeline `EXIT` request diagnostic. Single
 /// spelling: the ctor and the code predicate reference this, never
 /// literals, so a key rename is one edit.
-pub(super) const KEY_EVAL_EXIT_REQUESTED: &str = "dsl.eval.exit_requested";
+pub const KEY_EVAL_EXIT_REQUESTED: &str = "dsl.eval.exit_requested";
 
 /// Stable key for the text-pump downstream-closed stop signal.
 /// Single spelling: the ctor and the pump-loop guards reference
 /// this, never literals, so a key rename is one edit.
-pub(super) const KEY_STD_PUMP_DOWNSTREAM_CLOSED: &str = "dsl.std.pump_downstream_closed";
+pub const KEY_STD_PUMP_DOWNSTREAM_CLOSED: &str = "dsl.std.pump_downstream_closed";
+
+/// Stable key for closure-table divergence. Single spelling for
+/// every `eval_closure_missing_*` ctor and test assertion.
+pub const KEY_EVAL_CLOSURE_MISSING: &str = "dsl.eval.closure_missing";
+
+/// Stable key for `ASYNC` cancellation. Single spelling for the
+/// ctor and test assertions.
+pub const KEY_EVAL_ASYNC_CANCELLED: &str = "dsl.eval.async_cancelled";
+
+/// Stable key for `ASYNC` thread panic. Single spelling for the
+/// ctor and test assertions.
+pub const KEY_EVAL_ASYNC_THREAD_PANICKED: &str = "dsl.eval.async_thread_panicked";
+
+/// Stable key for invalid template keys. Single spelling for the
+/// ctor and test assertions.
+pub const KEY_EVAL_TEMPLATE_INVALID_KEY: &str = "dsl.eval.template_invalid_key";
 
 /// Full-chain text for inlining wrappers. Single owner for the
 /// `{anyhow:#}`-equivalent flattening, single-owned in
@@ -75,44 +161,56 @@ pub(super) const KEY_STD_PUMP_DOWNSTREAM_CLOSED: &str = "dsl.std.pump_downstream
 /// the walk.
 pub use oxdock_diagnostics::flatten_chain;
 
+pub const KEY_DSL_MAP_DUPLICATE_FIELD: &str = "dsl.map.duplicate_field";
+
 /// Duplicate field name inside one MAP spelling.
 pub fn map_duplicate_field(field: &str) -> Diagnostic {
     let message = format!("duplicate field `{field}` in `{MAP_TYPE_NAME}` spelling");
     Diagnostic::new(
-        "dsl.map.duplicate_field",
+        KEY_DSL_MAP_DUPLICATE_FIELD,
         message,
-        Diagnostic::make_fields(&[("field", field)]),
+        Diagnostic::make_fields(&[(FIELD_FIELD, field)]),
     )
 }
+
+pub const KEY_DSL_ALIAS_SELF: &str = "dsl.alias.self";
 
 /// Alias duplicates its own field name.
 pub fn alias_self(field: &str, alias: &str) -> Diagnostic {
     let message = format!("alias `{alias}` duplicates its own field `{field}`");
     Diagnostic::new(
-        "dsl.alias.self",
+        KEY_DSL_ALIAS_SELF,
         message,
-        Diagnostic::make_fields(&[("field", field), ("alias", alias)]),
+        Diagnostic::make_fields(&[(FIELD_FIELD, field), (FIELD_ALIAS, alias)]),
     )
 }
+
+pub const KEY_DSL_ALIAS_CLASH: &str = "dsl.alias.clash";
 
 /// Alias clashes with another field or alias. Takes the alias, the
 /// field that declares it, and the owner it clashes with.
 pub fn alias_clash(alias: &str, field: &str, owner: &str) -> Diagnostic {
     let message = format!("alias `{alias}` for field `{field}` clashes with `{owner}`");
     Diagnostic::new(
-        "dsl.alias.clash",
+        KEY_DSL_ALIAS_CLASH,
         message,
-        Diagnostic::make_fields(&[("alias", alias), ("field", field), ("owner", owner)]),
+        Diagnostic::make_fields(&[
+            (FIELD_ALIAS, alias),
+            (FIELD_FIELD, field),
+            (FIELD_OWNER, owner),
+        ]),
     )
 }
+
+pub const KEY_DSL_TYPING_MAX_DEPTH: &str = "dsl.typing.max_depth";
 
 /// Generic nesting deeper than the cap, resolving a bare name.
 pub fn typing_max_depth(max: usize, name: &str) -> Diagnostic {
     let message = format!("type spelling exceeds maximum generic depth of {max}: `{name}`");
     Diagnostic::new(
-        "dsl.typing.max_depth",
+        KEY_DSL_TYPING_MAX_DEPTH,
         message,
-        Diagnostic::make_fields(&[("max", &max.to_string()), ("spelling", name)]),
+        Diagnostic::make_fields(&[(FIELD_MAX, &max.to_string()), (FIELD_SPELLING, name)]),
     )
 }
 
@@ -123,11 +221,13 @@ pub fn typing_max_depth_spelled(max: usize, spelled: &Spelled) -> Diagnostic {
     let rendered = format!("{spelled:?}");
     let message = format!("type spelling exceeds maximum generic depth of {max}: `{rendered}`");
     Diagnostic::new(
-        "dsl.typing.max_depth",
+        KEY_DSL_TYPING_MAX_DEPTH,
         message,
-        Diagnostic::make_fields(&[("max", &max.to_string()), ("spelling", &rendered)]),
+        Diagnostic::make_fields(&[(FIELD_MAX, &max.to_string()), (FIELD_SPELLING, &rendered)]),
     )
 }
+
+pub const KEY_DSL_TYPING_BARE_MAP: &str = "dsl.typing.bare_map";
 
 /// Bare `MAP` without arguments.
 pub fn typing_bare_map() -> Diagnostic {
@@ -135,11 +235,13 @@ pub fn typing_bare_map() -> Diagnostic {
         "bare `{MAP_TYPE_NAME}` is not a declaration type: write a shape (`{MAP_TYPE_NAME}<name: {KEYWORD_TYPE}, ...>`) or `{MAP_TYPE_NAME}<{ANY_TYPE_NAME}>` for maps with unknown keys"
     );
     Diagnostic::new(
-        "dsl.typing.bare_map",
+        KEY_DSL_TYPING_BARE_MAP,
         message,
-        Diagnostic::make_fields(&[("type", MAP_TYPE_NAME)]),
+        Diagnostic::make_fields(&[(FIELD_TYPE, MAP_TYPE_NAME)]),
     )
 }
+
+pub const KEY_DSL_TYPING_BARE_LIST: &str = "dsl.typing.bare_list";
 
 /// Bare `LIST` without arguments.
 pub fn typing_bare_list() -> Diagnostic {
@@ -147,11 +249,13 @@ pub fn typing_bare_list() -> Diagnostic {
         "bare `{LIST_TYPE_NAME}` is not a declaration type: write a shape (`{LIST_TYPE_NAME}<{KEYWORD_TYPE}>`) or `{LIST_TYPE_NAME}<{ANY_TYPE_NAME}>` for lists with unknown elements"
     );
     Diagnostic::new(
-        "dsl.typing.bare_list",
+        KEY_DSL_TYPING_BARE_LIST,
         message,
-        Diagnostic::make_fields(&[("type", LIST_TYPE_NAME)]),
+        Diagnostic::make_fields(&[(FIELD_TYPE, LIST_TYPE_NAME)]),
     )
 }
+
+pub const KEY_DSL_TYPING_BARE_HANDLE: &str = "dsl.typing.bare_handle";
 
 /// Bare `HANDLE` without arguments.
 pub fn typing_bare_handle() -> Diagnostic {
@@ -159,11 +263,13 @@ pub fn typing_bare_handle() -> Diagnostic {
         "bare `{HANDLE_TYPE_NAME}` is not a declaration type: write `{HANDLE_TYPE_NAME}<T>` for a known payload or `{HANDLE_TYPE_NAME}<{ANY_TYPE_NAME}>` for an unknown one"
     );
     Diagnostic::new(
-        "dsl.typing.bare_handle",
+        KEY_DSL_TYPING_BARE_HANDLE,
         message,
-        Diagnostic::make_fields(&[("type", HANDLE_TYPE_NAME)]),
+        Diagnostic::make_fields(&[(FIELD_TYPE, HANDLE_TYPE_NAME)]),
     )
 }
+
+pub const KEY_DSL_ALIAS_CYCLE: &str = "dsl.alias.cycle";
 
 /// Alias resolution cycle. Takes the resolution chain including the
 /// repeated name; joining lives here.
@@ -171,11 +277,13 @@ pub fn alias_cycle(chain: &[String]) -> Diagnostic {
     let joined = chain.join(" -> ");
     let message = format!("type alias cycle: {joined}");
     Diagnostic::new(
-        "dsl.alias.cycle",
+        KEY_DSL_ALIAS_CYCLE,
         message,
-        Diagnostic::make_fields(&[("chain", &joined)]),
+        Diagnostic::make_fields(&[(FIELD_CHAIN, &joined)]),
     )
 }
+
+pub const KEY_DSL_TYPING_UNKNOWN: &str = "dsl.typing.unknown";
 
 /// Unknown type name. Takes the name plus the directory listings;
 /// joining lives here so call sites pass slices.
@@ -192,16 +300,18 @@ pub fn typing_unknown(
         "unknown type `{name}`; known types: {types} and schemas: {schemas} and aliases: {aliases}"
     );
     Diagnostic::new(
-        "dsl.typing.unknown",
+        KEY_DSL_TYPING_UNKNOWN,
         message,
         Diagnostic::make_fields(&[
-            ("name", name),
-            ("types", &types),
-            ("schemas", &schemas),
-            ("aliases", &aliases),
+            (FIELD_NAME, name),
+            (FIELD_TYPES, &types),
+            (FIELD_SCHEMAS, &schemas),
+            (FIELD_ALIASES, &aliases),
         ]),
     )
 }
+
+pub const KEY_DSL_TYPING_UNREGISTERED: &str = "dsl.typing.unregistered";
 
 /// Declaration names a custom type nobody registered. Takes the
 /// use site, the name, and the known-type directory; joining lives
@@ -210,11 +320,13 @@ pub fn typing_unregistered(what: &str, name: &str, types: &[String]) -> Diagnost
     let known = types.join(", ");
     let message = format!("{what} declares unregistered type '{name}'; known types: {known}");
     Diagnostic::new(
-        "dsl.typing.unregistered",
+        KEY_DSL_TYPING_UNREGISTERED,
         message,
-        Diagnostic::make_fields(&[("ctx", what), ("name", name), ("types", &known)]),
+        Diagnostic::make_fields(&[(FIELD_CTX, what), (FIELD_NAME, name), (FIELD_TYPES, &known)]),
     )
 }
+
+pub const KEY_DSL_TYPING_VOID_POSITION: &str = "dsl.typing.void_position";
 
 /// `VOID` outside a return annotation. Takes the use site; the rule
 /// (bare `VOID` is a return type, or a `HANDLE` payload) is fixed
@@ -224,11 +336,13 @@ pub fn typing_void_position(what: &str) -> Diagnostic {
         "{what} declares {VOID_TYPE_NAME} outside a return annotation: {VOID_TYPE_NAME} is only a return type (or {HANDLE_TYPE_NAME}<{VOID_TYPE_NAME}> payload)"
     );
     Diagnostic::new(
-        "dsl.typing.void_position",
+        KEY_DSL_TYPING_VOID_POSITION,
         message,
-        Diagnostic::make_fields(&[("ctx", what)]),
+        Diagnostic::make_fields(&[(FIELD_CTX, what)]),
     )
 }
+
+pub const KEY_DSL_CHECK_UNKNOWN_OPTION: &str = "dsl.check.unknown_option";
 
 /// Unknown options-map key. Takes the function name, the offending
 /// key, and the declared option names; joining lives here so call
@@ -237,11 +351,17 @@ pub fn check_unknown_option(func: &str, key: &str, known: &[&str]) -> Diagnostic
     let expected = known.join(", ");
     let message = format!("{func}() unknown option '{key}' (expected: {expected})");
     Diagnostic::new(
-        "dsl.check.unknown_option",
+        KEY_DSL_CHECK_UNKNOWN_OPTION,
         message,
-        Diagnostic::make_fields(&[("function", func), ("key", key), ("expected", &expected)]),
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_KEY, key),
+            (FIELD_EXPECTED, &expected),
+        ]),
     )
 }
+
+pub const KEY_DSL_CHECK_OPTION_VALUE: &str = "dsl.check.option_value";
 
 /// Options-map value failing its declared shape. Takes the
 /// underlying shape failure verbatim: its path prefix already names
@@ -250,41 +370,49 @@ pub fn check_unknown_option(func: &str, key: &str, known: &[&str]) -> Diagnostic
 pub fn check_option_value(reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     Diagnostic::new(
-        "dsl.check.option_value",
+        KEY_DSL_CHECK_OPTION_VALUE,
         reason_text.clone(),
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_TYPING_NO_ARGS: &str = "dsl.typing.no_args";
 
 /// Type arguments on a head that takes none.
 pub fn typing_no_args(name: &str) -> Diagnostic {
     let message = format!("`{name}` takes no type arguments");
     Diagnostic::new(
-        "dsl.typing.no_args",
+        KEY_DSL_TYPING_NO_ARGS,
         message,
-        Diagnostic::make_fields(&[("type", name)]),
+        Diagnostic::make_fields(&[(FIELD_TYPE, name)]),
     )
 }
+
+pub const KEY_DSL_TYPING_HANDLE_ARITY: &str = "dsl.typing.handle_arity";
 
 /// `HANDLE` with anything but one bare argument.
 pub fn typing_handle_arity() -> Diagnostic {
     let message = format!("`{HANDLE_TYPE_NAME}` takes exactly one bare type argument");
     Diagnostic::new(
-        "dsl.typing.handle_arity",
+        KEY_DSL_TYPING_HANDLE_ARITY,
         message,
-        Diagnostic::make_fields(&[("type", HANDLE_TYPE_NAME)]),
+        Diagnostic::make_fields(&[(FIELD_TYPE, HANDLE_TYPE_NAME)]),
     )
 }
+
+pub const KEY_DSL_TYPING_LIST_ARITY: &str = "dsl.typing.list_arity";
 
 /// `LIST` with anything but one bare argument.
 pub fn typing_list_arity() -> Diagnostic {
     let message = format!("`{LIST_TYPE_NAME}` takes exactly one bare type argument");
     Diagnostic::new(
-        "dsl.typing.list_arity",
+        KEY_DSL_TYPING_LIST_ARITY,
         message,
-        Diagnostic::make_fields(&[("type", LIST_TYPE_NAME)]),
+        Diagnostic::make_fields(&[(FIELD_TYPE, LIST_TYPE_NAME)]),
     )
 }
+
+pub const KEY_DSL_TYPING_MAP_BARE: &str = "dsl.typing.map_bare";
 
 /// Bare argument where `MAP` requires `name: TYPE`. Takes the head
 /// name for the trailing clause.
@@ -293,81 +421,97 @@ pub fn typing_map_bare(head: &str) -> Diagnostic {
         "`{MAP_TYPE_NAME}` fields require `name: {KEYWORD_TYPE}`; `{head}` takes no bare arguments"
     );
     Diagnostic::new(
-        "dsl.typing.map_bare",
+        KEY_DSL_TYPING_MAP_BARE,
         message,
-        Diagnostic::make_fields(&[("head", head)]),
+        Diagnostic::make_fields(&[(FIELD_HEAD, head)]),
     )
 }
+
+pub const KEY_DSL_TYPING_DEFAULT_MISMATCH: &str = "dsl.typing.default_mismatch";
 
 /// Default literal that does not check against its field type. Takes
 /// the field name and the rendered expected type.
 pub fn typing_default_mismatch(field: &str, expected: &str) -> Diagnostic {
     let message = format!("default for field `{field}` does not match {expected}");
     Diagnostic::new(
-        "dsl.typing.default_mismatch",
+        KEY_DSL_TYPING_DEFAULT_MISMATCH,
         message,
-        Diagnostic::make_fields(&[("field", field), ("expected", expected)]),
+        Diagnostic::make_fields(&[(FIELD_FIELD, field), (FIELD_EXPECTED, expected)]),
     )
 }
+
+pub const KEY_DSL_TYPING_EMPTY_UNION: &str = "dsl.typing.empty_union";
 
 /// Union with no member shapes.
 pub fn typing_empty_union() -> Diagnostic {
     Diagnostic::new(
-        "dsl.typing.empty_union",
+        KEY_DSL_TYPING_EMPTY_UNION,
         "empty union: no member shapes to admit".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
 
+pub const KEY_DSL_ALIAS_ALREADY_DEFINED: &str = "dsl.alias.already_defined";
+
 /// Alias name already defined as an alias.
 pub fn alias_already_defined(name: &str) -> Diagnostic {
     let message = format!("type alias `{name}` is already defined");
     Diagnostic::new(
-        "dsl.alias.already_defined",
+        KEY_DSL_ALIAS_ALREADY_DEFINED,
         message,
-        Diagnostic::make_fields(&[("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
     )
 }
+
+pub const KEY_DSL_ALIAS_BUILTIN_COLLISION: &str = "dsl.alias.builtin_collision";
 
 /// Alias name collides with a builtin type.
 pub fn alias_builtin_collision(name: &str) -> Diagnostic {
     let message = format!("type alias `{name}` collides with a builtin type");
     Diagnostic::new(
-        "dsl.alias.builtin_collision",
+        KEY_DSL_ALIAS_BUILTIN_COLLISION,
         message,
-        Diagnostic::make_fields(&[("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
     )
 }
+
+pub const KEY_DSL_ALIAS_HOST_COLLISION: &str = "dsl.alias.host_collision";
 
 /// Alias name collides with a registered host type.
 pub fn alias_host_collision(name: &str) -> Diagnostic {
     let message = format!("type alias `{name}` collides with registered host type `{name}`");
     Diagnostic::new(
-        "dsl.alias.host_collision",
+        KEY_DSL_ALIAS_HOST_COLLISION,
         message,
-        Diagnostic::make_fields(&[("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
     )
 }
+
+pub const KEY_DSL_ALIAS_SCHEMA_COLLISION: &str = "dsl.alias.schema_collision";
 
 /// Alias name collides with a registered record schema.
 pub fn alias_schema_collision(name: &str) -> Diagnostic {
     let message = format!("type alias `{name}` collides with registered record schema `{name}`");
     Diagnostic::new(
-        "dsl.alias.schema_collision",
+        KEY_DSL_ALIAS_SCHEMA_COLLISION,
         message,
-        Diagnostic::make_fields(&[("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
     )
 }
+
+pub const KEY_DSL_ALIAS_FUNC_COLLISION: &str = "dsl.alias.func_collision";
 
 /// Alias name collides with a top-level function.
 pub fn alias_func_collision(name: &str) -> Diagnostic {
     let message = format!("type alias `{name}` collides with function `{name}`");
     Diagnostic::new(
-        "dsl.alias.func_collision",
+        KEY_DSL_ALIAS_FUNC_COLLISION,
         message,
-        Diagnostic::make_fields(&[("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
     )
 }
+
+pub const KEY_DSL_TYPING_AMBIGUOUS: &str = "dsl.typing.ambiguous";
 
 /// Ambiguous qualified type across overlapping imports: the same
 /// `ALIAS::NAME` names distinct shapes from multiple files whose
@@ -379,9 +523,13 @@ pub fn typing_ambiguous(alias: &str, base: &str) -> Diagnostic {
         "type `{qualified}` is ambiguous: alias `{alias}` imports distinct types for `{base}` from multiple files with overlapping guards"
     );
     Diagnostic::new(
-        "dsl.typing.ambiguous",
+        KEY_DSL_TYPING_AMBIGUOUS,
         message,
-        Diagnostic::make_fields(&[("name", &qualified), ("alias", alias), ("base", base)]),
+        Diagnostic::make_fields(&[
+            (FIELD_NAME, &qualified),
+            (FIELD_ALIAS, alias),
+            (FIELD_BASE, base),
+        ]),
     )
 }
 
@@ -394,9 +542,13 @@ pub fn typing_harvest_collision(name: &str, existing: &str, target: &str) -> Dia
         "type `{name}` is ambiguous: bare harvest `{name}` collides: already defined from `{existing}`, new source `{target}`"
     );
     Diagnostic::new(
-        "dsl.typing.ambiguous",
+        KEY_DSL_TYPING_AMBIGUOUS,
         message,
-        Diagnostic::make_fields(&[("name", name), ("existing", existing), ("target", target)]),
+        Diagnostic::make_fields(&[
+            (FIELD_NAME, name),
+            (FIELD_EXISTING, existing),
+            (FIELD_TARGET, target),
+        ]),
     )
 }
 
@@ -416,6 +568,8 @@ pub fn tail_chars(s: &str, n: usize) -> String {
         .collect()
 }
 
+pub const KEY_DSL_MCP_EXPORT_TYPE_UNKNOWN: &str = "dsl.mcp.export_type_unknown";
+
 /// MCP init `EXPORT TYPE` naming neither a local `TYPE` nor an
 /// imported file's export. Takes the exported name; quoting lives
 /// here.
@@ -424,32 +578,38 @@ pub fn mcp_export_type_unknown(name: &str) -> Diagnostic {
         "{KEYWORD_EXPORT} {KEYWORD_TYPE} `{name}` matches no local {KEYWORD_TYPE} and no imported file exports it"
     );
     Diagnostic::new(
-        "dsl.mcp.export_type_unknown",
+        KEY_DSL_MCP_EXPORT_TYPE_UNKNOWN,
         message,
-        Diagnostic::make_fields(&[("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
     )
 }
+
+pub const KEY_DSL_MCP_BREAK_OUTSIDE_LOOP: &str = "dsl.mcp.break_outside_loop";
 
 /// MCP linear init hit `BREAK` outside any loop. Takes the 1-based
 /// step number, matching the core runtime `step N` convention.
 pub fn mcp_break_outside_loop(step: usize) -> Diagnostic {
     let message = format!("step {step}: {KEYWORD_BREAK} outside loop");
     Diagnostic::new(
-        "dsl.mcp.break_outside_loop",
+        KEY_DSL_MCP_BREAK_OUTSIDE_LOOP,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string())]),
     )
 }
+
+pub const KEY_DSL_MCP_CONTINUE_OUTSIDE_LOOP: &str = "dsl.mcp.continue_outside_loop";
 
 /// MCP linear init hit `CONTINUE` outside any loop.
 pub fn mcp_continue_outside_loop(step: usize) -> Diagnostic {
     let message = format!("step {step}: {KEYWORD_CONTINUE} outside loop");
     Diagnostic::new(
-        "dsl.mcp.continue_outside_loop",
+        KEY_DSL_MCP_CONTINUE_OUTSIDE_LOOP,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string())]),
     )
 }
+
+pub const KEY_DSL_MCP_RETURN_OUTSIDE_FUNCTION: &str = "dsl.mcp.return_outside_function";
 
 /// MCP linear init hit `RETURN` outside any function, task, or block.
 pub fn mcp_return_outside_function(step: usize) -> Diagnostic {
@@ -457,21 +617,25 @@ pub fn mcp_return_outside_function(step: usize) -> Diagnostic {
         "step {step}: {KEYWORD_RETURN} outside function, {KEYWORD_ASYNC} task, or {KEYWORD_LET} block"
     );
     Diagnostic::new(
-        "dsl.mcp.return_outside_function",
+        KEY_DSL_MCP_RETURN_OUTSIDE_FUNCTION,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string())]),
     )
 }
+
+pub const KEY_DSL_MCP_UNKNOWN_TOOL: &str = "dsl.mcp.unknown_tool";
 
 /// MCP dispatch naming no exported tool. Takes the base name.
 pub fn mcp_unknown_tool(base: &str) -> Diagnostic {
     let message = format!("unknown MCP tool `{base}`");
     Diagnostic::new(
-        "dsl.mcp.unknown_tool",
+        KEY_DSL_MCP_UNKNOWN_TOOL,
         message,
-        Diagnostic::make_fields(&[("tool", base)]),
+        Diagnostic::make_fields(&[(FIELD_TOOL, base)]),
     )
 }
+
+pub const KEY_DSL_MCP_CALL_FAILED: &str = "dsl.mcp.call_failed";
 
 /// MCP tool call failure with drained capture tails. Takes the
 /// underlying failure plus the drained stdout/stderr tails; section
@@ -490,11 +654,13 @@ pub fn mcp_call_failed(reason: &Diagnostic, stdout: &str, stderr: &str) -> Diagn
         message.push_str(&tail_chars(stderr, 4096));
     }
     Diagnostic::new(
-        "dsl.mcp.call_failed",
+        KEY_DSL_MCP_CALL_FAILED,
         message,
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_CYCLE: &str = "dsl.import.cycle";
 
 /// IMPORT cycle through already-loading files. Takes the resolution
 /// chain including the repeated key; joining lives here.
@@ -502,22 +668,26 @@ pub fn import_cycle(chain: &[String]) -> Diagnostic {
     let joined = chain.join(" -> ");
     let message = format!("{KEYWORD_IMPORT} cycle detected: {joined}");
     Diagnostic::new(
-        "dsl.import.cycle",
+        KEY_DSL_IMPORT_CYCLE,
         message,
-        Diagnostic::make_fields(&[("chain", &joined)]),
+        Diagnostic::make_fields(&[(FIELD_CHAIN, &joined)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_DEPTH_LIMIT: &str = "dsl.import.depth_limit";
 
 /// IMPORT nesting deeper than the cap. Takes the cap and the path
 /// that exceeded it.
 pub fn import_depth_limit(max: usize, path: &str) -> Diagnostic {
     let message = format!("{KEYWORD_IMPORT} depth limit exceeded ({max}): `{path}`");
     Diagnostic::new(
-        "dsl.import.depth_limit",
+        KEY_DSL_IMPORT_DEPTH_LIMIT,
         message,
-        Diagnostic::make_fields(&[("max", &max.to_string()), ("path", path)]),
+        Diagnostic::make_fields(&[(FIELD_MAX, &max.to_string()), (FIELD_PATH, path)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_NOT_FOUND: &str = "dsl.import.not_found";
 
 /// IMPORT naming a file that does not exist at run start.
 pub fn import_not_found(path: &str) -> Diagnostic {
@@ -525,11 +695,13 @@ pub fn import_not_found(path: &str) -> Diagnostic {
         "{KEYWORD_IMPORT} `{path}` not found: the file must exist when the run starts (generated imports are not supported)"
     );
     Diagnostic::new(
-        "dsl.import.not_found",
+        KEY_DSL_IMPORT_NOT_FOUND,
         message,
-        Diagnostic::make_fields(&[("path", path)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_CANNOT_RESOLVE: &str = "dsl.import.cannot_resolve";
 
 /// IMPORT path that cannot be resolved. Takes the underlying
 /// failure; `{reason:#}` formatting lives here so call sites stay
@@ -538,22 +710,26 @@ pub fn import_cannot_resolve(path: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("{KEYWORD_IMPORT} `{path}` cannot be resolved: {reason_text}");
     Diagnostic::new(
-        "dsl.import.cannot_resolve",
+        KEY_DSL_IMPORT_CANNOT_RESOLVE,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_CANNOT_READ: &str = "dsl.import.cannot_read";
 
 /// IMPORT file that cannot be read.
 pub fn import_cannot_read(path: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("{KEYWORD_IMPORT} `{path}` cannot be read: {reason_text}");
     Diagnostic::new(
-        "dsl.import.cannot_read",
+        KEY_DSL_IMPORT_CANNOT_READ,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_BAD_UTF8: &str = "dsl.import.bad_utf8";
 
 /// IMPORT file that is not valid UTF-8. Takes the decoding failure
 /// directly: `Utf8Error` is a leaf, so `{reason}` matches the retired
@@ -562,11 +738,13 @@ pub fn import_bad_utf8(path: &str, reason: &std::str::Utf8Error) -> Diagnostic {
     let reason_text = format!("{reason}");
     let message = format!("{KEYWORD_IMPORT} `{path}` is not valid UTF-8: {reason_text}");
     Diagnostic::new(
-        "dsl.import.bad_utf8",
+        KEY_DSL_IMPORT_BAD_UTF8,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_PARSE_FAILED: &str = "dsl.import.parse_failed";
 
 /// IMPORT file that fails to parse. Takes the parser failure
 /// directly: `ParseError` carries no `source` chain, so `{reason}`
@@ -575,11 +753,13 @@ pub fn import_parse_failed(path: &str, reason: &ParseError) -> Diagnostic {
     let reason_text = format!("{reason}");
     let message = format!("{KEYWORD_IMPORT} `{path}` failed to parse: {reason_text}");
     Diagnostic::new(
-        "dsl.import.parse_failed",
+        KEY_DSL_IMPORT_PARSE_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_ENGINE_PARSE_FAILED: &str = "dsl.engine.parse_failed";
 
 /// Engine entry-point parse failure. Takes the parser failure
 /// directly (same typed-source shape as `import_parse_failed`):
@@ -593,11 +773,13 @@ pub fn engine_parse_failed(reason: &ParseError) -> Diagnostic {
     }
     let reason_text = format!("{reason}");
     Diagnostic::new(
-        "dsl.engine.parse_failed",
+        KEY_DSL_ENGINE_PARSE_FAILED,
         reason_text.clone(),
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_MISSING_EXPORT: &str = "dsl.import.missing_export";
 
 /// IMPORT file not exporting a name. Takes the export kind
 /// (`FUNC`/`TYPE`/`CONST`); the template owns the kind word (`FUNC`
@@ -610,22 +792,26 @@ pub fn import_missing_export(path: &str, kind: &str, name: &str) -> Diagnostic {
     };
     let message = format!("{KEYWORD_IMPORT} `{path}` does not export {what}`{name}`");
     Diagnostic::new(
-        "dsl.import.missing_export",
+        KEY_DSL_IMPORT_MISSING_EXPORT,
         message,
-        Diagnostic::make_fields(&[("path", path), ("kind", kind), ("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_KIND, kind), (FIELD_NAME, name)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_UNKNOWN_MEMBER: &str = "dsl.import.unknown_member";
 
 /// IMPORT file with no such member. Takes the noun as rendered
 /// (`function`/`TYPE`/`CONST`).
 pub fn import_unknown_member(path: &str, noun: &str, name: &str) -> Diagnostic {
     let message = format!("{KEYWORD_IMPORT} `{path}` has no such {noun} `{name}`");
     Diagnostic::new(
-        "dsl.import.unknown_member",
+        KEY_DSL_IMPORT_UNKNOWN_MEMBER,
         message,
-        Diagnostic::make_fields(&[("path", path), ("noun", noun), ("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_NOUN, noun), (FIELD_NAME, name)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_UNKNOWN_TYPE: &str = "dsl.import.unknown_type";
 
 /// IMPORT file with no such `TYPE`. Takes the optional resolution
 /// failure; chained and bare are the same failure mode. By value:
@@ -640,28 +826,28 @@ pub fn import_unknown_type(path: &str, name: &str, reason: Option<Diagnostic>) -
         None => format!("{KEYWORD_IMPORT} `{path}` has no such {KEYWORD_TYPE} `{name}`"),
     };
     Diagnostic::new(
-        "dsl.import.unknown_type",
+        KEY_DSL_IMPORT_UNKNOWN_TYPE,
         message,
-        Diagnostic::make_fields(&[("path", path), ("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_NAME, name)]),
     )
 }
 
+pub const KEY_DSL_IMPORT_FAILED_VALIDATION: &str = "dsl.import.failed_validation";
+
 /// IMPORT body failing validation. Takes the underlying failure
 /// verbatim: it already names the check and the cause, so no wrapper
-/// is added. By value: `validate_import_body_types` and
-/// `harvest_touches_module` only emit the static `check.*` /
-/// `typing_*` families, which carry zero `with_source`, so rendering
-/// the bare `Diagnostic` matches the retired anyhow-chain bytes
-/// exactly.
+/// is added.
 pub fn import_failed_validation(path: &str, reason: Diagnostic) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_IMPORT} `{path}` failed validation: {reason_text}");
     Diagnostic::new(
-        "dsl.import.failed_validation",
+        KEY_DSL_IMPORT_FAILED_VALIDATION,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_STATEFUL_HARVEST: &str = "dsl.import.stateful_harvest";
 
 /// IMPORT harvesting a stateful function (the file body never runs,
 /// so there is no initialized state to observe).
@@ -670,21 +856,25 @@ pub fn import_stateful_harvest(path: &str, offender: &str) -> Diagnostic {
         "{KEYWORD_IMPORT} `{path}` cannot harvest stateful function `{offender}`: import the file"
     );
     Diagnostic::new(
-        "dsl.import.stateful_harvest",
+        KEY_DSL_IMPORT_STATEFUL_HARVEST,
         message,
-        Diagnostic::make_fields(&[("path", path), ("offender", offender)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_OFFENDER, offender)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_UNKNOWN_FUNCTION: &str = "dsl.import.unknown_function";
 
 /// IMPORT file with no such function.
 pub fn import_unknown_function(path: &str, name: &str) -> Diagnostic {
     let message = format!("{KEYWORD_IMPORT} `{path}` has no such function `{name}`");
     Diagnostic::new(
-        "dsl.import.unknown_function",
+        KEY_DSL_IMPORT_UNKNOWN_FUNCTION,
         message,
-        Diagnostic::make_fields(&[("path", path), ("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_NAME, name)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_TYPE_COLLISION: &str = "dsl.import.type_collision";
 
 /// IMPORT type alias colliding with a different target. Takes the
 /// previous and new targets; both ride the message so the two files
@@ -694,16 +884,18 @@ pub fn import_type_collision(path: &str, name: &str, existing: &str, target: &st
         "{KEYWORD_IMPORT} `{path}` {KEYWORD_TYPE} `{name}` collides: already defined with target `{existing}`, new target `{target}`"
     );
     Diagnostic::new(
-        "dsl.import.type_collision",
+        KEY_DSL_IMPORT_TYPE_COLLISION,
         message,
         Diagnostic::make_fields(&[
-            ("path", path),
-            ("name", name),
-            ("existing", existing),
-            ("target", target),
+            (FIELD_PATH, path),
+            (FIELD_NAME, name),
+            (FIELD_EXISTING, existing),
+            (FIELD_TARGET, target),
         ]),
     )
 }
+
+pub const KEY_DSL_IMPORT_CONST_NO_ALIAS: &str = "dsl.import.const_no_alias";
 
 /// `unknown CONST` with no import alias exporting the name.
 pub fn import_const_no_alias(qualified: &str, alias: &str) -> Diagnostic {
@@ -711,11 +903,13 @@ pub fn import_const_no_alias(qualified: &str, alias: &str) -> Diagnostic {
         "unknown {KEYWORD_CONST} `{qualified}`: no import alias `{alias}` exports that name"
     );
     Diagnostic::new(
-        "dsl.import.const_no_alias",
+        KEY_DSL_IMPORT_CONST_NO_ALIAS,
         message,
-        Diagnostic::make_fields(&[("name", qualified), ("alias", alias)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, qualified), (FIELD_ALIAS, alias)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_CONST_AMBIGUOUS: &str = "dsl.import.const_ambiguous";
 
 /// Ambiguous `CONST` alias across files. Takes the alias, the name,
 /// and the holder files; joining and the `function`->`CONST` wording
@@ -727,32 +921,38 @@ pub fn import_const_ambiguous(
 ) -> Diagnostic {
     let message = super::native::const_ambiguous_message(alias, name, files);
     Diagnostic::new(
-        "dsl.import.const_ambiguous",
+        KEY_DSL_IMPORT_CONST_AMBIGUOUS,
         message,
-        Diagnostic::make_fields(&[("alias", alias), ("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_ALIAS, alias), (FIELD_NAME, name)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_CONST_HINTED: &str = "dsl.import.const_hinted";
 
 /// `unknown CONST` with a resolution hint (unexported `CONST` or
 /// private `LET` under the alias).
 pub fn import_const_hinted(qualified: &str, hint: &str) -> Diagnostic {
     let message = format!("unknown {KEYWORD_CONST} `{qualified}`: {hint}");
     Diagnostic::new(
-        "dsl.import.const_hinted",
+        KEY_DSL_IMPORT_CONST_HINTED,
         message,
-        Diagnostic::make_fields(&[("name", qualified), ("hint", hint)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, qualified), (FIELD_HINT, hint)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_CONST_UNKNOWN: &str = "dsl.import.const_unknown";
 
 /// Bare `unknown CONST` (no holder, no terminal, no record).
 pub fn import_const_unknown(qualified: &str) -> Diagnostic {
     let message = format!("unknown {KEYWORD_CONST} `{qualified}`");
     Diagnostic::new(
-        "dsl.import.const_unknown",
+        KEY_DSL_IMPORT_CONST_UNKNOWN,
         message,
-        Diagnostic::make_fields(&[("name", qualified)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, qualified)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_CONST_UNINITIALIZED: &str = "dsl.import.const_uninitialized";
 
 /// `CONST` harvested but never initialized (module read without
 /// import).
@@ -761,11 +961,13 @@ pub fn import_const_uninitialized(qualified: &str) -> Diagnostic {
         "`{qualified}` cannot be read: the module was harvested but never initialized; import the file"
     );
     Diagnostic::new(
-        "dsl.import.const_uninitialized",
+        KEY_DSL_IMPORT_CONST_UNINITIALIZED,
         message,
-        Diagnostic::make_fields(&[("name", qualified)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, qualified)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_CONST_IS_LET: &str = "dsl.import.const_is_let";
 
 /// `LET` binding read as `CONST` (only `CONST` crosses the module
 /// boundary).
@@ -774,11 +976,13 @@ pub fn import_const_is_let(qualified: &str) -> Diagnostic {
         "`{qualified}` is a {KEYWORD_LET} binding and cannot be exported: only {KEYWORD_CONST} bindings cross the module boundary"
     );
     Diagnostic::new(
-        "dsl.import.const_is_let",
+        KEY_DSL_IMPORT_CONST_IS_LET,
         message,
-        Diagnostic::make_fields(&[("name", qualified)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, qualified)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_CONST_FORWARD_FAILED: &str = "dsl.import.const_forward_failed";
 
 /// `CONST` forward-chain failure. Takes the pre-rendered chain
 /// text verbatim: the `ForwardError` `Display` in `native` owns
@@ -788,11 +992,13 @@ pub fn import_const_is_let(qualified: &str) -> Diagnostic {
 /// sits between the walk and this key.
 pub fn import_const_forward_failed(reason: &str) -> Diagnostic {
     Diagnostic::new(
-        "dsl.import.const_forward_failed",
+        KEY_DSL_IMPORT_CONST_FORWARD_FAILED,
         reason.to_string(),
         Diagnostic::make_fields(&[(FIELD_REASON, reason)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_FLOW_CROSSES_BOUNDARY: &str = "dsl.import.flow_crosses_boundary";
 
 /// Control flow escaping an import boundary during file init. Takes
 /// the flow kind (`BREAK`/`CONTINUE`), the 1-based step number, and
@@ -801,11 +1007,17 @@ pub fn import_flow_crosses_boundary(flow: &str, step: usize, path: &str) -> Diag
     let message =
         format!("step {step}: {flow} cannot cross import boundary (in {KEYWORD_IMPORT} `{path}`)");
     Diagnostic::new(
-        "dsl.import.flow_crosses_boundary",
+        KEY_DSL_IMPORT_FLOW_CROSSES_BOUNDARY,
         message,
-        Diagnostic::make_fields(&[("flow", flow), ("step", &step.to_string()), ("path", path)]),
+        Diagnostic::make_fields(&[
+            (FIELD_FLOW, flow),
+            (FIELD_STEP, &step.to_string()),
+            (FIELD_PATH, path),
+        ]),
     )
 }
+
+pub const KEY_DSL_FUNC_ZERO_VALUE_MISSING: &str = "dsl.func.zero_value_missing";
 
 /// Function registration needing a zero value where none exists.
 /// Takes the rendered structural spelling; quoting lives here.
@@ -813,11 +1025,13 @@ pub fn func_zero_value_missing(rendered: &str) -> Diagnostic {
     let message =
         format!("no zero value for {rendered}; omit the `?` or pass the argument explicitly");
     Diagnostic::new(
-        "dsl.func.zero_value_missing",
+        KEY_DSL_FUNC_ZERO_VALUE_MISSING,
         message,
-        Diagnostic::make_fields(&[("spelling", rendered)]),
+        Diagnostic::make_fields(&[(FIELD_SPELLING, rendered)]),
     )
 }
+
+pub const KEY_DSL_FUNC_PARAM_TYPE: &str = "dsl.func.param_type";
 
 /// Function parameter type resolution failure. Takes the function
 /// name and the underlying diagnostic by value. Bare outer context
@@ -830,12 +1044,14 @@ pub fn func_param_type(func: &str, reason: Diagnostic) -> Diagnostic {
     let reason_text = reason.to_string();
     let message = format!("function `{func}`");
     Diagnostic::new(
-        "dsl.func.param_type",
+        KEY_DSL_FUNC_PARAM_TYPE,
         message,
-        Diagnostic::make_fields(&[("function", func), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, func), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new(reason))
 }
+
+pub const KEY_DSL_FUNC_OPTIONAL_PARAM: &str = "dsl.func.optional_param";
 
 /// Optional function parameter without a zero value. Takes the
 /// function and parameter names plus the underlying diagnostic by
@@ -846,36 +1062,42 @@ pub fn func_optional_param(func: &str, param: &str, reason: Diagnostic) -> Diagn
     let reason_text = reason.to_string();
     let message = format!("function `{func}` optional param `${param}`");
     Diagnostic::new(
-        "dsl.func.optional_param",
+        KEY_DSL_FUNC_OPTIONAL_PARAM,
         message,
         Diagnostic::make_fields(&[
-            ("function", func),
-            ("param", param),
-            ("reason", &reason_text),
+            (FIELD_FUNCTION, func),
+            (FIELD_PARAM, param),
+            (FIELD_REASON, &reason_text),
         ]),
     )
     .with_source(std::sync::Arc::new(reason))
 }
 
+pub const KEY_DSL_FUNC_SHADOW_RESERVED: &str = "dsl.func.shadow_reserved";
+
 /// Shadowing a reserved (native/host) function.
 pub fn func_shadow_reserved(name: &str) -> Diagnostic {
     let message = format!("cannot shadow reserved function `{name}`");
     Diagnostic::new(
-        "dsl.func.shadow_reserved",
+        KEY_DSL_FUNC_SHADOW_RESERVED,
         message,
-        Diagnostic::make_fields(&[("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
     )
 }
+
+pub const KEY_DSL_FUNC_DUPLICATE_IN_SCOPE: &str = "dsl.func.duplicate_in_scope";
 
 /// Duplicate function definition in the same scope.
 pub fn func_duplicate_in_scope(name: &str) -> Diagnostic {
     let message = format!("duplicate function `{name}` in same scope");
     Diagnostic::new(
-        "dsl.func.duplicate_in_scope",
+        KEY_DSL_FUNC_DUPLICATE_IN_SCOPE,
         message,
-        Diagnostic::make_fields(&[("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
     )
 }
+
+pub const KEY_DSL_FUNC_PARAM_VALUES_WITHOUT_TYPE: &str = "dsl.func.param_values_without_type";
 
 /// Host parameter declaring a closed value set without a type. The
 /// set only means something alongside the type check that enforces
@@ -883,22 +1105,26 @@ pub fn func_duplicate_in_scope(name: &str) -> Diagnostic {
 pub fn func_param_values_without_type(param: &str, func: &str) -> Diagnostic {
     let message = format!("param '{param}' of '{func}' declares values without a type");
     Diagnostic::new(
-        "dsl.func.param_values_without_type",
+        KEY_DSL_FUNC_PARAM_VALUES_WITHOUT_TYPE,
         message,
-        Diagnostic::make_fields(&[("function", func), ("param", param)]),
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, func), (FIELD_PARAM, param)]),
     )
 }
+
+pub const KEY_DSL_FUNC_OPTIONAL_BEFORE_REQUIRED: &str = "dsl.func.optional_before_required";
 
 /// Optional parameter before a required one. Omission fills trailing
 /// position only, so the declaration fails naming the offender.
 pub fn func_optional_before_required(param: &str, func: &str) -> Diagnostic {
     let message = format!("param '{param}' of '{func}' is optional before a required param");
     Diagnostic::new(
-        "dsl.func.optional_before_required",
+        KEY_DSL_FUNC_OPTIONAL_BEFORE_REQUIRED,
         message,
-        Diagnostic::make_fields(&[("function", func), ("param", param)]),
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, func), (FIELD_PARAM, param)]),
     )
 }
+
+pub const KEY_DSL_FUNC_OPTIONAL_WITHOUT_MAP: &str = "dsl.func.optional_without_map";
 
 /// Optional parameter whose type does not admit an empty MAP.
 /// Omission fills an empty MAP, so the declaration fails naming the
@@ -906,11 +1132,13 @@ pub fn func_optional_before_required(param: &str, func: &str) -> Diagnostic {
 pub fn func_optional_without_map(param: &str, func: &str) -> Diagnostic {
     let message = format!("param '{param}' of '{func}' is optional without a {MAP_TYPE_NAME} type");
     Diagnostic::new(
-        "dsl.func.optional_without_map",
+        KEY_DSL_FUNC_OPTIONAL_WITHOUT_MAP,
         message,
-        Diagnostic::make_fields(&[("function", func), ("param", param)]),
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, func), (FIELD_PARAM, param)]),
     )
 }
+
+pub const KEY_DSL_FUNC_AMBIGUOUS_ALIAS: &str = "dsl.func.ambiguous_alias";
 
 /// Ambiguous `ALIAS::FUNC` resolution. Takes the alias, the base
 /// name, and the holder files; joining lives here with the single
@@ -922,11 +1150,13 @@ pub fn func_ambiguous_alias(
 ) -> Diagnostic {
     let message = super::native::ambiguous_alias_message(alias, base, files);
     Diagnostic::new(
-        "dsl.func.ambiguous_alias",
+        KEY_DSL_FUNC_AMBIGUOUS_ALIAS,
         message,
-        Diagnostic::make_fields(&[("alias", alias), ("name", base)]),
+        Diagnostic::make_fields(&[(FIELD_ALIAS, alias), (FIELD_NAME, base)]),
     )
 }
+
+pub const KEY_DSL_FUNC_EXPORT_UNKNOWN: &str = "dsl.func.export_unknown";
 
 /// `EXPORT` naming no defined script function and no known host
 /// function.
@@ -935,11 +1165,13 @@ pub fn func_export_unknown(name: &str) -> Diagnostic {
         "{KEYWORD_EXPORT} `{name}` matches no defined script function or known host function"
     );
     Diagnostic::new(
-        "dsl.func.export_unknown",
+        KEY_DSL_FUNC_EXPORT_UNKNOWN,
         message,
-        Diagnostic::make_fields(&[("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
     )
 }
+
+pub const KEY_DSL_FUNC_PLACEHOLDER_UNKNOWN: &str = "dsl.func.placeholder_unknown";
 
 /// Unknown placeholder function. Takes the module and function names
 /// plus the known functions; sorting and joining live here.
@@ -951,11 +1183,17 @@ pub fn func_placeholder_unknown(module: &str, func: &str, known: &[String]) -> D
         "unknown placeholder function `{module}{MODULE_SEPARATOR}{func}`; known functions: {joined}"
     );
     Diagnostic::new(
-        "dsl.func.placeholder_unknown",
+        KEY_DSL_FUNC_PLACEHOLDER_UNKNOWN,
         message,
-        Diagnostic::make_fields(&[("module", module), ("name", func), ("known", &joined)]),
+        Diagnostic::make_fields(&[
+            (FIELD_MODULE, module),
+            (FIELD_NAME, func),
+            (FIELD_KNOWN, &joined),
+        ]),
     )
 }
+
+pub const KEY_DSL_FUNC_DESCRIBE_UNQUALIFIED: &str = "dsl.func.describe_unqualified";
 
 /// `DESCRIBE` with an unqualified name.
 pub fn func_describe_unqualified(name: &str) -> Diagnostic {
@@ -963,21 +1201,25 @@ pub fn func_describe_unqualified(name: &str) -> Diagnostic {
         "unknown function `{name}`: DESCRIBE requires a qualified name (e.g. `STD::{name}`)"
     );
     Diagnostic::new(
-        "dsl.func.describe_unqualified",
+        KEY_DSL_FUNC_DESCRIBE_UNQUALIFIED,
         message,
-        Diagnostic::make_fields(&[("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
     )
 }
+
+pub const KEY_DSL_FUNC_UNKNOWN: &str = "dsl.func.unknown";
 
 /// Unknown function name.
 pub fn func_unknown(name: &str) -> Diagnostic {
     let message = format!("unknown function `{name}`");
     Diagnostic::new(
-        "dsl.func.unknown",
+        KEY_DSL_FUNC_UNKNOWN,
         message,
-        Diagnostic::make_fields(&[("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
     )
 }
+
+pub const KEY_DSL_FUNC_ARG_ARITY_EXACT: &str = "dsl.func.arg_arity_exact";
 
 /// Exact arity mismatch at a host-function call site. Takes the
 /// caller-rendered base name and the expected/got counts; joining
@@ -986,7 +1228,7 @@ pub fn func_unknown(name: &str) -> Diagnostic {
 pub fn func_arg_arity_exact(func: &str, expected: usize, got: usize) -> Diagnostic {
     let message = format!("{func}() expects {expected} argument(s), got {got}");
     Diagnostic::new(
-        "dsl.func.arg_arity_exact",
+        KEY_DSL_FUNC_ARG_ARITY_EXACT,
         message,
         Diagnostic::make_fields(&[
             (FIELD_FUNCTION, func),
@@ -996,12 +1238,14 @@ pub fn func_arg_arity_exact(func: &str, expected: usize, got: usize) -> Diagnost
     )
 }
 
+pub const KEY_DSL_FUNC_ARG_ARITY_RANGE: &str = "dsl.func.arg_arity_range";
+
 /// Ranged arity mismatch (trailing optional MAP params). Takes the
 /// caller-rendered base name and the required/max/got counts.
 pub fn func_arg_arity_range(func: &str, min: usize, max: usize, got: usize) -> Diagnostic {
     let message = format!("{func}() expects {min} to {max} argument(s), got {got}");
     Diagnostic::new(
-        "dsl.func.arg_arity_range",
+        KEY_DSL_FUNC_ARG_ARITY_RANGE,
         message,
         Diagnostic::make_fields(&[
             (FIELD_FUNCTION, func),
@@ -1012,16 +1256,20 @@ pub fn func_arg_arity_range(func: &str, min: usize, max: usize, got: usize) -> D
     )
 }
 
+pub const KEY_DSL_FUNC_ARG_MUST_BE_STRING: &str = "dsl.func.arg_must_be_string";
+
 /// String extractor mismatch. Takes the function and parameter names;
 /// quoting lives here.
 pub fn func_arg_must_be_string(func: &str, param: &str) -> Diagnostic {
     let message = format!("{func}() argument `${param}` must be a STRING");
     Diagnostic::new(
-        "dsl.func.arg_must_be_string",
+        KEY_DSL_FUNC_ARG_MUST_BE_STRING,
         message,
         Diagnostic::make_fields(&[(FIELD_FUNCTION, func), (FIELD_PARAM, param)]),
     )
 }
+
+pub const KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF: &str = "dsl.func.arg_must_be_one_of";
 
 /// Closed value-set mismatch. Takes the function and parameter names,
 /// the admitted values, and the received string; joining and quoting
@@ -1030,7 +1278,7 @@ pub fn func_arg_must_be_one_of(func: &str, param: &str, allowed: &[&str], got: &
     let joined = allowed.join(", ");
     let message = format!("{func}() argument `${param}` must be one of: {joined}, got {got:?}");
     Diagnostic::new(
-        "dsl.func.arg_must_be_one_of",
+        KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF,
         message,
         Diagnostic::make_fields(&[
             (FIELD_FUNCTION, func),
@@ -1041,12 +1289,14 @@ pub fn func_arg_must_be_one_of(func: &str, param: &str, allowed: &[&str], got: &
     )
 }
 
+pub const KEY_DSL_FUNC_ARG_MUST_BE_FINITE: &str = "dsl.func.arg_must_be_finite";
+
 /// Non-finite float. Takes the function and parameter names plus the
 /// offending value; debug rendering lives here.
 pub fn func_arg_must_be_finite(func: &str, param: &str, value: f64) -> Diagnostic {
     let message = format!("{func}() argument `${param}` must be finite, found FLOAT ({value:?})");
     Diagnostic::new(
-        "dsl.func.arg_must_be_finite",
+        KEY_DSL_FUNC_ARG_MUST_BE_FINITE,
         message,
         Diagnostic::make_fields(&[
             (FIELD_FUNCTION, func),
@@ -1056,12 +1306,14 @@ pub fn func_arg_must_be_finite(func: &str, param: &str, value: f64) -> Diagnosti
     )
 }
 
+pub const KEY_DSL_FUNC_ARG_MUST_BE_BOOL: &str = "dsl.func.arg_must_be_bool";
+
 /// Bool extractor mismatch on a string value. Takes the function and
 /// parameter names plus the received string; quoting lives here.
 pub fn func_arg_must_be_bool(func: &str, param: &str, got: &str) -> Diagnostic {
     let message = format!("{func}() argument `${param}` must be a Bool, found {got:?}");
     Diagnostic::new(
-        "dsl.func.arg_must_be_bool",
+        KEY_DSL_FUNC_ARG_MUST_BE_BOOL,
         message,
         Diagnostic::make_fields(&[
             (FIELD_FUNCTION, func),
@@ -1071,13 +1323,15 @@ pub fn func_arg_must_be_bool(func: &str, param: &str, got: &str) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING: &str = "dsl.func.arg_must_be_bool_or_string";
+
 /// Bool extractor mismatch on a non-string word. Takes the function
 /// and parameter names plus the offending word; debug rendering
 /// lives here.
 pub fn func_arg_must_be_bool_or_string(func: &str, param: &str, got: &super::Value) -> Diagnostic {
     let message = format!("{func}() argument `${param}` must be a Bool or String, found {got:?}");
     Diagnostic::new(
-        "dsl.func.arg_must_be_bool_or_string",
+        KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING,
         message,
         Diagnostic::make_fields(&[
             (FIELD_FUNCTION, func),
@@ -1087,12 +1341,14 @@ pub fn func_arg_must_be_bool_or_string(func: &str, param: &str, got: &super::Val
     )
 }
 
+pub const KEY_DSL_FUNC_ARG_MUST_BE_PIPE: &str = "dsl.func.arg_must_be_pipe";
+
 /// Pipe extractor mismatch. Takes the function and parameter names
 /// plus the received type name.
 pub fn func_arg_must_be_pipe(func: &str, param: &str, got: &str) -> Diagnostic {
     let message = format!("{func}() argument `${param}` must be a PIPE, got {got}");
     Diagnostic::new(
-        "dsl.func.arg_must_be_pipe",
+        KEY_DSL_FUNC_ARG_MUST_BE_PIPE,
         message,
         Diagnostic::make_fields(&[
             (FIELD_FUNCTION, func),
@@ -1101,13 +1357,15 @@ pub fn func_arg_must_be_pipe(func: &str, param: &str, got: &str) -> Diagnostic {
         ]),
     )
 }
+
+pub const KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE: &str = "dsl.func.arg_must_be_semaphore";
 
 /// Semaphore extractor mismatch. Takes the function and parameter
 /// names plus the received type name.
 pub fn func_arg_must_be_semaphore(func: &str, param: &str, got: &str) -> Diagnostic {
     let message = format!("{func}() argument `${param}` must be a SEMAPHORE, got {got}");
     Diagnostic::new(
-        "dsl.func.arg_must_be_semaphore",
+        KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE,
         message,
         Diagnostic::make_fields(&[
             (FIELD_FUNCTION, func),
@@ -1117,12 +1375,14 @@ pub fn func_arg_must_be_semaphore(func: &str, param: &str, got: &str) -> Diagnos
     )
 }
 
+pub const KEY_DSL_FUNC_ARG_MUST_BE_HANDLE: &str = "dsl.func.arg_must_be_handle";
+
 /// Handle extractor mismatch. Takes the function and parameter names
 /// plus the received type name.
 pub fn func_arg_must_be_handle(func: &str, param: &str, got: &str) -> Diagnostic {
     let message = format!("{func}() argument `${param}` must be a HANDLE, got {got}");
     Diagnostic::new(
-        "dsl.func.arg_must_be_handle",
+        KEY_DSL_FUNC_ARG_MUST_BE_HANDLE,
         message,
         Diagnostic::make_fields(&[
             (FIELD_FUNCTION, func),
@@ -1131,6 +1391,8 @@ pub fn func_arg_must_be_handle(func: &str, param: &str, got: &str) -> Diagnostic
         ]),
     )
 }
+
+pub const KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM: &str = "dsl.func.arg_expects_custom";
 
 /// Custom payload extractor mismatch. Takes the function and
 /// parameter names plus the expected descriptor name and the
@@ -1138,7 +1400,7 @@ pub fn func_arg_must_be_handle(func: &str, param: &str, got: &str) -> Diagnostic
 pub fn func_arg_expects_custom(func: &str, param: &str, expected: &str, got: &str) -> Diagnostic {
     let message = format!("{func}() argument `${param}` expects a {expected} value, got {got}");
     Diagnostic::new(
-        "dsl.func.arg_expects_custom",
+        KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM,
         message,
         Diagnostic::make_fields(&[
             (FIELD_FUNCTION, func),
@@ -1149,6 +1411,83 @@ pub fn func_arg_expects_custom(func: &str, param: &str, expected: &str, got: &st
     )
 }
 
+/// Call reached execution without closure type tables for its unit.
+pub fn eval_closure_missing(unit: &str) -> Diagnostic {
+    let message = format!("unit `{unit}` has no type tables; the run bypassed closure compilation");
+    Diagnostic::new(
+        KEY_EVAL_CLOSURE_MISSING,
+        message,
+        Diagnostic::make_fields(&[(FIELD_UNIT, unit)]),
+    )
+}
+
+/// Expression-inline block reached execution with no retained bound
+/// body: the binder never saw this block, so the run bypassed
+/// closure compilation (or the steps are synthetic). Takes the unit
+/// plus the block's first-step site for coordinates.
+pub fn eval_closure_missing_block(unit: &str, site: &super::type_binder::DefSite) -> Diagnostic {
+    let message = format!(
+        "expression block at {}:{} in unit `{unit}` has no bound body; the run bypassed closure compilation",
+        site.line, site.col
+    );
+    Diagnostic::new(
+        KEY_EVAL_CLOSURE_MISSING,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_UNIT, unit),
+            (FIELD_LINE, &site.line.to_string()),
+            (FIELD_COL, &site.col.to_string()),
+        ]),
+    )
+}
+
+/// Scope table truncated during binding.
+pub fn eval_closure_missing_scope_truncated() -> Diagnostic {
+    Diagnostic::new(
+        KEY_EVAL_CLOSURE_MISSING,
+        "unit scope table truncated".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+/// Scope order diverged during binding.
+pub fn eval_closure_missing_scope_diverged() -> Diagnostic {
+    Diagnostic::new(
+        KEY_EVAL_CLOSURE_MISSING,
+        "unit scope order diverged".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+/// Binding has no slot in its scope.
+pub fn eval_closure_missing_slot(name: &str) -> Diagnostic {
+    Diagnostic::new(
+        KEY_EVAL_CLOSURE_MISSING,
+        format!("unit has no slot for binding `${name}`"),
+        Diagnostic::make_fields(&[(FIELD_BINDING, name)]),
+    )
+}
+
+/// Unit has no scope for a function.
+pub fn eval_closure_missing_func_scope(func: &str) -> Diagnostic {
+    Diagnostic::new(
+        KEY_EVAL_CLOSURE_MISSING,
+        format!("unit has no scope for function `{func}`"),
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, func)]),
+    )
+}
+
+/// Unit has no body for a function signature.
+pub fn eval_closure_missing_func_body(func: &str) -> Diagnostic {
+    Diagnostic::new(
+        KEY_EVAL_CLOSURE_MISSING,
+        format!("unit has no body for function `{func}`"),
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, func)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_CALL_UNKNOWN: &str = "dsl.eval.call_unknown";
+
 /// Runtime unknown function with an import hint suffix. Takes the
 /// name and the hint (empty when no file exports the base); joining
 /// lives here. One key covers the registry, script-site, and RPN
@@ -1157,11 +1496,13 @@ pub fn func_arg_expects_custom(func: &str, param: &str, expected: &str, got: &st
 pub fn eval_call_unknown(name: &str, hint: &str) -> Diagnostic {
     let message = format!("unknown function `{name}`{hint}");
     Diagnostic::new(
-        "dsl.eval.call_unknown",
+        KEY_DSL_EVAL_CALL_UNKNOWN,
         message,
-        Diagnostic::make_fields(&[("name", name), ("hint", hint)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, name), (FIELD_HINT, hint)]),
     )
 }
+
+pub const KEY_DSL_EVAL_CALL_UNKNOWN_RPN: &str = "dsl.eval.call_unknown_rpn";
 
 /// Runtime unknown function on the RPN path. Takes the name and the
 /// hint; the RPN spelling reports the bare name without backticks,
@@ -1169,26 +1510,13 @@ pub fn eval_call_unknown(name: &str, hint: &str) -> Diagnostic {
 pub fn eval_call_unknown_rpn(name: &str, hint: &str) -> Diagnostic {
     let message = format!("unknown function {name}{hint}");
     Diagnostic::new(
-        "dsl.eval.call_unknown_rpn",
+        KEY_DSL_EVAL_CALL_UNKNOWN_RPN,
         message,
-        Diagnostic::make_fields(&[("name", name), ("hint", hint)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, name), (FIELD_HINT, hint)]),
     )
 }
 
-/// Function return-tag resolution failure. Takes the function name
-/// and the underlying diagnostic verbatim: the original site built a
-/// flat `anyhow!` string, so the text inlines with no `with_source`
-/// and the chain stays flat. No `anyhow` round-trip: the callee
-/// already returns `DiagnosticResult`.
-pub fn eval_call_return_tag_failed(name: &str, reason: Diagnostic) -> Diagnostic {
-    let reason_text = reason.to_string();
-    let message = format!("function `{name}`: {reason_text}");
-    Diagnostic::new(
-        "dsl.eval.call_return_tag_failed",
-        message,
-        Diagnostic::make_fields(&[("function", name), ("reason", &reason_text)]),
-    )
-}
+pub const KEY_DSL_EVAL_CALL_FAILED: &str = "dsl.eval.call_failed";
 
 /// Call failure wrapper for one invocation. Takes the function name
 /// and the underlying (mixed-shape) failure; bare outer context
@@ -1198,65 +1526,75 @@ pub fn eval_call_return_tag_failed(name: &str, reason: Diagnostic) -> Diagnostic
 pub fn eval_call_failed(name: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     Diagnostic::new(
-        "dsl.eval.call_failed",
+        KEY_DSL_EVAL_CALL_FAILED,
         format!("function `{name}` failed"),
-        Diagnostic::make_fields(&[("function", name), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, name), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_CALL_RECURSION_LIMIT: &str = "dsl.eval.call_recursion_limit";
 
 /// Recursion depth budget exhausted. Takes the caller-rendered base
 /// name; quoting lives here.
 pub fn eval_call_recursion_limit(func: &str) -> Diagnostic {
     let message = format!("recursion depth limit exceeded in {KEYWORD_FUNC} {func}");
     Diagnostic::new(
-        "dsl.eval.call_recursion_limit",
+        KEY_DSL_EVAL_CALL_RECURSION_LIMIT,
         message,
-        Diagnostic::make_fields(&[("function", func)]),
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, func)]),
     )
 }
+
+pub const KEY_DSL_EVAL_CALL_ARITY_EXACT: &str = "dsl.eval.call_arity_exact";
 
 /// Exact arity mismatch. Takes the caller-rendered base name and the
 /// expected/got counts; joining lives here.
 pub fn eval_call_arity_exact(func: &str, expected: usize, got: usize) -> Diagnostic {
     let message = format!("{func}() expects {expected} argument(s), got {got}");
     Diagnostic::new(
-        "dsl.eval.call_arity_exact",
+        KEY_DSL_EVAL_CALL_ARITY_EXACT,
         message,
         Diagnostic::make_fields(&[
-            ("function", func),
-            ("expected", &expected.to_string()),
-            ("got", &got.to_string()),
+            (FIELD_FUNCTION, func),
+            (FIELD_EXPECTED, &expected.to_string()),
+            (FIELD_GOT, &got.to_string()),
         ]),
     )
 }
+
+pub const KEY_DSL_EVAL_CALL_ARITY_RANGE: &str = "dsl.eval.call_arity_range";
 
 /// Ranged arity mismatch (trailing optional MAP params). Takes the
 /// caller-rendered base name and the required/max/got counts.
 pub fn eval_call_arity_range(func: &str, min: usize, max: usize, got: usize) -> Diagnostic {
     let message = format!("{func}() expects {min} to {max} argument(s), got {got}");
     Diagnostic::new(
-        "dsl.eval.call_arity_range",
+        KEY_DSL_EVAL_CALL_ARITY_RANGE,
         message,
         Diagnostic::make_fields(&[
-            ("function", func),
-            ("min", &min.to_string()),
-            ("max", &max.to_string()),
-            ("got", &got.to_string()),
+            (FIELD_FUNCTION, func),
+            (FIELD_MIN, &min.to_string()),
+            (FIELD_MAX, &max.to_string()),
+            (FIELD_GOT, &got.to_string()),
         ]),
     )
 }
+
+pub const KEY_DSL_EVAL_CALL_MISSING_PARAM: &str = "dsl.eval.call_missing_param";
 
 /// Internal missing-parameter invariant. Takes the parameter name
 /// and the caller-rendered base name; quoting lives here.
 pub fn eval_call_missing_param(param: &str, func: &str) -> Diagnostic {
     let message = format!("internal error: missing non-optional param `${param}` in {func}()");
     Diagnostic::new(
-        "dsl.eval.call_missing_param",
+        KEY_DSL_EVAL_CALL_MISSING_PARAM,
         message,
-        Diagnostic::make_fields(&[("param", param), ("function", func)]),
+        Diagnostic::make_fields(&[(FIELD_PARAM, param), (FIELD_FUNCTION, func)]),
     )
 }
+
+pub const KEY_DSL_EVAL_CALL_ZERO_VALUE_FAILED: &str = "dsl.eval.call_zero_value_failed";
 
 /// Optional parameter with no zero value. Takes the caller-rendered
 /// base name, the parameter name, and the underlying diagnostic by
@@ -1267,16 +1605,18 @@ pub fn eval_call_zero_value_failed(func: &str, param: &str, reason: Diagnostic) 
     let reason_text = reason.to_string();
     let message = format!("function `{func}` optional param `${param}` has no zero value");
     Diagnostic::new(
-        "dsl.eval.call_zero_value_failed",
+        KEY_DSL_EVAL_CALL_ZERO_VALUE_FAILED,
         message,
         Diagnostic::make_fields(&[
-            ("function", func),
-            ("param", param),
-            ("reason", &reason_text),
+            (FIELD_FUNCTION, func),
+            (FIELD_PARAM, param),
+            (FIELD_REASON, &reason_text),
         ]),
     )
     .with_source(std::sync::Arc::new(reason))
 }
+
+pub const KEY_DSL_EVAL_CALL_FLOW_CROSSES_FUNC: &str = "dsl.eval.call_flow_crosses_func";
 
 /// Flow word crossing a function boundary at runtime. Takes the
 /// 1-based step number, the word, and the function name; one key
@@ -1285,22 +1625,24 @@ pub fn eval_call_zero_value_failed(func: &str, param: &str, reason: Diagnostic) 
 pub fn eval_call_flow_crosses_func(step: usize, word: &str, func: &str) -> Diagnostic {
     let message = format!("step {step}: {word} cannot cross function boundary (in {func}())");
     Diagnostic::new(
-        "dsl.eval.call_flow_crosses_func",
+        KEY_DSL_EVAL_CALL_FLOW_CROSSES_FUNC,
         message,
         Diagnostic::make_fields(&[
-            ("step", &step.to_string()),
-            ("flow", word),
-            ("function", func),
+            (FIELD_STEP, &step.to_string()),
+            (FIELD_FLOW, word),
+            (FIELD_FUNCTION, func),
         ]),
     )
 }
+
+pub const KEY_DSL_EVAL_FOR_NEEDS_KEY_VALUE: &str = "dsl.eval.for_needs_key_value";
 
 /// `FOR` loop over a map without both key and value bindings.
 /// Parameterless: the remediation names the shared keyword and type
 /// constants.
 pub fn eval_for_needs_key_value() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.for_needs_key_value",
+        KEY_DSL_EVAL_FOR_NEEDS_KEY_VALUE,
         format!(
             "{KEYWORD_FOR} loop over Map requires key and value bindings: {KEYWORD_FOR} $k: {STRING_TYPE_NAME}, $v: {KEYWORD_TYPE} IN $map"
         ),
@@ -1308,38 +1650,46 @@ pub fn eval_for_needs_key_value() -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_EVAL_FOR_MAP_KEY_TYPE: &str = "dsl.eval.for_map_key_type";
+
 /// `FOR` loop over a map with a non-STRING key variable. Takes the
 /// actual key type name.
 pub fn eval_for_map_key_type(actual: &str) -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.for_map_key_type",
+        KEY_DSL_EVAL_FOR_MAP_KEY_TYPE,
         format!(
             "{KEYWORD_FOR} loop over {MAP_TYPE_NAME} requires a {STRING_TYPE_NAME} key variable, got {actual}"
         ),
-        Diagnostic::make_fields(&[("actual", actual)]),
+        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
     )
 }
+
+pub const KEY_DSL_EVAL_FOR_NEEDS_LIST_OR_MAP: &str = "dsl.eval.for_needs_list_or_map";
 
 /// `FOR` loop over a non-list, non-map value. Takes the offending
 /// value; `Debug` rendering lives here.
 pub fn eval_for_needs_list_or_map(got: &super::Value) -> Diagnostic {
     let got_text = format!("{got:?}");
     Diagnostic::new(
-        "dsl.eval.for_needs_list_or_map",
+        KEY_DSL_EVAL_FOR_NEEDS_LIST_OR_MAP,
         format!("{KEYWORD_FOR} loop requires a List or Map iterable, found {got_text}"),
-        Diagnostic::make_fields(&[("got", &got_text)]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &got_text)]),
     )
 }
+
+pub const KEY_DSL_STD_UNKNOWN_TYPE: &str = "dsl.std.unknown_type";
 
 /// Unknown type name (bare builtin lookup).
 pub fn std_unknown_type(name: &str) -> Diagnostic {
     let message = format!("unknown type `{name}`");
     Diagnostic::new(
-        "dsl.std.unknown_type",
+        KEY_DSL_STD_UNKNOWN_TYPE,
         message,
-        Diagnostic::make_fields(&[("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
     )
 }
+
+pub const KEY_DSL_STD_CONTAINS_NEEDLE_TYPE: &str = "dsl.std.contains_needle_type";
 
 /// `CONTAINS` with a non-string needle for a string haystack. Takes
 /// the actual needle type name.
@@ -1348,11 +1698,13 @@ pub fn std_contains_needle_type(actual: &str) -> Diagnostic {
         "{FUNC_CONTAINS} needs a {STRING_TYPE_NAME} needle for a {STRING_TYPE_NAME} haystack, found `{actual}`"
     );
     Diagnostic::new(
-        "dsl.std.contains_needle_type",
+        KEY_DSL_STD_CONTAINS_NEEDLE_TYPE,
         message,
-        Diagnostic::make_fields(&[("actual", actual)]),
+        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
     )
 }
+
+pub const KEY_DSL_STD_CONTAINS_HAYSTACK_TYPE: &str = "dsl.std.contains_haystack_type";
 
 /// `CONTAINS` with a non-string, non-list haystack.
 pub fn std_contains_haystack_type(actual: &str) -> Diagnostic {
@@ -1360,11 +1712,13 @@ pub fn std_contains_haystack_type(actual: &str) -> Diagnostic {
         "{FUNC_CONTAINS} needs a {STRING_TYPE_NAME} or {LIST_TYPE_NAME} haystack, found `{actual}`"
     );
     Diagnostic::new(
-        "dsl.std.contains_haystack_type",
+        KEY_DSL_STD_CONTAINS_HAYSTACK_TYPE,
         message,
-        Diagnostic::make_fields(&[("actual", actual)]),
+        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
     )
 }
+
+pub const KEY_DSL_STD_LEN_UNEXPECTED_TYPE: &str = "dsl.std.len_unexpected_type";
 
 /// `LEN` with a non-string, non-list, non-map value.
 pub fn std_len_unexpected_type(actual: &str) -> Diagnostic {
@@ -1372,97 +1726,115 @@ pub fn std_len_unexpected_type(actual: &str) -> Diagnostic {
         "{FUNC_LEN} needs a {STRING_TYPE_NAME}, {LIST_TYPE_NAME}, or {MAP_TYPE_NAME} value, got `{actual}`"
     );
     Diagnostic::new(
-        "dsl.std.len_unexpected_type",
+        KEY_DSL_STD_LEN_UNEXPECTED_TYPE,
         message,
-        Diagnostic::make_fields(&[("actual", actual)]),
+        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
     )
 }
+
+pub const KEY_DSL_STD_IS_TERMINAL_EXPECTED: &str = "dsl.std.is_terminal_expected";
 
 /// `IS_TERMINAL` with an unexpected stream name.
 pub fn std_is_terminal_expected(stream: &str) -> Diagnostic {
     let message =
         format!("{FUNC_IS_TERMINAL} expects \"stdin\", \"stdout\", or \"stderr\", got {stream:?}");
     Diagnostic::new(
-        "dsl.std.is_terminal_expected",
+        KEY_DSL_STD_IS_TERMINAL_EXPECTED,
         message,
-        Diagnostic::make_fields(&[("got", stream)]),
+        Diagnostic::make_fields(&[(FIELD_GOT, stream)]),
     )
 }
+
+pub const KEY_DSL_STD_SEMAPHORE_NEEDS_POSITIVE: &str = "dsl.std.semaphore_needs_positive";
 
 /// `SEMAPHORE_NEW` with a non-positive max.
 pub fn std_semaphore_needs_positive(max: i64) -> Diagnostic {
     let message = format!("{FUNC_SEMAPHORE_NEW}() requires a positive max, got {max}");
     Diagnostic::new(
-        "dsl.std.semaphore_needs_positive",
+        KEY_DSL_STD_SEMAPHORE_NEEDS_POSITIVE,
         message,
-        Diagnostic::make_fields(&[("max", &max.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_MAX, &max.to_string())]),
     )
 }
+
+pub const KEY_DSL_STD_BOOL_NEEDS_BOOL_OR_STRING: &str = "dsl.std.bool_needs_bool_or_string";
 
 /// `BOOL` with a non-bool, non-string value. Takes the value;
 /// `Debug` rendering lives here.
 pub fn std_bool_needs_bool_or_string(got: &super::Value) -> Diagnostic {
     let message = format!("{FUNC_BOOL} needs a Bool or String, found {got:?}");
     Diagnostic::new(
-        "dsl.std.bool_needs_bool_or_string",
+        KEY_DSL_STD_BOOL_NEEDS_BOOL_OR_STRING,
         message,
-        Diagnostic::make_fields(&[("got", &format!("{got:?}"))]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
     )
 }
+
+pub const KEY_DSL_STD_BOOL_CANNOT_COERCE: &str = "dsl.std.bool_cannot_coerce";
 
 /// `BOOL`/`BOOL_OR` with an uncoercible string. Takes the invoking
 /// command (same failure mode, one key).
 pub fn std_bool_cannot_coerce(command: &str, got: &str) -> Diagnostic {
     let message = format!("{command} cannot coerce {got:?} to {BOOL_TYPE_NAME}");
     Diagnostic::new(
-        "dsl.std.bool_cannot_coerce",
+        KEY_DSL_STD_BOOL_CANNOT_COERCE,
         message,
         Diagnostic::make_fields(&[(FIELD_COMMAND, command), (FIELD_GOT, got)]),
     )
 }
+
+pub const KEY_DSL_STD_PATH_BASE_FAILED: &str = "dsl.std.path_base_failed";
 
 /// `PATH_BASE` failure. Takes the underlying failure.
 pub fn std_path_base_failed(reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("{FUNC_PATH_BASE}: {reason_text}");
     Diagnostic::new(
-        "dsl.std.path_base_failed",
+        KEY_DSL_STD_PATH_BASE_FAILED,
         message,
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_PATH_REL_FAILED: &str = "dsl.std.path_rel_failed";
 
 /// `PATH_REL` failure. Takes the underlying failure.
 pub fn std_path_rel_failed(reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("{FUNC_PATH_REL}: {reason_text}");
     Diagnostic::new(
-        "dsl.std.path_rel_failed",
+        KEY_DSL_STD_PATH_REL_FAILED,
         message,
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_SHELL_SPLIT_FAILED: &str = "dsl.std.shell_split_failed";
 
 /// `SHELL_SPLIT_ARGS` failure. Takes the underlying failure.
 pub fn std_shell_split_failed(reason: &shell_words::ParseError) -> Diagnostic {
     let reason_text = format!("{reason}");
     let message = format!("{FUNC_SHELL_SPLIT_ARGS}: {reason_text}");
     Diagnostic::new(
-        "dsl.std.shell_split_failed",
+        KEY_DSL_STD_SHELL_SPLIT_FAILED,
         message,
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_ARGS_ARITY: &str = "dsl.std.parse_args_arity";
 
 /// `PARSE_ARGS` with other than one argument.
 pub fn std_parse_args_arity(got: usize) -> Diagnostic {
     let message = format!("{FUNC_PARSE_ARGS}() expects 1 argument, got {got}");
     Diagnostic::new(
-        "dsl.std.parse_args_arity",
+        KEY_DSL_STD_PARSE_ARGS_ARITY,
         message,
-        Diagnostic::make_fields(&[("got", &got.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &got.to_string())]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_ARGS_BOOL_FLAG: &str = "dsl.std.parse_args_bool_flag";
 
 /// `PARSE_ARGS` BOOL flag with an unparseable string. Takes the flag
 /// and the rendered value; quoting lives here.
@@ -1471,11 +1843,13 @@ pub fn std_parse_args_bool_flag(flag: &str, got: &str) -> Diagnostic {
         "{FUNC_PARSE_ARGS} flag --{flag} expects {BOOL_TYPE_NAME} (true/false, 1/0, yes/no, on/off), got {got:?}"
     );
     Diagnostic::new(
-        "dsl.std.parse_args_bool_flag",
+        KEY_DSL_STD_PARSE_ARGS_BOOL_FLAG,
         message,
-        Diagnostic::make_fields(&[("flag", flag), ("got", got)]),
+        Diagnostic::make_fields(&[(FIELD_FLAG, flag), (FIELD_GOT, got)]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_ARGS_BOOL_TYPE: &str = "dsl.std.parse_args_bool_type";
 
 /// `PARSE_ARGS` BOOL flag with a non-string value. Takes the flag and
 /// the actual type name.
@@ -1483,70 +1857,84 @@ pub fn std_parse_args_bool_type(flag: &str, actual: &str) -> Diagnostic {
     let message =
         format!("{FUNC_PARSE_ARGS} flag --{flag} expects {BOOL_TYPE_NAME}, got `{actual}`");
     Diagnostic::new(
-        "dsl.std.parse_args_bool_type",
+        KEY_DSL_STD_PARSE_ARGS_BOOL_TYPE,
         message,
-        Diagnostic::make_fields(&[("flag", flag), ("actual", actual)]),
+        Diagnostic::make_fields(&[(FIELD_FLAG, flag), (FIELD_ACTUAL, actual)]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_ARGS_NEEDS_VALUE: &str = "dsl.std.parse_args_needs_value";
 
 /// `PARSE_ARGS` flag without a value.
 pub fn std_parse_args_needs_value(flag: &str) -> Diagnostic {
     let message = format!("{FUNC_PARSE_ARGS} flag --{flag} needs a value: use --{flag}=<value>");
     Diagnostic::new(
-        "dsl.std.parse_args_needs_value",
+        KEY_DSL_STD_PARSE_ARGS_NEEDS_VALUE,
         message,
-        Diagnostic::make_fields(&[("flag", flag)]),
+        Diagnostic::make_fields(&[(FIELD_FLAG, flag)]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_ARGS_EXPECTS_INT: &str = "dsl.std.parse_args_expects_int";
 
 /// `PARSE_ARGS` INT flag with an unparseable value.
 pub fn std_parse_args_expects_int(flag: &str) -> Diagnostic {
     let message = format!("{FUNC_PARSE_ARGS} flag --{flag} expects {INT_TYPE_NAME}");
     Diagnostic::new(
-        "dsl.std.parse_args_expects_int",
+        KEY_DSL_STD_PARSE_ARGS_EXPECTS_INT,
         message,
-        Diagnostic::make_fields(&[("flag", flag)]),
+        Diagnostic::make_fields(&[(FIELD_FLAG, flag)]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_ARGS_EXPECTS_FLOAT: &str = "dsl.std.parse_args_expects_float";
 
 /// `PARSE_ARGS` FLOAT flag with an unparseable value.
 pub fn std_parse_args_expects_float(flag: &str) -> Diagnostic {
     let message = format!("{FUNC_PARSE_ARGS} flag --{flag} expects {FLOAT_TYPE_NAME}");
     Diagnostic::new(
-        "dsl.std.parse_args_expects_float",
+        KEY_DSL_STD_PARSE_ARGS_EXPECTS_FLOAT,
         message,
-        Diagnostic::make_fields(&[("flag", flag)]),
+        Diagnostic::make_fields(&[(FIELD_FLAG, flag)]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_ARGS_NOT_UTF8: &str = "dsl.std.parse_args_not_utf8";
 
 /// `PARSE_ARGS` with a non-UTF-8 argument.
 pub fn std_parse_args_not_utf8() -> Diagnostic {
     Diagnostic::new(
-        "dsl.std.parse_args_not_utf8",
+        KEY_DSL_STD_PARSE_ARGS_NOT_UTF8,
         format!("{FUNC_PARSE_ARGS}: argument must be UTF-8"),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_ARGS_LEX_ERROR: &str = "dsl.std.parse_args_lex_error";
 
 /// `PARSE_ARGS` lexing failure. Takes the underlying failure.
 pub fn std_parse_args_lex_error(reason: &lexopt::Error) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("{FUNC_PARSE_ARGS}: {reason_text}");
     Diagnostic::new(
-        "dsl.std.parse_args_lex_error",
+        KEY_DSL_STD_PARSE_ARGS_LEX_ERROR,
         message,
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_ARGS_SCHEMA_FLAG_EMPTY: &str = "dsl.std.parse_args_schema_flag_empty";
 
 /// `PARSE_ARGS` schema with an empty flag name.
 pub fn std_parse_args_schema_flag_empty() -> Diagnostic {
     Diagnostic::new(
-        "dsl.std.parse_args_schema_flag_empty",
+        KEY_DSL_STD_PARSE_ARGS_SCHEMA_FLAG_EMPTY,
         format!("{FUNC_PARSE_ARGS} schema flag names must be non-empty"),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_ARGS_DUPLICATE_FLAG: &str = "dsl.std.parse_args_duplicate_flag";
 
 /// `PARSE_ARGS` flag given twice (canonical or alias). Takes the flag
 /// and its optional alias; the display name joins both spellings
@@ -1558,11 +1946,13 @@ pub fn std_parse_args_duplicate_flag(flag: &str, alias: Option<&str>) -> Diagnos
     };
     let message = format!("{FUNC_PARSE_ARGS} duplicate flag {display}");
     Diagnostic::new(
-        "dsl.std.parse_args_duplicate_flag",
+        KEY_DSL_STD_PARSE_ARGS_DUPLICATE_FLAG,
         message,
-        Diagnostic::make_fields(&[("flag", flag), ("display", &display)]),
+        Diagnostic::make_fields(&[(FIELD_FLAG, flag), (FIELD_DISPLAY, &display)]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_ARGS_MISSING_FLAG: &str = "dsl.std.parse_args_missing_flag";
 
 /// `PARSE_ARGS` missing a required flag.
 pub fn std_parse_args_missing_flag(flag: &str, alias: Option<&str>) -> Diagnostic {
@@ -1572,21 +1962,25 @@ pub fn std_parse_args_missing_flag(flag: &str, alias: Option<&str>) -> Diagnosti
     };
     let message = format!("{FUNC_PARSE_ARGS} missing required flag {display}");
     Diagnostic::new(
-        "dsl.std.parse_args_missing_flag",
+        KEY_DSL_STD_PARSE_ARGS_MISSING_FLAG,
         message,
-        Diagnostic::make_fields(&[("flag", flag), ("display", &display)]),
+        Diagnostic::make_fields(&[(FIELD_FLAG, flag), (FIELD_DISPLAY, &display)]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_ARGS_UNKNOWN_FLAG: &str = "dsl.std.parse_args_unknown_flag";
 
 /// `PARSE_ARGS` with an undeclared flag.
 pub fn std_parse_args_unknown_flag(flag: &str) -> Diagnostic {
     let message = format!("{FUNC_PARSE_ARGS} unknown flag --{flag}");
     Diagnostic::new(
-        "dsl.std.parse_args_unknown_flag",
+        KEY_DSL_STD_PARSE_ARGS_UNKNOWN_FLAG,
         message,
-        Diagnostic::make_fields(&[("flag", flag)]),
+        Diagnostic::make_fields(&[(FIELD_FLAG, flag)]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_ARGS_SCHEMA_TYPE: &str = "dsl.std.parse_args_schema_type";
 
 /// `PARSE_ARGS` schema type resolution failure. Takes the schema name
 /// and the underlying failure.
@@ -1594,11 +1988,13 @@ pub fn std_parse_args_schema_type(name: &str, reason: &Diagnostic) -> Diagnostic
     let reason_text = flatten_chain(reason);
     let message = format!("{FUNC_PARSE_ARGS} schema type {name:?}: {reason_text}");
     Diagnostic::new(
-        "dsl.std.parse_args_schema_type",
+        KEY_DSL_STD_PARSE_ARGS_SCHEMA_TYPE,
         message,
-        Diagnostic::make_fields(&[("name", name), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, name), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_ARGS_SCHEMA_SHAPE: &str = "dsl.std.parse_args_schema_shape";
 
 /// `PARSE_ARGS` schema type that is not a MAP of scalars.
 pub fn std_parse_args_schema_shape(name: &str) -> Diagnostic {
@@ -1606,11 +2002,13 @@ pub fn std_parse_args_schema_shape(name: &str) -> Diagnostic {
         "{FUNC_PARSE_ARGS} schema type {name:?} must be a {MAP_TYPE_NAME} shape with scalar fields"
     );
     Diagnostic::new(
-        "dsl.std.parse_args_schema_shape",
+        KEY_DSL_STD_PARSE_ARGS_SCHEMA_SHAPE,
         message,
-        Diagnostic::make_fields(&[("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_ARGS_SCHEMA_FIELD_TYPE: &str = "dsl.std.parse_args_schema_field_type";
 
 /// `PARSE_ARGS` schema field with a non-scalar type. Takes the field
 /// name and the actual type name.
@@ -1619,11 +2017,13 @@ pub fn std_parse_args_schema_field_type(field: &str, actual: &str) -> Diagnostic
         "{FUNC_PARSE_ARGS} schema for --{field}: type must be one of {STRING_TYPE_NAME}, {BOOL_TYPE_NAME}, {INT_TYPE_NAME}, or {FLOAT_TYPE_NAME}, got {actual}"
     );
     Diagnostic::new(
-        "dsl.std.parse_args_schema_field_type",
+        KEY_DSL_STD_PARSE_ARGS_SCHEMA_FIELD_TYPE,
         message,
-        Diagnostic::make_fields(&[("field", field), ("actual", actual)]),
+        Diagnostic::make_fields(&[(FIELD_FIELD, field), (FIELD_ACTUAL, actual)]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_ARGS_ARG_SHAPE: &str = "dsl.std.parse_args_arg_shape";
 
 /// `PARSE_ARGS` trio with a non-`LIST<STRING>` argv value. Takes the
 /// underlying shape failure verbatim: its path prefix already names
@@ -1631,21 +2031,25 @@ pub fn std_parse_args_schema_field_type(field: &str, actual: &str) -> Diagnostic
 pub fn std_parse_args_arg_shape(reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     Diagnostic::new(
-        "dsl.std.parse_args_arg_shape",
+        KEY_DSL_STD_PARSE_ARGS_ARG_SHAPE,
         reason_text.clone(),
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_FLAGS_ARITY: &str = "dsl.std.parse_flags_arity";
 
 /// `PARSE_FLAGS` with other than one argument.
 pub fn std_parse_flags_arity(got: usize) -> Diagnostic {
     let message = format!("{FUNC_PARSE_FLAGS}() expects 1 argument, got {got}");
     Diagnostic::new(
-        "dsl.std.parse_flags_arity",
+        KEY_DSL_STD_PARSE_FLAGS_ARITY,
         message,
-        Diagnostic::make_fields(&[("got", &got.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &got.to_string())]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_FLAGS_POSITIONAL: &str = "dsl.std.parse_flags_positional";
 
 /// `PARSE_FLAGS` with positional arguments. Takes the positionals;
 /// joining lives here.
@@ -1654,62 +2058,74 @@ pub fn std_parse_flags_positional(items: &[String]) -> Diagnostic {
     let message =
         format!("{FUNC_PARSE_FLAGS}() does not accept positional arguments; found {joined}");
     Diagnostic::new(
-        "dsl.std.parse_flags_positional",
+        KEY_DSL_STD_PARSE_FLAGS_POSITIONAL,
         message,
-        Diagnostic::make_fields(&[("found", &joined)]),
+        Diagnostic::make_fields(&[(FIELD_FOUND, &joined)]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_POSITIONALS_ARITY: &str = "dsl.std.parse_positionals_arity";
 
 /// `PARSE_POSITIONALS` with other than one argument.
 pub fn std_parse_positionals_arity(got: usize) -> Diagnostic {
     let message = format!("{FUNC_PARSE_POSITIONALS}() expects 1 argument, got {got}");
     Diagnostic::new(
-        "dsl.std.parse_positionals_arity",
+        KEY_DSL_STD_PARSE_POSITIONALS_ARITY,
         message,
-        Diagnostic::make_fields(&[("got", &got.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &got.to_string())]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_BYTE_COUNT_NEGATIVE: &str = "dsl.std.parse_byte_count_negative";
 
 /// `PARSE_BYTE_COUNT` with a negative count.
 pub fn std_parse_byte_count_negative(n: i64) -> Diagnostic {
     let message = format!("{FUNC_PARSE_BYTE_COUNT} needs a non-negative byte count, got {n}");
     Diagnostic::new(
-        "dsl.std.parse_byte_count_negative",
+        KEY_DSL_STD_PARSE_BYTE_COUNT_NEGATIVE,
         message,
-        Diagnostic::make_fields(&[("got", &n.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &n.to_string())]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_BYTE_COUNT_INTEGRAL: &str = "dsl.std.parse_byte_count_integral";
 
 /// `PARSE_BYTE_COUNT` with a non-integral float.
 pub fn std_parse_byte_count_integral(got: f64) -> Diagnostic {
     let message = format!("{FUNC_PARSE_BYTE_COUNT} needs an integral byte count, got {got:?}");
     Diagnostic::new(
-        "dsl.std.parse_byte_count_integral",
+        KEY_DSL_STD_PARSE_BYTE_COUNT_INTEGRAL,
         message,
-        Diagnostic::make_fields(&[("got", &format!("{got:?}"))]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_BYTE_COUNT_SHAPE: &str = "dsl.std.parse_byte_count_shape";
 
 /// `PARSE_BYTE_COUNT` with neither a token nor a number. Takes
 /// the value; `Debug` rendering lives here.
 pub fn std_parse_byte_count_shape(got: &super::Value) -> Diagnostic {
     let message = format!("{FUNC_PARSE_BYTE_COUNT} needs a token or number, found {got:?}");
     Diagnostic::new(
-        "dsl.std.parse_byte_count_shape",
+        KEY_DSL_STD_PARSE_BYTE_COUNT_SHAPE,
         message,
-        Diagnostic::make_fields(&[("got", &format!("{got:?}"))]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_BYTE_COUNT_RANGE: &str = "dsl.std.parse_byte_count_range";
 
 /// `PARSE_BYTE_COUNT` out of `INT` range.
 pub fn std_parse_byte_count_range(s: &str) -> Diagnostic {
     let message = format!("{FUNC_PARSE_BYTE_COUNT} out of {INT_TYPE_NAME} range: {s:?}");
     Diagnostic::new(
-        "dsl.std.parse_byte_count_range",
+        KEY_DSL_STD_PARSE_BYTE_COUNT_RANGE,
         message,
-        Diagnostic::make_fields(&[("got", s)]),
+        Diagnostic::make_fields(&[(FIELD_GOT, s)]),
     )
 }
+
+pub const KEY_DSL_STD_INT_NON_INTEGER_FLOAT: &str = "dsl.std.int_non_integer_float";
 
 /// `INT()` with a non-integral `FLOAT`. Takes the value; `Debug`
 /// rendering lives here.
@@ -1717,32 +2133,38 @@ pub fn std_int_non_integer_float(got: f64) -> Diagnostic {
     let message =
         format!("{FUNC_INT}() requires an integer value, found {FLOAT_TYPE_NAME} ({got:?})");
     Diagnostic::new(
-        "dsl.std.int_non_integer_float",
+        KEY_DSL_STD_INT_NON_INTEGER_FLOAT,
         message,
-        Diagnostic::make_fields(&[("got", &format!("{got:?}"))]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
     )
 }
+
+pub const KEY_DSL_STD_INT_BAD_STRING: &str = "dsl.std.int_bad_string";
 
 /// `INT()` with an unparsable string. Takes the raw spelling.
 pub fn std_int_bad_string(s: &str) -> Diagnostic {
     let message = format!("{FUNC_INT}() requires an integer string, found {s:?}");
     Diagnostic::new(
-        "dsl.std.int_bad_string",
+        KEY_DSL_STD_INT_BAD_STRING,
         message,
-        Diagnostic::make_fields(&[("got", s)]),
+        Diagnostic::make_fields(&[(FIELD_GOT, s)]),
     )
 }
+
+pub const KEY_DSL_STD_INT_BAD_TYPE: &str = "dsl.std.int_bad_type";
 
 /// `INT()` with a non-numeric type. Takes the value; `Debug`
 /// rendering lives here.
 pub fn std_int_bad_type(got: &super::Value) -> Diagnostic {
     let message = format!("{FUNC_INT}() requires an Int, Float, Bool, or String, found {got:?}");
     Diagnostic::new(
-        "dsl.std.int_bad_type",
+        KEY_DSL_STD_INT_BAD_TYPE,
         message,
-        Diagnostic::make_fields(&[("got", &format!("{got:?}"))]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
     )
 }
+
+pub const KEY_DSL_STD_FLOAT_NON_FINITE_FLOAT: &str = "dsl.std.float_non_finite_float";
 
 /// `FLOAT()` with a non-finite `FLOAT`. Takes the value; `Debug`
 /// rendering lives here.
@@ -1750,74 +2172,88 @@ pub fn std_float_non_finite_float(got: f64) -> Diagnostic {
     let message =
         format!("{FUNC_FLOAT}() requires a finite value, found {FLOAT_TYPE_NAME} ({got:?})");
     Diagnostic::new(
-        "dsl.std.float_non_finite_float",
+        KEY_DSL_STD_FLOAT_NON_FINITE_FLOAT,
         message,
-        Diagnostic::make_fields(&[("got", &format!("{got:?}"))]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
     )
 }
+
+pub const KEY_DSL_STD_FLOAT_BAD_STRING: &str = "dsl.std.float_bad_string";
 
 /// `FLOAT()` with an unparsable string. Takes the raw spelling.
 pub fn std_float_bad_string(s: &str) -> Diagnostic {
     let message = format!("{FUNC_FLOAT}() requires a numeric string, found {s:?}");
     Diagnostic::new(
-        "dsl.std.float_bad_string",
+        KEY_DSL_STD_FLOAT_BAD_STRING,
         message,
-        Diagnostic::make_fields(&[("got", s)]),
+        Diagnostic::make_fields(&[(FIELD_GOT, s)]),
     )
 }
+
+pub const KEY_DSL_STD_FLOAT_NON_FINITE_STRING: &str = "dsl.std.float_non_finite_string";
 
 /// `FLOAT()` with a string parsing to a non-finite value. Takes the
 /// raw spelling.
 pub fn std_float_non_finite_string(s: &str) -> Diagnostic {
     let message = format!("{FUNC_FLOAT}() requires a finite value, found {s:?}");
     Diagnostic::new(
-        "dsl.std.float_non_finite_string",
+        KEY_DSL_STD_FLOAT_NON_FINITE_STRING,
         message,
-        Diagnostic::make_fields(&[("got", s)]),
+        Diagnostic::make_fields(&[(FIELD_GOT, s)]),
     )
 }
+
+pub const KEY_DSL_STD_FLOAT_BAD_TYPE: &str = "dsl.std.float_bad_type";
 
 /// `FLOAT()` with a non-numeric type. Takes the value; `Debug`
 /// rendering lives here.
 pub fn std_float_bad_type(got: &super::Value) -> Diagnostic {
     let message = format!("{FUNC_FLOAT}() requires an Int, Float, or String, found {got:?}");
     Diagnostic::new(
-        "dsl.std.float_bad_type",
+        KEY_DSL_STD_FLOAT_BAD_TYPE,
         message,
-        Diagnostic::make_fields(&[("got", &format!("{got:?}"))]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
     )
 }
+
+pub const KEY_DSL_EVAL_MATH_STACK_UNDERFLOW: &str = "dsl.eval.math_stack_underflow";
 
 /// Compiled-math stack underflow at runtime. Parameterless: the RPN
 /// shape already names the site, so no operand is attached.
 pub fn eval_math_stack_underflow() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.math_stack_underflow",
+        KEY_DSL_EVAL_MATH_STACK_UNDERFLOW,
         "compiled math stack underflow".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_MATH_STACK_LEN: &str = "dsl.eval.math_stack_len";
 
 /// Compiled-math stack imbalance at finish: the RPN left other than
 /// exactly one value. Takes the leftover count; rendering lives here.
 pub fn eval_math_stack_len(len: usize) -> Diagnostic {
     let message = format!("compiled math left {len} values on the stack");
     Diagnostic::new(
-        "dsl.eval.math_stack_len",
+        KEY_DSL_EVAL_MATH_STACK_LEN,
         message,
-        Diagnostic::make_fields(&[("count", &len.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_COUNT, &len.to_string())]),
     )
 }
+
+pub const KEY_DSL_EVAL_ARITH_OVERFLOW_DIV_ZERO: &str = "dsl.eval.arith_overflow_div_zero";
 
 /// Integer arithmetic overflow or division by zero. Parameterless:
 /// the operands ride the enclosing expression, so no value is attached.
 pub fn eval_arith_overflow_div_zero() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.arith_overflow_div_zero",
+        KEY_DSL_EVAL_ARITH_OVERFLOW_DIV_ZERO,
         "arithmetic error: integer overflow or division by zero".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_ARITH_NEEDS_NUMERIC: &str = "dsl.eval.arith_needs_numeric";
 
 /// Non-numeric operands to a binary arithmetic operator. Takes both
 /// operands; `Debug` rendering lives here.
@@ -1825,75 +2261,87 @@ pub fn eval_arith_needs_numeric(left: &super::Value, right: &super::Value) -> Di
     let message =
         format!("Type Error: arithmetic requires Int or Float, found {left:?} and {right:?}");
     Diagnostic::new(
-        "dsl.eval.arith_needs_numeric",
+        KEY_DSL_EVAL_ARITH_NEEDS_NUMERIC,
         message,
         Diagnostic::make_fields(&[
-            ("left", &format!("{left:?}")),
-            ("right", &format!("{right:?}")),
+            (FIELD_LEFT, &format!("{left:?}")),
+            (FIELD_RIGHT, &format!("{right:?}")),
         ]),
     )
 }
+
+pub const KEY_DSL_EVAL_FLOAT_DIV_ZERO: &str = "dsl.eval.float_div_zero";
 
 /// Float division by zero. Parameterless: the divisor rides the
 /// enclosing expression.
 pub fn eval_float_div_zero() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.float_div_zero",
+        KEY_DSL_EVAL_FLOAT_DIV_ZERO,
         "arithmetic error: float division by zero".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
 
+pub const KEY_DSL_EVAL_NON_FINITE_RESULT: &str = "dsl.eval.non_finite_result";
+
 /// Non-finite float result from arithmetic or negation. Parameterless:
 /// shared by both paths so one key owns the failure mode.
 pub fn eval_non_finite_result() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.non_finite_result",
+        KEY_DSL_EVAL_NON_FINITE_RESULT,
         "arithmetic error: non-finite float result".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
 
+pub const KEY_DSL_EVAL_NEG_OVERFLOW: &str = "dsl.eval.neg_overflow";
+
 /// Integer overflow on unary negation. Parameterless: the operand
 /// rides the enclosing expression.
 pub fn eval_neg_overflow() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.neg_overflow",
+        KEY_DSL_EVAL_NEG_OVERFLOW,
         "arithmetic error: integer overflow".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_NEG_NEEDS_NUMERIC: &str = "dsl.eval.neg_needs_numeric";
 
 /// Non-numeric operand to unary negation. Takes the value; `Debug`
 /// rendering lives here.
 pub fn eval_neg_needs_numeric(got: &super::Value) -> Diagnostic {
     let message = format!("Type Error: unary '-' requires Int or Float, found {got:?}");
     Diagnostic::new(
-        "dsl.eval.neg_needs_numeric",
+        KEY_DSL_EVAL_NEG_NEEDS_NUMERIC,
         message,
-        Diagnostic::make_fields(&[("got", &format!("{got:?}"))]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
     )
 }
+
+pub const KEY_DSL_EVAL_CONDITION_NEEDS_BOOL: &str = "dsl.eval.condition_needs_bool";
 
 /// Non-`BOOL` condition value. Takes the value; `Debug` rendering
 /// lives here.
 pub fn eval_condition_needs_bool(got: &super::Value) -> Diagnostic {
     let message = format!("Type Error: condition must be a Bool, found {got:?}");
     Diagnostic::new(
-        "dsl.eval.condition_needs_bool",
+        KEY_DSL_EVAL_CONDITION_NEEDS_BOOL,
         message,
-        Diagnostic::make_fields(&[("got", &format!("{got:?}"))]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
     )
 }
+
+pub const KEY_DSL_EVAL_EXPECTED_INT: &str = "dsl.eval.expected_int";
 
 /// `int`-typed argument with a non-integer spelling. Takes the
 /// resolved text; `Debug` rendering lives here.
 pub fn eval_expected_int(got: &str) -> Diagnostic {
     let message = format!("expected int, got {got:?}");
     Diagnostic::new(
-        "dsl.eval.expected_int",
+        KEY_DSL_EVAL_EXPECTED_INT,
         message,
-        Diagnostic::make_fields(&[("got", got)]),
+        Diagnostic::make_fields(&[(FIELD_GOT, got)]),
     )
 }
 
@@ -1906,17 +2354,21 @@ pub fn eval_dispatch_failed(reason: &Diagnostic) -> Diagnostic {
     eval_dispatch_fallback(&flatten_chain(reason))
 }
 
+pub const KEY_DSL_EVAL_DISPATCH_FAILED: &str = "dsl.eval.dispatch_failed";
+
 /// Unkeyed dispatch fallback. Takes the pre-rendered anyhow chain
 /// text verbatim (like `operation_failed`); rendering lives here.
 /// Single owner for the dispatch fallback so the
 /// anyhow-to-Diagnostic direction keeps one keyed home.
 pub fn eval_dispatch_fallback(reason_text: &str) -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.dispatch_failed",
+        KEY_DSL_EVAL_DISPATCH_FAILED,
         reason_text.to_string(),
         Diagnostic::make_fields(&[(FIELD_REASON, reason_text)]),
     )
 }
+
+pub const KEY_DSL_EVAL_STREAM_WRITE_FAILED: &str = "dsl.eval.stream_write_failed";
 
 /// Output-stream write/flush failure. Takes the underlying I/O
 /// failure directly (no `anyhow` carrier: the error is already a
@@ -1927,11 +2379,13 @@ pub fn eval_dispatch_fallback(reason_text: &str) -> Diagnostic {
 pub fn eval_stream_write_failed(reason: &std::io::Error) -> Diagnostic {
     let reason_text = format!("{reason}");
     Diagnostic::new(
-        "dsl.eval.stream_write_failed",
+        KEY_DSL_EVAL_STREAM_WRITE_FAILED,
         reason_text.clone(),
         Diagnostic::make_fields(&[(FIELD_REASON, reason_text.as_str())]),
     )
 }
+
+pub const KEY_DSL_EVAL_PIPE_ASSERTION_READ_FAILED: &str = "dsl.eval.pipe_assertion_read_failed";
 
 /// Pipe content peek behind a pipe assertion. Takes the underlying
 /// failure verbatim: it already names the handle and the cause, so
@@ -1940,28 +2394,32 @@ pub fn eval_pipe_assertion_read_failed(reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("step pipe assertion cannot read pipe: {reason_text}");
     Diagnostic::new(
-        "dsl.eval.pipe_assertion_read_failed",
+        KEY_DSL_EVAL_PIPE_ASSERTION_READ_FAILED,
         message,
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_EVAL_WITH_IO_UNEXPANDED: &str = "dsl.eval.with_io_unexpanded";
 
 /// `WITH_IO` block reaching the leaf pipeline. Parameterless: the
 /// parser expands every block before execution, so arrival here is an
 /// internal invariant, never a script spelling.
 pub fn eval_with_io_unexpanded() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.with_io_unexpanded",
+        KEY_DSL_EVAL_WITH_IO_UNEXPANDED,
         format!("{KEYWORD_WITH_IO} block should have been expanded during parsing"),
         Diagnostic::make_fields(&[]),
     )
 }
 
+pub const KEY_DSL_EVAL_WITH_IO_GEOMETRY_NEEDS_TTY: &str = "dsl.eval.with_io_geometry_needs_tty";
+
 /// `WITH_IO` geometry without a terminal. Parameterless: the wording
 /// names the shared keyword constant; no operand varies.
 pub fn eval_with_io_geometry_needs_tty() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.with_io_geometry_needs_tty",
+        KEY_DSL_EVAL_WITH_IO_GEOMETRY_NEEDS_TTY,
         format!(
             "{KEYWORD_WITH_IO} [rows]/[cols] need [tty] on the same step: geometry without a terminal has nothing to size"
         ),
@@ -1969,11 +2427,13 @@ pub fn eval_with_io_geometry_needs_tty() -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_EVAL_WITH_IO_TTY_NO_STDERR: &str = "dsl.eval.with_io_tty_no_stderr";
+
 /// `WITH_IO` tty binding stderr. Parameterless: the pty master
 /// carries one interleaved stream, so the wording is fixed.
 pub fn eval_with_io_tty_no_stderr() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.with_io_tty_no_stderr",
+        KEY_DSL_EVAL_WITH_IO_TTY_NO_STDERR,
         format!(
             "{KEYWORD_WITH_IO} [tty] cannot bind stderr: the pty master carries stdout and stderr interleaved, so the two streams cannot demultiplex"
         ),
@@ -1981,11 +2441,13 @@ pub fn eval_with_io_tty_no_stderr() -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_EVAL_WITH_IO_TTY_NEEDS_RUN: &str = "dsl.eval.with_io_tty_needs_run";
+
 /// `WITH_IO` tty wrapping a non-RUN step. Parameterless: the required
 /// step kind rides the shared keyword constant.
 pub fn eval_with_io_tty_needs_run() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.with_io_tty_needs_run",
+        KEY_DSL_EVAL_WITH_IO_TTY_NEEDS_RUN,
         format!(
             "{KEYWORD_WITH_IO} [tty] only wraps a {KEYWORD_RUN} step: the pty master is one interleaved child stream, so terminal-unaware commands cannot run under it"
         ),
@@ -1993,16 +2455,20 @@ pub fn eval_with_io_tty_needs_run() -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_EVAL_WITH_IO_DUPLICATE_STREAM: &str = "dsl.eval.with_io_duplicate_stream";
+
 /// `WITH_IO` duplicate stream binding. Takes the stream name
 /// (`stdin`, `stdout`, `stderr`, `tty`, `rows`, `cols`); one key
 /// covers all six sites since the outer text is identical.
 pub fn eval_with_io_duplicate_stream(stream: &str) -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.with_io_duplicate_stream",
+        KEY_DSL_EVAL_WITH_IO_DUPLICATE_STREAM,
         format!("{KEYWORD_WITH_IO} declared {stream} more than once"),
-        Diagnostic::make_fields(&[("stream", stream)]),
+        Diagnostic::make_fields(&[(FIELD_STREAM, stream)]),
     )
 }
+
+pub const KEY_DSL_EVAL_PIPE_HANDLE_MISMATCH: &str = "dsl.eval.pipe_handle_mismatch";
 
 /// `WITH_IO` pipe endpoint holding a non-PIPE value. Takes the actual
 /// type name and the offending value; `Debug` rendering lives here.
@@ -2011,9 +2477,9 @@ pub fn eval_pipe_handle_mismatch(actual: &str, value: &super::Value) -> Diagnost
     let message = format!("TypeMismatch: expected {PIPE_TYPE_NAME}, got {actual} ({value:?})");
     let got_text = format!("{value:?}");
     Diagnostic::new(
-        "dsl.eval.pipe_handle_mismatch",
+        KEY_DSL_EVAL_PIPE_HANDLE_MISMATCH,
         message,
-        Diagnostic::make_fields(&[("actual", actual), ("got", &got_text)]),
+        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual), (FIELD_GOT, &got_text)]),
     )
 }
 
@@ -2021,7 +2487,7 @@ pub fn eval_pipe_handle_mismatch(actual: &str, value: &super::Value) -> Diagnost
 /// names the surface; no operand varies.
 pub fn eval_async_cancelled() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.async_cancelled",
+        KEY_EVAL_ASYNC_CANCELLED,
         format!("{KEYWORD_ASYNC} task cancelled"),
         Diagnostic::make_fields(&[]),
     )
@@ -2033,7 +2499,7 @@ pub fn eval_async_cancelled() -> Diagnostic {
 /// makes the thread boundary machine readable. No source rides along.
 pub fn eval_async_thread_panicked(detail: &str) -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.async_thread_panicked",
+        KEY_EVAL_ASYNC_THREAD_PANICKED,
         detail.to_string(),
         Diagnostic::make_fields(&[(FIELD_DETAIL, detail)]),
     )
@@ -2069,6 +2535,8 @@ pub(super) fn eval_exit_requested_code(diag: &Diagnostic) -> Option<i64> {
     diag.fields().get(FIELD_CODE)?.parse::<i64>().ok()
 }
 
+pub const KEY_DSL_EVAL_SNAPSHOT_CONTEXT: &str = "dsl.eval.snapshot_context";
+
 /// Outer snapshot context for a failed run. Takes the already
 /// rendered failure text plus the snapshot section verbatim
 /// (filesystem tree or pending notice); the message joins both
@@ -2080,11 +2548,13 @@ pub(super) fn eval_exit_requested_code(diag: &Diagnostic) -> Option<i64> {
 /// the chain. One owner for the snapshot wrapper.
 pub fn eval_run_snapshot_context(failure: &str, snapshot: &str) -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.snapshot_context",
+        KEY_DSL_EVAL_SNAPSHOT_CONTEXT,
         format!("{failure}\n{snapshot}"),
         Diagnostic::make_fields(&[(FIELD_SNAPSHOT, snapshot)]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASYNC_EXIT_STATUS: &str = "dsl.eval.async_exit_status";
 
 /// Background task exiting nonzero. Takes the named task id when the
 /// task is named (`None` for anonymous pipeline handles) and the
@@ -2109,11 +2579,13 @@ pub fn eval_async_exit_status(task: Option<u64>, status: &std::process::ExitStat
         None => fields.push((FIELD_STATUS, &status_text)),
     }
     Diagnostic::new(
-        "dsl.eval.async_exit_status",
+        KEY_DSL_EVAL_ASYNC_EXIT_STATUS,
         message,
         Diagnostic::make_fields(&fields),
     )
 }
+
+pub const KEY_DSL_EVAL_FLOW_CROSSES_REMOTE: &str = "dsl.eval.flow_crosses_remote";
 
 /// Runtime flow word crossing a `REMOTE` boundary. Takes the 1-based
 /// step number and the word; mirrors the static async/func/block
@@ -2121,11 +2593,13 @@ pub fn eval_async_exit_status(task: Option<u64>, status: &std::process::ExitStat
 pub fn eval_flow_crosses_remote(step: usize, word: &str) -> Diagnostic {
     let message = format!("step {step}: {word} cannot cross a {KEYWORD_REMOTE} boundary");
     Diagnostic::new(
-        "dsl.eval.flow_crosses_remote",
+        KEY_DSL_EVAL_FLOW_CROSSES_REMOTE,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string()), ("flow", word)]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_FLOW, word)]),
     )
 }
+
+pub const KEY_DSL_EVAL_STDIN_LOCK_FAILED: &str = "dsl.eval.stdin_lock_failed";
 
 /// Stdin stream lock poisoned (a worker thread panicked while holding
 /// it). Takes the invoking verb; every site reports the same shape,
@@ -2135,11 +2609,13 @@ pub fn eval_flow_crosses_remote(step: usize, word: &str) -> Diagnostic {
 pub fn eval_stdin_lock_failed(func: &str) -> Diagnostic {
     let message = format!("failed to lock stdin for {func}");
     Diagnostic::new(
-        "dsl.eval.stdin_lock_failed",
+        KEY_DSL_EVAL_STDIN_LOCK_FAILED,
         message,
-        Diagnostic::make_fields(&[("func", func)]),
+        Diagnostic::make_fields(&[(FIELD_FUNC, func)]),
     )
 }
+
+pub const KEY_DSL_EVAL_STDIN_READ_FAILED: &str = "dsl.eval.stdin_read_failed";
 
 /// Stdin chunk read failure. Takes the invoking verb when the message
 /// names one (`None` for the bare READ/READ_LINE/EXPAND paths) and
@@ -2154,15 +2630,17 @@ pub fn eval_stdin_read_failed(func: Option<&str>, reason: &std::io::Error) -> Di
     };
     let mut fields: Vec<(&str, &str)> = Vec::with_capacity(2);
     if let Some(verb) = func {
-        fields.push(("func", verb));
+        fields.push((FIELD_FUNC, verb));
     }
-    fields.push(("reason", &reason_text));
+    fields.push((FIELD_REASON, &reason_text));
     Diagnostic::new(
-        "dsl.eval.stdin_read_failed",
+        KEY_DSL_EVAL_STDIN_READ_FAILED,
         message,
         Diagnostic::make_fields(&fields),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_STDIN_OVERFLOW: &str = "dsl.eval.assert_stdin_overflow";
 
 /// Exact-match stdin drain exceeding the byte cap. Takes the invoking
 /// verb; the cap and the remediation are fixed, so the verb is the
@@ -2172,11 +2650,13 @@ pub fn eval_assert_stdin_overflow(verb: &str) -> Diagnostic {
         "{verb} stdin exceeded the 8 MiB exact buffer; assert via pipe targets or harness expect.stdout"
     );
     Diagnostic::new(
-        "dsl.eval.assert_stdin_overflow",
+        KEY_DSL_EVAL_ASSERT_STDIN_OVERFLOW,
         message,
-        Diagnostic::make_fields(&[("verb", verb)]),
+        Diagnostic::make_fields(&[(FIELD_VERB, verb)]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_STDOUT_OVERFLOW: &str = "dsl.eval.assert_stdout_overflow";
 
 /// Trial-cumulative exact stdout already overflowed. Takes the invoking
 /// verb; the cap and the remediation are fixed, so the verb is the
@@ -2186,22 +2666,26 @@ pub fn eval_assert_stdout_overflow(verb: &str) -> Diagnostic {
         "{verb} stdout overflowed the 8 MiB exact buffer; assert via pipe targets or harness expect.stdout"
     );
     Diagnostic::new(
-        "dsl.eval.assert_stdout_overflow",
+        KEY_DSL_EVAL_ASSERT_STDOUT_OVERFLOW,
         message,
-        Diagnostic::make_fields(&[("verb", verb)]),
+        Diagnostic::make_fields(&[(FIELD_VERB, verb)]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_NO_EXACT_CAPTURE: &str = "dsl.eval.assert_no_exact_capture";
 
 /// Exact stdout read with no capture registered for the generation.
 /// Takes the invoking verb; no source rides along.
 pub fn eval_assert_no_exact_capture(verb: &str) -> Diagnostic {
     let message = format!("{verb} stdout has no exact capture registered");
     Diagnostic::new(
-        "dsl.eval.assert_no_exact_capture",
+        KEY_DSL_EVAL_ASSERT_NO_EXACT_CAPTURE,
         message,
-        Diagnostic::make_fields(&[("verb", verb)]),
+        Diagnostic::make_fields(&[(FIELD_VERB, verb)]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_HASH_MISMATCH: &str = "dsl.eval.assert_hash_mismatch";
 
 /// Assert `--hash` digest mismatch. Takes the invoking verb, the
 /// expected hex digest, and the computed hex digest; `Debug`
@@ -2210,37 +2694,43 @@ pub fn eval_assert_no_exact_capture(verb: &str) -> Diagnostic {
 pub fn eval_assert_hash_mismatch(verb: &str, expected: &str, computed: &str) -> Diagnostic {
     let message = format!("{verb} --hash mismatch: expected {expected}, computed {computed}");
     Diagnostic::new(
-        "dsl.eval.assert_hash_mismatch",
+        KEY_DSL_EVAL_ASSERT_HASH_MISMATCH,
         message,
         Diagnostic::make_fields(&[
-            ("verb", verb),
-            ("expected", expected),
-            ("computed", computed),
+            (FIELD_VERB, verb),
+            (FIELD_EXPECTED, expected),
+            (FIELD_COMPUTED, computed),
         ]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_HASH_MATCH: &str = "dsl.eval.assert_hash_match";
 
 /// Assert `--hash` unexpected match under `ASSERT_NE`. Takes the
 /// invoking verb and the matching digest. No source rides along.
 pub fn eval_assert_hash_match(verb: &str, sha: &str) -> Diagnostic {
     let message = format!("{verb} --hash match: content matches {sha}");
     Diagnostic::new(
-        "dsl.eval.assert_hash_match",
+        KEY_DSL_EVAL_ASSERT_HASH_MATCH,
         message,
-        Diagnostic::make_fields(&[("verb", verb), ("sha", sha)]),
+        Diagnostic::make_fields(&[(FIELD_VERB, verb), (FIELD_SHA, sha)]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_HASH_NEEDS_STRING: &str = "dsl.eval.assert_hash_needs_string";
 
 /// Assert `--hash` with a non-string actual. Takes the invoking verb
 /// and the offending value; `Debug` rendering lives here.
 pub fn eval_assert_hash_needs_string(verb: &str, actual: &super::Value) -> Diagnostic {
     let message = format!("{verb} --hash needs a string actual, found {actual:?}");
     Diagnostic::new(
-        "dsl.eval.assert_hash_needs_string",
+        KEY_DSL_EVAL_ASSERT_HASH_NEEDS_STRING,
         message,
-        Diagnostic::make_fields(&[("verb", verb), ("actual", &format!("{actual:?}"))]),
+        Diagnostic::make_fields(&[(FIELD_VERB, verb), (FIELD_ACTUAL, &format!("{actual:?}"))]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_STREAM_MISMATCH: &str = "dsl.eval.assert_stream_mismatch";
 
 /// Assert stream mismatch when the expected side is an optional
 /// value (missing or non-string). Takes the invoking verb, the
@@ -2253,15 +2743,17 @@ pub fn eval_assert_stream_mismatch(
 ) -> Diagnostic {
     let message = format!("{verb} stream mismatch\nexpected: {expected:?}\nactual:   {actual:?}");
     Diagnostic::new(
-        "dsl.eval.assert_stream_mismatch",
+        KEY_DSL_EVAL_ASSERT_STREAM_MISMATCH,
         message,
         Diagnostic::make_fields(&[
-            ("verb", verb),
-            ("expected", &format!("{expected:?}")),
-            ("actual", actual),
+            (FIELD_VERB, verb),
+            (FIELD_EXPECTED, &format!("{expected:?}")),
+            (FIELD_ACTUAL, actual),
         ]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_STREAM_MISMATCH_TEXT: &str = "dsl.eval.assert_stream_mismatch_text";
 
 /// Assert stream mismatch when both sides are text. Takes the
 /// invoking verb, the expected text, and the actual text; `Debug`
@@ -2269,11 +2761,18 @@ pub fn eval_assert_stream_mismatch(
 pub fn eval_assert_stream_mismatch_text(verb: &str, expected: &str, actual: &str) -> Diagnostic {
     let message = format!("{verb} stream mismatch\nexpected: {expected:?}\nactual:   {actual:?}");
     Diagnostic::new(
-        "dsl.eval.assert_stream_mismatch_text",
+        KEY_DSL_EVAL_ASSERT_STREAM_MISMATCH_TEXT,
         message,
-        Diagnostic::make_fields(&[("verb", verb), ("expected", expected), ("actual", actual)]),
+        Diagnostic::make_fields(&[
+            (FIELD_VERB, verb),
+            (FIELD_EXPECTED, expected),
+            (FIELD_ACTUAL, actual),
+        ]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_STREAM_UNEXPECTED_EQUAL: &str =
+    "dsl.eval.assert_stream_unexpected_equal";
 
 /// Assert stream unexpectedly equal under `ASSERT_NE`. Takes the
 /// invoking verb and the duplicated text; `Debug` rendering lives
@@ -2281,11 +2780,13 @@ pub fn eval_assert_stream_mismatch_text(verb: &str, expected: &str, actual: &str
 pub fn eval_assert_stream_unexpected_equal(verb: &str, expected: &str) -> Diagnostic {
     let message = format!("{verb} stream unexpectedly equal: {expected:?}");
     Diagnostic::new(
-        "dsl.eval.assert_stream_unexpected_equal",
+        KEY_DSL_EVAL_ASSERT_STREAM_UNEXPECTED_EQUAL,
         message,
-        Diagnostic::make_fields(&[("verb", verb), ("expected", expected)]),
+        Diagnostic::make_fields(&[(FIELD_VERB, verb), (FIELD_EXPECTED, expected)]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_STDERR_UNSUPPORTED: &str = "dsl.eval.assert_stderr_unsupported";
 
 /// Assert over `stderr`, which exact equality does not support.
 /// Takes the invoking verb; the remediation names the shared
@@ -2294,22 +2795,26 @@ pub fn eval_assert_stderr_unsupported(verb: &str) -> Diagnostic {
     let message =
         format!("{verb} over stderr is not supported; use {KEYWORD_ASSERT_CONTAINS} stderr ...");
     Diagnostic::new(
-        "dsl.eval.assert_stderr_unsupported",
+        KEY_DSL_EVAL_ASSERT_STDERR_UNSUPPORTED,
         message,
-        Diagnostic::make_fields(&[("verb", verb)]),
+        Diagnostic::make_fields(&[(FIELD_VERB, verb)]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_REQUIRES_EXPECTED: &str = "dsl.eval.assert_requires_expected";
 
 /// Assert without an expected value. Takes the invoking verb; no
 /// source rides along.
 pub fn eval_assert_requires_expected(verb: &str) -> Diagnostic {
     let message = format!("{verb} requires an expected value");
     Diagnostic::new(
-        "dsl.eval.assert_requires_expected",
+        KEY_DSL_EVAL_ASSERT_REQUIRES_EXPECTED,
         message,
-        Diagnostic::make_fields(&[("verb", verb)]),
+        Diagnostic::make_fields(&[(FIELD_VERB, verb)]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_VALUE_MISMATCH: &str = "dsl.eval.assert_value_mismatch";
 
 /// Assert value mismatch. Takes the invoking verb and both values;
 /// `Debug` rendering lives here.
@@ -2320,15 +2825,18 @@ pub fn eval_assert_value_mismatch(
 ) -> Diagnostic {
     let message = format!("{verb} mismatch\nexpected: {expected:?}\nactual:   {actual:?}");
     Diagnostic::new(
-        "dsl.eval.assert_value_mismatch",
+        KEY_DSL_EVAL_ASSERT_VALUE_MISMATCH,
         message,
         Diagnostic::make_fields(&[
-            ("verb", verb),
-            ("expected", &format!("{expected:?}")),
-            ("actual", &format!("{actual:?}")),
+            (FIELD_VERB, verb),
+            (FIELD_EXPECTED, &format!("{expected:?}")),
+            (FIELD_ACTUAL, &format!("{actual:?}")),
         ]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_VALUE_UNEXPECTED_EQUAL: &str =
+    "dsl.eval.assert_value_unexpected_equal";
 
 /// Assert values unexpectedly equal under `ASSERT_NE`. Takes the
 /// invoking verb and both values; `Debug` rendering lives here.
@@ -2340,15 +2848,17 @@ pub fn eval_assert_value_unexpected_equal(
     let message =
         format!("{verb} mismatch: values are equal\nexpected: {expected:?}\nactual:   {actual:?}");
     Diagnostic::new(
-        "dsl.eval.assert_value_unexpected_equal",
+        KEY_DSL_EVAL_ASSERT_VALUE_UNEXPECTED_EQUAL,
         message,
         Diagnostic::make_fields(&[
-            ("verb", verb),
-            ("expected", &format!("{expected:?}")),
-            ("actual", &format!("{actual:?}")),
+            (FIELD_VERB, verb),
+            (FIELD_EXPECTED, &format!("{expected:?}")),
+            (FIELD_ACTUAL, &format!("{actual:?}")),
         ]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_PIPE_MISMATCH: &str = "dsl.eval.assert_pipe_mismatch";
 
 /// Assert pipe mismatch when the expected side is an optional
 /// value (missing or non-string). Takes the invoking verb, the
@@ -2361,15 +2871,17 @@ pub fn eval_assert_pipe_mismatch(
 ) -> Diagnostic {
     let message = format!("{verb} pipe mismatch\nexpected: {expected:?}\nactual:   {actual:?}");
     Diagnostic::new(
-        "dsl.eval.assert_pipe_mismatch",
+        KEY_DSL_EVAL_ASSERT_PIPE_MISMATCH,
         message,
         Diagnostic::make_fields(&[
-            ("verb", verb),
-            ("expected", &format!("{expected:?}")),
-            ("actual", actual),
+            (FIELD_VERB, verb),
+            (FIELD_EXPECTED, &format!("{expected:?}")),
+            (FIELD_ACTUAL, actual),
         ]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_PIPE_MISMATCH_TEXT: &str = "dsl.eval.assert_pipe_mismatch_text";
 
 /// Assert pipe mismatch when both sides are text. Takes the invoking
 /// verb, the expected text, and the actual text; `Debug` rendering
@@ -2377,11 +2889,17 @@ pub fn eval_assert_pipe_mismatch(
 pub fn eval_assert_pipe_mismatch_text(verb: &str, expected: &str, actual: &str) -> Diagnostic {
     let message = format!("{verb} pipe mismatch\nexpected: {expected:?}\nactual:   {actual:?}");
     Diagnostic::new(
-        "dsl.eval.assert_pipe_mismatch_text",
+        KEY_DSL_EVAL_ASSERT_PIPE_MISMATCH_TEXT,
         message,
-        Diagnostic::make_fields(&[("verb", verb), ("expected", expected), ("actual", actual)]),
+        Diagnostic::make_fields(&[
+            (FIELD_VERB, verb),
+            (FIELD_EXPECTED, expected),
+            (FIELD_ACTUAL, actual),
+        ]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_PIPE_UNEXPECTED_EQUAL: &str = "dsl.eval.assert_pipe_unexpected_equal";
 
 /// Assert pipe unexpectedly equal under `ASSERT_NE`. Takes the
 /// invoking verb and the duplicated text; `Debug` rendering lives
@@ -2389,11 +2907,13 @@ pub fn eval_assert_pipe_mismatch_text(verb: &str, expected: &str, actual: &str) 
 pub fn eval_assert_pipe_unexpected_equal(verb: &str, expected: &str) -> Diagnostic {
     let message = format!("{verb} pipe unexpectedly equal: {expected:?}");
     Diagnostic::new(
-        "dsl.eval.assert_pipe_unexpected_equal",
+        KEY_DSL_EVAL_ASSERT_PIPE_UNEXPECTED_EQUAL,
         message,
-        Diagnostic::make_fields(&[("verb", verb), ("expected", expected)]),
+        Diagnostic::make_fields(&[(FIELD_VERB, verb), (FIELD_EXPECTED, expected)]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_CONTAINS_STR_MISMATCH: &str = "dsl.eval.assert_contains_str_mismatch";
 
 /// Containment mismatch over a string haystack. Takes the invoking
 /// verb, the needle, and the haystack text; `Debug` rendering of
@@ -2401,11 +2921,18 @@ pub fn eval_assert_pipe_unexpected_equal(verb: &str, expected: &str) -> Diagnost
 pub fn eval_assert_contains_str_mismatch(verb: &str, needle: &str, actual: &str) -> Diagnostic {
     let message = format!("{verb} did not contain '{needle}'; actual: {actual:?}");
     Diagnostic::new(
-        "dsl.eval.assert_contains_str_mismatch",
+        KEY_DSL_EVAL_ASSERT_CONTAINS_STR_MISMATCH,
         message,
-        Diagnostic::make_fields(&[("verb", verb), ("needle", needle), ("actual", actual)]),
+        Diagnostic::make_fields(&[
+            (FIELD_VERB, verb),
+            (FIELD_NEEDLE, needle),
+            (FIELD_ACTUAL, actual),
+        ]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_CONTAINS_VALUE_MISMATCH: &str =
+    "dsl.eval.assert_contains_value_mismatch";
 
 /// Containment mismatch over a non-string value (list or the
 /// whole value). Takes the invoking verb, the needle, and the
@@ -2417,26 +2944,31 @@ pub fn eval_assert_contains_value_mismatch(
 ) -> Diagnostic {
     let message = format!("{verb} did not contain '{needle}'; actual: {actual:?}");
     Diagnostic::new(
-        "dsl.eval.assert_contains_value_mismatch",
+        KEY_DSL_EVAL_ASSERT_CONTAINS_VALUE_MISMATCH,
         message,
         Diagnostic::make_fields(&[
-            ("verb", verb),
-            ("needle", needle),
-            ("actual", &format!("{actual:?}")),
+            (FIELD_VERB, verb),
+            (FIELD_NEEDLE, needle),
+            (FIELD_ACTUAL, &format!("{actual:?}")),
         ]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_CONTAINS_MISSING: &str = "dsl.eval.assert_contains_missing";
 
 /// Containment miss with no emitted detail (map key miss, missing
 /// window). Takes the invoking verb and the needle.
 pub fn eval_assert_contains_missing(verb: &str, needle: &str) -> Diagnostic {
     let message = format!("{verb} did not contain '{needle}'");
     Diagnostic::new(
-        "dsl.eval.assert_contains_missing",
+        KEY_DSL_EVAL_ASSERT_CONTAINS_MISSING,
         message,
-        Diagnostic::make_fields(&[("verb", verb), ("needle", needle)]),
+        Diagnostic::make_fields(&[(FIELD_VERB, verb), (FIELD_NEEDLE, needle)]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_CONTAINS_NEEDS_HAYSTACK: &str =
+    "dsl.eval.assert_contains_needs_haystack";
 
 /// Containment over a non-string/list/map haystack. Takes the
 /// invoking verb and the offending value; `Debug` rendering lives
@@ -2444,11 +2976,14 @@ pub fn eval_assert_contains_missing(verb: &str, needle: &str) -> Diagnostic {
 pub fn eval_assert_contains_needs_haystack(verb: &str, actual: &super::Value) -> Diagnostic {
     let message = format!("{verb} needs a string, list, or map haystack, found {actual:?}");
     Diagnostic::new(
-        "dsl.eval.assert_contains_needs_haystack",
+        KEY_DSL_EVAL_ASSERT_CONTAINS_NEEDS_HAYSTACK,
         message,
-        Diagnostic::make_fields(&[("verb", verb), ("actual", &format!("{actual:?}"))]),
+        Diagnostic::make_fields(&[(FIELD_VERB, verb), (FIELD_ACTUAL, &format!("{actual:?}"))]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_CONTAINS_EMITTED_MISMATCH: &str =
+    "dsl.eval.assert_contains_emitted_mismatch";
 
 /// Containment mismatch with emitted window detail. Takes the
 /// invoking verb, the needle, and the emitted buffer; trimming
@@ -2461,11 +2996,18 @@ pub fn eval_assert_contains_emitted_mismatch(
     let trimmed = emitted.trim_end();
     let message = format!("{verb} did not contain '{needle}'; emitted:\n{trimmed}");
     Diagnostic::new(
-        "dsl.eval.assert_contains_emitted_mismatch",
+        KEY_DSL_EVAL_ASSERT_CONTAINS_EMITTED_MISMATCH,
         message,
-        Diagnostic::make_fields(&[("verb", verb), ("needle", needle), ("emitted", trimmed)]),
+        Diagnostic::make_fields(&[
+            (FIELD_VERB, verb),
+            (FIELD_NEEDLE, needle),
+            (FIELD_EMITTED, trimmed),
+        ]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASSERT_CONTAINS_PIPE_MISMATCH: &str =
+    "dsl.eval.assert_contains_pipe_mismatch";
 
 /// Containment mismatch over a pipe buffer. Takes the invoking verb,
 /// the needle, and the pipe text; `Debug` rendering of the pipe
@@ -2473,33 +3015,39 @@ pub fn eval_assert_contains_emitted_mismatch(
 pub fn eval_assert_contains_pipe_mismatch(verb: &str, needle: &str, hay: &str) -> Diagnostic {
     let message = format!("{verb} did not contain '{needle}'; pipe held {hay:?}");
     Diagnostic::new(
-        "dsl.eval.assert_contains_pipe_mismatch",
+        KEY_DSL_EVAL_ASSERT_CONTAINS_PIPE_MISMATCH,
         message,
-        Diagnostic::make_fields(&[("verb", verb), ("needle", needle), ("hay", hay)]),
+        Diagnostic::make_fields(&[(FIELD_VERB, verb), (FIELD_NEEDLE, needle), (FIELD_HAY, hay)]),
     )
 }
+
+pub const KEY_DSL_EVAL_BREAK_OUTSIDE_LOOP: &str = "dsl.eval.break_outside_loop";
 
 /// Bare `BREAK` outside any loop. Parameterless: the keyword is
 /// fixed, so no fields vary. No source rides along.
 pub fn eval_break_outside_loop() -> Diagnostic {
     let message = format!("{KEYWORD_BREAK} outside loop");
     Diagnostic::new(
-        "dsl.eval.break_outside_loop",
+        KEY_DSL_EVAL_BREAK_OUTSIDE_LOOP,
         message,
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_CONTINUE_OUTSIDE_LOOP: &str = "dsl.eval.continue_outside_loop";
 
 /// Bare `CONTINUE` outside any loop. Parameterless: the keyword is
 /// fixed, so no fields vary. No source rides along.
 pub fn eval_continue_outside_loop() -> Diagnostic {
     let message = format!("{KEYWORD_CONTINUE} outside loop");
     Diagnostic::new(
-        "dsl.eval.continue_outside_loop",
+        KEY_DSL_EVAL_CONTINUE_OUTSIDE_LOOP,
         message,
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_CAPTURE_FLOW_OUTSIDE_LOOP: &str = "dsl.eval.capture_flow_outside_loop";
 
 /// Flow word escaping a capture boundary. Takes the 1-based step
 /// number and the word (`BREAK`/`CONTINUE`); quoting lives here.
@@ -2507,22 +3055,27 @@ pub fn eval_continue_outside_loop() -> Diagnostic {
 pub fn eval_capture_flow_outside_loop(step: usize, word: &str) -> Diagnostic {
     let message = format!("step {step}: {word} outside loop (cannot be captured)");
     Diagnostic::new(
-        "dsl.eval.capture_flow_outside_loop",
+        KEY_DSL_EVAL_CAPTURE_FLOW_OUTSIDE_LOOP,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string()), ("flow", word)]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_FLOW, word)]),
     )
 }
+
+pub const KEY_DSL_EVAL_CAPTURE_RETURN_OUTSIDE_FUNCTION: &str =
+    "dsl.eval.capture_return_outside_function";
 
 /// `RETURN` escaping a capture boundary. Takes the 1-based step
 /// number. No source rides along.
 pub fn eval_capture_return_outside_function(step: usize) -> Diagnostic {
     let message = format!("step {step}: {KEYWORD_RETURN} outside function (cannot be captured)");
     Diagnostic::new(
-        "dsl.eval.capture_return_outside_function",
+        KEY_DSL_EVAL_CAPTURE_RETURN_OUTSIDE_FUNCTION,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string())]),
     )
 }
+
+pub const KEY_DSL_EVAL_BLOCK_FLOW_CROSSES_BLOCK: &str = "dsl.eval.block_flow_crosses_block";
 
 /// Flow word escaping an inline block value. Takes the 1-based step
 /// number and the word; one key covers `BREAK` and `CONTINUE`,
@@ -2530,11 +3083,13 @@ pub fn eval_capture_return_outside_function(step: usize) -> Diagnostic {
 pub fn eval_block_flow_crosses_block(step: usize, word: &str) -> Diagnostic {
     let message = format!("step {step}: {word} cannot cross block boundary");
     Diagnostic::new(
-        "dsl.eval.block_flow_crosses_block",
+        KEY_DSL_EVAL_BLOCK_FLOW_CROSSES_BLOCK,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string()), ("flow", word)]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_FLOW, word)]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASYNC_FLOW_CROSSES_ASYNC: &str = "dsl.eval.async_flow_crosses_async";
 
 /// Flow word escaping an `ASYNC` body. Takes the 1-based step number
 /// and the word; one key covers `BREAK`, `CONTINUE`, and `RETURN`,
@@ -2542,11 +3097,13 @@ pub fn eval_block_flow_crosses_block(step: usize, word: &str) -> Diagnostic {
 pub fn eval_async_flow_crosses_async(step: usize, word: &str) -> Diagnostic {
     let message = format!("step {step}: {word} cannot cross {KEYWORD_ASYNC} boundary");
     Diagnostic::new(
-        "dsl.eval.async_flow_crosses_async",
+        KEY_DSL_EVAL_ASYNC_FLOW_CROSSES_ASYNC,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string()), ("flow", word)]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_FLOW, word)]),
     )
 }
+
+pub const KEY_DSL_EVAL_CAPTURE_WITH_IO_STDOUT: &str = "dsl.eval.capture_with_io_stdout";
 
 /// Capture over `IMPORT`/`CALL` with a `WITH_IO` stdout pipe sink.
 /// Takes the invoking keyword (`LET`/`CONST`); the remediation names
@@ -2557,11 +3114,13 @@ pub fn eval_capture_with_io_stdout(kw: &str) -> Diagnostic {
         "{kw} capture cannot use {KEYWORD_WITH_IO} [stdout=$var]; the capture binds the {KEYWORD_RETURN} value"
     );
     Diagnostic::new(
-        "dsl.eval.capture_with_io_stdout",
+        KEY_DSL_EVAL_CAPTURE_WITH_IO_STDOUT,
         message,
-        Diagnostic::make_fields(&[("keyword", kw)]),
+        Diagnostic::make_fields(&[(FIELD_KEYWORD, kw)]),
     )
 }
+
+pub const KEY_DSL_EVAL_CAPTURE_NOT_UTF8: &str = "dsl.eval.capture_not_utf8";
 
 /// Capture sink that is not valid UTF-8. Takes the invoking keyword,
 /// the variable spelling, and the underlying failure by value: the
@@ -2572,12 +3131,18 @@ pub fn eval_capture_not_utf8(kw: &str, var: &str, reason: Diagnostic) -> Diagnos
     let reason_text = reason.to_string();
     let message = format!("{kw} ${var} capture is not valid UTF-8");
     Diagnostic::new(
-        "dsl.eval.capture_not_utf8",
+        KEY_DSL_EVAL_CAPTURE_NOT_UTF8,
         message,
-        Diagnostic::make_fields(&[("keyword", kw), ("var", var), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[
+            (FIELD_KEYWORD, kw),
+            (FIELD_VAR, var),
+            (FIELD_REASON, &reason_text),
+        ]),
     )
     .with_source(std::sync::Arc::new(reason))
 }
+
+pub const KEY_DSL_EVAL_WITH_IO_TTY_LIVE_PIPE: &str = "dsl.eval.with_io_tty_live_pipe";
 
 /// `WITH_IO` terminal stdio arriving on a live OS pipe. Takes the
 /// stream name (`stdin`/`stdout`); one key covers both, mirroring
@@ -2587,11 +3152,13 @@ pub fn eval_with_io_tty_live_pipe(stream: &str) -> Diagnostic {
         "{KEYWORD_WITH_IO} [tty] {stream} cannot arrive on a live OS pipe; bind a script pipe with {stream}=$var"
     );
     Diagnostic::new(
-        "dsl.eval.with_io_tty_live_pipe",
+        KEY_DSL_EVAL_WITH_IO_TTY_LIVE_PIPE,
         message,
-        Diagnostic::make_fields(&[("stream", stream)]),
+        Diagnostic::make_fields(&[(FIELD_STREAM, stream)]),
     )
 }
+
+pub const KEY_DSL_EVAL_WRITE_LIVE_PIPE: &str = "dsl.eval.write_live_pipe";
 
 /// DSL output arriving on a live OS pipe. Takes the stream name
 /// (`stdout`/`stderr`); one key covers `write_stdout` and
@@ -2601,22 +3168,26 @@ pub fn eval_with_io_tty_live_pipe(stream: &str) -> Diagnostic {
 /// carries no underlying error.
 pub fn eval_write_live_pipe(stream: &str) -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.write_live_pipe",
+        KEY_DSL_EVAL_WRITE_LIVE_PIPE,
         "cannot write DSL output to a live OS pipe".to_string(),
-        Diagnostic::make_fields(&[("stream", stream)]),
+        Diagnostic::make_fields(&[(FIELD_STREAM, stream)]),
     )
 }
+
+pub const KEY_DSL_EVAL_ASYNC_ENTRY_UNAVAILABLE: &str = "dsl.eval.async_entry_unavailable";
 
 /// `ASYNC` worker missing its spawned entry. Parameterless: the
 /// original site discards the channel error, so the message stands
 /// alone with no source.
 pub fn eval_async_entry_unavailable() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.async_entry_unavailable",
+        KEY_DSL_EVAL_ASYNC_ENTRY_UNAVAILABLE,
         format!("{KEYWORD_ASYNC} task entry unavailable"),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_TASK_VAR_UNDEFINED: &str = "dsl.eval.task_var_undefined";
 
 /// Task-handle variable that is not defined. Takes the bare variable
 /// name; quoting lives here. One key covers the single-handle
@@ -2625,11 +3196,13 @@ pub fn eval_async_entry_unavailable() -> Diagnostic {
 pub fn eval_task_var_undefined(var: &str) -> Diagnostic {
     let message = format!("variable '${var}' is not defined");
     Diagnostic::new(
-        "dsl.eval.task_var_undefined",
+        KEY_DSL_EVAL_TASK_VAR_UNDEFINED,
         message,
-        Diagnostic::make_fields(&[("var", var)]),
+        Diagnostic::make_fields(&[(FIELD_VAR, var)]),
     )
 }
+
+pub const KEY_DSL_EVAL_TASK_NOT_HANDLE: &str = "dsl.eval.task_not_handle";
 
 /// Variable holding a non-handle in task position. Takes the bare
 /// variable name; quoting lives here. One key covers the `AWAIT` and
@@ -2637,11 +3210,13 @@ pub fn eval_task_var_undefined(var: &str) -> Diagnostic {
 pub fn eval_task_not_handle(var: &str) -> Diagnostic {
     let message = format!("variable '${var}' is not a task handle");
     Diagnostic::new(
-        "dsl.eval.task_not_handle",
+        KEY_DSL_EVAL_TASK_NOT_HANDLE,
         message,
-        Diagnostic::make_fields(&[("var", var)]),
+        Diagnostic::make_fields(&[(FIELD_VAR, var)]),
     )
 }
+
+pub const KEY_DSL_EVAL_TASK_NOT_FOUND: &str = "dsl.eval.task_not_found";
 
 /// Task id with no live registry entry. Takes the already-sigil'd
 /// label (`$var` or `$var[idx]`); quoting lives here. One key covers
@@ -2650,11 +3225,13 @@ pub fn eval_task_not_handle(var: &str) -> Diagnostic {
 pub fn eval_task_not_found(label: &str) -> Diagnostic {
     let message = format!("task handle for '{label}' was not found or has already been awaited");
     Diagnostic::new(
-        "dsl.eval.task_not_found",
+        KEY_DSL_EVAL_TASK_NOT_FOUND,
         message,
-        Diagnostic::make_fields(&[("label", label)]),
+        Diagnostic::make_fields(&[(FIELD_LABEL, label)]),
     )
 }
+
+pub const KEY_DSL_EVAL_AWAIT_CANCELLED: &str = "dsl.eval.await_cancelled";
 
 /// `AWAIT` observing external cancellation. Takes the bare variable
 /// (or `var[idx]` member) name; the `$` lives here. One key covers
@@ -2663,11 +3240,13 @@ pub fn eval_task_not_found(label: &str) -> Diagnostic {
 pub fn eval_await_cancelled(var: &str) -> Diagnostic {
     let message = format!("{KEYWORD_AWAIT} task '${var}' was cancelled");
     Diagnostic::new(
-        "dsl.eval.await_cancelled",
+        KEY_DSL_EVAL_AWAIT_CANCELLED,
         message,
-        Diagnostic::make_fields(&[("var", var)]),
+        Diagnostic::make_fields(&[(FIELD_VAR, var)]),
     )
 }
+
+pub const KEY_DSL_EVAL_AWAIT_MEMBER_NOT_HANDLE: &str = "dsl.eval.await_member_not_handle";
 
 /// List-`AWAIT` member holding a non-handle. Takes the already-sigil'd
 /// member label and the member's type name; quoting lives here. No
@@ -2675,22 +3254,26 @@ pub fn eval_await_cancelled(var: &str) -> Diagnostic {
 pub fn eval_await_member_not_handle(label: &str, got: &str) -> Diagnostic {
     let message = format!("{KEYWORD_AWAIT} '{label}' is not a task handle, got {got}");
     Diagnostic::new(
-        "dsl.eval.await_member_not_handle",
+        KEY_DSL_EVAL_AWAIT_MEMBER_NOT_HANDLE,
         message,
-        Diagnostic::make_fields(&[("label", label), ("got", got)]),
+        Diagnostic::make_fields(&[(FIELD_LABEL, label), (FIELD_GOT, got)]),
     )
 }
+
+pub const KEY_DSL_EVAL_AWAIT_TIMEOUT: &str = "dsl.eval.await_timeout";
 
 /// `AWAIT` preempted by its `TIMEOUT` deadline. Takes the bare
 /// variable name. No source rides along: the deadline owns the kill.
 pub fn eval_await_timeout(var: &str) -> Diagnostic {
     let message = format!("{KEYWORD_AWAIT} task '${var}' interrupted by {KEYWORD_TIMEOUT}");
     Diagnostic::new(
-        "dsl.eval.await_timeout",
+        KEY_DSL_EVAL_AWAIT_TIMEOUT,
         message,
-        Diagnostic::make_fields(&[("var", var)]),
+        Diagnostic::make_fields(&[(FIELD_VAR, var)]),
     )
 }
+
+pub const KEY_DSL_EVAL_AWAIT_EXIT_STATUS: &str = "dsl.eval.await_exit_status";
 
 /// Awaited task exiting nonzero. Takes the bare variable name and the
 /// platform exit status; the status renders through the shared exit
@@ -2705,11 +3288,13 @@ pub fn eval_await_exit_status(var: &str, status: &std::process::ExitStatus) -> D
         None => (FIELD_STATUS, &status_text),
     };
     Diagnostic::new(
-        "dsl.eval.await_exit_status",
+        KEY_DSL_EVAL_AWAIT_EXIT_STATUS,
         message,
         Diagnostic::make_fields(&[(FIELD_VAR, var), status_field]),
     )
 }
+
+pub const KEY_DSL_EVAL_AWAIT_FELL_OFF: &str = "dsl.eval.await_fell_off";
 
 /// `AWAIT` capture whose task can return but produced no value. Takes
 /// the invoking keyword (`LET`/`CONST`) and both variable spellings;
@@ -2719,11 +3304,17 @@ pub fn eval_await_fell_off(kw: &str, out_var: &str, task_var: &str) -> Diagnosti
         "{kw} ${out_var} = {KEYWORD_AWAIT} ${task_var} fell off the end without {KEYWORD_RETURN}: the task body can return a value on some path but this run produced none"
     );
     Diagnostic::new(
-        "dsl.eval.await_fell_off",
+        KEY_DSL_EVAL_AWAIT_FELL_OFF,
         message,
-        Diagnostic::make_fields(&[("keyword", kw), ("out", out_var), ("task", task_var)]),
+        Diagnostic::make_fields(&[
+            (FIELD_KEYWORD, kw),
+            (FIELD_OUT, out_var),
+            (FIELD_TASK, task_var),
+        ]),
     )
 }
+
+pub const KEY_DSL_EVAL_CANCEL_GONE: &str = "dsl.eval.cancel_gone";
 
 /// `CANCEL` on a reaped or unknown task. Takes the bare variable
 /// name. One key covers the missing-entry and already-completed arms:
@@ -2732,22 +3323,26 @@ pub fn eval_cancel_gone(var: &str) -> Diagnostic {
     let message =
         format!("{KEYWORD_CANCEL}: task '${var}' has already been awaited or does not exist");
     Diagnostic::new(
-        "dsl.eval.cancel_gone",
+        KEY_DSL_EVAL_CANCEL_GONE,
         message,
-        Diagnostic::make_fields(&[("var", var)]),
+        Diagnostic::make_fields(&[(FIELD_VAR, var)]),
     )
 }
+
+pub const KEY_DSL_EVAL_CANCEL_ALREADY: &str = "dsl.eval.cancel_already";
 
 /// `CANCEL` on an already-cancelled task. Takes the bare variable
 /// name. No source rides along.
 pub fn eval_cancel_already(var: &str) -> Diagnostic {
     let message = format!("{KEYWORD_CANCEL}: task '${var}' was already cancelled");
     Diagnostic::new(
-        "dsl.eval.cancel_already",
+        KEY_DSL_EVAL_CANCEL_ALREADY,
         message,
-        Diagnostic::make_fields(&[("var", var)]),
+        Diagnostic::make_fields(&[(FIELD_VAR, var)]),
     )
 }
+
+pub const KEY_DSL_EVAL_TIMEOUT_DEADLINE: &str = "dsl.eval.timeout_deadline";
 
 /// `TIMEOUT` deadline firing. Takes the rendered budget; the typed
 /// diagnostic is the chain head in both arms (a bare diagnostic on
@@ -2758,11 +3353,13 @@ pub fn eval_cancel_already(var: &str) -> Diagnostic {
 pub fn eval_timeout_deadline(budget: &str) -> Diagnostic {
     let message = format!("{KEYWORD_TIMEOUT} after {budget} — deadline exceeded");
     Diagnostic::new(
-        "dsl.eval.timeout_deadline",
+        KEY_DSL_EVAL_TIMEOUT_DEADLINE,
         message,
-        Diagnostic::make_fields(&[("budget", budget)]),
+        Diagnostic::make_fields(&[(FIELD_BUDGET, budget)]),
     )
 }
+
+pub const KEY_DSL_EVAL_INSIDE_ISOLATED: &str = "dsl.eval.inside_isolated";
 
 /// Step error attributed inside an `ISOLATED` block. Parameterless:
 /// the boundary name is the whole message and the typed diagnostic
@@ -2770,11 +3367,13 @@ pub fn eval_timeout_deadline(budget: &str) -> Diagnostic {
 /// stringified message), so the key survives chain traversal.
 pub fn eval_inside_isolated() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.inside_isolated",
+        KEY_DSL_EVAL_INSIDE_ISOLATED,
         format!("inside {KEYWORD_ISOLATED} block"),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_ISOLATED_OUTSIDE_ALLOWLIST: &str = "dsl.eval.isolated_outside_allowlist";
 
 /// `INHERIT_ENV` allowlist outside any `ISOLATED` block.
 /// Parameterless: the runtime twin of `check_isolated_allowlist`
@@ -2782,11 +3381,13 @@ pub fn eval_inside_isolated() -> Diagnostic {
 /// construction, so no source rides along.
 pub fn eval_isolated_outside_allowlist() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.isolated_outside_allowlist",
+        KEY_DSL_EVAL_ISOLATED_OUTSIDE_ALLOWLIST,
         format!("isolated allowlist outside {KEYWORD_ISOLATED}"),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_PLACEHOLDER_MISS_TEXT: &str = "dsl.eval.placeholder_miss_text";
 
 /// Lazy placeholder miss with pre-rendered text. Takes the fully
 /// formed message verbatim: quoting and remediation already live in
@@ -2794,11 +3395,13 @@ pub fn eval_isolated_outside_allowlist() -> Diagnostic {
 /// attaches no source.
 pub fn eval_placeholder_miss_text(text: &str) -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.placeholder_miss_text",
+        KEY_DSL_EVAL_PLACEHOLDER_MISS_TEXT,
         text.to_string(),
-        Diagnostic::make_fields(&[("reason", text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, text)]),
     )
 }
+
+pub const KEY_DSL_EVAL_REMOTE_COPY_OUTSIDE_GUEST: &str = "dsl.eval.remote_copy_outside_guest";
 
 /// Flagged `COPY --from-host` / `--to-host` outside a remote guest
 /// session. Parameterless: unreachable by construction (the parser
@@ -2806,7 +3409,7 @@ pub fn eval_placeholder_miss_text(text: &str) -> Diagnostic {
 /// source rides along.
 pub fn eval_remote_copy_outside_guest() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.remote_copy_outside_guest",
+        KEY_DSL_EVAL_REMOTE_COPY_OUTSIDE_GUEST,
         format!(
             "{KEYWORD_COPY} --from-host and --to-host execute only inside a remote guest session"
         ),
@@ -2814,17 +3417,21 @@ pub fn eval_remote_copy_outside_guest() -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_EVAL_REMOTE_REWIND_FAILED: &str = "dsl.eval.remote_rewind_failed";
+
 /// Transfer-stage rewind failure. Takes the underlying I/O failure;
 /// the text is inlined, so no source rides along.
 pub fn eval_remote_rewind_failed(reason: &std::io::Error) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("transfer stage rewind failed: {reason_text}");
     Diagnostic::new(
-        "dsl.eval.remote_rewind_failed",
+        KEY_DSL_EVAL_REMOTE_REWIND_FAILED,
         message,
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_EVAL_REMOTE_PUSH_FILE_READ_FAILED: &str = "dsl.eval.remote_push_file_read_failed";
 
 /// `REMOTE` push-file staging read failure. Takes the underlying I/O
 /// failure; the text is inlined, so no source rides along. Sibling of
@@ -2834,11 +3441,14 @@ pub fn eval_remote_push_file_read_failed(reason: &std::io::Error) -> Diagnostic 
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_REMOTE} push file read failed: {reason_text}");
     Diagnostic::new(
-        "dsl.eval.remote_push_file_read_failed",
+        KEY_DSL_EVAL_REMOTE_PUSH_FILE_READ_FAILED,
         message,
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_EVAL_REMOTE_PUSH_FILE_WRITE_FAILED: &str =
+    "dsl.eval.remote_push_file_write_failed";
 
 /// `REMOTE` push-file staging write failure. Takes the underlying I/O
 /// failure; the text is inlined, so no source rides along. Sibling of
@@ -2848,11 +3458,13 @@ pub fn eval_remote_push_file_write_failed(reason: &std::io::Error) -> Diagnostic
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_REMOTE} push file write failed: {reason_text}");
     Diagnostic::new(
-        "dsl.eval.remote_push_file_write_failed",
+        KEY_DSL_EVAL_REMOTE_PUSH_FILE_WRITE_FAILED,
         message,
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_EVAL_REMOTE_UNKNOWN_VAR: &str = "dsl.eval.remote_unknown_var";
 
 /// `REMOTE` header naming an unknown variable. Takes the target and
 /// the name; quoting lives here. The runtime twin of
@@ -2862,11 +3474,13 @@ pub fn eval_remote_push_file_write_failed(reason: &std::io::Error) -> Diagnostic
 pub fn eval_remote_unknown_var(target: &str, name: &str) -> Diagnostic {
     let message = format!("{KEYWORD_REMOTE} '{target}' uses unknown variable ${name}");
     Diagnostic::new(
-        "dsl.eval.remote_unknown_var",
+        KEY_DSL_EVAL_REMOTE_UNKNOWN_VAR,
         message,
-        Diagnostic::make_fields(&[("target", target), ("var", name)]),
+        Diagnostic::make_fields(&[(FIELD_TARGET, target), (FIELD_VAR, name)]),
     )
 }
+
+pub const KEY_DSL_EVAL_REMOTE_UNRENDERABLE_VAR: &str = "dsl.eval.remote_unrenderable_var";
 
 /// `REMOTE` header variable with no literal rendering. Takes the name,
 /// the value's type name, and the target; quoting lives here. The
@@ -2878,11 +3492,17 @@ pub fn eval_remote_unrenderable_var(name: &str, actual: &str, target: &str) -> D
         "cannot pass ${name}: {actual} into {KEYWORD_REMOTE} '{target}' (pass bytes via {KEYWORD_WITH_IO}, files via the workspace)"
     );
     Diagnostic::new(
-        "dsl.eval.remote_unrenderable_var",
+        KEY_DSL_EVAL_REMOTE_UNRENDERABLE_VAR,
         message,
-        Diagnostic::make_fields(&[("var", name), ("actual", actual), ("target", target)]),
+        Diagnostic::make_fields(&[
+            (FIELD_VAR, name),
+            (FIELD_ACTUAL, actual),
+            (FIELD_TARGET, target),
+        ]),
     )
 }
+
+pub const KEY_DSL_EVAL_REMOTE_UNKNOWN_ENV: &str = "dsl.eval.remote_unknown_env";
 
 /// `REMOTE` header naming an unknown env entry. Takes the target and
 /// the name; quoting lives here. The runtime twin of
@@ -2891,11 +3511,13 @@ pub fn eval_remote_unrenderable_var(name: &str, actual: &str, target: &str) -> D
 pub fn eval_remote_unknown_env(target: &str, name: &str) -> Diagnostic {
     let message = format!("{KEYWORD_REMOTE} '{target}' uses unknown env {name}");
     Diagnostic::new(
-        "dsl.eval.remote_unknown_env",
+        KEY_DSL_EVAL_REMOTE_UNKNOWN_ENV,
         message,
-        Diagnostic::make_fields(&[("target", target), ("env", name)]),
+        Diagnostic::make_fields(&[(FIELD_TARGET, target), (FIELD_ENV, name)]),
     )
 }
+
+pub const KEY_DSL_EVAL_REMOTE_FETCH_MISSING: &str = "dsl.eval.remote_fetch_missing";
 
 /// `REMOTE` fetch declaration with no host source. Takes the declared
 /// host path and the optional underlying failure: `None` on the
@@ -2909,11 +3531,13 @@ pub fn eval_remote_fetch_missing(rel: &str, reason: Option<&Diagnostic>) -> Diag
         None => format!("{KEYWORD_REMOTE} fetch source missing: {rel}"),
     };
     let fields = match &reason_text {
-        Some(text) => Diagnostic::make_fields(&[("rel", rel), ("reason", text.as_str())]),
-        None => Diagnostic::make_fields(&[("rel", rel)]),
+        Some(text) => Diagnostic::make_fields(&[(FIELD_REL, rel), (FIELD_REASON, text.as_str())]),
+        None => Diagnostic::make_fields(&[(FIELD_REL, rel)]),
     };
-    Diagnostic::new("dsl.eval.remote_fetch_missing", message, fields)
+    Diagnostic::new(KEY_DSL_EVAL_REMOTE_FETCH_MISSING, message, fields)
 }
+
+pub const KEY_DSL_EVAL_REMOTE_FETCH_ENTRY_CAP: &str = "dsl.eval.remote_fetch_entry_cap";
 
 /// `REMOTE` fetch breaching the transfer entry cap. Takes the declared
 /// host path and the cap; one key covers every walk site. No source
@@ -2922,22 +3546,26 @@ pub fn eval_remote_fetch_entry_cap(rel: &str, cap: usize) -> Diagnostic {
     let message =
         format!("{KEYWORD_REMOTE} fetch hit the {cap} entry cap: {rel} names too many paths");
     Diagnostic::new(
-        "dsl.eval.remote_fetch_entry_cap",
+        KEY_DSL_EVAL_REMOTE_FETCH_ENTRY_CAP,
         message,
-        Diagnostic::make_fields(&[("rel", rel), ("cap", &cap.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_REL, rel), (FIELD_CAP, &cap.to_string())]),
     )
 }
+
+pub const KEY_DSL_EVAL_REMOTE_FETCH_NO_FILE_NAME: &str = "dsl.eval.remote_fetch_no_file_name";
 
 /// `REMOTE` fetch source with no file name. Takes the declared host
 /// path. No source rides along: the `None` filename carries nothing.
 pub fn eval_remote_fetch_no_file_name(rel: &str) -> Diagnostic {
     let message = format!("{KEYWORD_REMOTE} fetch source has no file name: {rel}");
     Diagnostic::new(
-        "dsl.eval.remote_fetch_no_file_name",
+        KEY_DSL_EVAL_REMOTE_FETCH_NO_FILE_NAME,
         message,
-        Diagnostic::make_fields(&[("rel", rel)]),
+        Diagnostic::make_fields(&[(FIELD_REL, rel)]),
     )
 }
+
+pub const KEY_DSL_EVAL_REMOTE_NO_SESSION: &str = "dsl.eval.remote_no_session";
 
 /// `REMOTE` target with no registered session. Takes the target; the
 /// remediation names the CLI flag spelling. No source rides along.
@@ -2946,11 +3574,13 @@ pub fn eval_remote_no_session(target: &str) -> Diagnostic {
         "{KEYWORD_REMOTE} '{target}' has no registered session (bind it with --remote {target}=\"<command>\")"
     );
     Diagnostic::new(
-        "dsl.eval.remote_no_session",
+        KEY_DSL_EVAL_REMOTE_NO_SESSION,
         message,
-        Diagnostic::make_fields(&[("target", target)]),
+        Diagnostic::make_fields(&[(FIELD_TARGET, target)]),
     )
 }
+
+pub const KEY_DSL_EVAL_REMOTE_EXIT_STATUS: &str = "dsl.eval.remote_exit_status";
 
 /// Guest `EXIT` relayed as a host failure. Takes the target and the
 /// relayed code; the typed diagnostic rides the anyhow context chain
@@ -2959,11 +3589,13 @@ pub fn eval_remote_no_session(target: &str) -> Diagnostic {
 pub fn eval_remote_exit_status(target: &str, code: i64) -> Diagnostic {
     let message = format!("{KEYWORD_REMOTE} '{target}' exited with code {code}");
     Diagnostic::new(
-        "dsl.eval.remote_exit_status",
+        KEY_DSL_EVAL_REMOTE_EXIT_STATUS,
         message,
         Diagnostic::make_fields(&[(FIELD_TARGET, target), (FIELD_CODE, &code.to_string())]),
     )
 }
+
+pub const KEY_DSL_EVAL_REMOTE_TRANSPORT_FAILED: &str = "dsl.eval.remote_transport_failed";
 
 /// `REMOTE` transport failure. Takes the target; the typed diagnostic
 /// rides the anyhow context chain over the runner error (never
@@ -2971,11 +3603,14 @@ pub fn eval_remote_exit_status(target: &str, code: i64) -> Diagnostic {
 pub fn eval_remote_transport_failed(target: &str) -> Diagnostic {
     let message = format!("{KEYWORD_REMOTE} '{target}' transport failed");
     Diagnostic::new(
-        "dsl.eval.remote_transport_failed",
+        KEY_DSL_EVAL_REMOTE_TRANSPORT_FAILED,
         message,
-        Diagnostic::make_fields(&[("target", target)]),
+        Diagnostic::make_fields(&[(FIELD_TARGET, target)]),
     )
 }
+
+pub const KEY_DSL_EVAL_REMOTE_PUSH_DESTINATION_ESCAPES: &str =
+    "dsl.eval.remote_push_destination_escapes";
 
 /// Push-symlink destination escaping the workspace. Takes the link
 /// path and the join failure; the text is inlined, so no source rides
@@ -2986,11 +3621,13 @@ pub fn eval_remote_push_destination_escapes(rel: &str, reason: &Diagnostic) -> D
         "{KEYWORD_REMOTE} push symlink destination {rel:?} escapes the workspace: {reason_text}"
     );
     Diagnostic::new(
-        "dsl.eval.remote_push_destination_escapes",
+        KEY_DSL_EVAL_REMOTE_PUSH_DESTINATION_ESCAPES,
         message,
-        Diagnostic::make_fields(&[("rel", rel), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REL, rel), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_EVAL_REMOTE_PUSH_TARGET_OUTSIDE: &str = "dsl.eval.remote_push_target_outside";
 
 /// Push-symlink target resolving outside the workspace. Takes the link
 /// path and the join failure; one key covers the absolute, nested,
@@ -3001,11 +3638,13 @@ pub fn eval_remote_push_target_outside(rel: &str, reason: &Diagnostic) -> Diagno
         "{KEYWORD_REMOTE} push symlink {rel:?} points outside the workspace: {reason_text}"
     );
     Diagnostic::new(
-        "dsl.eval.remote_push_target_outside",
+        KEY_DSL_EVAL_REMOTE_PUSH_TARGET_OUTSIDE,
         message,
-        Diagnostic::make_fields(&[("rel", rel), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REL, rel), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_EVAL_REMOTE_PUSH_SYMLINK_OVER_DIR: &str = "dsl.eval.remote_push_symlink_over_dir";
 
 /// Push-syncback refusing to replace a directory with a symlink.
 /// Takes the link path; `Debug` rendering lives here. No source rides
@@ -3014,11 +3653,13 @@ pub fn eval_remote_push_symlink_over_dir(rel: &str) -> Diagnostic {
     let message =
         format!("{KEYWORD_REMOTE} sync-back cannot replace directory {rel:?} with a symlink");
     Diagnostic::new(
-        "dsl.eval.remote_push_symlink_over_dir",
+        KEY_DSL_EVAL_REMOTE_PUSH_SYMLINK_OVER_DIR,
         message,
-        Diagnostic::make_fields(&[("rel", rel)]),
+        Diagnostic::make_fields(&[(FIELD_REL, rel)]),
     )
 }
+
+pub const KEY_DSL_EVAL_RUN_CANCELLED: &str = "dsl.eval.run_cancelled";
 
 /// `RUN` interrupted by cancellation. Takes the rendered command
 /// (shell text or pty `what`); one key covers both, the template
@@ -3026,22 +3667,26 @@ pub fn eval_remote_push_symlink_over_dir(rel: &str) -> Diagnostic {
 pub fn eval_run_cancelled(command: &str) -> Diagnostic {
     let message = format!("{KEYWORD_RUN} {command} interrupted by cancellation");
     Diagnostic::new(
-        "dsl.eval.run_cancelled",
+        KEY_DSL_EVAL_RUN_CANCELLED,
         message,
         Diagnostic::make_fields(&[(FIELD_COMMAND, command)]),
     )
 }
+
+pub const KEY_DSL_EVAL_RUN_ARGV_CANCELLED: &str = "dsl.eval.run_argv_cancelled";
 
 /// `RUN` argv form interrupted by cancellation. Takes the argv
 /// slice; `Debug` rendering lives here. No source rides along.
 pub fn eval_run_argv_cancelled(argv: &[String]) -> Diagnostic {
     let message = format!("{KEYWORD_RUN} {argv:?} interrupted by cancellation");
     Diagnostic::new(
-        "dsl.eval.run_argv_cancelled",
+        KEY_DSL_EVAL_RUN_ARGV_CANCELLED,
         message,
         Diagnostic::make_fields(&[(FIELD_ARGV, &format!("{argv:?}"))]),
     )
 }
+
+pub const KEY_DSL_EVAL_RUN_UNEXPECTED_CAPTURE: &str = "dsl.eval.run_unexpected_capture";
 
 /// `RUN` unexpectedly captured output (background contract
 /// breach). Takes the rendered shell command. No source rides
@@ -3049,22 +3694,26 @@ pub fn eval_run_argv_cancelled(argv: &[String]) -> Diagnostic {
 pub fn eval_run_unexpected_capture(command: &str) -> Diagnostic {
     let message = format!("{KEYWORD_RUN} {command} unexpectedly captured output");
     Diagnostic::new(
-        "dsl.eval.run_unexpected_capture",
+        KEY_DSL_EVAL_RUN_UNEXPECTED_CAPTURE,
         message,
         Diagnostic::make_fields(&[(FIELD_COMMAND, command)]),
     )
 }
+
+pub const KEY_DSL_EVAL_RUN_ARGV_UNEXPECTED_CAPTURE: &str = "dsl.eval.run_argv_unexpected_capture";
 
 /// `RUN` argv form unexpectedly captured output. Takes the argv
 /// slice; `Debug` rendering lives here. No source rides along.
 pub fn eval_run_argv_unexpected_capture(argv: &[String]) -> Diagnostic {
     let message = format!("{KEYWORD_RUN} {argv:?} unexpectedly captured output");
     Diagnostic::new(
-        "dsl.eval.run_argv_unexpected_capture",
+        KEY_DSL_EVAL_RUN_ARGV_UNEXPECTED_CAPTURE,
         message,
         Diagnostic::make_fields(&[(FIELD_ARGV, &format!("{argv:?}"))]),
     )
 }
+
+pub const KEY_DSL_EVAL_RUN_EXIT_STATUS: &str = "dsl.eval.run_exit_status";
 
 /// `RUN` shell form exited non-zero. Takes the rendered command and
 /// the platform exit status; status rendering lives in the shared
@@ -3080,11 +3729,13 @@ pub fn eval_run_exit_status(command: &str, status: &std::process::ExitStatus) ->
         None => (FIELD_STATUS, &status_text),
     };
     Diagnostic::new(
-        "dsl.eval.run_exit_status",
+        KEY_DSL_EVAL_RUN_EXIT_STATUS,
         message,
         Diagnostic::make_fields(&[(FIELD_COMMAND, command), status_field]),
     )
 }
+
+pub const KEY_DSL_EVAL_RUN_ARGV_EXIT_STATUS: &str = "dsl.eval.run_argv_exit_status";
 
 /// `RUN` argv form exited non-zero. Takes the argv slice and the
 /// platform exit status; status rendering lives in the shared exit
@@ -3100,44 +3751,52 @@ pub fn eval_run_argv_exit_status(argv: &[String], status: &std::process::ExitSta
         None => (FIELD_STATUS, &status_text),
     };
     Diagnostic::new(
-        "dsl.eval.run_argv_exit_status",
+        KEY_DSL_EVAL_RUN_ARGV_EXIT_STATUS,
         message,
         Diagnostic::make_fields(&[(FIELD_ARGV, &format!("{argv:?}")), status_field]),
     )
 }
+
+pub const KEY_DSL_EVAL_RUN_NEEDS_PROGRAM: &str = "dsl.eval.run_needs_program";
 
 /// `RUN` pty form asked to spawn with no program. Takes the rendered
 /// `what` (shell argv debug or shell text). No source rides along.
 pub fn eval_run_needs_program(command: &str) -> Diagnostic {
     let message = format!("{KEYWORD_RUN} {command} needs at least a program");
     Diagnostic::new(
-        "dsl.eval.run_needs_program",
+        KEY_DSL_EVAL_RUN_NEEDS_PROGRAM,
         message,
         Diagnostic::make_fields(&[(FIELD_COMMAND, command)]),
     )
 }
+
+pub const KEY_DSL_EVAL_RUN_PTY_EXIT_STATUS: &str = "dsl.eval.run_pty_exit_status";
 
 /// `RUN` pty form exited non-zero. Takes the rendered `what` and
 /// the numeric code. No source rides along.
 pub fn eval_run_pty_exit_status(command: &str, code: i64) -> Diagnostic {
     let message = format!("{KEYWORD_RUN} {command} exited with status {code}");
     Diagnostic::new(
-        "dsl.eval.run_pty_exit_status",
+        KEY_DSL_EVAL_RUN_PTY_EXIT_STATUS,
         message,
         Diagnostic::make_fields(&[(FIELD_COMMAND, command), (FIELD_CODE, &code.to_string())]),
     )
 }
+
+pub const KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG: &str = "dsl.eval.run_exec_requires_arg";
 
 /// `RUN` exec form with no arguments. Parameterless: the keyword
 /// and the requirement are fixed. No source rides along.
 pub fn eval_run_exec_requires_arg() -> Diagnostic {
     let message = format!("{KEYWORD_RUN} exec form requires at least one argument");
     Diagnostic::new(
-        "dsl.eval.run_exec_requires_arg",
+        KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG,
         message,
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_PIPE_NOT_UTF8: &str = "dsl.eval.pipe_not_utf8";
 
 /// Pipe buffer that is not valid UTF-8. Takes the invoking verb and
 /// the conversion failure; `Display` rendering of the failure lives
@@ -3148,11 +3807,13 @@ pub fn eval_pipe_not_utf8(verb: &str, reason: &std::string::FromUtf8Error) -> Di
     let reason_text = format!("{reason}");
     let message = format!("{verb} pipe content is not UTF-8: {reason_text}");
     Diagnostic::new(
-        "dsl.eval.pipe_not_utf8",
+        KEY_DSL_EVAL_PIPE_NOT_UTF8,
         message,
-        Diagnostic::make_fields(&[("verb", verb), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_VERB, verb), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_EVAL_RUN_SPAWN_FAILED: &str = "dsl.eval.run_spawn_failed";
 
 /// `RUN` shell or pty spawn failure. Takes the rendered command
 /// (shell text or pty `what`) and the underlying failure verbatim:
@@ -3164,11 +3825,13 @@ pub fn eval_run_spawn_failed(command: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("{KEYWORD_RUN} {command}: {reason_text}");
     Diagnostic::new(
-        "dsl.eval.run_spawn_failed",
+        KEY_DSL_EVAL_RUN_SPAWN_FAILED,
         message,
         Diagnostic::make_fields(&[(FIELD_COMMAND, command), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_EVAL_RUN_ARGV_SPAWN_FAILED: &str = "dsl.eval.run_argv_spawn_failed";
 
 /// `RUN` argv spawn failure. Takes the argv slice and the underlying
 /// failure verbatim; `Debug` rendering of the argv lives here and
@@ -3177,7 +3840,7 @@ pub fn eval_run_argv_spawn_failed(argv: &[String], reason: &Diagnostic) -> Diagn
     let reason_text = flatten_chain(reason);
     let message = format!("{KEYWORD_RUN} {argv:?}: {reason_text}");
     Diagnostic::new(
-        "dsl.eval.run_argv_spawn_failed",
+        KEY_DSL_EVAL_RUN_ARGV_SPAWN_FAILED,
         message,
         Diagnostic::make_fields(&[
             (FIELD_ARGV, &format!("{argv:?}")),
@@ -3185,6 +3848,8 @@ pub fn eval_run_argv_spawn_failed(argv: &[String], reason: &Diagnostic) -> Diagn
         ]),
     )
 }
+
+pub const KEY_DSL_EVAL_RUN_EXEC_PIPE_ARG: &str = "dsl.eval.run_exec_pipe_arg";
 
 /// Pipe handle in `RUN` argv position. Parameterless: the type name,
 /// the `LET` capture recipe, and the `STRING` target are fixed, so no
@@ -3194,11 +3859,13 @@ pub fn eval_run_exec_pipe_arg() -> Diagnostic {
         "cannot pass {PIPE_TYPE_NAME} as a command argument: pipes carry streams between steps, not text. Capture the producing step's output with {KEYWORD_LET} $var: {STRING_TYPE_NAME} = ... instead."
     );
     Diagnostic::new(
-        "dsl.eval.run_exec_pipe_arg",
+        KEY_DSL_EVAL_RUN_EXEC_PIPE_ARG,
         message,
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_RUN_EXEC_SEMAPHORE_ARG: &str = "dsl.eval.run_exec_semaphore_arg";
 
 /// Semaphore in `RUN` argv position. Parameterless: the wording is
 /// fixed. No source rides along.
@@ -3207,11 +3874,13 @@ pub fn eval_run_exec_semaphore_arg() -> Diagnostic {
         "cannot pass {SEMAPHORE_TYPE_NAME} as a command argument: semaphores coordinate task access between steps, not text."
     );
     Diagnostic::new(
-        "dsl.eval.run_exec_semaphore_arg",
+        KEY_DSL_EVAL_RUN_EXEC_SEMAPHORE_ARG,
         message,
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_RUN_EXEC_PERMIT_ARG: &str = "dsl.eval.run_exec_permit_arg";
 
 /// Permit in `RUN` argv position. Parameterless: the wording is
 /// fixed. No source rides along.
@@ -3220,11 +3889,14 @@ pub fn eval_run_exec_permit_arg() -> Diagnostic {
         "cannot pass {PERMIT_TYPE_NAME} as a command argument: permits grant scoped task access, not text."
     );
     Diagnostic::new(
-        "dsl.eval.run_exec_permit_arg",
+        KEY_DSL_EVAL_RUN_EXEC_PERMIT_ARG,
         message,
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_RUN_EXEC_ELEMENT_NEEDS_STRING: &str =
+    "dsl.eval.run_exec_element_needs_string";
 
 /// `RUN` exec-form element that is not stringifiable. Takes the
 /// rendered `got` (`map` or `task handle task#N`); one key covers
@@ -3233,22 +3905,26 @@ pub fn eval_run_exec_permit_arg() -> Diagnostic {
 pub fn eval_run_exec_element_needs_string(got: &str) -> Diagnostic {
     let message = format!("{KEYWORD_RUN} exec form element must be a string, got {got}");
     Diagnostic::new(
-        "dsl.eval.run_exec_element_needs_string",
+        KEY_DSL_EVAL_RUN_EXEC_ELEMENT_NEEDS_STRING,
         message,
-        Diagnostic::make_fields(&[("got", got)]),
+        Diagnostic::make_fields(&[(FIELD_GOT, got)]),
     )
 }
+
+pub const KEY_DSL_EVAL_SLEEP_CANCELLED: &str = "dsl.eval.sleep_cancelled";
 
 /// `SLEEP` interrupted by cancellation. Parameterless: the keyword
 /// is fixed, so no fields vary. No source rides along.
 pub fn eval_sleep_cancelled() -> Diagnostic {
     let message = format!("{KEYWORD_SLEEP} interrupted by cancellation");
     Diagnostic::new(
-        "dsl.eval.sleep_cancelled",
+        KEY_DSL_EVAL_SLEEP_CANCELLED,
         message,
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_COPY_FAILED: &str = "dsl.eval.copy_failed";
 
 /// `COPY` transport failure (resolve, place, or copy). Takes the
 /// source, destination, and the underlying failure verbatim; one key
@@ -3259,11 +3935,17 @@ pub fn eval_copy_failed(from: &str, to: &str, reason: &Diagnostic) -> Diagnostic
     let reason_text = flatten_chain(reason);
     let message = format!("{KEYWORD_COPY} {from} {to}: {reason_text}");
     Diagnostic::new(
-        "dsl.eval.copy_failed",
+        KEY_DSL_EVAL_COPY_FAILED,
         message,
-        Diagnostic::make_fields(&[("from", from), ("to", to), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[
+            (FIELD_FROM, from),
+            (FIELD_TO, to),
+            (FIELD_REASON, &reason_text),
+        ]),
     )
 }
+
+pub const KEY_DSL_EVAL_COPY_GIT_FAILED: &str = "dsl.eval.copy_git_failed";
 
 /// `COPY_GIT` transport failure (resolve or fetch). Takes the
 /// revision, source, destination, and the underlying failure
@@ -3273,27 +3955,31 @@ pub fn eval_copy_git_failed(rev: &str, from: &str, to: &str, reason: &Diagnostic
     let reason_text = flatten_chain(reason);
     let message = format!("{KEYWORD_COPY_GIT} {rev} {from} {to}: {reason_text}");
     Diagnostic::new(
-        "dsl.eval.copy_git_failed",
+        KEY_DSL_EVAL_COPY_GIT_FAILED,
         message,
         Diagnostic::make_fields(&[
-            ("rev", rev),
-            ("from", from),
-            ("to", to),
-            ("reason", &reason_text),
+            (FIELD_REV, rev),
+            (FIELD_FROM, from),
+            (FIELD_TO, to),
+            (FIELD_REASON, &reason_text),
         ]),
     )
 }
+
+pub const KEY_DSL_EVAL_COPY_NO_FILE_NAME: &str = "dsl.eval.copy_no_file_name";
 
 /// `COPY` source with no file name. Takes the display path; quoting
 /// lives here. No source rides along.
 pub fn eval_copy_no_file_name(display: &str) -> Diagnostic {
     let message = format!("{KEYWORD_COPY} source has no file name: {display}");
     Diagnostic::new(
-        "dsl.eval.copy_no_file_name",
+        KEY_DSL_EVAL_COPY_NO_FILE_NAME,
         message,
-        Diagnostic::make_fields(&[("path", display)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, display)]),
     )
 }
+
+pub const KEY_DSL_EVAL_COPY_DESTINATION_ESCAPES: &str = "dsl.eval.copy_destination_escapes";
 
 /// `COPY` destination escaping the root. Takes the display path
 /// and the underlying join failure verbatim; one key covers the
@@ -3303,11 +3989,13 @@ pub fn eval_copy_destination_escapes(display: &str, reason: &Diagnostic) -> Diag
     let reason_text = flatten_chain(reason);
     let message = format!("{KEYWORD_COPY} destination escapes root: {display}: {reason_text}");
     Diagnostic::new(
-        "dsl.eval.copy_destination_escapes",
+        KEY_DSL_EVAL_COPY_DESTINATION_ESCAPES,
         message,
-        Diagnostic::make_fields(&[("path", display), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_EVAL_SYMLINK_FAILED: &str = "dsl.eval.symlink_failed";
 
 /// `SYMLINK` transport failure (resolve, place, or link). Takes the
 /// source, destination, and the underlying failure; one key covers all
@@ -3324,12 +4012,18 @@ pub fn eval_symlink_failed(from: &str, to: &str, reason: &Diagnostic) -> Diagnos
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_SYMLINK} {from} {to}");
     Diagnostic::new(
-        "dsl.eval.symlink_failed",
+        KEY_DSL_EVAL_SYMLINK_FAILED,
         message,
-        Diagnostic::make_fields(&[("from", from), ("to", to), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[
+            (FIELD_FROM, from),
+            (FIELD_TO, to),
+            (FIELD_REASON, &reason_text),
+        ]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_SYMLINK_NO_FILE_NAME: &str = "dsl.eval.symlink_no_file_name";
 
 /// `SYMLINK` source with no file name. Takes the script spelling;
 /// quoting lives here. No source rides along (`Option` context, no
@@ -3337,11 +4031,13 @@ pub fn eval_symlink_failed(from: &str, to: &str, reason: &Diagnostic) -> Diagnos
 pub fn eval_symlink_no_file_name(from: &str) -> Diagnostic {
     let message = format!("{KEYWORD_SYMLINK} source has no file name: {from}");
     Diagnostic::new(
-        "dsl.eval.symlink_no_file_name",
+        KEY_DSL_EVAL_SYMLINK_NO_FILE_NAME,
         message,
-        Diagnostic::make_fields(&[("from", from)]),
+        Diagnostic::make_fields(&[(FIELD_FROM, from)]),
     )
 }
+
+pub const KEY_DSL_EVAL_ARCHIVE_FAILED: &str = "dsl.eval.archive_failed";
 
 /// `ARCHIVE` step failure. Takes the script spellings and the
 /// underlying failure. Bare outer context plus chained source,
@@ -3353,12 +4049,18 @@ pub fn eval_archive_failed(src: &str, dst: &str, reason: &Diagnostic) -> Diagnos
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_ARCHIVE} {src} {dst}");
     Diagnostic::new(
-        "dsl.eval.archive_failed",
+        KEY_DSL_EVAL_ARCHIVE_FAILED,
         message,
-        Diagnostic::make_fields(&[("src", src), ("dst", dst), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[
+            (FIELD_SRC, src),
+            (FIELD_DST, dst),
+            (FIELD_REASON, &reason_text),
+        ]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_ARCHIVE_NO_FILE_NAME: &str = "dsl.eval.archive_no_file_name";
 
 /// `ARCHIVE` source with no file name. Takes the script spellings
 /// and the resolved display; quoting lives here. No source rides
@@ -3366,11 +4068,14 @@ pub fn eval_archive_failed(src: &str, dst: &str, reason: &Diagnostic) -> Diagnos
 pub fn eval_archive_no_file_name(src: &str, dst: &str, display: &str) -> Diagnostic {
     let message = format!("{KEYWORD_ARCHIVE} {src} {dst}: source has no file name: {display}");
     Diagnostic::new(
-        "dsl.eval.archive_no_file_name",
+        KEY_DSL_EVAL_ARCHIVE_NO_FILE_NAME,
         message,
-        Diagnostic::make_fields(&[("src", src), ("dst", dst), ("display", display)]),
+        Diagnostic::make_fields(&[(FIELD_SRC, src), (FIELD_DST, dst), (FIELD_DISPLAY, display)]),
     )
 }
+
+pub const KEY_DSL_EVAL_ARCHIVE_REFUSES_SYMLINK_SOURCE: &str =
+    "dsl.eval.archive_refuses_symlink_source";
 
 /// `ARCHIVE` source that resolves to a symlink. Takes the script
 /// spellings; `Debug` rendering of the spelling lives here. The probe
@@ -3378,11 +4083,13 @@ pub fn eval_archive_no_file_name(src: &str, dst: &str, display: &str) -> Diagnos
 pub fn eval_archive_refuses_symlink_source(src: &str, dst: &str) -> Diagnostic {
     let message = format!("{KEYWORD_ARCHIVE} {src} {dst}: refuses to pack symlink source {src:?}");
     Diagnostic::new(
-        "dsl.eval.archive_refuses_symlink_source",
+        KEY_DSL_EVAL_ARCHIVE_REFUSES_SYMLINK_SOURCE,
         message,
-        Diagnostic::make_fields(&[("src", src), ("dst", dst)]),
+        Diagnostic::make_fields(&[(FIELD_SRC, src), (FIELD_DST, dst)]),
     )
 }
+
+pub const KEY_DSL_EVAL_ARCHIVE_REFUSES_SYMLINK: &str = "dsl.eval.archive_refuses_symlink";
 
 /// `ARCHIVE` tree member that is a symlink. Takes the script
 /// spellings and the child rel; `Debug` rendering lives here. The
@@ -3390,11 +4097,14 @@ pub fn eval_archive_refuses_symlink_source(src: &str, dst: &str) -> Diagnostic {
 pub fn eval_archive_refuses_symlink(src: &str, dst: &str, child: &str) -> Diagnostic {
     let message = format!("{KEYWORD_ARCHIVE} {src} {dst}: refuses to pack symlink {child:?}");
     Diagnostic::new(
-        "dsl.eval.archive_refuses_symlink",
+        KEY_DSL_EVAL_ARCHIVE_REFUSES_SYMLINK,
         message,
-        Diagnostic::make_fields(&[("src", src), ("dst", dst), ("child", child)]),
+        Diagnostic::make_fields(&[(FIELD_SRC, src), (FIELD_DST, dst), (FIELD_CHILD, child)]),
     )
 }
+
+pub const KEY_DSL_EVAL_ARCHIVE_DESTINATION_IS_SOURCE: &str =
+    "dsl.eval.archive_destination_is_source";
 
 /// `ARCHIVE` destination equal to the source. Takes the script
 /// spellings; `Debug` rendering of the destination lives here. The
@@ -3403,11 +4113,14 @@ pub fn eval_archive_destination_is_source(src: &str, dst: &str) -> Diagnostic {
     let message =
         format!("{KEYWORD_ARCHIVE} {src} {dst}: destination {dst:?} cannot be the source itself");
     Diagnostic::new(
-        "dsl.eval.archive_destination_is_source",
+        KEY_DSL_EVAL_ARCHIVE_DESTINATION_IS_SOURCE,
         message,
-        Diagnostic::make_fields(&[("src", src), ("dst", dst)]),
+        Diagnostic::make_fields(&[(FIELD_SRC, src), (FIELD_DST, dst)]),
     )
 }
+
+pub const KEY_DSL_EVAL_ARCHIVE_DESTINATION_INSIDE_TREE: &str =
+    "dsl.eval.archive_destination_inside_tree";
 
 /// `ARCHIVE` destination inside the packed tree. Takes the script
 /// spellings; `Debug` rendering of the destination lives here. The
@@ -3417,11 +4130,13 @@ pub fn eval_archive_destination_inside_tree(src: &str, dst: &str) -> Diagnostic 
         "{KEYWORD_ARCHIVE} {src} {dst}: destination {dst:?} cannot overwrite inside the packed tree"
     );
     Diagnostic::new(
-        "dsl.eval.archive_destination_inside_tree",
+        KEY_DSL_EVAL_ARCHIVE_DESTINATION_INSIDE_TREE,
         message,
-        Diagnostic::make_fields(&[("src", src), ("dst", dst)]),
+        Diagnostic::make_fields(&[(FIELD_SRC, src), (FIELD_DST, dst)]),
     )
 }
+
+pub const KEY_DSL_EVAL_UNARCHIVE_FAILED: &str = "dsl.eval.unarchive_failed";
 
 /// `UNARCHIVE` step failure. Takes the script spellings and the
 /// underlying failure. Bare outer context plus chained source,
@@ -3432,12 +4147,18 @@ pub fn eval_unarchive_failed(src: &str, dst: &str, reason: &Diagnostic) -> Diagn
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_UNARCHIVE} {src} {dst}");
     Diagnostic::new(
-        "dsl.eval.unarchive_failed",
+        KEY_DSL_EVAL_UNARCHIVE_FAILED,
         message,
-        Diagnostic::make_fields(&[("src", src), ("dst", dst), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[
+            (FIELD_SRC, src),
+            (FIELD_DST, dst),
+            (FIELD_REASON, &reason_text),
+        ]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_UNARCHIVE_MEMBER_FAILED: &str = "dsl.eval.unarchive_member_failed";
 
 /// `UNARCHIVE` per-member apply failure. Takes the script spellings
 /// and the underlying failure. Bare `member` outer plus chained
@@ -3448,12 +4169,18 @@ pub fn eval_unarchive_member_failed(src: &str, dst: &str, reason: &Diagnostic) -
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_UNARCHIVE} {src} {dst}: member");
     Diagnostic::new(
-        "dsl.eval.unarchive_member_failed",
+        KEY_DSL_EVAL_UNARCHIVE_MEMBER_FAILED,
         message,
-        Diagnostic::make_fields(&[("src", src), ("dst", dst), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[
+            (FIELD_SRC, src),
+            (FIELD_DST, dst),
+            (FIELD_REASON, &reason_text),
+        ]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_UNARCHIVE_BAD_MAX_BYTES: &str = "dsl.eval.unarchive_bad_max_bytes";
 
 /// `UNARCHIVE` `--max-bytes` parse failure. Takes the script
 /// spellings, the raw flag spelling, and the underlying failure.
@@ -3468,17 +4195,19 @@ pub fn eval_unarchive_bad_max_bytes(
     let reason_text = reason.to_string();
     let message = format!("{KEYWORD_UNARCHIVE} {src} {dst}: --max-bytes {raw:?}");
     Diagnostic::new(
-        "dsl.eval.unarchive_bad_max_bytes",
+        KEY_DSL_EVAL_UNARCHIVE_BAD_MAX_BYTES,
         message,
         Diagnostic::make_fields(&[
-            ("src", src),
-            ("dst", dst),
-            ("raw", raw),
-            ("reason", &reason_text),
+            (FIELD_SRC, src),
+            (FIELD_DST, dst),
+            (FIELD_RAW, raw),
+            (FIELD_REASON, &reason_text),
         ]),
     )
     .with_source(std::sync::Arc::new(reason))
 }
+
+pub const KEY_DSL_EVAL_UNARCHIVE_EXPANSION_CAP: &str = "dsl.eval.unarchive_expansion_cap";
 
 /// `UNARCHIVE` member tripping the expansion cap. Takes the script
 /// spellings, the byte cap, and the member path; `Debug` rendering
@@ -3489,16 +4218,18 @@ pub fn eval_unarchive_expansion_cap(src: &str, dst: &str, cap: u64, path: &str) 
         "{KEYWORD_UNARCHIVE} {src} {dst}: member: archive exceeds the {cap}-byte expansion cap at {path:?}"
     );
     Diagnostic::new(
-        "dsl.eval.unarchive_expansion_cap",
+        KEY_DSL_EVAL_UNARCHIVE_EXPANSION_CAP,
         message,
         Diagnostic::make_fields(&[
-            ("src", src),
-            ("dst", dst),
-            ("cap", &cap.to_string()),
-            ("path", path),
+            (FIELD_SRC, src),
+            (FIELD_DST, dst),
+            (FIELD_CAP, &cap.to_string()),
+            (FIELD_PATH, path),
         ]),
     )
 }
+
+pub const KEY_DSL_EVAL_UNARCHIVE_REFUSES_SYMLINK: &str = "dsl.eval.unarchive_refuses_symlink";
 
 /// `UNARCHIVE` member that is a symlink. Takes the script spellings
 /// plus the member path and target; `Debug` rendering lives here.
@@ -3513,16 +4244,19 @@ pub fn eval_unarchive_refuses_symlink(
         "{KEYWORD_UNARCHIVE} {src} {dst}: member: refuses symlink member {path:?} -> {target:?}"
     );
     Diagnostic::new(
-        "dsl.eval.unarchive_refuses_symlink",
+        KEY_DSL_EVAL_UNARCHIVE_REFUSES_SYMLINK,
         message,
         Diagnostic::make_fields(&[
-            ("src", src),
-            ("dst", dst),
-            ("path", path),
-            ("target", target),
+            (FIELD_SRC, src),
+            (FIELD_DST, dst),
+            (FIELD_PATH, path),
+            (FIELD_TARGET, target),
         ]),
     )
 }
+
+pub const KEY_DSL_EVAL_UNARCHIVE_RESTORE_MODE_FAILED: &str =
+    "dsl.eval.unarchive_restore_mode_failed";
 
 /// `UNARCHIVE` deferred directory-mode restore failure. Takes the
 /// script spellings and the underlying failure. Bare outer plus
@@ -3531,12 +4265,18 @@ pub fn eval_unarchive_restore_mode_failed(src: &str, dst: &str, reason: &Diagnos
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_UNARCHIVE} {src} {dst}: restoring mode");
     Diagnostic::new(
-        "dsl.eval.unarchive_restore_mode_failed",
+        KEY_DSL_EVAL_UNARCHIVE_RESTORE_MODE_FAILED,
         message,
-        Diagnostic::make_fields(&[("src", src), ("dst", dst), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[
+            (FIELD_SRC, src),
+            (FIELD_DST, dst),
+            (FIELD_REASON, &reason_text),
+        ]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_WORKDIR_FAILED: &str = "dsl.eval.workdir_failed";
 
 /// `WORKDIR` resolution failure. Takes the script spelling and the
 /// underlying failure. The message stays the bare outer context and
@@ -3547,12 +4287,14 @@ pub fn eval_workdir_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_WORKDIR} {path}");
     Diagnostic::new(
-        "dsl.eval.workdir_failed",
+        KEY_DSL_EVAL_WORKDIR_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_MKDIR_RESOLVE_FAILED: &str = "dsl.eval.mkdir_resolve_failed";
 
 /// `MKDIR` destination-resolution failure. Takes the script spelling
 /// and the underlying failure. Bare outer context plus chained
@@ -3561,12 +4303,14 @@ pub fn eval_mkdir_resolve_failed(path: &str, reason: &Diagnostic) -> Diagnostic 
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_MKDIR} {path}");
     Diagnostic::new(
-        "dsl.eval.mkdir_resolve_failed",
+        KEY_DSL_EVAL_MKDIR_RESOLVE_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_MKDIR_CREATE_FAILED: &str = "dsl.eval.mkdir_create_failed";
 
 /// `MKDIR` creation failure. Takes the resolved display and the
 /// underlying failure. The `failed to create dir` wording is kept
@@ -3575,12 +4319,14 @@ pub fn eval_mkdir_create_failed(display: &str, reason: &Diagnostic) -> Diagnosti
     let reason_text = format!("{reason:#}");
     let message = format!("failed to create dir {display}");
     Diagnostic::new(
-        "dsl.eval.mkdir_create_failed",
+        KEY_DSL_EVAL_MKDIR_CREATE_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", display), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_SET_EXECUTABLE_FAILED: &str = "dsl.eval.set_executable_failed";
 
 /// `SET_EXECUTABLE` transport failure (resolve or chmod). Takes the
 /// script spelling and the underlying failure; one key covers both
@@ -3589,12 +4335,14 @@ pub fn eval_set_executable_failed(path: &str, reason: &Diagnostic) -> Diagnostic
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_SET_EXECUTABLE} {path}");
     Diagnostic::new(
-        "dsl.eval.set_executable_failed",
+        KEY_DSL_EVAL_SET_EXECUTABLE_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_LS_RESOLVE_FAILED: &str = "dsl.eval.ls_resolve_failed";
 
 /// `LS` resolution failure. Takes the optional script spelling (`None`
 /// for the bare `LS` form) and the underlying failure. One key covers
@@ -3607,16 +4355,18 @@ pub fn eval_ls_resolve_failed(path: Option<&str>, reason: &Diagnostic) -> Diagno
     };
     let mut fields: Vec<(&str, &str)> = Vec::with_capacity(2);
     if let Some(p) = path {
-        fields.push(("path", p));
+        fields.push((FIELD_PATH, p));
     }
-    fields.push(("reason", &reason_text));
+    fields.push((FIELD_REASON, &reason_text));
     Diagnostic::new(
-        "dsl.eval.ls_resolve_failed",
+        KEY_DSL_EVAL_LS_RESOLVE_FAILED,
         message,
         Diagnostic::make_fields(&fields),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_LS_READ_FAILED: &str = "dsl.eval.ls_read_failed";
 
 /// `LS` directory-read failure. Takes the resolved display and the
 /// underlying failure. Bare outer context plus chained source.
@@ -3624,12 +4374,14 @@ pub fn eval_ls_read_failed(display: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_LS} {display}");
     Diagnostic::new(
-        "dsl.eval.ls_read_failed",
+        KEY_DSL_EVAL_LS_READ_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", display), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_READ_RESOLVE_FAILED: &str = "dsl.eval.read_resolve_failed";
 
 /// `READ` destination-resolution failure. Takes the script spelling
 /// and the underlying failure. Bare outer context plus chained
@@ -3638,12 +4390,14 @@ pub fn eval_read_resolve_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_READ} {path}");
     Diagnostic::new(
-        "dsl.eval.read_resolve_failed",
+        KEY_DSL_EVAL_READ_RESOLVE_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_READ_OPEN_FAILED: &str = "dsl.eval.read_open_failed";
 
 /// `READ` file-open failure. Takes the resolved display and the
 /// underlying failure. The `failed to open` wording is kept
@@ -3654,12 +4408,14 @@ pub fn eval_read_open_failed(display: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("failed to open {display}");
     Diagnostic::new(
-        "dsl.eval.read_open_failed",
+        KEY_DSL_EVAL_READ_OPEN_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", display), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_READ_FILE_FAILED: &str = "dsl.eval.read_file_failed";
 
 /// `READ` chunk-read failure. Takes the underlying I/O failure; the
 /// static wording lives here so call sites pass no prose. Bare outer
@@ -3667,15 +4423,17 @@ pub fn eval_read_open_failed(display: &str, reason: &Diagnostic) -> Diagnostic {
 pub fn eval_read_file_failed(reason: &std::io::Error) -> Diagnostic {
     let reason_text = format!("{reason}");
     Diagnostic::new(
-        "dsl.eval.read_file_failed",
+        KEY_DSL_EVAL_READ_FILE_FAILED,
         "failed to read from file".to_string(),
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new(std::io::Error::new(
         reason.kind(),
         reason.to_string(),
     )))
 }
+
+pub const KEY_DSL_EVAL_READ_WRITE_FAILED: &str = "dsl.eval.read_write_failed";
 
 /// `READ` stdout-write failure. Takes the underlying I/O failure.
 /// One key covers both the file and stdin branches since the outer
@@ -3683,9 +4441,9 @@ pub fn eval_read_file_failed(reason: &std::io::Error) -> Diagnostic {
 pub fn eval_read_write_failed(reason: &std::io::Error) -> Diagnostic {
     let reason_text = format!("{reason}");
     Diagnostic::new(
-        "dsl.eval.read_write_failed",
+        KEY_DSL_EVAL_READ_WRITE_FAILED,
         "failed to write to output".to_string(),
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new(std::io::Error::new(
         reason.kind(),
@@ -3693,17 +4451,21 @@ pub fn eval_read_write_failed(reason: &std::io::Error) -> Diagnostic {
     )))
 }
 
+pub const KEY_DSL_EVAL_READ_NEEDS_STDIN: &str = "dsl.eval.read_needs_stdin";
+
 /// `READ` without a stdin stream. Parameterless: the remediation
 /// names the shared keyword constants, so no value is passed in.
 pub fn eval_read_needs_stdin() -> Diagnostic {
     let message =
         format!("{KEYWORD_READ} requires stdin (use {KEYWORD_WITH_IO} [stdin=...] {KEYWORD_READ})");
     Diagnostic::new(
-        "dsl.eval.read_needs_stdin",
+        KEY_DSL_EVAL_READ_NEEDS_STDIN,
         message,
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_READ_LINE_NEEDS_STDIN: &str = "dsl.eval.read_line_needs_stdin";
 
 /// `READ_LINE` without a stdin stream. Parameterless; the `$var`
 /// suffix is a literal usage hint, not the variable name.
@@ -3712,11 +4474,13 @@ pub fn eval_read_line_needs_stdin() -> Diagnostic {
         "{KEYWORD_READ_LINE} requires stdin (use {KEYWORD_WITH_IO} [stdin=...] {KEYWORD_READ_LINE} $var)"
     );
     Diagnostic::new(
-        "dsl.eval.read_line_needs_stdin",
+        KEY_DSL_EVAL_READ_LINE_NEEDS_STDIN,
         message,
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_READ_LINE_NOT_UTF8: &str = "dsl.eval.read_line_not_utf8";
 
 /// `READ_LINE` decoding failure. Takes the UTF-8 error; the message
 /// stays the bare outer context and the detail rides as the chained
@@ -3725,12 +4489,14 @@ pub fn eval_read_line_not_utf8(reason: &std::string::FromUtf8Error) -> Diagnosti
     let reason_text = format!("{reason}");
     let message = format!("{KEYWORD_READ_LINE} received non-UTF8 bytes");
     Diagnostic::new(
-        "dsl.eval.read_line_not_utf8",
+        KEY_DSL_EVAL_READ_LINE_NOT_UTF8,
         message,
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_WRITE_RESOLVE_FAILED: &str = "dsl.eval.write_resolve_failed";
 
 /// `WRITE` destination-resolution failure. Takes the script spelling
 /// and the underlying failure. Bare outer context plus chained
@@ -3739,12 +4505,14 @@ pub fn eval_write_resolve_failed(path: &str, reason: &Diagnostic) -> Diagnostic 
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_WRITE} {path}");
     Diagnostic::new(
-        "dsl.eval.write_resolve_failed",
+        KEY_DSL_EVAL_WRITE_RESOLVE_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_ENSURE_PARENT_FAILED: &str = "dsl.eval.ensure_parent_failed";
 
 /// Parent-directory creation failure. Takes the resolved display and
 /// the underlying failure. One key covers `WRITE`, `APPEND`, and
@@ -3754,12 +4522,14 @@ pub fn eval_ensure_parent_failed(display: &str, reason: &Diagnostic) -> Diagnost
     let reason_text = format!("{reason:#}");
     let message = format!("failed to create parent for {display}");
     Diagnostic::new(
-        "dsl.eval.ensure_parent_failed",
+        KEY_DSL_EVAL_ENSURE_PARENT_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", display), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_WRITE_FILE_FAILED: &str = "dsl.eval.write_file_failed";
 
 /// `WRITE` whole-file failure. Takes the resolved display and the
 /// underlying failure. Bare outer context plus chained source.
@@ -3767,12 +4537,14 @@ pub fn eval_write_file_failed(display: &str, reason: &Diagnostic) -> Diagnostic 
     let reason_text = format!("{reason:#}");
     let message = format!("failed to write {display}");
     Diagnostic::new(
-        "dsl.eval.write_file_failed",
+        KEY_DSL_EVAL_WRITE_FILE_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", display), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_WRITE_NEEDS_STDIN: &str = "dsl.eval.write_needs_stdin";
 
 /// `WRITE` without a stdin stream. Takes the script spelling; the
 /// remediation lives here. No underlying error, so no source.
@@ -3781,11 +4553,13 @@ pub fn eval_write_needs_stdin(path: &str) -> Diagnostic {
         "{KEYWORD_WRITE} {path} requires stdin (use {KEYWORD_WITH_IO} [stdin=...] {KEYWORD_WRITE})"
     );
     Diagnostic::new(
-        "dsl.eval.write_needs_stdin",
+        KEY_DSL_EVAL_WRITE_NEEDS_STDIN,
         message,
-        Diagnostic::make_fields(&[("path", path)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path)]),
     )
 }
+
+pub const KEY_DSL_EVAL_WRITE_OPEN_FAILED: &str = "dsl.eval.write_open_failed";
 
 /// `WRITE` stream-open failure. Takes the resolved display and the
 /// underlying failure. Bare outer context plus chained source.
@@ -3793,12 +4567,14 @@ pub fn eval_write_open_failed(display: &str, reason: &Diagnostic) -> Diagnostic 
     let reason_text = format!("{reason:#}");
     let message = format!("failed to open {display} for writing");
     Diagnostic::new(
-        "dsl.eval.write_open_failed",
+        KEY_DSL_EVAL_WRITE_OPEN_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", display), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_WRITE_STREAM_FAILED: &str = "dsl.eval.write_stream_failed";
 
 /// `WRITE` streamed-chunk failure. Takes the resolved display and the
 /// underlying failure. Bare outer context plus chained source.
@@ -3806,12 +4582,14 @@ pub fn eval_write_stream_failed(display: &str, reason: &Diagnostic) -> Diagnosti
     let reason_text = format!("{reason:#}");
     let message = format!("failed to write to {display}");
     Diagnostic::new(
-        "dsl.eval.write_stream_failed",
+        KEY_DSL_EVAL_WRITE_STREAM_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", display), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_APPEND_RESOLVE_FAILED: &str = "dsl.eval.append_resolve_failed";
 
 /// `APPEND` destination-resolution failure. Takes the script spelling
 /// and the underlying failure. Bare outer context plus chained
@@ -3820,12 +4598,14 @@ pub fn eval_append_resolve_failed(path: &str, reason: &Diagnostic) -> Diagnostic
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_APPEND} {path}");
     Diagnostic::new(
-        "dsl.eval.append_resolve_failed",
+        KEY_DSL_EVAL_APPEND_RESOLVE_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_APPEND_FAILED: &str = "dsl.eval.append_failed";
 
 /// `APPEND` write failure (whole-file or streamed chunk). Takes the
 /// resolved display and the underlying failure; one key covers both
@@ -3835,12 +4615,14 @@ pub fn eval_append_failed(display: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("failed to append to {display}");
     Diagnostic::new(
-        "dsl.eval.append_failed",
+        KEY_DSL_EVAL_APPEND_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", display), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_APPEND_NEEDS_STDIN: &str = "dsl.eval.append_needs_stdin";
 
 /// `APPEND` without a stdin stream. Takes the script spelling; the
 /// remediation lives here. No underlying error, so no source.
@@ -3849,11 +4631,13 @@ pub fn eval_append_needs_stdin(path: &str) -> Diagnostic {
         "{KEYWORD_APPEND} {path} requires stdin (use {KEYWORD_WITH_IO} [stdin=...] {KEYWORD_APPEND})"
     );
     Diagnostic::new(
-        "dsl.eval.append_needs_stdin",
+        KEY_DSL_EVAL_APPEND_NEEDS_STDIN,
         message,
-        Diagnostic::make_fields(&[("path", path)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path)]),
     )
 }
+
+pub const KEY_DSL_EVAL_APPEND_OPEN_FAILED: &str = "dsl.eval.append_open_failed";
 
 /// `APPEND` stream-open failure. Takes the resolved display and the
 /// underlying failure. Bare outer context plus chained source.
@@ -3861,12 +4645,14 @@ pub fn eval_append_open_failed(display: &str, reason: &Diagnostic) -> Diagnostic
     let reason_text = format!("{reason:#}");
     let message = format!("failed to open {display} for appending");
     Diagnostic::new(
-        "dsl.eval.append_open_failed",
+        KEY_DSL_EVAL_APPEND_OPEN_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", display), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_APPEND_LINE_RESOLVE_FAILED: &str = "dsl.eval.append_line_resolve_failed";
 
 /// `APPEND_LINE` destination-resolution failure. Takes the script
 /// spelling and the underlying failure. The write itself reuses
@@ -3876,12 +4662,14 @@ pub fn eval_append_line_resolve_failed(path: &str, reason: &Diagnostic) -> Diagn
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_APPEND_LINE} {path}");
     Diagnostic::new(
-        "dsl.eval.append_line_resolve_failed",
+        KEY_DSL_EVAL_APPEND_LINE_RESOLVE_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_REMOVE_FAILED: &str = "dsl.eval.remove_failed";
 
 /// `REMOVE` transport failure (resolve, link probe, file removal, or
 /// recursive removal). Takes the script spelling and the underlying
@@ -3891,12 +4679,14 @@ pub fn eval_remove_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_REMOVE} {path}");
     Diagnostic::new(
-        "dsl.eval.remove_failed",
+        KEY_DSL_EVAL_REMOVE_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_REMOVE_PROTECTED: &str = "dsl.eval.remove_protected";
 
 /// `REMOVE` against the working directory or a root. Takes the
 /// script spelling; the guard fails closed before any driver runs,
@@ -3905,33 +4695,39 @@ pub fn eval_remove_protected(path: &str) -> Diagnostic {
     let message =
         format!("{KEYWORD_REMOVE} {path}: cannot remove working directory or workspace root");
     Diagnostic::new(
-        "dsl.eval.remove_protected",
+        KEY_DSL_EVAL_REMOVE_PROTECTED,
         message,
-        Diagnostic::make_fields(&[("path", path)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path)]),
     )
 }
+
+pub const KEY_DSL_EVAL_REMOVE_MISSING: &str = "dsl.eval.remove_missing";
 
 /// `REMOVE` of a missing path. Takes the script spelling; the probe
 /// error is discarded at the call site, so no source rides along.
 pub fn eval_remove_missing(path: &str) -> Diagnostic {
     let message = format!("{KEYWORD_REMOVE} {path}: no such file or directory");
     Diagnostic::new(
-        "dsl.eval.remove_missing",
+        KEY_DSL_EVAL_REMOVE_MISSING,
         message,
-        Diagnostic::make_fields(&[("path", path)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path)]),
     )
 }
+
+pub const KEY_DSL_EVAL_REMOVE_LINK_CHANGED: &str = "dsl.eval.remove_link_changed";
 
 /// `REMOVE` where a link appeared between probe and resolve. Takes
 /// the script spelling; fail-closed validation, so no source.
 pub fn eval_remove_link_changed(path: &str) -> Diagnostic {
     let message = format!("{KEYWORD_REMOVE} {path}: link changed during removal");
     Diagnostic::new(
-        "dsl.eval.remove_link_changed",
+        KEY_DSL_EVAL_REMOVE_LINK_CHANGED,
         message,
-        Diagnostic::make_fields(&[("path", path)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path)]),
     )
 }
+
+pub const KEY_DSL_EVAL_REMOVE_NOT_EMPTY_FAILED: &str = "dsl.eval.remove_not_empty_failed";
 
 /// `REMOVE` of a non-empty directory without `--recursive`. Takes the
 /// script spelling and the underlying failure. Bare outer context
@@ -3940,12 +4736,14 @@ pub fn eval_remove_not_empty_failed(path: &str, reason: &Diagnostic) -> Diagnost
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_REMOVE} {path}: directory not empty (use --recursive)");
     Diagnostic::new(
-        "dsl.eval.remove_not_empty_failed",
+        KEY_DSL_EVAL_REMOVE_NOT_EMPTY_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_EXPAND_RESOLVE_FAILED: &str = "dsl.eval.expand_resolve_failed";
 
 /// `EXPAND` destination-resolution failure. Takes the script spelling
 /// and the underlying failure. Bare outer context plus chained
@@ -3954,12 +4752,14 @@ pub fn eval_expand_resolve_failed(path: &str, reason: &Diagnostic) -> Diagnostic
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_EXPAND} {path}");
     Diagnostic::new(
-        "dsl.eval.expand_resolve_failed",
+        KEY_DSL_EVAL_EXPAND_RESOLVE_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_EXPAND_READ_FAILED: &str = "dsl.eval.expand_read_failed";
 
 /// `EXPAND` chunk-read failure. Takes the resolved display and the
 /// underlying failure. Bare outer context plus chained source. The
@@ -3969,12 +4769,14 @@ pub fn eval_expand_read_failed(display: &str, reason: &Diagnostic) -> Diagnostic
     let reason_text = format!("{reason:#}");
     let message = format!("failed to read {display}");
     Diagnostic::new(
-        "dsl.eval.expand_read_failed",
+        KEY_DSL_EVAL_EXPAND_READ_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", display), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_EXPAND_WRITE_FAILED: &str = "dsl.eval.expand_write_failed";
 
 /// `EXPAND` template-output write failure. Takes the underlying I/O
 /// failure; the static wording lives here. One key covers all three
@@ -3983,15 +4785,17 @@ pub fn eval_expand_read_failed(display: &str, reason: &Diagnostic) -> Diagnostic
 pub fn eval_expand_write_failed(reason: &std::io::Error) -> Diagnostic {
     let reason_text = format!("{reason}");
     Diagnostic::new(
-        "dsl.eval.expand_write_failed",
+        KEY_DSL_EVAL_EXPAND_WRITE_FAILED,
         "failed to write output".to_string(),
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new(std::io::Error::new(
         reason.kind(),
         reason.to_string(),
     )))
 }
+
+pub const KEY_DSL_EVAL_EXPAND_NEEDS_STDIN: &str = "dsl.eval.expand_needs_stdin";
 
 /// `EXPAND` without a stdin stream and no file path. Parameterless:
 /// the remediation names the shared keyword constants.
@@ -4000,11 +4804,13 @@ pub fn eval_expand_needs_stdin() -> Diagnostic {
         "{KEYWORD_EXPAND} requires stdin when no file path is given (use {KEYWORD_WITH_IO} [stdin=...] {KEYWORD_EXPAND})"
     );
     Diagnostic::new(
-        "dsl.eval.expand_needs_stdin",
+        KEY_DSL_EVAL_EXPAND_NEEDS_STDIN,
         message,
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_INSTALL_FAILED: &str = "dsl.eval.install_failed";
 
 /// `INSTALL` transport failure (read-resolve, write-resolve, or
 /// atomic install). Takes the source, destination, and the underlying
@@ -4014,12 +4820,18 @@ pub fn eval_install_failed(from: &str, to: &str, reason: &Diagnostic) -> Diagnos
     let reason_text = format!("{reason:#}");
     let message = format!("{KEYWORD_INSTALL} {from} {to}");
     Diagnostic::new(
-        "dsl.eval.install_failed",
+        KEY_DSL_EVAL_INSTALL_FAILED,
         message,
-        Diagnostic::make_fields(&[("from", from), ("to", to), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[
+            (FIELD_FROM, from),
+            (FIELD_TO, to),
+            (FIELD_REASON, &reason_text),
+        ]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
+
+pub const KEY_DSL_EVAL_PROMPT_NO_ANSWER: &str = "dsl.eval.prompt_no_answer";
 
 /// `PROMPT` with no TTY answer and no default. Takes the rendered
 /// message; the guard fails before any I/O, so no source rides
@@ -4028,11 +4840,13 @@ pub fn eval_prompt_no_answer(message: &str) -> Diagnostic {
     let rendered =
         format!("{KEYWORD_PROMPT} {message}: non-TTY stdin has no answer and no default");
     Diagnostic::new(
-        "dsl.eval.prompt_no_answer",
+        KEY_DSL_EVAL_PROMPT_NO_ANSWER,
         rendered,
-        Diagnostic::make_fields(&[("message", message)]),
+        Diagnostic::make_fields(&[(FIELD_MESSAGE, message)]),
     )
 }
+
+pub const KEY_DSL_EVAL_PROMPT_WRITE_FAILED: &str = "dsl.eval.prompt_write_failed";
 
 /// `PROMPT` banner-write failure. Takes the rendered message and the
 /// underlying I/O failure. Bare outer context plus chained source.
@@ -4040,15 +4854,17 @@ pub fn eval_prompt_write_failed(message: &str, reason: &std::io::Error) -> Diagn
     let reason_text = format!("{reason}");
     let rendered = format!("{KEYWORD_PROMPT} {message}: failed to write prompt");
     Diagnostic::new(
-        "dsl.eval.prompt_write_failed",
+        KEY_DSL_EVAL_PROMPT_WRITE_FAILED,
         rendered,
-        Diagnostic::make_fields(&[("message", message), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_MESSAGE, message), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new(std::io::Error::new(
         reason.kind(),
         reason.to_string(),
     )))
 }
+
+pub const KEY_DSL_EVAL_PROMPT_FLUSH_FAILED: &str = "dsl.eval.prompt_flush_failed";
 
 /// `PROMPT` banner-flush failure. Takes the rendered message and the
 /// underlying I/O failure. Bare outer context plus chained source.
@@ -4056,15 +4872,17 @@ pub fn eval_prompt_flush_failed(message: &str, reason: &std::io::Error) -> Diagn
     let reason_text = format!("{reason}");
     let rendered = format!("{KEYWORD_PROMPT} {message}: failed to flush prompt");
     Diagnostic::new(
-        "dsl.eval.prompt_flush_failed",
+        KEY_DSL_EVAL_PROMPT_FLUSH_FAILED,
         rendered,
-        Diagnostic::make_fields(&[("message", message), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_MESSAGE, message), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new(std::io::Error::new(
         reason.kind(),
         reason.to_string(),
     )))
 }
+
+pub const KEY_DSL_EVAL_PROMPT_READ_FAILED: &str = "dsl.eval.prompt_read_failed";
 
 /// `PROMPT` answer-read failure. Takes the rendered message and the
 /// underlying I/O failure. Bare outer context plus chained source.
@@ -4072,9 +4890,9 @@ pub fn eval_prompt_read_failed(message: &str, reason: &std::io::Error) -> Diagno
     let reason_text = format!("{reason}");
     let rendered = format!("{KEYWORD_PROMPT} {message}: failed reading stdin");
     Diagnostic::new(
-        "dsl.eval.prompt_read_failed",
+        KEY_DSL_EVAL_PROMPT_READ_FAILED,
         rendered,
-        Diagnostic::make_fields(&[("message", message), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_MESSAGE, message), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new(std::io::Error::new(
         reason.kind(),
@@ -4082,16 +4900,20 @@ pub fn eval_prompt_read_failed(message: &str, reason: &std::io::Error) -> Diagno
     )))
 }
 
+pub const KEY_DSL_EVAL_PROMPT_EOF: &str = "dsl.eval.prompt_eof";
+
 /// `PROMPT` hitting EOF before any input. Takes the rendered
 /// message; EOF is validation, so no source rides along.
 pub fn eval_prompt_eof(message: &str) -> Diagnostic {
     let rendered = format!("{KEYWORD_PROMPT} {message}: EOF on stdin before any input");
     Diagnostic::new(
-        "dsl.eval.prompt_eof",
+        KEY_DSL_EVAL_PROMPT_EOF,
         rendered,
-        Diagnostic::make_fields(&[("message", message)]),
+        Diagnostic::make_fields(&[(FIELD_MESSAGE, message)]),
     )
 }
+
+pub const KEY_DSL_EVAL_PROMPT_BIND_FAILED: &str = "dsl.eval.prompt_bind_failed";
 
 /// `PROMPT` variable binding failure (mutate or declare). Takes the
 /// cleaned variable name and the underlying diagnostic by value; one
@@ -4103,12 +4925,14 @@ pub fn eval_prompt_bind_failed(var: &str, reason: Diagnostic) -> Diagnostic {
     let reason_text = reason.to_string();
     let message = format!("{KEYWORD_PROMPT} ${var}");
     Diagnostic::new(
-        "dsl.eval.prompt_bind_failed",
+        KEY_DSL_EVAL_PROMPT_BIND_FAILED,
         message,
-        Diagnostic::make_fields(&[("var", var), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_VAR, var), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new(reason))
 }
+
+pub const KEY_DSL_EVAL_LIST_APPEND_FAILED: &str = "dsl.eval.list_append_failed";
 
 /// `LIST_APPEND` binding failure. Takes the script spelling and the
 /// underlying diagnostic by value. Bare outer context plus the
@@ -4117,12 +4941,14 @@ pub fn eval_list_append_failed(var: &str, reason: Diagnostic) -> Diagnostic {
     let reason_text = reason.to_string();
     let message = format!("{KEYWORD_LIST_APPEND} ${var}");
     Diagnostic::new(
-        "dsl.eval.list_append_failed",
+        KEY_DSL_EVAL_LIST_APPEND_FAILED,
         message,
-        Diagnostic::make_fields(&[("var", var), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_VAR, var), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new(reason))
 }
+
+pub const KEY_DSL_EVAL_INT_ARG_RESOLVE: &str = "dsl.eval.int_arg_resolve";
 
 /// `int`-typed argument whose resolution failed. Takes the underlying
 /// failure verbatim: its message already names the argument and the
@@ -4130,11 +4956,13 @@ pub fn eval_list_append_failed(var: &str, reason: Diagnostic) -> Diagnostic {
 pub fn eval_int_arg_resolve(reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     Diagnostic::new(
-        "dsl.eval.int_arg_resolve",
+        KEY_DSL_EVAL_INT_ARG_RESOLVE,
         reason_text.clone(),
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_EVAL_ARG_EXPR_NEEDS_STEP_CTX: &str = "dsl.eval.arg_expr_needs_step_ctx";
 
 /// `Arg::Expr` resolved without a `StepCtx`. Takes the expression;
 /// `Debug` rendering lives here.
@@ -4142,11 +4970,13 @@ pub fn eval_arg_expr_needs_step_ctx(expr: &Expr) -> Diagnostic {
     let rendered = format!("{expr:?}");
     let message = format!("Arg::Expr cannot be resolved without StepCtx: {rendered}");
     Diagnostic::new(
-        "dsl.eval.arg_expr_needs_step_ctx",
+        KEY_DSL_EVAL_ARG_EXPR_NEEDS_STEP_CTX,
         message,
-        Diagnostic::make_fields(&[("expr", &rendered)]),
+        Diagnostic::make_fields(&[(FIELD_EXPR, &rendered)]),
     )
 }
+
+pub const KEY_DSL_EVAL_ARG_EXPAND_FAILED: &str = "dsl.eval.arg_expand_failed";
 
 /// String expansion failure during `Arg` resolution. Takes the
 /// underlying failure verbatim: it already names the variable and the
@@ -4156,11 +4986,13 @@ pub fn eval_arg_expr_needs_step_ctx(expr: &Expr) -> Diagnostic {
 pub fn eval_arg_expand_failed(reason: Diagnostic) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     Diagnostic::new(
-        "dsl.eval.arg_expand_failed",
+        KEY_DSL_EVAL_ARG_EXPAND_FAILED,
         reason_text.clone(),
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_COERCE_TYPE_MISMATCH: &str = "dsl.coerce.type_mismatch";
 
 /// Coercion mismatch: a value word refused at a declared slot. Takes
 /// the call-site context, the expected tag, and the offending value;
@@ -4170,15 +5002,17 @@ pub fn coerce_type_mismatch(ctx: &str, expected: &TypeTag, value: &super::Value)
     let actual = value.type_name();
     let message = format!("{ctx}: TypeMismatch: expected {expected_text}, got {actual}");
     Diagnostic::new(
-        "dsl.coerce.type_mismatch",
+        KEY_DSL_COERCE_TYPE_MISMATCH,
         message,
         Diagnostic::make_fields(&[
-            ("ctx", ctx),
-            ("expected", &expected_text),
-            ("actual", actual),
+            (FIELD_CTX, ctx),
+            (FIELD_EXPECTED, &expected_text),
+            (FIELD_ACTUAL, actual),
         ]),
     )
 }
+
+pub const KEY_DSL_COERCE_STRING_TO_PIPE: &str = "dsl.coerce.string_to_pipe";
 
 /// Plain string refused at a `PIPE` slot: handles are created
 /// explicitly via `LET`, never coerced. Takes the offered string;
@@ -4188,11 +5022,13 @@ pub fn coerce_string_to_pipe(s: &str) -> Diagnostic {
         "TypeMismatch: expected {PIPE_TYPE_NAME}, got {STRING_TYPE_NAME} ({s:?}); declare {KEYWORD_LET} $x: {PIPE_TYPE_NAME} and pass $x"
     );
     Diagnostic::new(
-        "dsl.coerce.string_to_pipe",
+        KEY_DSL_COERCE_STRING_TO_PIPE,
         message,
-        Diagnostic::make_fields(&[("got", s)]),
+        Diagnostic::make_fields(&[(FIELD_GOT, s)]),
     )
 }
+
+pub const KEY_DSL_COERCE_PIPE_TO_STRING: &str = "dsl.coerce.pipe_to_string";
 
 /// Pipe handle refused in a string slot: streams are captured via
 /// `LET`, never rendered. Parameterless: the wording names the rule,
@@ -4202,11 +5038,13 @@ pub fn coerce_pipe_to_string() -> Diagnostic {
         "coercion: TypeMismatch: expected {STRING_TYPE_NAME}, got {PIPE_TYPE_NAME}: pipes carry streams between steps, not text. Capture the producing step's output with {KEYWORD_LET} $var: {STRING_TYPE_NAME} = ... instead."
     );
     Diagnostic::new(
-        "dsl.coerce.pipe_to_string",
+        KEY_DSL_COERCE_PIPE_TO_STRING,
         message,
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_COERCE_CHECK_FAILED: &str = "dsl.coerce.check_failed";
 
 /// Shaped-type shape failure inside coercion. Takes the underlying
 /// parser failure verbatim: its indexed path already names the
@@ -4214,11 +5052,13 @@ pub fn coerce_pipe_to_string() -> Diagnostic {
 pub fn coerce_check_failed(reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     Diagnostic::new(
-        "dsl.coerce.check_failed",
+        KEY_DSL_COERCE_CHECK_FAILED,
         reason_text.clone(),
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_EVAL_HOST_RETURN_FAILED: &str = "dsl.eval.host_return_failed";
 
 /// Host return value failing its declared shape. Takes the underlying
 /// shape failure verbatim: the caller-supplied context already names
@@ -4226,21 +5066,25 @@ pub fn coerce_check_failed(reason: &Diagnostic) -> Diagnostic {
 pub fn eval_host_return_failed(reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     Diagnostic::new(
-        "dsl.eval.host_return_failed",
+        KEY_DSL_EVAL_HOST_RETURN_FAILED,
         reason_text.clone(),
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_EVAL_SCOPE_UNDERFLOW: &str = "dsl.eval.scope_underflow";
 
 /// Scope stack empty on pop: an internal invariant, never a user
 /// spelling. Parameterless: no operand varies.
 pub fn eval_scope_underflow() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.scope_underflow",
+        KEY_DSL_EVAL_SCOPE_UNDERFLOW,
         "scope stack underflow during pop".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_REDECLARE_VAR: &str = "dsl.eval.redeclare_var";
 
 /// `LET` redeclaration in one scope. Takes the key; quoting lives
 /// here.
@@ -4249,11 +5093,13 @@ pub fn eval_redeclare_var(key: &str) -> Diagnostic {
         "redeclaration error: ${key} already declared in this scope; use ${key} = ... to mutate"
     );
     Diagnostic::new(
-        "dsl.eval.redeclare_var",
+        KEY_DSL_EVAL_REDECLARE_VAR,
         message,
-        Diagnostic::make_fields(&[("key", key)]),
+        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
     )
 }
+
+pub const KEY_DSL_EVAL_REDECLARE_CONST: &str = "dsl.eval.redeclare_const";
 
 /// `CONST` redeclaration in one scope. Takes the key; the keyword
 /// renders from the shared constant.
@@ -4263,21 +5109,25 @@ pub fn eval_redeclare_const(key: &str) -> Diagnostic {
         oxdock_parser::constants::KEYWORD_CONST,
     );
     Diagnostic::new(
-        "dsl.eval.redeclare_const",
+        KEY_DSL_EVAL_REDECLARE_CONST,
         message,
-        Diagnostic::make_fields(&[("key", key)]),
+        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
     )
 }
+
+pub const KEY_DSL_EVAL_NO_VAR_SCOPE: &str = "dsl.eval.no_var_scope";
 
 /// Declaration with no variable scope on the stack: an internal
 /// invariant, never a user spelling. Parameterless.
 pub fn eval_no_var_scope() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.no_var_scope",
+        KEY_DSL_EVAL_NO_VAR_SCOPE,
         "no variable scope for declaration".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_CONST_MUTATION: &str = "dsl.eval.const_mutation";
 
 /// Refused `CONST` write. Takes the offending binding description;
 /// the keyword renders from the shared constant. Single wording
@@ -4290,11 +5140,13 @@ pub fn eval_const_mutation(what: &str) -> Diagnostic {
         oxdock_parser::constants::KEYWORD_CONST,
     );
     Diagnostic::new(
-        "dsl.eval.const_mutation",
+        KEY_DSL_EVAL_CONST_MUTATION,
         message,
-        Diagnostic::make_fields(&[("what", what)]),
+        Diagnostic::make_fields(&[(FIELD_WHAT, what)]),
     )
 }
+
+pub const KEY_DSL_EVAL_UNDECLARED_DECLARE: &str = "dsl.eval.undeclared_declare";
 
 /// Undeclared variable with a declare-first hint. Takes the key and
 /// the expected declaration shape (`TYPE` for mutation,
@@ -4304,22 +5156,26 @@ pub fn eval_undeclared_declare(key: &str, expected: &str) -> Diagnostic {
         "undeclared variable ${key}: declare it first with {KEYWORD_LET} ${key}: {expected} = ..."
     );
     Diagnostic::new(
-        "dsl.eval.undeclared_declare",
+        KEY_DSL_EVAL_UNDECLARED_DECLARE,
         message,
-        Diagnostic::make_fields(&[("key", key), ("expected", expected)]),
+        Diagnostic::make_fields(&[(FIELD_KEY, key), (FIELD_EXPECTED, expected)]),
     )
 }
+
+pub const KEY_DSL_EVAL_UNDECLARED: &str = "dsl.eval.undeclared";
 
 /// Undeclared variable with no hint. Takes the key; quoting lives
 /// here.
 pub fn eval_undeclared(key: &str) -> Diagnostic {
     let message = format!("undeclared variable ${key}");
     Diagnostic::new(
-        "dsl.eval.undeclared",
+        KEY_DSL_EVAL_UNDECLARED,
         message,
-        Diagnostic::make_fields(&[("key", key)]),
+        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
     )
 }
+
+pub const KEY_DSL_EVAL_LIST_NOT_LIST: &str = "dsl.eval.list_not_list";
 
 /// `LIST_APPEND` on a non-LIST binding. Takes the key and the actual
 /// type name; quoting lives here.
@@ -4327,22 +5183,26 @@ pub fn eval_list_not_list(key: &str, actual: &str) -> Diagnostic {
     let message =
         format!("{KEYWORD_LIST_APPEND} ${key}: variable is {actual}, not {LIST_TYPE_NAME}");
     Diagnostic::new(
-        "dsl.eval.list_not_list",
+        KEY_DSL_EVAL_LIST_NOT_LIST,
         message,
-        Diagnostic::make_fields(&[("key", key), ("actual", actual)]),
+        Diagnostic::make_fields(&[(FIELD_KEY, key), (FIELD_ACTUAL, actual)]),
     )
 }
+
+pub const KEY_DSL_EVAL_LIST_VALUE_NOT_LIST: &str = "dsl.eval.list_value_not_list";
 
 /// `LIST_APPEND` on a binding whose value is not a list buffer.
 /// Takes the key; quoting lives here.
 pub fn eval_list_value_not_list(key: &str) -> Diagnostic {
     let message = format!("{KEYWORD_LIST_APPEND} ${key}: variable is not a {LIST_TYPE_NAME} value");
     Diagnostic::new(
-        "dsl.eval.list_value_not_list",
+        KEY_DSL_EVAL_LIST_VALUE_NOT_LIST,
         message,
-        Diagnostic::make_fields(&[("key", key)]),
+        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
     )
 }
+
+pub const KEY_DSL_EVAL_LIST_ELEMENT_FAILED: &str = "dsl.eval.list_element_failed";
 
 /// Shaped-list element failing its element tag. Takes the underlying
 /// shape failure verbatim: its indexed path already names the
@@ -4350,11 +5210,13 @@ pub fn eval_list_value_not_list(key: &str) -> Diagnostic {
 pub fn eval_list_element_failed(reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     Diagnostic::new(
-        "dsl.eval.list_element_failed",
+        KEY_DSL_EVAL_LIST_ELEMENT_FAILED,
         reason_text.clone(),
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_EVAL_CONST_ARG_BARE_SIGIL: &str = "dsl.eval.const_arg_bare_sigil";
 
 /// Bare word in a placeholder call arg where only `$` reads a binding.
 /// Takes the trimmed source; the parser owns the wording through its
@@ -4362,11 +5224,13 @@ pub fn eval_list_element_failed(reason: &Diagnostic) -> Diagnostic {
 pub fn eval_const_arg_bare_sigil(src: &str) -> Diagnostic {
     let message = bare_sigil_error(src);
     Diagnostic::new(
-        "dsl.eval.const_arg_bare_sigil",
+        KEY_DSL_EVAL_CONST_ARG_BARE_SIGIL,
         message,
-        Diagnostic::make_fields(&[("src", src)]),
+        Diagnostic::make_fields(&[(FIELD_SRC, src)]),
     )
 }
+
+pub const KEY_DSL_EVAL_TEMPLATE_MISSING_KEY: &str = "dsl.eval.template_missing_key";
 
 /// Unresolvable bare key in template expansion. Takes the key and
 /// whether the name bridges from the host environment: the hint names
@@ -4386,17 +5250,19 @@ pub fn eval_template_missing_key(key: &str, env_hint: bool) -> Diagnostic {
         format!("undefined script variable: '{key}'; did you mean '${key}'?")
     };
     Diagnostic::new(
-        "dsl.eval.template_missing_key",
+        KEY_DSL_EVAL_TEMPLATE_MISSING_KEY,
         message,
-        Diagnostic::make_fields(&[("key", key), ("suggestion", &suggestion)]),
+        Diagnostic::make_fields(&[(FIELD_KEY, key), (FIELD_SUGGESTION, &suggestion)]),
     )
 }
+
+pub const KEY_DSL_EVAL_TEMPLATE_EMPTY_PLACEHOLDER: &str = "dsl.eval.template_empty_placeholder";
 
 /// Empty `{{ }}` placeholder. Parameterless: the wording names the
 /// rule.
 pub fn eval_template_empty_placeholder() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.template_empty_placeholder",
+        KEY_DSL_EVAL_TEMPLATE_EMPTY_PLACEHOLDER,
         "empty template placeholder".to_string(),
         Diagnostic::make_fields(&[]),
     )
@@ -4415,21 +5281,47 @@ fn invalid_placeholder_key_message(rest: &str) -> String {
 pub fn eval_template_invalid_key(rest: &str) -> Diagnostic {
     let message = invalid_placeholder_key_message(rest);
     Diagnostic::new(
-        "dsl.eval.template_invalid_key",
+        KEY_EVAL_TEMPLATE_INVALID_KEY,
         message,
-        Diagnostic::make_fields(&[("key", rest)]),
+        Diagnostic::make_fields(&[(FIELD_KEY, rest)]),
     )
 }
+
+pub const KEY_DSL_EVAL_TEMPLATE_EMPTY_ENV: &str = "dsl.eval.template_empty_env";
 
 /// Empty `env:` / `script_env:` name. Parameterless: both prefixes
 /// share this key, and the wording names the empty spelling.
 pub fn eval_template_empty_env() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.template_empty_env",
+        KEY_DSL_EVAL_TEMPLATE_EMPTY_ENV,
         "undefined environment variable: ''".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_TEMPLATE_UNBOUND_SITE: &str = "dsl.eval.template_unbound_site";
+
+/// Static template with no retained lowering: the unit compiled but
+/// the executing scope view holds no such source text, so the run
+/// bypassed template binding. Takes the scope view bundle. Fail-closed:
+/// the caller never silently re-lowers.
+pub fn eval_template_unbound_site(scope: &super::type_binder::ScopeViewId) -> Diagnostic {
+    let message = format!(
+        "static template at {}:{}:{} has no retained lowering; the run bypassed template binding",
+        scope.unit, scope.site.line, scope.site.col
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_TEMPLATE_UNBOUND_SITE,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_UNIT, &scope.unit),
+            (FIELD_LINE, &scope.site.line.to_string()),
+            (FIELD_COL, &scope.site.col.to_string()),
+        ]),
+    )
+}
+
+pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";
 
 /// Bare word in template expansion where only `$` reads a binding.
 /// Takes the trimmed source; the parser owns the wording through its
@@ -4437,22 +5329,26 @@ pub fn eval_template_empty_env() -> Diagnostic {
 pub fn eval_template_bare_sigil(src: &str) -> Diagnostic {
     let message = bare_sigil_error(src);
     Diagnostic::new(
-        "dsl.eval.template_bare_sigil",
+        KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL,
         message,
-        Diagnostic::make_fields(&[("src", src)]),
+        Diagnostic::make_fields(&[(FIELD_SRC, src)]),
     )
 }
+
+pub const KEY_DSL_EVAL_TEMPLATE_PLACEHOLDER_MISS: &str = "dsl.eval.template_placeholder_miss";
 
 /// Placeholder miss classified lazily at runtime. Takes the classified
 /// text verbatim: it already names the module, name, and miss kind,
 /// so no wrapper is added and no source is attached.
 pub fn eval_template_placeholder_miss(text: &str) -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.template_placeholder_miss",
+        KEY_DSL_EVAL_TEMPLATE_PLACEHOLDER_MISS,
         text.to_string(),
-        Diagnostic::make_fields(&[("reason", text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, text)]),
     )
 }
+
+pub const KEY_DSL_STD_PIPE_READ_FAILED: &str = "dsl.std.pipe_read_failed";
 
 /// Pipe input read failure. Takes the invoking function and the
 /// underlying failure.
@@ -4460,11 +5356,13 @@ pub fn std_pipe_read_failed(func: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("{func} cannot read {PIPE_TYPE_NAME} input: {reason_text}");
     Diagnostic::new(
-        "dsl.std.pipe_read_failed",
+        KEY_DSL_STD_PIPE_READ_FAILED,
         message,
-        Diagnostic::make_fields(&[("func", func), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_FUNC, func), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_PIPE_CREATE_FAILED: &str = "dsl.std.pipe_create_failed";
 
 /// Pipe output creation failure. Takes the invoking function and the
 /// underlying failure.
@@ -4472,11 +5370,13 @@ pub fn std_pipe_create_failed(func: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("{func} cannot create {PIPE_TYPE_NAME} output: {reason_text}");
     Diagnostic::new(
-        "dsl.std.pipe_create_failed",
+        KEY_DSL_STD_PIPE_CREATE_FAILED,
         message,
-        Diagnostic::make_fields(&[("func", func), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_FUNC, func), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_PIPE_SPAWN_FAILED: &str = "dsl.std.pipe_spawn_failed";
 
 /// Pump thread spawn failure. Takes the invoking function and the
 /// underlying I/O failure.
@@ -4484,33 +5384,39 @@ pub fn std_pipe_spawn_failed(func: &str, reason: &std::io::Error) -> Diagnostic 
     let reason_text = format!("{reason}");
     let message = format!("{func} cannot spawn pump thread: {reason_text}");
     Diagnostic::new(
-        "dsl.std.pipe_spawn_failed",
+        KEY_DSL_STD_PIPE_SPAWN_FAILED,
         message,
-        Diagnostic::make_fields(&[("func", func), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_FUNC, func), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_PIPE_READER_LOCK_POISONED: &str = "dsl.std.pipe_reader_lock_poisoned";
 
 /// Pipe reader lock poisoned during an eager read. Takes the invoking
 /// function; the poison flag carries no detail.
 pub fn std_pipe_reader_lock_poisoned(func: &str) -> Diagnostic {
     let message = format!("{func} pipe reader lock poisoned");
     Diagnostic::new(
-        "dsl.std.pipe_reader_lock_poisoned",
+        KEY_DSL_STD_PIPE_READER_LOCK_POISONED,
         message,
-        Diagnostic::make_fields(&[("func", func)]),
+        Diagnostic::make_fields(&[(FIELD_FUNC, func)]),
     )
 }
+
+pub const KEY_DSL_STD_PIPE_WRITER_LOCK_POISONED: &str = "dsl.std.pipe_writer_lock_poisoned";
 
 /// Pipe writer lock poisoned during a completed-pipe write. Takes the
 /// invoking function; the poison flag carries no detail.
 pub fn std_pipe_writer_lock_poisoned(func: &str) -> Diagnostic {
     let message = format!("{func} pipe writer lock poisoned");
     Diagnostic::new(
-        "dsl.std.pipe_writer_lock_poisoned",
+        KEY_DSL_STD_PIPE_WRITER_LOCK_POISONED,
         message,
-        Diagnostic::make_fields(&[("func", func)]),
+        Diagnostic::make_fields(&[(FIELD_FUNC, func)]),
     )
 }
+
+pub const KEY_DSL_STD_PUMP_NOT_UTF8: &str = "dsl.std.pump_not_utf8";
 
 /// Text-pump input that is not valid UTF-8. Parameterless: the four
 /// push/flush sites discard the `Utf8Error`, and the pump thread owns
@@ -4518,22 +5424,26 @@ pub fn std_pipe_writer_lock_poisoned(func: &str) -> Diagnostic {
 /// surfacing), so the wording stands alone with no source.
 pub fn std_pump_not_utf8() -> Diagnostic {
     Diagnostic::new(
-        "dsl.std.pump_not_utf8",
+        KEY_DSL_STD_PUMP_NOT_UTF8,
         "text pump input is not valid UTF-8".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_STD_PUMP_WRITER_LOCK_POISONED: &str = "dsl.std.pump_writer_lock_poisoned";
 
 /// Text-pump writer lock poisoned. Parameterless: the poison flag
 /// carries no detail, and the pump thread trips cancellation rather
 /// than surfacing the error.
 pub fn std_pump_writer_lock_poisoned() -> Diagnostic {
     Diagnostic::new(
-        "dsl.std.pump_writer_lock_poisoned",
+        KEY_DSL_STD_PUMP_WRITER_LOCK_POISONED,
         "text pump writer lock poisoned".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_STD_PUMP_WRITE_FAILED: &str = "dsl.std.pump_write_failed";
 
 /// Text-pump write failure. Takes the underlying I/O failure; the
 /// text is inlined, so no source rides along. The `BrokenPipe` arm
@@ -4542,9 +5452,9 @@ pub fn std_pump_write_failed(reason: &std::io::Error) -> Diagnostic {
     let reason_text = format!("{reason}");
     let message = format!("text pump write failed: {reason_text}");
     Diagnostic::new(
-        "dsl.std.pump_write_failed",
+        KEY_DSL_STD_PUMP_WRITE_FAILED,
         message,
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
 
@@ -4562,17 +5472,21 @@ pub fn std_pump_downstream_closed() -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_STD_PUMP_SPILL_DRAIN_FAILED: &str = "dsl.std.pump_spill_drain_failed";
+
 /// Text-pump spill-drain failure. Takes the underlying I/O failure;
 /// the text is inlined, so no source rides along.
 pub fn std_pump_spill_drain_failed(reason: &std::io::Error) -> Diagnostic {
     let reason_text = format!("{reason}");
     let message = format!("text pump spill drain failed: {reason_text}");
     Diagnostic::new(
-        "dsl.std.pump_spill_drain_failed",
+        KEY_DSL_STD_PUMP_SPILL_DRAIN_FAILED,
         message,
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_PUMP_SPILL_FAILED: &str = "dsl.std.pump_spill_failed";
 
 /// Text-pump spill failure. Takes the underlying I/O failure; the
 /// text is inlined, so no source rides along.
@@ -4580,18 +5494,20 @@ pub fn std_pump_spill_failed(reason: &std::io::Error) -> Diagnostic {
     let reason_text = format!("{reason}");
     let message = format!("text pump spill failed: {reason_text}");
     Diagnostic::new(
-        "dsl.std.pump_spill_failed",
+        KEY_DSL_STD_PUMP_SPILL_FAILED,
         message,
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_PIPE_HANDLE_SPENT: &str = "dsl.std.pipe_handle_spent";
 
 /// Take-twice on an OS pipe half: the descriptor already moved to a
 /// previous binding. Parameterless: every site reports the identical
 /// remedy, so the wording lives here once.
 pub fn std_pipe_handle_spent() -> Diagnostic {
     Diagnostic::new(
-        "dsl.std.pipe_handle_spent",
+        KEY_DSL_STD_PIPE_HANDLE_SPENT,
         format!(
             "OS pipe handle has already been consumed by another binding; declare a fresh {KEYWORD_LET} $x: {PIPE_TYPE_NAME} for a new session"
         ),
@@ -4599,27 +5515,33 @@ pub fn std_pipe_handle_spent() -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_STD_PIPE_NEEDS_PIPE: &str = "dsl.std.pipe_needs_pipe";
+
 /// Host pipe accessor handed a non-PIPE word. Takes the invoking
 /// function and the offending type; quoting lives here.
 pub fn std_pipe_needs_pipe(func: &str, actual: &str) -> Diagnostic {
     let message = format!("host {func} needs a {PIPE_TYPE_NAME} value, got {actual}");
     Diagnostic::new(
-        "dsl.std.pipe_needs_pipe",
+        KEY_DSL_STD_PIPE_NEEDS_PIPE,
         message,
-        Diagnostic::make_fields(&[("func", func), ("actual", actual)]),
+        Diagnostic::make_fields(&[(FIELD_FUNC, func), (FIELD_ACTUAL, actual)]),
     )
 }
+
+pub const KEY_DSL_STD_PIPE_CLOSE_NEEDS_SCRIPT: &str = "dsl.std.pipe_close_needs_script";
 
 /// Force-close on a pipe without a script backend: unbound and OS
 /// handles close by dropping their taken halves. Parameterless: the
 /// single call site names the function in the fixed text.
 pub fn std_pipe_close_needs_script() -> Diagnostic {
     Diagnostic::new(
-        "dsl.std.pipe_close_needs_script",
+        KEY_DSL_STD_PIPE_CLOSE_NEEDS_SCRIPT,
         "host close_pipe needs a script-materialized pipe (unbound and OS handles cannot be force-closed)".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_STD_ASSERT_LOCK_POISONED: &str = "dsl.std.assert_lock_poisoned";
 
 /// Assertion-observer lock poisoned (a worker thread panicked while
 /// holding it). Takes the lock name; every site reports the same
@@ -4627,11 +5549,13 @@ pub fn std_pipe_close_needs_script() -> Diagnostic {
 pub fn std_assert_lock_poisoned(lock: &str) -> Diagnostic {
     let message = format!("{lock} poisoned");
     Diagnostic::new(
-        "dsl.std.assert_lock_poisoned",
+        KEY_DSL_STD_ASSERT_LOCK_POISONED,
         message,
-        Diagnostic::make_fields(&[("lock", lock)]),
+        Diagnostic::make_fields(&[(FIELD_LOCK, lock)]),
     )
 }
+
+pub const KEY_DSL_STD_PIPE_CHUNK_READ_FAILED: &str = "dsl.std.pipe_chunk_read_failed";
 
 /// Chunk read failure inside the eager-read loop. Takes the invoking
 /// function and the underlying I/O failure with `Display` rendering:
@@ -4641,11 +5565,13 @@ pub fn std_pipe_chunk_read_failed(func: &str, reason: &std::io::Error) -> Diagno
     let reason_text = format!("{reason}");
     let message = format!("{func} cannot read {PIPE_TYPE_NAME} input: {reason_text}");
     Diagnostic::new(
-        "dsl.std.pipe_chunk_read_failed",
+        KEY_DSL_STD_PIPE_CHUNK_READ_FAILED,
         message,
-        Diagnostic::make_fields(&[("func", func), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_FUNC, func), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_PIPE_INPUT_NOT_UTF8: &str = "dsl.std.pipe_input_not_utf8";
 
 /// Pipe input that is not valid UTF-8. Takes the invoking function;
 /// the offending bytes carry no displayable detail, so no reason
@@ -4653,11 +5579,13 @@ pub fn std_pipe_chunk_read_failed(func: &str, reason: &std::io::Error) -> Diagno
 pub fn std_pipe_input_not_utf8(func: &str) -> Diagnostic {
     let message = format!("{func} {PIPE_TYPE_NAME} input is not valid UTF-8");
     Diagnostic::new(
-        "dsl.std.pipe_input_not_utf8",
+        KEY_DSL_STD_PIPE_INPUT_NOT_UTF8,
         message,
-        Diagnostic::make_fields(&[("func", func)]),
+        Diagnostic::make_fields(&[(FIELD_FUNC, func)]),
     )
 }
+
+pub const KEY_DSL_STD_PIPE_SPILL_FAILED: &str = "dsl.std.pipe_spill_failed";
 
 /// Spill backlog overflow while staging eager pipe input. Takes the
 /// invoking function and the underlying I/O failure.
@@ -4665,11 +5593,13 @@ pub fn std_pipe_spill_failed(func: &str, reason: &std::io::Error) -> Diagnostic 
     let reason_text = format!("{reason}");
     let message = format!("{func} {PIPE_TYPE_NAME} input exceeds the spill backlog: {reason_text}");
     Diagnostic::new(
-        "dsl.std.pipe_spill_failed",
+        KEY_DSL_STD_PIPE_SPILL_FAILED,
         message,
-        Diagnostic::make_fields(&[("func", func), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_FUNC, func), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_PIPE_WRITE_FAILED: &str = "dsl.std.pipe_write_failed";
 
 /// Completed-pipe write failure. Takes the invoking function and the
 /// underlying I/O failure; `write_all` and `flush` share this key.
@@ -4677,21 +5607,25 @@ pub fn std_pipe_write_failed(func: &str, reason: &std::io::Error) -> Diagnostic 
     let reason_text = format!("{reason}");
     let message = format!("{func} cannot write {PIPE_TYPE_NAME} output: {reason_text}");
     Diagnostic::new(
-        "dsl.std.pipe_write_failed",
+        KEY_DSL_STD_PIPE_WRITE_FAILED,
         message,
-        Diagnostic::make_fields(&[("func", func), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_FUNC, func), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_EVAL_COMPARE_EQUALITY_SHAPE: &str = "dsl.eval.compare_equality_shape";
 
 /// Unreachable `==`/`!=` shape in the strict-equality fallback.
 /// Parameterless: the operands ride the enclosing expression.
 pub fn eval_compare_equality_shape() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.compare_equality_shape",
+        KEY_DSL_EVAL_COMPARE_EQUALITY_SHAPE,
         "internal error: equality shape".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_ORDERING_NEEDS_NUMERIC: &str = "dsl.eval.ordering_needs_numeric";
 
 /// Ordering comparison on non-numeric operands. Takes both operands;
 /// `Debug` rendering lives here.
@@ -4700,132 +5634,158 @@ pub fn eval_ordering_needs_numeric(left: &super::Value, right: &super::Value) ->
         "Type Error: ordering comparison requires Int or Float, found {left:?} and {right:?}"
     );
     Diagnostic::new(
-        "dsl.eval.ordering_needs_numeric",
+        KEY_DSL_EVAL_ORDERING_NEEDS_NUMERIC,
         message,
         Diagnostic::make_fields(&[
-            ("left", &format!("{left:?}")),
-            ("right", &format!("{right:?}")),
+            (FIELD_LEFT, &format!("{left:?}")),
+            (FIELD_RIGHT, &format!("{right:?}")),
         ]),
     )
 }
+
+pub const KEY_DSL_EVAL_UNSTAGED_INT_BOUNDARY: &str = "dsl.eval.unstaged_int_boundary";
 
 /// Unstaged `2^63` boundary literal reaching evaluation. Takes the raw
 /// value; the parser stages negation, so arrival here is internal.
 pub fn eval_unstaged_int_boundary(n: u64) -> Diagnostic {
     let message = format!("internal error: unstaged integer boundary {n}");
     Diagnostic::new(
-        "dsl.eval.unstaged_int_boundary",
+        KEY_DSL_EVAL_UNSTAGED_INT_BOUNDARY,
         message,
-        Diagnostic::make_fields(&[("got", &n.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &n.to_string())]),
     )
 }
+
+pub const KEY_DSL_EVAL_UNDEFINED_VAR: &str = "dsl.eval.undefined_var";
 
 /// Unbound variable read at runtime. Takes the name; the `$` sigil is
 /// part of the template, not the field.
 pub fn eval_undefined_var(name: &str) -> Diagnostic {
     let message = format!("undefined variable ${name}");
     Diagnostic::new(
-        "dsl.eval.undefined_var",
+        KEY_DSL_EVAL_UNDEFINED_VAR,
         message,
-        Diagnostic::make_fields(&[("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
     )
 }
+
+pub const KEY_DSL_EVAL_KEY_NOT_FOUND: &str = "dsl.eval.key_not_found";
 
 /// Missing key on a map read. Takes the key; quoting lives here.
 pub fn eval_key_not_found(key: &str) -> Diagnostic {
     let message = format!("Key '{key}' not found in map");
     Diagnostic::new(
-        "dsl.eval.key_not_found",
+        KEY_DSL_EVAL_KEY_NOT_FOUND,
         message,
-        Diagnostic::make_fields(&[("key", key)]),
+        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
     )
 }
+
+pub const KEY_DSL_EVAL_INVALID_ARRAY_INDEX: &str = "dsl.eval.invalid_array_index";
 
 /// Non-numeric index on a list read. Takes the key; quoting lives here.
 pub fn eval_invalid_array_index(key: &str) -> Diagnostic {
     let message = format!("Invalid array index '{key}'");
     Diagnostic::new(
-        "dsl.eval.invalid_array_index",
+        KEY_DSL_EVAL_INVALID_ARRAY_INDEX,
         message,
-        Diagnostic::make_fields(&[("key", key)]),
+        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
     )
 }
+
+pub const KEY_DSL_EVAL_INDEX_OUT_OF_BOUNDS: &str = "dsl.eval.index_out_of_bounds";
 
 /// Out-of-range index on a list read. Takes the parsed index.
 pub fn eval_index_out_of_bounds(idx: usize) -> Diagnostic {
     let message = format!("Index {idx} out of bounds");
     Diagnostic::new(
-        "dsl.eval.index_out_of_bounds",
+        KEY_DSL_EVAL_INDEX_OUT_OF_BOUNDS,
         message,
-        Diagnostic::make_fields(&[("index", &idx.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_INDEX, &idx.to_string())]),
     )
 }
+
+pub const KEY_DSL_EVAL_TRAVERSE_SCALAR: &str = "dsl.eval.traverse_scalar";
 
 /// Key-path step into a scalar. Takes the key; quoting lives here.
 pub fn eval_traverse_scalar(key: &str) -> Diagnostic {
     let message = format!("Cannot traverse into scalar value at key '{key}'");
     Diagnostic::new(
-        "dsl.eval.traverse_scalar",
+        KEY_DSL_EVAL_TRAVERSE_SCALAR,
         message,
-        Diagnostic::make_fields(&[("key", key)]),
+        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
     )
 }
+
+pub const KEY_DSL_EVAL_PATH_TYPE_NEEDS_ARG: &str = "dsl.eval.path_type_needs_arg";
 
 /// `PATH_TYPE` without its path argument. Parameterless: the arity
 /// shape already names the call, so no operand is attached.
 pub fn eval_path_type_needs_arg() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.path_type_needs_arg",
+        KEY_DSL_EVAL_PATH_TYPE_NEEDS_ARG,
         format!("{FUNC_PATH_TYPE} requires a path argument"),
         Diagnostic::make_fields(&[]),
     )
 }
 
+pub const KEY_DSL_EVAL_PATH_TYPE_NEEDS_STRING: &str = "dsl.eval.path_type_needs_string";
+
 /// `PATH_TYPE` with a non-string path. Parameterless: the value rides
 /// the enclosing call, so no operand is attached.
 pub fn eval_path_type_needs_string() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.path_type_needs_string",
+        KEY_DSL_EVAL_PATH_TYPE_NEEDS_STRING,
         format!("{FUNC_PATH_TYPE} path argument must evaluate to a string"),
         Diagnostic::make_fields(&[]),
     )
 }
 
+pub const KEY_DSL_EVAL_IS_EXEC_NEEDS_ARG: &str = "dsl.eval.is_exec_needs_arg";
+
 /// `IS_EXEC` without its name argument. Parameterless.
 pub fn eval_is_exec_needs_arg() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.is_exec_needs_arg",
+        KEY_DSL_EVAL_IS_EXEC_NEEDS_ARG,
         format!("{FUNC_IS_EXEC} requires a name argument"),
         Diagnostic::make_fields(&[]),
     )
 }
 
+pub const KEY_DSL_EVAL_IS_EXEC_NEEDS_STRING: &str = "dsl.eval.is_exec_needs_string";
+
 /// `IS_EXEC` with a non-string name. Parameterless.
 pub fn eval_is_exec_needs_string() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.is_exec_needs_string",
+        KEY_DSL_EVAL_IS_EXEC_NEEDS_STRING,
         format!("{FUNC_IS_EXEC} name argument must evaluate to a string"),
         Diagnostic::make_fields(&[]),
     )
 }
 
+pub const KEY_DSL_EVAL_PATH_WRITABLE_NEEDS_ARG: &str = "dsl.eval.path_writable_needs_arg";
+
 /// `PATH_WRITABLE` without its path argument. Parameterless.
 pub fn eval_path_writable_needs_arg() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.path_writable_needs_arg",
+        KEY_DSL_EVAL_PATH_WRITABLE_NEEDS_ARG,
         format!("{FUNC_PATH_WRITABLE} requires a path argument"),
         Diagnostic::make_fields(&[]),
     )
 }
 
+pub const KEY_DSL_EVAL_PATH_WRITABLE_NEEDS_STRING: &str = "dsl.eval.path_writable_needs_string";
+
 /// `PATH_WRITABLE` with a non-string path. Parameterless.
 pub fn eval_path_writable_needs_string() -> Diagnostic {
     Diagnostic::new(
-        "dsl.eval.path_writable_needs_string",
+        KEY_DSL_EVAL_PATH_WRITABLE_NEEDS_STRING,
         format!("{FUNC_PATH_WRITABLE} path argument must evaluate to a string"),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_EVAL_PATH_RESOLVE_FAILED: &str = "dsl.eval.path_resolve_failed";
 
 /// Path resolution failure behind the path predicates. Takes the
 /// spelling and the underlying failure; shared by `PATH_TYPE` and
@@ -4834,11 +5794,13 @@ pub fn eval_path_resolve_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("failed to resolve path '{path}': {reason_text}");
     Diagnostic::new(
-        "dsl.eval.path_resolve_failed",
+        KEY_DSL_EVAL_PATH_RESOLVE_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_EVAL_WORKDIR_RESOLVE_FAILED: &str = "dsl.eval.workdir_resolve_failed";
 
 /// Working-directory resolution failure behind `PATH_WRITABLE`'s
 /// upward probe. Takes the underlying failure.
@@ -4846,11 +5808,13 @@ pub fn eval_workdir_resolve_failed(reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     let message = format!("failed to resolve working directory: {reason_text}");
     Diagnostic::new(
-        "dsl.eval.workdir_resolve_failed",
+        KEY_DSL_EVAL_WORKDIR_RESOLVE_FAILED,
         message,
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_EVAL_SCRATCH_MATERIALIZE_FAILED: &str = "dsl.eval.scratch_materialize_failed";
 
 /// Session scratch hierarchy failing to materialize (root plus
 /// `tmp` for seeded `HOME`/`TMPDIR`). Takes the underlying failure
@@ -4858,11 +5822,13 @@ pub fn eval_workdir_resolve_failed(reason: &Diagnostic) -> Diagnostic {
 pub fn eval_scratch_materialize_failed(reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     Diagnostic::new(
-        "dsl.eval.scratch_materialize_failed",
+        KEY_DSL_EVAL_SCRATCH_MATERIALIZE_FAILED,
         reason_text.clone(),
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_EVAL_TASK_CAP_EXCEEDED: &str = "dsl.eval.task_cap_exceeded";
 
 /// Live-task cap refusing a spawn. Takes the configured maximum;
 /// the call site passes the shared constant, so no number is
@@ -4871,52 +5837,62 @@ pub fn eval_task_cap_exceeded(max: u64) -> Diagnostic {
     let message =
         format!("concurrency limit exceeded: maximum of {max} running background tasks allowed");
     Diagnostic::new(
-        "dsl.eval.task_cap_exceeded",
+        KEY_DSL_EVAL_TASK_CAP_EXCEEDED,
         message,
-        Diagnostic::make_fields(&[("max", &max.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_MAX, &max.to_string())]),
     )
 }
+
+pub const KEY_DSL_STD_FORMAT_BYTE_COUNT_NEGATIVE: &str = "dsl.std.format_byte_count_negative";
 
 /// `FORMAT_BYTE_COUNT` with a negative count.
 pub fn std_format_byte_count_negative(bytes: i64) -> Diagnostic {
     let message = format!("{FUNC_FORMAT_BYTE_COUNT} needs a non-negative byte count, got {bytes}");
     Diagnostic::new(
-        "dsl.std.format_byte_count_negative",
+        KEY_DSL_STD_FORMAT_BYTE_COUNT_NEGATIVE,
         message,
-        Diagnostic::make_fields(&[("got", &bytes.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &bytes.to_string())]),
     )
 }
+
+pub const KEY_DSL_STD_FORMAT_DURATION_NEGATIVE: &str = "dsl.std.format_duration_negative";
 
 /// `FORMAT_DURATION` with negative milliseconds.
 pub fn std_format_duration_negative(millis: i64) -> Diagnostic {
     let message = format!("{FUNC_FORMAT_DURATION} needs non-negative milliseconds, got {millis}");
     Diagnostic::new(
-        "dsl.std.format_duration_negative",
+        KEY_DSL_STD_FORMAT_DURATION_NEGATIVE,
         message,
-        Diagnostic::make_fields(&[("got", &millis.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &millis.to_string())]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_DURATION_RANGE: &str = "dsl.std.parse_duration_range";
 
 /// `PARSE_DURATION` out of `INT` range.
 pub fn std_parse_duration_range(text: &str) -> Diagnostic {
     let message = format!("{FUNC_PARSE_DURATION} out of {INT_TYPE_NAME} range: {text:?}");
     Diagnostic::new(
-        "dsl.std.parse_duration_range",
+        KEY_DSL_STD_PARSE_DURATION_RANGE,
         message,
-        Diagnostic::make_fields(&[("got", text)]),
+        Diagnostic::make_fields(&[(FIELD_GOT, text)]),
     )
 }
+
+pub const KEY_DSL_STD_TO_JSON_NON_FINITE_FLOAT: &str = "dsl.std.to_json_non_finite_float";
 
 /// `TO_JSON` on a non-finite float. Takes the float; rendering lives
 /// here.
 pub fn std_to_json_non_finite_float(f: f64) -> Diagnostic {
     let message = format!("{FUNC_TO_JSON} cannot encode non-finite float {f}");
     Diagnostic::new(
-        "dsl.std.to_json_non_finite_float",
+        KEY_DSL_STD_TO_JSON_NON_FINITE_FLOAT,
         message,
-        Diagnostic::make_fields(&[("got", &f.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &f.to_string())]),
     )
 }
+
+pub const KEY_DSL_STD_TO_JSON_UNENCODABLE: &str = "dsl.std.to_json_unencodable";
 
 /// `TO_JSON` on a value outside the template-safe set. Takes the type
 /// name; the admit list lives here.
@@ -4925,44 +5901,52 @@ pub fn std_to_json_unencodable(actual: &str) -> Diagnostic {
         "{FUNC_TO_JSON} cannot encode {actual} values; use {STRING_TYPE_NAME}, {INT_TYPE_NAME}, {FLOAT_TYPE_NAME}, {BOOL_TYPE_NAME}, {LIST_TYPE_NAME}, or {MAP_TYPE_NAME}"
     );
     Diagnostic::new(
-        "dsl.std.to_json_unencodable",
+        KEY_DSL_STD_TO_JSON_UNENCODABLE,
         message,
-        Diagnostic::make_fields(&[("actual", actual)]),
+        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
     )
 }
+
+pub const KEY_DSL_STD_TO_JSON_ENCODE_FAILED: &str = "dsl.std.to_json_encode_failed";
 
 /// `TO_JSON` serialization failure. Takes the underlying failure.
 pub fn std_to_json_encode_failed(reason: &serde_json::Error) -> Diagnostic {
     let reason_text = format!("{reason}");
     let message = format!("encode JSON: {reason_text}");
     Diagnostic::new(
-        "dsl.std.to_json_encode_failed",
+        KEY_DSL_STD_TO_JSON_ENCODE_FAILED,
         message,
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_BASE64_ENCODE_NEEDS_STRING: &str = "dsl.std.base64_encode_needs_string";
 
 /// `BASE64_ENCODE` with a non-string value. Takes the actual type
 /// name.
 pub fn std_base64_encode_needs_string(actual: &str) -> Diagnostic {
     let message = format!("{FUNC_BASE64_ENCODE} expects a {STRING_TYPE_NAME}, got {actual}");
     Diagnostic::new(
-        "dsl.std.base64_encode_needs_string",
+        KEY_DSL_STD_BASE64_ENCODE_NEEDS_STRING,
         message,
-        Diagnostic::make_fields(&[("actual", actual)]),
+        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
     )
 }
+
+pub const KEY_DSL_STD_BASE64_DECODE_NEEDS_STRING: &str = "dsl.std.base64_decode_needs_string";
 
 /// `BASE64_DECODE` with a non-string value. Takes the actual type
 /// name.
 pub fn std_base64_decode_needs_string(actual: &str) -> Diagnostic {
     let message = format!("{FUNC_BASE64_DECODE} expects a {STRING_TYPE_NAME}, got {actual}");
     Diagnostic::new(
-        "dsl.std.base64_decode_needs_string",
+        KEY_DSL_STD_BASE64_DECODE_NEEDS_STRING,
         message,
-        Diagnostic::make_fields(&[("actual", actual)]),
+        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
     )
 }
+
+pub const KEY_DSL_STD_BASE64_DECODE_FAILED: &str = "dsl.std.base64_decode_failed";
 
 /// `BASE64_DECODE` with an undecodable token. Takes the raw input
 /// (`Debug` rendering lives here) and the underlying failure.
@@ -4970,41 +5954,49 @@ pub fn std_base64_decode_failed(input: &str, reason: &base64::DecodeError) -> Di
     let reason_text = format!("{reason}");
     let message = format!("{FUNC_BASE64_DECODE} cannot decode {input:?}: {reason_text}");
     Diagnostic::new(
-        "dsl.std.base64_decode_failed",
+        KEY_DSL_STD_BASE64_DECODE_FAILED,
         message,
-        Diagnostic::make_fields(&[("input", input), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_INPUT, input), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_BASE64_DECODE_NOT_UTF8: &str = "dsl.std.base64_decode_not_utf8";
 
 /// `BASE64_DECODE` with a payload that is not UTF-8. Parameterless:
 /// the input rides the enclosing call.
 pub fn std_base64_decode_not_utf8() -> Diagnostic {
     Diagnostic::new(
-        "dsl.std.base64_decode_not_utf8",
+        KEY_DSL_STD_BASE64_DECODE_NOT_UTF8,
         format!("{FUNC_BASE64_DECODE} decoded bytes are not UTF-8"),
         Diagnostic::make_fields(&[]),
     )
 }
 
+pub const KEY_DSL_STD_LOAD_TOML_NEEDS_ARG: &str = "dsl.std.load_toml_needs_arg";
+
 /// `LOAD_TOML` without its path argument. Parameterless: the arity
 /// shape already names the call, so no operand is attached.
 pub fn std_load_toml_needs_arg() -> Diagnostic {
     Diagnostic::new(
-        "dsl.std.load_toml_needs_arg",
+        KEY_DSL_STD_LOAD_TOML_NEEDS_ARG,
         format!("{FUNC_LOAD_TOML} requires a path argument"),
         Diagnostic::make_fields(&[]),
     )
 }
 
+pub const KEY_DSL_STD_LOAD_TOML_NEEDS_STRING: &str = "dsl.std.load_toml_needs_string";
+
 /// `LOAD_TOML` with a non-string path. Parameterless: the value rides
 /// the enclosing call, so no operand is attached.
 pub fn std_load_toml_needs_string() -> Diagnostic {
     Diagnostic::new(
-        "dsl.std.load_toml_needs_string",
+        KEY_DSL_STD_LOAD_TOML_NEEDS_STRING,
         format!("{FUNC_LOAD_TOML} path argument must evaluate to a string"),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_STD_LOAD_TOML_RESOLVE_FAILED: &str = "dsl.std.load_toml_resolve_failed";
 
 /// `LOAD_TOML` path resolution failure. Takes the spelling and the
 /// underlying failure.
@@ -5012,11 +6004,13 @@ pub fn std_load_toml_resolve_failed(path: &str, reason: &Diagnostic) -> Diagnost
     let reason_text = flatten_chain(reason);
     let message = format!("failed to resolve TOML path '{path}': {reason_text}");
     Diagnostic::new(
-        "dsl.std.load_toml_resolve_failed",
+        KEY_DSL_STD_LOAD_TOML_RESOLVE_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_LOAD_TOML_READ_FAILED: &str = "dsl.std.load_toml_read_failed";
 
 /// `LOAD_TOML` file read failure. Takes the spelling and the
 /// underlying failure.
@@ -5024,11 +6018,13 @@ pub fn std_load_toml_read_failed(path: &str, reason: &Diagnostic) -> Diagnostic 
     let reason_text = flatten_chain(reason);
     let message = format!("failed to read TOML file '{path}': {reason_text}");
     Diagnostic::new(
-        "dsl.std.load_toml_read_failed",
+        KEY_DSL_STD_LOAD_TOML_READ_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_LOAD_TOML_NOT_UTF8: &str = "dsl.std.load_toml_not_utf8";
 
 /// `LOAD_TOML` file with invalid UTF-8. Takes the spelling and the
 /// underlying failure.
@@ -5036,52 +6032,62 @@ pub fn std_load_toml_not_utf8(path: &str, reason: &std::str::Utf8Error) -> Diagn
     let reason_text = format!("{reason}");
     let message = format!("invalid UTF-8 in TOML file '{path}': {reason_text}");
     Diagnostic::new(
-        "dsl.std.load_toml_not_utf8",
+        KEY_DSL_STD_LOAD_TOML_NOT_UTF8,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_TOML_PARSE_FAILED: &str = "dsl.std.toml_parse_failed";
 
 /// TOML content that fails to parse. Takes the underlying failure.
 pub fn std_toml_parse_failed(reason: &toml::de::Error) -> Diagnostic {
     let reason_text = format!("{reason}");
     let message = format!("TOML parse error: {reason_text}");
     Diagnostic::new(
-        "dsl.std.toml_parse_failed",
+        KEY_DSL_STD_TOML_PARSE_FAILED,
         message,
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_TOML_NEEDS_STRING: &str = "dsl.std.parse_toml_needs_string";
 
 /// `PARSE_TOML` with a non-string value. Takes the actual type name.
 pub fn std_parse_toml_needs_string(actual: &str) -> Diagnostic {
     let message = format!("{FUNC_PARSE_TOML} expects a {STRING_TYPE_NAME}, got {actual}");
     Diagnostic::new(
-        "dsl.std.parse_toml_needs_string",
+        KEY_DSL_STD_PARSE_TOML_NEEDS_STRING,
         message,
-        Diagnostic::make_fields(&[("actual", actual)]),
+        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
     )
 }
+
+pub const KEY_DSL_STD_LOAD_JSON_NEEDS_ARG: &str = "dsl.std.load_json_needs_arg";
 
 /// `LOAD_JSON` without its path argument. Parameterless: the arity
 /// shape already names the call, so no operand is attached.
 pub fn std_load_json_needs_arg() -> Diagnostic {
     Diagnostic::new(
-        "dsl.std.load_json_needs_arg",
+        KEY_DSL_STD_LOAD_JSON_NEEDS_ARG,
         format!("{FUNC_LOAD_JSON} requires a path argument"),
         Diagnostic::make_fields(&[]),
     )
 }
 
+pub const KEY_DSL_STD_LOAD_JSON_NEEDS_STRING: &str = "dsl.std.load_json_needs_string";
+
 /// `LOAD_JSON` with a non-string path. Parameterless: the value rides
 /// the enclosing call, so no operand is attached.
 pub fn std_load_json_needs_string() -> Diagnostic {
     Diagnostic::new(
-        "dsl.std.load_json_needs_string",
+        KEY_DSL_STD_LOAD_JSON_NEEDS_STRING,
         format!("{FUNC_LOAD_JSON} path argument must evaluate to a string"),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_STD_LOAD_JSON_RESOLVE_FAILED: &str = "dsl.std.load_json_resolve_failed";
 
 /// `LOAD_JSON` path resolution failure. Takes the spelling and the
 /// underlying failure.
@@ -5089,11 +6095,13 @@ pub fn std_load_json_resolve_failed(path: &str, reason: &Diagnostic) -> Diagnost
     let reason_text = flatten_chain(reason);
     let message = format!("failed to resolve JSON path '{path}': {reason_text}");
     Diagnostic::new(
-        "dsl.std.load_json_resolve_failed",
+        KEY_DSL_STD_LOAD_JSON_RESOLVE_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_LOAD_JSON_READ_FAILED: &str = "dsl.std.load_json_read_failed";
 
 /// `LOAD_JSON` file read failure. Takes the spelling and the
 /// underlying failure.
@@ -5101,11 +6109,13 @@ pub fn std_load_json_read_failed(path: &str, reason: &Diagnostic) -> Diagnostic 
     let reason_text = flatten_chain(reason);
     let message = format!("failed to read JSON file '{path}': {reason_text}");
     Diagnostic::new(
-        "dsl.std.load_json_read_failed",
+        KEY_DSL_STD_LOAD_JSON_READ_FAILED,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_LOAD_JSON_NOT_UTF8: &str = "dsl.std.load_json_not_utf8";
 
 /// `LOAD_JSON` file with invalid UTF-8. Takes the spelling and the
 /// underlying failure.
@@ -5113,52 +6123,62 @@ pub fn std_load_json_not_utf8(path: &str, reason: &std::str::Utf8Error) -> Diagn
     let reason_text = format!("{reason}");
     let message = format!("invalid UTF-8 in JSON file '{path}': {reason_text}");
     Diagnostic::new(
-        "dsl.std.load_json_not_utf8",
+        KEY_DSL_STD_LOAD_JSON_NOT_UTF8,
         message,
-        Diagnostic::make_fields(&[("path", path), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_JSON_PARSE_FAILED: &str = "dsl.std.json_parse_failed";
 
 /// JSON content that fails to parse. Takes the underlying failure.
 pub fn std_json_parse_failed(reason: &serde_json::Error) -> Diagnostic {
     let reason_text = format!("{reason}");
     let message = format!("JSON parse error: {reason_text}");
     Diagnostic::new(
-        "dsl.std.json_parse_failed",
+        KEY_DSL_STD_JSON_PARSE_FAILED,
         message,
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_PARSE_JSON_NEEDS_STRING: &str = "dsl.std.parse_json_needs_string";
 
 /// `PARSE_JSON` with a non-string value. Takes the actual type name.
 pub fn std_parse_json_needs_string(actual: &str) -> Diagnostic {
     let message = format!("{FUNC_PARSE_JSON} expects a {STRING_TYPE_NAME}, got {actual}");
     Diagnostic::new(
-        "dsl.std.parse_json_needs_string",
+        KEY_DSL_STD_PARSE_JSON_NEEDS_STRING,
         message,
-        Diagnostic::make_fields(&[("actual", actual)]),
+        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
     )
 }
+
+pub const KEY_DSL_STD_GLOB_NEEDS_ARG: &str = "dsl.std.glob_needs_arg";
 
 /// `GLOB` without its pattern argument. Parameterless: the arity
 /// shape already names the call, so no operand is attached.
 pub fn std_glob_needs_arg() -> Diagnostic {
     Diagnostic::new(
-        "dsl.std.glob_needs_arg",
+        KEY_DSL_STD_GLOB_NEEDS_ARG,
         format!("{FUNC_GLOB} requires a pattern argument"),
         Diagnostic::make_fields(&[]),
     )
 }
 
+pub const KEY_DSL_STD_GLOB_NEEDS_STRING: &str = "dsl.std.glob_needs_string";
+
 /// `GLOB` with a non-string pattern. Parameterless: the value rides
 /// the enclosing call, so no operand is attached.
 pub fn std_glob_needs_string() -> Diagnostic {
     Diagnostic::new(
-        "dsl.std.glob_needs_string",
+        KEY_DSL_STD_GLOB_NEEDS_STRING,
         format!("{FUNC_GLOB} pattern argument must evaluate to a string"),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_STD_GLOB_RESOLVE_FAILED: &str = "dsl.std.glob_resolve_failed";
 
 /// `GLOB` root-resolution failure. Takes the underlying failure
 /// verbatim: it already names the root and the cause, so no wrapper
@@ -5166,11 +6186,13 @@ pub fn std_glob_needs_string() -> Diagnostic {
 pub fn std_glob_resolve_failed(reason: &Diagnostic) -> Diagnostic {
     let reason_text = flatten_chain(reason);
     Diagnostic::new(
-        "dsl.std.glob_resolve_failed",
+        KEY_DSL_STD_GLOB_RESOLVE_FAILED,
         reason_text.clone(),
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_GLOB_LIST_FAILED: &str = "dsl.std.glob_list_failed";
 
 /// `GLOB` listing failure. Takes the underlying I/O failure verbatim:
 /// the bare propagation it replaces carried no `GLOB` prefix, so none
@@ -5178,11 +6200,13 @@ pub fn std_glob_resolve_failed(reason: &Diagnostic) -> Diagnostic {
 pub fn std_glob_list_failed(reason: &std::io::Error) -> Diagnostic {
     let reason_text = format!("{reason}");
     Diagnostic::new(
-        "dsl.std.glob_list_failed",
+        KEY_DSL_STD_GLOB_LIST_FAILED,
         reason_text.clone(),
-        Diagnostic::make_fields(&[("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_STD_HAS_KEY_NEEDS_MAP: &str = "dsl.std.has_key_needs_map";
 
 /// `HAS_KEY` with a non-map first argument. Takes the actual type name.
 pub fn std_has_key_needs_map(actual: &str) -> Diagnostic {
@@ -5191,11 +6215,13 @@ pub fn std_has_key_needs_map(actual: &str) -> Diagnostic {
         MAP_TYPE_NAME
     );
     Diagnostic::new(
-        "dsl.std.has_key_needs_map",
+        KEY_DSL_STD_HAS_KEY_NEEDS_MAP,
         message,
-        Diagnostic::make_fields(&[("actual", actual)]),
+        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
     )
 }
+
+pub const KEY_DSL_STD_MAP_SET_NEEDS_MAP: &str = "dsl.std.map_set_needs_map";
 
 /// `MAP_SET` with a non-map first argument. Takes the actual type name.
 pub fn std_map_set_needs_map(actual: &str) -> Diagnostic {
@@ -5204,21 +6230,25 @@ pub fn std_map_set_needs_map(actual: &str) -> Diagnostic {
         MAP_TYPE_NAME
     );
     Diagnostic::new(
-        "dsl.std.map_set_needs_map",
+        KEY_DSL_STD_MAP_SET_NEEDS_MAP,
         message,
-        Diagnostic::make_fields(&[("actual", actual)]),
+        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
     )
 }
+
+pub const KEY_DSL_STD_MAP_SET_DUPLICATE: &str = "dsl.std.map_set_duplicate";
 
 /// `MAP_SET` on a duplicate key. Takes the rejected key.
 pub fn std_map_set_duplicate(key: &str) -> Diagnostic {
     let message = format!("{FUNC_MAP_SET} duplicate key '{key}'");
     Diagnostic::new(
-        "dsl.std.map_set_duplicate",
+        KEY_DSL_STD_MAP_SET_DUPLICATE,
         message,
-        Diagnostic::make_fields(&[("key", key)]),
+        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
     )
 }
+
+pub const KEY_DSL_STD_MERGE_MAPS_NEEDS_LIST: &str = "dsl.std.merge_maps_needs_list";
 
 /// `MERGE_MAPS` with a non-list argument. Takes the actual type name.
 pub fn std_merge_maps_needs_list(actual: &str) -> Diagnostic {
@@ -5227,22 +6257,26 @@ pub fn std_merge_maps_needs_list(actual: &str) -> Diagnostic {
         LIST_TYPE_NAME, MAP_TYPE_NAME
     );
     Diagnostic::new(
-        "dsl.std.merge_maps_needs_list",
+        KEY_DSL_STD_MERGE_MAPS_NEEDS_LIST,
         message,
-        Diagnostic::make_fields(&[("actual", actual)]),
+        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
     )
 }
+
+pub const KEY_DSL_STD_MERGE_MAPS_NEEDS_MAP: &str = "dsl.std.merge_maps_needs_map";
 
 /// `MERGE_MAPS` element that is not a map. Takes the position and the
 /// actual type name.
 pub fn std_merge_maps_needs_map(index: usize, actual: &str) -> Diagnostic {
     let message = format!("{FUNC_MERGE_MAPS} element {index} is {actual}, not {MAP_TYPE_NAME}");
     Diagnostic::new(
-        "dsl.std.merge_maps_needs_map",
+        KEY_DSL_STD_MERGE_MAPS_NEEDS_MAP,
         message,
-        Diagnostic::make_fields(&[("index", &index.to_string()), ("actual", actual)]),
+        Diagnostic::make_fields(&[(FIELD_INDEX, &index.to_string()), (FIELD_ACTUAL, actual)]),
     )
 }
+
+pub const KEY_DSL_STD_MERGE_MAPS_DUPLICATE: &str = "dsl.std.merge_maps_duplicate";
 
 /// `MERGE_MAPS` duplicate under `fail_on_duplicate`. Takes the
 /// repeated key.
@@ -5251,11 +6285,13 @@ pub fn std_merge_maps_duplicate(key: &str) -> Diagnostic {
         "duplicate values key '{key}'; later files must not repeat it under fail_on_duplicate"
     );
     Diagnostic::new(
-        "dsl.std.merge_maps_duplicate",
+        KEY_DSL_STD_MERGE_MAPS_DUPLICATE,
         message,
-        Diagnostic::make_fields(&[("key", key)]),
+        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
     )
 }
+
+pub const KEY_DSL_STD_TEXT_INVALID_PATTERN: &str = "dsl.std.text_invalid_pattern";
 
 /// Invalid regex pattern. Takes the invoking function, the pattern,
 /// and the underlying failure; `Debug` rendering of the pattern and
@@ -5264,62 +6300,72 @@ pub fn std_text_invalid_pattern(func: &str, pattern: &str, reason: &regex::Error
     let reason_text = format!("{reason}");
     let message = format!("{func} invalid pattern {pattern:?}: {reason_text}");
     Diagnostic::new(
-        "dsl.std.text_invalid_pattern",
+        KEY_DSL_STD_TEXT_INVALID_PATTERN,
         message,
         Diagnostic::make_fields(&[
-            ("func", func),
-            ("pattern", pattern),
-            ("reason", &reason_text),
+            (FIELD_FUNC, func),
+            (FIELD_PATTERN, pattern),
+            (FIELD_REASON, &reason_text),
         ]),
     )
 }
+
+pub const KEY_DSL_STD_TEXT_NEEDS_SEARCH: &str = "dsl.std.text_needs_search";
 
 /// Literal replacement with an empty search string. Takes the
 /// invoking function.
 pub fn std_text_needs_search(func: &str) -> Diagnostic {
     let message = format!("{func} needs a non-empty search string");
     Diagnostic::new(
-        "dsl.std.text_needs_search",
+        KEY_DSL_STD_TEXT_NEEDS_SEARCH,
         message,
-        Diagnostic::make_fields(&[("func", func)]),
+        Diagnostic::make_fields(&[(FIELD_FUNC, func)]),
     )
 }
+
+pub const KEY_DSL_STD_TEXT_NEEDS_NEEDLE: &str = "dsl.std.text_needs_needle";
 
 /// Literal counting with an empty needle. Takes the invoking function.
 pub fn std_text_needs_needle(func: &str) -> Diagnostic {
     let message = format!("{func} needs a non-empty needle");
     Diagnostic::new(
-        "dsl.std.text_needs_needle",
+        KEY_DSL_STD_TEXT_NEEDS_NEEDLE,
         message,
-        Diagnostic::make_fields(&[("func", func)]),
+        Diagnostic::make_fields(&[(FIELD_FUNC, func)]),
     )
 }
+
+pub const KEY_DSL_STD_TEXT_NEEDS_ONE_BASED_START: &str = "dsl.std.text_needs_one_based_start";
 
 /// Line slicing with a zero or negative start. Takes the invoking
 /// function and the rejected start.
 pub fn std_text_needs_one_based_start(func: &str, from: i64) -> Diagnostic {
     let message = format!("{func} needs a 1-based start line, got {from}");
     Diagnostic::new(
-        "dsl.std.text_needs_one_based_start",
+        KEY_DSL_STD_TEXT_NEEDS_ONE_BASED_START,
         message,
-        Diagnostic::make_fields(&[("func", func), ("from", &from.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_FUNC, func), (FIELD_FROM, &from.to_string())]),
     )
 }
+
+pub const KEY_DSL_STD_TEXT_NEEDS_ORDERED_RANGE: &str = "dsl.std.text_needs_ordered_range";
 
 /// Line slicing with the start past the end. Takes the invoking
 /// function and the rejected range.
 pub fn std_text_needs_ordered_range(func: &str, from: i64, to: i64) -> Diagnostic {
     let message = format!("{func} needs start <= end, got {from}..={to}");
     Diagnostic::new(
-        "dsl.std.text_needs_ordered_range",
+        KEY_DSL_STD_TEXT_NEEDS_ORDERED_RANGE,
         message,
         Diagnostic::make_fields(&[
-            ("func", func),
-            ("from", &from.to_string()),
-            ("to", &to.to_string()),
+            (FIELD_FUNC, func),
+            (FIELD_FROM, &from.to_string()),
+            (FIELD_TO, &to.to_string()),
         ]),
     )
 }
+
+pub const KEY_DSL_STD_PIPE_NEEDS_STEP_IO: &str = "dsl.std.pipe_needs_step_io";
 
 /// Refusal for pipe words reaching a template projection: one message
 /// for every mirror op, so the boundary cannot drift per function.
@@ -5329,11 +6375,13 @@ pub fn std_pipe_needs_step_io(func: &str) -> Diagnostic {
         "{func} on {PIPE_TYPE_NAME} input needs step IO, unavailable to placeholder calls; pass a {STRING_TYPE_NAME} there"
     );
     Diagnostic::new(
-        "dsl.std.pipe_needs_step_io",
+        KEY_DSL_STD_PIPE_NEEDS_STEP_IO,
         message,
-        Diagnostic::make_fields(&[("func", func)]),
+        Diagnostic::make_fields(&[(FIELD_FUNC, func)]),
     )
 }
+
+pub const KEY_DSL_JSON_HANDLE_NEEDS_OBJECT: &str = "dsl.json.handle_needs_object";
 
 /// `HANDLE` typed JSON decode on a non-object. Takes the offending
 /// JSON value; `Display` rendering lives here.
@@ -5342,17 +6390,19 @@ pub fn json_handle_needs_object(other: &serde_json::Value) -> Diagnostic {
         "{HANDLE_TYPE_NAME} argument must be an object like {{\"task_id\": 7}}, got {other}"
     );
     Diagnostic::new(
-        "dsl.json.handle_needs_object",
+        KEY_DSL_JSON_HANDLE_NEEDS_OBJECT,
         message,
-        Diagnostic::make_fields(&[("got", &other.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_GOT, &other.to_string())]),
     )
 }
+
+pub const KEY_DSL_JSON_HANDLE_EXACT_SHAPE: &str = "dsl.json.handle_exact_shape";
 
 /// `HANDLE` typed JSON decode on a wrong-shaped object. Parameterless:
 /// the exact `{"task_id": N}` spelling lives here.
 pub fn json_handle_exact_shape() -> Diagnostic {
     Diagnostic::new(
-        "dsl.json.handle_exact_shape",
+        KEY_DSL_JSON_HANDLE_EXACT_SHAPE,
         format!(
             "{HANDLE_TYPE_NAME} argument must be exactly {{\"task_id\": N}} with no other keys"
         ),
@@ -5360,37 +6410,45 @@ pub fn json_handle_exact_shape() -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_JSON_HANDLE_TASK_ID_POSITIVE: &str = "dsl.json.handle_task_id_positive";
+
 /// `HANDLE` typed JSON decode on a non-positive `task_id`.
 /// Parameterless: the backticked spelling lives here.
 pub fn json_handle_task_id_positive() -> Diagnostic {
     Diagnostic::new(
-        "dsl.json.handle_task_id_positive",
+        KEY_DSL_JSON_HANDLE_TASK_ID_POSITIVE,
         format!("{HANDLE_TYPE_NAME} argument `task_id` must be a positive integer"),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_JSON_HANDLE_ENCODE_NEEDS_HANDLE: &str = "dsl.json.handle_encode_needs_handle";
 
 /// Typed JSON encode of a non-handle as `HANDLE`. Takes the type name;
 /// quoting lives here.
 pub fn json_handle_encode_needs_handle(actual: &str) -> Diagnostic {
     let message = format!("cannot encode {actual} as {HANDLE_TYPE_NAME}; expected a task handle");
     Diagnostic::new(
-        "dsl.json.handle_encode_needs_handle",
+        KEY_DSL_JSON_HANDLE_ENCODE_NEEDS_HANDLE,
         message,
-        Diagnostic::make_fields(&[("actual", actual)]),
+        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_NOT_IN_CLOSURE: &str = "dsl.import.not_in_closure";
 
 /// IMPORT naming a file outside the static import closure. Takes the
 /// path; the closure wording lives here.
 pub fn import_not_in_closure(path: &str) -> Diagnostic {
     let message = format!("{KEYWORD_IMPORT} `{path}` cannot be read: not in the import closure");
     Diagnostic::new(
-        "dsl.import.not_in_closure",
+        KEY_DSL_IMPORT_NOT_IN_CLOSURE,
         message,
-        Diagnostic::make_fields(&[("path", path)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path)]),
     )
 }
+
+pub const KEY_DSL_IMPORT_EXPORT_TYPE_MISMATCH: &str = "dsl.import.export_type_mismatch";
 
 /// IMPORT `EXPORT TYPE` naming no top-level `TYPE` in that file.
 pub fn import_export_type_mismatch(path: &str, name: &str) -> Diagnostic {
@@ -5398,11 +6456,13 @@ pub fn import_export_type_mismatch(path: &str, name: &str) -> Diagnostic {
         "{KEYWORD_IMPORT} `{path}` {KEYWORD_EXPORT} {KEYWORD_TYPE} `{name}` does not match any top-level {KEYWORD_TYPE} in that file"
     );
     Diagnostic::new(
-        "dsl.import.export_type_mismatch",
+        KEY_DSL_IMPORT_EXPORT_TYPE_MISMATCH,
         message,
-        Diagnostic::make_fields(&[("path", path), ("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_NAME, name)]),
     )
 }
+
+pub const KEY_DSL_CHECK_VAR_TAG: &str = "dsl.check.var_tag";
 
 /// Static variable declaration type resolution failure. Takes the
 /// variable name and the underlying failure. By value: same
@@ -5411,11 +6471,13 @@ pub fn check_var_tag(var: &str, reason: Diagnostic) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("variable `${var}`: {reason_text}");
     Diagnostic::new(
-        "dsl.check.var_tag",
+        KEY_DSL_CHECK_VAR_TAG,
         message,
-        Diagnostic::make_fields(&[("var", var), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_VAR, var), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_CHECK_FUNC_TAG: &str = "dsl.check.func_tag";
 
 /// Static function tag resolution failure. Takes the function name
 /// and the underlying failure. By value: tag failures are
@@ -5425,11 +6487,13 @@ pub fn check_func_tag(name: &str, reason: Diagnostic) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("function `{name}`: {reason_text}");
     Diagnostic::new(
-        "dsl.check.func_tag",
+        KEY_DSL_CHECK_FUNC_TAG,
         message,
-        Diagnostic::make_fields(&[("function", name), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, name), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_CHECK_STEP_WRAP: &str = "dsl.check.step_wrap";
 
 /// Static step-attributed passthrough. Takes the 1-based step number
 /// and the underlying failure; the `step N` prefix lives here.
@@ -5438,11 +6502,16 @@ pub fn check_step_wrap(step: usize, reason: Diagnostic) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("step {step}: {reason_text}");
     Diagnostic::new(
-        "dsl.check.step_wrap",
+        KEY_DSL_CHECK_STEP_WRAP,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string()), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[
+            (FIELD_STEP, &step.to_string()),
+            (FIELD_REASON, &reason_text),
+        ]),
     )
 }
+
+pub const KEY_DSL_CHECK_CTX_WRAP: &str = "dsl.check.ctx_wrap";
 
 /// Static context-attributed passthrough. Takes the context prefix
 /// (a file key, `at()`, `step N, line L, col C`) and the underlying
@@ -5454,11 +6523,13 @@ pub fn check_ctx_wrap(ctx: &str, reason: &Diagnostic) -> Diagnostic {
     let reason_text = format!("{reason:#}");
     let message = format!("{ctx}: {reason_text}");
     Diagnostic::new(
-        "dsl.check.ctx_wrap",
+        KEY_DSL_CHECK_CTX_WRAP,
         message,
-        Diagnostic::make_fields(&[("ctx", ctx), ("reason", &reason_text)]),
+        Diagnostic::make_fields(&[(FIELD_CTX, ctx), (FIELD_REASON, &reason_text)]),
     )
 }
+
+pub const KEY_DSL_CHECK_EXACT_MISMATCH: &str = "dsl.check.exact_mismatch";
 
 /// Static exact-shape mismatch. Takes the context and both sides;
 /// structural rendering and quoting live here.
@@ -5467,11 +6538,17 @@ pub fn check_exact_mismatch(ctx: &str, expected: &TypeTag, actual: &TypeTag) -> 
     let act = render_structural(actual);
     let message = format!("{ctx}: TypeMismatch: expected `{exp}`, got `{act}`");
     Diagnostic::new(
-        "dsl.check.exact_mismatch",
+        KEY_DSL_CHECK_EXACT_MISMATCH,
         message,
-        Diagnostic::make_fields(&[("ctx", ctx), ("expected", &exp), ("actual", &act)]),
+        Diagnostic::make_fields(&[
+            (FIELD_CTX, ctx),
+            (FIELD_EXPECTED, &exp),
+            (FIELD_ACTUAL, &act),
+        ]),
     )
 }
+
+pub const KEY_DSL_CHECK_CANNOT_UNIFY: &str = "dsl.check.cannot_unify";
 
 /// Static unification failure. Takes the context and both sides;
 /// structural rendering and quoting live here.
@@ -5480,11 +6557,13 @@ pub fn check_cannot_unify(ctx: &str, left: &TypeTag, right: &TypeTag) -> Diagnos
     let r = render_structural(right);
     let message = format!("{ctx}: cannot unify `{l}` and `{r}`");
     Diagnostic::new(
-        "dsl.check.cannot_unify",
+        KEY_DSL_CHECK_CANNOT_UNIFY,
         message,
-        Diagnostic::make_fields(&[("ctx", ctx), ("left", &l), ("right", &r)]),
+        Diagnostic::make_fields(&[(FIELD_CTX, ctx), (FIELD_LEFT, &l), (FIELD_RIGHT, &r)]),
     )
 }
+
+pub const KEY_DSL_CHECK_UNDEFINED_VAR: &str = "dsl.check.undefined_var";
 
 /// Static undeclared variable read. Takes the location prefix
 /// (`step N: ` or empty in RPN contexts) and the key; the `$` sigil
@@ -5492,11 +6571,13 @@ pub fn check_cannot_unify(ctx: &str, left: &TypeTag, right: &TypeTag) -> Diagnos
 pub fn check_undefined_var(prefix: &str, key: &str) -> Diagnostic {
     let message = format!("{prefix}undefined variable `${key}`");
     Diagnostic::new(
-        "dsl.check.undefined_var",
+        KEY_DSL_CHECK_UNDEFINED_VAR,
         message,
-        Diagnostic::make_fields(&[("prefix", prefix), ("key", key)]),
+        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix), (FIELD_KEY, key)]),
     )
 }
+
+pub const KEY_DSL_CHECK_VAR_NOT_GUARANTEED: &str = "dsl.check.var_not_guaranteed";
 
 /// Static definite-unbound read: the name binds on no reachable path.
 /// Takes the key; quoting lives here.
@@ -5505,11 +6586,13 @@ pub fn check_var_not_guaranteed(key: &str) -> Diagnostic {
         "variable `${key}` is not guaranteed to be defined on all reachable paths for this step"
     );
     Diagnostic::new(
-        "dsl.check.var_not_guaranteed",
+        KEY_DSL_CHECK_VAR_NOT_GUARANTEED,
         message,
-        Diagnostic::make_fields(&[("key", key)]),
+        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
     )
 }
+
+pub const KEY_DSL_CHECK_UNKNOWN_FIELD: &str = "dsl.check.unknown_field";
 
 /// Static key-path field miss. Takes the location prefix, the part,
 /// and the record fields; the expected-names join lives here.
@@ -5521,44 +6604,56 @@ pub fn check_unknown_field(prefix: &str, part: &str, fields: &[Field]) -> Diagno
         .join(", ");
     let message = format!("{prefix}unknown field `{part}`; expected fields: {expected}");
     Diagnostic::new(
-        "dsl.check.unknown_field",
+        KEY_DSL_CHECK_UNKNOWN_FIELD,
         message,
-        Diagnostic::make_fields(&[("prefix", prefix), ("part", part), ("expected", &expected)]),
+        Diagnostic::make_fields(&[
+            (FIELD_PREFIX, prefix),
+            (FIELD_PART, part),
+            (FIELD_EXPECTED, &expected),
+        ]),
     )
 }
+
+pub const KEY_DSL_CHECK_INVALID_ARRAY_INDEX: &str = "dsl.check.invalid_array_index";
 
 /// Static key-path index miss. Takes the location prefix and the
 /// part; quoting lives here.
 pub fn check_invalid_array_index(prefix: &str, part: &str) -> Diagnostic {
     let message = format!("{prefix}invalid array index `{part}`");
     Diagnostic::new(
-        "dsl.check.invalid_array_index",
+        KEY_DSL_CHECK_INVALID_ARRAY_INDEX,
         message,
-        Diagnostic::make_fields(&[("prefix", prefix), ("part", part)]),
+        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix), (FIELD_PART, part)]),
     )
 }
+
+pub const KEY_DSL_CHECK_CANNOT_TRAVERSE: &str = "dsl.check.cannot_traverse";
 
 /// Static key-path traversal through a scalar. Takes the location
 /// prefix and the part; quoting lives here.
 pub fn check_cannot_traverse(prefix: &str, part: &str) -> Diagnostic {
     let message = format!("{prefix}cannot traverse into scalar value at key `{part}`");
     Diagnostic::new(
-        "dsl.check.cannot_traverse",
+        KEY_DSL_CHECK_CANNOT_TRAVERSE,
         message,
-        Diagnostic::make_fields(&[("prefix", prefix), ("part", part)]),
+        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix), (FIELD_PART, part)]),
     )
 }
+
+pub const KEY_DSL_CHECK_DUPLICATE_FUNC: &str = "dsl.check.duplicate_func";
 
 /// Static duplicate function across imports. Takes the key and the
 /// display path; quoting lives here.
 pub fn check_duplicate_func(key: &str, display: &str) -> Diagnostic {
     let message = format!("duplicate function `{key}` from `{display}` collides across imports");
     Diagnostic::new(
-        "dsl.check.duplicate_func",
+        KEY_DSL_CHECK_DUPLICATE_FUNC,
         message,
-        Diagnostic::make_fields(&[("key", key), ("display", display)]),
+        Diagnostic::make_fields(&[(FIELD_KEY, key), (FIELD_DISPLAY, display)]),
     )
 }
+
+pub const KEY_DSL_CHECK_REDECLARE_CONST: &str = "dsl.check.redeclare_const";
 
 /// Static `CONST` redeclaration. Takes the 1-based step number and the
 /// key; quoting lives here.
@@ -5567,11 +6662,13 @@ pub fn check_redeclare_const(step: usize, key: &str) -> Diagnostic {
         "step {step}: redeclaration error: `{key}` is a {KEYWORD_CONST} binding and cannot be redeclared; {KEYWORD_CONST} and {KEYWORD_LET} share one namespace"
     );
     Diagnostic::new(
-        "dsl.check.redeclare_const",
+        KEY_DSL_CHECK_REDECLARE_CONST,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string()), ("key", key)]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_KEY, key)]),
     )
 }
+
+pub const KEY_DSL_CHECK_REDECLARE_LET: &str = "dsl.check.redeclare_let";
 
 /// Static `LET` redeclaration. Takes the 1-based step number and the
 /// key; the `$` sigil and quoting live here.
@@ -5580,11 +6677,13 @@ pub fn check_redeclare_let(step: usize, key: &str) -> Diagnostic {
         "step {step}: redeclaration error: `${key}` already declared in this scope; use `${key}` = ... to mutate"
     );
     Diagnostic::new(
-        "dsl.check.redeclare_let",
+        KEY_DSL_CHECK_REDECLARE_LET,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string()), ("key", key)]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_KEY, key)]),
     )
 }
+
+pub const KEY_DSL_CHECK_UNDECLARED_ENV: &str = "dsl.check.undeclared_env";
 
 /// Static undeclared environment read. Takes the step position, the
 /// scope label, the source prefix (`env:`/`script_env:`), and the
@@ -5594,26 +6693,30 @@ pub fn check_undeclared_env(pos: &str, label: &str, prefix: &str, name: &str) ->
         "{pos} in {label}: uses undeclared environment variable `{prefix}{name}`: declare it first with {KEYWORD_ENV} or {KEYWORD_INHERIT_ENV}"
     );
     Diagnostic::new(
-        "dsl.check.undeclared_env",
+        KEY_DSL_CHECK_UNDECLARED_ENV,
         message,
         Diagnostic::make_fields(&[
-            ("pos", pos),
-            ("scope", label),
-            ("prefix", prefix),
-            ("name", name),
+            (FIELD_POS, pos),
+            (FIELD_SCOPE, label),
+            (FIELD_PREFIX, prefix),
+            (FIELD_NAME, name),
         ]),
     )
 }
+
+pub const KEY_DSL_CHECK_EMPTY_PLACEHOLDER_VAR: &str = "dsl.check.empty_placeholder_var";
 
 /// Static empty placeholder variable. Parameterless: the wording is
 /// fixed.
 pub fn check_empty_placeholder_var() -> Diagnostic {
     Diagnostic::new(
-        "dsl.check.empty_placeholder_var",
+        KEY_DSL_CHECK_EMPTY_PLACEHOLDER_VAR,
         "invalid placeholder variable: empty variable reference".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_CHECK_INVALID_PLACEHOLDER_KEY: &str = "dsl.check.invalid_placeholder_key";
 
 /// Static malformed placeholder key. Takes the post-`$` rest; quoting
 /// lives here. Single owner with the runtime twin
@@ -5621,32 +6724,38 @@ pub fn check_empty_placeholder_var() -> Diagnostic {
 pub fn check_invalid_placeholder_key(rest: &str) -> Diagnostic {
     let message = invalid_placeholder_key_message(rest);
     Diagnostic::new(
-        "dsl.check.invalid_placeholder_key",
+        KEY_DSL_CHECK_INVALID_PLACEHOLDER_KEY,
         message,
-        Diagnostic::make_fields(&[("key", rest)]),
+        Diagnostic::make_fields(&[(FIELD_KEY, rest)]),
     )
 }
+
+pub const KEY_DSL_CHECK_BARE_SIGIL: &str = "dsl.check.bare_sigil";
 
 /// Static bare-sigil read. Takes the shaped source; the hint wording
 /// lives with the template owner.
 pub fn check_bare_sigil(src: &str) -> Diagnostic {
     let message = oxdock_parser::template::bare_sigil_error(src);
     Diagnostic::new(
-        "dsl.check.bare_sigil",
+        KEY_DSL_CHECK_BARE_SIGIL,
         message,
-        Diagnostic::make_fields(&[("src", src)]),
+        Diagnostic::make_fields(&[(FIELD_SRC, src)]),
     )
 }
+
+pub const KEY_DSL_CHECK_UNDEFINED_SCRIPT_VAR: &str = "dsl.check.undefined_script_var";
 
 /// Static bare template head. Takes the key; quoting lives here.
 pub fn check_undefined_script_var(key: &str) -> Diagnostic {
     let message = format!("undefined script variable: `{key}`");
     Diagnostic::new(
-        "dsl.check.undefined_script_var",
+        KEY_DSL_CHECK_UNDEFINED_SCRIPT_VAR,
         message,
-        Diagnostic::make_fields(&[("key", key)]),
+        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
     )
 }
+
+pub const KEY_DSL_CHECK_PLACEHOLDER_UNKNOWN: &str = "dsl.check.placeholder_unknown";
 
 /// Static unknown placeholder call. Takes the qualified name; quoting
 /// lives here. The runtime path lists known functions; the static
@@ -5654,11 +6763,13 @@ pub fn check_undefined_script_var(key: &str) -> Diagnostic {
 pub fn check_placeholder_unknown(qualified: &str) -> Diagnostic {
     let message = format!("unknown placeholder function `{qualified}`");
     Diagnostic::new(
-        "dsl.check.placeholder_unknown",
+        KEY_DSL_CHECK_PLACEHOLDER_UNKNOWN,
         message,
-        Diagnostic::make_fields(&[("name", qualified)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, qualified)]),
     )
 }
+
+pub const KEY_DSL_CHECK_DISJOINT_ALIAS_MISS: &str = "dsl.check.disjoint_alias_miss";
 
 /// Static disjoint platform-alias miss. Takes the alias, base, holder
 /// files, host flag, and script probe; the miss wording lives with
@@ -5675,11 +6786,17 @@ pub fn check_disjoint_alias_miss(
         module, name, base, files, has_host, is_script,
     );
     Diagnostic::new(
-        "dsl.check.disjoint_alias_miss",
+        KEY_DSL_CHECK_DISJOINT_ALIAS_MISS,
         message,
-        Diagnostic::make_fields(&[("alias", module), ("name", name), ("base", base)]),
+        Diagnostic::make_fields(&[
+            (FIELD_ALIAS, module),
+            (FIELD_NAME, name),
+            (FIELD_BASE, base),
+        ]),
     )
 }
+
+pub const KEY_DSL_CHECK_PLACEHOLDER_MISS: &str = "dsl.check.placeholder_miss";
 
 /// Static described placeholder miss. Takes the module, name, and the
 /// three visibility flags; the wording lives with the single owner
@@ -5700,11 +6817,13 @@ pub fn check_placeholder_miss(
         alias_known,
     )?;
     Some(Diagnostic::new(
-        "dsl.check.placeholder_miss",
+        KEY_DSL_CHECK_PLACEHOLDER_MISS,
         text,
-        Diagnostic::make_fields(&[("alias", module), ("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_ALIAS, module), (FIELD_NAME, name)]),
     ))
 }
+
+pub const KEY_DSL_CHECK_TEMPLATE_ARITY_EXACT: &str = "dsl.check.template_arity_exact";
 
 /// Static template call arity (exact). Takes the step position, scope
 /// label, qualified name, expected total, and count.
@@ -5717,17 +6836,19 @@ pub fn check_template_arity_exact(
 ) -> Diagnostic {
     let message = format!("{pos} in {label}: {qualified}() expects {total} argument(s), got {got}");
     Diagnostic::new(
-        "dsl.check.template_arity_exact",
+        KEY_DSL_CHECK_TEMPLATE_ARITY_EXACT,
         message,
         Diagnostic::make_fields(&[
-            ("pos", pos),
-            ("scope", label),
-            ("function", qualified),
-            ("expected", &total.to_string()),
-            ("got", &got.to_string()),
+            (FIELD_POS, pos),
+            (FIELD_SCOPE, label),
+            (FIELD_FUNCTION, qualified),
+            (FIELD_EXPECTED, &total.to_string()),
+            (FIELD_GOT, &got.to_string()),
         ]),
     )
 }
+
+pub const KEY_DSL_CHECK_TEMPLATE_ARITY_RANGE: &str = "dsl.check.template_arity_range";
 
 /// Static template call arity (range). Takes the step position, scope
 /// label, qualified name, min, max, and count.
@@ -5742,18 +6863,20 @@ pub fn check_template_arity_range(
     let message =
         format!("{pos} in {label}: {qualified}() expects {min} to {max} argument(s), got {got}");
     Diagnostic::new(
-        "dsl.check.template_arity_range",
+        KEY_DSL_CHECK_TEMPLATE_ARITY_RANGE,
         message,
         Diagnostic::make_fields(&[
-            ("pos", pos),
-            ("scope", label),
-            ("function", qualified),
-            ("min", &min.to_string()),
-            ("max", &max.to_string()),
-            ("got", &got.to_string()),
+            (FIELD_POS, pos),
+            (FIELD_SCOPE, label),
+            (FIELD_FUNCTION, qualified),
+            (FIELD_MIN, &min.to_string()),
+            (FIELD_MAX, &max.to_string()),
+            (FIELD_GOT, &got.to_string()),
         ]),
     )
 }
+
+pub const KEY_DSL_CHECK_TEMPLATE_ARG_ALLOWED: &str = "dsl.check.template_arg_allowed";
 
 /// Static template call closed-set miss. Takes the step position,
 /// scope label, qualified and parameter names, the allowed values,
@@ -5771,18 +6894,20 @@ pub fn check_template_arg_allowed(
         "{pos} in {label}: {qualified}() argument `${param}` must be one of: {joined}, got {got:?}"
     );
     Diagnostic::new(
-        "dsl.check.template_arg_allowed",
+        KEY_DSL_CHECK_TEMPLATE_ARG_ALLOWED,
         message,
         Diagnostic::make_fields(&[
-            ("pos", pos),
-            ("scope", label),
-            ("function", qualified),
-            ("param", param),
-            ("allowed", &joined),
-            ("got", got),
+            (FIELD_POS, pos),
+            (FIELD_SCOPE, label),
+            (FIELD_FUNCTION, qualified),
+            (FIELD_PARAM, param),
+            (FIELD_ALLOWED, &joined),
+            (FIELD_GOT, got),
         ]),
     )
 }
+
+pub const KEY_DSL_CHECK_TEMPLATE_ARG_DEPTH: &str = "dsl.check.template_arg_depth";
 
 /// Static template call argument nesting past the literal cap.
 /// Parameterless: the cap renders from the shared constant.
@@ -5790,85 +6915,101 @@ pub fn check_template_arg_depth() -> Diagnostic {
     let max = oxdock_parser::template::MAX_TEMPLATE_ARG_DEPTH;
     let message = format!("placeholder call argument nests too deep (limit {max})");
     Diagnostic::new(
-        "dsl.check.template_arg_depth",
+        KEY_DSL_CHECK_TEMPLATE_ARG_DEPTH,
         message,
-        Diagnostic::make_fields(&[("max", &max.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_MAX, &max.to_string())]),
     )
 }
+
+pub const KEY_DSL_CHECK_EMPTY_PLACEHOLDER_ARG: &str = "dsl.check.empty_placeholder_arg";
 
 /// Static empty template call argument. Parameterless: fixed wording.
 pub fn check_empty_placeholder_arg() -> Diagnostic {
     Diagnostic::new(
-        "dsl.check.empty_placeholder_arg",
+        KEY_DSL_CHECK_EMPTY_PLACEHOLDER_ARG,
         "invalid placeholder call argument: empty variable reference".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
+
+pub const KEY_DSL_CHECK_DEPTH_FUNCTION: &str = "dsl.check.depth_function";
 
 /// Static analysis nesting past the cap inside a function.
 /// Takes the function key.
 pub fn check_depth_function(key: &str) -> Diagnostic {
     let message = format!("static analysis depth exceeded in function `{key}`");
     Diagnostic::new(
-        "dsl.check.depth_function",
+        KEY_DSL_CHECK_DEPTH_FUNCTION,
         message,
-        Diagnostic::make_fields(&[("function", key)]),
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, key)]),
     )
 }
+
+pub const KEY_DSL_CHECK_DEPTH_SCOPE: &str = "dsl.check.depth_scope";
 
 /// Static analysis nesting past the cap inside a scope. Takes the
 /// scope label.
 pub fn check_depth_scope(label: &str) -> Diagnostic {
     let message = format!("static analysis depth exceeded in `{label}`");
     Diagnostic::new(
-        "dsl.check.depth_scope",
+        KEY_DSL_CHECK_DEPTH_SCOPE,
         message,
-        Diagnostic::make_fields(&[("scope", label)]),
+        Diagnostic::make_fields(&[(FIELD_SCOPE, label)]),
     )
 }
+pub const KEY_DSL_CHECK_INVALID_PLACEHOLDER_ARG: &str = "dsl.check.invalid_placeholder_arg";
+
 /// Static malformed placeholder call argument. Takes the source;
 /// quoting lives here.
 pub fn check_invalid_placeholder_arg(src: &str) -> Diagnostic {
     let message = format!("invalid placeholder call argument `{src}`");
     Diagnostic::new(
-        "dsl.check.invalid_placeholder_arg",
+        KEY_DSL_CHECK_INVALID_PLACEHOLDER_ARG,
         message,
-        Diagnostic::make_fields(&[("src", src)]),
+        Diagnostic::make_fields(&[(FIELD_SRC, src)]),
     )
 }
+
+pub const KEY_DSL_CHECK_INVALID_MAP_ENTRY: &str = "dsl.check.invalid_map_entry";
 
 /// Static malformed map literal entry. Takes the entry; quoting lives
 /// here.
 pub fn check_invalid_map_entry(entry: &str) -> Diagnostic {
     let message = format!("invalid map literal entry `{entry}`: use key: value");
     Diagnostic::new(
-        "dsl.check.invalid_map_entry",
+        KEY_DSL_CHECK_INVALID_MAP_ENTRY,
         message,
-        Diagnostic::make_fields(&[("entry", entry)]),
+        Diagnostic::make_fields(&[(FIELD_ENTRY, entry)]),
     )
 }
+
+pub const KEY_DSL_CHECK_DUPLICATE_MAP_KEY: &str = "dsl.check.duplicate_map_key";
 
 /// Static duplicate map literal key. Takes the key; quoting lives
 /// here.
 pub fn check_duplicate_map_key(key: &str) -> Diagnostic {
     let message = format!("duplicate key `{key}` in map literal");
     Diagnostic::new(
-        "dsl.check.duplicate_map_key",
+        KEY_DSL_CHECK_DUPLICATE_MAP_KEY,
         message,
-        Diagnostic::make_fields(&[("key", key)]),
+        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
     )
 }
+
+pub const KEY_DSL_CHECK_VOID_BLOCK_BIND: &str = "dsl.check.void_block_bind";
 
 /// Static `VOID` block bound to a variable. Takes the 1-based step
 /// number and the variable; quoting lives here.
 pub fn check_void_block_bind(step: usize, var: &str) -> Diagnostic {
     let message = format!("step {step}: {VOID_TYPE_NAME} block has no value to bind to `${var}`");
     Diagnostic::new(
-        "dsl.check.void_block_bind",
+        KEY_DSL_CHECK_VOID_BLOCK_BIND,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string()), ("var", var)]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_VAR, var)]),
     )
 }
+
+pub const KEY_DSL_CHECK_CAPTURE_MISMATCH: &str = "dsl.check.capture_mismatch";
 
 /// Static capture yield mismatch. Takes the 1-based step number, the
 /// keyword (`LET`/`CONST`), the variable, and both sides; rendering
@@ -5884,7 +7025,7 @@ pub fn check_capture_mismatch(
     let t = render_structural(tag);
     let message = format!("step {step}: {kw} `${var}` captures {y} but declares {t}");
     Diagnostic::new(
-        "dsl.check.capture_mismatch",
+        KEY_DSL_CHECK_CAPTURE_MISMATCH,
         message,
         Diagnostic::make_fields(&[
             (FIELD_STEP, &step.to_string()),
@@ -5896,6 +7037,8 @@ pub fn check_capture_mismatch(
     )
 }
 
+pub const KEY_DSL_CHECK_AWAIT_NOT_HANDLE: &str = "dsl.check.await_not_handle";
+
 /// Static `AWAIT` on a non-handle. Takes the 1-based step number, the
 /// task variable, and the actual tag; rendering lives here.
 pub fn check_await_not_handle(step: usize, task_var: &str, actual: &TypeTag) -> Diagnostic {
@@ -5903,15 +7046,17 @@ pub fn check_await_not_handle(step: usize, task_var: &str, actual: &TypeTag) -> 
     let message =
         format!("step {step}: {KEYWORD_AWAIT} `${task_var}` is {a}, not {HANDLE_TYPE_NAME}");
     Diagnostic::new(
-        "dsl.check.await_not_handle",
+        KEY_DSL_CHECK_AWAIT_NOT_HANDLE,
         message,
         Diagnostic::make_fields(&[
-            ("step", &step.to_string()),
-            ("task", task_var),
-            ("actual", &a),
+            (FIELD_STEP, &step.to_string()),
+            (FIELD_TASK, task_var),
+            (FIELD_ACTUAL, &a),
         ]),
     )
 }
+
+pub const KEY_DSL_CHECK_AWAIT_VOID_PAYLOAD: &str = "dsl.check.await_void_payload";
 
 /// Static `AWAIT` of a `HANDLE<VOID>` with an output binding. Takes
 /// the 1-based step number and both variables.
@@ -5920,15 +7065,17 @@ pub fn check_await_void_payload(step: usize, task_var: &str, out_var: &str) -> D
         "step {step}: {KEYWORD_AWAIT} `${task_var}` is {HANDLE_TYPE_NAME}<{VOID_TYPE_NAME}>: no value to bind to `${out_var}`; use bare {KEYWORD_AWAIT} for join"
     );
     Diagnostic::new(
-        "dsl.check.await_void_payload",
+        KEY_DSL_CHECK_AWAIT_VOID_PAYLOAD,
         message,
         Diagnostic::make_fields(&[
-            ("step", &step.to_string()),
-            ("task", task_var),
-            ("var", out_var),
+            (FIELD_STEP, &step.to_string()),
+            (FIELD_TASK, task_var),
+            (FIELD_VAR, out_var),
         ]),
     )
 }
+
+pub const KEY_DSL_CHECK_AWAIT_YIELD_MISMATCH: &str = "dsl.check.await_yield_mismatch";
 
 /// Static `AWAIT` yield mismatch. Takes the 1-based step number, the
 /// task and output variables, and both sides.
@@ -5945,17 +7092,19 @@ pub fn check_await_yield_mismatch(
         "step {step}: {KEYWORD_AWAIT} `${task_var}` yields {p} but `${out_var}` declares {t}"
     );
     Diagnostic::new(
-        "dsl.check.await_yield_mismatch",
+        KEY_DSL_CHECK_AWAIT_YIELD_MISMATCH,
         message,
         Diagnostic::make_fields(&[
-            ("step", &step.to_string()),
-            ("task", task_var),
-            ("yield", &p),
-            ("var", out_var),
-            ("declares", &t),
+            (FIELD_STEP, &step.to_string()),
+            (FIELD_TASK, task_var),
+            (FIELD_YIELD, &p),
+            (FIELD_VAR, out_var),
+            (FIELD_DECLARES, &t),
         ]),
     )
 }
+
+pub const KEY_DSL_CHECK_ASYNC_NOT_HANDLE: &str = "dsl.check.async_not_handle";
 
 /// Static `ASYNC` binding with a non-`HANDLE` declaration. Takes the
 /// 1-based step number, the variable, and the tag.
@@ -5965,11 +7114,17 @@ pub fn check_async_not_handle(step: usize, var: &str, tag: &TypeTag) -> Diagnost
         "step {step}: {KEYWORD_ASYNC} `${var}` declares {t}, not {HANDLE_TYPE_NAME}; every {KEYWORD_ASYNC} position is {HANDLE_TYPE_NAME}-headed"
     );
     Diagnostic::new(
-        "dsl.check.async_not_handle",
+        KEY_DSL_CHECK_ASYNC_NOT_HANDLE,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string()), ("var", var), ("declares", &t)]),
+        Diagnostic::make_fields(&[
+            (FIELD_STEP, &step.to_string()),
+            (FIELD_VAR, var),
+            (FIELD_DECLARES, &t),
+        ]),
     )
 }
+
+pub const KEY_DSL_CHECK_ASYNC_BARE_RETURN: &str = "dsl.check.async_bare_return";
 
 /// Static `ASYNC` task with a bare `RETURN` under a valued payload.
 /// Takes the 1-based step number, the variable, and the tag.
@@ -5979,29 +7134,38 @@ pub fn check_async_bare_return(step: usize, var: &str, tag: &TypeTag) -> Diagnos
         "step {step}: {KEYWORD_ASYNC} `${var}` declares {t} but task has a bare {KEYWORD_RETURN}; bare {KEYWORD_RETURN} is only a void exit"
     );
     Diagnostic::new(
-        "dsl.check.async_bare_return",
+        KEY_DSL_CHECK_ASYNC_BARE_RETURN,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string()), ("var", var), ("declares", &t)]),
+        Diagnostic::make_fields(&[
+            (FIELD_STEP, &step.to_string()),
+            (FIELD_VAR, var),
+            (FIELD_DECLARES, &t),
+        ]),
     )
 }
 
+pub const KEY_DSL_CHECK_ASYNC_VOID_YIELD: &str = "dsl.check.async_void_yield";
+
 /// Static `HANDLE<VOID>` task with a value `RETURN`. Takes the 1-based
-/// step number, the return line, and the yielded tag.
-pub fn check_async_void_yield(step: usize, line: usize, ty: &TypeTag) -> Diagnostic {
+/// step number, the return site, and the yielded tag.
+pub fn check_async_void_yield(step: usize, site: DefSite, ty: &TypeTag) -> Diagnostic {
     let t = render_structural(ty);
+    let line = site.line;
     let message = format!(
         "step {step}: {HANDLE_TYPE_NAME}<{VOID_TYPE_NAME}> task {KEYWORD_RETURN} at line {line} yields {t}"
     );
     Diagnostic::new(
-        "dsl.check.async_void_yield",
+        KEY_DSL_CHECK_ASYNC_VOID_YIELD,
         message,
         Diagnostic::make_fields(&[
-            ("step", &step.to_string()),
-            ("line", &line.to_string()),
-            ("yield", &t),
+            (FIELD_STEP, &step.to_string()),
+            (FIELD_LINE, &line.to_string()),
+            (FIELD_YIELD, &t),
         ]),
     )
 }
+
+pub const KEY_DSL_CHECK_ASYNC_NO_RETURN: &str = "dsl.check.async_no_return";
 
 /// Static `ASYNC` task with no value `RETURN` under a valued payload.
 /// Takes the 1-based step number, the variable, and the tag.
@@ -6011,39 +7175,48 @@ pub fn check_async_no_return(step: usize, var: &str, tag: &TypeTag) -> Diagnosti
         "step {step}: {KEYWORD_ASYNC} `${var}` declares {t} but task has no value {KEYWORD_RETURN}"
     );
     Diagnostic::new(
-        "dsl.check.async_no_return",
+        KEY_DSL_CHECK_ASYNC_NO_RETURN,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string()), ("var", var), ("declares", &t)]),
+        Diagnostic::make_fields(&[
+            (FIELD_STEP, &step.to_string()),
+            (FIELD_VAR, var),
+            (FIELD_DECLARES, &t),
+        ]),
     )
 }
 
+pub const KEY_DSL_CHECK_ASYNC_RETURN_MISMATCH: &str = "dsl.check.async_return_mismatch";
+
 /// Static `ASYNC` task `RETURN` mismatching the payload. Takes the
 /// 1-based step number, the variable, the declared tag, the return
-/// line, and the yielded tag.
+/// site, and the yielded tag.
 pub fn check_async_return_mismatch(
     step: usize,
     var: &str,
     tag: &TypeTag,
-    line: usize,
+    site: DefSite,
     ty: &TypeTag,
 ) -> Diagnostic {
     let t = render_structural(tag);
     let y = render_structural(ty);
+    let line = site.line;
     let message = format!(
         "step {step}: {KEYWORD_ASYNC} `${var}` declares {t} but task {KEYWORD_RETURN} at line {line} yields {y}"
     );
     Diagnostic::new(
-        "dsl.check.async_return_mismatch",
+        KEY_DSL_CHECK_ASYNC_RETURN_MISMATCH,
         message,
         Diagnostic::make_fields(&[
-            ("step", &step.to_string()),
-            ("var", var),
-            ("declares", &t),
-            ("line", &line.to_string()),
-            ("yield", &y),
+            (FIELD_STEP, &step.to_string()),
+            (FIELD_VAR, var),
+            (FIELD_DECLARES, &t),
+            (FIELD_LINE, &line.to_string()),
+            (FIELD_YIELD, &y),
         ]),
     )
 }
+
+pub const KEY_DSL_CHECK_RETURN_OUTSIDE: &str = "dsl.check.return_outside";
 
 /// Static `RETURN` outside any function, task, or block. Takes the
 /// 1-based step number.
@@ -6052,22 +7225,26 @@ pub fn check_return_outside(step: usize) -> Diagnostic {
         "step {step}: {KEYWORD_RETURN} outside function, {KEYWORD_ASYNC} task, or {KEYWORD_LET} block"
     );
     Diagnostic::new(
-        "dsl.check.return_outside",
+        KEY_DSL_CHECK_RETURN_OUTSIDE,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string())]),
     )
 }
+
+pub const KEY_DSL_CHECK_RETURN_CROSSES_ASYNC: &str = "dsl.check.return_crosses_async";
 
 /// Static `RETURN` crossing an `ASYNC` statement boundary. Takes the
 /// 1-based step number.
 pub fn check_return_crosses_async(step: usize) -> Diagnostic {
     let message = format!("step {step}: {KEYWORD_RETURN} cannot cross {KEYWORD_ASYNC} boundary");
     Diagnostic::new(
-        "dsl.check.return_crosses_async",
+        KEY_DSL_CHECK_RETURN_CROSSES_ASYNC,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string())]),
     )
 }
+
+pub const KEY_DSL_CHECK_UNDECLARED_SET: &str = "dsl.check.undeclared_set";
 
 /// Static mutation of an undeclared variable. Takes the 1-based step
 /// number and the key; quoting lives here.
@@ -6076,11 +7253,13 @@ pub fn check_undeclared_set(step: usize, key: &str) -> Diagnostic {
         "step {step}: undeclared variable `${key}`: declare it first with {KEYWORD_LET} `${key}`: {KEYWORD_TYPE} = ..."
     );
     Diagnostic::new(
-        "dsl.check.undeclared_set",
+        KEY_DSL_CHECK_UNDECLARED_SET,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string()), ("key", key)]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_KEY, key)]),
     )
 }
+
+pub const KEY_DSL_CHECK_MUTATE_CONST: &str = "dsl.check.mutate_const";
 
 /// Static mutation of a `CONST` binding. Takes the 1-based step number
 /// and the key; quoting lives here.
@@ -6089,33 +7268,39 @@ pub fn check_mutate_const(step: usize, key: &str) -> Diagnostic {
         "step {step}: cannot mutate {KEYWORD_CONST} `{key}`: {KEYWORD_CONST} bindings are deeply immutable"
     );
     Diagnostic::new(
-        "dsl.check.mutate_const",
+        KEY_DSL_CHECK_MUTATE_CONST,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string()), ("key", key)]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_KEY, key)]),
     )
 }
+
+pub const KEY_DSL_CHECK_ISOLATED_ALLOWLIST: &str = "dsl.check.isolated_allowlist";
 
 /// Static isolated allowlist outside `ISOLATED`. Takes the 1-based
 /// step number.
 pub fn check_isolated_allowlist(step: usize) -> Diagnostic {
     let message = format!("step {step}: isolated allowlist outside {KEYWORD_ISOLATED}");
     Diagnostic::new(
-        "dsl.check.isolated_allowlist",
+        KEY_DSL_CHECK_ISOLATED_ALLOWLIST,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string())]),
     )
 }
+
+pub const KEY_DSL_CHECK_REMOTE_UNKNOWN_VAR: &str = "dsl.check.remote_unknown_var";
 
 /// Static `REMOTE` use of a variable unknown outside. Takes the target
 /// and the key; quoting lives here.
 pub fn check_remote_unknown_var(target: &str, key: &str) -> Diagnostic {
     let message = format!("{KEYWORD_REMOTE} `{target}` uses unknown variable `${key}`");
     Diagnostic::new(
-        "dsl.check.remote_unknown_var",
+        KEY_DSL_CHECK_REMOTE_UNKNOWN_VAR,
         message,
-        Diagnostic::make_fields(&[("target", target), ("key", key)]),
+        Diagnostic::make_fields(&[(FIELD_TARGET, target), (FIELD_KEY, key)]),
     )
 }
+
+pub const KEY_DSL_CHECK_REMOTE_UNDECLARED_ENV: &str = "dsl.check.remote_undeclared_env";
 
 /// Static `REMOTE` shipment of an undeclared environment variable.
 /// Takes the step position, scope label, target, and name.
@@ -6124,16 +7309,18 @@ pub fn check_remote_undeclared_env(pos: &str, label: &str, target: &str, name: &
         "{pos} in {label}: {KEYWORD_REMOTE} `{target}` ships undeclared environment variable `env:{name}`: declare it first with {KEYWORD_ENV} or {KEYWORD_INHERIT_ENV}"
     );
     Diagnostic::new(
-        "dsl.check.remote_undeclared_env",
+        KEY_DSL_CHECK_REMOTE_UNDECLARED_ENV,
         message,
         Diagnostic::make_fields(&[
-            ("pos", pos),
-            ("scope", label),
-            ("target", target),
-            ("name", name),
+            (FIELD_POS, pos),
+            (FIELD_SCOPE, label),
+            (FIELD_TARGET, target),
+            (FIELD_NAME, name),
         ]),
     )
 }
+
+pub const KEY_DSL_CHECK_LIST_NOT_LIST: &str = "dsl.check.list_not_list";
 
 /// Static `LIST_APPEND` on a non-list. Takes the 1-based step number,
 /// the list variable, and the actual tag.
@@ -6143,11 +7330,17 @@ pub fn check_list_not_list(step: usize, list: &str, actual: &TypeTag) -> Diagnos
         "step {step}: {KEYWORD_LIST_APPEND} `${list}`: variable is {a}, not {LIST_TYPE_NAME}"
     );
     Diagnostic::new(
-        "dsl.check.list_not_list",
+        KEY_DSL_CHECK_LIST_NOT_LIST,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string()), ("list", list), ("actual", &a)]),
+        Diagnostic::make_fields(&[
+            (FIELD_STEP, &step.to_string()),
+            (FIELD_LIST, list),
+            (FIELD_ACTUAL, &a),
+        ]),
     )
 }
+
+pub const KEY_DSL_CHECK_LIST_VOID_PUSH: &str = "dsl.check.list_void_push";
 
 /// Static `LIST_APPEND` of a `VOID` item. Takes the 1-based step
 /// number and the list variable.
@@ -6156,114 +7349,134 @@ pub fn check_list_void_push(step: usize, list: &str) -> Diagnostic {
         "step {step}: {KEYWORD_LIST_APPEND} `${list}`: {VOID_TYPE_NAME} has no value to push"
     );
     Diagnostic::new(
-        "dsl.check.list_void_push",
+        KEY_DSL_CHECK_LIST_VOID_PUSH,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string()), ("list", list)]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_LIST, list)]),
     )
 }
+
+pub const KEY_DSL_CHECK_PIPE_MISMATCH: &str = "dsl.check.pipe_mismatch";
 
 /// Static pipe binding to a non-`PIPE`. Takes the 1-based step number
 /// and the actual tag name.
 pub fn check_pipe_mismatch(step: usize, actual: &str) -> Diagnostic {
     let message = format!("step {step}: TypeMismatch: expected `{PIPE_TYPE_NAME}`, got `{actual}`");
     Diagnostic::new(
-        "dsl.check.pipe_mismatch",
+        KEY_DSL_CHECK_PIPE_MISMATCH,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string()), ("actual", actual)]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_ACTUAL, actual)]),
     )
 }
+
+pub const KEY_DSL_CHECK_MISSING_FIELD: &str = "dsl.check.missing_field";
 
 /// Static record shape missing a required field. Takes the context
 /// and the field name; quoting lives here.
 pub fn check_missing_field(ctx: &str, name: &str) -> Diagnostic {
     let message = format!("{ctx}: missing field `{name}`");
     Diagnostic::new(
-        "dsl.check.missing_field",
+        KEY_DSL_CHECK_MISSING_FIELD,
         message,
-        Diagnostic::make_fields(&[("ctx", ctx), ("field", name)]),
+        Diagnostic::make_fields(&[(FIELD_CTX, ctx), (FIELD_FIELD, name)]),
     )
 }
+
+pub const KEY_DSL_CHECK_RECORD_UNKNOWN_FIELD: &str = "dsl.check.record_unknown_field";
 
 /// Static record shape with an unknown field. Takes the context and
 /// the field name; quoting lives here.
 pub fn check_record_unknown_field(ctx: &str, name: &str) -> Diagnostic {
     let message = format!("{ctx}: unknown field `{name}`");
     Diagnostic::new(
-        "dsl.check.record_unknown_field",
+        KEY_DSL_CHECK_RECORD_UNKNOWN_FIELD,
         message,
-        Diagnostic::make_fields(&[("ctx", ctx), ("field", name)]),
+        Diagnostic::make_fields(&[(FIELD_CTX, ctx), (FIELD_FIELD, name)]),
     )
 }
+
+pub const KEY_DSL_CHECK_BREAK_OUTSIDE_SWITCH: &str = "dsl.check.break_outside_switch";
 
 /// Static `BREAK` outside any loop or `SWITCH`. Takes the 1-based
 /// step number.
 pub fn check_break_outside_switch(step: usize) -> Diagnostic {
     let message = format!("step {step}: {KEYWORD_BREAK} outside loop or {KEYWORD_SWITCH}");
     Diagnostic::new(
-        "dsl.check.break_outside_switch",
+        KEY_DSL_CHECK_BREAK_OUTSIDE_SWITCH,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string())]),
     )
 }
+
+pub const KEY_DSL_CHECK_FLOW_OUTSIDE_LOOP: &str = "dsl.check.flow_outside_loop";
 
 /// Static flow word outside any loop. Takes the 1-based step number
 /// and the word (`BREAK`/`CONTINUE`).
 pub fn check_flow_outside_loop(step: usize, word: &str) -> Diagnostic {
     let message = format!("step {step}: {word} outside loop");
     Diagnostic::new(
-        "dsl.check.flow_outside_loop",
+        KEY_DSL_CHECK_FLOW_OUTSIDE_LOOP,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string()), ("flow", word)]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_FLOW, word)]),
     )
 }
+
+pub const KEY_DSL_CHECK_FLOW_CROSSES_FUNC: &str = "dsl.check.flow_crosses_func";
 
 /// Static flow word crossing a function boundary. Takes the 1-based
 /// step number, the word, and the function name.
 pub fn check_flow_crosses_func(step: usize, word: &str, name: &str) -> Diagnostic {
     let message = format!("step {step}: {word} cannot cross function boundary (in {name}())");
     Diagnostic::new(
-        "dsl.check.flow_crosses_func",
+        KEY_DSL_CHECK_FLOW_CROSSES_FUNC,
         message,
         Diagnostic::make_fields(&[
-            ("step", &step.to_string()),
-            ("flow", word),
-            ("function", name),
+            (FIELD_STEP, &step.to_string()),
+            (FIELD_FLOW, word),
+            (FIELD_FUNCTION, name),
         ]),
     )
 }
+
+pub const KEY_DSL_CHECK_FLOW_CROSSES_BLOCK: &str = "dsl.check.flow_crosses_block";
 
 /// Static flow word crossing a block boundary. Takes the 1-based step
 /// number and the word.
 pub fn check_flow_crosses_block(step: usize, word: &str) -> Diagnostic {
     let message = format!("step {step}: {word} cannot cross block boundary");
     Diagnostic::new(
-        "dsl.check.flow_crosses_block",
+        KEY_DSL_CHECK_FLOW_CROSSES_BLOCK,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string()), ("flow", word)]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_FLOW, word)]),
     )
 }
+
+pub const KEY_DSL_CHECK_FLOW_CROSSES_ASYNC: &str = "dsl.check.flow_crosses_async";
 
 /// Static flow word crossing an `ASYNC` boundary. Takes the 1-based
 /// step number and the word.
 pub fn check_flow_crosses_async(step: usize, word: &str) -> Diagnostic {
     let message = format!("step {step}: {word} cannot cross {KEYWORD_ASYNC} boundary");
     Diagnostic::new(
-        "dsl.check.flow_crosses_async",
+        KEY_DSL_CHECK_FLOW_CROSSES_ASYNC,
         message,
-        Diagnostic::make_fields(&[("step", &step.to_string()), ("flow", word)]),
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_FLOW, word)]),
     )
 }
+
+pub const KEY_DSL_CHECK_ARG_VOID: &str = "dsl.check.arg_void";
 
 /// Static `VOID` argument where a value is required. Takes the
 /// context; the `VOID` wording lives here.
 pub fn check_arg_void(ctx: &str) -> Diagnostic {
     let message = format!("{ctx}: {VOID_TYPE_NAME} has no value to pass");
     Diagnostic::new(
-        "dsl.check.arg_void",
+        KEY_DSL_CHECK_ARG_VOID,
         message,
-        Diagnostic::make_fields(&[("ctx", ctx)]),
+        Diagnostic::make_fields(&[(FIELD_CTX, ctx)]),
     )
 }
+
+pub const KEY_DSL_CHECK_ANY_INTO_CONCRETE: &str = "dsl.check.any_into_concrete";
 
 /// Static untyped `ANY` flowing into a concrete parameter. Takes the
 /// context and the expected tag; rendering lives here.
@@ -6273,11 +7486,13 @@ pub fn check_any_into_concrete(ctx: &str, expected: &TypeTag) -> Diagnostic {
         "{ctx}: untyped ANY value flows into `{exp}` parameter; bind through {KEYWORD_LET} `$x`: `{exp}` first"
     );
     Diagnostic::new(
-        "dsl.check.any_into_concrete",
+        KEY_DSL_CHECK_ANY_INTO_CONCRETE,
         message,
-        Diagnostic::make_fields(&[("ctx", ctx), ("expected", &exp)]),
+        Diagnostic::make_fields(&[(FIELD_CTX, ctx), (FIELD_EXPECTED, &exp)]),
     )
 }
+
+pub const KEY_DSL_CHECK_ASYNC_DECL_NOT_HANDLE: &str = "dsl.check.async_decl_not_handle";
 
 /// Static `ASYNC FUNC` without a `HANDLE` declaration. Takes the
 /// function key and the declared tag.
@@ -6287,11 +7502,13 @@ pub fn check_async_decl_not_handle(key: &str, declared: &TypeTag) -> Diagnostic 
         "function `{key}` declares {d}, but {KEYWORD_ASYNC} {KEYWORD_FUNC} must declare {HANDLE_TYPE_NAME} or {HANDLE_TYPE_NAME}<T>"
     );
     Diagnostic::new(
-        "dsl.check.async_decl_not_handle",
+        KEY_DSL_CHECK_ASYNC_DECL_NOT_HANDLE,
         message,
-        Diagnostic::make_fields(&[("function", key), ("declares", &d)]),
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, key), (FIELD_DECLARES, &d)]),
     )
 }
+
+pub const KEY_DSL_CHECK_FUNC_FALLTHROUGH: &str = "dsl.check.func_fallthrough";
 
 /// Static function falling through with no `RETURN` on some path.
 /// Takes the function key and the declared tag.
@@ -6301,11 +7518,13 @@ pub fn check_func_fallthrough(key: &str, declared: &TypeTag) -> Diagnostic {
         "function `{key}` declares {d} but may fall through with no {KEYWORD_RETURN} on some path"
     );
     Diagnostic::new(
-        "dsl.check.func_fallthrough",
+        KEY_DSL_CHECK_FUNC_FALLTHROUGH,
         message,
-        Diagnostic::make_fields(&[("function", key), ("declares", &d)]),
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, key), (FIELD_DECLARES, &d)]),
     )
 }
+
+pub const KEY_DSL_CHECK_FUNC_NO_RETURN: &str = "dsl.check.func_no_return";
 
 /// Static function with no `RETURN` on any path. Takes the function
 /// key and the declared tag.
@@ -6313,11 +7532,13 @@ pub fn check_func_no_return(key: &str, declared: &TypeTag) -> Diagnostic {
     let d = render_structural(declared);
     let message = format!("function `{key}` declares {d} but has no {KEYWORD_RETURN} on any path");
     Diagnostic::new(
-        "dsl.check.func_no_return",
+        KEY_DSL_CHECK_FUNC_NO_RETURN,
         message,
-        Diagnostic::make_fields(&[("function", key), ("declares", &d)]),
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, key), (FIELD_DECLARES, &d)]),
     )
 }
+
+pub const KEY_DSL_CHECK_FUNC_BARE_RETURN: &str = "dsl.check.func_bare_return";
 
 /// Static function with a bare `RETURN` under a valued declaration.
 /// Takes the function key and the declared tag.
@@ -6327,29 +7548,34 @@ pub fn check_func_bare_return(key: &str, declared: &TypeTag) -> Diagnostic {
         "function `{key}` declares {d} but has a bare {KEYWORD_RETURN} on some path; bare {KEYWORD_RETURN} is only a void exit"
     );
     Diagnostic::new(
-        "dsl.check.func_bare_return",
+        KEY_DSL_CHECK_FUNC_BARE_RETURN,
         message,
-        Diagnostic::make_fields(&[("function", key), ("declares", &d)]),
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, key), (FIELD_DECLARES, &d)]),
     )
 }
 
+pub const KEY_DSL_CHECK_FUNC_VOID_YIELD: &str = "dsl.check.func_void_yield";
+
 /// Static `VOID` function with a value `RETURN`. Takes the function
-/// key, the return line, and the yielded tag.
-pub fn check_func_void_yield(key: &str, line: usize, ty: &TypeTag) -> Diagnostic {
+/// key, the return site, and the yielded tag.
+pub fn check_func_void_yield(key: &str, site: DefSite, ty: &TypeTag) -> Diagnostic {
     let t = render_structural(ty);
+    let line = site.line;
     let message = format!(
         "function `{key}` declares {VOID_TYPE_NAME} but {KEYWORD_RETURN} at line {line} yields {t}"
     );
     Diagnostic::new(
-        "dsl.check.func_void_yield",
+        KEY_DSL_CHECK_FUNC_VOID_YIELD,
         message,
         Diagnostic::make_fields(&[
-            ("function", key),
-            ("line", &line.to_string()),
-            ("yield", &t),
+            (FIELD_FUNCTION, key),
+            (FIELD_LINE, &line.to_string()),
+            (FIELD_YIELD, &t),
         ]),
     )
 }
+
+pub const KEY_DSL_CHECK_FUNC_NO_VALUE_RETURN: &str = "dsl.check.func_no_value_return";
 
 /// Static function with no value `RETURN` on any path. Takes the
 /// function key and the declared tag.
@@ -6358,36 +7584,41 @@ pub fn check_func_no_value_return(key: &str, declared: &TypeTag) -> Diagnostic {
     let message =
         format!("function `{key}` declares {d} but has no value {KEYWORD_RETURN} on any path");
     Diagnostic::new(
-        "dsl.check.func_no_value_return",
+        KEY_DSL_CHECK_FUNC_NO_VALUE_RETURN,
         message,
-        Diagnostic::make_fields(&[("function", key), ("declares", &d)]),
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, key), (FIELD_DECLARES, &d)]),
     )
 }
 
+pub const KEY_DSL_CHECK_FUNC_RETURN_MISMATCH: &str = "dsl.check.func_return_mismatch";
+
 /// Static function `RETURN` mismatching the declaration. Takes the
-/// function key, the declared tag, the return line, and the yielded
+/// function key, the declared tag, the return site, and the yielded
 /// tag.
 pub fn check_func_return_mismatch(
     key: &str,
     declared: &TypeTag,
-    line: usize,
+    site: DefSite,
     ty: &TypeTag,
 ) -> Diagnostic {
     let d = render_structural(declared);
     let t = render_structural(ty);
+    let line = site.line;
     let message =
         format!("function `{key}` declares {d} but {KEYWORD_RETURN} at line {line} yields {t}");
     Diagnostic::new(
-        "dsl.check.func_return_mismatch",
+        KEY_DSL_CHECK_FUNC_RETURN_MISMATCH,
         message,
         Diagnostic::make_fields(&[
-            ("function", key),
-            ("declares", &d),
-            ("line", &line.to_string()),
-            ("yield", &t),
+            (FIELD_FUNCTION, key),
+            (FIELD_DECLARES, &d),
+            (FIELD_LINE, &line.to_string()),
+            (FIELD_YIELD, &t),
         ]),
     )
 }
+
+pub const KEY_DSL_CHECK_UNKNOWN_FUNCTION: &str = "dsl.check.unknown_function";
 
 /// Static unknown function with an import hint suffix. Takes the name
 /// and the hint (empty when no file exports the base); joining lives
@@ -6395,11 +7626,13 @@ pub fn check_func_return_mismatch(
 pub fn check_unknown_function(name: &str, hint: &str) -> Diagnostic {
     let message = format!("unknown function `{name}`{hint}");
     Diagnostic::new(
-        "dsl.check.unknown_function",
+        KEY_DSL_CHECK_UNKNOWN_FUNCTION,
         message,
-        Diagnostic::make_fields(&[("name", name), ("hint", hint)]),
+        Diagnostic::make_fields(&[(FIELD_NAME, name), (FIELD_HINT, hint)]),
     )
 }
+
+pub const KEY_DSL_CHECK_CONST_NO_ALIAS_AT: &str = "dsl.check.const_no_alias_at";
 
 /// Static `CONST` read with no import alias exporting the name. Takes
 /// the step position, the qualified name, and the alias.
@@ -6408,11 +7641,17 @@ pub fn check_const_no_alias_at(pos: &str, qualified: &str, alias: &str) -> Diagn
         "{pos}: unknown {KEYWORD_CONST} `{qualified}`: no import alias `{alias}` exports that name"
     );
     Diagnostic::new(
-        "dsl.check.const_no_alias_at",
+        KEY_DSL_CHECK_CONST_NO_ALIAS_AT,
         message,
-        Diagnostic::make_fields(&[("pos", pos), ("name", qualified), ("alias", alias)]),
+        Diagnostic::make_fields(&[
+            (FIELD_POS, pos),
+            (FIELD_NAME, qualified),
+            (FIELD_ALIAS, alias),
+        ]),
     )
 }
+
+pub const KEY_DSL_CHECK_CONST_AMBIGUOUS_AT: &str = "dsl.check.const_ambiguous_at";
 
 /// Static ambiguous `CONST` alias. Takes the step position, alias,
 /// name, and holder files; the `function`->`CONST` wording lives in
@@ -6428,11 +7667,13 @@ pub fn check_const_ambiguous_at(
         super::native::const_ambiguous_message(alias, name, files)
     );
     Diagnostic::new(
-        "dsl.check.const_ambiguous_at",
+        KEY_DSL_CHECK_CONST_AMBIGUOUS_AT,
         message,
-        Diagnostic::make_fields(&[("pos", pos), ("alias", alias), ("name", name)]),
+        Diagnostic::make_fields(&[(FIELD_POS, pos), (FIELD_ALIAS, alias), (FIELD_NAME, name)]),
     )
 }
+
+pub const KEY_DSL_CHECK_CONST_IS_LET_AT: &str = "dsl.check.const_is_let_at";
 
 /// Static `LET` binding read as `CONST`. Takes the step position and
 /// the qualified name.
@@ -6441,38 +7682,48 @@ pub fn check_const_is_let_at(pos: &str, qualified: &str) -> Diagnostic {
         "{pos}: `{qualified}` is a {KEYWORD_LET} binding and cannot be exported: only {KEYWORD_CONST} bindings cross the module boundary"
     );
     Diagnostic::new(
-        "dsl.check.const_is_let_at",
+        KEY_DSL_CHECK_CONST_IS_LET_AT,
         message,
-        Diagnostic::make_fields(&[("pos", pos), ("name", qualified)]),
+        Diagnostic::make_fields(&[(FIELD_POS, pos), (FIELD_NAME, qualified)]),
     )
 }
+
+pub const KEY_DSL_CHECK_CONST_HINTED_AT: &str = "dsl.check.const_hinted_at";
 
 /// Static unknown `CONST` with a resolution hint. Takes the step
 /// position, the qualified name, and the hint.
 pub fn check_const_hinted_at(pos: &str, qualified: &str, hint: &str) -> Diagnostic {
     let message = format!("{pos}: unknown {KEYWORD_CONST} `{qualified}`: {hint}");
     Diagnostic::new(
-        "dsl.check.const_hinted_at",
+        KEY_DSL_CHECK_CONST_HINTED_AT,
         message,
-        Diagnostic::make_fields(&[("pos", pos), ("name", qualified), ("hint", hint)]),
+        Diagnostic::make_fields(&[
+            (FIELD_POS, pos),
+            (FIELD_NAME, qualified),
+            (FIELD_HINT, hint),
+        ]),
     )
 }
+
+pub const KEY_DSL_CHECK_CALL_ARITY_EXACT: &str = "dsl.check.call_arity_exact";
 
 /// Static call arity (exact). Takes the 1-based step number, the base
 /// name, the expected total, and the count.
 pub fn check_call_arity_exact(step: usize, display: &str, total: usize, got: usize) -> Diagnostic {
     let message = format!("step {step}: {display}() expects {total} argument(s), got {got}");
     Diagnostic::new(
-        "dsl.check.call_arity_exact",
+        KEY_DSL_CHECK_CALL_ARITY_EXACT,
         message,
         Diagnostic::make_fields(&[
-            ("step", &step.to_string()),
-            ("function", display),
-            ("expected", &total.to_string()),
-            ("got", &got.to_string()),
+            (FIELD_STEP, &step.to_string()),
+            (FIELD_FUNCTION, display),
+            (FIELD_EXPECTED, &total.to_string()),
+            (FIELD_GOT, &got.to_string()),
         ]),
     )
 }
+
+pub const KEY_DSL_CHECK_CALL_ARITY_RANGE: &str = "dsl.check.call_arity_range";
 
 /// Static call arity (range). Takes the 1-based step number, the base
 /// name, min, max, and the count.
@@ -6485,17 +7736,19 @@ pub fn check_call_arity_range(
 ) -> Diagnostic {
     let message = format!("step {step}: {display}() expects {min} to {max} argument(s), got {got}");
     Diagnostic::new(
-        "dsl.check.call_arity_range",
+        KEY_DSL_CHECK_CALL_ARITY_RANGE,
         message,
         Diagnostic::make_fields(&[
-            ("step", &step.to_string()),
-            ("function", display),
-            ("min", &min.to_string()),
-            ("max", &max.to_string()),
-            ("got", &got.to_string()),
+            (FIELD_STEP, &step.to_string()),
+            (FIELD_FUNCTION, display),
+            (FIELD_MIN, &min.to_string()),
+            (FIELD_MAX, &max.to_string()),
+            (FIELD_GOT, &got.to_string()),
         ]),
     )
 }
+
+pub const KEY_DSL_CHECK_APPLY_ARITY_EXACT: &str = "dsl.check.apply_arity_exact";
 
 /// Static checked-call arity (exact) with an optional RPN position.
 /// Takes the location prefix, the base name, the expected total, and
@@ -6508,16 +7761,18 @@ pub fn check_apply_arity_exact(
 ) -> Diagnostic {
     let message = format!("{prefix}{display}() expects {total} argument(s), got {got}");
     Diagnostic::new(
-        "dsl.check.apply_arity_exact",
+        KEY_DSL_CHECK_APPLY_ARITY_EXACT,
         message,
         Diagnostic::make_fields(&[
-            ("prefix", prefix),
-            ("function", display),
-            ("expected", &total.to_string()),
-            ("got", &got.to_string()),
+            (FIELD_PREFIX, prefix),
+            (FIELD_FUNCTION, display),
+            (FIELD_EXPECTED, &total.to_string()),
+            (FIELD_GOT, &got.to_string()),
         ]),
     )
 }
+
+pub const KEY_DSL_CHECK_APPLY_ARITY_RANGE: &str = "dsl.check.apply_arity_range";
 
 /// Static checked-call arity (range) with an optional RPN position.
 /// Takes the location prefix, the base name, min, max, and the count.
@@ -6530,17 +7785,19 @@ pub fn check_apply_arity_range(
 ) -> Diagnostic {
     let message = format!("{prefix}{display}() expects {min} to {max} argument(s), got {got}");
     Diagnostic::new(
-        "dsl.check.apply_arity_range",
+        KEY_DSL_CHECK_APPLY_ARITY_RANGE,
         message,
         Diagnostic::make_fields(&[
-            ("prefix", prefix),
-            ("function", display),
-            ("min", &min.to_string()),
-            ("max", &max.to_string()),
-            ("got", &got.to_string()),
+            (FIELD_PREFIX, prefix),
+            (FIELD_FUNCTION, display),
+            (FIELD_MIN, &min.to_string()),
+            (FIELD_MAX, &max.to_string()),
+            (FIELD_GOT, &got.to_string()),
         ]),
     )
 }
+
+pub const KEY_DSL_CHECK_CALL_ARG_ALLOWED: &str = "dsl.check.call_arg_allowed";
 
 /// Static checked-call closed-set miss. Takes the argument context,
 /// the allowed values, and the rendered literal; joining lives here.
@@ -6548,111 +7805,135 @@ pub fn check_call_arg_allowed(pat: &str, allowed: &[&str], text: &str) -> Diagno
     let joined = allowed.join(", ");
     let message = format!("{pat} must be one of: {joined}, got {text:?}");
     Diagnostic::new(
-        "dsl.check.call_arg_allowed",
+        KEY_DSL_CHECK_CALL_ARG_ALLOWED,
         message,
-        Diagnostic::make_fields(&[("ctx", pat), ("allowed", &joined), ("got", text)]),
+        Diagnostic::make_fields(&[
+            (FIELD_CTX, pat),
+            (FIELD_ALLOWED, &joined),
+            (FIELD_GOT, text),
+        ]),
     )
 }
+
+pub const KEY_DSL_CHECK_VOID_IN_ARITHMETIC: &str = "dsl.check.void_in_arithmetic";
 
 /// Static `VOID` in arithmetic. Takes the location prefix (possibly
 /// empty in RPN contexts).
 pub fn check_void_in_arithmetic(prefix: &str) -> Diagnostic {
     let message = format!("{prefix}{VOID_TYPE_NAME} has no value in arithmetic");
     Diagnostic::new(
-        "dsl.check.void_in_arithmetic",
+        KEY_DSL_CHECK_VOID_IN_ARITHMETIC,
         message,
-        Diagnostic::make_fields(&[("prefix", prefix)]),
+        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix)]),
     )
 }
+
+pub const KEY_DSL_CHECK_ARITHMETIC_TYPE: &str = "dsl.check.arithmetic_type";
 
 /// Static non-numeric arithmetic. Takes the location prefix.
 pub fn check_arithmetic_type(prefix: &str) -> Diagnostic {
     let message = format!("{prefix}Type Error: arithmetic requires Int or Float");
     Diagnostic::new(
-        "dsl.check.arithmetic_type",
+        KEY_DSL_CHECK_ARITHMETIC_TYPE,
         message,
-        Diagnostic::make_fields(&[("prefix", prefix)]),
+        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix)]),
     )
 }
+
+pub const KEY_DSL_CHECK_VOID_TO_NEGATE: &str = "dsl.check.void_to_negate";
 
 /// Static `VOID` under unary negation. Takes the location prefix.
 pub fn check_void_to_negate(prefix: &str) -> Diagnostic {
     let message = format!("{prefix}{VOID_TYPE_NAME} has no value to negate");
     Diagnostic::new(
-        "dsl.check.void_to_negate",
+        KEY_DSL_CHECK_VOID_TO_NEGATE,
         message,
-        Diagnostic::make_fields(&[("prefix", prefix)]),
+        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix)]),
     )
 }
+
+pub const KEY_DSL_CHECK_NEGATE_TYPE: &str = "dsl.check.negate_type";
 
 /// Static non-numeric unary negation. Takes the location prefix and
 /// the actual type name.
 pub fn check_negate_type(prefix: &str, actual: &str) -> Diagnostic {
     let message = format!("{prefix}Type Error: unary '-' requires Int or Float, got {actual}");
     Diagnostic::new(
-        "dsl.check.negate_type",
+        KEY_DSL_CHECK_NEGATE_TYPE,
         message,
-        Diagnostic::make_fields(&[("prefix", prefix), ("actual", actual)]),
+        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix), (FIELD_ACTUAL, actual)]),
     )
 }
+
+pub const KEY_DSL_CHECK_VOID_TO_COMPARE: &str = "dsl.check.void_to_compare";
 
 /// Static `VOID` in an ordering comparison. Takes the location
 /// prefix.
 pub fn check_void_to_compare(prefix: &str) -> Diagnostic {
     let message = format!("{prefix}{VOID_TYPE_NAME} has no value to compare");
     Diagnostic::new(
-        "dsl.check.void_to_compare",
+        KEY_DSL_CHECK_VOID_TO_COMPARE,
         message,
-        Diagnostic::make_fields(&[("prefix", prefix)]),
+        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix)]),
     )
 }
+
+pub const KEY_DSL_CHECK_ORDERING_TYPE: &str = "dsl.check.ordering_type";
 
 /// Static non-numeric ordering comparison. Takes the location prefix.
 pub fn check_ordering_type(prefix: &str) -> Diagnostic {
     let message = format!("{prefix}Type Error: ordering comparison requires Int or Float");
     Diagnostic::new(
-        "dsl.check.ordering_type",
+        KEY_DSL_CHECK_ORDERING_TYPE,
         message,
-        Diagnostic::make_fields(&[("prefix", prefix)]),
+        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix)]),
     )
 }
+
+pub const KEY_DSL_CHECK_RPN_UNDERFLOW: &str = "dsl.check.rpn_underflow";
 
 /// Static RPN stack underflow. Parameterless: an internal invariant,
 /// never user input.
 pub fn check_rpn_underflow() -> Diagnostic {
     Diagnostic::new(
-        "dsl.check.rpn_underflow",
+        KEY_DSL_CHECK_RPN_UNDERFLOW,
         "internal error: RPN stack underflow".to_string(),
         Diagnostic::make_fields(&[]),
     )
 }
 
+pub const KEY_DSL_CHECK_RPN_LEFTOVER: &str = "dsl.check.rpn_leftover";
+
 /// Static RPN stack with leftover values. Takes the count.
 pub fn check_rpn_leftover(count: usize) -> Diagnostic {
     let message = format!("internal error: RPN stack left {count} values");
     Diagnostic::new(
-        "dsl.check.rpn_leftover",
+        KEY_DSL_CHECK_RPN_LEFTOVER,
         message,
-        Diagnostic::make_fields(&[("count", &count.to_string())]),
+        Diagnostic::make_fields(&[(FIELD_COUNT, &count.to_string())]),
     )
 }
+
+pub const KEY_DSL_CHECK_BLOCK_FALLTHROUGH: &str = "dsl.check.block_fallthrough";
 
 /// Static block falling through with no `RETURN` on some path. Takes
 /// the step position.
 pub fn check_block_fallthrough(pos: &str) -> Diagnostic {
     let message = format!("{pos}: block may fall through with no {KEYWORD_RETURN} on some path");
     Diagnostic::new(
-        "dsl.check.block_fallthrough",
+        KEY_DSL_CHECK_BLOCK_FALLTHROUGH,
         message,
-        Diagnostic::make_fields(&[("pos", pos)]),
+        Diagnostic::make_fields(&[(FIELD_POS, pos)]),
     )
 }
+
+pub const KEY_DSL_CHECK_VOID_NO_VALUE: &str = "dsl.check.void_no_value";
 
 /// Static `VOID` where a template value is required. Parameterless:
 /// fixed wording, shared by map and list literals.
 pub fn check_void_no_value() -> Diagnostic {
     Diagnostic::new(
-        "dsl.check.void_no_value",
+        KEY_DSL_CHECK_VOID_NO_VALUE,
         "VOID has no value to pass".to_string(),
         Diagnostic::make_fields(&[]),
     )
@@ -6661,9 +7942,14 @@ pub fn check_void_no_value() -> Diagnostic {
 /// Test-only reason sample for `reason: &Diagnostic` ctors (see
 /// the `tests` module below for the byte-identical contract).
 #[cfg(test)]
+pub(crate) const KEY_TEST_REASON_SAMPLE: &str = "test.reason.sample";
+
+/// Test-only reason sample for `reason: &Diagnostic` ctors (see
+/// the `tests` module below for the byte-identical contract).
+#[cfg(test)]
 pub(crate) fn reason_sample(msg: &str) -> Diagnostic {
     Diagnostic::new(
-        "test.reason.sample",
+        KEY_TEST_REASON_SAMPLE,
         msg.to_string(),
         Diagnostic::make_fields(&[]),
     )
@@ -6762,14 +8048,14 @@ mod tests {
     #[test]
     fn clash_names_both_sides() {
         let d = alias_clash("x", "y", "z");
-        assert_eq!(d.key(), "dsl.alias.clash");
+        assert_eq!(d.key(), KEY_DSL_ALIAS_CLASH);
         assert_eq!(d.message(), "alias `x` for field `y` clashes with `z`");
     }
 
     #[test]
     fn self_and_duplicate_have_distinct_keys() {
-        assert_eq!(alias_self("a", "a").key(), "dsl.alias.self");
-        assert_eq!(map_duplicate_field("a").key(), "dsl.map.duplicate_field");
+        assert_eq!(alias_self("a", "a").key(), KEY_DSL_ALIAS_SELF);
+        assert_eq!(map_duplicate_field("a").key(), KEY_DSL_MAP_DUPLICATE_FIELD);
     }
 
     #[test]
@@ -6878,9 +8164,16 @@ mod tests {
             check_await_yield_mismatch(1, "t", &TypeTag::String, "x", &TypeTag::Int).key(),
             check_async_not_handle(1, "x", &TypeTag::Int).key(),
             check_async_bare_return(1, "x", &TypeTag::Int).key(),
-            check_async_void_yield(1, 3, &TypeTag::Int).key(),
+            check_async_void_yield(1, DefSite::new(3, 0), &TypeTag::Int).key(),
             check_async_no_return(1, "x", &TypeTag::Int).key(),
-            check_async_return_mismatch(1, "x", &TypeTag::Int, 3, &TypeTag::String).key(),
+            check_async_return_mismatch(
+                1,
+                "x",
+                &TypeTag::Int,
+                DefSite::new(3, 0),
+                &TypeTag::String,
+            )
+            .key(),
             check_return_outside(1).key(),
             check_return_crosses_async(1).key(),
             check_undeclared_set(1, "x").key(),
@@ -6904,9 +8197,10 @@ mod tests {
             check_func_fallthrough("F", &TypeTag::Int).key(),
             check_func_no_return("F", &TypeTag::Int).key(),
             check_func_bare_return("F", &TypeTag::Int).key(),
-            check_func_void_yield("F", 3, &TypeTag::Int).key(),
+            check_func_void_yield("F", DefSite::new(3, 0), &TypeTag::Int).key(),
             check_func_no_value_return("F", &TypeTag::Int).key(),
-            check_func_return_mismatch("F", &TypeTag::Int, 3, &TypeTag::String).key(),
+            check_func_return_mismatch("F", &TypeTag::Int, DefSite::new(3, 0), &TypeTag::String)
+                .key(),
             check_unknown_function("F", "").key(),
             check_const_no_alias_at("step 1", "A::C", "A").key(),
             check_const_ambiguous_at("step 1", "A", "C", &std::collections::HashSet::new()).key(),
@@ -6953,7 +8247,6 @@ mod tests {
             func_arg_expects_custom("F", "p", "T", "STRING").key(),
             eval_call_unknown("F", "").key(),
             eval_call_unknown_rpn("F", "").key(),
-            eval_call_return_tag_failed("F", eval_remove_missing("x")).key(),
             eval_call_failed("F", &reason_sample("x")).key(),
             eval_call_recursion_limit("F").key(),
             eval_call_arity_exact("F", 1, 0).key(),
@@ -7391,7 +8684,7 @@ mod tests {
         assert_eq!(func_unknown("F").message(), "unknown function `F`");
         assert_eq!(
             func_arg_arity_exact("F", 1, 0).key(),
-            "dsl.func.arg_arity_exact"
+            KEY_DSL_FUNC_ARG_ARITY_EXACT
         );
         assert_eq!(
             func_arg_arity_exact("F", 1, 0).message(),
@@ -7399,7 +8692,7 @@ mod tests {
         );
         assert_eq!(
             func_arg_arity_range("F", 1, 2, 3).key(),
-            "dsl.func.arg_arity_range"
+            KEY_DSL_FUNC_ARG_ARITY_RANGE
         );
         assert_eq!(
             func_arg_arity_range("F", 1, 2, 3).message(),
@@ -7407,7 +8700,7 @@ mod tests {
         );
         assert_eq!(
             func_arg_must_be_string("F", "p").key(),
-            "dsl.func.arg_must_be_string"
+            KEY_DSL_FUNC_ARG_MUST_BE_STRING
         );
         assert_eq!(
             func_arg_must_be_string("F", "p").message(),
@@ -7415,7 +8708,7 @@ mod tests {
         );
         assert_eq!(
             func_arg_must_be_one_of("F", "p", &["a", "b"], "c").key(),
-            "dsl.func.arg_must_be_one_of"
+            KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF
         );
         assert_eq!(
             func_arg_must_be_one_of("F", "p", &["a", "b"], "c").message(),
@@ -7423,7 +8716,7 @@ mod tests {
         );
         assert_eq!(
             func_arg_must_be_finite("F", "p", f64::INFINITY).key(),
-            "dsl.func.arg_must_be_finite"
+            KEY_DSL_FUNC_ARG_MUST_BE_FINITE
         );
         assert_eq!(
             func_arg_must_be_finite("F", "p", f64::INFINITY).message(),
@@ -7431,7 +8724,7 @@ mod tests {
         );
         assert_eq!(
             func_arg_must_be_bool("F", "p", "x").key(),
-            "dsl.func.arg_must_be_bool"
+            KEY_DSL_FUNC_ARG_MUST_BE_BOOL
         );
         assert_eq!(
             func_arg_must_be_bool("F", "p", "x").message(),
@@ -7439,7 +8732,7 @@ mod tests {
         );
         assert_eq!(
             func_arg_must_be_bool_or_string("F", "p", &crate::Value::string("x".to_string())).key(),
-            "dsl.func.arg_must_be_bool_or_string"
+            KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING
         );
         assert_eq!(
             func_arg_must_be_bool_or_string("F", "p", &crate::Value::string("x".to_string()))
@@ -7448,7 +8741,7 @@ mod tests {
         );
         assert_eq!(
             func_arg_must_be_pipe("F", "p", "STRING").key(),
-            "dsl.func.arg_must_be_pipe"
+            KEY_DSL_FUNC_ARG_MUST_BE_PIPE
         );
         assert_eq!(
             func_arg_must_be_pipe("F", "p", "STRING").message(),
@@ -7456,7 +8749,7 @@ mod tests {
         );
         assert_eq!(
             func_arg_must_be_semaphore("F", "p", "STRING").key(),
-            "dsl.func.arg_must_be_semaphore"
+            KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE
         );
         assert_eq!(
             func_arg_must_be_semaphore("F", "p", "STRING").message(),
@@ -7464,7 +8757,7 @@ mod tests {
         );
         assert_eq!(
             func_arg_must_be_handle("F", "p", "STRING").key(),
-            "dsl.func.arg_must_be_handle"
+            KEY_DSL_FUNC_ARG_MUST_BE_HANDLE
         );
         assert_eq!(
             func_arg_must_be_handle("F", "p", "STRING").message(),
@@ -7472,7 +8765,7 @@ mod tests {
         );
         assert_eq!(
             func_arg_expects_custom("F", "p", "T", "STRING").key(),
-            "dsl.func.arg_expects_custom"
+            KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM
         );
         assert_eq!(
             func_arg_expects_custom("F", "p", "T", "STRING").message(),
@@ -7486,10 +8779,6 @@ mod tests {
         assert_eq!(
             eval_call_unknown_rpn("F", "").message(),
             "unknown function F"
-        );
-        assert_eq!(
-            eval_call_return_tag_failed("F", eval_remove_missing("x")).message(),
-            "function `F`: REMOVE x: no such file or directory"
         );
         assert_eq!(
             eval_call_failed("F", &reason_sample("boom")).message(),
@@ -8948,7 +10237,7 @@ mod tests {
         );
         assert_eq!(
             engine_parse_failed(&parse_err_fallback_sample()).key(),
-            "dsl.engine.parse_failed"
+            KEY_DSL_ENGINE_PARSE_FAILED
         );
         assert!(
             engine_parse_failed(&parse_err_fallback_sample())

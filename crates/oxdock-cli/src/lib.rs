@@ -12,12 +12,13 @@ use std::sync::{Arc, Mutex};
 
 use oxdock_core::ExecIo;
 pub use oxdock_core::{
-    Engine, EngineOutput, ExecState, ExitRequest, FuncKind, FuncMeta, FuncParam, HostModule,
-    HostRegistration, NativeFn, OxDockFn, OxDockType, PureFn, PushManifestSink, StepCtx,
-    TypeDescriptor, Value, dry_run_closure, exit_code_of_diag, parse_script,
-    parse_script_with_modules, run_steps, run_steps_with_context, run_steps_with_context_result,
-    run_steps_with_lazy_snapshot_and_modules_and_entry, run_steps_with_manager_with_modules,
-    run_steps_with_manager_with_modules_and_entry, run_steps_without_snapshot,
+    DryRunInput, Engine, EngineOutput, ExecState, ExitRequest, FuncKind, FuncMeta, FuncParam,
+    HostModule, HostRegistration, NativeFn, OxDockFn, OxDockType, PureFn, PushManifestSink,
+    StepCtx, TypeDescriptor, Value, compile_graph_with_fs_modules_and_entry, dry_run_listing,
+    exit_code_of_diag, parse_script, parse_script_with_modules, run_steps, run_steps_with_context,
+    run_steps_with_context_result, run_steps_with_lazy_snapshot_and_modules_and_entry,
+    run_steps_with_manager_with_modules, run_steps_with_manager_with_modules_and_entry,
+    run_steps_without_snapshot,
 };
 pub use oxdock_parser::{Guard, Step, StepKind};
 pub use oxdock_process::shell_program;
@@ -104,27 +105,13 @@ fn cli_host_modules_with(
     modules
 }
 
-/// Host types bundled into the CLI runner alongside [`cli_host_modules`].
-fn cli_host_types() -> Vec<&'static TypeDescriptor> {
-    #[cfg(feature = "net")]
-    let net: &[&'static TypeDescriptor] = &[oxdock_net_plugin::NetListenerTag::descriptor()];
-    #[cfg(not(feature = "net"))]
-    let net: &[&'static TypeDescriptor] = &[];
-    #[cfg(feature = "ssh")]
-    let ssh: &[&'static TypeDescriptor] = &[
-        oxdock_ssh_plugin::SshServerTag::descriptor(),
-        oxdock_ssh_plugin::SshSessionTag::descriptor(),
-    ];
-    #[cfg(not(feature = "ssh"))]
-    let ssh: &[&'static TypeDescriptor] = &[];
-    net.iter().chain(ssh.iter()).copied().collect()
-}
-
 /// Run parsed steps with the CLI host surface under a lazy snapshot:
-/// one place where the CLI module set, types, and entry file meet the
+/// one place where the CLI module set and entry file meet the
 /// lazy-snapshot runner, so the net/non-net module wiring lives here
-/// instead of at every call site. Callers differ only in IO setup
-/// (stdin handling, remote runners) and what they do with the output.
+/// instead of at every call site. Host types ride inside their modules
+/// (`HostModule.types`), never as standalone globals. Callers differ
+/// only in IO setup (stdin handling, remote runners) and what they do
+/// with the output.
 fn run_cli_steps(
     workspace_root: &GuardedPath,
     steps: &[Step],
@@ -138,7 +125,6 @@ fn run_cli_steps(
         steps,
         io,
         cli_host_modules_with(registry),
-        cli_host_types(),
         entry_file,
     )
 }
@@ -266,31 +252,29 @@ fn print_dry_run(
     script: &ScriptSource,
     workspace_root: &GuardedPath,
 ) -> DiagnosticResult<()> {
-    let table = cli_module_table();
     let entry_file = entry_file_of(script);
-    // Shared validation before any listing: same closure check as
-    // execution and MCP init, with default module instances (no socket
-    // binds, preserving the preview contract).
-    {
-        let resolver = PathResolver::new_lazy(workspace_root.clone())?;
-        let fs: Box<dyn WorkspaceFs> = Box::new(resolver);
-        oxdock_core::validate_steps_with_fs_modules_and_entry(
-            fs,
-            steps,
-            cli_host_modules_with(None),
-            cli_host_types(),
-            entry_file.clone(),
-        )?;
-    }
-    let (label, base) = match script {
-        ScriptSource::Path(path) => (
-            path.display(),
-            path.parent().unwrap_or_else(|| workspace_root.clone()),
-        ),
-        ScriptSource::Stdin => ("<stdin>".to_string(), workspace_root.clone()),
+    let label = match script {
+        ScriptSource::Path(path) => path.display(),
+        ScriptSource::Stdin => "<stdin>".to_string(),
     };
+    // Single build materializes the graph the preview walks: the same
+    // execution-grade check as validation and MCP init, with default
+    // module instances (no socket binds, preserving the preview
+    // contract). The listing reads bound units (folded blocks,
+    // parsed bodies, compiled file classification) instead of
+    // re-parsing imports with a parallel walker.
     let resolver = PathResolver::new(workspace_root.as_path(), workspace_root.as_path())?;
-    let listing = dry_run_closure(steps, &label, &base, &resolver, &table)?;
+    let fs: Box<dyn WorkspaceFs> = Box::new(resolver);
+    let graph = oxdock_core::compile_graph_with_fs_modules_and_entry(
+        fs,
+        steps,
+        cli_host_modules_with(None),
+        entry_file,
+    )?;
+    let listing = dry_run_listing(&DryRunInput {
+        graph: &graph,
+        entry_label: &label,
+    })?;
     for item in listing {
         println!("{}:{} {}", item.file, item.step.line, item.step.kind);
     }
@@ -308,11 +292,11 @@ pub fn run() -> DiagnosticResult<()> {
     // binary exits 0.
     let opts = match Options::parse(&mut args, &workspace_root) {
         Ok(opts) => opts,
-        Err(err) if err.key() == "cli.version_requested" => {
+        Err(err) if err.key() == errors::KEY_CLI_VERSION_REQUESTED => {
             println!("{err}");
             return Ok(());
         }
-        Err(err) if err.key() == "cli.help_requested" => {
+        Err(err) if err.key() == errors::KEY_CLI_HELP_REQUESTED => {
             print!("{err}");
             return Ok(());
         }
@@ -1713,7 +1697,7 @@ mod tests {
             let mut args = vec![flag.to_string()].into_iter();
             let err = Options::parse(&mut args, workspace.as_guarded_path())
                 .expect_err("version flag must not parse as options");
-            assert_eq!(err.key(), "cli.version_requested");
+            assert_eq!(err.key(), crate::errors::KEY_CLI_VERSION_REQUESTED);
             assert_eq!(err.to_string(), version());
         }
     }
@@ -1731,7 +1715,7 @@ mod tests {
             let mut args = vec![flag.to_string()].into_iter();
             let err = Options::parse(&mut args, workspace.as_guarded_path())
                 .expect_err("help flag must not parse as options");
-            assert_eq!(err.key(), "cli.help_requested");
+            assert_eq!(err.key(), crate::errors::KEY_CLI_HELP_REQUESTED);
             assert_eq!(err.to_string(), usage());
         }
     }
@@ -2108,7 +2092,7 @@ mod tests {
         let resolver = PathResolver::new(workspace_root.as_path(), workspace_root.as_path())?;
         let script = indoc! {"
             IMPORT [STD, SSH]
-            LET $m: SSH_SERVE_INFO = SSH_SERVE(\"23301\", {username: \"test\", password: \"test123\"})
+            LET $m: SSH::SSH_SERVE_INFO = SSH_SERVE(\"23301\", {username: \"test\", password: \"test123\"})
             SSH_CLOSE($m.server)
         "};
         resolver.write_file(&script_path, script.as_bytes())?;
@@ -2127,7 +2111,7 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.to_string().contains("SSH"), "{err}");
-        assert_eq!(err.key(), "cli.module_unlinked", "{err}");
+        assert_eq!(err.key(), crate::errors::KEY_CLI_MODULE_UNLINKED, "{err}");
         Ok(())
     }
 
@@ -2152,7 +2136,7 @@ mod tests {
                 .expect_err("endpoint flag must fail without net");
             assert!(err.to_string().contains("`net` feature"), "{err:?}");
             // Typed path: stable key survives rewording.
-            assert_eq!(err.key(), "cli.feature_required");
+            assert_eq!(err.key(), crate::errors::KEY_CLI_FEATURE_REQUIRED);
         }
         let mut args = vec!["--offline".to_string(), "-".to_string()].into_iter();
         let opts = Options::parse(&mut args, workspace.as_guarded_path()).expect("parse");
@@ -2195,7 +2179,7 @@ mod tests {
         };
         assert!(err.to_string().contains("NET"), "{err}");
         // Known-but-unlinked: the failure names the module and the key.
-        assert_eq!(err.key(), "cli.module_unlinked", "{err}");
+        assert_eq!(err.key(), crate::errors::KEY_CLI_MODULE_UNLINKED, "{err}");
         Ok(())
     }
 
@@ -2231,7 +2215,7 @@ mod tests {
     fn unlinked_module_error_needs_a_real_import() {
         let err =
             super::unlinked_module_error("IMPORT [STD, NET]\n").expect("real import must map");
-        assert_eq!(err.key(), "cli.module_unlinked");
+        assert_eq!(err.key(), crate::errors::KEY_CLI_MODULE_UNLINKED);
         assert!(super::unlinked_module_error("// IMPORT [NET]\nECHO hi\n").is_none());
         assert!(super::unlinked_module_error("ECHO \"IMPORT [NET]\"\n").is_none());
         assert!(super::unlinked_module_error("ECHO hi\n").is_none());

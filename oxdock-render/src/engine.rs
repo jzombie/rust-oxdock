@@ -101,13 +101,20 @@ pub(crate) fn render_fragment(
     for (key, value) in vars_map.iter() {
         scope.insert(key.clone(), value.clone());
     }
-    let mut expander = oxdock_process::StreamingExpand::new(&[], &inherit).with_vars(&scope);
-    if let Some(table) = calls {
-        // Dispatch and the unknown-name error live in the shared
-        // [`oxdock_core::placeholder_resolver`]; only the caller-built
-        // scope and the newline strip below are this wrapper's job.
-        expander = expander.with_call_resolver(oxdock_core::placeholder_resolver(table));
-    }
+    let call_resolver = calls.map(oxdock_core::placeholder_resolver);
+    // Single owner: classification plus dispatch live in
+    // `oxdock_core`; the writer only scans delimiters.
+    let resolver =
+        oxdock_core::streaming_placeholder_resolver(oxdock_core::StreamingResolveInput {
+            overrides: HashMap::new(),
+            env: inherit,
+            vars: scope,
+            calls: call_resolver,
+        });
+    let mut expander = oxdock_process::StreamingExpand::writer(
+        oxdock_process::TemplateDelimiters::default(),
+        resolver,
+    );
     let mut out = Vec::with_capacity(raw.len());
     expander.process_bytes(raw.as_bytes(), &mut out)?;
     expander.flush(&mut out)?;

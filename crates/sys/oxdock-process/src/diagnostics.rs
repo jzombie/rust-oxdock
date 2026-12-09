@@ -128,7 +128,7 @@ pub fn invalid_placeholder_format(key: &str) -> Diagnostic {
 /// function names; quoting lives here.
 pub fn call_without_registry(module: &str, name: &str) -> Diagnostic {
     let message = format!(
-        "placeholder call '{module}::{name}' has no function registry; register one with with_call_resolver"
+        "placeholder call '{module}::{name}' has no function registry; register one through the core placeholder resolver"
     );
     Diagnostic::new(
         "proc.expand.call_without_registry",

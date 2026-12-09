@@ -15,14 +15,13 @@ use oxdock_diagnostics::DiagnosticResult;
 use oxdock_parser::{Expr, ParsedScript, StepKind};
 use oxdock_process::{CommandStdin, ProcessManager, SharedOutput};
 
+use super::Value;
 use super::diagnostics as mcp_diag;
 use super::handlers::call_func_value;
 use super::io::{ExecIo, StreamHandle, StreamHook, teed_stderr, teed_stdout};
 use super::native::{FuncMeta, HostModule};
 use super::state::ExecState;
 use super::steps::Flow;
-use super::typing::TypeDescriptor;
-use super::{Value, execute_steps};
 use oxdock_fs::WorkspaceFs;
 
 /// Captured output cap per call. Matches the assertion-capture scale:
@@ -63,7 +62,6 @@ impl<P: ProcessManager> McpSession<P> {
         fs: Box<dyn WorkspaceFs>,
         process: P,
         modules: Vec<HostModule<P>>,
-        types: Vec<&'static TypeDescriptor>,
         parsed: &ParsedScript,
         entry_file: Option<oxdock_fs::GuardedPath>,
     ) -> DiagnosticResult<Self> {
@@ -83,15 +81,11 @@ impl<P: ProcessManager> McpSession<P> {
 
         let mut state = super::new_state(fs, io)?;
         state.entry_file = entry_file;
-        state.module_table = super::build_module_table(&modules);
         for module in &modules {
             module.check_pre_run(&parsed.steps)?;
         }
         for module in modules {
             state.register_module(module);
-        }
-        for descriptor in types {
-            state.register_type(descriptor);
         }
         state.functions.set_script_docs(&parsed.func_docs);
 
@@ -118,45 +112,8 @@ impl<P: ProcessManager> McpSession<P> {
             }
         }
 
-        let assert_windows = Arc::clone(&state.assert_windows);
-        let assert_windows_stderr = Arc::clone(&state.assert_windows_stderr);
-        let exact_stdout = Arc::clone(&state.exact_stdout);
-        let stdout = Some(StreamHandle::Stream(teed_stdout(
-            state.io.stdout(),
-            assert_windows,
-            exact_stdout,
-            None,
-        )));
-        let stderr = state
-            .io
-            .stderr()
-            .map(|sink| StreamHandle::Stream(teed_stderr(Some(sink), assert_windows_stderr, None)));
         let mut process = process;
-        let stdin = state.io.stdin().into();
-        let flow = execute_steps(
-            &mut state,
-            &mut process,
-            &parsed.steps,
-            stdin,
-            false,
-            stdout,
-            stderr,
-            None,
-            None,
-            true,
-        )?;
-        match flow {
-            Flow::Done => {}
-            Flow::Break { idx } => {
-                return Err(mcp_diag::mcp_break_outside_loop(idx + 1));
-            }
-            Flow::Continue { idx } => {
-                return Err(mcp_diag::mcp_continue_outside_loop(idx + 1));
-            }
-            Flow::Return { idx, .. } => {
-                return Err(mcp_diag::mcp_return_outside_function(idx + 1));
-            }
-        }
+        Self::run_entry_top_level(&mut state, &mut process, parsed)?;
 
         state.functions.exported_metas(
             &parsed.exports.funcs,
@@ -173,6 +130,63 @@ impl<P: ProcessManager> McpSession<P> {
             stderr_buf,
             stream_hook: None,
         })
+    }
+
+    /// Run the entry top-level once for an MCP session: the compiled
+    /// entry-unit steps drive execution through the shared bound driver
+    /// (length and needle bookkeeping ride the raw slice), then stray
+    /// flow signals map to MCP boundary errors. A compiled unit with no
+    /// retained steps fails closed (the run bypassed step binding);
+    /// length divergence fails the same way. No silent fallback to the
+    /// raw loop on this path. The `Arc` clone keeps the bound slice
+    /// alive while the state borrows mutably below. Single owner for
+    /// the MCP linear run, so `init` and pin harnesses share one path.
+    pub(super) fn run_entry_top_level(
+        state: &mut ExecState<P>,
+        process: &mut P,
+        parsed: &ParsedScript,
+    ) -> DiagnosticResult<()> {
+        let assert_windows = Arc::clone(&state.assert_windows);
+        let assert_windows_stderr = Arc::clone(&state.assert_windows_stderr);
+        let exact_stdout = Arc::clone(&state.exact_stdout);
+        let stdout = Some(StreamHandle::Stream(teed_stdout(
+            state.io.stdout(),
+            assert_windows,
+            exact_stdout,
+            None,
+        )));
+        let stderr = state
+            .io
+            .stderr()
+            .map(|sink| StreamHandle::Stream(teed_stderr(Some(sink), assert_windows_stderr, None)));
+        let stdin = state.io.stdin().into();
+        let retained = Arc::clone(&state.closure);
+        let bound = retained
+            .steps
+            .get(super::import::ENTRY_UNIT)
+            .ok_or_else(|| super::diagnostics::eval_closure_missing(super::import::ENTRY_UNIT))?;
+        if bound.len() != parsed.steps.len() {
+            return Err(super::diagnostics::eval_closure_missing_scope_diverged());
+        }
+        let flow = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+            state,
+            process,
+            bound,
+            steps: &parsed.steps,
+            stdin,
+            expose_stdin: false,
+            out: stdout,
+            err: stderr,
+            out_pipe: None,
+            stdin_pipe: None,
+            wait_at_end: true,
+        })?;
+        match flow {
+            Flow::Done => Ok(()),
+            Flow::Break { idx } => Err(mcp_diag::mcp_break_outside_loop(idx + 1)),
+            Flow::Continue { idx } => Err(mcp_diag::mcp_continue_outside_loop(idx + 1)),
+            Flow::Return { idx, .. } => Err(mcp_diag::mcp_return_outside_function(idx + 1)),
+        }
     }
 
     /// Func export list in source order.

@@ -793,6 +793,39 @@ impl Value {
 
     /// Clone the pipe handle out of a `PIPE` word. Returns `None` for
     /// non-`PIPE` words. The clone shares the backend cell.
+    /// Walk `keys` over maps and lists from `self`: the single owner
+    /// for `$var.path.0` traversal behind call args, template
+    /// expansion, and eval key paths. Returns the reached value by
+    /// reference; callers clone when they need ownership. Failures
+    /// are site-agnostic shapes; each call site maps them to its own
+    /// diagnostics, so messages stay byte-identical while the walk
+    /// lives once.
+    pub fn traverse_key_path<'v>(
+        mut current: &'v Value,
+        keys: &[String],
+    ) -> Result<&'v Value, TraverseError> {
+        for segment in keys {
+            if let Some(map) = current.as_map() {
+                current = map.get(segment).ok_or_else(|| TraverseError::MissingKey {
+                    key: segment.clone(),
+                })?;
+            } else if let Some(list) = current.as_list() {
+                let idx: usize = segment.parse().map_err(|_| TraverseError::BadIndex {
+                    segment: segment.clone(),
+                })?;
+                current = list.get(idx).ok_or(TraverseError::IndexOutOfBounds {
+                    index: idx,
+                    len: list.len(),
+                })?;
+            } else {
+                return Err(TraverseError::OnPrimitive {
+                    segment: segment.clone(),
+                });
+            }
+        }
+        Ok(current)
+    }
+
     pub fn as_pipe_handle(&self) -> Option<PipeHandle> {
         self.read_heap::<PipeValue>(PipeValue::descriptor())
             .map(|v| v.0.clone())
@@ -1124,6 +1157,20 @@ where
     let out = unique as *mut T;
     payload.as_ptr = std::sync::Arc::into_raw(shared) as *mut ();
     out as *mut ()
+}
+
+/// One key-path hop failure, site-agnostic: every expansion and eval
+/// site maps these to its own diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraverseError {
+    /// Map hop naming an absent key.
+    MissingKey { key: String },
+    /// Non-numeric segment on a list.
+    BadIndex { segment: String },
+    /// Numeric index past the end of a list.
+    IndexOutOfBounds { index: usize, len: usize },
+    /// Any hop into a scalar value.
+    OnPrimitive { segment: String },
 }
 
 #[cfg(test)]

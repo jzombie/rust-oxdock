@@ -7,7 +7,7 @@ use super::diagnostics as state_diag;
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 use oxdock_fs::{CargoScratch, GuardedPath, WorkspaceFs, WorkspaceSelection};
 use oxdock_parser::{
-    Field, GuardExpr, KEYWORD_TYPE, LIST_TYPE_NAME, Step, TypeDescriptor, TypeTag, Value, sigil_var,
+    GuardExpr, KEYWORD_TYPE, LIST_TYPE_NAME, MODULE_SEPARATOR, Step, TypeTag, Value, sigil_var,
 };
 use oxdock_process::{BackgroundHandle, CancelHub, CommandContext, ProcessManager};
 
@@ -92,6 +92,22 @@ pub struct ExecState<P: ProcessManager> {
     pub(super) isolated_stack: Vec<Arc<HashMap<String, String>>>,
     pub(super) bg_children: Vec<BgChild>,
     pub(super) scope_stack: Vec<ScopeSnapshot>,
+    /// Lexical scope cursor mirroring `scope_stack` 1:1 (pushed/popped
+    /// together, so nesting can never drift; `fork` retains the
+    /// spawner's prefix while resetting `scope_stack`, so forked
+    /// tasks may hold `scope_marks.len() >= scope_stack.len()`).
+    /// The unit root is the implicit base (never pushed, see
+    /// `seed_unit_root`); every entry is a pushed frame. Unmapped
+    /// frames carry `None` so deeper lookups from them miss instead
+    /// of aliasing a foreign scope.
+    pub(super) scope_marks: Vec<ScopeFrameMark>,
+    /// Per-unit live scopes: unit key to the `ScopeId` bits of frames
+    /// currently executing in that unit. Set on scope entry (after the
+    /// guard passes), cleared on scope exit; cross-unit calls mark
+    /// only the callee's set, so ambient isolation matches the
+    /// existing frame parking. Cloned (not reset) by `fork()` so an
+    /// async child starts from its spawner's live scopes.
+    pub(super) active_scopes: HashMap<String, super::type_binder::ScopeSet>,
     pub(super) io: ExecIo,
     /// Pre-registered SlidingWindow observers for stream assertion steps.
     /// Keyed by (generation, step index). TeeWriter pushes every chunk to all windows.
@@ -191,71 +207,57 @@ pub struct ExecState<P: ProcessManager> {
     /// validate once, initialize once. Every alias is a view onto the
     /// same record and the same shared state.
     pub(super) modules: HashMap<String, ModuleRecord>,
-    pub(super) validated_modules: HashSet<String>,
-    /// Files the static closure pass already proved (#115): entry plus
-    /// every transitively imported file, checked with full nested
-    /// knowledge. Runtime re-validation of the same registry-cached
-    /// body would only false-positive on nested calls, so imports skip
-    /// the single-file re-proof when their key is present. Unseen
-    /// files (direct API use, no static pass) still validate here.
     /// Active module context (#115), innermost last: `Some(key)` while
     /// module-owned code runs (init body or module-owned `FUNC`),
     /// `None` past an entry-function boundary (entry `FUNC`s stay
     /// params-only and never see module state). Reads and mutations
     /// consult the topmost `Some` store after lexical frames miss.
     pub(super) module_stack: Vec<Option<String>>,
-    /// Executed file-import alias targets per unit (#115): alias to
-    /// defining file keys for imports that actually ran, keyed by the
-    /// importing unit (`"entry"` for entry steps, the file key for
-    /// module bodies). Unit-top layer only: unit-top-level imports
-    /// land here (anything executed without a live lexical scope);
-    /// function-local imports land on the innermost
-    /// [`ExecState::call_alias_frames`] entry instead, and block
-    /// imports on the innermost [`ExecState::scope_alias_frames`]
-    /// entry, so neither leaks past its boundary. Mirrors the static
-    /// per-unit `outbound_alias_targets` for the runtime placeholder
-    /// gate, so file-backed `EXPAND` templates (invisible to static
-    /// checking) classify known aliases identically: host harvests
-    /// record an explicit host branch, and module bodies resolve
-    /// against their own file's imports, never the importer's.
-    pub(super) executed_alias_targets: HashMap<String, super::native::AliasTargets>,
-    /// Block-scoped import frames, innermost last: one entry per
-    /// live lexical scope that executed an `IMPORT`, tagged with the
-    /// scope-stack depth at creation and the importing unit. Reads
-    /// merge every live frame for their unit (outer-to-inner) over
-    /// the unit-top map, so an `IMPORT` inside `IF`/`FOR`/`WHILE`/
-    /// `SWITCH`/`ISOLATED` resolves within its block and unwinds on
-    /// exit. `pop_scope` drops frames deeper than the surviving
-    /// stack; `fork` flattens live frames into the child's unit-top
-    /// map (the child manages its own scopes). Function bodies keep
-    /// using [`ExecState::call_alias_frames`], checked first.
-    pub(super) scope_alias_frames: Vec<ScopeAliasFrame>,
+    /// Executed unit-top import sites per unit: the `ImportSiteId`
+    /// bits for imports that actually ran at unit top level.
+    /// Function-local imports land on the innermost
+    /// [`ExecState::call_site_frames`] entry instead, and block
+    /// imports on [`ExecState::scope_site_frames`], so neither leaks
+    /// past its boundary. Alias targets and harvest bindings project
+    /// from these sites plus the retained directives, never from
+    /// stored maps.
+    pub(super) executed_import_sites: HashMap<String, super::closure::ImportSiteSet>,
+    /// Live block-level executed import sites, innermost last: one
+    /// entry per live lexical scope that executed an `IMPORT`, tagged
+    /// with the scope-stack depth and importing unit. `pop_scope`
+    /// reaps deeper frames; `fork` flattens live frames into the
+    /// child's unit-top set. Single owner for block site tracking;
+    /// alias and harvest reads project from these bits.
+    pub(super) scope_site_frames: Vec<ScopeSiteFrame>,
+    /// Compile-once bound program per unit key (`"entry"` for the
+    /// entry script, file keys for modules): directives for
+    /// `ScopeGraph` filtering plus bound declarations, signatures,
+    /// return proofs, and scope graphs retained from `ClosureGraph`
+    /// instead of dropped, so runtime reads bound tags without
+    /// re-parsing. One struct (never parallel maps) so retention
+    /// cannot drift between introspection and execution.
+    /// Immutable after `compile_closure`: shared via `Arc` so
+    /// `fork()` clones cheaply.
+    pub(super) closure: Arc<RetainedClosure>,
     /// Active function-call import frames: one entry per live
     /// [`call_func_value`](super::handlers::call_func_value) invocation,
-    /// holding that invocation's own local imports. The innermost frame
-    /// for the active unit shadows the unit-top map exactly like the
-    /// static per-function overlays shadow the unit imports; popping on
-    /// return (via an RAII guard) restores the caller's view. Each
-    /// frame records the scope-stack depth at call entry: imports
-    /// execute into the call frame only at that depth (the body's own
-    /// top level), while deeper block scopes record into
-    /// [`ExecState::scope_alias_frames`] so they unwind on block exit;
-    /// reads merge only scope frames deeper than the innermost live
-    /// call frame, so a caller block's imports never leak into a
-    /// same-unit callee.
-    pub(super) call_alias_frames: Vec<CallAliasFrame>,
+    /// holding that invocation's executed import sites. The innermost
+    /// frame for the active unit shadows unit-top sites exactly like
+    /// the static per-function overlays shadow the unit imports;
+    /// popping on return restores the caller's view. Each frame
+    /// records the scope-stack depth at call entry: imports execute
+    /// into the call frame only at that depth (the body's own top
+    /// level), while deeper block scopes record into
+    /// [`ExecState::scope_site_frames`] so they unwind on block exit.
+    pub(super) call_site_frames: Vec<CallSiteFrame>,
     /// Frame-2..N floor (#322): `functions.scopes` index at which the
     /// current module call (or init) body starts. Nested-frame lookup
     /// walks down to this floor and no further, so caller frames from
     /// other units are unreachable by construction. Pushed alongside
-    /// `call_alias_frames` (and init scopes) on every path. Entry
+    /// `call_site_frames` (and init scopes) on every path. Entry
     /// calls walk all live frames: with inits popped, every live
     /// frame is entry-owned by construction.
     pub(super) func_floors: Vec<usize>,
-    /// Bare-harvest visibility per importing unit (#322): (unit, base)
-    /// to defining file key. Harvests persist through this map past
-    /// init pops, never through scope frames.
-    pub(super) harvest_map: HashMap<(String, String), String>,
     /// Parse-time module table (#115): imported files parse with the same
     /// table as the entry script.
     pub(super) module_table: oxdock_parser::ModuleTable,
@@ -290,58 +292,910 @@ pub struct ExecState<P: ProcessManager> {
     pub(super) _marker: PhantomData<P>,
 }
 
+/// Compile-once bound program retained per unit key for runtime
+/// reads: directives plus bound declarations, signatures, return
+/// proofs, and scope graphs. Single owner for retention so `fork`,
+/// init, and `compile_closure` cannot drift between parallel maps.
+/// One bare func-harvest edge retained per import site: the site
+/// that harvests `name` plus the resolved defining file key. Sited
+/// so mutually exclusive `[env:...]` guards and sibling scopes
+/// never collapse into one `(unit, name)` entry.
+#[derive(Clone, Debug)]
+pub(super) struct RetainedFuncHarvest {
+    pub(super) site: super::closure::ImportSiteId,
+    pub(super) is_unit_top: bool,
+    pub(super) name: String,
+    pub(super) defining: String,
+}
+
+/// Origin of one retained bare type harvest: the defining file key
+/// for file harvests or the owning host module for host harvests.
+/// Single enum so the empty and double origins are unrepresentable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TypeHarvestOrigin {
+    File { file: String },
+    Host { host: String },
+}
+
+/// One bare type-harvest edge retained per import site: the site
+/// that harvests `name` plus its origin (defining file or owning
+/// host module). Sited like func harvests so mutually
+/// exclusive guards and sibling scopes never collapse. Builtin
+/// names are never retained: they resolve through the builtin
+/// branch exactly like unharvested names.
+#[derive(Clone, Debug)]
+pub(super) struct RetainedTypeHarvest {
+    pub(super) site: super::closure::ImportSiteId,
+    pub(super) is_unit_top: bool,
+    pub(super) name: String,
+    pub(super) origin: TypeHarvestOrigin,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct RetainedClosure {
+    pub(super) directives: HashMap<String, Vec<super::closure::SitedDirective>>,
+    pub(super) scopes: HashMap<String, super::type_binder::ScopeGraph>,
+    pub(super) binds: HashMap<String, Vec<super::type_binder::BoundBind>>,
+    pub(super) func_sigs: HashMap<String, Vec<super::type_binder::BoundFuncSig>>,
+    pub(super) return_proofs: HashMap<String, Vec<super::type_binder::FuncReturnProof>>,
+    /// Retained bare func-harvest edges per importer unit in source
+    /// site order. Runtime filters by executed sites, so skipped
+    /// guards and out-of-scope harvests never resolve.
+    pub(super) func_harvests: HashMap<String, Vec<RetainedFuncHarvest>>,
+    /// Retained bound `TYPE` aliases per unit key, cloned from the
+    /// `ClosureGraph` vectors so runtime reads bound tags without
+    /// re-parsing or re-resolving spellings.
+    pub(super) type_aliases: HashMap<String, Vec<super::type_binder::BoundTypeAlias>>,
+    /// Retained pre-lowered inline templates per unit key, cloned
+    /// from the bound program so runtime expands retained parts
+    /// without re-scanning source text. Site-addressed entries (see
+    /// [`super::type_binder::SitedTemplate`]); the reader matches
+    /// the executing step's site plus the verbatim source text.
+    pub(super) templates: HashMap<String, Vec<super::type_binder::SitedTemplate>>,
+    /// Retained bound top-level steps per unit key, cloned from the
+    /// bound program so the executor dispatches pre-lowered `Echo`
+    /// payloads without re-lowering. One entry per raw top-level
+    /// step in order (see [`super::type_binder::BoundStep`]).
+    pub(super) steps: HashMap<String, Vec<super::type_binder::BoundStep>>,
+    /// Retained bound expression-inline block bodies per unit key,
+    /// cloned from the bound program so value-blocks dispatch
+    /// pre-lowered bodies without re-lowering at runtime.
+    /// Site-addressed by the block's first inner step (see
+    /// [`super::type_binder::SitedBoundBlock`]); the reader matches
+    /// the executing block body's first-step site.
+    pub(super) bound_blocks: HashMap<String, Vec<super::type_binder::SitedBoundBlock>>,
+    /// Retained bare type-harvest edges per importer unit in source
+    /// site order. Runtime filters by executed sites, mirroring
+    /// `func_harvests`, so skipped guards never resolve.
+    pub(super) type_harvests: HashMap<String, Vec<RetainedTypeHarvest>>,
+    /// Per-file exported TYPE names (file key to names in source
+    /// order), retained so whole-file imports (`IMPORT ["f" AS A]`)
+    /// project qualified `A::T` harvest entries without filesystem or
+    /// module-table access. Single owner for the export list; bindings
+    /// and collision checks share it.
+    pub(super) file_exports: HashMap<String, Vec<String>>,
+}
+
+/// Borrowed defining-file alias entry: the live unit-top
+/// declaration's canonical target plus resolved tag. Named struct so
+/// defining-namespace call sites never restate tuple positions.
+pub(super) struct DefiningAlias<'a> {
+    pub target: &'a str,
+    pub tag: &'a TypeTag,
+}
+
+/// Owned defining-file harvest payload: canonical raw plus resolved
+/// shape, cloned once per hit. Single owner for the
+/// entry-to-payload projection so the seven `state.rs` / `import.rs`
+/// call sites never restate the clone-or-default pair.
+pub(super) struct DefiningHarvestShape {
+    pub raw: String,
+    pub shape: Option<TypeTag>,
+}
+
+impl RetainedClosure {
+    /// Unit-top cache gate: every unit-top directive must be
+    /// unconditional and executed with the same target. Skipped
+    /// `[env:...]` imports, runtime guard narrowing, and pre-import
+    /// definitions all miss, so callers fall back to runtime
+    /// resolution and fail closed there.
+    pub(super) fn unit_top_cache_ready(
+        &self,
+        unit: &str,
+        executed_sites: &HashMap<String, super::closure::ImportSiteSet>,
+    ) -> bool {
+        let Some(directives) = self.directives.get(unit) else {
+            return false;
+        };
+        let executed = executed_sites.get(unit);
+        directives
+            .iter()
+            .filter(|sited| sited.is_unit_top)
+            .all(|sited| {
+                sited.guard.as_ref().is_none_or(oxdock_parser::guard_valid)
+                    && directives.iter().any(|done| {
+                        done.is_unit_top
+                            && executed.is_some_and(|set| set.contains(&done.site))
+                            && done.directive.same_target(&sited.directive)
+                    })
+            })
+    }
+
+    /// Unit-top `LET`/`CONST`/`FOR`-header tag by exact definition
+    /// site. The `is_unit_top` flag must match too, so block,
+    /// branch, loop-body, and `FUNC` declarations never hit the
+    /// unit-top cache gate: their spellings can observe non-unit-top
+    /// imports the gate never checks.
+    pub(super) fn unit_top_bind_tag(
+        &self,
+        unit: &str,
+        name: &str,
+        site: super::type_binder::DefSite,
+    ) -> Option<&TypeTag> {
+        self.binds
+            .get(unit)?
+            .iter()
+            .find(|b| b.is_unit_top && b.name == name && b.site == site)
+            .map(|b| &b.tag)
+    }
+
+    /// Unit-top function signature by exact definition site.
+    /// Same-name overloads and shadowed nested `L::T` functions
+    /// never alias; misses fall back to walk-time resolution. The
+    /// `is_unit_top` flag must match too, so block, branch, loop,
+    /// and nested-`FUNC` definitions never hit the unit-top cache
+    /// gate even if a future collector binds them: their spellings
+    /// can observe non-unit-top imports the gate never checks.
+    pub(super) fn func_sig(
+        &self,
+        unit: &str,
+        name: &str,
+        site: super::type_binder::DefSite,
+    ) -> Option<&super::type_binder::BoundFuncSig> {
+        self.func_sigs
+            .get(unit)?
+            .iter()
+            .find(|s| s.is_unit_top && s.name == name && s.site == site)
+    }
+
+    /// Presence of the return proof for a bound signature.
+    pub(super) fn has_return_proof(&self, unit: &str, sym: super::type_binder::FuncSymId) -> bool {
+        self.return_proofs
+            .get(unit)
+            .is_some_and(|proofs| proofs.iter().any(|p| p.sym == sym))
+    }
+
+    /// Retained bound body for one `FUNC` definition by exact
+    /// definition site and name: the single owner for the raw-to-bound
+    /// body projection, so file imports, harvest registrations, and
+    /// frame-walk materializations share one lookup and can never
+    /// disagree. Scans the retained bound top steps for the matching
+    /// `FuncDef` (site plus name select the exact overload) and
+    /// shares its body by `Arc`; misses (never-bound paths, nested
+    /// defs without retention) return `None` and callers execute raw.
+    pub(super) fn bound_func_body(
+        &self,
+        unit: &str,
+        name: &str,
+        site: super::type_binder::DefSite,
+    ) -> Option<std::sync::Arc<[super::type_binder::BoundStep]>> {
+        let steps = self.steps.get(unit)?;
+        for step in steps {
+            if let super::type_binder::BoundStepKind::FuncDef {
+                name: bound_name,
+                body,
+                ..
+            } = &step.kind
+                && bound_name == name
+                && step.site == site
+            {
+                return Some(std::sync::Arc::from(body.as_slice()));
+            }
+        }
+        None
+    }
+
+    /// Retained bound body for one expression-inline block by exact
+    /// first-step site: the single owner for the raw-to-bound block
+    /// projection, so every `block_value` call shares one lookup and
+    /// can never disagree. Shares the bind-time `Arc` by clone
+    /// (O(1), zero AST cloning per evaluation, mirroring
+    /// `bound_func_body`) so the bound slice borrows from the
+    /// caller's local, never from retention while the executor
+    /// mutably borrows state. Misses (never-bound paths,
+    /// synthetic steps without retention) return `None` and the
+    /// caller fails closed, never raw.
+    pub(super) fn bound_block(
+        &self,
+        unit: &str,
+        site: super::type_binder::DefSite,
+    ) -> Option<std::sync::Arc<[super::type_binder::BoundStep]>> {
+        self.bound_blocks
+            .get(unit)?
+            .iter()
+            .find(|entry| entry.site == site)
+            .map(|entry| std::sync::Arc::clone(&entry.body))
+    }
+
+    /// Retained defining file key for one bare-harvested func
+    /// among the executed sites: block-local edges shadow unit-top
+    /// edges, last wins within the same level. Single owner for the
+    /// retained read; execution gating stays with the caller-supplied
+    /// executed set.
+    pub(super) fn find_executed_harvest(
+        &self,
+        unit: &str,
+        executed: &super::closure::ImportSiteSet,
+        name: &str,
+    ) -> Option<&str> {
+        let mut best: Option<&RetainedFuncHarvest> = None;
+        for edge in self.func_harvests.get(unit)?.iter() {
+            if edge.name != name || !executed.contains(&edge.site) {
+                continue;
+            }
+            match best {
+                None => best = Some(edge),
+                Some(current) => {
+                    // Block-local shadows unit-top; last wins inside
+                    // one level so duplicate executed harvests match
+                    // the runtime last-wins order.
+                    if !edge.is_unit_top || current.is_unit_top {
+                        best = Some(edge);
+                    }
+                }
+            }
+        }
+        best.map(|edge| edge.defining.as_str())
+    }
+
+    /// Verified unit-top function signature in one lookup: combines
+    /// the unit-top cache gate, the exact-coordinate `func_sig`
+    /// scan, and the return-proof check. Single owner for the
+    /// cache-hit rule shared by `define_func` and
+    /// `build_script_entry`, so the two can never disagree on what
+    /// counts as a hit. Returns `None` on any miss; callers fall
+    /// back to spelling resolve and fail closed there.
+    pub(super) fn verified_func_sig(
+        &self,
+        unit: &str,
+        executed_sites: &HashMap<String, super::closure::ImportSiteSet>,
+        name: &str,
+        site: super::type_binder::DefSite,
+    ) -> Option<&super::type_binder::BoundFuncSig> {
+        if !self.unit_top_cache_ready(unit, executed_sites) {
+            return None;
+        }
+        let sig = self.func_sig(unit, name, site)?;
+        if !self.has_return_proof(unit, sig.sym) {
+            return None;
+        }
+        Some(sig)
+    }
+
+    /// Verified unit-top `LET`/`CONST`/`FOR`-header tag in one lookup:
+    /// combines the unit-top cache gate with the exact-coordinate
+    /// bind scan. Single owner for the bind cache-hit rule. Returns
+    /// `None` on any miss; callers fall back to spelling resolve.
+    pub(super) fn verified_unit_top_bind_tag(
+        &self,
+        unit: &str,
+        executed_sites: &HashMap<String, super::closure::ImportSiteSet>,
+        name: &str,
+        site: super::type_binder::DefSite,
+    ) -> Option<&TypeTag> {
+        if !self.unit_top_cache_ready(unit, executed_sites) {
+            return None;
+        }
+        self.unit_top_bind_tag(unit, name, site)
+    }
+
+    /// Unit-top `TYPE` alias tag by bare name. Direct projection
+    /// over the retained bound vectors through the single
+    /// `unit_top_alias_entry` owner (never a restated name-only
+    /// `find`), so block-nested same-name rows never shadow the
+    /// unit-top declaration and dead rows miss exactly like the
+    /// defining-namespace reader. Tables and retention cannot
+    /// drift: the same vectors `build_unit_tables` projected into
+    /// the registry.
+    pub(super) fn unit_top_alias_tag(&self, unit: &str, name: &str) -> Option<&TypeTag> {
+        super::type_binder::unit_top_alias_entry(self.type_aliases.get(unit)?.as_slice(), name)
+            .map(|alias| &alias.tag)
+    }
+
+    /// Defining-file alias entry by bare name: the live unit-top
+    /// declaration, projected from the retained bound vectors. Single
+    /// owner for every defining-namespace read (bare harvest bindings,
+    /// single-name harvest reads, qualified harvest reads, import-time
+    /// collision collection), so retention and the registry cannot
+    /// disagree: callers never touch `raw_aliases` or
+    /// `type_registry.units` for defining-file shapes. Projects from
+    /// `type_binder::unit_top_alias_entry`, so dead (`scope: None`)
+    /// and block-nested rows fail closed here exactly like the
+    /// unit-local live gate. `None` when the unit has no retained
+    /// vectors or no live unit-top row; callers fall back to empty
+    /// raw / absent shape and fail closed downstream, exactly like
+    /// the old table miss.
+    pub(super) fn defining_alias_entry(&self, unit: &str, name: &str) -> Option<DefiningAlias<'_>> {
+        super::type_binder::unit_top_alias_entry(self.type_aliases.get(unit)?.as_slice(), name).map(
+            |alias| DefiningAlias {
+                target: alias.target.as_str(),
+                tag: &alias.tag,
+            },
+        )
+    }
+
+    pub(super) fn defining_harvest_shape(&self, unit: &str, name: &str) -> DefiningHarvestShape {
+        self.defining_alias_entry(unit, name)
+            .map(|entry| DefiningHarvestShape {
+                raw: entry.target.to_string(),
+                shape: Some(entry.tag.clone()),
+            })
+            .unwrap_or(DefiningHarvestShape {
+                raw: String::new(),
+                shape: None,
+            })
+    }
+
+    /// Bare `TYPE` alias names whose declaring scope is live in the
+    /// executing unit: direct projection over the retained bound
+    /// vectors through the execution `ScopeSet`, never the runtime
+    /// tables. Delegates to `LiveLocalAliases::names`, so listings
+    /// and `unknown type` hints share one projection and cannot
+    /// drift. Dead declarations carry no scope and never equal a
+    /// live one, so they fail closed. Unit-top aliases declare the
+    /// unit root, which seeds at closure install and never clears,
+    /// so they list exactly as before. Names are unique per unit
+    /// (duplicates fail closed at bind), so no dedup pass is
+    /// needed. Single owner for the listing-side liveness read;
+    /// `live_type_alias_target` owns the single-name gate so
+    /// describing and listing agree.
+    pub(super) fn live_type_alias_names(
+        &self,
+        unit: &str,
+        live: &super::type_binder::ScopeSet,
+    ) -> Vec<String> {
+        let Some(bound) = self.type_aliases.get(unit) else {
+            return Vec::new();
+        };
+        super::typing::LiveLocalAliases {
+            bound: bound.as_slice(),
+            live,
+        }
+        .names()
+    }
+
+    /// Canonical target spelling of a bare `TYPE` alias that is live
+    /// in the executing unit: the single-name gate backing
+    /// `TYPE_DESCRIBE`'s unit-local branch, so describing and listing
+    /// agree. The retained canonical spelling keeps the summary text
+    /// byte-identical to the raw-table read (rendering from the tag
+    /// would corrupt chained and custom spellings, per the alias
+    /// pins). Out-of-scope, dead, and unknown names miss here and
+    /// fall through to harvested aliases exactly like unlisted names.
+    pub(super) fn live_type_alias_target(
+        &self,
+        unit: &str,
+        live: &super::type_binder::ScopeSet,
+        name: &str,
+    ) -> Option<&str> {
+        if live.is_empty() {
+            return None;
+        }
+        self.type_aliases
+            .get(unit)?
+            .iter()
+            .find(|alias| alias.name == name && alias.scope.is_some_and(|s| live.contains(s)))
+            .map(|alias| alias.target.as_str())
+    }
+
+    /// Retained sited type-harvest edge among the executed sites:
+    /// block-local edges shadow unit-top edges, last wins within
+    /// one level. Mirrors `find_executed_harvest` so func and type
+    /// harvests share one shadowing rule and cannot disagree.
+    pub(super) fn find_executed_type_harvest(
+        &self,
+        unit: &str,
+        executed: &super::closure::ImportSiteSet,
+        name: &str,
+    ) -> Option<&RetainedTypeHarvest> {
+        let mut best: Option<&RetainedTypeHarvest> = None;
+        for edge in self.type_harvests.get(unit)?.iter() {
+            if edge.name != name || !executed.contains(&edge.site) {
+                continue;
+            }
+            match best {
+                None => best = Some(edge),
+                Some(current) => {
+                    if !edge.is_unit_top || current.is_unit_top {
+                        best = Some(edge);
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Defining-namespace tag for one executed bare type harvest:
+    /// file harvests read the defining unit's retained alias tag,
+    /// host harvests read the host table. Builtins have no edge
+    /// (never retained) and miss here, falling back to the builtin
+    /// branch exactly like unharvested names.
+    pub(super) fn executed_type_harvest_tag(
+        &self,
+        snapshot: &TypeSnapshot,
+        unit: &str,
+        executed: &super::closure::ImportSiteSet,
+        name: &str,
+    ) -> Option<TypeTag> {
+        let edge = self.find_executed_type_harvest(unit, executed, name)?;
+        match &edge.origin {
+            TypeHarvestOrigin::File { file } => self.unit_top_alias_tag(file, name).cloned(),
+            TypeHarvestOrigin::Host { host } => snapshot.host_owned_tag_free(host, name),
+        }
+    }
+
+    /// Snapshot-pure harvest bindings for one unit's executed sites:
+    /// every retained edge whose site executed contributes, with
+    /// block-local shadowing unit-top and last-wins within a level
+    /// (same rule as `find_executed_type_harvest`, applied per name).
+    /// Shapes resolve from the snapshot (defining unit tables or host
+    /// tables); raws come from the defining unit's raw aliases or the
+    /// qualified host spelling; `from_host` marks host origins. Single
+    /// owner for the retained-to-binding projection so resolution and
+    /// introspection share one map.
+    pub(super) fn harvest_bindings_for_executed(
+        &self,
+        snapshot: &TypeSnapshot,
+        unit: &str,
+        executed: &super::closure::ImportSiteSet,
+    ) -> HarvestBindings {
+        let mut out = HarvestBindings::new();
+        if let Some(edges) = self.type_harvests.get(unit) {
+            let mut best: HashMap<String, &RetainedTypeHarvest> = HashMap::new();
+            for edge in edges {
+                if !executed.contains(&edge.site) {
+                    continue;
+                }
+                match best.get(&edge.name) {
+                    None => {
+                        best.insert(edge.name.clone(), edge);
+                    }
+                    Some(current) => {
+                        if !edge.is_unit_top || current.is_unit_top {
+                            best.insert(edge.name.clone(), edge);
+                        }
+                    }
+                }
+            }
+            for (name, edge) in best {
+                let (raw, shape, from_host) = match &edge.origin {
+                    TypeHarvestOrigin::File { file } => {
+                        let harvest = self.defining_harvest_shape(file, &name);
+                        (harvest.raw, harvest.shape, false)
+                    }
+                    TypeHarvestOrigin::Host { host } => {
+                        let raw = oxdock_parser::qualify(host, &name);
+                        let shape = snapshot.host_owned_tag_free(host, &name);
+                        (raw, shape, true)
+                    }
+                };
+                out.insert(
+                    name,
+                    HarvestEntry {
+                        raw: RawTarget(raw),
+                        shape,
+                        from_host,
+                    },
+                );
+            }
+        }
+        // Qualified `ALIAS::TYPE` entries for aliased file harvests and
+        // whole-file imports: kept for collision checks and qualified
+        // introspection through this single projection owner.
+        // Host-aliased harvests stay absent, matching the old paths
+        // that never persisted them.
+        if let Some(directives) = self.directives.get(unit) {
+            let mut qualified_best: HashMap<String, (bool, String, Option<TypeTag>)> =
+                HashMap::new();
+            for sited in directives {
+                if !executed.contains(&sited.site) {
+                    continue;
+                }
+                let (alias, types, defining): (&str, &[String], Option<String>) =
+                    match &sited.directive {
+                        super::closure::ImportDirective::FileHarvest { .. } => {
+                            // Single harvest-shape owner like the
+                            // single-name and names-only reads: the
+                            // alias plus listed-types rule lives once
+                            // in `type_harvest`, so the bindings map
+                            // cannot disagree with them. Bare harvests
+                            // and empty-types sites contribute nothing.
+                            let Some(super::closure::TypeHarvestSite::File {
+                                alias: Some(alias),
+                                types,
+                                ..
+                            }) = sited.directive.type_harvest()
+                            else {
+                                continue;
+                            };
+                            if sited.defining.is_none() {
+                                continue;
+                            }
+                            (alias, types, sited.defining.clone())
+                        }
+                        super::closure::ImportDirective::FileFull { alias, .. } => {
+                            let Some(defining) = sited.defining.clone() else {
+                                continue;
+                            };
+                            let Some(exported) = self.file_exports.get(&defining) else {
+                                continue;
+                            };
+                            (alias.as_str(), exported.as_slice(), Some(defining))
+                        }
+                        _ => continue,
+                    };
+                let Some(defining) = defining else {
+                    continue;
+                };
+                for ty in types {
+                    if TypeTag::builtin(ty).is_some() {
+                        continue;
+                    }
+                    let key = oxdock_parser::qualify(alias, ty);
+                    let harvest = self.defining_harvest_shape(&defining, ty);
+                    match qualified_best.get(&key) {
+                        None => {
+                            qualified_best
+                                .insert(key, (sited.is_unit_top, harvest.raw, harvest.shape));
+                        }
+                        Some((current_top, _, _)) => {
+                            if !sited.is_unit_top || *current_top {
+                                qualified_best
+                                    .insert(key, (sited.is_unit_top, harvest.raw, harvest.shape));
+                            }
+                        }
+                    }
+                }
+            }
+            for (key, (_, raw, shape)) in qualified_best {
+                out.insert(
+                    key,
+                    HarvestEntry {
+                        raw: RawTarget(raw),
+                        shape,
+                        from_host: false,
+                    },
+                );
+            }
+        }
+        out
+    }
+
+    /// Verified unit-top `TYPE` alias tag in one lookup: combines
+    /// the unit-top cache gate with the retained alias scan.
+    /// Returns `None` on any miss; callers fall back to spelling
+    /// resolve and fail closed there.
+    pub(super) fn verified_unit_top_alias_tag(
+        &self,
+        unit: &str,
+        executed_sites: &HashMap<String, super::closure::ImportSiteSet>,
+        name: &str,
+    ) -> Option<&TypeTag> {
+        if !self.unit_top_cache_ready(unit, executed_sites) {
+            return None;
+        }
+        self.unit_top_alias_tag(unit, name)
+    }
+
+    /// Single-name harvest projection: the visible [`HarvestEntry`]
+    /// for one bare or `ALIAS::TYPE` name without building the full
+    /// [`HarvestBindings`] map. Bare names reuse
+    /// `find_executed_type_harvest` (single shadowing owner); qualified
+    /// names scan executed directives for the exact `alias`/`base`
+    /// pair with the same block-shadows-unit-top, last-wins rule the
+    /// full projection uses. Only the hit clones its raw/shape, so
+    /// per-name type resolution never clones every sibling harvest.
+    pub(super) fn harvest_entry_for_name(
+        &self,
+        query: &HarvestQuery<'_>,
+        name: &str,
+    ) -> Option<HarvestEntry> {
+        if let Some((alias, base)) = name.split_once(MODULE_SEPARATOR)
+            && !base.contains(MODULE_SEPARATOR)
+        {
+            return self.qualified_harvest_entry_for_name(query, alias, base);
+        }
+        if name.contains(MODULE_SEPARATOR) {
+            return None;
+        }
+        let edge = self.find_executed_type_harvest(query.unit, query.executed, name)?;
+        let (raw, shape, from_host) = match &edge.origin {
+            TypeHarvestOrigin::File { file } => {
+                let harvest = self.defining_harvest_shape(file, name);
+                (harvest.raw, harvest.shape, false)
+            }
+            TypeHarvestOrigin::Host { host } => {
+                let raw = oxdock_parser::qualify(host, name);
+                let shape = query.snapshot.host_owned_tag_free(host, name);
+                (raw, shape, true)
+            }
+        };
+        Some(HarvestEntry {
+            raw: RawTarget(raw),
+            shape,
+            from_host,
+        })
+    }
+
+    /// Qualified `ALIAS::TYPE` single-name projection behind
+    /// `harvest_entry_for_name`: exact `alias`/`base` matches among
+    /// executed directives, block-local shadows unit-top, last wins
+    /// within a level. Whole-file imports read their export list;
+    /// builtins never project; host-aliased harvests stay absent.
+    /// Single owner for the qualified match so the full projection
+    /// and the single-name read cannot disagree.
+    fn qualified_harvest_entry_for_name(
+        &self,
+        query: &HarvestQuery<'_>,
+        alias: &str,
+        base: &str,
+    ) -> Option<HarvestEntry> {
+        if TypeTag::builtin(base).is_some() {
+            return None;
+        }
+        let mut best: Option<(bool, &str)> = None;
+        let directives = self.directives.get(query.unit)?;
+        for sited in directives {
+            if !query.executed.contains(&sited.site) {
+                continue;
+            }
+            let (matches, defining): (bool, Option<&str>) = match &sited.directive {
+                super::closure::ImportDirective::FileHarvest { .. } => {
+                    // Single harvest-shape owner like the spelling
+                    // gates: the alias plus listed-types rule lives
+                    // once in `type_harvest`, so this read cannot
+                    // disagree with them. Bare harvests expose no
+                    // qualifier.
+                    let Some(super::closure::TypeHarvestSite::File {
+                        alias: Some(directive_alias),
+                        types,
+                        ..
+                    }) = sited.directive.type_harvest()
+                    else {
+                        continue;
+                    };
+                    (
+                        directive_alias == alias && types.iter().any(|ty| ty == base),
+                        sited.defining.as_deref(),
+                    )
+                }
+                super::closure::ImportDirective::FileFull {
+                    alias: directive_alias,
+                    ..
+                } => {
+                    if directive_alias != alias {
+                        continue;
+                    }
+                    let Some(defining) = sited.defining.as_deref() else {
+                        continue;
+                    };
+                    let Some(exported) = self.file_exports.get(defining) else {
+                        continue;
+                    };
+                    (exported.iter().any(|ty| ty == base), Some(defining))
+                }
+                _ => continue,
+            };
+            let Some(defining) = defining else {
+                continue;
+            };
+            if !matches {
+                continue;
+            }
+            match best {
+                None => best = Some((sited.is_unit_top, defining)),
+                Some((current_top, _)) => {
+                    if !sited.is_unit_top || current_top {
+                        best = Some((sited.is_unit_top, defining));
+                    }
+                }
+            }
+        }
+        let (_, defining) = best?;
+        let harvest = self.defining_harvest_shape(defining, base);
+        Some(HarvestEntry {
+            raw: RawTarget(harvest.raw),
+            shape: harvest.shape,
+            from_host: false,
+        })
+    }
+
+    /// Names-only harvest projection: every visible bare plus
+    /// `ALIAS::TYPE` key without resolving raw spellings or shapes.
+    /// Key membership is invariant under shadowing, so visible names
+    /// insert directly with no winner tracking; entry contents (and
+    /// their shadowing) stay owned by the full projection and the
+    /// single-name read. Visibility checks never clone sibling raws
+    /// or deep `TypeTag` shapes.
+    pub(super) fn harvest_names_for_executed(
+        &self,
+        scope: &HarvestSiteScope<'_>,
+    ) -> HashSet<String> {
+        let mut names: HashSet<String> = HashSet::new();
+        if let Some(edges) = self.type_harvests.get(scope.unit) {
+            for edge in edges {
+                if !scope.executed.contains(&edge.site) {
+                    continue;
+                }
+                names.insert(edge.name.clone());
+            }
+        }
+        if let Some(directives) = self.directives.get(scope.unit) {
+            for sited in directives {
+                if !scope.executed.contains(&sited.site) {
+                    continue;
+                }
+                let (alias, types): (&str, &[String]) = match &sited.directive {
+                    super::closure::ImportDirective::FileHarvest { .. } => {
+                        // Single harvest-shape owner like the
+                        // single-name read: the alias plus
+                        // listed-types rule lives once in
+                        // `type_harvest`, so the names projection
+                        // cannot disagree with it. Bare harvests and
+                        // unresolvable sites contribute no qualifier.
+                        let Some(super::closure::TypeHarvestSite::File {
+                            alias: Some(alias),
+                            types,
+                            ..
+                        }) = sited.directive.type_harvest()
+                        else {
+                            continue;
+                        };
+                        if sited.defining.is_none() {
+                            continue;
+                        }
+                        (alias, types)
+                    }
+                    super::closure::ImportDirective::FileFull { alias, .. } => {
+                        let Some(defining) = sited.defining.as_deref() else {
+                            continue;
+                        };
+                        let Some(exported) = self.file_exports.get(defining) else {
+                            continue;
+                        };
+                        (alias.as_str(), exported.as_slice())
+                    }
+                    _ => continue,
+                };
+                for ty in types {
+                    if TypeTag::builtin(ty).is_some() {
+                        continue;
+                    }
+                    names.insert(oxdock_parser::qualify(alias, ty));
+                }
+            }
+        }
+        names
+    }
+}
+
+/// Bundled snapshot/unit/sites for single-name harvest reads: one
+/// named struct instead of a bare argument list, so the snapshot,
+/// the importer unit, and its executed sites travel together and a
+/// new call site cannot reorder or drop one.
+pub(super) struct HarvestQuery<'a> {
+    pub(super) snapshot: &'a TypeSnapshot,
+    pub(super) unit: &'a str,
+    pub(super) executed: &'a super::closure::ImportSiteSet,
+}
+
+/// Bundled unit/sites for keys-only harvest reads: the names
+/// projection needs no snapshot, so it takes this narrower scope
+/// instead of the full query and cannot accidentally resolve shapes.
+pub(super) struct HarvestSiteScope<'a> {
+    pub(super) unit: &'a str,
+    pub(super) executed: &'a super::closure::ImportSiteSet,
+}
+
 pub(super) struct ScopeSnapshot {
     pub(super) cwd: GuardedPath,
     pub(super) selection: WorkspaceSelection,
     pub(super) envs: Arc<HashMap<String, String>>,
 }
 
-/// One live block's imports: the scope-stack depth at creation plus
-/// the importing unit's alias targets. Single owner for the
-/// scope-frame shape; `record_executed_alias` writes it,
-/// `unit_alias_targets` merges it, `pop_scope` reaps it.
+/// One live block's executed imports: the scope-stack depth at
+/// creation plus the importing unit's executed `ImportSiteId` set.
+/// Written by the site record path, merged by site visibility,
+/// reaped by `pop_scope`, flattened into the child's unit-top set
+/// by `fork`. Introspection filters `ScopeGraph` directives through
+/// these, never alias maps.
 #[derive(Clone, Default)]
-pub(super) struct ScopeAliasFrame {
+pub(super) struct ScopeSiteFrame {
     pub(super) depth: usize,
     pub(super) unit: String,
-    pub(super) targets: super::native::AliasTargets,
+    pub(super) sites: super::closure::ImportSiteSet,
+}
+
+/// One lexical frame's compile-time scope mark: the owning unit key
+/// plus the resolved `ScopeId` when the frame maps into the retained
+/// `ScopeGraph`. `None` marks unmapped frames (guard-failed markers,
+/// expression blocks, host calls): the cursor still advances so
+/// nesting stays aligned with `scope_stack`, but no bit is set and
+/// deeper lookups from an unmapped frame miss. The cursor stack
+/// mirrors `scope_stack` 1:1 (pushed/popped together in
+/// `push_scope`/`pop_scope`).
+#[derive(Clone)]
+pub(super) struct ScopeFrameMark {
+    pub(super) unit: Option<String>,
+    pub(super) scope: Option<super::type_binder::ScopeId>,
+}
+
+/// Unresolved harvest target spelling: the canonical source text
+/// (`LIST<INNER>`, `MOD::T`) as collected from the defining file.
+/// Never resolved: resolution lives in `HarvestEntry::shape` and
+/// `TypeRegistry`, so same-spelling/different-shape private types
+/// still collide.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RawTarget(pub(crate) String);
+
+/// Scoped bare-harvest bindings: importer-local bare name to live
+/// entry (raw spelling plus defining-namespace shape). Snapshot
+/// leaf resolution and runtime visibility builders share this one
+/// alias, so a second copy of the map shape cannot drift.
+pub type HarvestBindings = HashMap<String, HarvestEntry>;
+
+/// One executed bare harvest: its source spelling plus the shape
+/// resolved in the defining file's namespace (`None` for builtins
+/// and lazy-path unknowns, which fall back to raw comparison).
+/// Single entry keeps spelling and shape in lockstep, so forks and
+/// collision checks cannot skew them. `from_host` records whether
+/// the harvest came from a host module (`IMPORT [TYPE T FROM "MOD"]`
+/// with no defining file): `TYPE_DESCRIBE` uses it to tell a
+/// bare-harvested host `RecordSchema` (record schema) from a file
+/// harvest or local alias (script alias), even when the raw target
+/// text coincides (`TEST::EMP` as a file re-export spelling).
+#[derive(Clone, Debug)]
+pub struct HarvestEntry {
+    pub(crate) raw: RawTarget,
+    pub(crate) shape: Option<TypeTag>,
+    pub(crate) from_host: bool,
 }
 
 /// One live function call's imports: the importing unit, the
 /// scope-stack depth at call entry (right after the call scope
-/// pushes), and the call's own local imports. The depth tells
-/// `record_executed_alias` apart the body's own top level (records
-/// here) from nested blocks (record into [`ScopeAliasFrame`]), and
-/// tells `unit_alias_targets` which scope frames belong to this
-/// invocation (deeper ones) versus caller context. A forked child
-/// restarts its scope stack at zero, so a cloned frame whose depth
-/// exceeds the child's stack is stale: the child still merges its
-/// targets (inherited visibility) but applies no depth floor from
-/// it. Single owner for the call-frame shape.
+/// pushes), and the call's executed import sites. The depth tells the
+/// site record path apart the body's own top level (records here)
+/// from nested blocks (record into [`ScopeSiteFrame`]), and tells
+/// site visibility which scope frames belong to this invocation
+/// (deeper ones) versus caller context. A forked child restarts its
+/// scope stack at zero, so a cloned frame whose depth exceeds the
+/// child's stack is stale: the child still merges its sites
+/// (inherited visibility) but applies no depth floor from it.
+/// Single owner for the call-frame shape.
 #[derive(Clone, Default)]
-pub(super) struct CallAliasFrame {
+pub(super) struct CallSiteFrame {
     pub(super) unit: String,
     pub(super) depth: usize,
-    pub(super) targets: super::native::AliasTargets,
+    pub(super) sites: super::closure::ImportSiteSet,
 }
 
-/// Host type entry: descriptor plus owning module (`""` for
-/// startup globals). Ownership lives with the descriptor entry,
-/// never in a side map, so `HM::T` filters by `entry.module`.
+/// Unified host type entry: custom descriptor or record shape as one
+/// `TypeTag`. Single owner for module-owned types: `(module, name)`
+/// keys, never flat `MODULE::NAME` strings, never `module.is_empty()`
+/// sentinels. A module cannot hold both a descriptor and a schema
+/// under one bare name: one entry per `(module, name)`.
 #[derive(Clone)]
-pub struct HostTypeEntry {
-    pub descriptor: &'static TypeDescriptor,
-    pub module: String,
+pub struct RegisteredType {
+    pub tag: TypeTag,
 }
 
-/// Record schema entry: field table plus owning module, matching
-/// [`HostTypeEntry`] so host schemas filter the same way.
-#[derive(Clone, Debug)]
-pub struct RecordSchemaEntry {
-    pub fields: std::sync::Arc<[Field]>,
-    pub module: String,
+/// Host-owned types for one module, keyed by bare `NAME`.
+/// One map for descriptors and schemas together, so cross-kind
+/// collisions under one name fail instead of shadowing.
+#[derive(Clone, Default)]
+pub struct HostModuleTypes {
+    pub types: HashMap<String, RegisteredType>,
 }
-
 /// Frozen per-unit type registry: bare `NAME` to `TypeTag` per
 /// defining unit plus harvested globals visible everywhere.
 /// Qualified `ALIAS::NAME` resolves on demand through the active
@@ -352,12 +1206,6 @@ pub struct RecordSchemaEntry {
 pub struct TypeRegistry {
     /// Defining unit key to bare `NAME` to resolved tag.
     pub units: HashMap<String, HashMap<String, TypeTag>>,
-    /// Per-unit harvested bare imports: importer unit to bare `NAME`
-    /// to resolved tag. Bare names are collision-checked globally
-    /// (mirroring the runtime bare-global merge) while visibility stays
-    /// per importing unit, so qualified reads never leak through
-    /// unrelated harvests.
-    pub harvested: HashMap<String, HashMap<String, TypeTag>>,
 }
 
 /// ProcessManager-free type environment snapshot for LSP and other
@@ -368,24 +1216,35 @@ pub struct TypeRegistry {
 /// an empty directory that misses builtins.
 #[derive(Clone)]
 pub struct TypeSnapshot {
-    pub types: HashMap<String, HostTypeEntry>,
-    pub record_schemas: HashMap<String, RecordSchemaEntry>,
-    pub type_aliases: HashMap<String, String>,
+    pub host_modules: HashMap<String, HostModuleTypes>,
+    /// Per-unit raw alias spellings: defining unit to bare `NAME`
+    /// to canonical target. Single owner for raw spellings; resolved
+    /// tags live in `type_registry`. No global merge, so file-private
+    /// `TYPE`s never leak across units by construction.
+    pub raw_aliases: HashMap<String, HashMap<String, String>>,
     pub type_registry: TypeRegistry,
-    pub type_env_digest: u64,
 }
 
 impl TypeSnapshot {
-    /// Fresh snapshot seeded with startup descriptors. Single owner
-    /// for the seed so `new_state`, test constructors, and external
-    /// LSP callers cannot drift or forget builtins.
+    /// Fresh snapshot seeded with startup descriptors under `STD`.
+    /// Single owner for the seed so `new_state`, test constructors,
+    /// and external LSP callers cannot drift or forget builtins.
     pub fn new() -> Self {
+        let mut host_modules: HashMap<String, HostModuleTypes> = HashMap::new();
+        let mut std_types = HostModuleTypes::default();
+        for (_, descriptor) in super::typing::startup_type_map() {
+            std_types.types.insert(
+                descriptor.name.to_string(),
+                RegisteredType {
+                    tag: TypeTag::Custom(descriptor),
+                },
+            );
+        }
+        host_modules.insert(crate::STD_MODULE_NAME.to_string(), std_types);
         Self {
-            types: super::typing::startup_type_map(),
-            record_schemas: HashMap::new(),
-            type_aliases: HashMap::new(),
+            host_modules,
+            raw_aliases: HashMap::new(),
             type_registry: TypeRegistry::default(),
-            type_env_digest: 0,
         }
     }
 }
@@ -402,7 +1261,11 @@ impl Default for TypeSnapshot {
 /// same record and the same shared state.
 #[derive(Clone, Default)]
 pub(super) struct ModuleRecord {
-    pub(super) steps: Vec<Step>,
+    /// Shared file body: allocated once at load, then shared by `Arc`
+    /// into cache-hit loaders instead of cloning `Vec<Step>` per
+    /// import. Per-func bodies in `top_funcs` are separate smaller
+    /// Arcs cut from these steps at load.
+    pub(super) steps: Arc<[Step]>,
     /// Single-file `EXPORT` metadata: `EXPORT` func names, `EXPORT TYPE`
     /// names, and `EXPORT CONST` names, each in source order. One struct
     /// (never three parallel lists) so the MCP server never confuses a
@@ -432,8 +1295,8 @@ impl ModuleInit {
             vars: HashMap::new(),
             const_vars: HashSet::new(),
             return_value: Value::string(String::new()),
-            envs,
-            inherit_names: Vec::new(),
+            envs: Arc::new(envs),
+            inherit_names: Arc::from([]),
             selection: WorkspaceSelection::Snapshot,
             cwd,
         }
@@ -446,7 +1309,7 @@ impl ModuleRecord {
     /// every constructor seeds the same fields.
     pub(super) fn entry_record(envs: HashMap<String, String>, cwd: GuardedPath) -> Self {
         Self {
-            steps: Vec::new(),
+            steps: Arc::from([]),
             exports: oxdock_parser::Exports::default(),
             init: Some(ModuleInit::entry_seed(envs, cwd)),
             top_funcs: HashMap::new(),
@@ -464,14 +1327,18 @@ impl ModuleRecord {
 /// calls restore the definition site, never caller ambient. `None`
 /// for never-executed defs (forward refs, skipped harvests), which
 /// fall back to the defining file default at call time.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(super) struct RawFuncDef {
-    pub(super) params: Vec<(String, String, bool)>,
+    pub(super) params: Vec<oxdock_parser::SpelledParam>,
     pub(super) return_spelling: String,
     pub(super) is_async: bool,
-    pub(super) body: Vec<Step>,
+    /// Shared body: allocated once in `collect_top_funcs`, then shared
+    /// by `Arc` into registry entries and call-time materialization
+    /// instead of cloning `Vec<Step>` per lookup.
+    pub(super) body: Arc<[Step]>,
     pub(super) guard: Option<GuardExpr>,
     pub(super) jail: Option<(WorkspaceSelection, GuardedPath)>,
+    pub(super) site: super::type_binder::DefSite,
 }
 
 /// Initialized module state (#115): the shared globals every alias of
@@ -495,14 +1362,17 @@ pub(super) struct ModuleInit {
     /// caller-established values stay out). `INHERIT_ENV` names are
     /// re-read from the host at each call (see `inherit_names`),
     /// since a re-inherit of an already-present value leaves no delta
-    /// yet must still admit the name.
-    pub(super) envs: HashMap<String, String>,
+    /// yet must still admit the name. `Arc`-shared: per-call
+    /// `callee_file_ctx` bumps the pointer instead of cloning the
+    /// map, while prelude mutations detach through `Arc::make_mut`.
+    pub(super) envs: Arc<HashMap<String, String>>,
     /// Top-level `INHERIT_ENV` names of the module file, re-established
     /// from the host on every module-owned call. A module never
     /// inherits its caller's environment; each file declares what it
     /// reads, and the values flow from the host (or literals) at
-    /// init/call time.
-    pub(super) inherit_names: Vec<String>,
+    /// init/call time. `Arc`-shared like `envs`; prelude pushes
+    /// rebuild the slice, per-call reads bump the pointer.
+    pub(super) inherit_names: Arc<[String]>,
     /// The module top-level jail (#322): the workspace selection and
     /// cwd as the init body left them. Module-owned `FUNC`s restore
     /// this on entry (unless the body overrides it), so a callee
@@ -843,8 +1713,8 @@ impl KeeperExpiry {
 /// selection, cwd). One alias shared by the resolver and every call
 /// site, never a restated tuple.
 pub(super) type FileCallCtx = (
-    HashMap<String, String>,
-    Vec<String>,
+    Arc<HashMap<String, String>>,
+    Arc<[String]>,
     WorkspaceSelection,
     GuardedPath,
 );
@@ -951,24 +1821,38 @@ impl<P: ProcessManager> ExecState<P> {
     /// - A cloned filesystem handle (shared snapshot backing, independent root selection)
     /// - Cloned envs, cwd, cargo scratch name, var_scopes, const_scopes
     /// - Fresh bg_children, scope_stack (empty -- child manages its own)
-    /// - Block imports flattened into the cloned unit-top map (the live
-    ///   frames stay with the parent's scopes, so the child observes
-    ///   what the parent saw at spawn without inheriting unwindable frames)
+    /// - The spawner's lexical prefix (`scope_marks` cloned while
+    ///   `scope_stack` resets, so `scope_marks.len() >=
+    ///   scope_stack.len()` in forked tasks; `pop_scope` is bounded
+    ///   by `scope_stack`, so the retained prefix never pops)
+    /// - Block import sites flattened into the cloned unit-top site set
+    ///   with the callee floor, so hidden caller block-local imports
+    ///   never leak into async children spawned inside callees.
     /// - Shared assert_windows, assert_windows_stderr, exact_stdout (Arc clones)
     /// - Cloned io configuration
     /// - Independent cancel_token, active_process (child manages its own)
     /// - Shared named_tasks and next_task_id (via Arc clone)
     #[allow(dead_code)]
     pub(super) fn fork(&self) -> Self {
-        let mut executed_alias_targets = self.executed_alias_targets.clone();
-        for frame in &self.scope_alias_frames {
-            for (alias, targets) in &frame.targets {
-                executed_alias_targets
-                    .entry(frame.unit.clone())
-                    .or_default()
-                    .entry(alias.clone())
-                    .or_default()
-                    .extend(targets.iter().cloned());
+        // Block import sites flatten with the callee floor: only frames
+        // at or above the live call floor for their unit survive, so
+        // hidden caller block-local imports never leak into async
+        // children spawned inside callees.
+        let mut executed_import_sites = self.executed_import_sites.clone();
+        for frame in &self.scope_site_frames {
+            let mut live_floor = 0;
+            for call in self.call_site_frames.iter().rev() {
+                if call.unit == frame.unit && call.depth <= self.scope_stack.len() {
+                    live_floor = call.depth;
+                    break;
+                }
+            }
+            if frame.depth < live_floor {
+                continue;
+            }
+            let set = executed_import_sites.entry(frame.unit.clone()).or_default();
+            for site in frame.sites.iter() {
+                set.insert(site);
             }
         }
         Self {
@@ -979,6 +1863,8 @@ impl<P: ProcessManager> ExecState<P> {
             envs: Arc::clone(&self.envs),
             bg_children: Vec::new(),
             scope_stack: Vec::new(),
+            scope_marks: self.scope_marks.clone(),
+            active_scopes: self.active_scopes.clone(),
             isolated_stack: self.isolated_stack.clone(),
             io: self.io.clone(),
             assert_windows: Arc::clone(&self.assert_windows),
@@ -1004,14 +1890,13 @@ impl<P: ProcessManager> ExecState<P> {
             entry_file: self.entry_file.clone(),
             import_stack: self.import_stack.clone(),
             modules: self.modules.clone(),
-            validated_modules: self.validated_modules.clone(),
             module_stack: self.module_stack.clone(),
-            executed_alias_targets,
-            call_alias_frames: self.call_alias_frames.clone(),
-            scope_alias_frames: Vec::new(),
+            executed_import_sites,
+            closure: Arc::clone(&self.closure),
+            call_site_frames: self.call_site_frames.clone(),
+            scope_site_frames: Vec::new(),
             init_scope_depths: Vec::new(),
             func_floors: self.func_floors.clone(),
-            harvest_map: self.harvest_map.clone(),
             module_table: self.module_table.clone(),
             type_env: self.type_env.clone(),
             module_states: self.module_states.clone(),
@@ -1077,8 +1962,8 @@ impl<P: ProcessManager> ExecState<P> {
     /// caller to the snapshot jail, so a module never observes the
     /// importer workspace. The surrounding `push_scope` restores the
     /// caller afterwards.
-    pub(super) fn reset_module_env(&mut self, envs: HashMap<String, String>) {
-        self.envs = Arc::new(envs);
+    pub(super) fn reset_module_env(&mut self, envs: Arc<HashMap<String, String>>) {
+        self.envs = envs;
     }
 
     /// Entry top-level tracking (#322 follow-up): true only for the
@@ -1135,6 +2020,8 @@ impl<P: ProcessManager> ExecState<P> {
     /// variable scope. Blocks scope everything (LET/ENV/WORKDIR/WORKSPACE);
     /// only pipes (ExecIo) and filesystem effects cross scope boundaries.
     /// Function definitions scope through the registry's own frames.
+    /// Pushes an unmapped cursor mark: frames with compile-time
+    /// coordinates enter through `enter_scope` instead.
     pub(super) fn push_scope(&mut self) {
         self.scope_stack.push(ScopeSnapshot {
             cwd: self.cwd.clone(),
@@ -1143,11 +2030,23 @@ impl<P: ProcessManager> ExecState<P> {
         });
         self.functions.push_scope();
         self.push_var_scope();
+        self.scope_marks.push(ScopeFrameMark {
+            unit: None,
+            scope: None,
+        });
     }
 
     /// Exit a lexical scope, restoring everything `push_scope` saved
-    /// plus dropping block import frames deeper than the surviving
-    /// stack, so block imports unwind with their block.
+    /// plus dropping block import site frames deeper than the surviving
+    /// stack, so block imports unwind with their block. Clears the
+    /// frame's scope bit when mapped, so only live frames stay marked.
+    /// Unit roots never clear (a unit stays live for the run once
+    /// seeded). Recursive and repeated entries share one bit per
+    /// scope, so the innermost exit clears while no outer frame can
+    /// still reference it: calls park the cursor and their unit's set
+    /// across the boundary (see `park_unit_scopes`), and the scope
+    /// graph is acyclic, so the same `(unit, scope)` never appears
+    /// twice on the cursor.
     pub(super) fn pop_scope(&mut self) -> DiagnosticResult<()> {
         let snapshot = self
             .scope_stack
@@ -1159,8 +2058,168 @@ impl<P: ProcessManager> ExecState<P> {
         self.functions.pop_scope();
         self.pop_var_scope();
         let depth = self.scope_stack.len();
-        self.scope_alias_frames.retain(|frame| frame.depth <= depth);
+        self.scope_site_frames.retain(|frame| frame.depth <= depth);
+        if let Some(mark) = self.scope_marks.pop()
+            && let (Some(unit), Some(scope)) = (mark.unit, mark.scope)
+            && let Some(set) = self.active_scopes.get_mut(&unit)
+        {
+            let is_root = self
+                .closure
+                .scopes
+                .get(&unit)
+                .is_some_and(|graph| graph.root == scope);
+            if !is_root {
+                set.remove(scope);
+            }
+        }
         Ok(())
+    }
+
+    /// Resolve the child scope opened by the step at `site` in
+    /// `unit` under the current cursor. An empty cursor resolves
+    /// against the unit root (run start); an unmapped cursor top
+    /// resolves nothing, so frames under expression blocks and host
+    /// calls stay dark. A cursor top from another unit never matches
+    /// (calls resolve exactly, never through the caller): returns
+    /// `None` instead of aliasing a foreign scope.
+    fn resolve_child_scope(
+        &self,
+        unit: &str,
+        site: super::type_binder::DefSite,
+    ) -> Option<super::type_binder::ScopeId> {
+        let graph = self.closure.scopes.get(unit)?;
+        let parent = match self.scope_marks.last() {
+            None => graph.root,
+            Some(mark) => {
+                if mark.unit.as_deref() != Some(unit) {
+                    return None;
+                }
+                mark.scope?
+            }
+        };
+        graph.find_child_scope(parent, site)
+    }
+
+    /// Seed a unit's root scope as live (idempotent): unit init and
+    /// first-marking route here, so the root bit needs no cursor
+    /// entry of its own. No graph yet (pre-closure) seeds nothing.
+    pub(super) fn seed_unit_root(&mut self, unit: &str) {
+        let Some(graph) = self.closure.scopes.get(unit) else {
+            return;
+        };
+        let root = graph.root;
+        self.active_scopes
+            .entry(unit.to_string())
+            .or_default()
+            .insert(root);
+    }
+
+    /// Park one unit's live set for call isolation: remove the
+    /// unit's current `ScopeSet`, re-seed its root when the unit has
+    /// a retained graph, and return the prior set. The callee then
+    /// executes with strictly `{root, func}`; the caller restores
+    /// the prior set after the call frame pops, on every exit path.
+    /// Only the callee's unit is touched, so roots seeded for other
+    /// modules during the call survive.
+    pub(super) fn park_unit_scopes(&mut self, unit: &str) -> Option<super::type_binder::ScopeSet> {
+        let saved = self.active_scopes.remove(unit);
+        self.seed_unit_root(unit);
+        saved
+    }
+
+    /// Restore a unit set parked by `park_unit_scopes`: the exact
+    /// prior set returns (absent stays absent), discarding whatever
+    /// the callee marked.
+    pub(super) fn restore_unit_scopes(
+        &mut self,
+        unit: &str,
+        saved: Option<super::type_binder::ScopeSet>,
+    ) {
+        match saved {
+            Some(set) => {
+                self.active_scopes.insert(unit.to_string(), set);
+            }
+            None => {
+                self.active_scopes.remove(unit);
+            }
+        }
+    }
+
+    /// Push a mapped lexical frame: the caller resolved `id` in
+    /// `unit`'s retained graph (coordinate child, exact `FuncBody`
+    /// key, or unit root). Marks the bit and records the cursor.
+    /// Single owner for the push-mark rule; every resolved frame
+    /// boundary routes here.
+    pub(super) fn push_mapped_scope(&mut self, unit: &str, id: super::type_binder::ScopeId) {
+        if !self.active_scopes.contains_key(unit) {
+            self.seed_unit_root(unit);
+        }
+        self.push_scope();
+        if let Some(set) = self.active_scopes.get_mut(unit) {
+            set.insert(id);
+        }
+        if let Some(mark) = self.scope_marks.last_mut() {
+            mark.unit = Some(unit.to_string());
+            mark.scope = Some(id);
+        }
+    }
+
+    /// Enter a lexical scope with its compile-time site: resolve
+    /// the child under the cursor, then push it mapped. Unresolvable
+    /// sites (and units with no retained graph) push a bare
+    /// frame, exactly like `push_scope`. Call only after the frame's
+    /// guard passes: guard-failed markers push bare so skipped blocks
+    /// never mark.
+    pub(super) fn enter_scope(&mut self, unit: &str, site: super::type_binder::DefSite) {
+        match self.resolve_child_scope(unit, site) {
+            Some(id) => self.push_mapped_scope(unit, id),
+            None => self.push_scope(),
+        }
+    }
+
+    /// Enter a bare-block scope opened by the step at `site`:
+    /// the block's own static guard decides, not the opening step's
+    /// combined guard. A live block whose first inner step carries
+    /// its own failing guard still marks (the step skips but the
+    /// block runs); a guard-failed block pushes bare so skipped
+    /// blocks never mark. Unresolvable sites push bare, exactly
+    /// like `push_scope`. Single owner for the marker resolve-guard
+    /// rule; the step loop routes every `scope_enter` here.
+    pub(super) fn enter_block_scope(&mut self, unit: &str, site: super::type_binder::DefSite) {
+        let resolved = self.resolve_child_scope(unit, site);
+        match resolved {
+            Some(id) => {
+                let passes = self
+                    .closure
+                    .scopes
+                    .get(unit)
+                    .and_then(|graph| graph.scopes.get(id.0 as usize))
+                    .and_then(|node| node.guard.as_ref())
+                    .is_none_or(|guard| {
+                        oxdock_parser::guard_option_allows(Some(guard), &self.envs)
+                    });
+                if passes {
+                    self.push_mapped_scope(unit, id);
+                } else {
+                    self.push_scope();
+                }
+            }
+            None => self.push_scope(),
+        }
+    }
+
+    /// Park the lexical cursor for module-init isolation: the init
+    /// body runs in the module's own lexical context, not nested
+    /// under the importer's frames. Restore with
+    /// `restore_scope_cursor` after the init frame pops; error paths
+    /// abort the run, so a leaked park cannot observe stale scopes.
+    pub(super) fn park_scope_cursor(&mut self) -> Vec<ScopeFrameMark> {
+        std::mem::take(&mut self.scope_marks)
+    }
+
+    /// Restore a cursor parked by `park_scope_cursor`.
+    pub(super) fn restore_scope_cursor(&mut self, parked: Vec<ScopeFrameMark>) {
+        self.scope_marks = parked;
     }
     pub(super) fn declare_var(
         &mut self,

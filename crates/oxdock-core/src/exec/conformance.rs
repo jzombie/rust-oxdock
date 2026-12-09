@@ -190,6 +190,7 @@ fn invoke_sample<P: ProcessManager + Send + 'static>(
                     out_pipe: None,
                     stdin_pipe: None,
                     tty: None,
+                    site: super::type_binder::DefSite::unknown(),
                 };
                 let _ = done_tx.send(match func(&mut cx, args) {
                     Ok(value) => SampleOutcome::Ok(value),
@@ -287,21 +288,14 @@ fn run_example<P: ProcessManager + Clone + Send + 'static>(
                 .map_err(|err| format!("fs setup: {err:#}"))?;
             resolver.set_workspace_root(fs_root.clone());
             let fs: Box<dyn WorkspaceFs> = Box::new(resolver);
-            crate::run_steps_with_manager_with_modules(
-                fs,
-                &steps,
-                process,
-                ExecIo::new(),
-                modules,
-                Vec::new(),
-            )
-            .map(|_| ())
-            // Chain rendering rides the anyhow carrier: the bare
-            // `Diagnostic` Display holds the message plus span only,
-            // while doc needles (e.g. `PARSE_ARGS` reasons) live in
-            // the source chain the snapshot renderer folds in for
-            // users. Wrapping restores the exact pre-flip text.
-            .map_err(|err| format!("{:#}", anyhow::Error::from(err)))
+            crate::run_steps_with_manager_with_modules(fs, &steps, process, ExecIo::new(), modules)
+                .map(|_| ())
+                // Chain rendering rides the anyhow carrier: the bare
+                // `Diagnostic` Display holds the message plus span only,
+                // while doc needles (e.g. `PARSE_ARGS` reasons) live in
+                // the source chain the snapshot renderer folds in for
+                // users. Wrapping restores the exact pre-flip text.
+                .map_err(|err| format!("{:#}", anyhow::Error::from(err)))
         })();
         let _ = done_tx.send(outcome);
     });
@@ -357,6 +351,8 @@ fn mock_state<P: ProcessManager>() -> ExecState<P> {
         envs: Arc::new(HashMap::new()),
         bg_children: Vec::new(),
         scope_stack: Vec::new(),
+        scope_marks: Vec::new(),
+        active_scopes: std::collections::HashMap::new(),
         isolated_stack: Vec::new(),
         io: ExecIo::new(),
         assert_windows: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -377,17 +373,16 @@ fn mock_state<P: ProcessManager>() -> ExecState<P> {
         functions: super::native::FunctionRegistry::with_builtins(),
         entry_file: None,
         import_stack: Vec::new(),
-        executed_alias_targets: std::collections::HashMap::new(),
-        call_alias_frames: Vec::new(),
-        scope_alias_frames: Vec::new(),
+        closure: std::sync::Arc::default(),
+        executed_import_sites: std::collections::HashMap::new(),
+        call_site_frames: Vec::new(),
+        scope_site_frames: Vec::new(),
         init_scope_depths: Vec::new(),
         func_floors: Vec::new(),
-        harvest_map: std::collections::HashMap::new(),
         modules: HashMap::from([(
             super::import::ENTRY_UNIT.to_string(),
             super::state::ModuleRecord::entry_record(HashMap::new(), fs.root().clone()),
         )]),
-        validated_modules: HashSet::new(),
         module_stack: Vec::new(),
         module_table: super::native::std_module_table(),
         type_env: super::state::TypeSnapshot::new(),

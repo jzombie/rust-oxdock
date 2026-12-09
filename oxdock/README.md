@@ -10,9 +10,9 @@ Platform gating selects OS-specific steps, and remote targets bind over any stdi
 
 The syntax is line-oriented with optional semicolon terminators and a static type system checking scripts before the first step runs. Plain Rust functions become script functions with one attribute: `#[oxdock_func]` exports them into namespaced modules scripts call as `DEMO::NAME(...)`. See [Extending OxDock from Rust](#extending-oxdock-from-rust).
 
-[Documentation](https://docs.rs/oxdock/0.49.0-alpha/oxdock/)
+[Documentation](https://docs.rs/oxdock/0.50.0-alpha/oxdock/)
 
-Add it to your Rust build with `cargo add oxdock@0.49.0-alpha`, or install the standalone runner with `cargo install oxdock@0.49.0-alpha`.
+Add it to your Rust build with `cargo add oxdock@0.50.0-alpha`, or install the standalone runner with `cargo install oxdock@0.50.0-alpha`.
 
 ### Run a script with the CLI
 
@@ -502,7 +502,7 @@ Every variable the seed provides to spawned children is specified in [ENV_CONTRA
 Install the binary from the registry:
 
 ```sh
-cargo install oxdock@0.49.0-alpha
+cargo install oxdock@0.50.0-alpha
 ```
 
 Run a script file:
@@ -801,8 +801,8 @@ let steps: Vec<oxdock_parser::Step> = oxdock! {
     LET $a: STRING = READ dist/alpha.txt
     LET $b: STRING = READ dist/beta.txt
     LET $p: STRING = READ dist/picked.txt
-    ASSERT_EQ $a "alpha OxDock 0.49.0-alpha"
-    ASSERT_EQ $b "beta OxDock 0.49.0-alpha"
+    ASSERT_EQ $a "alpha OxDock 0.50.0-alpha"
+    ASSERT_EQ $b "beta OxDock 0.50.0-alpha"
     ASSERT_EQ $p "alpha"
 };
 
@@ -814,7 +814,7 @@ let resolver = PathResolver::new(root.as_path(), root.as_path()).expect("resolve
 let out = root.join("dist/alpha.txt").expect("out path");
 assert_eq!(
     resolver.read_to_string(&out).expect("read out"),
-    "alpha OxDock 0.49.0-alpha"
+    "alpha OxDock 0.50.0-alpha"
 );
 ```
 
@@ -915,14 +915,12 @@ fn word_count(summary: Value) -> DiagnosticResult<Value> {
 
 fn main() -> anyhow::Result<()> {
     let mut engine = Engine::new();
-    engine.register_type::<Stats>();
     engine.register_module(HostModule {
         name: "DEMO".to_string(),
         funcs: vec![Summarize::registration(), WordCount::registration()],
         // Opaque custom types (`#[oxdock_type]` descriptors) this module's
-        // functions mint or accept. Empty: the examples register types on
-        // the engine directly, or use none.
-        types: vec![],
+        // functions mint or accept.
+        types: vec![Stats::descriptor()],
         // Named MAP shapes for functions returning structured bundles
         // (field tables like `NET_LISTEN_INFO`). These return scalars and
         // opaque tags only, so none.
@@ -967,14 +965,12 @@ use std::fmt;
 
 fn main() -> anyhow::Result<()> {
     let mut engine = Engine::new();
-    engine.register_type::<Tag>();
     engine.register_module(HostModule {
         name: "DEMO".to_string(),
         funcs: vec![MakeTag::registration(), ReadTag::registration()],
         // Opaque custom types (`#[oxdock_type]` descriptors) this module's
-        // functions mint or accept. Empty: the examples register types on
-        // the engine directly, or use none.
-        types: vec![],
+        // functions mint or accept.
+        types: vec![Tag::descriptor()],
         // Named MAP shapes for functions returning structured bundles
         // (field tables like `NET_LISTEN_INFO`). These return scalars and
         // opaque tags only, so none.
@@ -1119,7 +1115,7 @@ is the same derivation the startup integer, float, boolean, and handle
 types use:
 
 ```rust
-use oxdock::{OxDockType, oxdock_type};
+use oxdock::{HostModule, OxDockType, oxdock_type};
 use std::fmt;
 
 /// Entity handle.
@@ -1135,7 +1131,14 @@ impl fmt::Display for EntityId {
 
 fn main() {
     let mut engine = oxdock::Engine::new();
-    engine.register_type::<EntityId>();
+    engine.register_module(HostModule {
+        name: "DEMO".to_string(),
+        funcs: vec![],
+        // Inline payload registered on its owning module.
+        types: vec![EntityId::descriptor()],
+        record_schemas: vec![],
+        states: vec![],
+    });
     let val = oxdock::Value::mint_inline(EntityId::descriptor(), EntityId(7));
     assert_eq!(val.inline_bits(), 7);
     assert_eq!(format!("{val}"), "entity#7");
@@ -1223,7 +1226,6 @@ fn main() -> anyhow::Result<()> {
     assert_eq!(cell.as_i64(), Some(2));
 
     let mut engine = oxdock::Engine::new();
-    engine.register_type::<Matrix>();
     engine.register_module(HostModule {
         name: "DEMO".to_string(),
         funcs: vec![
@@ -1231,9 +1233,8 @@ fn main() -> anyhow::Result<()> {
             MatrixGet::registration(),
         ],
         // Opaque custom types (`#[oxdock_type]` descriptors) this module's
-        // functions mint or accept. Empty: the examples register types on
-        // the engine directly, or use none.
-        types: vec![],
+        // functions mint or accept.
+        types: vec![Matrix::descriptor()],
         // Named MAP shapes for functions returning structured bundles
         // (field tables like `NET_LISTEN_INFO`). These return scalars and
         // opaque tags only, so none.
@@ -1324,7 +1325,7 @@ Or pin the version in `Cargo.toml`:
 
 ```toml
 [dependencies]
-oxdock = { version = "0.49.0-alpha", default-features = false }
+oxdock = { version = "0.50.0-alpha", default-features = false }
 ```
 
 ## Glossary

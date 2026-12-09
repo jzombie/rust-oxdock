@@ -1,5 +1,6 @@
 mod args;
 mod capture;
+pub(crate) mod closure;
 #[cfg(any(test, feature = "test-harness"))]
 pub mod conformance;
 pub mod diagnostics;
@@ -18,6 +19,7 @@ mod static_check;
 mod steps;
 #[cfg(test)]
 mod tests;
+pub(crate) mod type_binder;
 mod typing;
 
 pub use self::remote::{
@@ -28,6 +30,10 @@ pub use self::remote::{
 pub use self::args::{
     json_to_value, json_to_value_typed, strip_json_comments, value_to_json, value_to_json_typed,
 };
+pub use self::closure::{
+    ClosureGraph, DryRunInput, DryRunStep, HostModId, ImportDirective, ImportSiteId, LoweredStep,
+    UnitId, dry_run_listing,
+};
 #[cfg(any(test, feature = "test-harness"))]
 pub use self::conformance::assert_module_returns_conformance;
 pub use self::engine::{Engine, EngineOutput};
@@ -37,16 +43,14 @@ pub(crate) use self::handlers::{
     dispatch_assert_eq, dispatch_assert_ne, dispatch_async_block, dispatch_await_step,
     dispatch_bind_step, dispatch_break, dispatch_call, dispatch_cancel_step, dispatch_continue,
     dispatch_copy, dispatch_copy_git, dispatch_echo, dispatch_env, dispatch_exit, dispatch_expand,
-    dispatch_fail, dispatch_for_loop, dispatch_func_def, dispatch_if_then, dispatch_import_file,
-    dispatch_import_funcs, dispatch_inherit_env, dispatch_install, dispatch_isolated_inherit_env,
-    dispatch_isolated_step, dispatch_ls, dispatch_mkdir, dispatch_prompt, dispatch_push_into_step,
-    dispatch_read, dispatch_read_line, dispatch_remote, dispatch_remove, dispatch_return,
-    dispatch_run, dispatch_run_exec, dispatch_set, dispatch_set_executable, dispatch_sleep_step,
-    dispatch_switch, dispatch_symlink, dispatch_timeout_step, dispatch_unarchive,
-    dispatch_while_loop, dispatch_with_io, dispatch_with_io_block, dispatch_workdir,
-    dispatch_workspace, dispatch_write,
+    dispatch_fail, dispatch_for_loop, dispatch_func_def, dispatch_if_then, dispatch_import,
+    dispatch_inherit_env, dispatch_install, dispatch_isolated_inherit_env, dispatch_isolated_step,
+    dispatch_ls, dispatch_mkdir, dispatch_prompt, dispatch_push_into_step, dispatch_read,
+    dispatch_read_line, dispatch_remote, dispatch_remove, dispatch_return, dispatch_run,
+    dispatch_run_exec, dispatch_set, dispatch_set_executable, dispatch_sleep_step, dispatch_switch,
+    dispatch_symlink, dispatch_timeout_step, dispatch_unarchive, dispatch_while_loop,
+    dispatch_with_io, dispatch_with_io_block, dispatch_workdir, dispatch_workspace, dispatch_write,
 };
-pub use self::import::{DryRunStep, dry_run_closure};
 pub use self::io::ExecIo;
 pub use self::io::PipeStream;
 pub use self::io::PushManifestSink;
@@ -55,23 +59,25 @@ pub use self::mcp::{McpCallOutput, McpSession};
 pub use self::native::{
     AliasTarget, AliasTargets, FuncKind, FuncMeta, FuncParam, FunctionRegistry, HostModule,
     HostRegistration, NativeFn, OxDockFn, ParamOption, PreRunCheck, PureFn, PureTable,
-    RecordSchema, builtin_function_metas, builtin_function_names, check_script_param_tags,
-    fill_optional_args, optional_zero_value, placeholder_resolver, required_arity,
-    resolve_script_params, resolve_script_params_for_unit, resolve_script_params_with_targets,
-    std_module_table,
+    RecordSchema, StreamingResolveInput, TemplateCallResolver, builtin_function_metas,
+    builtin_function_names, check_script_param_tags, fill_optional_args, optional_zero_value,
+    placeholder_resolver, required_arity, resolve_script_params_for_unit, std_module_table,
+    streaming_placeholder_resolver,
 };
 pub use self::state::{
-    ExecState, HostTypeEntry, MAX_RUNNING_TASKS, RecordSchemaEntry, TypeRegistry, TypeSnapshot,
-    const_mutation_error,
+    ExecState, HarvestBindings, HarvestEntry, MAX_RUNNING_TASKS, RegisteredType, TypeHarvestOrigin,
+    TypeRegistry, TypeSnapshot, const_mutation_error,
 };
 pub use self::static_check::check_exact_tags;
 pub use self::steps::StepCtx;
+pub use self::type_binder::BoundTypeAlias;
 pub use self::typing::{
-    Field, HarvestRequest, LIST_TAG, MAP_TAG, OxDockType, TypeDescriptor, TypeTag, Value,
-    ValuePayload, build_unit_tables, check_options, check_value, check_value_at, clone_boxed,
-    clone_copy, clone_shared, collect_type_aliases, drop_boxed, drop_noop, drop_shared, eq_boxed,
-    eq_inline, eq_shared, fmt_boxed, fmt_inline, fmt_shared, load_inline, startup_descriptors,
-    store_inline, type_anchor, unshare_boxed, unshare_inline, unshare_shared,
+    BuildUnitTablesInput, Field, HarvestRequest, LIST_TAG, MAP_TAG, OxDockType, SpelledTypeAlias,
+    TypeDescriptor, TypeTag, Value, ValuePayload, build_unit_tables, check_options, check_value,
+    check_value_at, clone_boxed, clone_copy, clone_shared, collect_spelled_type_aliases,
+    collect_type_aliases, drop_boxed, drop_noop, drop_shared, eq_boxed, eq_inline, eq_shared,
+    fmt_boxed, fmt_inline, fmt_shared, load_inline, startup_descriptors, store_inline, type_anchor,
+    unshare_boxed, unshare_inline, unshare_shared,
 };
 
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
@@ -90,7 +96,7 @@ use std::sync::Arc;
 
 use self::fs_ops::describe_dir;
 use self::io::{StreamHandle, assemble_default_io, teed_stderr, teed_stdout};
-use self::steps::execute_steps;
+use self::steps::{BoundProgramArgs, execute_bound_program};
 
 /// Display text emitted by `CWD` while the snapshot root is selected but not
 /// yet materialized (issue #131). Single source of truth: the `cwd` handler
@@ -216,10 +222,10 @@ pub fn run_steps_with_lazy_snapshot(
     steps: &[Step],
     io: ExecIo,
 ) -> DiagnosticResult<LazyRunOutput> {
-    run_steps_with_lazy_snapshot_and_modules(build_context, steps, io, Vec::new(), Vec::new())
+    run_steps_with_lazy_snapshot_and_modules(build_context, steps, io, Vec::new())
 }
 
-/// Same as [`run_steps_with_lazy_snapshot`], plus host modules and types
+/// Same as [`run_steps_with_lazy_snapshot`], plus host modules
 /// (see [`run_steps_with_manager_with_modules`]). Lets binary hosts that
 /// run on the lazy snapshot path expose plugin surface without changing
 /// CLI semantics.
@@ -228,16 +234,8 @@ pub fn run_steps_with_lazy_snapshot_and_modules(
     steps: &[Step],
     io: ExecIo,
     modules: Vec<HostModule<DefaultProcessManager>>,
-    types: Vec<&'static TypeDescriptor>,
 ) -> DiagnosticResult<LazyRunOutput> {
-    run_steps_with_lazy_snapshot_and_modules_and_entry(
-        build_context,
-        steps,
-        io,
-        modules,
-        types,
-        None,
-    )
+    run_steps_with_lazy_snapshot_and_modules_and_entry(build_context, steps, io, modules, None)
 }
 
 /// Same as [`run_steps_with_lazy_snapshot_and_modules`], plus the entry
@@ -248,7 +246,6 @@ pub fn run_steps_with_lazy_snapshot_and_modules_and_entry(
     steps: &[Step],
     io: ExecIo,
     modules: Vec<HostModule<DefaultProcessManager>>,
-    types: Vec<&'static TypeDescriptor>,
     entry_file: Option<GuardedPath>,
 ) -> DiagnosticResult<LazyRunOutput> {
     let mut resolver = PathResolver::new_lazy(build_context.clone())?;
@@ -261,7 +258,6 @@ pub fn run_steps_with_lazy_snapshot_and_modules_and_entry(
         default_process_manager(),
         io,
         modules,
-        types,
         entry_file,
     ) {
         Ok((final_cwd, fs, bindings)) => Ok(LazyRunOutput {
@@ -343,13 +339,13 @@ pub fn run_steps_with_manager<P: ProcessManager>(
     process: P,
     io: ExecIo,
 ) -> DiagnosticResult<(GuardedPath, Box<dyn WorkspaceFs>, BTreeMap<String, Value>)> {
-    run_steps_with_manager_with_modules(fs, steps, process, io, Vec::new(), Vec::new())
+    run_steps_with_manager_with_modules(fs, steps, process, io, Vec::new())
 }
 
-/// Same as [`run_steps_with_manager`], plus host modules and types. Each
+/// Same as [`run_steps_with_manager`], plus host modules. Each
 /// module's functions become callable as `MODULE::NAME` with full step
-/// context; each type descriptor becomes visible to `TYPES()` and valid for
-/// `LET $x: NAME` declarations carrying same-named opaque payloads.
+/// context; each module's types become visible to `TYPES()` after
+/// `IMPORT [MODULE]` and valid for bare `LET $x: NAME` declarations.
 /// Authors should derive entries with `#[oxdock_func]` / `#[oxdock_type]`
 /// (see `oxdock-func-macro`) and group them into [`HostModule`] instead of
 /// hand-writing metadata and glue.
@@ -360,28 +356,24 @@ pub fn run_steps_with_manager_with_modules<P: ProcessManager>(
     process: P,
     io: ExecIo,
     modules: Vec<HostModule<P>>,
-    types: Vec<&'static self::typing::TypeDescriptor>,
 ) -> DiagnosticResult<(GuardedPath, Box<dyn WorkspaceFs>, BTreeMap<String, Value>)> {
-    run_steps_with_manager_with_modules_and_entry(fs, steps, process, io, modules, types, None)
+    run_steps_with_manager_with_modules_and_entry(fs, steps, process, io, modules, None)
 }
 
 /// Same as [`run_steps_with_manager_with_modules`], plus the entry script
 /// file (#115): top-level relative `IMPORT` paths resolve against its
 /// parent directory. `None` resolves imports against the workspace root.
 #[allow(clippy::type_complexity)]
-#[allow(clippy::too_many_arguments)]
 pub fn run_steps_with_manager_with_modules_and_entry<P: ProcessManager>(
     fs: Box<dyn WorkspaceFs>,
     steps: &[Step],
     process: P,
     io: ExecIo,
     modules: Vec<HostModule<P>>,
-    types: Vec<&'static self::typing::TypeDescriptor>,
     entry_file: Option<GuardedPath>,
 ) -> DiagnosticResult<(GuardedPath, Box<dyn WorkspaceFs>, BTreeMap<String, Value>)> {
     let mut state = new_state(fs, io)?;
     state.entry_file = entry_file;
-    state.module_table = build_module_table(&modules);
     for module in &modules {
         // Pre-run checks first: unmapped services fail here, before the
         // first step executes and with zero side effects.
@@ -389,9 +381,6 @@ pub fn run_steps_with_manager_with_modules_and_entry<P: ProcessManager>(
     }
     for module in modules {
         state.register_module(module);
-    }
-    for descriptor in types {
-        state.register_type(descriptor);
     }
     finish_run(state, process, steps)
 }
@@ -430,6 +419,8 @@ pub(crate) fn new_state<P: ProcessManager>(
         envs,
         bg_children: Vec::new(),
         scope_stack: Vec::new(),
+        scope_marks: Vec::new(),
+        active_scopes: std::collections::HashMap::new(),
         isolated_stack: Vec::new(),
         io,
         assert_windows: assert_windows.clone(),
@@ -450,17 +441,16 @@ pub(crate) fn new_state<P: ProcessManager>(
         functions: self::native::FunctionRegistry::with_builtins(),
         entry_file: None,
         import_stack: Vec::new(),
-        executed_alias_targets: std::collections::HashMap::new(),
-        call_alias_frames: Vec::new(),
-        scope_alias_frames: Vec::new(),
+        closure: std::sync::Arc::default(),
+        executed_import_sites: std::collections::HashMap::new(),
+        call_site_frames: Vec::new(),
+        scope_site_frames: Vec::new(),
         init_scope_depths: Vec::new(),
         func_floors: Vec::new(),
-        harvest_map: std::collections::HashMap::new(),
         modules: std::collections::HashMap::from([(
             self::import::ENTRY_UNIT.to_string(),
             self::state::ModuleRecord::entry_record(entry_seed_envs, entry_cwd),
         )]),
-        validated_modules: std::collections::HashSet::new(),
         module_stack: Vec::new(),
         module_table: self::native::std_module_table(),
         type_env: self::state::TypeSnapshot::new(),
@@ -479,32 +469,6 @@ pub(crate) fn new_state<P: ProcessManager>(
     Ok(state)
 }
 
-/// Parse-time module table for `state`: stock `STD` builtins plus every
-/// staged host module, mirroring [`Engine::module_table`]. Imported files
-/// (#115) parse with this table so their `IMPORT [STD]` and qualified
-/// calls resolve exactly like the entry script's.
-fn build_module_table<P: ProcessManager>(
-    modules: &[self::native::HostModule<P>],
-) -> oxdock_parser::ModuleTable {
-    let mut table = self::native::std_module_table();
-    for module in modules {
-        let mut func_names = std::collections::HashSet::new();
-        for registration in &module.funcs {
-            let name = match registration {
-                self::native::HostRegistration::Stateful { name, .. } => name,
-                self::native::HostRegistration::Pure { name, .. } => name,
-                self::native::HostRegistration::Both { name, .. } => name,
-            };
-            func_names.insert(name.clone());
-        }
-        table.modules.insert(
-            module.name.clone(),
-            Some(oxdock_parser::ModuleFuncs { func_names }),
-        );
-    }
-    table
-}
-
 /// Shared validation-only entry: builds no snapshot output, runs no
 /// steps. Dry-run calls this before printing the closure so it fails
 /// where execution and `--mcp` would on script errors. Service
@@ -515,19 +479,41 @@ pub fn validate_steps_with_fs_modules_and_entry<P: ProcessManager>(
     fs: Box<dyn WorkspaceFs>,
     steps: &[Step],
     modules: Vec<HostModule<P>>,
-    types: Vec<&'static TypeDescriptor>,
     entry_file: Option<GuardedPath>,
 ) -> DiagnosticResult<()> {
+    let mut state = new_state_with_modules(fs, modules, entry_file)?;
+    validate_closure_for_run(&mut state, steps).map(|_| ())
+}
+
+/// Compile the closure for `--dry-run` listing: the same
+/// execution-grade check as validation, but returning the compiled
+/// graph so the preview walks bound units instead of re-parsing
+/// files. The CLI compiles once through here (authoritative
+/// errors) and lists from the returned graph.
+pub fn compile_graph_with_fs_modules_and_entry<P: ProcessManager>(
+    fs: Box<dyn WorkspaceFs>,
+    steps: &[Step],
+    modules: Vec<HostModule<P>>,
+    entry_file: Option<GuardedPath>,
+) -> DiagnosticResult<ClosureGraph> {
+    let mut state = new_state_with_modules(fs, modules, entry_file)?;
+    validate_closure_inner(&mut state, steps).map(|(_, graph)| graph)
+}
+
+/// Shared state setup for whole-run validation and dry-run
+/// compilation: fresh state, entry file, and host modules. Single
+/// owner so both entry points register identically.
+fn new_state_with_modules<P: ProcessManager>(
+    fs: Box<dyn WorkspaceFs>,
+    modules: Vec<HostModule<P>>,
+    entry_file: Option<GuardedPath>,
+) -> DiagnosticResult<ExecState<P>> {
     let mut state = new_state(fs, ExecIo::new())?;
     state.entry_file = entry_file;
-    state.module_table = build_module_table(&modules);
     for module in modules {
         state.register_module(module);
     }
-    for descriptor in types {
-        state.register_type(descriptor);
-    }
-    validate_closure_for_run(&mut state, steps).map(|_| ())
+    Ok(state)
 }
 
 /// Shared run boundary: typo'd param and return tags plus the full
@@ -541,8 +527,19 @@ pub fn validate_closure_for_run<P: ProcessManager>(
     state: &mut ExecState<P>,
     steps: &[Step],
 ) -> DiagnosticResult<Vec<String>> {
+    validate_closure_inner(state, steps).map(|(exports, _)| exports)
+}
+
+/// Shared closure build for validation and dry-run compilation:
+/// aliases, function tags, entry frame, then the single compile.
+/// Callers split on the return: execution reads exports, the dry-run
+/// preview reads the graph. One build, never two spellings of it.
+fn validate_closure_inner<P: ProcessManager>(
+    state: &mut ExecState<P>,
+    steps: &[Step],
+) -> DiagnosticResult<(Vec<String>, ClosureGraph)> {
     let aliases = self::typing::collect_type_aliases(steps, &state.type_env)?;
-    state.restore_aliases(aliases);
+    state.set_raw_aliases_for_unit(self::import::ENTRY_UNIT, aliases);
     state.validate_function_type_tags()?;
     // Entry Frame-1 file scope (#322): index the entry top-level
     // `FUNC`s once. Every execution path (Engine, MCP, dry run)
@@ -559,17 +556,15 @@ pub fn validate_closure_for_run<P: ProcessManager>(
         .modules
         .entry(self::import::ENTRY_UNIT.to_string())
         .or_default();
-    entry_record.steps = steps.to_vec();
+    entry_record.steps = Arc::from(steps);
     entry_record.top_funcs = top_funcs;
-    let saved_aliases = state.type_env.type_aliases.clone();
-    let closure = self::import::expand_import_closure(state, steps)?;
-    static_check::validate_script_closure(steps, &closure, state)?;
-    state.restore_aliases(saved_aliases);
-    let mut exported = Vec::new();
-    for file in &closure {
-        exported.extend(file.exports.types.iter().cloned());
-    }
-    Ok(exported)
+    let graph = self::closure::compile_closure(state, steps)?;
+    let exports = graph.exports.clone();
+    // Unit-root lifetime (defense in depth with the `compile_closure`
+    // install-site seed): the entry root is live once the closure
+    // publishes, so straight-line runs project unit-top declarations.
+    state.seed_unit_root(self::import::ENTRY_UNIT);
+    Ok((exports, graph))
 }
 
 #[allow(clippy::type_complexity)]
@@ -598,18 +593,30 @@ fn finish_run<P: ProcessManager>(
         .stderr()
         .map(|sink| StreamHandle::Stream(teed_stderr(Some(sink), assert_windows_stderr, None)));
     let mut proc_mgr = process;
-    let flow = execute_steps(
-        &mut state,
-        &mut proc_mgr,
+    // Bound cutover: the compiled entry-unit steps drive execution
+    // through the shared driver. A compiled unit with no retained
+    // steps fails closed (the run bypassed step binding); there is
+    // no silent fallback to the raw loop on this path. The `Arc`
+    // clone keeps the bound slice alive while the state borrows
+    // mutably below.
+    let retained = Arc::clone(&state.closure);
+    let bound = retained
+        .steps
+        .get(self::import::ENTRY_UNIT)
+        .ok_or_else(|| self::diagnostics::eval_closure_missing(self::import::ENTRY_UNIT))?;
+    let flow = execute_bound_program(BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc_mgr,
+        bound,
         steps,
         stdin,
-        false,
-        stdout,
-        stderr,
-        None,
-        None,
-        true,
-    )?;
+        expose_stdin: false,
+        out: stdout,
+        err: stderr,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })?;
     match flow {
         // Concretize on the way out so a bare pending anchor never escapes as
         // the reported final directory (shell entry / OUT_DIR sync need real

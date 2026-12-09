@@ -735,12 +735,6 @@ impl ExecIo {
         self.remote_runners.get(target).cloned()
     }
 
-    /// Legacy single-runner staging: registers under the empty target.
-    /// Prefer [`set_remote_runner_for_target`](Self::set_remote_runner_for_target).
-    pub fn set_remote_runner(&mut self, runner: RemoteRunnerArc) -> &mut Self {
-        self.set_remote_runner_for_target(String::new(), runner)
-    }
-
     /// Mark this run as executing inside a remote guest serve loop. In
     /// guest mode, flagged `COPY --from-host` / `--to-host` steps are
     /// transfer declarations already fulfilled by the session, so they
