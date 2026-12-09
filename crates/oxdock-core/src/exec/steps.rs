@@ -2430,6 +2430,37 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
                 _ => Err(step_diag::eval_closure_missing_scope_diverged()),
             }
         }
+        BoundStepKind::RemoteBlock {
+            target,
+            vars,
+            env,
+            body,
+        } => {
+            // Sealed remote body: the header borrows straight into
+            // the shared owner; guest mode dispatches the bound body
+            // locally while host mode ships from the raw mirror,
+            // byte-identical to raw. Length divergence fails closed
+            // synchronously inside the handler owner, before any
+            // session or transport side effect. A non-`RemoteBlock`
+            // raw step here is a binder bug, failed closed on the
+            // scope divergence key.
+            match raw {
+                StepKind::RemoteBlock { body: raw_body, .. } => {
+                    handlers::remote_bound(
+                        &mut cx,
+                        handlers::RemoteBound {
+                            target,
+                            vars,
+                            env,
+                            body,
+                            raw_body,
+                        },
+                    )?;
+                    Ok(Flow::Done)
+                }
+                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
+            }
+        }
         BoundStepKind::Legacy(kind) => {
             // Single gate table for migrated families: the
             // binder never emits `Legacy` around these, so
@@ -2615,6 +2646,9 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
                 StepKind::AsyncBlock { .. } => {
                     return Err(step_diag::eval_bound_legacy_async_block(bstep));
                 }
+                StepKind::RemoteBlock { .. } => {
+                    return Err(step_diag::eval_bound_legacy_remote_block(bstep));
+                }
                 _ => {}
             }
             let StepCtx {
@@ -2754,6 +2788,25 @@ fn restore_scopes<P: ProcessManager>(
     Ok(())
 }
 
+/// Single owner for the remote-body flow mapping: a completed body
+/// yields `Ok`, while stray control-flow signals crossing the block
+/// edge become step-numbered errors, mirroring the pipeline-top
+/// mapping. Raw and bound scoped remote bodies share it, so the arms
+/// live once no matter how many executors ride below.
+fn map_remote_body_flow(flow: Flow) -> DiagnosticResult<()> {
+    match flow {
+        Flow::Done => Ok(()),
+        Flow::Break { idx } => Err(step_diag::eval_flow_crosses_remote(idx + 1, KEYWORD_BREAK)),
+        Flow::Continue { idx } => Err(step_diag::eval_flow_crosses_remote(
+            idx + 1,
+            KEYWORD_CONTINUE,
+        )),
+        Flow::Return { idx, .. } => {
+            Err(step_diag::eval_flow_crosses_remote(idx + 1, KEYWORD_RETURN))
+        }
+    }
+}
+
 /// Execute a `REMOTE` body locally inside a fresh lexical scope: the
 /// guest-mode path, where the shipped text keeps its `REMOTE` wrapper and
 /// the session already fulfilled the transfer declarations. Scope,
@@ -2784,17 +2837,20 @@ pub(super) fn execute_scoped_remote_body<P: ProcessManager>(
         stdin_pipe,
         true,
     )?;
-    match flow {
-        Flow::Done => Ok(()),
-        Flow::Break { idx } => Err(step_diag::eval_flow_crosses_remote(idx + 1, KEYWORD_BREAK)),
-        Flow::Continue { idx } => Err(step_diag::eval_flow_crosses_remote(
-            idx + 1,
-            KEYWORD_CONTINUE,
-        )),
-        Flow::Return { idx, .. } => {
-            Err(step_diag::eval_flow_crosses_remote(idx + 1, KEYWORD_RETURN))
-        }
-    }
+    map_remote_body_flow(flow)
+}
+
+/// Bound mirror of [`execute_scoped_remote_body`]: the same scoped
+/// machinery around the bound program over the carried raw slice
+/// (length and needle bookkeeping ride the raw steps, dispatch rides
+/// the bound ones), sharing the stray-flow mapping with raw.
+/// Takes the existing [`BoundProgramArgs`] bundle, so no new
+/// positional soup and no new lint override.
+pub(super) fn execute_bound_scoped_remote_body<P: ProcessManager>(
+    args: BoundProgramArgs<'_, '_, P>,
+) -> DiagnosticResult<()> {
+    let flow = execute_bound_scoped_steps(args)?;
+    map_remote_body_flow(flow)
 }
 
 /// Opening coordinates of a raw step body: its first step's

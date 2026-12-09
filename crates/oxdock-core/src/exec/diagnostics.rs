@@ -5933,6 +5933,17 @@ pub fn eval_bound_legacy_async_block(step: &super::type_binder::BoundStep) -> Di
     eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_ASYNC_BLOCK, "AsyncBlock", step)
 }
 
+pub const KEY_DSL_EVAL_BOUND_LEGACY_REMOTE_BLOCK: &str = "dsl.eval.bound_legacy_remote_block";
+
+/// Bound program holds a raw `RemoteBlock` step: the binder never emits
+/// `Legacy` around `StepKind::RemoteBlock`, so bound dispatch reaching
+/// one is a binder bug. Takes the bound step for its header
+/// coordinates. Fail-closed: the caller never silently runs it through
+/// the raw arm.
+pub fn eval_bound_legacy_remote_block(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_REMOTE_BLOCK, "RemoteBlock", step)
+}
+
 pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";
 
 /// Bare word in template expansion where only `$` reads a binding.

@@ -3147,6 +3147,64 @@ sources ok), `cargo doc --workspace --no-deps
 --document-private-items` clean. B2-B34 SHAs stamp on explicit user
 commit request.
 
+Slice B35 landed (uncommitted, RemoteBlock bound end to end): the
+sixteenth statement leaf, leaving `FuncDef` as the last `Legacy`
+resident. `BoundStepKind` gains `RemoteBlock { target: String,
+vars: Vec<String>, env: Vec<String>, body: Vec<BoundStep> }`: the
+header clones verbatim (target plus declared names are runtime
+lookups against live state, never lowered) and the body lowers
+through the same steps owner, so bound and raw stay 1:1 at every
+depth; `sync_env_needles` lists it under `false` (guest sealing
+unwinds through the normal scope machinery, exactly like raw).
+Dispatch resolves the raw body from the carried 1:1 raw
+`RemoteBlock` (a non-`RemoteBlock` raw step there is a binder bug,
+failed closed on the existing
+`dsl.eval.closure_missing_scope_diverged` key) and calls the new
+`handlers::remote_bound` with the bundled
+`handlers::RemoteBound` (header borrows plus bound plus raw bodies
+in one struct parameter, never positional soup). `remote_bound`
+checks `body.len() != raw_body.len()` before any remote side
+effect (session lookup, header resolution, transfer staging,
+transport) and fails closed synchronously on the scope-divergence
+key: host mode would otherwise ship raw text the bound body no
+longer matches; the same 1:1 contract as the branch carriers.
+Guest mode dispatches the bound body locally through the new
+`steps::execute_bound_scoped_remote_body` (same scoped machinery
+plus the remote-crosses flow mapping as the raw
+`execute_scoped_remote_body`, over the existing `BoundProgramArgs`
+bundle, so no new positional soup and no new lint override); host
+mode delegates to the shared `remote::run_remote_block` with the
+raw mirror (script render plus transfer declarations plus transport
+read raw, byte-identical). `Legacy(RemoteBlock)` fails closed with
+the new `dsl.eval.bound_legacy_remote_block` key via one-line
+delegator plus one gate-table arm. Pins:
+`bound_remote_block_serves_body_leaf` (guest mode `REMOTE` with a
+declared var, tamper the retained bound `WRITE` contents embed plus
+verbatim header asserts, assert the file reads the tampered bytes,
+pinning a bound leaf under the guest scope frame);
+`bound_legacy_remote_block_fails_closed` via the shared hand-held
+harness;
+`bound_remote_block_diverged_mirror_fails_closed` (two raw steps,
+truncated bound body, host mode with no session, assert the
+divergence key: without the gate the lookup falls through to the
+`remote_no_session` bail, so the key itself observes synchronicity).
+Neuters: lowering neuter (emit `Legacy`) fails serve plus diverged
+at the fail-closed gate; skip neuter (no-op dispatch) fails serve
+(no file) plus diverged (`Ok` vs `expect_err`); swapped-key neuter
+(async-block key on the remote gate arm) fails the fail-closed pin;
+length-gate neuter fails the divergence pin on the key
+(`remote_no_session` leaks through); byte-clean restores verified
+(forward re-application plus `md5`, never `git checkout`). One
+rustfmt reflow of the new guest branch (no hand formatting, no
+`allow`). One hundred forty-four bound pins green (141 + 3 new).
+Gates: `cargo test --workspace --tests --no-fail-fast` 3148/0 across
+69 suites (lib 853/0), `cargo clippy --workspace --all-targets
+--all-features -- -D warnings` clean, `cargo fmt --check` clean,
+`cargo deny check` green (advisories ok, bans ok, licenses ok,
+sources ok), `cargo doc --workspace --no-deps
+--document-private-items` clean. B2-B35 SHAs stamp on explicit user
+commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

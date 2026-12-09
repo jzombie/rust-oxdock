@@ -10983,6 +10983,184 @@ fn bound_async_block_diverged_mirror_fails_closed() {
     );
 }
 
+#[test]
+fn bound_remote_block_serves_body_leaf() {
+    // Bound-RemoteBlock leaf pin: in guest mode the `REMOTE` body
+    // executes locally through the shared scoped machinery, so a
+    // `WRITE` inside proves a bound leaf dispatches (the `Flow::Done`
+    // tail maps exactly like raw). The test tampers the retained
+    // bound contents embed (raw still renders "served-inner") and
+    // executes, proving guest mode serves the bound body. The header
+    // carries verbatim: the target plus the declared var plus the
+    // declared env name. A lowering neuter emitting `Legacy` fails
+    // closed at the new gate; a skip neuter writes nothing and the
+    // file assert fails.
+    let steps = crate::parse_script(indoc! {r#"
+        ENV DEPLOY_ENV=1
+        LET $v: STRING = "cross"
+        REMOTE prod [$v, env:DEPLOY_ENV] {
+            WRITE inner.txt "served-inner"
+        }
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let (target, vars, env, body) = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::RemoteBlock {
+                target,
+                vars,
+                env,
+                body,
+            } = &mut step.kind
+            {
+                Some((target, vars, env, body))
+            } else {
+                None
+            }
+        })
+        .expect("remote lowers to BoundStepKind::RemoteBlock");
+    assert_eq!(target.as_str(), "prod", "remote target copies verbatim");
+    assert_eq!(vars.as_slice(), ["v"], "remote vars copy verbatim");
+    assert_eq!(env.as_slice(), ["DEPLOY_ENV"], "remote env copies verbatim");
+    assert_eq!(body.len(), 1, "remote body keeps its length");
+    let super::type_binder::BoundStepKind::Write { contents, .. } = &mut body[0].kind else {
+        panic!("remote body lowers its write, got {:?}", body[0].kind);
+    };
+    let contents = contents.as_mut().expect("write keeps its contents");
+    tamper_bound_template(contents, "served-inner", "tampered-inner");
+    assert!(
+        !bound[2].sync_env_needles(),
+        "remote never syncs assertion needles"
+    );
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    state.io.set_remote_guest(true);
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound remote dispatches in guest mode");
+    assert_eq!(
+        file_content(&fs.snapshot(), "inner.txt"),
+        b"tampered-inner",
+        "bound dispatch serves the bound remote body in guest mode"
+    );
+}
+
+#[test]
+fn bound_legacy_remote_block_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around a
+    // `RemoteBlock`, so a hand-held `Legacy(RemoteBlock)` at
+    // top-level bound dispatch fails with the remote-block key
+    // instead of silently running the raw arm. Rides the shared
+    // hand-held harness (the lone block names no session, but the
+    // harness keeps block pins beside `Set`/`Await` without a second
+    // script).
+    assert_bound_legacy_kind_fails_closed(
+        StepKind::RemoteBlock {
+            target: "prod".to_string(),
+            vars: vec![],
+            env: vec![],
+            body: vec![Step {
+                guard: None,
+                kind: StepKind::Echo("hi".into()),
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 0,
+                col: 0,
+            }],
+        },
+        "RemoteBlock",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_REMOTE_BLOCK,
+    );
+}
+
+#[test]
+fn bound_remote_block_diverged_mirror_fails_closed() {
+    // Length-gate pin: `remote_bound` checks bound/raw body lengths
+    // before any remote side effect (session lookup, header
+    // resolution, transfer staging, transport). A hand-diverged
+    // mirror (two raw steps, one bound step) fails synchronously in
+    // host mode with the scope-divergence key instead of reaching
+    // the missing-session bail. A length-gate neuter falls through
+    // to the session lookup and fails on the remote key instead.
+    let steps = crate::parse_script(indoc! {r#"
+        REMOTE prod {
+            ECHO "one"
+            ECHO "two"
+        }
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let body = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::RemoteBlock { body, .. } = &mut step.kind {
+                Some(body)
+            } else {
+                None
+            }
+        })
+        .expect("remote lowers to BoundStepKind::RemoteBlock");
+    assert_eq!(body.len(), 2, "remote body keeps both steps");
+    body.truncate(1);
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("diverged remote mirror must fail closed before transport");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
+        "diverged mirror fails on the scope-divergence key: {err:?}"
+    );
+}
+
 /// Execute hand-built migrated bound steps over a same-length `ECHO`
 /// placeholder: stray flow signals never compile at top level (the
 /// static walk rejects them where execution would), so these pins

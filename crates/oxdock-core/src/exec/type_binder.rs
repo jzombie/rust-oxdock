@@ -621,6 +621,20 @@ pub enum BoundStepKind {
     AsyncBlock {
         body: Vec<BoundStep>,
     },
+    /// Sealed remote body: `REMOTE` binds its header (target plus
+    /// declared vars plus env names) once by clone and its body
+    /// recursively, so an inner migrated leaf dispatches bound in
+    /// guest mode (an unmigrated inner rides the `Legacy` raw
+    /// re-dispatch through the carried raw body). Host-mode shipping
+    /// (script render plus transfer declarations plus transport)
+    /// reads the raw mirror verbatim through the shared remote
+    /// owner, byte-identical to raw.
+    RemoteBlock {
+        target: String,
+        vars: Vec<String>,
+        env: Vec<String>,
+        body: Vec<BoundStep>,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -686,6 +700,7 @@ impl BoundStep {
             | BoundStepKind::ImportFuncs { .. }
             | BoundStepKind::WithIoBlock { .. }
             | BoundStepKind::AsyncBlock { .. }
+            | BoundStepKind::RemoteBlock { .. }
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -1095,6 +1110,23 @@ fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
         // the worker thread dispatches the bound body while keeper
         // expiry, spans, and needles ride the carried raw mirror.
         StepKind::AsyncBlock { body } => BoundStepKind::AsyncBlock {
+            body: lower_bound_steps(body),
+        },
+        // Fourteenth sealed body: the header clones verbatim (target
+        // plus declared names are runtime lookups against live
+        // state, never lowered) and the body lowers through the same
+        // owner, so bound and raw stay 1:1 at every depth. Host-mode
+        // shipping renders from the raw mirror; guest mode dispatches
+        // the bound body.
+        StepKind::RemoteBlock {
+            target,
+            vars,
+            env,
+            body,
+        } => BoundStepKind::RemoteBlock {
+            target: target.clone(),
+            vars: vars.clone(),
+            env: env.clone(),
             body: lower_bound_steps(body),
         },
         _ => BoundStepKind::Legacy(kind.clone()),

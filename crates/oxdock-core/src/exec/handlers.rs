@@ -4790,6 +4790,33 @@ pub(crate) fn dispatch_workspace<P: ProcessManager>(
     workspace(cx, target)
 }
 
+/// Single owner for the remote guest/host routing: guest mode runs
+/// the caller's body runner locally through the shared scoped
+/// machinery; host mode ships from the raw mirror through the shared
+/// remote owner. Raw and bound share it, so the mode predicate and
+/// the host call live once; each caller passes only its header, the
+/// raw mirror, and its synchronous guest runner over its own
+/// executor. The runner borrows the context back, so no caller
+/// clones across the boundary.
+fn remote_with<'a, P, F>(
+    cx: &mut StepCtx<'a, P>,
+    target: &str,
+    vars: &[String],
+    env: &[String],
+    raw_body: &[Step],
+    run_guest: F,
+) -> DiagnosticResult<()>
+where
+    P: ProcessManager,
+    F: FnOnce(&mut StepCtx<'a, P>) -> DiagnosticResult<()>,
+{
+    if cx.state.io.is_remote_guest() {
+        return run_guest(cx);
+    }
+    super::remote::run_remote_block(cx, target, vars, env, raw_body)?;
+    Ok(())
+}
+
 pub(crate) fn dispatch_remote<P: ProcessManager>(
     step: &StepKind,
     cx: &mut StepCtx<'_, P>,
@@ -4803,8 +4830,73 @@ pub(crate) fn dispatch_remote<P: ProcessManager>(
     else {
         unreachable!()
     };
-    super::remote::run_remote_block(cx, target, vars, env, body)?;
-    Ok(())
+    remote_with(cx, target, vars, env, body, |cx| {
+        super::steps::execute_scoped_remote_body(
+            cx.state,
+            cx.process,
+            body,
+            cx.stdin.clone(),
+            cx.expose_stdin,
+            cx.out.clone(),
+            cx.err.clone(),
+            cx.out_pipe.clone(),
+            cx.stdin_pipe.clone(),
+        )
+    })
+}
+
+/// Bound remote inputs bundled: the header borrows plus the bound
+/// body alongside its 1:1 raw mirror (shipping render, transfer
+/// declarations, spans, and needle bookkeeping ride raw,
+/// byte-identical). One struct parameter, never positional soup.
+pub(crate) struct RemoteBound<'a> {
+    pub(crate) target: &'a str,
+    pub(crate) vars: &'a [String],
+    pub(crate) env: &'a [String],
+    pub(crate) body: &'a [BoundStep],
+    pub(crate) raw_body: &'a [Step],
+}
+
+/// Bound mirror of [`dispatch_remote`]: guest mode dispatches the
+/// bound body locally through the shared scoped machinery (an
+/// unmigrated inner rides its `Legacy` raw re-dispatch through the
+/// carried raw body); host mode ships from the raw mirror through
+/// the shared remote owner, byte-identical to raw. The guest/host
+/// routing stays in the shared owner.
+pub(crate) fn remote_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: RemoteBound<'_>,
+) -> DiagnosticResult<()> {
+    let RemoteBound {
+        target,
+        vars,
+        env,
+        body,
+        raw_body,
+    } = args;
+    // Fail closed synchronously before any remote side effect
+    // (session lookup, header resolution, transfer staging,
+    // transport): a length-diverged mirror is a binder bug, and host
+    // mode would otherwise ship raw text the bound body no longer
+    // matches. Same 1:1 contract as the branch carriers.
+    if body.len() != raw_body.len() {
+        return Err(diag::eval_closure_missing_scope_diverged());
+    }
+    remote_with(cx, target, vars, env, raw_body, |cx| {
+        super::steps::execute_bound_scoped_remote_body(super::steps::BoundProgramArgs {
+            state: cx.state,
+            process: cx.process,
+            bound: body,
+            steps: raw_body,
+            stdin: cx.stdin.clone(),
+            expose_stdin: cx.expose_stdin,
+            out: cx.out.clone(),
+            err: cx.err.clone(),
+            out_pipe: cx.out_pipe.clone(),
+            stdin_pipe: cx.stdin_pipe.clone(),
+            wait_at_end: true,
+        })
+    })
 }
 
 pub(crate) fn dispatch_env<P: ProcessManager>(
