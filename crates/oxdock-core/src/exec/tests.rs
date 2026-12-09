@@ -13294,6 +13294,230 @@ fn bound_legacy_call_fails_closed() {
 }
 
 #[test]
+fn bound_import_file_serves_bound_path() {
+    // Bound-ImportFile serve pin: the tenth import leaf. Lowering
+    // clones the path plus alias once; dispatch borrows them straight
+    // into the shared import owner, byte-identical to raw, while the
+    // loaded body stays raw until `FUNC` migrates. No tamper surface:
+    // the unit key is precomputed once at closure time (per the
+    // harvest-bindings-once rule), so a retargeted path would bypass
+    // the retained type tables instead of proving bound service. The
+    // pin asserts the lowered path plus alias verbatim, asserts
+    // `sync_env_needles: false`, then executes through the bound
+    // program and asserts the callee output (proving the bound arm
+    // reaches the shared owner). A lowering neuter emitting
+    // `Legacy(ImportFile)` fails closed at the new gate; a skip-import
+    // neuter fails the subsequent call with unknown-function instead
+    // of serving output.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            FUNC GREET(): STRING {
+                RETURN "original"
+            }
+            EXPORT [FUNC GREET]
+        "#},
+    );
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT ["lib.oxfile" AS L]
+        LET $got: STRING = L::GREET()
+        ECHO "{{ $got }}"
+    "#})
+    .expect("parse ok");
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let lowered = bound
+        .iter()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::ImportFile { path, alias } = &step.kind {
+                Some((path.clone(), alias.clone(), step.sync_env_needles()))
+            } else {
+                None
+            }
+        })
+        .expect("import lowers to BoundStepKind::ImportFile");
+    assert_eq!(
+        lowered.0.as_str(),
+        "lib.oxfile",
+        "bound import keeps its path"
+    );
+    assert_eq!(lowered.1.as_str(), "L", "bound import keeps its alias");
+    assert!(!lowered.2, "import never syncs assertion needles");
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "original\n",
+        "bound dispatch runs the whole-file import through the shared owner"
+    );
+}
+
+#[test]
+fn bound_import_funcs_serves_bound_path() {
+    // Bound-ImportFuncs serve pin: the eleventh import leaf. Same
+    // shared owner and raw-body reuse as the whole-file shape; the
+    // path, optional alias, plus harvested names clone once. No tamper
+    // surface, for the same precomputed-unit reason as the whole-file
+    // shape: the pin asserts the lowered path, alias, plus names
+    // verbatim, asserts `sync_env_needles: false`, then executes and
+    // asserts the harvested callee output. A lowering neuter fails
+    // closed; a skip-import neuter fails the call instead of serving
+    // output.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            FUNC GREET(): STRING {
+                RETURN "original"
+            }
+            EXPORT GREET
+        "#},
+    );
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [GREET FROM "lib.oxfile" AS L]
+        LET $got: STRING = L::GREET()
+        ECHO "{{ $got }}"
+    "#})
+    .expect("parse ok");
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let lowered = bound
+        .iter()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::ImportFuncs {
+                path,
+                alias,
+                func_names,
+                type_names,
+            } = &step.kind
+            {
+                Some((
+                    path.clone(),
+                    alias.clone(),
+                    func_names.clone(),
+                    type_names.clone(),
+                    step.sync_env_needles(),
+                ))
+            } else {
+                None
+            }
+        })
+        .expect("import lowers to BoundStepKind::ImportFuncs");
+    assert_eq!(
+        lowered.0.as_str(),
+        "lib.oxfile",
+        "bound import keeps its path"
+    );
+    assert_eq!(
+        lowered.1.as_deref(),
+        Some("L"),
+        "bound import keeps its alias"
+    );
+    assert_eq!(
+        lowered.2.as_slice(),
+        &["GREET".to_string()],
+        "bound import keeps its names"
+    );
+    assert!(lowered.3.is_empty(), "bound import keeps empty type names");
+    assert!(!lowered.4, "import never syncs assertion needles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "original\n",
+        "bound dispatch runs the harvest import through the shared owner"
+    );
+}
+
+#[test]
+fn bound_legacy_import_file_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around
+    // `ImportFile`, so a hand-built `Legacy(ImportFile)` at top-level
+    // bound dispatch fails with the bound-legacy key instead of
+    // silently running the raw arm. Rides the hand-held harness (the
+    // shared harness would need the lib file to exist at closure
+    // compile time).
+    assert_bound_legacy_kind_fails_closed(
+        StepKind::ImportFile {
+            path: "lib.oxfile".into(),
+            alias: "L".into(),
+        },
+        "ImportFile",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_IMPORT_FILE,
+    );
+}
+
+#[test]
+fn bound_legacy_import_funcs_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around
+    // `ImportFuncs`, so a hand-built `Legacy(ImportFuncs)` at
+    // top-level bound dispatch fails with the bound-legacy key instead
+    // of silently running the raw arm. Rides the hand-held harness
+    // (same file-existence reason as the whole-file shape).
+    assert_bound_legacy_kind_fails_closed(
+        StepKind::ImportFuncs {
+            path: "lib.oxfile".into(),
+            alias: None,
+            func_names: vec!["F".into()],
+            type_names: vec![],
+        },
+        "ImportFuncs",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_IMPORT_FUNCS,
+    );
+}
+
+#[test]
 fn bound_workspace_serves_static_target() {
     // Bound-Workspace pin: the entry unit lowers the static
     // `WorkspaceTarget` once at bind; the test asserts the lowered

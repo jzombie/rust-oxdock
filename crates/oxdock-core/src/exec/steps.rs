@@ -2313,6 +2313,32 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
             let _ = handlers::call_func_value(&mut cx, name, args)?;
             Ok(Flow::Done)
         }
+        BoundStepKind::ImportFile { path, alias } => {
+            // Whole-file import: the path plus alias borrow straight
+            // into the shared import owner, byte-identical to raw;
+            // the loaded body stays raw until `FUNC` migrates.
+            handlers::run_import(oxdock_parser::StepImport::Full { path, alias }, &mut cx)?;
+            Ok(Flow::Done)
+        }
+        BoundStepKind::ImportFuncs {
+            path,
+            alias,
+            func_names,
+            type_names,
+        } => {
+            // Harvest import: same shared owner, same raw-body reuse
+            // as the whole-file shape.
+            handlers::run_import(
+                oxdock_parser::StepImport::Harvest {
+                    path,
+                    alias: alias.as_deref(),
+                    func_names,
+                    type_names,
+                },
+                &mut cx,
+            )?;
+            Ok(Flow::Done)
+        }
         BoundStepKind::Legacy(kind) => {
             // Single gate table for migrated families: the
             // binder never emits `Legacy` around these, so
@@ -2473,6 +2499,12 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
                 }
                 StepKind::Call { .. } => {
                     return Err(step_diag::eval_bound_legacy_call(bstep));
+                }
+                StepKind::ImportFile { .. } => {
+                    return Err(step_diag::eval_bound_legacy_import_file(bstep));
+                }
+                StepKind::ImportFuncs { .. } => {
+                    return Err(step_diag::eval_bound_legacy_import_funcs(bstep));
                 }
                 _ => {}
             }

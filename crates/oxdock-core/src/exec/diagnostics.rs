@@ -5867,6 +5867,28 @@ pub fn eval_bound_legacy_call(step: &super::type_binder::BoundStep) -> Diagnosti
     eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_CALL, "Call", step)
 }
 
+pub const KEY_DSL_EVAL_BOUND_LEGACY_IMPORT_FILE: &str = "dsl.eval.bound_legacy_import_file";
+
+/// Bound program holds a raw `ImportFile` step: the binder never emits
+/// `Legacy` around `StepKind::ImportFile`, so bound dispatch reaching
+/// one is a binder bug. Takes the bound step for its header
+/// coordinates. Fail-closed: the caller never silently runs it through
+/// the raw arm.
+pub fn eval_bound_legacy_import_file(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_IMPORT_FILE, "ImportFile", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_IMPORT_FUNCS: &str = "dsl.eval.bound_legacy_import_funcs";
+
+/// Bound program holds a raw `ImportFuncs` step: the binder never emits
+/// `Legacy` around `StepKind::ImportFuncs`, so bound dispatch reaching
+/// one is a binder bug. Takes the bound step for its header
+/// coordinates. Fail-closed: the caller never silently runs it through
+/// the raw arm.
+pub fn eval_bound_legacy_import_funcs(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_IMPORT_FUNCS, "ImportFuncs", step)
+}
+
 pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";
 
 /// Bare word in template expansion where only `$` reads a binding.

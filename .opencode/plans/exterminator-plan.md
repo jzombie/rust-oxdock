@@ -2856,6 +2856,53 @@ bans ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
 --document-private-items` clean. B2-B29 SHAs stamp on explicit user
 commit request.
 
+Slice B30 landed (uncommitted, ImportFile plus ImportFuncs bound end
+to end): the tenth plus eleventh import leaves, grouped in one slice
+(they share the `run_import` owner, like B19 grouped `Bind` plus
+`BindAwait`). `BoundStepKind` gains `ImportFile { path: String, alias:
+String }` plus `ImportFuncs { path: String, alias: Option<String>,
+func_names: Vec<String>, type_names: Vec<String> }`: every field clones
+once (resolution plus loading stay in the shared import owner,
+byte-identical to raw); the loaded body stays raw until `FUNC`
+migrates, so bound dispatch reuses the existing raw body path with no
+second walk, exactly like `Call`. `sync_env_needles` lists both under
+`false` (imports mutate no env). Dispatch needs no raw mirror (no
+body, no spans to carry): each arm borrows its owned strings straight
+into `handlers::run_import` (`StepImport::Full` plus `Harvest`) and
+returns `Done`, exactly like the raw flow-table pre-pass.
+`Legacy(ImportFile)` plus `Legacy(ImportFuncs)` fail closed with the
+new `dsl.eval.bound_legacy_import_file` plus
+`dsl.eval.bound_legacy_import_funcs` keys via one-line delegators plus
+two gate-table arms. Pins: `bound_import_file_serves_bound_path`
+(single `IMPORT ["lib.oxfile" AS L]` plus `LET $got = L::GREET()`
+plus `ECHO`, assert lowered path plus alias verbatim plus
+`sync_env_needles: false`, execute and assert `"original"`, proving
+the bound arm reaches the shared owner); `bound_import_funcs_serves_bound_path`
+(single aliased harvest `IMPORT [GREET FROM "lib.oxfile" AS L]`,
+assert lowered path plus alias plus `["GREET"]` plus empty types plus
+`sync_env_needles: false`, execute and assert `"original"`);
+`bound_legacy_import_file_fails_closed` plus
+`bound_legacy_import_funcs_fails_closed` via the hand-held harness
+(the shared harness would need the lib file at closure-compile time).
+No tamper surface, disclosed: the unit key is precomputed once at
+closure time (harvest-bindings-once rule), so a retargeted path would
+bypass the retained type tables (`closure_missing`) or alias
+registration (`call_unknown`) instead of proving bound service; the
+pins ride the no-tamper serve shape (like `bound_call_zero_arg`)
+while lowering-plus-skip neuters prove both stages load-bearing.
+Neuters: per-kind lowering neuters (emit `Legacy`) each fail their own
+serve pin at the fail-closed gate and leave the sibling green
+(documented complementary); per-kind skip neuters fail their serve
+pin (unknown-function); swapped file key fails its fail-closed pin;
+byte-clean restores verified (md5, `cp` restore, never `git
+checkout`). One hundred twenty-nine bound pins green (125 + 4 new).
+Gates: `cargo test --workspace --tests --no-fail-fast` 3133/0 across
+69 suites, `cargo clippy --workspace --all-targets --all-features -- -D
+warnings` clean, `cargo fmt --check` clean, `cargo deny check` green
+(advisories ok, bans ok, licenses ok, sources ok), `cargo doc
+--workspace --no-deps --document-private-items` clean. B2-B30 SHAs
+stamp on explicit user commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

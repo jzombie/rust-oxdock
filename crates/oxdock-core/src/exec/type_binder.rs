@@ -559,6 +559,27 @@ pub enum BoundStepKind {
         name: String,
         args: Vec<oxdock_parser::Expr>,
     },
+    /// Whole-file import: `IMPORT ["path" AS ALIAS]` binds its path
+    /// plus alias once by clone (resolution plus loading stay in the
+    /// shared import owner, byte-identical to raw). The loaded file
+    /// body stays raw until `FUNC` migrates: bound dispatch reuses
+    /// `run_import`, so nested bodies execute through the existing
+    /// raw path with no second walk.
+    ImportFile {
+        path: String,
+        alias: String,
+    },
+    /// Harvest import: `IMPORT [[F FROM "path"]]` binds its path,
+    /// optional alias, plus harvested func/type names once by clone
+    /// (resolution plus loading stay in the shared import owner,
+    /// byte-identical to raw). The loaded file body stays raw until
+    /// `FUNC` migrates, exactly like the whole-file shape.
+    ImportFuncs {
+        path: String,
+        alias: Option<String>,
+        func_names: Vec<String>,
+        type_names: Vec<String>,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -618,6 +639,8 @@ impl BoundStep {
             | BoundStepKind::Switch { .. }
             | BoundStepKind::WithIo { .. }
             | BoundStepKind::Call { .. }
+            | BoundStepKind::ImportFile { .. }
+            | BoundStepKind::ImportFuncs { .. }
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -977,6 +1000,28 @@ fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
         StepKind::Call { name, args } => BoundStepKind::Call {
             name: name.clone(),
             args: args.clone(),
+        },
+        // Tenth import leaf: the path plus alias clone once
+        // (resolution plus loading stay in the shared import
+        // owner, byte-identical to raw); the loaded body stays
+        // raw until `FUNC` migrates.
+        StepKind::ImportFile { path, alias } => BoundStepKind::ImportFile {
+            path: path.clone(),
+            alias: alias.clone(),
+        },
+        // Eleventh import leaf: the path, optional alias, plus
+        // harvested names clone once (same shared owner, same
+        // raw-body reuse as the whole-file shape).
+        StepKind::ImportFuncs {
+            path,
+            alias,
+            func_names,
+            type_names,
+        } => BoundStepKind::ImportFuncs {
+            path: path.clone(),
+            alias: alias.clone(),
+            func_names: func_names.clone(),
+            type_names: type_names.clone(),
         },
         _ => BoundStepKind::Legacy(kind.clone()),
     }
