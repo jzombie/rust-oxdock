@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - File alias targets always bind before host modules, so an unimported host module can never hijack a file alias.
 - `TYPES()` lists only startup builtins plus the calling unit's imported modules. `TYPE_DESCRIBE` resolves through the same gated resolver, so unimported modules stay invisible to introspection.
 - Registration-time validation rejects empty module names, `::` in names, and builtin-shadowing names. Record-schema shape equality is exact (field name, type, optionality, default, alias).
+- Static step errors report the visible step number: bare module markers (`IMPORT [MOD]` directives) never count, so diagnostics name the script position the reader sees on both the static and runtime paths.
 
 ### Removed
 
