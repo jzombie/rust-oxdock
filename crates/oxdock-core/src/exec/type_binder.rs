@@ -450,6 +450,18 @@ pub enum BoundStepKind {
         is_const: bool,
         cmd: Box<BoundStepKind>,
     },
+    /// Async bind: `LET $var: TYPE = ASYNC { ... }` binds its
+    /// header once by clone and its task body recursively, so an
+    /// inner migrated leaf dispatches bound in the worker thread (an
+    /// unmigrated inner rides the `Legacy` raw re-dispatch through
+    /// the carried raw body). Evaluation stays in the shared async
+    /// owner, byte-identical to raw.
+    BindAsync {
+        var: String,
+        decl_type: String,
+        is_const: bool,
+        body: Vec<BoundStep>,
+    },
     Break,
     Continue,
     Return {
@@ -648,6 +660,7 @@ impl BoundStep {
             | BoundStepKind::Bind { .. }
             | BoundStepKind::BindAwait { .. }
             | BoundStepKind::BindCapture { .. }
+            | BoundStepKind::BindAsync { .. }
             | BoundStepKind::Break
             | BoundStepKind::Continue
             | BoundStepKind::Return { .. }
@@ -904,9 +917,17 @@ fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
                 is_const: *is_const,
                 cmd: Box::new(lower_bound_kind(cmd)),
             },
-            // `Async` bodies stay raw until the task-spawn path
-            // migrates to the bound executor.
-            oxdock_parser::BindRhs::Async(_) => BoundStepKind::Legacy(kind.clone()),
+            // `Async` bodies lower recursively through the same
+            // owner, so bound and raw stay 1:1 at every depth; the
+            // worker thread dispatches the bound body while keeper
+            // expiry, the returns-value walk, spans, and needles ride
+            // the carried raw mirror.
+            oxdock_parser::BindRhs::Async(body) => BoundStepKind::BindAsync {
+                var: var.clone(),
+                decl_type: decl_type.clone(),
+                is_const: *is_const,
+                body: lower_bound_steps(body),
+            },
         },
         StepKind::Break => BoundStepKind::Break,
         StepKind::Continue => BoundStepKind::Continue,

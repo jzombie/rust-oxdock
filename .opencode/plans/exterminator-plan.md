@@ -3011,6 +3011,77 @@ warnings` clean, `cargo fmt --check` clean, `cargo deny check` green
 --workspace --no-deps --document-private-items` clean. B2-B32 SHAs
 stamp on explicit user commit request.
 
+Slice B33 landed (uncommitted, BindAsync bound end to end): the
+fourteenth `Bind` leaf and the last `Bind` rhs beyond B19/B32, so the
+`Bind` rhs match is now exhaustive over all four shapes
+(`Expr`/`Await`/`Capture`/`Async`) with no wildcard. `BoundStepKind`
+gains `BindAsync { var: String, decl_type: String, is_const: bool,
+body: Vec<BoundStep> }`: the header clones once and the task body
+lowers through the same steps owner, so bound and raw stay 1:1 at
+every depth; `sync_env_needles` lists it under `false` (a
+task-spawn declaration mutates no env needles, exactly like
+`Bind`/`BindAwait`/`BindCapture`). Dispatch resolves the raw async
+body from the carried 1:1 raw `Bind` (a non-`Async` raw step there is
+a binder bug, failed closed on the existing
+`dsl.eval.closure_missing_scope_diverged` key) and calls the new
+`handlers::assign_async_bound` with the bundled
+`handlers::AssignAsyncBound` (bound plus raw bodies alongside the
+header plus site in one struct parameter, never positional soup).
+Raw `dispatch_assign_async` and bound `assign_async_bound` share one
+single-owner driver plus three shared pieces: `assign_async_with`
+(task-id allocation, keeper pre-allocation, state fork plus
+pipe-escape marking, shared-writer tee wiring, slot guard plus
+keepalive, entry channel, thread spawn, `Flow`-to-result mapping,
+registry insert, and handle declaration in one place);
+`AsyncHeader` (header bundle) plus `AsyncWorker` (owned worker
+bundle crossing the thread boundary); `pin_async_keepers` plus
+`body_returns_value` over the raw mirror. Each caller passes only
+three things: its header, the owned raw body, and its body runner
+over its own executor (`execute_steps` for raw,
+`execute_bound_program` for bound) as a `run_body` closure. The
+owner pins keepers over the owned raw body before the spawn and
+moves that same allocation into the thread, loaning it to the
+runner: keeper discharge is pointer-gated on the raw slice, so
+pinning one allocation and running over a copy would never match
+and the consumer would hang on EOF (this exact shape hung
+`async_self_referential_write_then_read_sees_eof` for 39 minutes in
+review; the owned-body fix clears it in 0.08s). The bound runner
+owns only its bound body vec; no caller clones across the boundary
+twice. `assign_async_bound` checks `body.len() != raw_body.len()`
+before any spawn side effect and fails closed synchronously on the
+scope-divergence key (a deferred worker error would be lost if the
+handle is cancelled or never awaited); the same 1:1 contract as the
+branch carriers. `Legacy(Bind Async)` fails closed with the new
+`dsl.eval.bound_legacy_bind_async` key via one-line delegator plus
+one gate-table arm. Pins:
+`bound_bind_async_serves_return_value` (`HANDLE<STRING>` task
+returning `"served"`, `AWAIT` plus trailing `WRITE`, tamper the
+retained bound `RETURN` literal to `"tampered"`, assert the file
+reads `"tampered"`); `bound_bind_async_serves_body_leaf`
+(`HANDLE<VOID>` task writing a file, tamper the retained bound
+`WRITE` contents embed, assert the file reads the tampered bytes,
+pinning a non-`RETURN` bound leaf plus the `Done` tail in the
+worker); `bound_legacy_bind_async_fails_closed` via the shared
+hand-held harness;
+`bound_bind_async_diverged_mirror_fails_closed` (two raw steps,
+truncated bound body, assert the divergence key plus `$t` stays
+undeclared, pinning the synchronous gate: without it the worker's
+late length check still errors at `AWAIT` time after spawning, so
+the pin observes no-spawn). Neuters: lowering neuter (emit `Legacy`)
+fails all three dispatch pins at the fail-closed gate; skip neuter
+(no-op dispatch) fails all three (`$t` unbound, `AWAIT` fails, no
+file); swapped-key neuter (capture key on the async gate arm) fails
+the fail-closed pin; length-gate neuter fails the divergence pin on
+the handle-declared assert; byte-clean restores verified (forward
+re-application plus `md5`, never `git checkout`). One hundred
+thirty-eight bound pins green (134 + 4 new). Gates: `cargo test
+--workspace --tests --no-fail-fast` 3142/0 across 69 suites (lib
+847/0), `cargo clippy --workspace --all-targets --all-features --
+-D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
+--workspace --no-deps --document-private-items` clean. B2-B33 SHAs
+stamp on explicit user commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

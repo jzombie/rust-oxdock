@@ -2155,6 +2155,39 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
                 _ => Err(step_diag::eval_closure_missing_scope_diverged()),
             }
         }
+        BoundStepKind::BindAsync {
+            var,
+            decl_type,
+            is_const,
+            body,
+        } => {
+            // Same 1:1 mirror contract as the other `Bind` shapes: the
+            // raw body carries keeper expiry, the returns-value walk,
+            // spans, and needles while the bound body dispatches in the
+            // worker thread. A non-`Async` raw step here is a binder
+            // bug, failed closed on the scope divergence key.
+            let site = cx.site;
+            match raw {
+                StepKind::Bind {
+                    rhs: oxdock_parser::BindRhs::Async(raw_body),
+                    ..
+                } => {
+                    handlers::assign_async_bound(
+                        &mut cx,
+                        handlers::AssignAsyncBound {
+                            var,
+                            decl_type,
+                            body,
+                            raw_body,
+                            is_const: *is_const,
+                            site,
+                        },
+                    )?;
+                    Ok(Flow::Done)
+                }
+                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
+            }
+        }
         BoundStepKind::Break => Ok(Flow::Break { idx }),
         BoundStepKind::Continue => Ok(Flow::Continue { idx }),
         BoundStepKind::Return { expr } => handlers::handle_return(&mut cx, idx, expr),
@@ -2508,6 +2541,12 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
                     ..
                 } => {
                     return Err(step_diag::eval_bound_legacy_bind_capture(bstep));
+                }
+                StepKind::Bind {
+                    rhs: oxdock_parser::BindRhs::Async(_),
+                    ..
+                } => {
+                    return Err(step_diag::eval_bound_legacy_bind_async(bstep));
                 }
                 StepKind::Break => {
                     return Err(step_diag::eval_bound_legacy_break(bstep));

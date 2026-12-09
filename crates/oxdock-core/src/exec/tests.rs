@@ -10561,6 +10561,261 @@ fn bound_legacy_bind_capture_fails_closed() {
     );
 }
 
+#[test]
+fn bound_bind_async_serves_return_value() {
+    // Bound-BindAsync value pin: the header plus task body lower once;
+    // the worker thread dispatches the bound body and the `RETURN`
+    // payload publishes the task value for the later bound `AWAIT`.
+    // The test tampers the retained bound `RETURN` literal (raw still
+    // renders "served") and executes, proving the worker serves the
+    // bound body rather than re-running raw. A lowering neuter
+    // emitting `Legacy` fails closed at the new gate; a skip neuter
+    // leaves `$t` unbound and the `AWAIT` fails.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $t: HANDLE<STRING> = ASYNC {
+            RETURN "served"
+        }
+        LET $got: STRING = AWAIT $t
+        WRITE out.txt "{{ $got }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let task = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::BindAsync {
+                var,
+                decl_type,
+                is_const,
+                body,
+            } = &mut step.kind
+            {
+                Some((var, decl_type, is_const, body))
+            } else {
+                None
+            }
+        })
+        .expect("async lowers to BoundStepKind::BindAsync");
+    assert_eq!(task.0.as_str(), "t", "async var copies verbatim");
+    assert_eq!(
+        task.1.as_str(),
+        "HANDLE<STRING>",
+        "async type copies verbatim"
+    );
+    assert!(!*task.2, "let async stays non-const");
+    assert_eq!(task.3.len(), 1, "async body keeps its length");
+    let super::type_binder::BoundStepKind::Return { expr } = &mut task.3[0].kind else {
+        panic!("async body lowers its return, got {:?}", task.3[0].kind);
+    };
+    *expr = oxdock_parser::Expr::Literal(oxdock_parser::Value::string("tampered".to_string()));
+    assert!(
+        !bound[0].sync_env_needles(),
+        "async never syncs assertion needles"
+    );
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound async dispatches");
+    assert_eq!(
+        file_content(&fs.snapshot(), "out.txt"),
+        b"tampered",
+        "bound dispatch serves the bound async body in the worker"
+    );
+}
+
+#[test]
+fn bound_bind_async_serves_body_leaf() {
+    // Bound-BindAsync leaf pin: a `WRITE` inside the task body proves a
+    // non-`RETURN` bound leaf dispatches in the worker thread (the
+    // `Flow::Done` tail maps exactly like raw). The test tampers the
+    // retained bound contents embed (raw still renders "served-inner")
+    // and executes, proving the worker serves bound leaves. A skip
+    // neuter writes nothing and the file assert fails.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $t: HANDLE<VOID> = ASYNC {
+            WRITE inner.txt "served-inner"
+        }
+        AWAIT $t
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let body = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::BindAsync { body, .. } = &mut step.kind {
+                Some(body)
+            } else {
+                None
+            }
+        })
+        .expect("async lowers to BoundStepKind::BindAsync");
+    assert_eq!(body.len(), 1, "async body keeps its length");
+    let super::type_binder::BoundStepKind::Write { contents, .. } = &mut body[0].kind else {
+        panic!("async body lowers its write, got {:?}", body[0].kind);
+    };
+    let contents = contents.as_mut().expect("write keeps its contents");
+    tamper_bound_template(contents, "served-inner", "tampered-inner");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound async dispatches");
+    assert_eq!(
+        file_content(&fs.snapshot(), "inner.txt"),
+        b"tampered-inner",
+        "bound dispatch serves the bound async leaf in the worker"
+    );
+}
+
+#[test]
+fn bound_legacy_bind_async_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around a
+    // `Bind` with an async rhs, so a hand-held `Legacy(Bind)` of that
+    // shape at top-level bound dispatch fails with the bind-async key
+    // instead of silently running the raw arm. Rides the shared
+    // hand-held harness (the lone async names no special task, but
+    // the harness keeps bind pins beside `Set`/`Await` without a second
+    // script).
+    assert_bound_legacy_kind_fails_closed(
+        StepKind::Bind {
+            var: "t".to_string(),
+            decl_type: "HANDLE<STRING>".to_string(),
+            is_const: false,
+            rhs: oxdock_parser::BindRhs::Async(vec![Step {
+                guard: None,
+                kind: StepKind::Return {
+                    expr: Box::new(oxdock_parser::Expr::Literal(oxdock_parser::Value::string(
+                        "served".to_string(),
+                    ))),
+                    is_bare: false,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 0,
+                col: 0,
+            }]),
+        },
+        "BindAsync",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_BIND_ASYNC,
+    );
+}
+
+#[test]
+fn bound_bind_async_diverged_mirror_fails_closed() {
+    // Length-gate pin: `assign_async_bound` checks bound/raw body
+    // lengths before any spawn side effect (task-id allocation,
+    // keeper pinning, state fork, thread creation). A hand-diverged
+    // mirror (two raw steps, one bound step) fails synchronously with
+    // the scope-divergence key instead of spawning a worker that would
+    // surface the binder bug asynchronously, or never if the handle
+    // is cancelled or unawaited.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $t: HANDLE<VOID> = ASYNC {
+            ECHO "one"
+            ECHO "two"
+        }
+        AWAIT $t
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let body = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::BindAsync { body, .. } = &mut step.kind {
+                Some(body)
+            } else {
+                None
+            }
+        })
+        .expect("async lowers to BoundStepKind::BindAsync");
+    assert_eq!(body.len(), 2, "async body keeps both steps");
+    body.truncate(1);
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("diverged async mirror must fail closed before spawn");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
+        "diverged mirror fails on the scope-divergence key: {err:?}"
+    );
+    assert!(
+        state.get_var("t").is_none(),
+        "diverged mirror fails before declaring the handle: no spawn side effect"
+    );
+}
+
 /// Execute hand-built migrated bound steps over a same-length `ECHO`
 /// placeholder: stray flow signals never compile at top level (the
 /// static walk rejects them where execution would), so these pins

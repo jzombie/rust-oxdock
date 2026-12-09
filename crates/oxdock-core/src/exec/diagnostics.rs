@@ -5748,6 +5748,17 @@ pub fn eval_bound_legacy_bind_capture(step: &super::type_binder::BoundStep) -> D
     eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_BIND_CAPTURE, "BindCapture", step)
 }
 
+pub const KEY_DSL_EVAL_BOUND_LEGACY_BIND_ASYNC: &str = "dsl.eval.bound_legacy_bind_async";
+
+/// Bound program holds a raw `BindAsync` step: the binder never emits
+/// `Legacy` around `StepKind::Bind` with an async rhs, so bound
+/// dispatch reaching one is a binder bug. Takes the bound step for its
+/// header coordinates. Fail-closed: the caller never silently runs it
+/// through the raw arm.
+pub fn eval_bound_legacy_bind_async(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_BIND_ASYNC, "BindAsync", step)
+}
+
 pub const KEY_DSL_EVAL_BOUND_LEGACY_BREAK: &str = "dsl.eval.bound_legacy_break";
 
 /// Bound program holds a raw `Break` step: the binder never emits

@@ -5752,17 +5752,68 @@ pub(crate) struct AssignAsync<'a> {
     pub(crate) site: DefSite,
 }
 
-pub(crate) fn dispatch_assign_async<P: ProcessManager>(
+/// Async-bind declaration header shared by the raw and bound task
+/// owners: the declared name plus type, const flag, and definition
+/// site for the bound-tag lookup. One struct parameter so the spawn
+/// prologue plus the handle declaration never restate the header per
+/// executor.
+struct AsyncHeader<'a> {
+    var: &'a str,
+    decl_type: &'a str,
+    is_const: bool,
+    site: DefSite,
+}
+
+/// Owned worker inputs for the spawned task thread: the forked state
+/// plus process alongside the cloned stream wiring the parent held at
+/// spawn. One struct parameter so the raw and bound executors cross
+/// the thread boundary through the same bundle, never positional
+/// soup. Everything is owned (`'static`), so the bundle moves into
+/// `thread::spawn` with the body runner.
+struct AsyncWorker<P: ProcessManager> {
+    state: ExecState<P>,
+    process: P,
+    stdin: CommandStdin,
+    expose_stdin: bool,
+    out: Option<StreamHandle>,
+    err: Option<StreamHandle>,
+    out_pipe: Option<Arc<PipeInner>>,
+    stdin_pipe: Option<Arc<PipeInner>>,
+}
+
+/// Single owner for the async-bind spawn lifecycle: task-id
+/// allocation, keeper pre-allocation over the owned raw mirror, state
+/// fork plus pipe-escape marking, shared-writer tee wiring, slot guard
+/// plus keepalive, entry channel, thread spawn, registry insert, and
+/// handle declaration. Raw and bound share it, so the teardown and
+/// `RETURN`-publishes-value rules live once; each caller passes only
+/// its header, the owned raw body, and its body runner over its own
+/// executor (raw `execute_steps`, bound `execute_bound_program`
+/// over the owned bound body plus the loaned raw slice) as a
+/// `run_body` closure. The owner pins keepers over the owned raw body
+/// before the spawn and moves that same allocation into the thread,
+/// so the worker discharges expiry against the identical slice
+/// (keeper discharge is pointer-gated: a copy would never match and
+/// the consumer would hang on EOF). The closure owns only its bound
+/// body vec, so no caller clones across the boundary twice.
+fn assign_async_with<P, F>(
     cx: &mut StepCtx<'_, P>,
-    args: AssignAsync<'_>,
-) -> oxdock_diagnostics::DiagnosticResult<()> {
-    let AssignAsync {
+    header: AsyncHeader<'_>,
+    raw_body: Vec<Step>,
+    run_body: F,
+) -> oxdock_diagnostics::DiagnosticResult<()>
+where
+    P: ProcessManager,
+    F: FnOnce(AsyncWorker<P>, &[Step]) -> oxdock_diagnostics::DiagnosticResult<Flow>
+        + Send
+        + 'static,
+{
+    let AsyncHeader {
         var,
         decl_type,
-        body,
         is_const,
         site,
-    } = args;
+    } = header;
     // Generate a unique task ID. Allocation refuses past the live-task
     // cap, so a spawn storm fails the step loudly instead of wedging
     // the host.
@@ -5774,8 +5825,9 @@ pub(crate) fn dispatch_assign_async<P: ProcessManager>(
     // transient-only zero-writer window. Guards expire by step index as
     // the worker completes its final producer steps. The pin walk judges
     // promotion from the worker's perspective (task_id is already drawn).
-    let body = body.to_vec();
-    let expiry = pin_async_keepers(cx, &body, task_id)?;
+    // The pins ride the owned body that moves into the thread below, so
+    // the worker's discharge matches by slice identity.
+    let expiry = pin_async_keepers(cx, &raw_body, task_id)?;
 
     // Fork the execution state for the child thread
     let mut forked_state = cx.state.fork();
@@ -5822,7 +5874,7 @@ pub(crate) fn dispatch_assign_async<P: ProcessManager>(
     // A task publishes a value only through an explicit `RETURN`.
     // Recorded on the entry so a later capture can tell "void task"
     // (binds 0) from "fell off the end" (loud error).
-    let returns_value = body_returns_value(&body);
+    let returns_value = body_returns_value(&raw_body);
     let (entry_tx, entry_rx) = std::sync::mpsc::channel::<Arc<super::state::TaskEntry>>();
     let join = std::thread::spawn(move || {
         // Slot guard first: dropping on return or unwind releases the
@@ -5832,23 +5884,26 @@ pub(crate) fn dispatch_assign_async<P: ProcessManager>(
             super::state::TaskSlotGuard::new(std::sync::Arc::clone(&forked_state.live_tasks));
         *worker_child.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
         let _out_keepalive = out_keepalive;
-        let mut child_state = forked_state;
-        let mut child_process = forked_process;
+        let child_state = forked_state;
+        let child_process = forked_process;
         let entry = entry_rx
             .recv()
             .map_err(|_| diag::eval_async_entry_unavailable())?;
-        let flow = super::steps::execute_steps(super::steps::ExecuteSteps {
-            state: &mut child_state,
-            process: &mut child_process,
-            steps: &body,
-            stdin,
-            expose_stdin,
-            out,
-            err,
-            out_pipe,
-            stdin_pipe,
-            wait_at_end: true,
-        })?;
+        // Loan the pinned raw body to the runner: the pins above rode
+        // this same allocation, so keeper discharge matches.
+        let flow = run_body(
+            AsyncWorker {
+                state: child_state,
+                process: child_process,
+                stdin,
+                expose_stdin,
+                out,
+                err,
+                out_pipe,
+                stdin_pipe,
+            },
+            &raw_body,
+        )?;
         match flow {
             Flow::Done => Ok(()),
             Flow::Break { idx } => Err(diag::eval_async_flow_crosses_async(idx + 1, KEYWORD_BREAK)),
@@ -5902,6 +5957,132 @@ pub(crate) fn dispatch_assign_async<P: ProcessManager>(
     cx.state
         .declare_binding(clean_var, tag, Value::handle(task_id), is_const)?;
     Ok(())
+}
+
+pub(crate) fn dispatch_assign_async<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: AssignAsync<'_>,
+) -> oxdock_diagnostics::DiagnosticResult<()> {
+    let AssignAsync {
+        var,
+        decl_type,
+        body,
+        is_const,
+        site,
+    } = args;
+    assign_async_with(
+        cx,
+        AsyncHeader {
+            var,
+            decl_type,
+            is_const,
+            site,
+        },
+        body.to_vec(),
+        move |worker, raw| {
+            let AsyncWorker {
+                mut state,
+                mut process,
+                stdin,
+                expose_stdin,
+                out,
+                err,
+                out_pipe,
+                stdin_pipe,
+            } = worker;
+            super::steps::execute_steps(super::steps::ExecuteSteps {
+                state: &mut state,
+                process: &mut process,
+                steps: raw,
+                stdin,
+                expose_stdin,
+                out,
+                err,
+                out_pipe,
+                stdin_pipe,
+                wait_at_end: true,
+            })
+        },
+    )
+}
+
+/// Bound async-bind inputs bundled: the bound declaration header plus
+/// the bound task body alongside its 1:1 raw mirror (keeper expiry,
+/// the returns-value walk, spans, and needle bookkeeping ride raw,
+/// byte-identical) for the worker thread. One struct parameter, never
+/// positional soup.
+pub(crate) struct AssignAsyncBound<'a> {
+    pub(crate) var: &'a str,
+    pub(crate) decl_type: &'a str,
+    pub(crate) body: &'a [BoundStep],
+    pub(crate) raw_body: &'a [Step],
+    pub(crate) is_const: bool,
+    pub(crate) site: DefSite,
+}
+
+/// Bound mirror of [`dispatch_assign_async`]: the same spawn
+/// lifecycle over the bound body, so the worker thread dispatches
+/// bound leaves (an unmigrated inner rides its `Legacy` raw
+/// re-dispatch through the carried raw body). Keeper expiry plus the
+/// returns-value walk read the raw mirror exactly like raw; the
+/// `RETURN`-publishes-value plus stray-flow mapping stays in the
+/// shared owner.
+pub(crate) fn assign_async_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: AssignAsyncBound<'_>,
+) -> oxdock_diagnostics::DiagnosticResult<()> {
+    let AssignAsyncBound {
+        var,
+        decl_type,
+        body,
+        raw_body,
+        is_const,
+        site,
+    } = args;
+    // Fail closed synchronously before any spawn side effect (task-id
+    // allocation, keeper pinning, state fork, thread creation): a
+    // length-diverged mirror is a binder bug, and deferring it into
+    // the worker thread would lose it if the handle is cancelled or
+    // never awaited. Same 1:1 contract as the branch carriers.
+    if body.len() != raw_body.len() {
+        return Err(diag::eval_closure_missing_scope_diverged());
+    }
+    let bound_owned = body.to_vec();
+    assign_async_with(
+        cx,
+        AsyncHeader {
+            var,
+            decl_type,
+            is_const,
+            site,
+        },
+        raw_body.to_vec(),
+        move |worker, raw| {
+            let AsyncWorker {
+                mut state,
+                mut process,
+                stdin,
+                expose_stdin,
+                out,
+                err,
+                out_pipe,
+                stdin_pipe,
+            } = worker;
+            super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+                state: &mut state,
+                process: &mut process,
+                bound: &bound_owned,
+                steps: raw,
+                stdin,
+                expose_stdin,
+                out,
+                err,
+                out_pipe,
+                stdin_pipe,
+                wait_at_end: true,
+            })
+        },
+    )
 }
 
 /// Dispatch `AWAIT $var` : block until the named task completes, propagate
