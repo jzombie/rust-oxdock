@@ -3533,22 +3533,43 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
 }
 
 /// Evaluate an inline block to a value (`LET $a: STRING = { ... }`): the
-/// zero-arg sibling of [`call_func_value`]. The body runs inline on the
-/// current thread with inherited stdio in a fresh variable scope; the
-/// nearest `RETURN` is the block's value and fallthrough yields `""`
-/// (both type-checked by the caller's `declare_var`/`mutate_var`).
-/// `BREAK`/`CONTINUE` escaping the body are boundary errors, and inner
-/// `CALL`s keep their own function boundary, so a `RETURN` inside one
-/// never leaks into the block.
+/// zero-arg sibling of [`call_func_value`]. The bound body runs inline
+/// on the current thread with inherited stdio in a fresh variable
+/// scope; the nearest `RETURN` is the block's value and fallthrough
+/// yields `""` (both type-checked by the caller's
+/// `declare_var`/`mutate_var`). `BREAK`/`CONTINUE` escaping the body
+/// are boundary errors, and inner `CALL`s keep their own function
+/// boundary, so a `RETURN` inside one never leaks into the block.
+/// Empty bodies yield `""` without retention; non-empty bodies resolve
+/// the pre-lowered body through the retained block table (first-step
+/// site under the active unit) and fail closed on miss or length
+/// divergence, never raw.
 pub(crate) fn block_value<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     body: &[Step],
 ) -> oxdock_diagnostics::DiagnosticResult<Value> {
+    if body.is_empty() {
+        cx.state.push_scope();
+        let pop_res = cx.state.pop_scope();
+        return match pop_res {
+            Ok(()) => Ok(Value::string(String::new())),
+            Err(e) => Err(e),
+        };
+    }
+    let unit = super::import::active_unit_key(cx.state);
+    let site = super::type_binder::DefSite::from_step(&body[0]);
+    let Some(bound) = cx.state.closure.bound_block(&unit, site) else {
+        return Err(super::diagnostics::eval_closure_missing_block(&unit, &site));
+    };
+    if bound.len() != body.len() {
+        return Err(super::diagnostics::eval_closure_missing_scope_diverged());
+    }
     cx.state.push_scope();
     let outcome: oxdock_diagnostics::DiagnosticResult<Value> = (|| {
-        let flow = super::steps::execute_steps(super::steps::ExecuteSteps {
+        let flow = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
             state: cx.state,
             process: cx.process,
+            bound: &bound,
             steps: body,
             stdin: cx.stdin.clone(),
             expose_stdin: false,
@@ -4015,8 +4036,7 @@ pub(crate) struct AssignCaptureBound<'a> {
 /// otherwise the same stdout-sink path through the bound single-kind
 /// dispatcher. Bindings resolve against live state exactly like raw
 /// (pipe endpoints are runtime lookups, never lowered); the inner
-/// dispatches bound with the carried raw mirror (an unmigrated inner
-/// rides its `Legacy` raw re-dispatch). Assertion generation plus
+/// dispatches bound with the carried raw mirror. Assertion generation plus
 /// index ride the parent's, so wrapped asserts key the same windows
 /// as raw; `Flow` maps exactly like raw.
 pub(crate) fn assign_capture_bound<P: ProcessManager>(

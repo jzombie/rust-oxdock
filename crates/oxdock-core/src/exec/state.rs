@@ -357,6 +357,13 @@ pub(super) struct RetainedClosure {
     /// payloads without re-lowering. One entry per raw top-level
     /// step in order (see [`super::type_binder::BoundStep`]).
     pub(super) steps: HashMap<String, Vec<super::type_binder::BoundStep>>,
+    /// Retained bound expression-inline block bodies per unit key,
+    /// cloned from the bound program so value-blocks dispatch
+    /// pre-lowered bodies without re-lowering at runtime.
+    /// Site-addressed by the block's first inner step (see
+    /// [`super::type_binder::SitedBoundBlock`]); the reader matches
+    /// the executing block body's first-step site.
+    pub(super) bound_blocks: HashMap<String, Vec<super::type_binder::SitedBoundBlock>>,
     /// Retained bare type-harvest edges per importer unit in source
     /// site order. Runtime filters by executed sites, mirroring
     /// `func_harvests`, so skipped guards never resolve.
@@ -486,6 +493,28 @@ impl RetainedClosure {
             }
         }
         None
+    }
+
+    /// Retained bound body for one expression-inline block by exact
+    /// first-step site: the single owner for the raw-to-bound block
+    /// projection, so every `block_value` call shares one lookup and
+    /// can never disagree. Shares the bind-time `Arc` by clone
+    /// (O(1), zero AST cloning per evaluation, mirroring
+    /// `bound_func_body`) so the bound slice borrows from the
+    /// caller's local, never from retention while the executor
+    /// mutably borrows state. Misses (never-bound paths,
+    /// synthetic steps without retention) return `None` and the
+    /// caller fails closed, never raw.
+    pub(super) fn bound_block(
+        &self,
+        unit: &str,
+        site: super::type_binder::DefSite,
+    ) -> Option<std::sync::Arc<[super::type_binder::BoundStep]>> {
+        self.bound_blocks
+            .get(unit)?
+            .iter()
+            .find(|entry| entry.site == site)
+            .map(|entry| std::sync::Arc::clone(&entry.body))
     }
 
     /// Retained defining file key for one bare-harvested func

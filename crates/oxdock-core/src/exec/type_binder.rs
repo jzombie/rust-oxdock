@@ -240,6 +240,21 @@ pub struct SitedTemplate {
     pub template: BoundTemplate,
 }
 
+/// One pre-lowered expression-inline block body: the bound mirror of
+/// an `Expr::Block(Vec<Step>)` payload. Site-addressed by the
+/// block's first inner step (positions are unique per unit, so two
+/// distinct blocks never share a key); empty blocks never retain
+/// (the runtime short-circuits them without executing anything).
+/// The body shares by `Arc`: built once at bind time, cloned per
+/// evaluation, so block reads never re-lower or deep-clone. The
+/// reader matches the executing block body's first-step site, so
+/// inline value-blocks dispatch bound without re-lowering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SitedBoundBlock {
+    pub site: DefSite,
+    pub body: std::sync::Arc<[BoundStep]>,
+}
+
 /// One pre-lowered command argument: mirrors `oxdock_parser::Arg`
 /// with zero speculative fields, so the next `Arg`-bearing leaf
 /// (`Env`, `Set`, `Run`, ...) reuses this carrier without churning
@@ -2440,8 +2455,9 @@ pub struct BoundVarRef {
 /// entries the bind walk skips. Both passes share the parser-owned
 /// enumeration, so coverage agrees by construction.
 /// Bound program for one unit: lexical binds and refs plus the
-/// syntactic template precompute plus the bound top-level steps.
-/// `steps` stays 1:1 with the raw top-level slice by construction
+/// syntactic template precompute plus the bound top-level steps plus
+/// the bound expression-inline block bodies. `steps` stays 1:1 with
+/// the raw top-level slice by construction
 /// (`lower_bound_steps` maps one to one in order), so bound dispatch
 /// and raw error positions agree without a second walk.
 #[derive(Debug, Default)]
@@ -2450,6 +2466,7 @@ pub struct BoundProgramData {
     pub refs: Vec<BoundVarRef>,
     pub templates: Vec<SitedTemplate>,
     pub steps: Vec<BoundStep>,
+    pub blocks: Vec<SitedBoundBlock>,
 }
 
 struct BindState<'a> {
@@ -2829,11 +2846,16 @@ pub fn bind_program(input: BindProgramInput<'_>) -> DiagnosticResult<BoundProgra
     // tree stays the scope walk's input alone; step lowering never
     // re-derives scope counts from block depth.
     let steps = lower_bound_steps(top_steps);
+    // Expression-inline block bodies lower from the same raw slice
+    // through the shared block collector, so value-blocks dispatch
+    // bound without re-lowering at runtime.
+    let blocks = collect_bound_blocks(top_steps);
     Ok(BoundProgramData {
         binds: state.binds,
         refs: state.refs,
         templates,
         steps,
+        blocks,
     })
 }
 
@@ -2947,6 +2969,59 @@ fn collect_unit_templates(lowered: &[LoweredStep], out: &mut Vec<SitedTemplate>)
 /// nesting shape lands in exactly one place.
 fn collect_step_templates(step: &oxdock_parser::Step, out: &mut Vec<SitedTemplate>) {
     collect_kind_templates(&step.kind, DefSite::from_step(step), out);
+}
+
+/// Collect every expression-inline block body in one unit plus its
+/// bound lowering: boxed payloads through `walk_boxed_kinds`, child
+/// steps through `walk_child_steps`, inline blocks through
+/// `walk_step_exprs`, then recursion into each found block body so
+/// nested blocks retain too. Same parser-owned enumeration the
+/// template collector uses, so block coverage agrees with template
+/// coverage by construction. Empty bodies never retain: the runtime
+/// short-circuits them before lookup. Entries dedupe by first-step
+/// site (positions are unique per unit), so repeats within one step
+/// keep a single entry.
+pub(crate) fn collect_bound_blocks(steps: &[oxdock_parser::Step]) -> Vec<SitedBoundBlock> {
+    let mut out = Vec::new();
+    collect_steps_bound_blocks(steps, &mut out);
+    out
+}
+
+fn collect_steps_bound_blocks(steps: &[oxdock_parser::Step], out: &mut Vec<SitedBoundBlock>) {
+    for step in steps {
+        collect_step_bound_blocks(step, out);
+    }
+}
+
+fn collect_step_bound_blocks(step: &oxdock_parser::Step, out: &mut Vec<SitedBoundBlock>) {
+    collect_kind_bound_blocks(&step.kind, out);
+}
+
+fn collect_kind_bound_blocks(kind: &StepKind, out: &mut Vec<SitedBoundBlock>) {
+    kind.walk_boxed_kinds(&mut |boxed| {
+        collect_kind_bound_blocks(boxed, out);
+    });
+    kind.walk_child_steps(&mut |child| {
+        collect_step_bound_blocks(child, out);
+    });
+    kind.walk_step_exprs(&mut |expr| {
+        let oxdock_parser::Expr::Block(body) = expr else {
+            return;
+        };
+        if let Some(first) = body.first() {
+            let site = DefSite::from_step(first);
+            if !out.iter().any(|entry| entry.site == site) {
+                out.push(SitedBoundBlock {
+                    site,
+                    body: std::sync::Arc::from(lower_bound_steps(body)),
+                });
+            }
+        }
+        // No explicit recursion into nested blocks: the parser-owned
+        // `Expr::walk` already descends into `Block` interiors, so
+        // every nested block reaches this arm through the walker;
+        // entries dedupe by first-step site.
+    });
 }
 
 /// Collect one kind's templates: immediates through the shared

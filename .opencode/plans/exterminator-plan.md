@@ -3340,6 +3340,73 @@ environmental (parallel-load flake in an integration suite), not
 the cut; its name was not captured from the failing runs'
 totals-only logs.
 
+Raw-retirement slice R2-first (uncommitted, `block_value` dispatches
+retained bound blocks): the first of the three live raw entry
+points migrates (`ensure_module_init`, `mcp` follow; the four
+raw-only mirrors delete outright once no live caller remains).
+`type_binder.rs` gains `SitedBoundBlock { site, body }`
+(site-addressed by the block's first inner step; empty blocks never
+retain; `body` is `Arc<[BoundStep]>` built once at bind time) plus
+the `collect_bound_blocks` single owner (same parser-owned
+enumeration as the template collector: boxed kinds, child steps,
+step exprs; nested blocks need no explicit recursion because
+`Expr::walk` already descends into `Block` interiors, verified by a
+no-recurse neuter that changed nothing) and `BoundProgramData.blocks`,
+computed in `bind_program` from the raw top slice beside `steps`.
+`closure.rs` carries a per-unit map and publishes it to retention
+(`Arc` clone per entry, no deep copy).
+`state.rs` gains `bound_blocks` plus the `bound_block` single-owner
+reader (exact first-step-site match under the active unit; O(1)
+`Arc::clone`, zero AST cloning per evaluation; misses return
+`None`). `diagnostics.rs` gains `eval_closure_missing_block`
+on the shared closure-missing key (no new key: same family as the
+scope-truncated/diverged constructors). `handlers::block_value`
+resolves the bound body before scope push (empty bodies short-circuit
+to `""` with the scope push/pop preserved, byte-identical to
+raw-over-empty), fails closed on miss or length divergence, then
+dispatches `execute_bound_program` over the raw body mirror with
+the identical `Flow` mapping and `wait_at_end: false`. No raw
+fallback anywhere on this path. The `AssignCaptureBound` stale-doc
+line from the R1 review folds into this slice. Pins:
+`bound_block_value_serves_retained_body` (tamper the retained bound
+`RETURN` embed, assert `"tampered\n"`);
+`bound_block_value_missing_fails_closed` (cleared table asserts the
+closure-missing key);
+`bound_block_value_diverged_mirror_fails_closed` (truncated body
+asserts the divergence key plus marker absence);
+`bound_block_value_serves_nested_lib_body` (doubly nested block in
+an imported `FUNC`, tamper the inner `RETURN`, assert `"tampered\n"`,
+proving nested collection plus callee-module-unit lookup).
+Neuters: a raw re-dispatch on miss fails the miss pin (proving no
+silent raw fallback); disabling the entry length gate still fails
+closed via the shared inner 1:1 check (same key), so the entry
+gate stays as pre-scope-push defense-in-depth parity with
+`execute_call_entry` / `func_def_bound` / `remote_bound`; a
+no-recurse neuter (deleting the collector's self-recursion) changes
+nothing, proving nested coverage rides the parser-owned
+`Expr::walk` descent; a unit-mismatch neuter (entry-unit lookup)
+fails exactly the nested pin while the entry serve pin passes,
+proving cross-unit alignment is load-bearing. Pin tamper sites
+mutate through `Arc::get_mut`, proving unique ownership of the
+retained body. Byte-clean restores verified (`cp` from backup plus
+`md5`, never `git checkout`). `validate` and scope-probe paths need
+no migration: `validate_closure_for_run` funnels through
+`compile_closure`, so retention is populated and
+`active_scopes_leave_dark_subtree_unmarked` passes unchanged,
+proving marking parity through bound dispatch. Amend (review-driven,
+same uncommitted slice): `SitedBoundBlock::body` moved from
+`Vec<BoundStep>` plus per-call `Arc::from` deep clone to
+bind-time `Arc<[BoundStep]>` with O(1) clone per read; the
+redundant self-recursion deleted after the no-recurse neuter;
+nested lib pin plus unit-mismatch neuter added. Net slice diff
++372/−12 across 6 files plus this entry. Gates re-run after the
+amend: `cargo test --workspace --tests --no-fail-fast` 3099/0
+across 69 suites (lib 804/0 = 800 + 4 block pins), `cargo clippy
+--workspace --all-targets --all-features -- -D warnings` clean (0),
+`cargo fmt --check` clean, `cargo deny check` green (advisories ok,
+bans ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
+--document-private-items` clean (0).
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

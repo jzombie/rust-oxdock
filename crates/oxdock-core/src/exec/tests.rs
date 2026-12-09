@@ -10820,6 +10820,271 @@ fn bound_imported_func_serves_retained_bound_body() {
     );
 }
 
+#[test]
+fn bound_block_value_serves_retained_body() {
+    // `block_value` pin: inline value-blocks dispatch the retained
+    // bound body, so tampering the retained bound `RETURN` embed
+    // (raw still renders "original") and evaluating through the
+    // block asserts the tampered value. A retention-miss neuter
+    // fails closed on the closure-missing key instead of running
+    // raw; a skip neuter (empty output) fails the assert below.
+    let fs = MockFs::new();
+    let steps = crate::parse_script(indoc! {r#"
+        LET $v: STRING = {
+            RETURN "original"
+        }
+        ECHO "{{ $v }}"
+    "#})
+    .expect("parse ok");
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let blocks = retained
+        .bound_blocks
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry blocks retained");
+    assert_eq!(blocks.len(), 1, "one inline block retained");
+    let body = Arc::get_mut(&mut blocks[0].body).expect("retained body uniquely owned");
+    assert_eq!(body.len(), 1, "block body keeps its length");
+    let super::type_binder::BoundStepKind::Return { expr } = &mut body[0].kind else {
+        panic!("block body lowers its return, got {:?}", body[0].kind);
+    };
+    *expr = oxdock_parser::Expr::Literal(oxdock_parser::Value::string("tampered".to_string()));
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "tampered\n",
+        "bound dispatch serves the retained bound block body"
+    );
+}
+
+#[test]
+fn bound_block_value_missing_fails_closed() {
+    // `bound_block` miss pin: retention without the block entry
+    // (simulating a run that bypassed closure compilation) fails
+    // closed on the closure-missing key instead of silently running
+    // raw. Clearing the table is the neuter: the serve pin above
+    // passes only because the entry is present.
+    let fs = MockFs::new();
+    let steps = crate::parse_script(indoc! {r#"
+        LET $v: STRING = {
+            RETURN "original"
+        }
+        ECHO "{{ $v }}"
+    "#})
+    .expect("parse ok");
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    retained.bound_blocks.remove(super::import::ENTRY_UNIT);
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("missing bound block must fail closed");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
+        "unretained block never silently runs raw: {err:?}"
+    );
+}
+
+#[test]
+fn bound_block_value_diverged_mirror_fails_closed() {
+    // Length-gate pin: truncating the retained bound block body
+    // fails closed on the scope-divergence key before any block step
+    // runs (no marker side effect). Without the gate the truncated
+    // bound body would silently drop the trailing `RETURN`.
+    let fs = MockFs::new();
+    let steps = crate::parse_script(indoc! {r#"
+        LET $v: STRING = {
+            WRITE "marker.txt" "x"
+            RETURN "y"
+        }
+        ECHO "{{ $v }}"
+    "#})
+    .expect("parse ok");
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let blocks = retained
+        .bound_blocks
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry blocks retained");
+    assert_eq!(blocks.len(), 1, "one inline block retained");
+    assert_eq!(blocks[0].body.len(), 2, "block body keeps both steps");
+    let head = blocks[0].body[..1].to_vec();
+    blocks[0].body = Arc::from(head);
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("diverged block mirror must fail closed");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
+        "diverged mirror fails on the scope-divergence key: {err:?}"
+    );
+    assert!(
+        !fs.snapshot().contains_key("marker.txt"),
+        "diverged mirror fails before later steps run: no block side effect"
+    );
+}
+
+#[test]
+fn bound_block_value_serves_nested_lib_body() {
+    // Nested plus cross-unit pin: the collector sees `FUNC` bodies
+    // (via `walk_child_steps`) and nested blocks (via the
+    // parser-owned `Expr::walk` descent into `Block` interiors), so a
+    // doubly nested inline block inside an imported library `FUNC`
+    // retains under the *library* unit.
+    // Tampering the inner bound `RETURN` embed (raw still renders
+    // "original") and calling through the alias asserts the tampered
+    // value, proving the runtime looked the block up under the
+    // callee's module unit (`active_unit_key`), not the entry unit.
+    // A collection neuter that skips `Block` exprs fails this pin
+    // with the closure-missing key; a unit-mismatch neuter (entry-unit
+    // lookup) misses the same way, proving the runtime looked the
+    // block up under the callee's module key.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            FUNC GREET(): STRING {
+                LET $v: STRING = {
+                    LET $w: STRING = {
+                        RETURN "original"
+                    }
+                    RETURN $w
+                }
+                RETURN $v
+            }
+            EXPORT [FUNC GREET]
+        "#},
+    );
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT ["lib.oxfile" AS L]
+        LET $got: STRING = L::GREET()
+        ECHO "{{ $got }}"
+    "#})
+    .expect("parse ok");
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let lib_key = state
+        .modules
+        .keys()
+        .find(|k| k.as_str() != super::import::ENTRY_UNIT)
+        .cloned()
+        .expect("lib module recorded");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let blocks = retained
+        .bound_blocks
+        .get_mut(lib_key.as_str())
+        .expect("lib blocks retained under the module key");
+    assert_eq!(blocks.len(), 2, "outer plus inner blocks retained");
+    let inner = blocks
+        .iter_mut()
+        .find(|entry| {
+            matches!(
+                entry.body.first(),
+                Some(step)
+                    if matches!(
+                        &step.kind,
+                        super::type_binder::BoundStepKind::Return { .. }
+                    )
+            )
+        })
+        .expect("inner block retained with its return");
+    let body = Arc::get_mut(&mut inner.body).expect("retained body uniquely owned");
+    let super::type_binder::BoundStepKind::Return { expr } = &mut body[0].kind else {
+        panic!("inner block lowers its return, got {:?}", body[0].kind);
+    };
+    *expr = oxdock_parser::Expr::Literal(oxdock_parser::Value::string("tampered".to_string()));
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "tampered\n",
+        "bound dispatch serves the nested lib-unit block under the callee module key"
+    );
+}
+
 /// Execute hand-built migrated bound steps over a same-length `ECHO`
 /// placeholder: stray flow signals never compile at top level (the
 /// static walk rejects them where execution would), so these pins

@@ -1421,6 +1421,26 @@ pub fn eval_closure_missing(unit: &str) -> Diagnostic {
     )
 }
 
+/// Expression-inline block reached execution with no retained bound
+/// body: the binder never saw this block, so the run bypassed
+/// closure compilation (or the steps are synthetic). Takes the unit
+/// plus the block's first-step site for coordinates.
+pub fn eval_closure_missing_block(unit: &str, site: &super::type_binder::DefSite) -> Diagnostic {
+    let message = format!(
+        "expression block at {}:{} in unit `{unit}` has no bound body; the run bypassed closure compilation",
+        site.line, site.col
+    );
+    Diagnostic::new(
+        KEY_EVAL_CLOSURE_MISSING,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_UNIT, unit),
+            (FIELD_LINE, &site.line.to_string()),
+            (FIELD_COL, &site.col.to_string()),
+        ]),
+    )
+}
+
 /// Scope table truncated during binding.
 pub fn eval_closure_missing_scope_truncated() -> Diagnostic {
     Diagnostic::new(
