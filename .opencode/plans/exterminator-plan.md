@@ -1456,7 +1456,7 @@ suites, `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
 green (advisories ok, bans ok, licenses ok, sources ok).
 
-Slice B2 landed (uncommitted, Env bound end to end): new
+Slice B2 landed (committed as 7686fffb, Env bound end to end): new
 `type_binder::BoundEnv{ site, guard, scope_enter, scope_exit, key,
 value: BoundArg }` reusing the `BoundArg` carrier with zero new
 speculative fields, plus `BoundStep::Env(BoundEnv)` beside `Echo`.
@@ -1487,8 +1487,7 @@ struct and `BoundStep::Env(BoundEnv)` type above are deleted
 in-tree by the B3 header lift (`BoundStepKind::Env { key, value }`
 payload under the lifted header). The behavior, pins, and neuters
 above survive verbatim under the new shape; B3 below documents
-the final tree. B2 and B3 share one uncommitted tree (B2 was never
-stamped because no commit was requested).
+the final tree. B2 and B3 share one commit (7686fffb), stamped here on closeout.
 
 Legacy burn-down (locked direction): `BoundStepKind::Legacy` is
 temporary migration scaffolding, not a permanent kind. It exists so
@@ -1505,7 +1504,7 @@ leaf families migrate in small grouped slices (most are 5-15 lines
 each under the header-lifted shape); compound bodies (`IF`/`FOR`/
 `Block`/`FUNC`/imports) migrate last.
 
-Slice B3 landed (uncommitted, header lift plus Run bound end to
+Slice B3 landed (committed as 7686fffb, header lift plus Run bound end to
 end): `BoundStep` is now the lifted-header struct
 (`site`/`guard`/`scope_enter`/`scope_exit` plain fields, populated
 once in `lower_bound_steps`) plus the `BoundStepKind` payload enum
@@ -1547,7 +1546,7 @@ suites, `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
 green (advisories ok, bans ok, licenses ok, sources ok).
 
-Slice B4 landed (uncommitted, Workdir plus Mkdir bound end to end):
+Slice B4 landed (committed as 360ad9c2, Workdir plus Mkdir bound end to end):
 first grouped-leaf slice under the header-lifted shape, two
 single-`Arg` path leaves needing only the existing `resolve_bound_arg`
 (no new arg resolvers). `BoundStepKind` gains `Workdir(BoundArg)` and
@@ -1593,10 +1592,9 @@ exhaustive without wildcards); the workdir pin tampers
 path math; load-bearingness rides the `state.cwd` post-assert, literal
 `MKDIR` kept for real-filesystem parity); the `BoundStepKind` doc
 comment speaks generically about migrated shapes. Workdir neuter
-re-verified fail-then-byte-clean-restore after the rewrite. B2/B3/B4
-SHAs stamp on explicit user commit request.
+re-verified fail-then-byte-clean-restore after the rewrite.
 
-Slice B5 landed (uncommitted, Exit plus Sleep bound end to end):
+Slice B5 landed (committed as 360ad9c2, Exit plus Sleep bound end to end):
 scalar-converting leaf pair sharing one theme (new bound resolvers
 instead of restated sequences at dispatch). `args.rs` gains
 `resolve_bound_arg_as_int` (same `eval_int_arg_resolve` /
@@ -1631,7 +1629,7 @@ suites, `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
 green (advisories ok, bans ok, licenses ok, sources ok).
 
-Slice B6 landed (uncommitted, Write plus Append bound end to end):
+Slice B6 landed (committed as b95681e1, Write plus Append bound end to end):
 optional-contents file-write pair sharing one new opt resolver.
 `args.rs` gains `resolve_bound_arg_opt` (bound twin of
 `resolve_arg_opt`, same `None`-passthrough, byte-identical
@@ -1665,7 +1663,7 @@ suites, `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
 green (advisories ok, bans ok, licenses ok, sources ok).
 
-Slice B7 landed (uncommitted, SetExecutable plus AppendLine plus
+Slice B7 landed (committed as 01ae7c78, SetExecutable plus AppendLine plus
 Remove bound end to end): filesystem-mutation leaf trio with no new
 resolver. `BoundStepKind` gains `SetExecutable(BoundArg)`,
 `AppendLine { path: BoundArg, contents: BoundArg }` (both required,
@@ -1707,7 +1705,7 @@ suites, `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
 green (advisories ok, bans ok, licenses ok, sources ok).
 
-Slice B8 landed (uncommitted, Install plus Symlink bound end to end):
+Slice B8 landed (committed as 744d22e8, Install plus Symlink bound end to end):
 from/to pair leaves with static passthroughs and no new resolver.
 `BoundStepKind` gains `Install { from: BoundArg, to: BoundArg }` and
 `Symlink { from_workspace: Option<WorkspaceTarget>, from: BoundArg,
@@ -1743,10 +1741,9 @@ never `git checkout`). Twenty-eight bound pins green. Gates:
 `cargo test --workspace --tests --no-fail-fast` 3032/0 across 69
 suites, `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
-green (advisories ok, bans ok, licenses ok, sources ok). B2-B8 SHAs
-stamp on explicit user commit request.
+green (advisories ok, bans ok, licenses ok, sources ok).
 
-Slice B9 landed (uncommitted, Ls plus Read plus Archive plus
+Slice B9 landed (committed as f24aeb34, Ls plus Read plus Archive plus
 Unarchive bound end to end): read/list and archive-transfer leaves
 with static passthroughs and no new resolver. `BoundStepKind` gains
 `Ls(Option<BoundArg>)`, `Read(Option<BoundArg>)`, `Archive { src:
@@ -1790,10 +1787,9 @@ checkout`). Thirty-six bound pins green. Gates:
 `cargo test --workspace --tests --no-fail-fast` 3040/0 across 69
 suites, `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
-green (advisories ok, bans ok, licenses ok, sources ok). B2-B9 SHAs
-stamp on explicit user commit request.
+green (advisories ok, bans ok, licenses ok, sources ok).
 
-Slice B10 landed (uncommitted, CopyGit bound end to end plus
+Slice B10 landed (committed as f24aeb34, CopyGit bound end to end plus
 test-hygiene fold-in): rev/from/to triple leaf with a static
 passthrough and no new resolver. `BoundStepKind` gains `CopyGit {
 rev: BoundArg, from: BoundArg, to: BoundArg, include_dirty: bool }`
@@ -1826,10 +1822,8 @@ falsely); byte-clean restores verified (md5, `cp` restore, never
 `cargo test --workspace --tests --no-fail-fast` 3042/0 across 69
 suites, `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
-green (advisories ok, bans ok, licenses ok, sources ok). B2-B10
-SHAs stamp on explicit user commit request.
-
-Slice B11 landed (uncommitted, Workspace plus InheritEnv plus
+green (advisories ok, bans ok, licenses ok, sources ok).
+Slice B11 landed (committed as 8c89a674, Workspace plus InheritEnv plus
 IsolatedInheritEnv bound end to end): static-payload env group with
 no new resolver. `BoundStepKind` gains `Workspace(WorkspaceTarget)`
 plus `InheritEnv { keys: Vec<String> }` plus `IsolatedInheritEnv {
@@ -1878,10 +1872,8 @@ byte-clean restores verified (md5, `cp` restore, never
 `cargo test --workspace --tests --no-fail-fast` 3048/0 across 69
 suites, `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
-green (advisories ok, bans ok, licenses ok, sources ok). B2-B11
-SHAs stamp on explicit user commit request.
-
-Slice B12 landed (uncommitted, ReadLine plus Prompt bound end to
+green (advisories ok, bans ok, licenses ok, sources ok).
+Slice B12 landed (committed as 86b62088, ReadLine plus Prompt bound end to
 end): interactive-input leaf pair with no new resolver. `BoundStepKind`
 gains `ReadLine { var: String }` plus `Prompt { var: String, message:
 BoundArg, default: Option<BoundArg> }` (var and keys clone verbatim,
@@ -1919,10 +1911,9 @@ Forty-nine bound pins green. Gates:
 suites, `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
 green (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
---workspace --no-deps --document-private-items` clean. B2-B12 SHAs
-stamp on explicit user commit request.
+--workspace --no-deps --document-private-items` clean.
 
-Slice B13 landed (uncommitted, Set plus Await plus Cancel plus
+Slice B13 landed (committed as cd20bb2f, Set plus Await plus Cancel plus
 TypeAlias bound end to end): var-passthrough leaf quartet with no
 new resolver. `BoundStepKind` gains `Set { var: String, expr: Expr }`
 (var clones verbatim, `Expr` rides through unlowered like
@@ -1965,10 +1956,9 @@ Gates: `cargo test --workspace --tests --no-fail-fast` 3061/0 across
 69 suites, `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
 green (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
---workspace --no-deps --document-private-items` clean. B2-B13 SHAs
-stamp on explicit user commit request.
+--workspace --no-deps --document-private-items` clean.
 
-Slice B14 landed (uncommitted, Copy bound end to end): from/to pair
+Slice B14 landed (committed as d7e4c01b, Copy bound end to end): from/to pair
 leaf with transfer branch, no new resolver. `BoundStepKind` gains
 `Copy { from_workspace: Option<WorkspaceTarget>, from_host: bool,
 to_host: bool, from: BoundArg, to: BoundArg }` (workspace target
@@ -2012,10 +2002,9 @@ never `git checkout`). Sixty bound pins green. Gates: `cargo test
 clippy --workspace --all-targets --all-features -- -D warnings` clean,
 `cargo fmt --check` clean, `cargo deny check` green (advisories ok,
 bans ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
---document-private-items` clean. B2-B14 SHAs stamp on explicit user
-commit request.
+--document-private-items` clean.
 
-Slice B15 landed (uncommitted, RunExec bound end to end): vector
+Slice B15 landed (committed as 5d8b7252, RunExec bound end to end): vector
 argv leaf with bound twin resolver, no new flatten owner.
 `BoundStepKind` gains `RunExec { argv: Vec<BoundArg> }` (one bound arg
 per element via the existing `lower_bound_arg`; the parser emits every
@@ -2048,10 +2037,9 @@ green. Gates: `cargo test --workspace --tests --no-fail-fast` 3066/0
 across 69 suites, `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
 green (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
---workspace --no-deps --document-private-items` clean. B2-B15 SHAs
-stamp on explicit user commit request.
+--workspace --no-deps --document-private-items` clean.
 
-Slice B16 landed (uncommitted, ListAppend bound end to end plus B15
+Slice B16 landed (committed as 5d8b7252, ListAppend bound end to end plus B15
 review hygiene): operand leaf with first bound assert-operand
 evaluator, no new flatten owner. `BoundStepKind` gains `ListAppend {
 list: String, item: BoundArg }` (list name clones verbatim, item rides
@@ -2091,10 +2079,9 @@ Sixty-four bound pins green. Gates: `cargo test --workspace --tests
 --all-targets --all-features -- -D warnings` clean, `cargo fmt --check`
 clean, `cargo deny check` green (advisories ok, bans ok, licenses ok,
 sources ok), `cargo doc --workspace --no-deps
---document-private-items` clean. B2-B16 SHAs stamp on explicit user
-commit request.
+--document-private-items` clean.
 
-Slice B17 landed (uncommitted, AssertEq/AssertNe/AssertContains bound
+Slice B17 landed (committed as d75a3536, AssertEq/AssertNe/AssertContains bound
 end to end): strict-assert trio with bound target resolver, no new
 handler body. `BoundStepKind` gains `AssertEq`/`AssertNe` (`hash:
 Option<String>` clones verbatim, `actual: BoundAssertTarget`,
@@ -2161,10 +2148,9 @@ checkout`). Seventy bound pins green. Gates: `cargo test --workspace
 --workspace --all-targets --all-features -- -D warnings` clean,
 `cargo fmt --check` clean, `cargo deny check` green (advisories ok,
 bans ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
---document-private-items` clean. B2-B17 SHAs stamp on explicit user
-commit request.
+--document-private-items` clean.
 
-Slice B18 landed (uncommitted, Expand bound end to end): template-file
+Slice B18 landed (committed as dc5b4ff0, Expand bound end to end): template-file
 leaf with bound overrides resolver, no new handler body.
 `BoundStepKind` gains `Expand { path: Option<BoundArg>, overrides:
 Vec<(String, BoundArg)> }` (path rides the existing
@@ -2197,10 +2183,9 @@ green. Gates: `cargo test --workspace --tests --no-fail-fast`
 --all-features -- -D warnings` clean, `cargo fmt --check` clean,
 `cargo deny check` green (advisories ok, bans ok, licenses ok,
 sources ok), `cargo doc --workspace --no-deps
---document-private-items` clean. B2-B18 SHAs stamp on explicit user
-commit request.
+--document-private-items` clean.
 
-Slice B19 landed (uncommitted, Bind expr plus await-capture bound end
+Slice B19 landed (committed as 9f07a93c, Bind expr plus await-capture bound end
 to end): first `Bind` family slice, zero speculative fields.
 `BoundStepKind` gains `Bind { var, decl_type, is_const, expr }` (var,
 type, and const flag copy verbatim, `Expr` rides through unlowered
@@ -2229,8 +2214,7 @@ checkout`). Seventy-six bound pins green. Gates: `cargo test
 clippy --workspace --all-targets --all-features -- -D warnings`
 clean, `cargo fmt --check` clean, `cargo deny check` green
 (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
---workspace --no-deps --document-private-items` clean. B2-B19 SHAs
-stamp on explicit user commit request.
+--workspace --no-deps --document-private-items` clean.
 
 External review of this delta: PASS, no SEV-1 or SEV-2. Two
 non-blocking items deferred: (a) replace the inner `match rhs`
@@ -2240,7 +2224,7 @@ at compile time instead of silently falling into `Legacy`; (b) stamp
 the pending SHAs when committing. Neither changes the reviewed
 delta, so neither lands in this slice.
 
-Slice B20 landed (uncommitted, flow-signal leaves bound end to end):
+Slice B20 landed (committed as 2c7280d1, flow-signal leaves bound end to end):
 first compound-adjacent family, zero bodies carried.
 `BoundStepKind` gains unit markers `Break` plus `Continue` (zero
 payload, like `TypeAlias`) and `Return { expr: Expr }` (the `Expr`
@@ -2277,10 +2261,9 @@ test --workspace --tests --no-fail-fast` 3086/0 across 69 suites,
 `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
 green (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
---workspace --no-deps --document-private-items` clean. B2-B20 SHAs
-stamp on explicit user commit request.
+--workspace --no-deps --document-private-items` clean.
 
-Slice B21 landed (uncommitted, Isolated bound end to end): the first
+Slice B21 landed (committed as ff82ef09, Isolated bound end to end): the first
 recursive body carrier, zero extra payload beyond the bound body.
 `BoundStepKind` gains `Isolated { body: Vec<BoundStep> }`; lowering
 recurses through the same `lower_bound_steps` owner, so bound and raw
@@ -2334,10 +2317,9 @@ never `git checkout`). Eighty-five bound pins green. Gates: `cargo test
 `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
 green (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
---workspace --no-deps --document-private-items` clean. B2-B21 SHAs
-stamp on explicit user commit request.
+--workspace --no-deps --document-private-items` clean.
 
-Slice B22 landed (uncommitted, While bound end to end): the second
+Slice B22 landed (committed as 87e4e781, While bound end to end): the second
 recursive body carrier and first loop. `BoundStepKind` gains
 `While { cond: Expr, body: Vec<BoundStep> }`; the condition clones
 once (evaluation stays in the shared arg reader, byte-identical to
@@ -2390,10 +2372,9 @@ restore, never `git checkout`). Eighty-nine bound pins green. Gates:
 suites, `cargo clippy --workspace --all-targets --all-features
 -- -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
 green (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
---workspace --no-deps --document-private-items` clean. B2-B22 SHAs
-stamp on explicit user commit request.
+--workspace --no-deps --document-private-items` clean.
 
-Slice B23 landed (uncommitted, If bound end to end): the third
+Slice B23 landed (committed as 9b0308da, If bound end to end): the third
 recursive body carrier and first branch. `BoundStepKind` gains
 `If { cond: Expr, then_body: Vec<BoundStep>, else_ifs:
 Vec<BoundElseIf>, else_body: Option<Vec<BoundStep>> }` with the new
@@ -2448,8 +2429,7 @@ Ninety-three bound pins green. Gates: `cargo test --workspace
 --workspace --all-targets --all-features -- -D warnings` clean,
 `cargo fmt --check` clean, `cargo deny check` green (advisories ok,
 bans ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
---document-private-items` clean. B2-B23 SHAs stamp on explicit user
-commit request.
+--document-private-items` clean.
 
 Post-B23 hygiene (landed with B24, uncommitted): the `ELSE`-shape
 mismatch check moves next to the guard-count check at the top of
@@ -2458,7 +2438,7 @@ guard evaluation (the `None`-arm twin is now an unreachable comment);
 `bound_if_serves_else_fallback` tampers the `ELSE` embed, closing the
 raw-runner copy-paste gap in the `None` arm.
 
-Slice B24 landed (uncommitted, For bound end to end): the fourth
+Slice B24 landed (committed as 9b0308da, For bound end to end): the fourth
 recursive body carrier and second loop, the most complex compound so
 far. `BoundStepKind` gains `For { key_var, key_type, var, var_type,
 in_expr, body }`, cloning the head expression once (evaluation stays
@@ -2520,10 +2500,9 @@ pins green. Gates: `cargo test --workspace --tests --no-fail-fast`
 --all-features -- -D warnings` clean, `cargo fmt --check` clean,
 `cargo deny check` green (advisories ok, bans ok, licenses ok,
 sources ok), `cargo doc --workspace --no-deps
---document-private-items` clean. B2-B24 SHAs stamp on explicit user
-commit request.
+--document-private-items` clean.
 
-Slice B25 landed (uncommitted, Timeout bound end to end): the fifth
+Slice B25 landed (committed as 8235fdad, Timeout bound end to end): the fifth
 recursive body carrier and first deadline guard. `BoundStepKind` gains
 `Timeout { duration: BoundArg, body: Vec<BoundStep> }`, pre-lowering
 the duration once (resolution stays in the shared arg reader via the
@@ -2588,10 +2567,9 @@ One hundred three bound pins green. Gates: `cargo test --workspace --tests --no-
 --all-features -- -D warnings` clean, `cargo fmt --check` clean,
 `cargo deny check` green (advisories ok, bans ok, licenses ok,
 sources ok), `cargo doc --workspace --no-deps
---document-private-items` clean. B2-B25 SHAs stamp on explicit user
-commit request.
+--document-private-items` clean.
 
-Slice B26 landed (uncommitted, Fail bound end to end): the sixth
+Slice B26 landed (committed as 398bec08, Fail bound end to end): the sixth
 recursive body carrier and first post-body arg resolution. `BoundStepKind`
 gains `Fail { code: Option<BoundArg>, message: Option<BoundArg>, body:
 Vec<BoundStep> }`, pre-lowering the optional code plus message once
@@ -2659,10 +2637,9 @@ only). One hundred nine bound pins green. Gates: `cargo test
 clippy --workspace --all-targets --all-features -- -D warnings` clean,
 `cargo fmt --check` clean, `cargo deny check` green (advisories ok,
 bans ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
---document-private-items` clean. B2-B26 SHAs stamp on explicit user
-commit request.
+--document-private-items` clean.
 
-Slice B27 landed (uncommitted, Switch bound end to end): the seventh
+Slice B27 landed (committed as 51e2d6c8, Switch bound end to end): the seventh
 recursive body carrier and second multi-branch selector. `BoundStepKind`
 gains `Switch { discriminant: Option<Expr>, cases:
 Vec<BoundSwitchCase>, default_body: Option<Vec<BoundStep>> }` with the
@@ -2726,10 +2703,9 @@ only). One hundred sixteen bound pins green. Gates: `cargo test
 clippy --workspace --all-targets --all-features -- -D warnings` clean,
 `cargo fmt --check` clean, `cargo deny check` green (advisories ok,
 bans ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
---document-private-items` clean. B2-B27 SHAs stamp on explicit user
-commit request.
+--document-private-items` clean.
 
-Slice B28 landed (uncommitted, WithIo bound end to end): the eighth
+Slice B28 landed (committed as a0aa8806, WithIo bound end to end): the eighth
 single-command wrapper and first non-body compound. `BoundStepKind`
 gains `WithIo { bindings: Vec<IoBinding>, cmd: Box<BoundStepKind> }`:
 bindings clone verbatim (pipe endpoints are runtime `$var` lookups
@@ -2812,10 +2788,9 @@ Gates: `cargo test --workspace --tests --no-fail-fast` 3126/0 across 69
 suites, `cargo clippy --workspace --all-targets --all-features -- -D
 warnings` clean, `cargo fmt --check` clean, `cargo deny check` green
 (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
---workspace --no-deps --document-private-items` clean. B2-B28 SHAs stamp
-on explicit user commit request.
+--workspace --no-deps --document-private-items` clean..
 
-Slice B29 landed (uncommitted, Call bound end to end): the ninth
+Slice B29 landed (committed as f76f9f29, Call bound end to end): the ninth
 statement leaf. `BoundStepKind` gains `Call { name: String, args:
 Vec<Expr> }`: the name plus argument expressions clone once
 (evaluation stays in the shared `call_func_value` owner,
@@ -2853,10 +2828,9 @@ renames in place, count neutral). Gates: `cargo test --workspace
 --workspace --all-targets --all-features -- -D warnings` clean,
 `cargo fmt --check` clean, `cargo deny check` green (advisories ok,
 bans ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
---document-private-items` clean. B2-B29 SHAs stamp on explicit user
-commit request.
+--document-private-items` clean.
 
-Slice B30 landed (uncommitted, ImportFile plus ImportFuncs bound end
+Slice B30 landed (committed as 9577c01f, ImportFile plus ImportFuncs bound end
 to end): the tenth plus eleventh import leaves, grouped in one slice
 (they share the `run_import` owner, like B19 grouped `Bind` plus
 `BindAwait`). `BoundStepKind` gains `ImportFile { path: String, alias:
@@ -2900,10 +2874,9 @@ Gates: `cargo test --workspace --tests --no-fail-fast` 3133/0 across
 69 suites, `cargo clippy --workspace --all-targets --all-features -- -D
 warnings` clean, `cargo fmt --check` clean, `cargo deny check` green
 (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
---workspace --no-deps --document-private-items` clean. B2-B30 SHAs
-stamp on explicit user commit request.
+--workspace --no-deps --document-private-items` clean.
 
-Slice B31 landed (uncommitted, WithIoBlock bound end to end): the
+Slice B31 landed (committed as 16ca6b14, WithIoBlock bound end to end): the
 twelfth error-only leaf. `BoundStepKind` gains `WithIoBlock {
 bindings: Vec<IoBinding> }`: bindings clone verbatim (pipe endpoints
 resolve against live state at dispatch, never lowered) and dispatch
@@ -2936,10 +2909,9 @@ pins green (129 + 2 new). Gates: `cargo test --workspace --tests
 --all-targets --all-features -- -D warnings` clean, `cargo fmt
 --check` clean, `cargo deny check` green (advisories ok, bans ok,
 licenses ok, sources ok), `cargo doc --workspace --no-deps
---document-private-items` clean. B2-B31 SHAs stamp on explicit user
-commit request.
+--document-private-items` clean.
 
-Slice B32 landed (uncommitted, BindCapture bound end to end): the
+Slice B32 landed (committed as 16ca6b14, BindCapture bound end to end): the
 thirteenth capture leaf and first `Bind` rhs split beyond B19.
 `BoundStepKind` gains `BindCapture { var: String, decl_type: String,
 is_const: bool, cmd: Box<BoundStepKind> }`: the header clones once
@@ -3008,10 +2980,9 @@ bound pins green (131 + 3 new). Gates: `cargo test --workspace
 `cargo clippy --workspace --all-targets --all-features -- -D
 warnings` clean, `cargo fmt --check` clean, `cargo deny check` green
 (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
---workspace --no-deps --document-private-items` clean. B2-B32 SHAs
-stamp on explicit user commit request.
+--workspace --no-deps --document-private-items` clean.
 
-Slice B33 landed (uncommitted, BindAsync bound end to end): the
+Slice B33 landed (committed as c0e04c47, BindAsync bound end to end): the
 fourteenth `Bind` leaf and the last `Bind` rhs beyond B19/B32, so the
 `Bind` rhs match is now exhaustive over all four shapes
 (`Expr`/`Await`/`Capture`/`Async`) with no wildcard. `BoundStepKind`
@@ -3079,10 +3050,9 @@ thirty-eight bound pins green (134 + 4 new). Gates: `cargo test
 847/0), `cargo clippy --workspace --all-targets --all-features --
 -D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
 green (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
---workspace --no-deps --document-private-items` clean. B2-B33 SHAs
-stamp on explicit user commit request.
+--workspace --no-deps --document-private-items` clean.
 
-Slice B34 landed (uncommitted, AsyncBlock bound end to end): the
+Slice B34 landed (committed as e09d1ea8, AsyncBlock bound end to end): the
 fifteenth statement leaf, leaving `FuncDef` plus `RemoteBlock` as the
 last `Legacy` residents. `BoundStepKind` gains `AsyncBlock { body:
 Vec<BoundStep> }`: the body lowers through the same steps owner, so
@@ -3144,10 +3114,9 @@ Gates: `cargo test --workspace --tests --no-fail-fast` 3145/0 across
 --all-features -- -D warnings` clean, `cargo fmt --check` clean,
 `cargo deny check` green (advisories ok, bans ok, licenses ok,
 sources ok), `cargo doc --workspace --no-deps
---document-private-items` clean. B2-B34 SHAs stamp on explicit user
-commit request.
+--document-private-items` clean.
 
-Slice B35 landed (uncommitted, RemoteBlock bound end to end): the
+Slice B35 landed (committed as 39d4a34c, RemoteBlock bound end to end): the
 sixteenth statement leaf, leaving `FuncDef` as the last `Legacy`
 resident. `BoundStepKind` gains `RemoteBlock { target: String,
 vars: Vec<String>, env: Vec<String>, body: Vec<BoundStep> }`: the
@@ -3202,10 +3171,9 @@ Gates: `cargo test --workspace --tests --no-fail-fast` 3148/0 across
 --all-features -- -D warnings` clean, `cargo fmt --check` clean,
 `cargo deny check` green (advisories ok, bans ok, licenses ok,
 sources ok), `cargo doc --workspace --no-deps
---document-private-items` clean. B2-B35 SHAs stamp on explicit user
-commit request.
+--document-private-items` clean.
 
-Slice B36 landed (uncommitted, FuncDef bound end to end): the
+Slice B36 landed (committed as 9825b606, FuncDef bound end to end): the
 fifteenth and final definition leaf, leaving zero unmigrated
 `StepKind` families. `BoundStepKind` gains `FuncDef { name: String,
 params: Vec<SpelledParam>, return_type: String, is_async: bool,
@@ -3274,10 +3242,9 @@ bound pins green (144 + 3 new). Gates: `cargo test --workspace
 `cargo clippy --workspace --all-targets --all-features -- -D
 warnings` clean, `cargo fmt --check` clean, `cargo deny check` green
 (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
---workspace --no-deps --document-private-items` clean. B2-B36 SHAs
-stamp on explicit user commit request.
+--workspace --no-deps --document-private-items` clean.
 
-B36 amend (uncommitted): the review found `bound_func_body`
+B36 amend (committed as 9825b606): the review found `bound_func_body`
 unpinned (all prior pins rode entry-unit definitions through
 `func_def_bound`, which builds `Some` directly and never calls the
 lookup, while `execute_call_entry` silently falls back to raw when
@@ -3303,8 +3270,23 @@ suites (lib 857/0), `cargo clippy --workspace --all-targets
 --all-features -- -D warnings` clean, `cargo fmt --check` clean,
 `cargo deny check` green (advisories ok, bans ok, licenses ok,
 sources ok), `cargo doc --workspace --no-deps
---document-private-items` clean. B2-B36 SHAs stamp on explicit user
-commit request.
+--document-private-items` clean.
+
+Closeout ledger (docs-only stamp, tree otherwise at 9825b606):
+B1-a 50cb3605, B1-b bdcae61e, B2 7686fffb, B3 7686fffb
+(shared Env-plus-Run commit), B4 360ad9c2, B5 360ad9c2
+(shared Workdir/Mkdir-plus-Exit/Sleep commit), B6 b95681e1,
+B7 01ae7c78, B8 744d22e8, B9 f24aeb34, B10 f24aeb34
+(shared Ls/Read/Archive/Unarchive-plus-CopyGit commit), B11 8c89a674,
+B12 86b62088, B13 cd20bb2f, B14 d7e4c01b, B15 5d8b7252,
+B16 5d8b7252 (shared RunExec-plus-ListAppend commit), B17 d75a3536,
+B18 dc5b4ff0, B19 9f07a93c, B20 2c7280d1, B21 ff82ef09,
+B22 87e4e781, B23 9b0308da, B24 9b0308da (shared If-plus-For
+commit), B25 8235fdad, B26 398bec08, B27 51e2d6c8, B28 a0aa8806,
+B29 f76f9f29, B30 9577c01f, B31 16ca6b14, B32 16ca6b14
+(shared WithIoBlock-plus-BindCapture commit), B33 c0e04c47,
+B34 e09d1ea8, B35 39d4a34c, B36 9825b606 (includes the
+`bound_func_body` amend pin).
 
 ## 7. Acceptance
 
