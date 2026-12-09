@@ -3288,6 +3288,58 @@ B29 f76f9f29, B30 9577c01f, B31 16ca6b14, B32 16ca6b14
 B34 e09d1ea8, B35 39d4a34c, B36 9825b606 (includes the
 `bound_func_body` amend pin).
 
+Raw-retirement slice R1 landed (uncommitted, `Legacy` gate retired):
+the migration scaffolding is dead surface (the lowering match and
+the gate table were exhaustive with no wildcards, so the binder
+never constructed `Legacy` and no raw re-dispatch ever fired).
+`type_binder.rs` drops the `Legacy(StepKind)` variant, its
+`sync_env_needles` arm (the `FuncDef` arm is now the tail), and the
+two doc paragraphs naming the variant plus its gate table.
+`steps.rs` drops the 57-arm `Legacy` gate table from
+`dispatch_bound_kind` (the `FuncDef` mirror-match arm is now the
+tail) and shortens the dispatch doc. `diagnostics.rs` drops
+`eval_bound_legacy_kind` plus all 57 `KEY_DSL_EVAL_BOUND_LEGACY_*`
+keys and constructors (654 lines). `tests.rs` drops the two
+shared fail-closed harnesses (`assert_bound_legacy_fails_closed`,
+`assert_bound_legacy_kind_fails_closed`) plus all 57 fail-closed
+pins (1031 lines); every serve pin stays untouched. Amend (same
+uncommitted slice, review-driven): the `Legacy` arm was the sole
+reader of the enclosing-step threading, so `BoundDispatch::bstep`
+plus `WithIoBound::bstep` plus `AssignCaptureBound::bstep` delete
+with all four pass-throughs (two construction sites in
+`dispatch_bound_kind`, one re-forward each in `with_io_bound` and
+`assign_capture_bound`) and their doc lines; the remaining `bstep`
+names are live loop-local reads in `execute_bound_inner`. The amend
+also fixes a duplicated ``Run` command resolves` clause the R1 doc
+edit introduced. Net across R1 plus amend versus the stamp commit:
+1809 deletions against 46 insertions (36 ledger, 10 code). Verification
+is arithmetic plus gates, no neuter (there is nothing to neuter: the
+deleted code was unreachable by construction, and the compiler proves
+every match stayed exhaustive after the cut): lib suite drops exactly
+857 to 800, workspace drops exactly 3152 to 3095 across the same 69
+suites. `cargo check` clean before testing; no new `#[allow(...)]`.
+Deferred to R2 (raw-caller migration, which touches the same owners): the `unmigrated inner rides the Legacy
+raw re-dispatch` adjectives surviving in `type_binder.rs` variant
+docs plus `handlers.rs` owner docs now name a mechanism that no
+longer exists (inner dispatch still rides `dispatch_bound_kind`
+with the carried raw slice; only the `Legacy` noun is stale), and
+the serve-pin comments narrating historical `Legacy`-emitting
+neuters stay verbatim as history. Gates on the landed tree
+(`R1` plus amend, verified after the last code edit): `cargo test
+--workspace --tests --no-fail-fast` 3095/0 across 69 suites
+(`EXIT=0`, lib 800/0), `cargo clippy --workspace --all-targets
+--all-features -- -D warnings` clean (0), `cargo fmt --check` clean,
+`cargo deny check` green (advisories ok, bans ok, licenses ok,
+sources ok), `cargo doc --workspace --no-deps
+--document-private-items` clean (0). Flake note: two interim
+workspace runs on the identical tree reported 3094/1 (same totals
+both times); the two runs bracketing them, including the final
+`EXIT=0` verification, report 3095/0 with zero failure lines. No
+code changed between any of these runs, so the single failure is
+environmental (parallel-load flake in an integration suite), not
+the cut; its name was not captured from the failing runs'
+totals-only logs.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

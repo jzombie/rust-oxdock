@@ -7307,104 +7307,6 @@ impl std::io::Write for VecSink {
     }
 }
 
-/// Shared fail-closed harness for every `bound_legacy_*` pin: the
-/// binder never emits `Legacy` around a migrated kind, so a
-/// hand-built `Legacy` of that kind at top-level bound dispatch must
-/// fail with the kind's bound-legacy key instead of silently running
-/// the raw arm. Nested compound bodies stay raw and never reach this
-/// gate. New migrated leaves add a one-line caller, never another
-/// copy of this harness.
-fn assert_bound_legacy_fails_closed(script: &str, kind_name: &str, expected_key: &str) {
-    let steps = crate::parse_script(script).expect("parse ok");
-    let raw = &steps[0];
-    let bound = vec![super::type_binder::BoundStep {
-        site: super::type_binder::DefSite::from_step(raw),
-        guard: raw.guard.clone(),
-        scope_enter: raw.scope_enter,
-        scope_exit: raw.scope_exit,
-        kind: super::type_binder::BoundStepKind::Legacy(raw.kind.clone()),
-    }];
-    let fs = MockFs::new();
-    let mut state = create_exec_state(fs.clone());
-    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
-    let mut proc = MockProcessManager::default();
-    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
-        state: &mut state,
-        process: &mut proc,
-        bound: &bound,
-        steps: &steps,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        wait_at_end: true,
-    })
-    .expect_err("bound Legacy of a migrated kind must fail closed");
-    assert_eq!(
-        err.key(),
-        expected_key,
-        "top-level Legacy({kind_name}) never silently runs raw: {err:?}"
-    );
-}
-
-/// Shared hand-held fail-closed harness for migrated kinds with no
-/// compiling single-step form (a lone `$x` mutation, a task-less
-/// `AWAIT`/`CANCEL`, an `IsolatedInheritEnv` that never parses at top
-/// level): the closure compiles a same-length `ECHO` placeholder while
-/// the bound step hand-holds `Legacy(kind)`. The binder never emits
-/// `Legacy` around a migrated kind, so top-level bound dispatch must
-/// fail with the kind's bound-legacy key instead of silently running
-/// the raw arm. One owner, so new non-standalone leaves add one-line
-/// callers instead of copy-pasted harnesses.
-fn assert_bound_legacy_kind_fails_closed(kind: StepKind, kind_name: &str, expected_key: &str) {
-    let steps = crate::parse_script("ECHO \"hi\"\n").expect("parse ok");
-    let bound = vec![super::type_binder::BoundStep {
-        site: super::type_binder::DefSite::from_step(&steps[0]),
-        guard: steps[0].guard.clone(),
-        scope_enter: steps[0].scope_enter,
-        scope_exit: steps[0].scope_exit,
-        kind: super::type_binder::BoundStepKind::Legacy(kind),
-    }];
-    let fs = MockFs::new();
-    let mut state = create_exec_state(fs.clone());
-    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
-    let mut proc = MockProcessManager::default();
-    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
-        state: &mut state,
-        process: &mut proc,
-        bound: &bound,
-        steps: &steps,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        wait_at_end: true,
-    })
-    .expect_err("bound Legacy of a migrated kind must fail closed");
-    assert_eq!(
-        err.key(),
-        expected_key,
-        "top-level Legacy({kind_name}) never silently runs raw: {err:?}"
-    );
-}
-
-#[test]
-fn bound_legacy_echo_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Echo`,
-    // so a hand-built `Legacy(Echo)` at top-level bound dispatch fails
-    // with the bound-legacy key instead of silently running the raw
-    // arm. Nested compound bodies stay raw and never reach this gate.
-    assert_bound_legacy_fails_closed(
-        "ECHO \"hi\"\n",
-        "Echo",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_ECHO,
-    );
-}
-
 #[test]
 fn bound_env_serves_embedded_template() {
     // Bound-Env pin: the entry unit lowers `ENV` values once at bind;
@@ -7470,19 +7372,6 @@ fn bound_env_serves_embedded_template() {
         wait_at_end: true,
     })
     .expect("bound run serves the embedded template");
-}
-
-#[test]
-fn bound_legacy_env_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Env`,
-    // so a hand-built `Legacy(Env)` at top-level bound dispatch fails
-    // with the bound-legacy key instead of silently running the raw
-    // arm. Nested compound bodies stay raw and never reach this gate.
-    assert_bound_legacy_fails_closed(
-        "ENV GREETING=\"hi\"\n",
-        "Env",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_ENV,
-    );
 }
 
 #[test]
@@ -7552,19 +7441,6 @@ fn bound_run_serves_embedded_template() {
     assert_eq!(
         runs[0].script, "echo tampered world",
         "bound dispatch serves the embedded template"
-    );
-}
-
-#[test]
-fn bound_legacy_run_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Run`,
-    // so a hand-built `Legacy(Run)` at top-level bound dispatch fails
-    // with the bound-legacy key instead of silently running the raw
-    // arm. Nested compound bodies stay raw and never reach this gate.
-    assert_bound_legacy_fails_closed(
-        "RUN \"echo hi\"\n",
-        "Run",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_RUN,
     );
 }
 
@@ -7642,20 +7518,6 @@ fn bound_workdir_serves_embedded_template() {
 }
 
 #[test]
-fn bound_legacy_workdir_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around
-    // `Workdir`, so a hand-built `Legacy(Workdir)` at top-level
-    // bound dispatch fails with the bound-legacy key instead of
-    // silently running the raw arm. Nested compound bodies stay raw
-    // and never reach this gate.
-    assert_bound_legacy_fails_closed(
-        "WORKDIR tampered\n",
-        "Workdir",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_WORKDIR,
-    );
-}
-
-#[test]
 fn bound_mkdir_serves_embedded_template() {
     // Bound-Mkdir pin: the entry unit lowers `MKDIR` paths once at
     // bind; the test replaces the retained embed and executes through
@@ -7719,20 +7581,6 @@ fn bound_mkdir_serves_embedded_template() {
     // No post-assert: the in-script `REMOVE` is the check. It errors
     // unless the bound `MKDIR` created `app-tampered`, so reaching
     // here proves the embed was served.
-}
-
-#[test]
-fn bound_legacy_mkdir_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Mkdir`,
-    // so a hand-built `Legacy(Mkdir)` at top-level bound dispatch
-    // fails with the bound-legacy key instead of silently running the
-    // raw arm. Nested compound bodies stay raw and never reach this
-    // gate.
-    assert_bound_legacy_fails_closed(
-        "MKDIR tampered\n",
-        "Mkdir",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_MKDIR,
-    );
 }
 
 #[test]
@@ -7811,19 +7659,6 @@ fn bound_exit_serves_embedded_template() {
 }
 
 #[test]
-fn bound_legacy_exit_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Exit`,
-    // so a hand-built `Legacy(Exit)` at top-level bound dispatch fails
-    // with the bound-legacy key instead of silently running the raw
-    // arm. Nested compound bodies stay raw and never reach this gate.
-    assert_bound_legacy_fails_closed(
-        "EXIT 3\n",
-        "Exit",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_EXIT,
-    );
-}
-
-#[test]
 fn bound_sleep_serves_embedded_template() {
     // Bound-Sleep pin: the entry unit lowers `SLEEP` durations once at
     // bind; the test tampers the retained embed and executes through
@@ -7892,19 +7727,6 @@ fn bound_sleep_serves_embedded_template() {
         err.key(),
         oxdock_parser::diagnostics::KEY_DSL_VALIDATION_INVALID_TIMEOUT_DURATION,
         "bound dispatch serves the embedded template: {err:?}"
-    );
-}
-
-#[test]
-fn bound_legacy_sleep_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Sleep`,
-    // so a hand-built `Legacy(Sleep)` at top-level bound dispatch fails
-    // with the bound-legacy key instead of silently running the raw
-    // arm. Nested compound bodies stay raw and never reach this gate.
-    assert_bound_legacy_fails_closed(
-        "SLEEP 1ms\n",
-        "Sleep",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_SLEEP,
     );
 }
 
@@ -7994,19 +7816,6 @@ fn bound_write_serves_embedded_template() {
     assert!(
         files.keys().all(|k| !k.ends_with("out-world.txt")),
         "re-lowered source path must stay unwritten"
-    );
-}
-
-#[test]
-fn bound_legacy_write_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Write`,
-    // so a hand-built `Legacy(Write)` at top-level bound dispatch fails
-    // with the bound-legacy key instead of silently running the raw
-    // arm. Nested compound bodies stay raw and never reach this gate.
-    assert_bound_legacy_fails_closed(
-        "WRITE out.txt \"hi\"\n",
-        "Write",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_WRITE,
     );
 }
 
@@ -8107,20 +7916,6 @@ fn bound_append_serves_embedded_template() {
 }
 
 #[test]
-fn bound_legacy_append_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Append`,
-    // so a hand-built `Legacy(Append)` at top-level bound dispatch
-    // fails with the bound-legacy key instead of silently running the
-    // raw arm. Nested compound bodies stay raw and never reach this
-    // gate.
-    assert_bound_legacy_fails_closed(
-        "APPEND out.txt \"hi\"\n",
-        "Append",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_APPEND,
-    );
-}
-
-#[test]
 fn bound_set_executable_serves_embedded_template() {
     // Bound-SetExecutable pin: the entry unit lowers the path once at
     // bind; the test tampers the retained embed and executes through
@@ -8201,20 +7996,6 @@ fn bound_set_executable_serves_embedded_template() {
     assert!(
         !text.contains("out-world.txt"),
         "re-lowered source path must never reach the handler"
-    );
-}
-
-#[test]
-fn bound_legacy_set_executable_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around
-    // `SetExecutable`, so a hand-built `Legacy(SetExecutable)` at
-    // top-level bound dispatch fails with the bound-legacy key instead
-    // of silently running the raw arm. Nested compound bodies stay raw
-    // and never reach this gate.
-    assert_bound_legacy_fails_closed(
-        "SET_EXECUTABLE tool.sh\n",
-        "SetExecutable",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_SET_EXECUTABLE,
     );
 }
 
@@ -8313,20 +8094,6 @@ fn bound_append_line_serves_embedded_template() {
 }
 
 #[test]
-fn bound_legacy_append_line_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around
-    // `AppendLine`, so a hand-built `Legacy(AppendLine)` at top-level
-    // bound dispatch fails with the bound-legacy key instead of
-    // silently running the raw arm. Nested compound bodies stay raw and
-    // never reach this gate.
-    assert_bound_legacy_fails_closed(
-        "APPEND_LINE out.txt \"hi\"\n",
-        "AppendLine",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_APPEND_LINE,
-    );
-}
-
-#[test]
 fn bound_remove_serves_embedded_template() {
     // Bound-Remove pin: the entry unit lowers the `REMOVE` path once at
     // bind; the test tampers the retained embed and executes through
@@ -8408,20 +8175,6 @@ fn bound_remove_serves_embedded_template() {
         body("log-world.txt"),
         Some("drop".into()),
         "re-lowered source path must stay untouched"
-    );
-}
-
-#[test]
-fn bound_legacy_remove_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Remove`,
-    // so a hand-built `Legacy(Remove)` at top-level bound dispatch
-    // fails with the bound-legacy key instead of silently running the
-    // raw arm. Nested compound bodies stay raw and never reach this
-    // gate.
-    assert_bound_legacy_fails_closed(
-        "REMOVE out.txt\n",
-        "Remove",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_REMOVE,
     );
 }
 
@@ -8513,20 +8266,6 @@ fn bound_install_serves_embedded_templates() {
 }
 
 #[test]
-fn bound_legacy_install_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Install`,
-    // so a hand-built `Legacy(Install)` at top-level bound dispatch
-    // fails with the bound-legacy key instead of silently running the
-    // raw arm. Nested compound bodies stay raw and never reach this
-    // gate.
-    assert_bound_legacy_fails_closed(
-        "INSTALL src.txt dst.txt\n",
-        "Install",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_INSTALL,
-    );
-}
-
-#[test]
 fn bound_symlink_serves_embedded_templates() {
     // Bound-Symlink pin: the entry unit lowers `SYMLINK` from/to paths
     // once at bind; the test tampers both retained embeds and executes
@@ -8607,20 +8346,6 @@ fn bound_symlink_serves_embedded_templates() {
     assert!(
         !text.contains("log"),
         "re-lowered source paths must never reach the handler"
-    );
-}
-
-#[test]
-fn bound_legacy_symlink_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Symlink`,
-    // so a hand-built `Legacy(Symlink)` at top-level bound dispatch
-    // fails with the bound-legacy key instead of silently running the
-    // raw arm. Nested compound bodies stay raw and never reach this
-    // gate.
-    assert_bound_legacy_fails_closed(
-        "SYMLINK src.txt dst.txt\n",
-        "Symlink",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_SYMLINK,
     );
 }
 
@@ -8710,20 +8435,6 @@ fn bound_ls_serves_embedded_template() {
 }
 
 #[test]
-fn bound_legacy_ls_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Ls`,
-    // so a hand-built `Legacy(Ls)` at top-level bound dispatch
-    // fails with the bound-legacy key instead of silently running the
-    // raw arm. Nested compound bodies stay raw and never reach this
-    // gate.
-    assert_bound_legacy_fails_closed(
-        "LS dir\n",
-        "Ls",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_LS,
-    );
-}
-
-#[test]
 fn bound_read_serves_embedded_template() {
     // Bound-Read pin: the entry unit lowers `READ` paths once at
     // bind; the test tampers the retained embed and executes through
@@ -8795,20 +8506,6 @@ fn bound_read_serves_embedded_template() {
     .expect("bound run succeeds");
     let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
     assert_eq!(rendered, "A", "bound dispatch serves the embedded template");
-}
-
-#[test]
-fn bound_legacy_read_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Read`,
-    // so a hand-built `Legacy(Read)` at top-level bound dispatch
-    // fails with the bound-legacy key instead of silently running the
-    // raw arm. Nested compound bodies stay raw and never reach this
-    // gate.
-    assert_bound_legacy_fails_closed(
-        "READ \"file.txt\"\n",
-        "Read",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_READ,
-    );
 }
 
 #[test]
@@ -8892,20 +8589,6 @@ fn bound_archive_serves_embedded_templates() {
     assert!(
         !text.contains("log"),
         "re-lowered source paths must never reach the handler"
-    );
-}
-
-#[test]
-fn bound_legacy_archive_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Archive`,
-    // so a hand-built `Legacy(Archive)` at top-level bound dispatch
-    // fails with the bound-legacy key instead of silently running the
-    // raw arm. Nested compound bodies stay raw and never reach this
-    // gate.
-    assert_bound_legacy_fails_closed(
-        "ARCHIVE src dst.tar\n",
-        "Archive",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_ARCHIVE,
     );
 }
 
@@ -9013,20 +8696,6 @@ fn bound_unarchive_serves_embedded_templates() {
 }
 
 #[test]
-fn bound_legacy_unarchive_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Unarchive`,
-    // so a hand-built `Legacy(Unarchive)` at top-level bound dispatch
-    // fails with the bound-legacy key instead of silently running the
-    // raw arm. Nested compound bodies stay raw and never reach this
-    // gate.
-    assert_bound_legacy_fails_closed(
-        "UNARCHIVE src.tar.gz dst\n",
-        "Unarchive",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_UNARCHIVE,
-    );
-}
-
-#[test]
 fn bound_copy_git_serves_embedded_templates() {
     // Bound-CopyGit pin: the entry unit lowers `COPY_GIT`
     // rev/src/dst paths once at bind; the test tampers all three
@@ -9119,20 +8788,6 @@ fn bound_copy_git_serves_embedded_templates() {
     assert!(
         !text.contains("log"),
         "re-lowered source paths must never reach the handler"
-    );
-}
-
-#[test]
-fn bound_legacy_copy_git_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `CopyGit`,
-    // so a hand-built `Legacy(CopyGit)` at top-level bound dispatch
-    // fails with the bound-legacy key instead of silently running the
-    // raw arm. Nested compound bodies stay raw and never reach this
-    // gate.
-    assert_bound_legacy_fails_closed(
-        "COPY_GIT HEAD src.txt dst.txt\n",
-        "CopyGit",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_COPY_GIT,
     );
 }
 
@@ -9419,20 +9074,6 @@ fn bound_copy_to_host_records_manifest() {
 }
 
 #[test]
-fn bound_legacy_copy_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Copy`,
-    // so a hand-built `Legacy(Copy)` at top-level bound dispatch
-    // fails with the bound-legacy key instead of silently running the
-    // raw arm. Nested compound bodies stay raw and never reach this
-    // gate.
-    assert_bound_legacy_fails_closed(
-        "COPY src.txt dst.txt\n",
-        "Copy",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_COPY,
-    );
-}
-
-#[test]
 fn bound_run_exec_serves_embedded_templates() {
     // Bound-RunExec pin: the entry unit lowers `RUN [...]` argv once
     // at bind (the parser emits every element as `Arg::Expr`, so
@@ -9522,20 +9163,6 @@ fn bound_run_exec_serves_embedded_templates() {
         runs[0].argv,
         vec!["echo", "-v", "--all", "hi-world-served"],
         "bound dispatch serves the embeds and flattens the list element"
-    );
-}
-
-#[test]
-fn bound_legacy_run_exec_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around
-    // `RunExec`, so a hand-built `Legacy(RunExec)` at top-level bound
-    // dispatch fails with the bound-legacy key instead of silently
-    // running the raw arm. Nested compound bodies stay raw and never
-    // reach this gate.
-    assert_bound_legacy_fails_closed(
-        "RUN [\"echo\", \"hi\"]\n",
-        "RunExec",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_RUN_EXEC,
     );
 }
 
@@ -9636,25 +9263,6 @@ fn bound_list_append_serves_embedded_template() {
         wait_at_end: true,
     })
     .expect("bound list-appends run green past the strict assertions");
-}
-
-#[test]
-fn bound_legacy_list_append_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around
-    // `ListAppend`, so a hand-built `Legacy(ListAppend)` at top-level
-    // bound dispatch fails with the bound-legacy key instead of
-    // silently running the raw arm. A lone `LIST_APPEND` never compiles
-    // (undefined `$items`), so the pin hand-holds the kind over a
-    // compiling `ECHO` placeholder via the shared kind harness. Nested
-    // compound bodies stay raw and never reach this gate.
-    assert_bound_legacy_kind_fails_closed(
-        StepKind::ListAppend {
-            list: "items".to_string(),
-            item: oxdock_parser::Arg::String("x".to_string(), false),
-        },
-        "ListAppend",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_LIST_APPEND,
-    );
 }
 
 /// Tamper every literal span of a retained bound template: replaces
@@ -9794,20 +9402,6 @@ fn bound_assert_eq_serves_embedded_template() {
         wait_at_end: true,
     })
     .expect("bound assert-eq serves both embedded templates");
-}
-
-#[test]
-fn bound_legacy_assert_eq_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around
-    // `AssertEq`, so a hand-built `Legacy(AssertEq)` at top-level bound
-    // dispatch fails with the bound-legacy key instead of silently
-    // running the raw arm. Nested compound bodies stay raw and never
-    // reach this gate.
-    assert_bound_legacy_fails_closed(
-        "ASSERT_EQ \"a\" \"a\"\n",
-        "AssertEq",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_ASSERT_EQ,
-    );
 }
 
 #[test]
@@ -9959,20 +9553,6 @@ fn bound_assert_ne_serves_embedded_template() {
 }
 
 #[test]
-fn bound_legacy_assert_ne_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around
-    // `AssertNe`, so a hand-built `Legacy(AssertNe)` at top-level bound
-    // dispatch fails with the bound-legacy key instead of silently
-    // running the raw arm. Nested compound bodies stay raw and never
-    // reach this gate.
-    assert_bound_legacy_fails_closed(
-        "ASSERT_NE \"a\" \"b\"\n",
-        "AssertNe",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_ASSERT_NE,
-    );
-}
-
-#[test]
 fn bound_assert_contains_serves_embedded_needle() {
     // Bound-AssertContains pin: the entry unit lowers both `haystack`
     // and `needle` once at bind; the test tampers both retained embeds
@@ -10070,20 +9650,6 @@ fn bound_assert_contains_serves_embedded_needle() {
 }
 
 #[test]
-fn bound_legacy_assert_contains_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around
-    // `AssertContains`, so a hand-built `Legacy(AssertContains)` at
-    // top-level bound dispatch fails with the bound-legacy key instead
-    // of silently running the raw arm. Nested compound bodies stay raw
-    // and never reach this gate.
-    assert_bound_legacy_fails_closed(
-        "ASSERT_CONTAINS \"haystack\" \"needle\"\n",
-        "AssertContains",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_ASSERT_CONTAINS,
-    );
-}
-
-#[test]
 fn bound_expand_serves_embedded_templates() {
     // Bound-Expand pin: the entry unit lowers the `path` plus every
     // override value once at bind; the test tampers both retained
@@ -10178,20 +9744,6 @@ fn bound_expand_serves_embedded_templates() {
     assert!(
         !rendered.contains("log"),
         "re-lowered sources must never reach the handler, got {rendered:?}"
-    );
-}
-
-#[test]
-fn bound_legacy_expand_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around
-    // `Expand`, so a hand-built `Legacy(Expand)` at top-level bound
-    // dispatch fails with the bound-legacy key instead of silently
-    // running the raw arm. Nested compound bodies stay raw and never
-    // reach this gate.
-    assert_bound_legacy_fails_closed(
-        "EXPAND tmpl.txt\n",
-        "Expand",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_EXPAND,
     );
 }
 
@@ -10338,51 +9890,6 @@ fn bound_bind_await_joins_task() {
         file_content(&fs.snapshot(), "out.txt"),
         b"served",
         "bound dispatch joins the task and binds its return value"
-    );
-}
-
-#[test]
-fn bound_legacy_bind_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around a
-    // `Bind` with an expression rhs, so a hand-held `Legacy(Bind)`
-    // at top-level bound dispatch fails with the bound-legacy key
-    // instead of silently running the raw arm. Rides the shared
-    // hand-held harness (a lone `LET` still parses, but the harness
-    // keeps bind pins beside `Set`/`Await` without a second script).
-    assert_bound_legacy_kind_fails_closed(
-        StepKind::Bind {
-            var: "x".to_string(),
-            decl_type: "STRING".to_string(),
-            is_const: false,
-            rhs: oxdock_parser::BindRhs::Expr(oxdock_parser::Expr::Literal(
-                oxdock_parser::Value::string("hi".to_string()),
-            )),
-        },
-        "Bind",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_BIND,
-    );
-}
-
-#[test]
-fn bound_legacy_bind_await_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around a
-    // `Bind` with an await-capture rhs, so a hand-held
-    // `Legacy(Bind)` of that shape at top-level bound dispatch fails
-    // with the bind-await key instead of silently running the raw
-    // arm. Rides the shared hand-held harness (a lone
-    // `LET $o = AWAIT $t` names no declared task, so it cannot
-    // compile alone).
-    assert_bound_legacy_kind_fails_closed(
-        StepKind::Bind {
-            var: "got".to_string(),
-            decl_type: "STRING".to_string(),
-            is_const: false,
-            rhs: oxdock_parser::BindRhs::Await {
-                task_var: "t".to_string(),
-            },
-        },
-        "BindAwait",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_BIND_AWAIT,
     );
 }
 
@@ -10541,27 +10048,6 @@ fn bound_bind_capture_serves_call_return() {
 }
 
 #[test]
-fn bound_legacy_bind_capture_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around a
-    // `Bind` with a capture rhs, so a hand-held `Legacy(Bind)` of that
-    // shape at top-level bound dispatch fails with the bind-capture key
-    // instead of silently running the raw arm. Rides the shared
-    // hand-held harness (the lone capture names no special task, but
-    // the harness keeps bind pins beside `Set`/`Await` without a second
-    // script).
-    assert_bound_legacy_kind_fails_closed(
-        StepKind::Bind {
-            var: "got".to_string(),
-            decl_type: "STRING".to_string(),
-            is_const: false,
-            rhs: oxdock_parser::BindRhs::Capture(Box::new(StepKind::Echo("hi".into()))),
-        },
-        "BindCapture",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_BIND_CAPTURE,
-    );
-}
-
-#[test]
 fn bound_bind_async_serves_return_value() {
     // Bound-BindAsync value pin: the header plus task body lower once;
     // the worker thread dispatches the bound body and the `RETURN`
@@ -10715,39 +10201,6 @@ fn bound_bind_async_serves_body_leaf() {
 }
 
 #[test]
-fn bound_legacy_bind_async_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around a
-    // `Bind` with an async rhs, so a hand-held `Legacy(Bind)` of that
-    // shape at top-level bound dispatch fails with the bind-async key
-    // instead of silently running the raw arm. Rides the shared
-    // hand-held harness (the lone async names no special task, but
-    // the harness keeps bind pins beside `Set`/`Await` without a second
-    // script).
-    assert_bound_legacy_kind_fails_closed(
-        StepKind::Bind {
-            var: "t".to_string(),
-            decl_type: "HANDLE<STRING>".to_string(),
-            is_const: false,
-            rhs: oxdock_parser::BindRhs::Async(vec![Step {
-                guard: None,
-                kind: StepKind::Return {
-                    expr: Box::new(oxdock_parser::Expr::Literal(oxdock_parser::Value::string(
-                        "served".to_string(),
-                    ))),
-                    is_bare: false,
-                },
-                scope_enter: 0,
-                scope_exit: 0,
-                line: 0,
-                col: 0,
-            }]),
-        },
-        "BindAsync",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_BIND_ASYNC,
-    );
-}
-
-#[test]
 fn bound_bind_async_diverged_mirror_fails_closed() {
     // Length-gate pin: `assign_async_bound` checks bound/raw body
     // lengths before any spawn side effect (task-id allocation,
@@ -10884,30 +10337,6 @@ fn bound_async_block_serves_body_leaf() {
         file_content(&fs.snapshot(), "inner.txt"),
         b"tampered-inner",
         "bound dispatch serves the bound async-block leaf in the worker"
-    );
-}
-
-#[test]
-fn bound_legacy_async_block_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around an
-    // `AsyncBlock`, so a hand-held `Legacy(AsyncBlock)` at top-level
-    // bound dispatch fails with the async-block key instead of
-    // silently running the raw arm. Rides the shared hand-held
-    // harness (the lone block names no special task, but the harness
-    // keeps block pins beside `Set`/`Await` without a second script).
-    assert_bound_legacy_kind_fails_closed(
-        StepKind::AsyncBlock {
-            body: vec![Step {
-                guard: None,
-                kind: StepKind::Echo("hi".into()),
-                scope_enter: 0,
-                scope_exit: 0,
-                line: 0,
-                col: 0,
-            }],
-        },
-        "AsyncBlock",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_ASYNC_BLOCK,
     );
 }
 
@@ -11070,34 +10499,6 @@ fn bound_remote_block_serves_body_leaf() {
 }
 
 #[test]
-fn bound_legacy_remote_block_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around a
-    // `RemoteBlock`, so a hand-held `Legacy(RemoteBlock)` at
-    // top-level bound dispatch fails with the remote-block key
-    // instead of silently running the raw arm. Rides the shared
-    // hand-held harness (the lone block names no session, but the
-    // harness keeps block pins beside `Set`/`Await` without a second
-    // script).
-    assert_bound_legacy_kind_fails_closed(
-        StepKind::RemoteBlock {
-            target: "prod".to_string(),
-            vars: vec![],
-            env: vec![],
-            body: vec![Step {
-                guard: None,
-                kind: StepKind::Echo("hi".into()),
-                scope_enter: 0,
-                scope_exit: 0,
-                line: 0,
-                col: 0,
-            }],
-        },
-        "RemoteBlock",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_REMOTE_BLOCK,
-    );
-}
-
-#[test]
 fn bound_remote_block_diverged_mirror_fails_closed() {
     // Length-gate pin: `remote_bound` checks bound/raw body lengths
     // before any remote side effect (session lookup, header
@@ -11247,33 +10648,6 @@ fn bound_func_def_serves_body_leaf() {
         file_content(&fs.snapshot(), "inner.txt"),
         b"tampered-inner",
         "bound dispatch serves the bound func body at call time"
-    );
-}
-
-#[test]
-fn bound_legacy_func_def_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around a
-    // `FuncDef`, so a hand-held `Legacy(FuncDef)` at top-level bound
-    // dispatch fails with the func-def key instead of silently running
-    // the raw arm. Rides the shared hand-held harness.
-    assert_bound_legacy_kind_fails_closed(
-        StepKind::FuncDef {
-            name: "GREET".to_string(),
-            params: vec![],
-            return_type: "VOID".to_string(),
-            is_async: false,
-            body: vec![Step {
-                guard: None,
-                kind: StepKind::Echo("hi".into()),
-                scope_enter: 0,
-                scope_exit: 0,
-                line: 0,
-                col: 0,
-            }],
-            docs: None,
-        },
-        "FuncDef",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_FUNC_DEF,
     );
 }
 
@@ -11611,53 +10985,6 @@ fn bound_return_serves_expr() {
 }
 
 #[test]
-fn bound_legacy_break_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around
-    // `Break`, so a hand-held `Legacy(Break)` at top-level bound
-    // dispatch fails with the bound-legacy key instead of silently
-    // running the raw arm. Rides the shared hand-held harness (a
-    // lone `BREAK` never compiles at top level).
-    assert_bound_legacy_kind_fails_closed(
-        StepKind::Break,
-        "Break",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_BREAK,
-    );
-}
-
-#[test]
-fn bound_legacy_continue_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around
-    // `Continue`, so a hand-held `Legacy(Continue)` at top-level
-    // bound dispatch fails with the bound-legacy key instead of
-    // silently running the raw arm. Rides the shared hand-held
-    // harness (a lone `CONTINUE` never compiles at top level).
-    assert_bound_legacy_kind_fails_closed(
-        StepKind::Continue,
-        "Continue",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_CONTINUE,
-    );
-}
-
-#[test]
-fn bound_legacy_return_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around
-    // `Return`, so a hand-held `Legacy(Return)` at top-level bound
-    // dispatch fails with the bound-legacy key instead of silently
-    // running the raw arm. Rides the shared hand-held harness (a
-    // lone `RETURN` never compiles at top level).
-    assert_bound_legacy_kind_fails_closed(
-        StepKind::Return {
-            expr: Box::new(oxdock_parser::Expr::Literal(oxdock_parser::Value::string(
-                "hi".to_string(),
-            ))),
-            is_bare: false,
-        },
-        "Return",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_RETURN,
-    );
-}
-
-#[test]
 fn bound_isolated_serves_inner_embed() {
     // Bound-Isolated pin: the first recursive body. Lowering maps the
     // body through the same owner, so the retained inner `Echo`
@@ -11812,24 +11139,6 @@ fn bound_isolated_propagates_flow() {
     assert!(
         matches!(flow, super::steps::Flow::Break { idx: 0 }),
         "bound dispatch propagates the inner break unexamined, got {flow:?}",
-    );
-}
-
-#[test]
-fn bound_legacy_isolated_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around
-    // `Isolated`, so a hand-built `Legacy(Isolated)` at top-level
-    // bound dispatch fails with the bound-legacy key instead of
-    // silently running the raw arm. Rides the shared script harness
-    // (a lone `ISOLATED` block compiles at top level).
-    assert_bound_legacy_fails_closed(
-        indoc! {r#"
-            ISOLATED {
-                ECHO "hi"
-            }
-        "#},
-        "Isolated",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_ISOLATED,
     );
 }
 
@@ -12063,25 +11372,6 @@ fn bound_while_propagates_return() {
 }
 
 #[test]
-fn bound_legacy_while_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around
-    // `While`, so a hand-built `Legacy(While)` at top-level bound
-    // dispatch fails with the bound-legacy key instead of silently
-    // running the raw arm. Rides the shared script harness (a lone
-    // `WHILE` loop compiles at top level; the `BREAK` body keeps it
-    // finite under raw dispatch).
-    assert_bound_legacy_fails_closed(
-        indoc! {r#"
-            WHILE true {
-                BREAK
-            }
-        "#},
-        "While",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_WHILE,
-    );
-}
-
-#[test]
 fn bound_if_serves_winning_branch_embed() {
     // Bound-If serve pin: the third recursive body. Lowering maps the
     // head guard plus every branch (each `ELSE IF` guard and body, the
@@ -12309,26 +11599,6 @@ fn bound_if_no_branch_fires_done() {
     );
     let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
     assert_eq!(rendered, "", "no branch fires, so nothing serves");
-}
-
-#[test]
-fn bound_legacy_if_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `If`,
-    // so a hand-built `Legacy(If)` at top-level bound dispatch fails
-    // with the bound-legacy key instead of silently running the raw
-    // arm. Rides the shared script harness (a lone `IF` with literal
-    // guards compiles at top level).
-    assert_bound_legacy_fails_closed(
-        indoc! {r#"
-            IF true {
-                ECHO "hi"
-            } ELSE {
-                ECHO "else"
-            }
-        "#},
-        "If",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_IF,
-    );
 }
 
 #[test]
@@ -12655,24 +11925,6 @@ fn bound_for_propagates_return() {
 }
 
 #[test]
-fn bound_legacy_for_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `For`,
-    // so a hand-built `Legacy(For)` at top-level bound dispatch fails
-    // with the bound-legacy key instead of silently running the raw
-    // arm. Rides the shared script harness (a lone `FOR` over a list
-    // literal compiles at top level).
-    assert_bound_legacy_fails_closed(
-        indoc! {r#"
-            FOR $x: STRING IN ["a"] {
-                ECHO "hi"
-            }
-        "#},
-        "For",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_FOR,
-    );
-}
-
-#[test]
 fn bound_timeout_serves_inner_embed() {
     // Bound-Timeout serve pin: the fifth recursive body. Lowering maps
     // the duration once plus the body through the same owner, so both
@@ -12919,24 +12171,6 @@ fn bound_timeout_body_error_passes_through() {
     assert!(
         !format!("{err:#}").contains("TIMEOUT"),
         "fast failure must not be wrapped as a timeout: {err:#}"
-    );
-}
-
-#[test]
-fn bound_legacy_timeout_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Timeout`,
-    // so a hand-built `Legacy(Timeout)` at top-level bound dispatch fails
-    // with the bound-legacy key instead of silently running the raw
-    // arm. Rides the shared script harness (a lone `TIMEOUT` with a
-    // literal duration compiles at top level).
-    assert_bound_legacy_fails_closed(
-        indoc! {r#"
-            TIMEOUT 30s {
-                ECHO "hi"
-            }
-        "#},
-        "Timeout",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_TIMEOUT,
     );
 }
 
@@ -13323,24 +12557,6 @@ fn bound_fail_body_mutation_reaches_code() {
         super::diagnostics::eval_exit_requested_code(&err),
         Some(7),
         "bound dispatch resolves the code after the body mutation: {err:?}"
-    );
-}
-
-#[test]
-fn bound_legacy_fail_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Fail`,
-    // so a hand-built `Legacy(Fail)` at top-level bound dispatch fails
-    // with the bound-legacy key instead of silently running the raw
-    // arm. Rides the shared script harness (a lone `FAIL` with a body
-    // compiles at top level).
-    assert_bound_legacy_fails_closed(
-        indoc! {r#"
-            FAIL "boom" {
-                ECHO "hi"
-            }
-        "#},
-        "Fail",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_FAIL,
     );
 }
 
@@ -13799,26 +13015,6 @@ fn bound_switch_propagates_return() {
 }
 
 #[test]
-fn bound_legacy_switch_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Switch`,
-    // so a hand-built `Legacy(Switch)` at top-level bound dispatch fails
-    // with the bound-legacy key instead of silently running the raw
-    // arm. Rides the shared script harness (a lone `SWITCH` with a
-    // literal discriminant compiles at top level).
-    assert_bound_legacy_fails_closed(
-        indoc! {r#"
-            SWITCH "a" {
-                CASE "a" {
-                    ECHO "hi"
-                }
-            }
-        "#},
-        "Switch",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_SWITCH,
-    );
-}
-
-#[test]
 fn bound_with_io_serves_inner_embed() {
     // Bound-WithIo serve pin: the eighth single-command wrapper.
     // Lowering maps the wrapped command through the same kind owner,
@@ -14175,27 +13371,6 @@ fn bound_with_io_propagates_return() {
 }
 
 #[test]
-fn bound_legacy_with_io_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `WithIo`,
-    // so a hand-built `Legacy(WithIo)` at top-level bound dispatch fails
-    // with the bound-legacy key instead of silently running the raw
-    // arm. Rides the hand-held harness (a `WITH_IO` step needs a pipe
-    // declaration, so no one-line script form serves the shared
-    // harness).
-    assert_bound_legacy_kind_fails_closed(
-        StepKind::WithIo {
-            bindings: vec![IoBinding {
-                stream: IoStream::Stdout,
-                pipe: Some(oxdock_parser::PipeTarget::Var { name: "p".into() }),
-            }],
-            cmd: Box::new(StepKind::Echo("hi".into())),
-        },
-        "WithIo",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_WITH_IO,
-    );
-}
-
-#[test]
 fn bound_call_serves_bound_args() {
     // Bound-Call serve pin: the ninth statement leaf. Lowering clones
     // the name plus argument expressions once; dispatch evaluates them
@@ -14332,24 +13507,6 @@ fn bound_call_zero_arg_dispatches() {
     assert_eq!(
         rendered, "called\n",
         "bound dispatch runs the zero-arg call through the shared owner"
-    );
-}
-
-#[test]
-fn bound_legacy_call_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Call`,
-    // so a hand-built `Legacy(Call)` at top-level bound dispatch fails
-    // with the bound-legacy key instead of silently running the raw
-    // arm. Rides the hand-held harness (a bare `CALL` needs its `FUNC`
-    // definition first, so no single-step script form serves the shared
-    // harness).
-    assert_bound_legacy_kind_fails_closed(
-        StepKind::Call {
-            name: "F".into(),
-            args: vec![],
-        },
-        "Call",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_CALL,
     );
 }
 
@@ -14541,43 +13698,6 @@ fn bound_import_funcs_serves_bound_path() {
 }
 
 #[test]
-fn bound_legacy_import_file_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around
-    // `ImportFile`, so a hand-built `Legacy(ImportFile)` at top-level
-    // bound dispatch fails with the bound-legacy key instead of
-    // silently running the raw arm. Rides the hand-held harness (the
-    // shared harness would need the lib file to exist at closure
-    // compile time).
-    assert_bound_legacy_kind_fails_closed(
-        StepKind::ImportFile {
-            path: "lib.oxfile".into(),
-            alias: "L".into(),
-        },
-        "ImportFile",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_IMPORT_FILE,
-    );
-}
-
-#[test]
-fn bound_legacy_import_funcs_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around
-    // `ImportFuncs`, so a hand-built `Legacy(ImportFuncs)` at
-    // top-level bound dispatch fails with the bound-legacy key instead
-    // of silently running the raw arm. Rides the hand-held harness
-    // (same file-existence reason as the whole-file shape).
-    assert_bound_legacy_kind_fails_closed(
-        StepKind::ImportFuncs {
-            path: "lib.oxfile".into(),
-            alias: None,
-            func_names: vec!["F".into()],
-            type_names: vec![],
-        },
-        "ImportFuncs",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_IMPORT_FUNCS,
-    );
-}
-
-#[test]
 fn bound_with_io_block_serves_unexpanded_error() {
     // Bound-WithIoBlock serve pin: the twelfth error-only leaf.
     // Lowering clones the bindings verbatim; dispatch borrows them
@@ -14637,20 +13757,6 @@ fn bound_with_io_block_serves_unexpanded_error() {
         err.key(),
         super::diagnostics::KEY_DSL_EVAL_WITH_IO_UNEXPANDED,
         "bound dispatch reaches the shared unexpanded owner: {err:?}"
-    );
-}
-
-#[test]
-fn bound_legacy_with_io_block_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around
-    // `WithIoBlock`, so a hand-built `Legacy(WithIoBlock)` at
-    // top-level bound dispatch fails with the bound-legacy key instead
-    // of silently running the raw arm. Rides the hand-held harness
-    // (the parser never emits a valid top-level block marker).
-    assert_bound_legacy_kind_fails_closed(
-        StepKind::WithIoBlock { bindings: vec![] },
-        "WithIoBlock",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_WITH_IO_BLOCK,
     );
 }
 
@@ -14853,52 +13959,6 @@ fn bound_isolated_inherit_env_serves_snapshot() {
         !state.envs.contains_key("DROP"),
         "snapshot names outside the allowlist never copy: {:?}",
         state.envs
-    );
-}
-
-#[test]
-fn bound_legacy_workspace_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Workspace`,
-    // so a hand-built `Legacy(Workspace)` at top-level bound dispatch
-    // fails with the bound-legacy key instead of silently running the
-    // raw arm. Nested compound bodies stay raw and never reach this
-    // gate.
-    assert_bound_legacy_fails_closed(
-        "WORKSPACE CACHE\n",
-        "Workspace",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_WORKSPACE,
-    );
-}
-
-#[test]
-fn bound_legacy_inherit_env_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `InheritEnv`,
-    // so a hand-built `Legacy(InheritEnv)` at top-level bound dispatch
-    // fails with the bound-legacy key instead of silently running the
-    // raw arm. Nested compound bodies stay raw and never reach this
-    // gate.
-    assert_bound_legacy_fails_closed(
-        "INHERIT_ENV [KEEP]\n",
-        "InheritEnv",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_INHERIT_ENV,
-    );
-}
-
-#[test]
-fn bound_legacy_isolated_inherit_env_fails_closed() {
-    // Fail-closed pin: the parser never emits top-level
-    // `IsolatedInheritEnv` (it only appears inside `ISOLATED` bodies,
-    // which the static check rejects at top level), so the pin rides
-    // the shared hand-held harness over a same-length `ECHO`
-    // placeholder. The binder never emits `Legacy` around it, so
-    // bound dispatch fails with the bound-legacy key instead of
-    // silently running the raw arm.
-    assert_bound_legacy_kind_fails_closed(
-        StepKind::IsolatedInheritEnv {
-            keys: vec!["KEEP".to_string()],
-        },
-        "IsolatedInheritEnv",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_ISOLATED_INHERIT_ENV,
     );
 }
 
@@ -15126,34 +14186,6 @@ fn bound_prompt_message_names_served_path() {
     assert!(
         !text.contains("msg-log-world"),
         "re-lowered source message must never reach the handler"
-    );
-}
-
-#[test]
-fn bound_legacy_read_line_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around
-    // `ReadLine`, so a hand-built `Legacy(ReadLine)` at top-level
-    // bound dispatch fails with the bound-legacy key instead of
-    // silently running the raw arm. Nested compound bodies stay raw
-    // and never reach this gate.
-    assert_bound_legacy_fails_closed(
-        "READ_LINE $line\n",
-        "ReadLine",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_READ_LINE,
-    );
-}
-
-#[test]
-fn bound_legacy_prompt_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around
-    // `Prompt`, so a hand-built `Legacy(Prompt)` at top-level bound
-    // dispatch fails with the bound-legacy key instead of silently
-    // running the raw arm. Nested compound bodies stay raw and never
-    // reach this gate.
-    assert_bound_legacy_fails_closed(
-        "PROMPT $answer \"msg\"\n",
-        "Prompt",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_PROMPT,
     );
 }
 
@@ -15398,69 +14430,6 @@ fn bound_type_alias_is_static_noop() {
         file_content(&fs.snapshot(), "out.txt"),
         b"hi",
         "bound dispatch runs green past the static marker"
-    );
-}
-
-#[test]
-fn bound_legacy_set_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Set`,
-    // so a hand-held `Legacy(Set)` at top-level bound dispatch fails
-    // with the bound-legacy key instead of silently running the raw
-    // arm. Rides the shared hand-held harness (a single-step `$x`
-    // mutation has no compiling single-step form).
-    assert_bound_legacy_kind_fails_closed(
-        StepKind::Set {
-            var: "x".to_string(),
-            expr: oxdock_parser::Expr::Literal(oxdock_parser::Value::int(1)),
-        },
-        "Set",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_SET,
-    );
-}
-
-#[test]
-fn bound_legacy_await_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Await`,
-    // so a hand-held `Legacy(Await)` at top-level bound dispatch
-    // fails with the bound-legacy key instead of silently running the
-    // raw arm. Rides the shared hand-held harness (a lone `AWAIT`
-    // names no declared task, so it cannot compile alone).
-    assert_bound_legacy_kind_fails_closed(
-        StepKind::Await {
-            var: "t".to_string(),
-        },
-        "Await",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_AWAIT,
-    );
-}
-
-#[test]
-fn bound_legacy_cancel_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around `Cancel`,
-    // so a hand-held `Legacy(Cancel)` at top-level bound dispatch
-    // fails with the bound-legacy key instead of silently running the
-    // raw arm. Rides the shared hand-held harness (a lone `CANCEL`
-    // names no declared task, so it cannot compile alone).
-    assert_bound_legacy_kind_fails_closed(
-        StepKind::Cancel {
-            var: "t".to_string(),
-        },
-        "Cancel",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_CANCEL,
-    );
-}
-
-#[test]
-fn bound_legacy_type_alias_fails_closed() {
-    // Fail-closed pin: the binder never emits `Legacy` around
-    // `TypeAlias`, so a hand-built `Legacy(TypeAlias)` at top-level
-    // bound dispatch fails with the bound-legacy key instead of
-    // silently running the raw arm. Nested compound bodies stay raw
-    // and never reach this gate.
-    assert_bound_legacy_fails_closed(
-        "TYPE T = STRING\n",
-        "TypeAlias",
-        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_TYPE_ALIAS,
     );
 }
 

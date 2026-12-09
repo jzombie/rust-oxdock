@@ -2252,14 +2252,12 @@ pub(crate) fn with_io<P: ProcessManager>(
 
 /// Bound `WITH_IO` inputs bundled: the bound bindings plus wrapped
 /// command alongside the raw mirror command (shape inspection for
-/// stream resolution rides raw, byte-identical) and the enclosing
-/// step for fail-closed coordinates plus assertion identity. One
-/// struct parameter, never positional soup.
+/// stream resolution rides raw, byte-identical) plus assertion
+/// identity. One struct parameter, never positional soup.
 pub(crate) struct WithIoBound<'a> {
     pub bindings: &'a [IoBinding],
     pub cmd: &'a BoundStepKind,
     pub raw_cmd: &'a StepKind,
-    pub bstep: &'a BoundStep,
     pub idx: usize,
     pub generation: usize,
 }
@@ -2280,7 +2278,6 @@ pub(crate) fn with_io_bound<P: ProcessManager>(
         bindings,
         cmd,
         raw_cmd,
-        bstep,
         idx,
         generation,
     } = args;
@@ -2304,7 +2301,6 @@ pub(crate) fn with_io_bound<P: ProcessManager>(
         super::steps::BoundDispatch {
             kind: cmd,
             raw: raw_cmd,
-            bstep,
             idx,
             generation,
         },
@@ -4012,7 +4008,6 @@ pub(crate) struct AssignCaptureBound<'a> {
     pub(crate) raw_cmd: &'a StepKind,
     pub(crate) is_const: bool,
     pub(crate) site: DefSite,
-    pub(crate) bstep: &'a BoundStep,
 }
 
 /// Bound mirror of [`assign_capture`]: the same `RETURN`-payload
@@ -4037,7 +4032,6 @@ pub(crate) fn assign_capture_bound<P: ProcessManager>(
         raw_cmd,
         is_const,
         site,
-        bstep,
     } = args;
     let peeled = peel_capture_bound(cx, cmd)?;
     assign_capture_with(
@@ -4056,7 +4050,6 @@ pub(crate) fn assign_capture_bound<P: ProcessManager>(
                 super::steps::BoundDispatch {
                     kind: cmd,
                     raw: raw_cmd,
-                    bstep,
                     idx,
                     generation,
                 },

@@ -298,14 +298,9 @@ pub struct BoundSwitchCase {
 
 /// Payload of one bound step: every `StepKind` family carries its
 /// pre-lowered payload (headers clone verbatim, bodies lower
-/// recursively, args pre-lower once). `Legacy` is terminal migration
-/// scaffolding, not a permanent kind: the binder never emits it (the
-/// lowering match is exhaustive with no wildcard), so bound dispatch
-/// reaching one is a binder bug and fails closed per family at
-/// top-level bound dispatch. The `Legacy` variant plus its gate table
-/// delete entirely in the raw-retirement slice with their pins. The
-/// key stays a verbatim `String` on `Env` (never a template); the
-/// `Run` command resolves through `resolve_bound_arg` plus the
+/// recursively, args pre-lower once). The key stays a verbatim
+/// `String` on `Env` (never a template); the `Run` command resolves
+/// through `resolve_bound_arg` plus the
 /// existing `expand_dsl_vars` post-pass, byte-identical to raw
 /// dispatch.
 #[derive(Debug, Clone, PartialEq)]
@@ -647,16 +642,12 @@ pub enum BoundStepKind {
         is_async: bool,
         body: Vec<BoundStep>,
     },
-    Legacy(oxdock_parser::StepKind),
 }
 
 impl BoundStep {
     /// Single needle-sync owner for the bound loop: migrated
     /// env-mutating leaves keep the raw needle rule, every other
-    /// migrated leaf skips it, and `Legacy` never syncs (all three
-    /// env-mutating shapes are migrated and their `Legacy` forms fail
-    /// closed in dispatch before the post-dispatch sync is reachable).
-    /// A new migrated leaf adds one arm here, never a restated
+    /// migrated leaf skips it. A new migrated leaf adds one arm here, never a restated
     /// `matches!` at the dispatch site.
     pub(crate) fn sync_env_needles(&self) -> bool {
         match &self.kind {
@@ -713,8 +704,7 @@ impl BoundStep {
             | BoundStepKind::WithIoBlock { .. }
             | BoundStepKind::AsyncBlock { .. }
             | BoundStepKind::RemoteBlock { .. }
-            | BoundStepKind::FuncDef { .. }
-            | BoundStepKind::Legacy(_) => false,
+            | BoundStepKind::FuncDef { .. } => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
             | BoundStepKind::IsolatedInheritEnv { .. } => true,

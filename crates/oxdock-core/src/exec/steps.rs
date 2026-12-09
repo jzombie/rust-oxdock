@@ -1819,20 +1819,18 @@ pub(super) fn execute_bound_program<P: ProcessManager>(
 }
 
 /// Bundled bound dispatch input: the bound kind plus its 1:1 raw
-/// mirror, the enclosing bound step (fail-closed coordinates), and
-/// the assertion generation plus step index. One struct parameter so
+/// mirror, and the assertion generation plus step index. One struct parameter so
 /// the top-level loop and the `WITH_IO` single-command wrapper ride
 /// the same dispatch identity without positional soup.
 pub(super) struct BoundDispatch<'a> {
     pub kind: &'a super::type_binder::BoundStepKind,
     pub raw: &'a StepKind,
-    pub bstep: &'a super::type_binder::BoundStep,
     pub idx: usize,
     pub generation: usize,
 }
 
-/// Single owner for bound kind dispatch: every migrated leaf plus the
-/// compound bodies plus the `Legacy` gate table lives in this one
+/// Single owner for bound kind dispatch: every leaf plus the
+/// compound bodies lives in this one
 /// match. The top-level bound loop rides it per step and the `WITH_IO`
 /// single-command wrapper rides it for the wrapped command, so inner
 /// dispatch never duplicates the match. New migrated leaves add
@@ -1845,7 +1843,6 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
     let BoundDispatch {
         kind,
         raw,
-        bstep,
         idx,
         generation,
     } = args;
@@ -2149,7 +2146,6 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
                         raw_cmd,
                         is_const: *is_const,
                         site,
-                        bstep,
                     },
                 ),
                 _ => Err(step_diag::eval_closure_missing_scope_diverged()),
@@ -2363,7 +2359,6 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
                         bindings,
                         cmd,
                         raw_cmd,
-                        bstep,
                         idx,
                         generation,
                     },
@@ -2496,97 +2491,6 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
                 _ => Err(step_diag::eval_closure_missing_scope_diverged()),
             }
         }
-        BoundStepKind::Legacy(kind) => {
-            // Terminal gate table: the binder never emits `Legacy`
-            // (the lowering match is exhaustive), so reaching one is
-            // a binder bug and fails closed per family. Exhaustive
-            // with no wildcard: every `StepKind` family has its arm.
-            // Deleted with the `Legacy` variant in the raw-retirement
-            // slice.
-            match kind {
-                StepKind::Echo(_) => Err(step_diag::eval_bound_legacy_echo(bstep)),
-                StepKind::Env { .. } => Err(step_diag::eval_bound_legacy_env(bstep)),
-                StepKind::Run(_) => Err(step_diag::eval_bound_legacy_run(bstep)),
-                StepKind::Workdir(_) => Err(step_diag::eval_bound_legacy_workdir(bstep)),
-                StepKind::Mkdir(_) => Err(step_diag::eval_bound_legacy_mkdir(bstep)),
-                StepKind::Exit(_) => Err(step_diag::eval_bound_legacy_exit(bstep)),
-                StepKind::Sleep { .. } => Err(step_diag::eval_bound_legacy_sleep(bstep)),
-                StepKind::Write { .. } => Err(step_diag::eval_bound_legacy_write(bstep)),
-                StepKind::Append { .. } => Err(step_diag::eval_bound_legacy_append(bstep)),
-                StepKind::SetExecutable { .. } => {
-                    Err(step_diag::eval_bound_legacy_set_executable(bstep))
-                }
-                StepKind::AppendLine { .. } => Err(step_diag::eval_bound_legacy_append_line(bstep)),
-                StepKind::Remove { .. } => Err(step_diag::eval_bound_legacy_remove(bstep)),
-                StepKind::Install { .. } => Err(step_diag::eval_bound_legacy_install(bstep)),
-                StepKind::Symlink { .. } => Err(step_diag::eval_bound_legacy_symlink(bstep)),
-                StepKind::Ls(_) => Err(step_diag::eval_bound_legacy_ls(bstep)),
-                StepKind::Read(_) => Err(step_diag::eval_bound_legacy_read(bstep)),
-                StepKind::Archive { .. } => Err(step_diag::eval_bound_legacy_archive(bstep)),
-                StepKind::Unarchive { .. } => Err(step_diag::eval_bound_legacy_unarchive(bstep)),
-                StepKind::CopyGit { .. } => Err(step_diag::eval_bound_legacy_copy_git(bstep)),
-                StepKind::Workspace(_) => Err(step_diag::eval_bound_legacy_workspace(bstep)),
-                StepKind::InheritEnv { .. } => Err(step_diag::eval_bound_legacy_inherit_env(bstep)),
-                StepKind::IsolatedInheritEnv { .. } => {
-                    Err(step_diag::eval_bound_legacy_isolated_inherit_env(bstep))
-                }
-                StepKind::ReadLine { .. } => Err(step_diag::eval_bound_legacy_read_line(bstep)),
-                StepKind::Prompt { .. } => Err(step_diag::eval_bound_legacy_prompt(bstep)),
-                StepKind::Set { .. } => Err(step_diag::eval_bound_legacy_set(bstep)),
-                StepKind::Await { .. } => Err(step_diag::eval_bound_legacy_await(bstep)),
-                StepKind::Cancel { .. } => Err(step_diag::eval_bound_legacy_cancel(bstep)),
-                StepKind::TypeAlias { .. } => Err(step_diag::eval_bound_legacy_type_alias(bstep)),
-                StepKind::Copy { .. } => Err(step_diag::eval_bound_legacy_copy(bstep)),
-                StepKind::RunExec { .. } => Err(step_diag::eval_bound_legacy_run_exec(bstep)),
-                StepKind::ListAppend { .. } => Err(step_diag::eval_bound_legacy_list_append(bstep)),
-                StepKind::AssertEq { .. } => Err(step_diag::eval_bound_legacy_assert_eq(bstep)),
-                StepKind::AssertNe { .. } => Err(step_diag::eval_bound_legacy_assert_ne(bstep)),
-                StepKind::AssertContains { .. } => {
-                    Err(step_diag::eval_bound_legacy_assert_contains(bstep))
-                }
-                StepKind::Expand { .. } => Err(step_diag::eval_bound_legacy_expand(bstep)),
-                StepKind::Bind {
-                    rhs: oxdock_parser::BindRhs::Expr(_),
-                    ..
-                } => Err(step_diag::eval_bound_legacy_bind(bstep)),
-                StepKind::Bind {
-                    rhs: oxdock_parser::BindRhs::Await { .. },
-                    ..
-                } => Err(step_diag::eval_bound_legacy_bind_await(bstep)),
-                StepKind::Bind {
-                    rhs: oxdock_parser::BindRhs::Capture(_),
-                    ..
-                } => Err(step_diag::eval_bound_legacy_bind_capture(bstep)),
-                StepKind::Bind {
-                    rhs: oxdock_parser::BindRhs::Async(_),
-                    ..
-                } => Err(step_diag::eval_bound_legacy_bind_async(bstep)),
-                StepKind::Break => Err(step_diag::eval_bound_legacy_break(bstep)),
-                StepKind::Continue => Err(step_diag::eval_bound_legacy_continue(bstep)),
-                StepKind::Return { .. } => Err(step_diag::eval_bound_legacy_return(bstep)),
-                StepKind::Isolated { .. } => Err(step_diag::eval_bound_legacy_isolated(bstep)),
-                StepKind::While { .. } => Err(step_diag::eval_bound_legacy_while(bstep)),
-                StepKind::If { .. } => Err(step_diag::eval_bound_legacy_if(bstep)),
-                StepKind::For { .. } => Err(step_diag::eval_bound_legacy_for(bstep)),
-                StepKind::Timeout { .. } => Err(step_diag::eval_bound_legacy_timeout(bstep)),
-                StepKind::Fail { .. } => Err(step_diag::eval_bound_legacy_fail(bstep)),
-                StepKind::Switch { .. } => Err(step_diag::eval_bound_legacy_switch(bstep)),
-                StepKind::WithIo { .. } => Err(step_diag::eval_bound_legacy_with_io(bstep)),
-                StepKind::Call { .. } => Err(step_diag::eval_bound_legacy_call(bstep)),
-                StepKind::ImportFile { .. } => Err(step_diag::eval_bound_legacy_import_file(bstep)),
-                StepKind::ImportFuncs { .. } => {
-                    Err(step_diag::eval_bound_legacy_import_funcs(bstep))
-                }
-                StepKind::WithIoBlock { .. } => {
-                    Err(step_diag::eval_bound_legacy_with_io_block(bstep))
-                }
-                StepKind::AsyncBlock { .. } => Err(step_diag::eval_bound_legacy_async_block(bstep)),
-                StepKind::RemoteBlock { .. } => {
-                    Err(step_diag::eval_bound_legacy_remote_block(bstep))
-                }
-                StepKind::FuncDef { .. } => Err(step_diag::eval_bound_legacy_func_def(bstep)),
-            }
-        }
     }
 }
 
@@ -2665,7 +2569,6 @@ fn execute_bound_inner<P: ProcessManager>(
                     BoundDispatch {
                         kind: &bstep.kind,
                         raw: &steps[step_idx].kind,
-                        bstep,
                         idx: step_idx,
                         generation: step_generation,
                     },
