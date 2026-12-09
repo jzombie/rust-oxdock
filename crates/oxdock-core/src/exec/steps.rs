@@ -2270,6 +2270,23 @@ fn execute_bound_inner<P: ProcessManager>(
                             _ => Err(step_diag::eval_closure_missing_scope_diverged()),
                         }
                     }
+                    BoundStepKind::Timeout { duration, body } => {
+                        // Same 1:1 mirror contract: the duration
+                        // resolves through the shared bound arg reader
+                        // (byte-identical to raw) and the raw body
+                        // carries spans and needles while the bound body
+                        // dispatches. A non-`Timeout` raw step here is a
+                        // binder bug, failed closed on the scope
+                        // divergence key.
+                        let duration =
+                            super::args::resolve_bound_arg_as_duration(duration, &mut cx)?;
+                        match &steps[step_idx].kind {
+                            StepKind::Timeout { body: raw_body, .. } => {
+                                handlers::timeout_bound(&mut cx, &duration, body, raw_body)
+                            }
+                            _ => Err(step_diag::eval_closure_missing_scope_diverged()),
+                        }
+                    }
                     BoundStepKind::Legacy(kind) => {
                         // Single gate table for migrated families: the
                         // binder never emits `Legacy` around these, so
@@ -2417,6 +2434,9 @@ fn execute_bound_inner<P: ProcessManager>(
                             }
                             StepKind::For { .. } => {
                                 return Err(step_diag::eval_bound_legacy_for(bstep));
+                            }
+                            StepKind::Timeout { .. } => {
+                                return Err(step_diag::eval_bound_legacy_timeout(bstep));
                             }
                             _ => {}
                         }

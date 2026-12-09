@@ -11613,6 +11613,274 @@ fn bound_legacy_for_fails_closed() {
 }
 
 #[test]
+fn bound_timeout_serves_inner_embed() {
+    // Bound-Timeout serve pin: the fifth recursive body. Lowering maps
+    // the duration once plus the body through the same owner, so both
+    // the retained `duration` and the inner `Echo` carry pre-lowered
+    // embeds. Two-phase by construction: the untampered bound rejects
+    // with the invalid-duration key (load-bearing against no-op
+    // dispatch: a dropped arm returns `Ok` here and fails the
+    // `expect_err`), and the tampered bound runs green on a fresh
+    // state (serving either slot stale keeps the rejection and fails
+    // the `expect`). A lowering neuter emitting `Legacy(Timeout)`
+    // fails closed at the new gate; a dispatch neuter skipping the
+    // body serves empty output; a stale-duration neuter resolving the
+    // raw step's `Arg` instead of the bound `duration` keeps Phase 2
+    // invalid and fails the green run.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        LET $u: STRING = "s"
+        TIMEOUT "bad{{ $u }}" {
+            ECHO "hi world"
+        }
+    "#})
+    .expect("parse ok");
+    let mut state = create_exec_state(MockFs::new());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Phase 1: the untampered duration renders "bads", so the bound
+    // run rejects with the invalid-duration key.
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    assert!(
+        !bound
+            .iter()
+            .find_map(|step| {
+                if let super::type_binder::BoundStepKind::Timeout { .. } = &step.kind {
+                    Some(step.sync_env_needles())
+                } else {
+                    None
+                }
+            })
+            .expect("timeout lowers to BoundStepKind::Timeout"),
+        "timeout never syncs assertion needles"
+    );
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("untampered bad duration must reject");
+    assert_eq!(
+        err.key(),
+        oxdock_parser::diagnostics::KEY_DSL_VALIDATION_INVALID_TIMEOUT_DURATION,
+        "bound dispatch serves the embedded duration: {err:?}"
+    );
+    // Tamper both retained embeds in place: the duration converges to
+    // the valid "30s" while the echo converges to "tampered world".
+    // Re-lowering the step sources would render "bads" plus "hi
+    // world"; the embeds render "30s" plus "tampered world".
+    let retained = Arc::get_mut(&mut state.closure).expect("retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let (duration, echo) = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Timeout { duration, body } = &mut step.kind {
+                let echo = body.iter_mut().find_map(|inner| {
+                    if let super::type_binder::BoundStepKind::Echo(arg) = &mut inner.kind {
+                        Some(arg)
+                    } else {
+                        None
+                    }
+                });
+                Some((duration, echo))
+            } else {
+                None
+            }
+        })
+        .expect("timeout lowers its duration plus echo");
+    tamper_bound_template(duration, "bad", "30");
+    let echo = echo.expect("timeout body lowers its echo");
+    tamper_bound_template(echo, "hi world", "tampered world");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    // Phase 2: a fresh state runs the tampered bound green.
+    let mut served = create_exec_state(MockFs::new());
+    super::closure::compile_closure(&mut served, &steps).expect("closure compiles");
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut served,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run serves both embedded templates");
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "tampered world\n",
+        "bound dispatch serves the retained duration plus inner embed"
+    );
+}
+
+#[test]
+fn bound_timeout_propagates_flow() {
+    // Bound-Timeout Flow pin: the inner executor returns its flow
+    // unexamined, mirroring raw. Compiles `TIMEOUT 30s { ECHO "hi" }`,
+    // asserts lowering produced the inner `Echo` (not `Legacy`), then
+    // swaps the inner kind for `Break` and asserts `Flow::Break`
+    // propagates out of the bound `Timeout` with the inner index. A
+    // top-level `BREAK` never compiles, so the inner signal is placed
+    // by hand; lowering of `Break` itself rides the B20 pin. A swallow
+    // neuter (`Ok(Flow::Done)` at the dispatch arm) runs green instead
+    // of propagating and fails the `matches!`.
+    let steps = crate::parse_script(indoc! {r#"
+        TIMEOUT 30s {
+            ECHO "hi"
+        }
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let body = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Timeout { body, .. } = &mut step.kind {
+                Some(body)
+            } else {
+                None
+            }
+        })
+        .expect("timeout lowers to BoundStepKind::Timeout");
+    assert!(
+        matches!(body[0].kind, super::type_binder::BoundStepKind::Echo(_)),
+        "timeout body lowers its echo before the break swap",
+    );
+    body[0].kind = super::type_binder::BoundStepKind::Break;
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    let flow = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    assert!(
+        matches!(flow, super::steps::Flow::Break { idx: 0 }),
+        "bound dispatch propagates the inner break with its index, got {flow:?}",
+    );
+}
+
+#[test]
+fn bound_timeout_body_error_passes_through() {
+    // Bound-Timeout disarm pin: a fast body failure surfaces its own
+    // error unwrapped when the deadline never fired, mirroring the raw
+    // `timeout_body_error_passes_through_without_firing` gate. Compiles
+    // `TIMEOUT 30s { EXIT 3 }` (a natural failing body, no hand
+    // placement) and asserts the `EXIT` key plus the absence of the
+    // `TIMEOUT` deadline prefix, pinning the shared `timeout_with`
+    // disarm path on the bound executor. A rewrap neuter prefixing
+    // every body error with the deadline key fails the `!contains`.
+    let steps = crate::parse_script(indoc! {r#"
+        TIMEOUT 30s {
+            EXIT 3
+        }
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("exiting body must fail the bound run");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_EVAL_EXIT_REQUESTED,
+        "fast body failure surfaces the exit key: {err:?}"
+    );
+    assert!(
+        format!("{err:#}").contains("EXIT requested with code 3"),
+        "unexpected error: {err:#}"
+    );
+    assert!(
+        !format!("{err:#}").contains("TIMEOUT"),
+        "fast failure must not be wrapped as a timeout: {err:#}"
+    );
+}
+
+#[test]
+fn bound_legacy_timeout_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around `Timeout`,
+    // so a hand-built `Legacy(Timeout)` at top-level bound dispatch fails
+    // with the bound-legacy key instead of silently running the raw
+    // arm. Rides the shared script harness (a lone `TIMEOUT` with a
+    // literal duration compiles at top level).
+    assert_bound_legacy_fails_closed(
+        indoc! {r#"
+            TIMEOUT 30s {
+                ECHO "hi"
+            }
+        "#},
+        "Timeout",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_TIMEOUT,
+    );
+}
+
+#[test]
 fn bound_workspace_serves_static_target() {
     // Bound-Workspace pin: the entry unit lowers the static
     // `WorkspaceTarget` once at bind; the test asserts the lowered

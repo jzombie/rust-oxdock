@@ -482,6 +482,18 @@ pub enum BoundStepKind {
         in_expr: oxdock_parser::Expr,
         body: Vec<BoundStep>,
     },
+    /// Deadline carrier: `TIMEOUT` pre-lowers its duration once
+    /// (resolution stays in the shared arg reader, byte-identical to
+    /// raw) and binds its body recursively, so inner leaves dispatch
+    /// bound (unmigrated inner compounds ride the `Legacy` raw
+    /// re-dispatch through the carried raw slice). Arming, scoped
+    /// execution, and disarming stay in the shared handler owner, so
+    /// the deadline lifecycle lives once no matter how many executors
+    /// ride below; `Flow` propagates unexamined, exactly like raw.
+    Timeout {
+        duration: BoundArg,
+        body: Vec<BoundStep>,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -536,6 +548,7 @@ impl BoundStep {
             | BoundStepKind::While { .. }
             | BoundStepKind::If { .. }
             | BoundStepKind::For { .. }
+            | BoundStepKind::Timeout { .. }
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -820,6 +833,14 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
                     var: var.clone(),
                     var_type: var_type.clone(),
                     in_expr: in_expr.clone(),
+                    body: lower_bound_steps(body),
+                },
+                // Fifth recursive body: the duration pre-lowers once
+                // (resolution stays in the shared arg reader,
+                // byte-identical to raw) and the body lowers through
+                // the same owner, so bound and raw stay 1:1.
+                StepKind::Timeout { duration, body } => BoundStepKind::Timeout {
+                    duration: lower_bound_arg(duration),
                     body: lower_bound_steps(body),
                 },
                 _ => BoundStepKind::Legacy(step.kind.clone()),

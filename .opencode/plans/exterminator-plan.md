@@ -2523,6 +2523,74 @@ sources ok), `cargo doc --workspace --no-deps
 --document-private-items` clean. B2-B24 SHAs stamp on explicit user
 commit request.
 
+Slice B25 landed (uncommitted, Timeout bound end to end): the fifth
+recursive body carrier and first deadline guard. `BoundStepKind` gains
+`Timeout { duration: BoundArg, body: Vec<BoundStep> }`, pre-lowering
+the duration once (resolution stays in the shared arg reader via the
+existing `resolve_bound_arg_as_duration` owner, byte-identical to raw)
+and the body through the same `lower_bound_steps` owner, so bound and
+raw stay 1:1 at every depth with no second walk; `sync_env_needles`
+lists it under `false` (the scoped body frame pops, so no persistent
+env mutation escapes); dispatch resolves the duration through the
+bound reader before touching the raw mirror, then resolves the raw
+body from the carried 1:1 raw `Timeout` (a non-`Timeout` raw step there
+is a binder bug, failed closed on the existing
+`dsl.eval.closure_missing_scope_diverged` key), and calls the new
+`handlers::timeout_bound` with the bound body plus its raw mirror
+(positional, mirroring `isolated_bound`/`while_loop_bound` — no new
+struct parameter, the deadline shape is only duration plus body).
+Both raw `timeout` and bound `timeout_bound` ride the single-owner
+`handlers::timeout_with` (watchdog arm, body run, disarm-plus-deadline
+mapping live once; each caller passes only its inner run over its own
+executor). The raw path is a verbatim mechanical ride (proven by the
+untouched timeout suite — within-deadline completion, fast-error
+pass-through, nested-func validation — going green over the new
+owner). `Legacy(Timeout)` fails closed with the new
+`dsl.eval.bound_legacy_timeout` key via the one-line delegator plus
+one gate-table arm. Unmigrated inner compounds keep working inside
+bound `Timeout` through the carried raw slice's `Legacy` raw
+re-dispatch. Pins: `bound_timeout_serves_inner_embed` (two-phase:
+parse `IMPORT [STD]` plus `LET $u: STRING = "s"` plus `TIMEOUT "bad{{
+$u }}" { ECHO "hi world" }`; Phase 1 executes the untampered bound
+and asserts rejection with the parser's invalid-duration key
+`dsl.validation.invalid_timeout_duration`, proving the run reaches
+duration resolution through the bound reader; then tamper both
+retained embeds in place via the shared `tamper_bound_template` owner
+(`"bad"` -> `"30"`, `"hi world"` -> `"tampered world"`) and Phase 2
+runs the tampered bound green on a fresh `ExecState`, asserting
+`"tampered world\n"`, so lowering, duration pre-lowering, and inner
+dispatch stay wired in one pin; also asserts `sync_env_needles:
+false`); `bound_timeout_propagates_flow` (compile `TIMEOUT 30s { ECHO
+"hi" }`, assert lowering produced the inner `Echo`, swap the inner
+kind for `Break`, assert `Flow::Break { idx: 0 }` escapes the bound
+`Timeout` with the inner index; a top-level `BREAK` never compiles, so
+the signal is placed by hand while lowering of `Break` rides the B20
+pin); `bound_timeout_body_error_passes_through` (compile `TIMEOUT 30s
+{ EXIT 3 }` naturally, assert `err.key()` is `dsl.eval.exit_requested`
+plus the `EXIT` message plus the absence of the `TIMEOUT` deadline
+prefix, pinning the shared disarm pass-through on the bound executor);
+`bound_legacy_timeout_fails_closed` via the shared script harness (a
+lone `TIMEOUT` with a literal duration compiles at top level).
+Neuters: lowering neuter (emit `Legacy(Timeout)`) fails all three
+serve pins at the fail-closed gate; constant-duration lowering neuter
+(fixed `"30s"` template) keeps Phase 1 green and fails the
+`expect_err`; stale-duration dispatch neuter (resolving the raw step's
+`Arg` instead of the bound `duration`) keeps Phase 1 rejecting and
+fails the Phase 2 green run with the invalid-duration key on `"bads"`;
+skip-body dispatch neuter emits empty output and fails all three (the
+flow pin gets `Done` instead of `Break`, the error pin goes green-run
+instead of erring — documented complementary); swallow neuter
+(`map(|_| Flow::Done)` in `timeout_with`) leaves the serve pin green
+and fails only the flow pin; swapped key fails the fail-closed pin;
+byte-clean restores verified (md5, `cp` restore, never `git checkout`).
+One hundred three bound pins green. Gates: `cargo test --workspace --tests --no-fail-fast`
+3107/0 across 69 suites, `cargo clippy --workspace --all-targets
+--all-features -- -D warnings` clean, `cargo fmt --check` clean,
+`cargo deny check` green (advisories ok, bans ok, licenses ok,
+sources ok), `cargo doc --workspace --no-deps
+--document-private-items` clean. B2-B25 SHAs stamp on explicit user
+commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

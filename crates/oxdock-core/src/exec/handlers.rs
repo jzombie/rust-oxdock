@@ -6040,20 +6040,68 @@ pub(crate) fn timeout<P: ProcessManager>(
     duration: &std::time::Duration,
     body: &[Step],
 ) -> DiagnosticResult<Flow> {
-    let guard = arm_deadline(cx, Some(*duration));
-    let result = super::steps::execute_scoped_steps(
-        cx.state,
-        cx.process,
-        body,
-        cx.stdin.clone(),
-        cx.expose_stdin,
-        cx.out.clone(),
-        cx.err.clone(),
-        cx.out_pipe.clone(),
-        cx.stdin_pipe.clone(),
-        true,
-    );
-    disarm_deadline(cx, guard, Some(*duration), result)
+    timeout_with(cx, *duration, |cx| {
+        super::steps::execute_scoped_steps(
+            cx.state,
+            cx.process,
+            body,
+            cx.stdin.clone(),
+            cx.expose_stdin,
+            cx.out.clone(),
+            cx.err.clone(),
+            cx.out_pipe.clone(),
+            cx.stdin_pipe.clone(),
+            true,
+        )
+    })
+}
+
+/// Single owner for the `TIMEOUT` deadline lifecycle: arm the
+/// watchdog, run the body, disarm (joining the watchdog and turning a
+/// fired deadline into the standard deadline error). Raw and bound
+/// share it, so the arm-plus-disarm rule lives once no matter how many
+/// executors ride below; each caller passes only its inner run.
+fn timeout_with<P, F>(
+    cx: &mut StepCtx<'_, P>,
+    duration: std::time::Duration,
+    run_body: F,
+) -> DiagnosticResult<Flow>
+where
+    P: ProcessManager,
+    F: FnOnce(&mut StepCtx<'_, P>) -> DiagnosticResult<Flow>,
+{
+    let guard = arm_deadline(cx, Some(duration));
+    let result = run_body(cx);
+    disarm_deadline(cx, guard, Some(duration), result)
+}
+
+/// Bound mirror of [`timeout`]: the same deadline lifecycle around the
+/// bound scoped executor. The bound body dispatches (unmigrated inner
+/// compounds ride the carried raw slice through the `Legacy`
+/// re-dispatch); the raw slice carries needle windows and error spans.
+/// `Flow` propagates unexamined and the deadline disarms on every
+/// path, exactly like the raw owner.
+pub(crate) fn timeout_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    duration: &std::time::Duration,
+    bound: &[BoundStep],
+    raw: &[Step],
+) -> DiagnosticResult<Flow> {
+    timeout_with(cx, *duration, |cx| {
+        super::steps::execute_bound_scoped_steps(super::steps::BoundProgramArgs {
+            state: cx.state,
+            process: cx.process,
+            bound,
+            steps: raw,
+            stdin: cx.stdin.clone(),
+            expose_stdin: cx.expose_stdin,
+            out: cx.out.clone(),
+            err: cx.err.clone(),
+            out_pipe: cx.out_pipe.clone(),
+            stdin_pipe: cx.stdin_pipe.clone(),
+            wait_at_end: true,
+        })
+    })
 }
 
 /// RAII scope for `ISOLATED` bodies: snapshots the script env, clears it,
