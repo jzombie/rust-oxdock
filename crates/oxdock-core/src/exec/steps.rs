@@ -2374,7 +2374,8 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
         BoundStepKind::Call { name, args } => {
             // Statement call: arguments evaluate in the shared
             // call owner, byte-identical to raw; the callee body
-            // stays raw until `FUNC` migrates. The return value
+            // dispatches bound when the definition stored one (all
+            // bound definitions do), else raw. The return value
             // discards, exactly like the raw statement arm.
             let _ = handlers::call_func_value(&mut cx, name, args)?;
             Ok(Flow::Done)
@@ -2461,223 +2462,130 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
                 _ => Err(step_diag::eval_closure_missing_scope_diverged()),
             }
         }
+        BoundStepKind::FuncDef {
+            name,
+            params,
+            return_type,
+            is_async,
+            body,
+        } => {
+            // Function definition: the header borrows straight into
+            // the shared define owner; the bound body stores
+            // alongside the raw mirror so calls dispatch bound.
+            // Length divergence fails closed synchronously inside the
+            // handler owner, before any registry side effect. A
+            // non-`FuncDef` raw step here is a binder bug, failed
+            // closed on the scope divergence key.
+            let site = cx.site;
+            match raw {
+                StepKind::FuncDef { body: raw_body, .. } => {
+                    handlers::func_def_bound(
+                        &mut cx,
+                        handlers::FuncDefBound {
+                            name,
+                            params,
+                            return_type,
+                            is_async: *is_async,
+                            body,
+                            raw_body,
+                            site,
+                        },
+                    )?;
+                    Ok(Flow::Done)
+                }
+                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
+            }
+        }
         BoundStepKind::Legacy(kind) => {
-            // Single gate table for migrated families: the
-            // binder never emits `Legacy` around these, so
-            // reaching one is a binder bug and fails closed.
-            // Every other kind falls through to the raw
-            // re-dispatch below. A new migrated leaf adds one
-            // arm here, never another `if matches!`.
+            // Terminal gate table: the binder never emits `Legacy`
+            // (the lowering match is exhaustive), so reaching one is
+            // a binder bug and fails closed per family. Exhaustive
+            // with no wildcard: every `StepKind` family has its arm.
+            // Deleted with the `Legacy` variant in the raw-retirement
+            // slice.
             match kind {
-                StepKind::Echo(_) => {
-                    return Err(step_diag::eval_bound_legacy_echo(bstep));
-                }
-                StepKind::Env { .. } => {
-                    return Err(step_diag::eval_bound_legacy_env(bstep));
-                }
-                StepKind::Run(_) => {
-                    return Err(step_diag::eval_bound_legacy_run(bstep));
-                }
-                StepKind::Workdir(_) => {
-                    return Err(step_diag::eval_bound_legacy_workdir(bstep));
-                }
-                StepKind::Mkdir(_) => {
-                    return Err(step_diag::eval_bound_legacy_mkdir(bstep));
-                }
-                StepKind::Exit(_) => {
-                    return Err(step_diag::eval_bound_legacy_exit(bstep));
-                }
-                StepKind::Sleep { .. } => {
-                    return Err(step_diag::eval_bound_legacy_sleep(bstep));
-                }
-                StepKind::Write { .. } => {
-                    return Err(step_diag::eval_bound_legacy_write(bstep));
-                }
-                StepKind::Append { .. } => {
-                    return Err(step_diag::eval_bound_legacy_append(bstep));
-                }
+                StepKind::Echo(_) => Err(step_diag::eval_bound_legacy_echo(bstep)),
+                StepKind::Env { .. } => Err(step_diag::eval_bound_legacy_env(bstep)),
+                StepKind::Run(_) => Err(step_diag::eval_bound_legacy_run(bstep)),
+                StepKind::Workdir(_) => Err(step_diag::eval_bound_legacy_workdir(bstep)),
+                StepKind::Mkdir(_) => Err(step_diag::eval_bound_legacy_mkdir(bstep)),
+                StepKind::Exit(_) => Err(step_diag::eval_bound_legacy_exit(bstep)),
+                StepKind::Sleep { .. } => Err(step_diag::eval_bound_legacy_sleep(bstep)),
+                StepKind::Write { .. } => Err(step_diag::eval_bound_legacy_write(bstep)),
+                StepKind::Append { .. } => Err(step_diag::eval_bound_legacy_append(bstep)),
                 StepKind::SetExecutable { .. } => {
-                    return Err(step_diag::eval_bound_legacy_set_executable(bstep));
+                    Err(step_diag::eval_bound_legacy_set_executable(bstep))
                 }
-                StepKind::AppendLine { .. } => {
-                    return Err(step_diag::eval_bound_legacy_append_line(bstep));
-                }
-                StepKind::Remove { .. } => {
-                    return Err(step_diag::eval_bound_legacy_remove(bstep));
-                }
-                StepKind::Install { .. } => {
-                    return Err(step_diag::eval_bound_legacy_install(bstep));
-                }
-                StepKind::Symlink { .. } => {
-                    return Err(step_diag::eval_bound_legacy_symlink(bstep));
-                }
-                StepKind::Ls(_) => {
-                    return Err(step_diag::eval_bound_legacy_ls(bstep));
-                }
-                StepKind::Read(_) => {
-                    return Err(step_diag::eval_bound_legacy_read(bstep));
-                }
-                StepKind::Archive { .. } => {
-                    return Err(step_diag::eval_bound_legacy_archive(bstep));
-                }
-                StepKind::Unarchive { .. } => {
-                    return Err(step_diag::eval_bound_legacy_unarchive(bstep));
-                }
-                StepKind::CopyGit { .. } => {
-                    return Err(step_diag::eval_bound_legacy_copy_git(bstep));
-                }
-                StepKind::Workspace(_) => {
-                    return Err(step_diag::eval_bound_legacy_workspace(bstep));
-                }
-                StepKind::InheritEnv { .. } => {
-                    return Err(step_diag::eval_bound_legacy_inherit_env(bstep));
-                }
+                StepKind::AppendLine { .. } => Err(step_diag::eval_bound_legacy_append_line(bstep)),
+                StepKind::Remove { .. } => Err(step_diag::eval_bound_legacy_remove(bstep)),
+                StepKind::Install { .. } => Err(step_diag::eval_bound_legacy_install(bstep)),
+                StepKind::Symlink { .. } => Err(step_diag::eval_bound_legacy_symlink(bstep)),
+                StepKind::Ls(_) => Err(step_diag::eval_bound_legacy_ls(bstep)),
+                StepKind::Read(_) => Err(step_diag::eval_bound_legacy_read(bstep)),
+                StepKind::Archive { .. } => Err(step_diag::eval_bound_legacy_archive(bstep)),
+                StepKind::Unarchive { .. } => Err(step_diag::eval_bound_legacy_unarchive(bstep)),
+                StepKind::CopyGit { .. } => Err(step_diag::eval_bound_legacy_copy_git(bstep)),
+                StepKind::Workspace(_) => Err(step_diag::eval_bound_legacy_workspace(bstep)),
+                StepKind::InheritEnv { .. } => Err(step_diag::eval_bound_legacy_inherit_env(bstep)),
                 StepKind::IsolatedInheritEnv { .. } => {
-                    return Err(step_diag::eval_bound_legacy_isolated_inherit_env(bstep));
+                    Err(step_diag::eval_bound_legacy_isolated_inherit_env(bstep))
                 }
-                StepKind::ReadLine { .. } => {
-                    return Err(step_diag::eval_bound_legacy_read_line(bstep));
-                }
-                StepKind::Prompt { .. } => {
-                    return Err(step_diag::eval_bound_legacy_prompt(bstep));
-                }
-                StepKind::Set { .. } => {
-                    return Err(step_diag::eval_bound_legacy_set(bstep));
-                }
-                StepKind::Await { .. } => {
-                    return Err(step_diag::eval_bound_legacy_await(bstep));
-                }
-                StepKind::Cancel { .. } => {
-                    return Err(step_diag::eval_bound_legacy_cancel(bstep));
-                }
-                StepKind::TypeAlias { .. } => {
-                    return Err(step_diag::eval_bound_legacy_type_alias(bstep));
-                }
-                StepKind::Copy { .. } => {
-                    return Err(step_diag::eval_bound_legacy_copy(bstep));
-                }
-                StepKind::RunExec { .. } => {
-                    return Err(step_diag::eval_bound_legacy_run_exec(bstep));
-                }
-                StepKind::ListAppend { .. } => {
-                    return Err(step_diag::eval_bound_legacy_list_append(bstep));
-                }
-                StepKind::AssertEq { .. } => {
-                    return Err(step_diag::eval_bound_legacy_assert_eq(bstep));
-                }
-                StepKind::AssertNe { .. } => {
-                    return Err(step_diag::eval_bound_legacy_assert_ne(bstep));
-                }
+                StepKind::ReadLine { .. } => Err(step_diag::eval_bound_legacy_read_line(bstep)),
+                StepKind::Prompt { .. } => Err(step_diag::eval_bound_legacy_prompt(bstep)),
+                StepKind::Set { .. } => Err(step_diag::eval_bound_legacy_set(bstep)),
+                StepKind::Await { .. } => Err(step_diag::eval_bound_legacy_await(bstep)),
+                StepKind::Cancel { .. } => Err(step_diag::eval_bound_legacy_cancel(bstep)),
+                StepKind::TypeAlias { .. } => Err(step_diag::eval_bound_legacy_type_alias(bstep)),
+                StepKind::Copy { .. } => Err(step_diag::eval_bound_legacy_copy(bstep)),
+                StepKind::RunExec { .. } => Err(step_diag::eval_bound_legacy_run_exec(bstep)),
+                StepKind::ListAppend { .. } => Err(step_diag::eval_bound_legacy_list_append(bstep)),
+                StepKind::AssertEq { .. } => Err(step_diag::eval_bound_legacy_assert_eq(bstep)),
+                StepKind::AssertNe { .. } => Err(step_diag::eval_bound_legacy_assert_ne(bstep)),
                 StepKind::AssertContains { .. } => {
-                    return Err(step_diag::eval_bound_legacy_assert_contains(bstep));
+                    Err(step_diag::eval_bound_legacy_assert_contains(bstep))
                 }
-                StepKind::Expand { .. } => {
-                    return Err(step_diag::eval_bound_legacy_expand(bstep));
-                }
+                StepKind::Expand { .. } => Err(step_diag::eval_bound_legacy_expand(bstep)),
                 StepKind::Bind {
                     rhs: oxdock_parser::BindRhs::Expr(_),
                     ..
-                } => {
-                    return Err(step_diag::eval_bound_legacy_bind(bstep));
-                }
+                } => Err(step_diag::eval_bound_legacy_bind(bstep)),
                 StepKind::Bind {
                     rhs: oxdock_parser::BindRhs::Await { .. },
                     ..
-                } => {
-                    return Err(step_diag::eval_bound_legacy_bind_await(bstep));
-                }
+                } => Err(step_diag::eval_bound_legacy_bind_await(bstep)),
                 StepKind::Bind {
                     rhs: oxdock_parser::BindRhs::Capture(_),
                     ..
-                } => {
-                    return Err(step_diag::eval_bound_legacy_bind_capture(bstep));
-                }
+                } => Err(step_diag::eval_bound_legacy_bind_capture(bstep)),
                 StepKind::Bind {
                     rhs: oxdock_parser::BindRhs::Async(_),
                     ..
-                } => {
-                    return Err(step_diag::eval_bound_legacy_bind_async(bstep));
-                }
-                StepKind::Break => {
-                    return Err(step_diag::eval_bound_legacy_break(bstep));
-                }
-                StepKind::Continue => {
-                    return Err(step_diag::eval_bound_legacy_continue(bstep));
-                }
-                StepKind::Return { .. } => {
-                    return Err(step_diag::eval_bound_legacy_return(bstep));
-                }
-                StepKind::Isolated { .. } => {
-                    return Err(step_diag::eval_bound_legacy_isolated(bstep));
-                }
-                StepKind::While { .. } => {
-                    return Err(step_diag::eval_bound_legacy_while(bstep));
-                }
-                StepKind::If { .. } => {
-                    return Err(step_diag::eval_bound_legacy_if(bstep));
-                }
-                StepKind::For { .. } => {
-                    return Err(step_diag::eval_bound_legacy_for(bstep));
-                }
-                StepKind::Timeout { .. } => {
-                    return Err(step_diag::eval_bound_legacy_timeout(bstep));
-                }
-                StepKind::Fail { .. } => {
-                    return Err(step_diag::eval_bound_legacy_fail(bstep));
-                }
-                StepKind::Switch { .. } => {
-                    return Err(step_diag::eval_bound_legacy_switch(bstep));
-                }
-                StepKind::WithIo { .. } => {
-                    return Err(step_diag::eval_bound_legacy_with_io(bstep));
-                }
-                StepKind::Call { .. } => {
-                    return Err(step_diag::eval_bound_legacy_call(bstep));
-                }
-                StepKind::ImportFile { .. } => {
-                    return Err(step_diag::eval_bound_legacy_import_file(bstep));
-                }
+                } => Err(step_diag::eval_bound_legacy_bind_async(bstep)),
+                StepKind::Break => Err(step_diag::eval_bound_legacy_break(bstep)),
+                StepKind::Continue => Err(step_diag::eval_bound_legacy_continue(bstep)),
+                StepKind::Return { .. } => Err(step_diag::eval_bound_legacy_return(bstep)),
+                StepKind::Isolated { .. } => Err(step_diag::eval_bound_legacy_isolated(bstep)),
+                StepKind::While { .. } => Err(step_diag::eval_bound_legacy_while(bstep)),
+                StepKind::If { .. } => Err(step_diag::eval_bound_legacy_if(bstep)),
+                StepKind::For { .. } => Err(step_diag::eval_bound_legacy_for(bstep)),
+                StepKind::Timeout { .. } => Err(step_diag::eval_bound_legacy_timeout(bstep)),
+                StepKind::Fail { .. } => Err(step_diag::eval_bound_legacy_fail(bstep)),
+                StepKind::Switch { .. } => Err(step_diag::eval_bound_legacy_switch(bstep)),
+                StepKind::WithIo { .. } => Err(step_diag::eval_bound_legacy_with_io(bstep)),
+                StepKind::Call { .. } => Err(step_diag::eval_bound_legacy_call(bstep)),
+                StepKind::ImportFile { .. } => Err(step_diag::eval_bound_legacy_import_file(bstep)),
                 StepKind::ImportFuncs { .. } => {
-                    return Err(step_diag::eval_bound_legacy_import_funcs(bstep));
+                    Err(step_diag::eval_bound_legacy_import_funcs(bstep))
                 }
                 StepKind::WithIoBlock { .. } => {
-                    return Err(step_diag::eval_bound_legacy_with_io_block(bstep));
+                    Err(step_diag::eval_bound_legacy_with_io_block(bstep))
                 }
-                StepKind::AsyncBlock { .. } => {
-                    return Err(step_diag::eval_bound_legacy_async_block(bstep));
-                }
+                StepKind::AsyncBlock { .. } => Err(step_diag::eval_bound_legacy_async_block(bstep)),
                 StepKind::RemoteBlock { .. } => {
-                    return Err(step_diag::eval_bound_legacy_remote_block(bstep));
+                    Err(step_diag::eval_bound_legacy_remote_block(bstep))
                 }
-                _ => {}
+                StepKind::FuncDef { .. } => Err(step_diag::eval_bound_legacy_func_def(bstep)),
             }
-            let StepCtx {
-                state,
-                process,
-                stdin,
-                expose_stdin,
-                out,
-                err,
-                out_pipe,
-                stdin_pipe,
-                tty,
-                site,
-            } = cx;
-            execute_single_step_with_generation(SingleStepArgs {
-                state,
-                process,
-                cmd: kind,
-                generation,
-                idx,
-                stdin,
-                expose_stdin,
-                out,
-                err,
-                out_pipe,
-                stdin_pipe,
-                tty,
-                site,
-            })
         }
     }
 }
@@ -2687,12 +2595,10 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
 /// shared reap tail. One `drive_step` call per iteration over one
 /// header-built `StepView` and one `StepCtx`: migrated leaves
 /// resolve their embedded payloads (the embed is the single
-/// source: no retention lookup, no re-lower); `Legacy` reuses
-/// single-step dispatch on its embedded kind, and a `Legacy` holding a migrated kind fails closed instead
-/// of silently running the raw arm. Length divergence between the
-/// bound sequence and the raw slice fails closed before the first
-/// dispatch. New leaves add handler lines inside `dispatch_bound_kind`
-/// only.
+/// source: no retention lookup, no re-lower). Length divergence
+/// between the bound sequence and the raw slice fails closed before
+/// the first dispatch. New leaves add handler lines inside
+/// `dispatch_bound_kind` only.
 fn execute_bound_inner<P: ProcessManager>(
     args: BoundInnerArgs<'_, '_, P>,
 ) -> DiagnosticResult<Flow> {
@@ -3001,6 +2907,7 @@ fn dispatch_flow_step<P: ProcessManager>(
                     return_type,
                     is_async: *is_async,
                     body,
+                    bound_body: None,
                     site,
                 },
             )?;

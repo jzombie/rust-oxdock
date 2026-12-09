@@ -3205,6 +3205,107 @@ sources ok), `cargo doc --workspace --no-deps
 --document-private-items` clean. B2-B35 SHAs stamp on explicit user
 commit request.
 
+Slice B36 landed (uncommitted, FuncDef bound end to end): the
+fifteenth and final definition leaf, leaving zero unmigrated
+`StepKind` families. `BoundStepKind` gains `FuncDef { name: String,
+params: Vec<SpelledParam>, return_type: String, is_async: bool,
+body: Vec<BoundStep> }`: the header clones verbatim (name plus param
+spellings plus return spelling plus async flag resolve at definition
+time through the shared signature owner, never lowered; docs ride
+parser-only and never lower) and the body lowers through the same
+steps owner, so bound and raw stay 1:1 at every depth;
+`sync_env_needles` lists it under `false` (definitions bind names,
+never assertion windows). Dispatch resolves the raw body from the
+carried 1:1 raw `FuncDef` (a non-`FuncDef` raw step there is a binder
+bug, failed closed on the existing
+`dsl.eval.closure_missing_scope_diverged` key) and calls the new
+`handlers::func_def_bound` with the bundled
+`handlers::FuncDefBound` (header borrows plus bound plus raw bodies
+plus site in one struct parameter, never positional soup).
+`func_def_bound` checks `body.len() != raw_body.len()` before any
+registry side effect (signature resolution, jail sealing, entry
+insert) and fails closed synchronously on the scope-divergence key:
+registering raw text the bound body no longer matches would split
+definition from execution; the same 1:1 contract as the branch
+carriers. Definition stores both mirrors: `FuncDefData` gains
+`bound_body: Option<Arc<[BoundStep]>>` (`Some` for bound
+definitions, `None` for never-bound paths which run raw), threaded
+through `define_script`/`define_file_func` plus the `DefineFunc`
+bundle (raw dispatch passes `None`). File harvests, whole-file
+imports, and frame-walk materializations resolve the bound mirror
+through the new `RetainedClosure::bound_func_body` single owner
+(exact site-plus-name match over the retained bound steps, `Arc`
+shared, `None` on miss), so every registration path shares one
+lookup and can never disagree. Call-time execution dispatches bound
+when present (`execute_bound_program` over the carried raw body for
+length plus needle bookkeeping, else the raw body), sharing the
+`Flow`-to-value mapping with raw through the new `map_call_body_flow`
+single owner (`Done` yields `""`, `Return` yields its value, stray
+`Break`/`Continue` become step-numbered call-crosses errors naming
+the callee). `Legacy(FuncDef)` fails closed with the new
+`dsl.eval.bound_legacy_func_def` key via one-line delegator plus one
+gate-table arm. The lowering match and the `Legacy` gate table are
+now exhaustive with no wildcards (the compiler proved zero
+unmigrated families: both `_` arms were unreachable): the dead
+fallbacks delete, the 57 gate arms collapse to tail expressions (one
+`cargo fmt` reflow for two overlong lines, no hand formatting, no
+`allow`), and the `Legacy` variant plus its table plus their pins
+delete in the raw-retirement slice. `Call`/`Import` comments updated
+(the callee body dispatches bound when the definition stored one;
+imported bodies resolve bound through retention). Pins:
+`bound_func_def_serves_body_leaf` (define plus call `GREET`, tamper
+the retained bound `WRITE` contents embed plus verbatim header
+asserts, assert the file reads the tampered bytes, pinning a bound
+leaf under the callee scope frame);
+`bound_legacy_func_def_fails_closed` via the shared hand-held
+harness;
+`bound_func_def_diverged_mirror_fails_closed` (two raw steps,
+truncated bound body, assert the divergence key plus the trailing
+marker absent: the gate fires before any registry side effect).
+Neuters: lowering neuter (emit `Legacy`) fails serve plus diverged
+at the fail-closed gate; skip neuter (no-op dispatch) fails serve
+(call-unknown, no registration) plus diverged (`Ok` vs
+`expect_err`); swapped-key neuter (remote-block key on the funcdef
+gate arm) fails the fail-closed pin; length-gate neuter fails the
+divergence pin (registers, marker written); byte-clean restores
+verified (`md5`, never `git checkout`). One hundred forty-seven
+bound pins green (144 + 3 new). Gates: `cargo test --workspace
+--tests --no-fail-fast` 3151/0 across 69 suites (lib 856/0),
+`cargo clippy --workspace --all-targets --all-features -- -D
+warnings` clean, `cargo fmt --check` clean, `cargo deny check` green
+(advisories ok, bans ok, licenses ok, sources ok), `cargo doc
+--workspace --no-deps --document-private-items` clean. B2-B36 SHAs
+stamp on explicit user commit request.
+
+B36 amend (uncommitted): the review found `bound_func_body`
+unpinned (all prior pins rode entry-unit definitions through
+`func_def_bound`, which builds `Some` directly and never calls the
+lookup, while `execute_call_entry` silently falls back to raw when
+`bound_body` is `None`). New pin
+`bound_imported_func_serves_retained_bound_body`: seeds a lib
+exporting `GREET`, whole-file imports it, tampers the retained bound
+`RETURN` embed inside the *library* unit's `FuncDef` body (raw still
+renders "original"), calls `L::GREET()`, and asserts the tampered
+value plus a `Some` bound body on the canonical entry. Neuter (lookup
+returns `None` unconditionally) fails the pin serving raw "original",
+proving the import and frame-walk paths share the retained lookup
+instead of silently running raw; byte-clean restore verified (`md5`,
+never `git checkout`). `is_async` audit: no separate async-func
+spawn path exists (`is_async` is definition metadata only, read at
+execution solely in a `let _`; the static check gates `HANDLE`
+returns), so every script call funnels through `execute_call_entry`
+and the bound-body branch covers `is_async: true` functions with no
+extra threading. One `cargo fmt` reflow (long `find_map`
+condition), no hand formatting, no `allow`. One hundred forty-eight
+bound pins green (147 + 1 new). Gates re-run on the amended tree:
+`cargo test --workspace --tests --no-fail-fast` 3152/0 across 69
+suites (lib 857/0), `cargo clippy --workspace --all-targets
+--all-features -- -D warnings` clean, `cargo fmt --check` clean,
+`cargo deny check` green (advisories ok, bans ok, licenses ok,
+sources ok), `cargo doc --workspace --no-deps
+--document-private-items` clean. B2-B36 SHAs stamp on explicit user
+commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

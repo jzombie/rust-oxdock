@@ -296,17 +296,18 @@ pub struct BoundSwitchCase {
     pub body: Vec<BoundStep>,
 }
 
-/// Payload of one bound step: migrated families carry pre-lowered
-/// arguments; every unmigrated kind rides `Legacy` with its verbatim
-/// `StepKind` until its own slice migrates. `Legacy` is temporary
-/// migration scaffolding, not a permanent kind: `Legacy` holding an
-/// already-migrated shape is a binder bug and fails closed at
-/// top-level bound dispatch, and the arm is deleted entirely once the
-/// last `StepKind` family migrates (nested compound bodies stay raw
-/// until compound migration). The key stays a verbatim `String` on
-/// `Env` (never a template); the `Run` command resolves through
-/// `resolve_bound_arg` plus the existing `expand_dsl_vars` post-pass,
-/// byte-identical to raw dispatch.
+/// Payload of one bound step: every `StepKind` family carries its
+/// pre-lowered payload (headers clone verbatim, bodies lower
+/// recursively, args pre-lower once). `Legacy` is terminal migration
+/// scaffolding, not a permanent kind: the binder never emits it (the
+/// lowering match is exhaustive with no wildcard), so bound dispatch
+/// reaching one is a binder bug and fails closed per family at
+/// top-level bound dispatch. The `Legacy` variant plus its gate table
+/// delete entirely in the raw-retirement slice with their pins. The
+/// key stays a verbatim `String` on `Env` (never a template); the
+/// `Run` command resolves through `resolve_bound_arg` plus the
+/// existing `expand_dsl_vars` post-pass, byte-identical to raw
+/// dispatch.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundStepKind {
     Echo(BoundArg),
@@ -573,30 +574,27 @@ pub enum BoundStepKind {
     },
     /// Statement call: `CALL` binds its name plus argument expressions
     /// once by clone (evaluation stays in the shared call owner,
-    /// byte-identical to raw). The callee body stays raw until `FUNC`
-    /// migrates: bound dispatch reuses `call_func_value`, so nested
-    /// bodies execute through the existing raw path with no second
-    /// walk. The statement form discards the return value, exactly
-    /// like raw.
+    /// byte-identical to raw). The callee body dispatches bound when
+    /// the definition stored one (all bound definitions do), else raw
+    /// through the shared call owner with no second walk. The
+    /// statement form discards the return value, exactly like raw.
     Call {
         name: String,
         args: Vec<oxdock_parser::Expr>,
     },
     /// Whole-file import: `IMPORT ["path" AS ALIAS]` binds its path
     /// plus alias once by clone (resolution plus loading stay in the
-    /// shared import owner, byte-identical to raw). The loaded file
-    /// body stays raw until `FUNC` migrates: bound dispatch reuses
-    /// `run_import`, so nested bodies execute through the existing
-    /// raw path with no second walk.
+    /// shared import owner, byte-identical to raw). Imported `FUNC`
+    /// bodies resolve their bound mirrors through the retained bound
+    /// steps, so nested bodies dispatch bound with no second walk.
     ImportFile {
         path: String,
         alias: String,
     },
     /// Harvest import: `IMPORT [[F FROM "path"]]` binds its path,
     /// optional alias, plus harvested func/type names once by clone
-    /// (resolution plus loading stay in the shared import owner,
-    /// byte-identical to raw). The loaded file body stays raw until
-    /// `FUNC` migrates, exactly like the whole-file shape.
+    /// (same shared owner, same bound-body reuse as the whole-file
+    /// shape).
     ImportFuncs {
         path: String,
         alias: Option<String>,
@@ -633,6 +631,20 @@ pub enum BoundStepKind {
         target: String,
         vars: Vec<String>,
         env: Vec<String>,
+        body: Vec<BoundStep>,
+    },
+    /// Function definition: `FUNC` binds its header (name plus param
+    /// spellings plus return spelling plus async flag) once by clone
+    /// and its body recursively, so an inner migrated leaf dispatches
+    /// bound at call time. Definition stores both the raw body (spans,
+    /// keeper walks, needle bookkeeping ride raw) and the bound body
+    /// (dispatch rides bound) through the shared define owner,
+    /// byte-identical to raw. Docs ride parser-only and never lower.
+    FuncDef {
+        name: String,
+        params: Vec<oxdock_parser::SpelledParam>,
+        return_type: String,
+        is_async: bool,
         body: Vec<BoundStep>,
     },
     Legacy(oxdock_parser::StepKind),
@@ -701,6 +713,7 @@ impl BoundStep {
             | BoundStepKind::WithIoBlock { .. }
             | BoundStepKind::AsyncBlock { .. }
             | BoundStepKind::RemoteBlock { .. }
+            | BoundStepKind::FuncDef { .. }
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -750,11 +763,11 @@ pub(crate) fn lower_bound_assert_target(target: &oxdock_parser::AssertTarget) ->
     }
 }
 
-/// Single lowering owner for one top-level step: migrated leaves
-/// pre-lower their arguments; every other kind clones its `StepKind`
-/// into `Legacy`. The header (site, guard, scope counts) lifts once
-/// per step regardless of kind, so the bound sequence stays 1:1 with
-/// the raw top-level slice by construction.
+/// Single lowering owner for one top-level step: every kind
+/// pre-lowers through the kind owner below (exhaustive, no wildcard).
+/// The header (site, guard, scope counts) lifts once per step
+/// regardless of kind, so the bound sequence stays 1:1 with the raw
+/// top-level slice by construction.
 pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep> {
     steps
         .iter()
@@ -1071,16 +1084,16 @@ fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
         },
         // Ninth statement leaf: the name plus argument expressions
         // clone once (evaluation stays in the shared call owner,
-        // byte-identical to raw); the callee body stays raw until
-        // `FUNC` migrates.
+        // byte-identical to raw); the callee body dispatches bound
+        // when the definition stored one.
         StepKind::Call { name, args } => BoundStepKind::Call {
             name: name.clone(),
             args: args.clone(),
         },
         // Tenth import leaf: the path plus alias clone once
         // (resolution plus loading stay in the shared import
-        // owner, byte-identical to raw); the loaded body stays
-        // raw until `FUNC` migrates.
+        // owner, byte-identical to raw); imported `FUNC` bodies
+        // resolve bound through the retained steps.
         StepKind::ImportFile { path, alias } => BoundStepKind::ImportFile {
             path: path.clone(),
             alias: alias.clone(),
@@ -1129,7 +1142,28 @@ fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
             env: env.clone(),
             body: lower_bound_steps(body),
         },
-        _ => BoundStepKind::Legacy(kind.clone()),
+        // Fifteenth and final definition leaf: the header clones
+        // verbatim (name plus param spellings plus return spelling
+        // plus async flag resolve at definition time through the
+        // shared signature owner, never lowered) and the body lowers
+        // through the same owner, so bound and raw stay 1:1 at every
+        // depth. Docs ride parser-only and never lower. Definition
+        // stores both mirrors; calls dispatch the bound body with
+        // the raw mirror carrying spans and needles.
+        StepKind::FuncDef {
+            name,
+            params,
+            return_type,
+            is_async,
+            body,
+            ..
+        } => BoundStepKind::FuncDef {
+            name: name.clone(),
+            params: params.clone(),
+            return_type: return_type.clone(),
+            is_async: *is_async,
+            body: lower_bound_steps(body),
+        },
     }
 }
 

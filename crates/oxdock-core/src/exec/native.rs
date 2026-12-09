@@ -1099,6 +1099,14 @@ pub(super) struct FuncDefData {
     /// Shared body: one allocation per registration, cloned by `Arc`
     /// on dispatch, fork, and frame-walk materialization.
     pub(super) body: Arc<[Step]>,
+    /// Shared bound body: the 1:1 bound mirror of `body`, allocated
+    /// once at definition and cloned by `Arc` on dispatch. `Some`
+    /// for bound definitions (top-level and nested `FUNC`s dispatched
+    /// through the bound program, plus file and harvest registrations
+    /// resolved against the retained bound steps); `None` for
+    /// never-bound paths (raw-only tests, forward refs without
+    /// retention), which execute the raw body.
+    pub(super) bound_body: Option<Arc<[super::type_binder::BoundStep]>>,
     /// Definition site in the defining unit: the `FUNC` step's site.
     /// Runtime resolves the bound `FuncBody` scope through the exact
     /// `(name, site)` key, so calls mark the callee's compile-time
@@ -2149,6 +2157,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         return_spelling: &str,
         is_async: bool,
         body: Arc<[Step]>,
+        bound_body: Option<Arc<[super::type_binder::BoundStep]>>,
         module: Option<&str>,
         def_jail: Option<(WorkspaceSelection, GuardedPath)>,
         site: DefSite,
@@ -2213,6 +2222,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                     return_spelling: return_spelling.to_string(),
                     is_async,
                     body,
+                    bound_body,
                     site,
                     module: module.map(|m| m.to_string()),
                     def_jail,
@@ -2242,6 +2252,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         return_spelling: &str,
         is_async: bool,
         body: Arc<[Step]>,
+        bound_body: Option<Arc<[super::type_binder::BoundStep]>>,
         defining: &str,
         site: DefSite,
     ) -> DiagnosticResult<()> {
@@ -2309,6 +2320,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                     return_spelling: return_spelling.to_string(),
                     is_async,
                     body,
+                    bound_body,
                     site,
                     module: Some(defining.to_string()),
                     // Harvest registration never captures a jail: it
@@ -7959,6 +7971,7 @@ mod tests {
             return_spelling: "VOID".to_string(),
             is_async: false,
             body,
+            bound_body: None,
             site: DefSite::unknown(),
             module: None,
             def_jail: None,
@@ -7978,6 +7991,7 @@ mod tests {
             "VOID",
             false,
             Arc::clone(&body),
+            None,
             None,
             None,
             DefSite::unknown(),
@@ -8036,6 +8050,7 @@ mod tests {
             Arc::clone(&body),
             None,
             None,
+            None,
             DefSite::unknown(),
         )
         .expect("define test func");
@@ -8046,6 +8061,7 @@ mod tests {
             "VOID",
             false,
             Arc::clone(&body),
+            None,
             None,
             Some((
                 WorkspaceSelection::Snapshot,
@@ -8083,6 +8099,7 @@ mod tests {
                 "VOID",
                 false,
                 body,
+                None,
                 None,
                 None,
                 DefSite::unknown(),

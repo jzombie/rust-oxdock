@@ -438,7 +438,10 @@ pub(crate) fn import_funcs<P: ProcessManager>(
             // Owner-tagged with the module: calls resolve names against
             // the shared store. Re-imports skip already-registered
             // names, so shared views stay idempotent. The guard reads
-            // the canonical file key, never the importer alias.
+            // the canonical file key, never the importer alias. The
+            // bound body resolves through the same retained lookup the
+            // frame walk shares, so harvested calls dispatch bound.
+            let bound_body = cx.state.closure.bound_func_body(&key, name, def.site);
             match alias {
                 Some(_) => {
                     let canonical = super::native::file_func_key(&key, name);
@@ -450,6 +453,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                             def.return_spelling,
                             def.is_async,
                             Arc::clone(&def.body),
+                            bound_body,
                             &key,
                             def.site,
                         )?;
@@ -464,6 +468,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                             def.return_spelling,
                             def.is_async,
                             Arc::clone(&def.body),
+                            bound_body,
                             Some(&key),
                             None,
                             def.site,
@@ -1217,7 +1222,10 @@ pub(crate) fn import_file<P: ProcessManager>(
                     )?;
                     // Share the defining file's `top_funcs` body for this
                     // exact definition site (allocated once at load),
-                    // instead of cloning the step vector per import.
+                    // instead of cloning the step vector per import. The
+                    // bound body resolves through the same retained
+                    // lookup the frame walk shares, so file calls
+                    // dispatch bound.
                     let shared = cx
                         .state
                         .modules
@@ -1230,6 +1238,8 @@ pub(crate) fn import_file<P: ProcessManager>(
                         })
                         .map(|raw| Arc::clone(&raw.body))
                         .unwrap_or_else(|| Arc::from(body.as_slice()));
+                    let site = super::type_binder::DefSite::from_step(step);
+                    let bound_body = cx.state.closure.bound_func_body(&key, name, site);
                     cx.state.functions.define_file_func(
                         name,
                         &resolved_params,
@@ -1237,8 +1247,9 @@ pub(crate) fn import_file<P: ProcessManager>(
                         return_type,
                         *is_async,
                         shared,
+                        bound_body,
                         &key,
-                        super::type_binder::DefSite::from_step(step),
+                        site,
                     )?;
                     // Init ran before registration, so the `seal_canonical_jail`
                     // hook in definition execution missed the canonical slot

@@ -11161,6 +11161,291 @@ fn bound_remote_block_diverged_mirror_fails_closed() {
     );
 }
 
+#[test]
+fn bound_func_def_serves_body_leaf() {
+    // Bound-FuncDef leaf pin: defining a `FUNC` stores both mirrors
+    // and calls dispatch the bound body, so a `WRITE` inside proves a
+    // bound leaf dispatches at call time (raw still renders
+    // "served-inner"). The test tampers the retained bound contents
+    // embed plus verbatim header asserts (name, empty params, `VOID`
+    // return, sync flag) and executes, proving the call serves the
+    // bound body. A lowering neuter emitting `Legacy` fails closed at
+    // the new gate; a skip neuter writes nothing and the file assert
+    // fails.
+    let steps = crate::parse_script(indoc! {r#"
+        FUNC GREET(): VOID {
+            WRITE inner.txt "served-inner"
+        }
+        GREET()
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let (name, params, return_type, is_async, body) = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::FuncDef {
+                name,
+                params,
+                return_type,
+                is_async,
+                body,
+            } = &mut step.kind
+            {
+                Some((name, params, return_type, is_async, body))
+            } else {
+                None
+            }
+        })
+        .expect("funcdef lowers to BoundStepKind::FuncDef");
+    assert_eq!(name.as_str(), "GREET", "func name copies verbatim");
+    assert!(params.is_empty(), "func params copy verbatim");
+    assert_eq!(
+        return_type.as_str(),
+        "VOID",
+        "func return spelling copies verbatim"
+    );
+    assert!(!*is_async, "func async flag copies verbatim");
+    assert_eq!(body.len(), 1, "func body keeps its length");
+    let super::type_binder::BoundStepKind::Write { contents, .. } = &mut body[0].kind else {
+        panic!("func body lowers its write, got {:?}", body[0].kind);
+    };
+    let contents = contents.as_mut().expect("write keeps its contents");
+    tamper_bound_template(contents, "served-inner", "tampered-inner");
+    assert!(
+        !bound[0].sync_env_needles(),
+        "func definitions never sync assertion needles"
+    );
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound funcdef dispatches");
+    assert_eq!(
+        file_content(&fs.snapshot(), "inner.txt"),
+        b"tampered-inner",
+        "bound dispatch serves the bound func body at call time"
+    );
+}
+
+#[test]
+fn bound_legacy_func_def_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around a
+    // `FuncDef`, so a hand-held `Legacy(FuncDef)` at top-level bound
+    // dispatch fails with the func-def key instead of silently running
+    // the raw arm. Rides the shared hand-held harness.
+    assert_bound_legacy_kind_fails_closed(
+        StepKind::FuncDef {
+            name: "GREET".to_string(),
+            params: vec![],
+            return_type: "VOID".to_string(),
+            is_async: false,
+            body: vec![Step {
+                guard: None,
+                kind: StepKind::Echo("hi".into()),
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 0,
+                col: 0,
+            }],
+            docs: None,
+        },
+        "FuncDef",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_FUNC_DEF,
+    );
+}
+
+#[test]
+fn bound_func_def_diverged_mirror_fails_closed() {
+    // Length-gate pin: `func_def_bound` checks bound/raw body lengths
+    // before any registry side effect (signature resolution, jail
+    // sealing, entry insert). A hand-diverged mirror (two raw steps,
+    // one bound step) fails synchronously with the scope-divergence
+    // key instead of registering raw text the bound body no longer
+    // matches. A length-gate neuter registers and the trailing marker
+    // proves the side effect ran.
+    let steps = crate::parse_script(indoc! {r#"
+        FUNC GREET(): VOID {
+            ECHO "one"
+            ECHO "two"
+        }
+        WRITE marker.txt "reached"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let body = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::FuncDef { body, .. } = &mut step.kind {
+                Some(body)
+            } else {
+                None
+            }
+        })
+        .expect("funcdef lowers to BoundStepKind::FuncDef");
+    assert_eq!(body.len(), 2, "func body keeps both steps");
+    body.truncate(1);
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("diverged funcdef mirror must fail closed before registration");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
+        "diverged mirror fails on the scope-divergence key: {err:?}"
+    );
+    assert!(
+        !fs.snapshot().contains_key("marker.txt"),
+        "diverged mirror fails before later steps run: no registration side effect"
+    );
+}
+
+#[test]
+fn bound_imported_func_serves_retained_bound_body() {
+    // `bound_func_body` pin: whole-file and harvest imports register
+    // the retained bound body (not just raw), so calls into imported
+    // `FUNC`s dispatch bound. Seeds a lib exporting `GREET`, imports
+    // it whole-file, tampers the retained bound `RETURN` embed inside
+    // the *library* unit's `FuncDef` body (raw still renders
+    // "original"), calls through the alias, and asserts the tampered
+    // value plus a `Some` bound body on the canonical entry. A
+    // `bound_func_body` neuter returning `None` registers raw-only
+    // and serves "original", failing the assert. Proves the import
+    // and frame-walk paths share the retained lookup with bound
+    // definitions instead of silently running raw.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            FUNC GREET(): STRING {
+                RETURN "original"
+            }
+            EXPORT [FUNC GREET]
+        "#},
+    );
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT ["lib.oxfile" AS L]
+        LET $got: STRING = L::GREET()
+        ECHO "{{ $got }}"
+    "#})
+    .expect("parse ok");
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let lib_key = state
+        .modules
+        .keys()
+        .find(|k| k.as_str() != super::import::ENTRY_UNIT)
+        .cloned()
+        .expect("lib module recorded");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let lib_steps = retained
+        .steps
+        .get_mut(lib_key.as_str())
+        .expect("lib unit steps retained under the module key");
+    let body = lib_steps
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::FuncDef { name, body, .. } = &mut step.kind {
+                (name == "GREET").then_some(body)
+            } else {
+                None
+            }
+        })
+        .expect("lib funcdef retained with its bound body");
+    assert_eq!(body.len(), 1, "lib func body keeps its length");
+    let super::type_binder::BoundStepKind::Return { expr } = &mut body[0].kind else {
+        panic!("lib func body lowers its return, got {:?}", body[0].kind);
+    };
+    *expr = oxdock_parser::Expr::Literal(oxdock_parser::Value::string("tampered".to_string()));
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "tampered\n",
+        "bound dispatch serves the retained bound body of the imported func"
+    );
+    let canonical = super::native::file_func_key(&lib_key, "GREET");
+    let entry = state
+        .functions
+        .get(&canonical)
+        .expect("canonical registered");
+    let super::native::FuncBody::Script(def) = &entry.body else {
+        panic!("script body expected");
+    };
+    assert!(
+        def.bound_body.is_some(),
+        "import registration stores the retained bound body, never raw-only"
+    );
+}
+
 /// Execute hand-built migrated bound steps over a same-length `ECHO`
 /// placeholder: stray flow signals never compile at top level (the
 /// static walk rejects them where execution would), so these pins

@@ -458,6 +458,36 @@ impl RetainedClosure {
             .is_some_and(|proofs| proofs.iter().any(|p| p.sym == sym))
     }
 
+    /// Retained bound body for one `FUNC` definition by exact
+    /// definition site and name: the single owner for the raw-to-bound
+    /// body projection, so file imports, harvest registrations, and
+    /// frame-walk materializations share one lookup and can never
+    /// disagree. Scans the retained bound top steps for the matching
+    /// `FuncDef` (site plus name select the exact overload) and
+    /// shares its body by `Arc`; misses (never-bound paths, nested
+    /// defs without retention) return `None` and callers execute raw.
+    pub(super) fn bound_func_body(
+        &self,
+        unit: &str,
+        name: &str,
+        site: super::type_binder::DefSite,
+    ) -> Option<std::sync::Arc<[super::type_binder::BoundStep]>> {
+        let steps = self.steps.get(unit)?;
+        for step in steps {
+            if let super::type_binder::BoundStepKind::FuncDef {
+                name: bound_name,
+                body,
+                ..
+            } = &step.kind
+                && bound_name == name
+                && step.site == site
+            {
+                return Some(std::sync::Arc::from(body.as_slice()));
+            }
+        }
+        None
+    }
+
     /// Retained defining file key for one bare-harvested func
     /// among the executed sites: block-local edges shadow unit-top
     /// edges, last wins within the same level. Single owner for the

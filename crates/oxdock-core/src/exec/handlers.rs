@@ -2934,6 +2934,7 @@ pub(crate) struct DefineFunc<'a> {
     pub(crate) return_type: &'a str,
     pub(crate) is_async: bool,
     pub(crate) body: &'a [Step],
+    pub(crate) bound_body: Option<std::sync::Arc<[BoundStep]>>,
     pub(crate) site: DefSite,
 }
 
@@ -2947,6 +2948,7 @@ pub(crate) fn define_func<P: ProcessManager>(
         return_type,
         is_async,
         body,
+        bound_body,
         site,
     } = def;
     // Resolution scopes to the defining file's unit (owner on the
@@ -3009,6 +3011,7 @@ pub(crate) fn define_func<P: ProcessManager>(
         return_type,
         is_async,
         shared_body,
+        bound_body,
         owner.as_deref(),
         def_jail.clone(),
         site,
@@ -3072,6 +3075,11 @@ fn build_script_entry<P: ProcessManager>(
             site: raw.site,
         },
     )?;
+    // Retained bound body for this exact definition site: file
+    // imports and harvests share the same lookup, so frame-walk
+    // materializations dispatch bound exactly like executed
+    // definitions. `None` for never-bound paths, which run raw.
+    let bound_body = state.closure.bound_func_body(&unit, name, raw.site);
     Ok(super::native::FuncEntry {
         meta: Arc::new(super::native::FuncMeta {
             name: name.to_string(),
@@ -3103,6 +3111,7 @@ fn build_script_entry<P: ProcessManager>(
                 return_spelling: raw.return_spelling.clone(),
                 is_async: raw.is_async,
                 body: Arc::clone(&raw.body),
+                bound_body,
                 site: raw.site,
                 module,
                 // Sealed at definition execution, carried here: the frame
@@ -3232,6 +3241,28 @@ pub(crate) fn call_func_value<P: ProcessManager>(
         arg_vals.push(super::args::evaluate_expr(arg, cx)?);
     }
     execute_call_entry(cx, name, entry, arg_vals, false)
+}
+
+/// Single owner for the call-body flow mapping: a completed body
+/// yields `""`, `RETURN` yields its value, while stray `BREAK` /
+/// `CONTINUE` crossing the function boundary become step-numbered
+/// errors naming the callee. Raw and bound callee bodies share it,
+/// so the arms live once no matter how many executors ride below.
+fn map_call_body_flow(flow: Flow, name: &str) -> DiagnosticResult<Value> {
+    match flow {
+        Flow::Done => Ok(Value::string(String::new())),
+        Flow::Return { value, .. } => Ok(value),
+        Flow::Break { idx } => Err(diag::eval_call_flow_crosses_func(
+            idx + 1,
+            KEYWORD_BREAK,
+            name,
+        )),
+        Flow::Continue { idx } => Err(diag::eval_call_flow_crosses_func(
+            idx + 1,
+            KEYWORD_CONTINUE,
+            name,
+        )),
+    }
 }
 
 /// Execute a resolved entry with evaluated arguments. Single owner
@@ -3405,18 +3436,43 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                     for ((pname, ptype, _), pval) in def.params.iter().zip(arg_vals) {
                         cx.state.declare_var(pname.clone(), ptype.clone(), pval)?;
                     }
-                    super::steps::execute_steps(super::steps::ExecuteSteps {
-                        state: cx.state,
-                        process: cx.process,
-                        steps: &def.body,
-                        stdin: cx.stdin.clone(),
-                        expose_stdin: false,
-                        out: cx.out.clone(),
-                        err: cx.err.clone(),
-                        out_pipe: cx.out_pipe.clone(),
-                        stdin_pipe: cx.stdin_pipe.clone(),
-                        wait_at_end: false,
-                    })
+                    // Bound callee bodies dispatch through the bound
+                    // program over the carried raw slice (length and
+                    // needle bookkeeping ride raw); never-bound
+                    // definitions (raw-only tests, forward refs without
+                    // retention) run the raw body. Length divergence
+                    // fails closed before any body step runs.
+                    if let Some(bound_body) = def.bound_body.as_deref() {
+                        if bound_body.len() != def.body.len() {
+                            return Err(diag::eval_closure_missing_scope_diverged());
+                        }
+                        super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+                            state: cx.state,
+                            process: cx.process,
+                            bound: bound_body,
+                            steps: &def.body,
+                            stdin: cx.stdin.clone(),
+                            expose_stdin: false,
+                            out: cx.out.clone(),
+                            err: cx.err.clone(),
+                            out_pipe: cx.out_pipe.clone(),
+                            stdin_pipe: cx.stdin_pipe.clone(),
+                            wait_at_end: false,
+                        })
+                    } else {
+                        super::steps::execute_steps(super::steps::ExecuteSteps {
+                            state: cx.state,
+                            process: cx.process,
+                            steps: &def.body,
+                            stdin: cx.stdin.clone(),
+                            expose_stdin: false,
+                            out: cx.out.clone(),
+                            err: cx.err.clone(),
+                            out_pipe: cx.out_pipe.clone(),
+                            stdin_pipe: cx.stdin_pipe.clone(),
+                            wait_at_end: false,
+                        })
+                    }
                 })();
                 // Unconditional pops before `?` propagates: errors and
                 // early boundary exits never leak frames, matching
@@ -3426,20 +3482,7 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                 let _ = cx.state.call_site_frames.pop();
                 let _ = cx.state.func_floors.pop();
                 let flow = flow?;
-                match flow {
-                    Flow::Done => Ok(Value::string(String::new())),
-                    Flow::Return { value, .. } => Ok(value),
-                    Flow::Break { idx } => Err(diag::eval_call_flow_crosses_func(
-                        idx + 1,
-                        KEYWORD_BREAK,
-                        name,
-                    )),
-                    Flow::Continue { idx } => Err(diag::eval_call_flow_crosses_func(
-                        idx + 1,
-                        KEYWORD_CONTINUE,
-                        name,
-                    )),
-                }
+                map_call_body_flow(flow, name)
             })();
             let pop_res = cx.state.pop_scope();
             if let Some(saved) = saved_vars {
@@ -5794,7 +5837,64 @@ pub(crate) fn dispatch_func_def<P: ProcessManager>(
             return_type,
             is_async: *is_async,
             body,
+            bound_body: None,
             site: DefSite::unknown(),
+        },
+    )
+}
+
+/// Bound definition inputs bundled: the header borrows plus the bound
+/// body alongside its 1:1 raw mirror (spans, keeper walks, and needle
+/// bookkeeping ride raw, byte-identical). One struct parameter, never
+/// positional soup.
+pub(crate) struct FuncDefBound<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) params: &'a [oxdock_parser::SpelledParam],
+    pub(crate) return_type: &'a str,
+    pub(crate) is_async: bool,
+    pub(crate) body: &'a [BoundStep],
+    pub(crate) raw_body: &'a [Step],
+    pub(crate) site: DefSite,
+}
+
+/// Bound mirror of [`dispatch_func_def`]: the same registration
+/// lifecycle over the bound body, so calls dispatch bound leaves (an
+/// unmigrated inner would ride its `Legacy` raw re-dispatch through
+/// the carried raw body, but no unmigrated family remains). Stores
+/// both mirrors so call-time execution shares the raw spans with
+/// bound dispatch.
+pub(crate) fn func_def_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: FuncDefBound<'_>,
+) -> DiagnosticResult<()> {
+    let FuncDefBound {
+        name,
+        params,
+        return_type,
+        is_async,
+        body,
+        raw_body,
+        site,
+    } = args;
+    // Fail closed synchronously before any registry side effect
+    // (signature resolution, jail sealing, entry insert): a
+    // length-diverged mirror is a binder bug, and registering raw
+    // text the bound body no longer matches would split definition
+    // from execution. Same 1:1 contract as the branch carriers.
+    if body.len() != raw_body.len() {
+        return Err(diag::eval_closure_missing_scope_diverged());
+    }
+    let bound_shared = std::sync::Arc::from(body);
+    define_func(
+        cx,
+        DefineFunc {
+            name,
+            params,
+            return_type,
+            is_async,
+            body: raw_body,
+            bound_body: Some(bound_shared),
+            site,
         },
     )
 }
