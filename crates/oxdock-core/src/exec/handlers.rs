@@ -4540,27 +4540,45 @@ pub(crate) fn dispatch_run_exec<P: ProcessManager>(
     run_argv(cx, &resolved)
 }
 
-pub(crate) fn dispatch_async_block<P: ProcessManager>(
-    step: &StepKind,
+/// Single owner for the anonymous-spawn lifecycle: task-id allocation
+/// (keeper-walk perspective only, never declared), keeper
+/// pre-allocation over the owned raw mirror, state fork plus
+/// pipe-escape marking, stream wiring, slot guard plus keepalive,
+/// thread spawn, the flow-crosses-async mapping, and `bg_children`
+/// registration. Raw and bound share it, so the teardown and
+/// stray-flow rules live once; each caller passes only the owned raw
+/// body and its body runner over its own executor (raw
+/// `execute_steps`, bound `execute_bound_program` over the owned
+/// bound body plus the loaned raw slice) as a `run_body` closure.
+/// The owner pins keepers over the owned raw body before the spawn
+/// and moves that same allocation into the thread, so the worker
+/// discharges expiry against the identical slice (keeper discharge is
+/// pointer-gated: a copy would never match and the consumer would
+/// hang on EOF). The closure owns only its bound body vec, so no
+/// caller clones across the boundary twice.
+fn async_block_with<P, F>(
     cx: &mut StepCtx<'_, P>,
-) -> DiagnosticResult<()> {
-    let StepKind::AsyncBlock { body } = step else {
-        unreachable!()
-    };
-
+    raw_body: Vec<Step>,
+    run_body: F,
+) -> DiagnosticResult<()>
+where
+    P: ProcessManager,
+    F: FnOnce(AsyncWorker<P>, &[Step]) -> DiagnosticResult<Flow> + Send + 'static,
+{
     // Pre-allocate keeper handles synchronously on this thread, before the
     // worker exists, so pipes the block produces to can never observe a
     // transient-only zero-writer window. Guards expire by step index as
     // the worker completes its final producer steps, then ride out the
-    // thread in forked state.
-    let body = body.clone();
+    // thread in forked state. The pins ride the owned body that moves
+    // into the thread below, so the worker's discharge matches by slice
+    // identity.
     // Anonymous workers get an identity up front: the pin walk judges
     // promotion from the worker's perspective, and pipes the worker mints
     // carry this id as their declaration origin. Allocation runs the
     // retained-finished sweep so anonymous spawns share the single
     // capacity gate.
     let worker_task_id = cx.state.alloc_task_id()?;
-    let expiry = pin_async_keepers(cx, &body, worker_task_id)?;
+    let expiry = pin_async_keepers(cx, &raw_body, worker_task_id)?;
 
     // Fork the execution state for the child thread.
     // This clones the fs (via clone_box), envs, cwd, var_scopes, etc.
@@ -4607,20 +4625,23 @@ pub(crate) fn dispatch_async_block<P: ProcessManager>(
             super::state::TaskSlotGuard::new(std::sync::Arc::clone(&forked_state.live_tasks));
         *worker_child.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
         let _out_keepalive = out_keepalive;
-        let mut child_state = forked_state;
-        let mut child_process = forked_process;
-        let flow = super::steps::execute_steps(super::steps::ExecuteSteps {
-            state: &mut child_state,
-            process: &mut child_process,
-            steps: &body,
-            stdin,
-            expose_stdin,
-            out,
-            err,
-            out_pipe,
-            stdin_pipe,
-            wait_at_end: true,
-        })?;
+        let child_state = forked_state;
+        let child_process = forked_process;
+        // Loan the pinned raw body to the runner: the pins above rode
+        // this same allocation, so keeper discharge matches.
+        let flow = run_body(
+            AsyncWorker {
+                state: child_state,
+                process: child_process,
+                stdin,
+                expose_stdin,
+                out,
+                err,
+                out_pipe,
+                stdin_pipe,
+            },
+            &raw_body,
+        )?;
         match flow {
             Flow::Done => Ok(()),
             Flow::Break { idx } => Err(diag::eval_async_flow_crosses_async(idx + 1, KEYWORD_BREAK)),
@@ -4646,6 +4667,95 @@ pub(crate) fn dispatch_async_block<P: ProcessManager>(
         task_id: worker_task_id,
     });
     Ok(())
+}
+
+pub(crate) fn dispatch_async_block<P: ProcessManager>(
+    step: &StepKind,
+    cx: &mut StepCtx<'_, P>,
+) -> DiagnosticResult<()> {
+    let StepKind::AsyncBlock { body } = step else {
+        unreachable!()
+    };
+    async_block_with(cx, body.to_vec(), move |worker, raw| {
+        let AsyncWorker {
+            mut state,
+            mut process,
+            stdin,
+            expose_stdin,
+            out,
+            err,
+            out_pipe,
+            stdin_pipe,
+        } = worker;
+        super::steps::execute_steps(super::steps::ExecuteSteps {
+            state: &mut state,
+            process: &mut process,
+            steps: raw,
+            stdin,
+            expose_stdin,
+            out,
+            err,
+            out_pipe,
+            stdin_pipe,
+            wait_at_end: true,
+        })
+    })
+}
+
+/// Bound block inputs bundled: the bound body alongside its 1:1 raw
+/// mirror (keeper expiry, spans, and needle bookkeeping ride raw,
+/// byte-identical) for the worker thread. One struct parameter, never
+/// positional soup.
+pub(crate) struct AsyncBlockBound<'a> {
+    pub(crate) body: &'a [BoundStep],
+    pub(crate) raw_body: &'a [Step],
+}
+
+/// Bound mirror of [`dispatch_async_block`]: the same spawn lifecycle
+/// over the bound body, so the worker thread dispatches bound leaves
+/// (an unmigrated inner rides its `Legacy` raw re-dispatch through
+/// the carried raw body). Keeper expiry reads the raw mirror exactly
+/// like raw; the stray-flow mapping stays in the shared owner.
+pub(crate) fn async_block_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: AsyncBlockBound<'_>,
+) -> DiagnosticResult<()> {
+    let AsyncBlockBound { body, raw_body } = args;
+    // Fail closed synchronously before any spawn side effect (task-id
+    // allocation, keeper pinning, state fork, thread creation): a
+    // length-diverged mirror is a binder bug, and deferring it into
+    // the worker thread would surface only when the background join
+    // reaps it, after later steps already ran. Same 1:1 contract as
+    // the branch carriers.
+    if body.len() != raw_body.len() {
+        return Err(diag::eval_closure_missing_scope_diverged());
+    }
+    let bound_owned = body.to_vec();
+    async_block_with(cx, raw_body.to_vec(), move |worker, raw| {
+        let AsyncWorker {
+            mut state,
+            mut process,
+            stdin,
+            expose_stdin,
+            out,
+            err,
+            out_pipe,
+            stdin_pipe,
+        } = worker;
+        super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+            state: &mut state,
+            process: &mut process,
+            bound: &bound_owned,
+            steps: raw,
+            stdin,
+            expose_stdin,
+            out,
+            err,
+            out_pipe,
+            stdin_pipe,
+            wait_at_end: true,
+        })
+    })
 }
 
 pub(crate) fn dispatch_echo<P: ProcessManager>(
@@ -5764,7 +5874,7 @@ struct AsyncHeader<'a> {
     site: DefSite,
 }
 
-/// Owned worker inputs for the spawned task thread: the forked state
+/// Owned worker inputs for a spawned worker thread: the forked state
 /// plus process alongside the cloned stream wiring the parent held at
 /// spawn. One struct parameter so the raw and bound executors cross
 /// the thread boundary through the same bundle, never positional

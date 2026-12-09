@@ -10816,6 +10816,173 @@ fn bound_bind_async_diverged_mirror_fails_closed() {
     );
 }
 
+#[test]
+fn bound_async_block_serves_body_leaf() {
+    // Bound-AsyncBlock leaf pin: a `WRITE` inside a fire-and-forget
+    // `ASYNC` block proves a bound leaf dispatches in the worker
+    // thread (the `Flow::Done` tail maps exactly like raw). The test
+    // tampers the retained bound contents embed (raw still renders
+    // "served-inner") and executes, proving the worker serves bound
+    // leaves. A lowering neuter emitting `Legacy` fails closed at the
+    // new gate; a skip neuter writes nothing and the file assert fails.
+    let steps = crate::parse_script(indoc! {r#"
+        ASYNC {
+            WRITE inner.txt "served-inner"
+        }
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let body = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::AsyncBlock { body, .. } = &mut step.kind {
+                Some(body)
+            } else {
+                None
+            }
+        })
+        .expect("async block lowers to BoundStepKind::AsyncBlock");
+    assert_eq!(body.len(), 1, "async block keeps its length");
+    let super::type_binder::BoundStepKind::Write { contents, .. } = &mut body[0].kind else {
+        panic!("async block lowers its write, got {:?}", body[0].kind);
+    };
+    let contents = contents.as_mut().expect("write keeps its contents");
+    tamper_bound_template(contents, "served-inner", "tampered-inner");
+    assert!(
+        !bound[0].sync_env_needles(),
+        "async block never syncs assertion needles"
+    );
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound async block dispatches");
+    assert_eq!(
+        file_content(&fs.snapshot(), "inner.txt"),
+        b"tampered-inner",
+        "bound dispatch serves the bound async-block leaf in the worker"
+    );
+}
+
+#[test]
+fn bound_legacy_async_block_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around an
+    // `AsyncBlock`, so a hand-held `Legacy(AsyncBlock)` at top-level
+    // bound dispatch fails with the async-block key instead of
+    // silently running the raw arm. Rides the shared hand-held
+    // harness (the lone block names no special task, but the harness
+    // keeps block pins beside `Set`/`Await` without a second script).
+    assert_bound_legacy_kind_fails_closed(
+        StepKind::AsyncBlock {
+            body: vec![Step {
+                guard: None,
+                kind: StepKind::Echo("hi".into()),
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 0,
+                col: 0,
+            }],
+        },
+        "AsyncBlock",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_ASYNC_BLOCK,
+    );
+}
+
+#[test]
+fn bound_async_block_diverged_mirror_fails_closed() {
+    // Length-gate pin: `async_block_bound` checks bound/raw body
+    // lengths before any spawn side effect (task-id allocation,
+    // keeper pinning, state fork, thread creation). A hand-diverged
+    // mirror (two raw steps, one bound step) fails synchronously with
+    // the scope-divergence key instead of spawning a worker that
+    // would surface the binder bug only when the background join
+    // reaps it, after later steps already ran. The trailing `WRITE`
+    // observes synchronicity: the gate keeps it from running, while
+    // a neutered gate lets it through before the reap surfaces the
+    // same key.
+    let steps = crate::parse_script(indoc! {r#"
+        ASYNC {
+            ECHO "one"
+            ECHO "two"
+        }
+        WRITE marker.txt "reached"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let body = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::AsyncBlock { body, .. } = &mut step.kind {
+                Some(body)
+            } else {
+                None
+            }
+        })
+        .expect("async block lowers to BoundStepKind::AsyncBlock");
+    assert_eq!(body.len(), 2, "async block keeps both steps");
+    body.truncate(1);
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("diverged async-block mirror must fail closed before spawn");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
+        "diverged mirror fails on the scope-divergence key: {err:?}"
+    );
+    assert!(
+        !fs.snapshot().contains_key("marker.txt"),
+        "diverged mirror fails before later steps run: no spawn side effect"
+    );
+}
+
 /// Execute hand-built migrated bound steps over a same-length `ECHO`
 /// placeholder: stray flow signals never compile at top level (the
 /// static walk rejects them where execution would), so these pins

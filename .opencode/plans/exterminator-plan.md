@@ -3082,6 +3082,71 @@ green (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
 --workspace --no-deps --document-private-items` clean. B2-B33 SHAs
 stamp on explicit user commit request.
 
+Slice B34 landed (uncommitted, AsyncBlock bound end to end): the
+fifteenth statement leaf, leaving `FuncDef` plus `RemoteBlock` as the
+last `Legacy` residents. `BoundStepKind` gains `AsyncBlock { body:
+Vec<BoundStep> }`: the body lowers through the same steps owner, so
+bound and raw stay 1:1 at every depth; `sync_env_needles` lists it
+under `false` (a fire-and-forget spawn mutates no env needles: the
+worker runs forked with subshell isolation, exactly like
+`BindAsync`). Dispatch resolves the raw body from the carried 1:1
+raw `AsyncBlock` (a non-`AsyncBlock` raw step there is a binder bug,
+failed closed on the existing
+`dsl.eval.closure_missing_scope_diverged` key) and calls the new
+`handlers::async_block_bound` with the bundled
+`handlers::AsyncBlockBound` (bound plus raw bodies in one struct
+parameter, never positional soup). Raw `dispatch_async_block` and
+bound `async_block_bound` share one single-owner driver:
+`async_block_with` (task-id allocation for the keeper-walk
+perspective only, keeper pre-allocation, state fork plus
+pipe-escape marking, stream wiring, slot guard plus keepalive,
+thread spawn, the flow-crosses-async mapping, `bg_children`
+registration in one place); each caller passes only the owned raw
+body and its body runner over its own executor (`execute_steps` for
+raw, `execute_bound_program` for bound) as a `run_body` closure.
+The owner pins keepers over the owned raw body before the spawn and
+moves that same allocation into the thread, loaning it to the
+runner: keeper discharge is pointer-gated on the raw slice, so
+pinning one allocation and running over a copy would never match
+and the consumer would hang on EOF (the B33-owned-body fix, reused
+here; the raw path keeps its single clone at the call site,
+byte-identical). The bound runner owns only its bound body vec; no
+caller clones across the boundary twice. `async_block_bound`
+checks `body.len() != raw_body.len()` before any spawn side effect
+and fails closed synchronously on the scope-divergence key (a
+deferred worker error would surface only when the background join
+reaps it, after later steps already ran); the same 1:1 contract as
+the branch carriers. `Legacy(AsyncBlock)` fails closed with the new
+`dsl.eval.bound_legacy_async_block` key via one-line delegator plus
+one gate-table arm. Pins:
+`bound_async_block_serves_body_leaf` (`ASYNC` block writing a file,
+tamper the retained bound `WRITE` contents embed, reap at program
+end via `wait_at_end`, assert the file reads the tampered bytes,
+pinning a bound leaf plus the `Done` tail in the worker);
+`bound_legacy_async_block_fails_closed` via the shared hand-held
+harness;
+`bound_async_block_diverged_mirror_fails_closed` (two raw steps,
+truncated bound body, trailing `WRITE marker.txt`, assert the
+divergence key plus the marker absent, pinning the synchronous
+gate: without it the worker's late length check still errors the
+same key at reap time but only after the marker lands, so the pin
+observes no-spawn). Neuters: lowering neuter (emit `Legacy`) fails
+serve plus diverged at the fail-closed gate; skip neuter (no-op
+dispatch) fails serve (no file) plus diverged (`expect_err` sees
+`Ok`); swapped-key neuter (bind-async key on the async-block gate
+arm) fails the fail-closed pin; length-gate neuter fails the
+divergence pin on the marker-absent assert; byte-clean restores
+verified (forward re-application plus `md5`, never `git checkout`).
+One rustfmt reflow of the new raw caller (no hand formatting, no
+`allow`). One hundred forty-one bound pins green (138 + 3 new).
+Gates: `cargo test --workspace --tests --no-fail-fast` 3145/0 across
+69 suites (lib 850/0), `cargo clippy --workspace --all-targets
+--all-features -- -D warnings` clean, `cargo fmt --check` clean,
+`cargo deny check` green (advisories ok, bans ok, licenses ok,
+sources ok), `cargo doc --workspace --no-deps
+--document-private-items` clean. B2-B34 SHAs stamp on explicit user
+commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

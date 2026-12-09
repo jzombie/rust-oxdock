@@ -2411,6 +2411,25 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
             handlers::with_io_block(&mut cx, generation, idx, bindings)?;
             Ok(Flow::Done)
         }
+        BoundStepKind::AsyncBlock { body } => {
+            // Fire-and-forget spawn: the raw body carries spans and
+            // keeper-expiry walks while the bound body dispatches in
+            // the worker thread. Length divergence fails closed
+            // synchronously inside the handler owner, before any
+            // spawn side effect. A non-`AsyncBlock` raw step here is
+            // a binder bug, failed closed on the scope divergence
+            // key.
+            match raw {
+                StepKind::AsyncBlock { body: raw_body } => {
+                    handlers::async_block_bound(
+                        &mut cx,
+                        handlers::AsyncBlockBound { body, raw_body },
+                    )?;
+                    Ok(Flow::Done)
+                }
+                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
+            }
+        }
         BoundStepKind::Legacy(kind) => {
             // Single gate table for migrated families: the
             // binder never emits `Legacy` around these, so
@@ -2592,6 +2611,9 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
                 }
                 StepKind::WithIoBlock { .. } => {
                     return Err(step_diag::eval_bound_legacy_with_io_block(bstep));
+                }
+                StepKind::AsyncBlock { .. } => {
+                    return Err(step_diag::eval_bound_legacy_async_block(bstep));
                 }
                 _ => {}
             }

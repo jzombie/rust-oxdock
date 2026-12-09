@@ -5922,6 +5922,17 @@ pub fn eval_bound_legacy_with_io_block(step: &super::type_binder::BoundStep) -> 
     eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_WITH_IO_BLOCK, "WithIoBlock", step)
 }
 
+pub const KEY_DSL_EVAL_BOUND_LEGACY_ASYNC_BLOCK: &str = "dsl.eval.bound_legacy_async_block";
+
+/// Bound program holds a raw `AsyncBlock` step: the binder never emits
+/// `Legacy` around `StepKind::AsyncBlock`, so bound dispatch reaching
+/// one is a binder bug. Takes the bound step for its header
+/// coordinates. Fail-closed: the caller never silently runs it through
+/// the raw arm.
+pub fn eval_bound_legacy_async_block(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_ASYNC_BLOCK, "AsyncBlock", step)
+}
+
 pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";
 
 /// Bare word in template expansion where only `$` reads a binding.

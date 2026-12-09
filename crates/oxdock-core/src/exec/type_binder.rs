@@ -612,6 +612,15 @@ pub enum BoundStepKind {
     WithIoBlock {
         bindings: Vec<oxdock_parser::IoBinding>,
     },
+    /// Fire-and-forget spawn: `ASYNC` binds its body recursively, so
+    /// an inner migrated leaf dispatches bound in the worker thread
+    /// (an unmigrated inner rides the `Legacy` raw re-dispatch
+    /// through the carried raw body). Evaluation stays in the shared
+    /// spawn owner, byte-identical to raw: keepers, state fork, and
+    /// the flow-crosses-async mapping live once.
+    AsyncBlock {
+        body: Vec<BoundStep>,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -676,6 +685,7 @@ impl BoundStep {
             | BoundStepKind::ImportFile { .. }
             | BoundStepKind::ImportFuncs { .. }
             | BoundStepKind::WithIoBlock { .. }
+            | BoundStepKind::AsyncBlock { .. }
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -1079,6 +1089,13 @@ fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
         // shared owner, byte-identical to raw).
         StepKind::WithIoBlock { bindings } => BoundStepKind::WithIoBlock {
             bindings: bindings.clone(),
+        },
+        // Thirteenth fire-and-forget spawn: the body lowers through
+        // the same owner, so bound and raw stay 1:1 at every depth;
+        // the worker thread dispatches the bound body while keeper
+        // expiry, spans, and needles ride the carried raw mirror.
+        StepKind::AsyncBlock { body } => BoundStepKind::AsyncBlock {
+            body: lower_bound_steps(body),
         },
         _ => BoundStepKind::Legacy(kind.clone()),
     }
