@@ -4955,7 +4955,118 @@ pub(crate) fn fail<P: ProcessManager>(
     message: &Option<Arg>,
     body: &[Step],
 ) -> DiagnosticResult<Flow> {
-    if !body.is_empty() {
+    fail_with(
+        cx,
+        !body.is_empty(),
+        |cx, body_out| {
+            super::steps::execute_scoped_steps(
+                cx.state,
+                cx.process,
+                body,
+                cx.stdin.clone(),
+                cx.expose_stdin,
+                body_out,
+                cx.err.clone(),
+                None,
+                cx.stdin_pipe.clone(),
+                false,
+            )
+        },
+        |cx| {
+            let code = match code {
+                Some(arg) => super::args::resolve_arg_as_int(arg, cx)?,
+                None => 1,
+            };
+            let message = match message {
+                Some(arg) => Some(super::args::resolve_arg(arg, cx)?),
+                None => None,
+            };
+            Ok((code, message))
+        },
+    )
+}
+
+/// Bound `FAIL` inputs: the pre-lowered optional code plus message
+/// alongside the bound body and its 1:1 raw mirror (needle windows
+/// and error spans ride raw). One struct parameter so the failure
+/// shape never becomes positional soup.
+pub(crate) struct FailBound<'a> {
+    pub(crate) code: &'a Option<super::type_binder::BoundArg>,
+    pub(crate) message: &'a Option<super::type_binder::BoundArg>,
+    pub(crate) bound: &'a [BoundStep],
+    pub(crate) raw: &'a [Step],
+}
+
+/// Bound mirror of [`fail`]: the same reroute-plus-ordering lifecycle
+/// around the bound scoped executor. The bound body dispatches
+/// (unmigrated inner compounds ride the carried raw slice through the
+/// `Legacy` re-dispatch); code plus message resolve through the shared
+/// bound readers after the body, exactly like the raw owner. A
+/// non-`Done` body flow returns before arg resolution; otherwise the
+/// message prints and the pipeline exits, exactly like raw.
+pub(crate) fn fail_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: FailBound<'_>,
+) -> DiagnosticResult<Flow> {
+    let FailBound {
+        code,
+        message,
+        bound,
+        raw,
+    } = args;
+    fail_with(
+        cx,
+        !bound.is_empty(),
+        |cx, body_out| {
+            super::steps::execute_bound_scoped_steps(super::steps::BoundProgramArgs {
+                state: cx.state,
+                process: cx.process,
+                bound,
+                steps: raw,
+                stdin: cx.stdin.clone(),
+                expose_stdin: cx.expose_stdin,
+                out: body_out,
+                err: cx.err.clone(),
+                out_pipe: None,
+                stdin_pipe: cx.stdin_pipe.clone(),
+                wait_at_end: false,
+            })
+        },
+        |cx| {
+            let code = match code {
+                Some(arg) => super::args::resolve_bound_arg_as_int(arg, cx)?,
+                None => 1,
+            };
+            let message = match message {
+                Some(arg) => Some(super::args::resolve_bound_arg(arg, cx)?),
+                None => None,
+            };
+            Ok((code, message))
+        },
+    )
+}
+
+/// Single owner for the `FAIL` lifecycle: the optional body runs with
+/// stdout rerouted to the error stream, a non-`Done` body flow returns
+/// before arg resolution, then code plus message resolve (after the
+/// body, so a body mutation of the code variable takes effect and an
+/// invalid code cannot skip cleanup), the message prints, and the
+/// pipeline exits through the shared [`exit`] path. Raw and bound
+/// share it, so the reroute-plus-ordering rule lives once no matter
+/// how many executors ride below; each caller passes only its inner
+/// run and its arg resolution.
+fn fail_with<P, F, G>(
+    cx: &mut StepCtx<'_, P>,
+    has_body: bool,
+    run_body: F,
+    resolve_args: G,
+) -> DiagnosticResult<Flow>
+where
+    P: ProcessManager,
+    F: FnOnce(&mut StepCtx<'_, P>, Option<StreamHandle>) -> DiagnosticResult<Flow>,
+    G: FnOnce(&mut StepCtx<'_, P>) -> DiagnosticResult<(i64, Option<String>)>,
+{
+    if has_body {
         // Rerouted body stdout must not leak into the caller's
         // stdout pipe: `None` carries no backend, so a nested
         // `REMOTE` (or any future `out_pipe` consumer) has no
@@ -4973,18 +5084,7 @@ pub(crate) fn fail<P: ProcessManager>(
                 Mutex::new(std::io::stderr()),
             ))),
         };
-        let flow = super::steps::execute_scoped_steps(
-            cx.state,
-            cx.process,
-            body,
-            cx.stdin.clone(),
-            cx.expose_stdin,
-            body_out,
-            cx.err.clone(),
-            None,
-            cx.stdin_pipe.clone(),
-            false,
-        )?;
+        let flow = run_body(cx, body_out)?;
         if !matches!(flow, Flow::Done) {
             return Ok(flow);
         }
@@ -4992,12 +5092,8 @@ pub(crate) fn fail<P: ProcessManager>(
     // Argument resolution runs after the block: the block executes
     // first, so a body mutation of the code variable takes effect
     // and an invalid code cannot skip cleanup.
-    let code = match code {
-        Some(arg) => super::args::resolve_arg_as_int(arg, cx)?,
-        None => 1,
-    };
+    let (code, message) = resolve_args(cx)?;
     if let Some(msg) = message {
-        let msg = super::args::resolve_arg(msg, cx)?;
         fail_message(cx, &msg)?;
     }
     exit(cx, code).map(|()| Flow::Done)

@@ -11881,6 +11881,410 @@ fn bound_legacy_timeout_fails_closed() {
 }
 
 #[test]
+fn bound_fail_serves_inner_embed() {
+    // Bound-Fail body pin: the sixth recursive body. Lowering maps the
+    // body through the same owner, so the retained inner `Echo`
+    // carries its pre-lowered embed; the test tampers it and executes
+    // through the bound program, proving inner dispatch serves the
+    // embed rather than re-lowering or running the raw body. Body
+    // stdout reroutes to the error stream, so the tampered text lands
+    // on the captured `err` sink ahead of the message, and the run
+    // still exits (default code 1). A lowering neuter emitting
+    // `Legacy(Fail)` fails closed at the new gate; a dispatch neuter
+    // skipping the body serves only the message.
+    let steps = crate::parse_script(indoc! {r#"
+        FAIL "boom" {
+            ECHO "hi world"
+        }
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Tamper the retained inner embed: the raw body still renders
+    // "hi world", the bound body serves "tampered world".
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let echo = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Fail { body, .. } = &mut step.kind {
+                body.iter_mut().find_map(|inner| {
+                    if let super::type_binder::BoundStepKind::Echo(arg) = &mut inner.kind {
+                        Some(arg)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            }
+        })
+        .expect("fail body lowers its echo");
+    tamper_bound_template(echo, "hi world", "tampered world");
+    let outer_sync = bound
+        .iter()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Fail { .. } = &step.kind {
+                Some(step.sync_env_needles())
+            } else {
+                None
+            }
+        })
+        .expect("fail lowers to BoundStepKind::Fail");
+    assert!(!outer_sync, "fail never syncs assertion needles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: Some(StreamHandle::Stream(sink)),
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("failing run must exit");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_EVAL_EXIT_REQUESTED,
+        "bound fail carries the exit-requested key: {err:?}"
+    );
+    assert_eq!(
+        super::diagnostics::eval_exit_requested_code(&err),
+        Some(1),
+        "bare-message fail exits with the default code: {err:?}"
+    );
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "tampered world\nboom\n",
+        "bound dispatch serves the retained inner embed ahead of the message"
+    );
+}
+
+#[test]
+fn bound_fail_serves_code_embed() {
+    // Bound-Fail code pin: the entry unit lowers the optional code
+    // once at bind; the test runs the untampered bound (Phase 1,
+    // asserting exit code 7, load-bearing against no-op dispatch: a
+    // dropped arm returns `Ok` here and fails the `expect_err`),
+    // tampers the retained code embed (`"7"` -> `"9"`) via the shared
+    // `tamper_bound_template` owner, and runs the tampered bound on a
+    // fresh state (Phase 2, asserting exit code 9). Serving the slot
+    // stale keeps code 7 and fails Phase 2. A lowering neuter emitting
+    // `Legacy(Fail)` fails closed at the new gate; a stale-code neuter
+    // resolving the raw step's `Arg` keeps exit code 7 in Phase 2.
+    let steps = crate::parse_script(indoc! {r#"
+        FAIL 7 {
+            ECHO "cleanup"
+        }
+    "#})
+    .expect("parse ok");
+    let mut state = create_exec_state(MockFs::new());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Phase 1: the untampered code renders "7", so the bound run
+    // exits with code 7.
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("untampered fail must exit");
+    assert_eq!(
+        super::diagnostics::eval_exit_requested_code(&err),
+        Some(7),
+        "bound dispatch serves the embedded code: {err:?}"
+    );
+    // Tamper the retained code embed in place: re-lowering the step
+    // source would render "7", the embed renders "9".
+    let retained = Arc::get_mut(&mut state.closure).expect("retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let code = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Fail { code, .. } = &mut step.kind {
+                Some(code)
+            } else {
+                None
+            }
+        })
+        .expect("fail lowers its code");
+    let code = code.as_mut().expect("code lowers alongside the body");
+    tamper_bound_template(code, "7", "9");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    // Phase 2: a fresh state runs the tampered bound into exit code 9.
+    let mut served = create_exec_state(MockFs::new());
+    super::closure::compile_closure(&mut served, &steps).expect("closure compiles");
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut served,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("tampered fail must exit");
+    assert_eq!(
+        super::diagnostics::eval_exit_requested_code(&err),
+        Some(9),
+        "bound dispatch serves the tampered code embed: {err:?}"
+    );
+}
+
+#[test]
+fn bound_fail_serves_message_embed() {
+    // Bound-Fail message pin: the entry unit lowers the optional
+    // message once at bind; the test tampers the retained embed
+    // (`"hello"` -> `"tampered"`) and executes through the bound
+    // program, proving dispatch serves the embed rather than
+    // re-lowering the step source (which would print "hello world").
+    // The message prints to the captured `err` sink after the empty
+    // body skips, and the run exits with the literal code.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $u: STRING = "world"
+        FAIL 1 "hello {{ $u }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let message = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Fail { message, .. } = &mut step.kind {
+                Some(message)
+            } else {
+                None
+            }
+        })
+        .expect("fail lowers its message");
+    let message = message.as_mut().expect("message lowers alongside the code");
+    tamper_bound_template(message, "hello", "tampered");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: Some(StreamHandle::Stream(sink)),
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("failing run must exit");
+    assert_eq!(
+        super::diagnostics::eval_exit_requested_code(&err),
+        Some(1),
+        "message fail exits with its literal code: {err:?}"
+    );
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "tampered world\n",
+        "bound dispatch serves the retained message embed"
+    );
+}
+
+#[test]
+fn bound_fail_propagates_flow() {
+    // Bound-Fail Flow pin: a non-`Done` body flow returns before arg
+    // resolution, mirroring raw. Compiles `FAIL "boom" { ECHO "hi" }`,
+    // asserts lowering produced the inner `Echo` (not `Legacy`), then
+    // swaps the inner kind for `Break` and asserts `Flow::Break {
+    // idx: 0 }` escapes the bound `Fail` with the inner index (and no
+    // exit error: the `?` carries the flow out past the exit path). A
+    // top-level `BREAK` never compiles, so the inner signal is placed
+    // by hand; lowering of `Break` itself rides the B20 pin. A swallow
+    // neuter mapping the body flow to `Done` exits instead of
+    // propagating and fails the `matches!`.
+    let steps = crate::parse_script(indoc! {r#"
+        FAIL "boom" {
+            ECHO "hi"
+        }
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let body = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Fail { body, .. } = &mut step.kind {
+                Some(body)
+            } else {
+                None
+            }
+        })
+        .expect("fail lowers to BoundStepKind::Fail");
+    assert!(
+        matches!(body[0].kind, super::type_binder::BoundStepKind::Echo(_)),
+        "fail body lowers its echo before the break swap",
+    );
+    body[0].kind = super::type_binder::BoundStepKind::Break;
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    let flow = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run carries the flow out");
+    assert!(
+        matches!(flow, super::steps::Flow::Break { idx: 0 }),
+        "bound dispatch propagates the inner break with its index, got {flow:?}",
+    );
+}
+
+#[test]
+fn bound_fail_body_mutation_reaches_code() {
+    // Bound-Fail ordering pin: code resolution runs after the body, so
+    // a body mutation of the code variable takes effect. Compiles `LET
+    // $c: INT = 1` plus `FAIL $c "boom" { $c = 7 }` naturally (the
+    // two-arg form puts `$c` in code position; a lone `$c` would parse
+    // as the message) with no hand placement, and asserts exit code 7
+    // through the bound program, pinning the shared `fail_with`
+    // ordering on the bound executor. A reorder neuter resolving args
+    // before the body exits 1 instead and fails the assert.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $c: INT = 1
+        FAIL $c "boom" {
+            $c = 7
+        }
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    assert!(
+        matches!(
+            bound[1].kind,
+            super::type_binder::BoundStepKind::Fail { .. }
+        ),
+        "fail lowers to BoundStepKind::Fail",
+    );
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("failing run must exit");
+    assert_eq!(
+        super::diagnostics::eval_exit_requested_code(&err),
+        Some(7),
+        "bound dispatch resolves the code after the body mutation: {err:?}"
+    );
+}
+
+#[test]
+fn bound_legacy_fail_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around `Fail`,
+    // so a hand-built `Legacy(Fail)` at top-level bound dispatch fails
+    // with the bound-legacy key instead of silently running the raw
+    // arm. Rides the shared script harness (a lone `FAIL` with a body
+    // compiles at top level).
+    assert_bound_legacy_fails_closed(
+        indoc! {r#"
+            FAIL "boom" {
+                ECHO "hi"
+            }
+        "#},
+        "Fail",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_FAIL,
+    );
+}
+
+#[test]
 fn bound_workspace_serves_static_target() {
     // Bound-Workspace pin: the entry unit lowers the static
     // `WorkspaceTarget` once at bind; the test asserts the lowered

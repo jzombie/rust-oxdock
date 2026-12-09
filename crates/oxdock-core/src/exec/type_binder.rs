@@ -494,6 +494,21 @@ pub enum BoundStepKind {
         duration: BoundArg,
         body: Vec<BoundStep>,
     },
+    /// Failure carrier: `FAIL` pre-lowers its optional code plus
+    /// message once (resolution stays in the shared arg readers,
+    /// byte-identical to raw, and runs after the body exactly like
+    /// raw) and binds its body recursively, so inner leaves dispatch
+    /// bound (unmigrated inner compounds ride the `Legacy` raw
+    /// re-dispatch through the carried raw slice). The stdout reroute,
+    /// body-first ordering, and exit path stay in the shared handler
+    /// owner, so the failure lifecycle lives once no matter how many
+    /// executors ride below; non-`Done` body flow returns before arg
+    /// resolution, exactly like raw.
+    Fail {
+        code: Option<BoundArg>,
+        message: Option<BoundArg>,
+        body: Vec<BoundStep>,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -549,6 +564,7 @@ impl BoundStep {
             | BoundStepKind::If { .. }
             | BoundStepKind::For { .. }
             | BoundStepKind::Timeout { .. }
+            | BoundStepKind::Fail { .. }
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -841,6 +857,19 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
                 // the same owner, so bound and raw stay 1:1.
                 StepKind::Timeout { duration, body } => BoundStepKind::Timeout {
                     duration: lower_bound_arg(duration),
+                    body: lower_bound_steps(body),
+                },
+                // Sixth recursive body: the optional code plus message
+                // pre-lower once (resolution stays in the shared arg
+                // readers, byte-identical to raw) and the body lowers
+                // through the same owner, so bound and raw stay 1:1.
+                StepKind::Fail {
+                    code,
+                    message,
+                    body,
+                } => BoundStepKind::Fail {
+                    code: code.as_ref().map(lower_bound_arg),
+                    message: message.as_ref().map(lower_bound_arg),
                     body: lower_bound_steps(body),
                 },
                 _ => BoundStepKind::Legacy(step.kind.clone()),

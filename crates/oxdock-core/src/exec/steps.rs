@@ -2287,6 +2287,31 @@ fn execute_bound_inner<P: ProcessManager>(
                             _ => Err(step_diag::eval_closure_missing_scope_diverged()),
                         }
                     }
+                    BoundStepKind::Fail {
+                        code,
+                        message,
+                        body,
+                    } => {
+                        // Same 1:1 mirror contract: the raw body carries
+                        // spans and needles while the bound body
+                        // dispatches; code plus message resolve through
+                        // the shared bound readers after the body,
+                        // inside the handler owner. A non-`Fail` raw
+                        // step here is a binder bug, failed closed on
+                        // the scope divergence key.
+                        match &steps[step_idx].kind {
+                            StepKind::Fail { body: raw_body, .. } => handlers::fail_bound(
+                                &mut cx,
+                                handlers::FailBound {
+                                    code,
+                                    message,
+                                    bound: body,
+                                    raw: raw_body,
+                                },
+                            ),
+                            _ => Err(step_diag::eval_closure_missing_scope_diverged()),
+                        }
+                    }
                     BoundStepKind::Legacy(kind) => {
                         // Single gate table for migrated families: the
                         // binder never emits `Legacy` around these, so
@@ -2437,6 +2462,9 @@ fn execute_bound_inner<P: ProcessManager>(
                             }
                             StepKind::Timeout { .. } => {
                                 return Err(step_diag::eval_bound_legacy_timeout(bstep));
+                            }
+                            StepKind::Fail { .. } => {
+                                return Err(step_diag::eval_bound_legacy_fail(bstep));
                             }
                             _ => {}
                         }

@@ -2591,6 +2591,77 @@ sources ok), `cargo doc --workspace --no-deps
 --document-private-items` clean. B2-B25 SHAs stamp on explicit user
 commit request.
 
+Slice B26 landed (uncommitted, Fail bound end to end): the sixth
+recursive body carrier and first post-body arg resolution. `BoundStepKind`
+gains `Fail { code: Option<BoundArg>, message: Option<BoundArg>, body:
+Vec<BoundStep> }`, pre-lowering the optional code plus message once
+(resolution stays in the shared arg readers via the existing
+`resolve_bound_arg_as_int` / `resolve_bound_arg` owners,
+byte-identical to raw) and the body through the same
+`lower_bound_steps` owner, so bound and raw stay 1:1 at every depth
+with no second walk; `sync_env_needles` lists it under `false` (the
+scoped body frame pops, so no persistent env mutation escapes);
+dispatch resolves the raw body from the carried 1:1 raw `Fail` (a
+non-`Fail` raw step there is a binder bug, failed closed on the
+existing `dsl.eval.closure_missing_scope_diverged` key) and calls the
+new `handlers::fail_bound` with the bundled `handlers::FailBound`
+(optional bound code plus message alongside the bound body and its 1:1
+raw mirror in one struct parameter, never positional soup). Both raw
+`fail` and bound `fail_bound` ride the single-owner
+`handlers::fail_with` (body run with stdout rerouted to the error
+stream, non-`Done` body flow early-return, post-body code plus message
+resolution, message print, exit through the shared `exit` path — the
+reroute-plus-ordering rule lives once; each caller passes only its
+inner run over its own executor and its arg resolution over its own
+reader). The raw path is a verbatim mechanical ride (the reroute
+comment block moves untouched into the owner; no dedicated raw FAIL
+suite exists to regress, but the full workspace suite going green over
+the new owner proves it). `Legacy(Fail)` fails closed with the new
+`dsl.eval.bound_legacy_fail` key via the one-line delegator plus one
+gate-table arm. Unmigrated inner compounds keep working inside bound
+`Fail` through the carried raw slice's `Legacy` raw re-dispatch. Pins:
+`bound_fail_serves_inner_embed` (parse `FAIL "boom" { ECHO "hi world"
+}`, tamper the retained inner embed to `tampered world`, assert the
+captured `err` sink reads `"tampered world\nboom\n"` with
+`dsl.eval.exit_requested` code 1, so lowering, reroute, message, and
+default-code exit stay wired in one pin; also asserts
+`sync_env_needles: false`); `bound_fail_serves_code_embed` (two-phase:
+parse `FAIL 7 { ECHO "cleanup" }`, Phase 1 asserts exit code 7,
+tamper the retained code embed `"7"` -> `"9"` via the shared
+`tamper_bound_template` owner, Phase 2 on a fresh state asserts exit
+code 9); `bound_fail_serves_message_embed` (parse `LET $u: STRING =
+"world"` plus `FAIL 1 "hello {{ $u }}"`, tamper the retained message
+`"hello"` -> `"tampered"`, assert the `err` sink reads `"tampered
+world\n"` with exit code 1); `bound_fail_propagates_flow` (compile
+`FAIL "boom" { ECHO "hi" }`, assert lowering produced the inner
+`Echo`, swap the inner kind for `Break`, assert `Flow::Break { idx: 0
+}` escapes with no exit error); `bound_fail_body_mutation_reaches_code`
+(compile `LET $c: INT = 1` plus `FAIL $c "boom" { $c = 7 }` naturally
+— the two-arg form puts `$c` in code position, a lone `$c` would
+parse as the message — and assert exit code 7, pinning the shared
+body-first ordering on the bound executor);
+`bound_legacy_fail_fails_closed` via the shared script harness (a lone
+`FAIL` with a body compiles at top level). Neuters: lowering neuter
+(emit `Legacy(Fail)`) fails all five serve pins at the fail-closed
+gate; stale-code dispatch neuter (re-lowering the raw step's args at
+dispatch) keeps Phase 1 green and fails the Phase 2 green run with
+exit code 7 instead of 9; skip-body dispatch neuter fails all five
+(flow pin gets exit instead of `Break`, the rest go green-run instead
+of erring — documented complementary); swallow neuter (`map(|_|
+Flow::Done)` in `fail_with`) leaves the serve pins green and fails
+only the flow pin; reorder neuter (resolving args before the body)
+leaves the serve pins green and fails only the ordering pin with exit
+code 1 instead of 7; swapped key fails the fail-closed pin;
+byte-clean restores verified (md5, `cp` restore, never `git
+checkout`). One `cargo fmt` pass over the new dispatch arm (whitespace
+only). One hundred nine bound pins green. Gates: `cargo test
+--workspace --tests --no-fail-fast` 3113/0 across 69 suites, `cargo
+clippy --workspace --all-targets --all-features -- -D warnings` clean,
+`cargo fmt --check` clean, `cargo deny check` green (advisories ok,
+bans ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
+--document-private-items` clean. B2-B26 SHAs stamp on explicit user
+commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is
