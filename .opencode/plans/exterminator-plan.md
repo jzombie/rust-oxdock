@@ -2662,6 +2662,73 @@ bans ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
 --document-private-items` clean. B2-B26 SHAs stamp on explicit user
 commit request.
 
+Slice B27 landed (uncommitted, Switch bound end to end): the seventh
+recursive body carrier and second multi-branch selector. `BoundStepKind`
+gains `Switch { discriminant: Option<Expr>, cases:
+Vec<BoundSwitchCase>, default_body: Option<Vec<BoundStep>> }` with the
+named `BoundSwitchCase { values: Vec<Expr>, body: Vec<BoundStep> }`
+(never a bare tuple, so values and bodies cannot transpose), pre-lowering
+the discriminant (when present) once by clone and every arm through the
+same `lower_bound_steps` owner, so bound and raw stay 1:1 at every depth
+with no second walk; `sync_env_needles` lists it under `false` (the
+scoped arm frame pops, so no persistent env mutation escapes); dispatch
+resolves every raw arm from the carried 1:1 raw `Switch` (a non-`Switch`
+raw step there is a binder bug, failed closed on the existing
+`dsl.eval.closure_missing_scope_diverged` key) and calls the new
+`handlers::switch_run_bound` with the bundled `handlers::SwitchBound`
+(bound discriminant plus arms alongside their 1:1 raw mirrors in one
+struct parameter, never positional soup). Raw `switch_run` and bound
+`switch_run_bound` share two single-owners: `select_switch_branch`
+(guard order plus short-circuiting for both the discriminant and bare
+modes, returning the winning arm index or `None`) and
+`switch_body_flow` (the `Break`-consumes-into-`Done` mapping with
+`Continue` plus `Return` propagating unexamined); each caller passes
+only its guard view plus its inner run over its own executor. The raw
+path is a verbatim mechanical ride (same evaluation calls in the same
+order, same scoped runner args, same consume mapping) with no dedicated
+raw SWITCH suite to regress, but the full workspace suite going green
+over the new owners proves it. `Legacy(Switch)` fails closed with the
+new `dsl.eval.bound_legacy_switch` key via the one-line delegator plus
+one gate-table arm. Unmigrated inner compounds keep working inside bound
+`Switch` through the carried raw slices' `Legacy` raw re-dispatch. Pins:
+`bound_switch_serves_winning_arm_embed` (discriminant `"b"` matches the
+second `CASE` of three plus `DEFAULT`, tamper the retained winning-arm
+embed, assert `"tampered world\n"`, plus `sync_env_needles: false`);
+`bound_switch_serves_bare_conditions` (no discriminant, second `CASE`
+guard `$n > 1` truthy, tamper its embed, assert it — pinning the bare
+mode on the bound executor); `bound_switch_serves_default_fallback`
+(no value matches, tamper the retained `DEFAULT` embed, assert it —
+pinning the `None` arm on the bound executor rather than a raw-runner
+copy-paste); `bound_switch_no_arm_fires_done` (no match, no `DEFAULT`,
+assert `Done` plus empty output); `bound_switch_consumes_break`
+(natural `BREAK` in the winning arm, assert lowering produced the inner
+`Break`, assert `Done` — no hand placement since `BREAK` parses inside
+`SWITCH`, lowering of `Break` rides B20; plus `sync_env_needles:
+false`); `bound_switch_propagates_return` (compile `SWITCH "a" { CASE
+"a" { ECHO "hi" } }`, assert lowering produced the inner `Echo`, swap
+the inner kind for `Return`, assert `Flow::Return` escapes with index 0
+and value 42 — hand placement since top-level `RETURN` never compiles,
+lowering of `Return` rides B20);
+`bound_legacy_switch_fails_closed` via the shared script harness (a lone
+discriminant `SWITCH` compiles at top level). Neuters: lowering neuter
+(emit `Legacy(Switch)`) fails all six serve pins at the fail-closed
+gate; skip-body dispatch neuter fails the four embed/return pins and
+leaves the break plus no-arm pins green (both yield `Done` either way —
+documented complementary); selection neuter (force `Some(0)`) fails the
+winning, bare, default, and no-arm pins and leaves break plus return
+green (both ride arm 0 — documented complementary); swallow neuter
+(discard the body flow into `Done` in `switch_body_flow`) leaves the
+serve pins green and fails only the return pin; swapped key fails the
+fail-closed pin; byte-clean restores verified (md5, `cp` restore, never
+`git checkout`). One `cargo fmt` pass over the new pins (whitespace
+only). One hundred sixteen bound pins green. Gates: `cargo test
+--workspace --tests --no-fail-fast` 3120/0 across 69 suites, `cargo
+clippy --workspace --all-targets --all-features -- -D warnings` clean,
+`cargo fmt --check` clean, `cargo deny check` green (advisories ok,
+bans ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
+--document-private-items` clean. B2-B27 SHAs stamp on explicit user
+commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

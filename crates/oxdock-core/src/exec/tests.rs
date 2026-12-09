@@ -12285,6 +12285,480 @@ fn bound_legacy_fail_fails_closed() {
 }
 
 #[test]
+fn bound_switch_serves_winning_arm_embed() {
+    // Bound-Switch serve pin: the seventh recursive body. Lowering maps
+    // the discriminant plus every arm (each `CASE` value list and body,
+    // the `DEFAULT` body) through the same owner; the discriminant
+    // matches the second `CASE`, so selection takes the middle arm and
+    // the test tampers its retained inner embed, proving inner dispatch
+    // serves the embed rather than re-lowering or running the raw body.
+    // A lowering neuter emitting `Legacy(Switch)` fails closed at the
+    // new gate; a dispatch neuter skipping the body emits empty output;
+    // a selection neuter taking the wrong arm serves untampered text.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $cmd: STRING = "b"
+        SWITCH $cmd {
+            CASE "a" {
+                ECHO "aye"
+            }
+            CASE "b", "bee" {
+                ECHO "hi world"
+            }
+            DEFAULT {
+                ECHO "dee"
+            }
+        }
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Tamper the retained winning-arm embed: the raw body still renders
+    // "hi world", the bound body serves "tampered world".
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let echo = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Switch { cases, .. } = &mut step.kind {
+                cases.get_mut(1).and_then(|arm| {
+                    arm.body.iter_mut().find_map(|inner| {
+                        if let super::type_binder::BoundStepKind::Echo(arg) = &mut inner.kind {
+                            Some(arg)
+                        } else {
+                            None
+                        }
+                    })
+                })
+            } else {
+                None
+            }
+        })
+        .expect("winning arm lowers its echo");
+    tamper_bound_template(echo, "hi world", "tampered world");
+    let outer_sync = bound
+        .iter()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Switch { .. } = &step.kind {
+                Some(step.sync_env_needles())
+            } else {
+                None
+            }
+        })
+        .expect("switch lowers to BoundStepKind::Switch");
+    assert!(!outer_sync, "switch never syncs assertion needles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "tampered world\n",
+        "bound dispatch serves the winning arm embed"
+    );
+}
+
+#[test]
+fn bound_switch_serves_bare_conditions() {
+    // Bound-Switch bare pin: with no discriminant each `CASE` is its own
+    // truthy condition, so selection takes the second arm (`$n > 1`)
+    // and the test tampers its retained inner embed, proving the bare
+    // mode dispatches bound rather than re-lowering or running the raw
+    // body. A selection neuter taking the first arm unconditionally
+    // serves untampered text; a discriminant-shaped neuter (evaluating
+    // a missing discriminant) fails before serving.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $n: INT = 2
+        SWITCH {
+            CASE $n > 5 {
+                ECHO "high"
+            }
+            CASE $n > 1 {
+                ECHO "hi world"
+            }
+            DEFAULT {
+                ECHO "low"
+            }
+        }
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let echo = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Switch { cases, .. } = &mut step.kind {
+                cases.get_mut(1).and_then(|arm| {
+                    arm.body.iter_mut().find_map(|inner| {
+                        if let super::type_binder::BoundStepKind::Echo(arg) = &mut inner.kind {
+                            Some(arg)
+                        } else {
+                            None
+                        }
+                    })
+                })
+            } else {
+                None
+            }
+        })
+        .expect("second arm lowers its echo");
+    tamper_bound_template(echo, "hi world", "tampered world");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "tampered world\n",
+        "bound dispatch serves the bare-mode winning arm embed"
+    );
+}
+
+#[test]
+fn bound_switch_serves_default_fallback() {
+    // Bound-Switch default pin: no `CASE` value matches, so selection
+    // falls back to `DEFAULT`. The test tampers the retained `DEFAULT`
+    // embed to `tampered world` and asserts it, proving the `None` arm
+    // serves the bound body rather than re-lowering or running the raw
+    // body (a raw-runner copy-paste in the `None` arm serves untampered
+    // text and fails the assert). A selection neuter taking the first
+    // arm unconditionally serves the wrong text.
+    let steps = crate::parse_script(indoc! {r#"
+        SWITCH "zzz" {
+            CASE "a" {
+                ECHO "aye"
+            }
+            DEFAULT {
+                ECHO "fallback"
+            }
+        }
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    // Tamper the retained `DEFAULT` embed: the raw body still renders
+    // "fallback", the bound body serves "tampered world".
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let echo = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Switch { default_body, .. } = &mut step.kind {
+                default_body.as_mut()?.iter_mut().find_map(|inner| {
+                    if let super::type_binder::BoundStepKind::Echo(arg) = &mut inner.kind {
+                        Some(arg)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            }
+        })
+        .expect("default arm lowers its echo");
+    tamper_bound_template(echo, "fallback", "tampered world");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    assert!(
+        matches!(
+            bound[0].kind,
+            super::type_binder::BoundStepKind::Switch { .. }
+        ),
+        "switch lowers to BoundStepKind::Switch",
+    );
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "tampered world\n",
+        "bound dispatch serves the retained default embed"
+    );
+}
+
+#[test]
+fn bound_switch_no_arm_fires_done() {
+    // Bound-Switch empty pin: no `CASE` matches and no `DEFAULT` exists,
+    // so the step yields `Done` with no output, exactly like raw. A
+    // selection neuter running the first arm unconditionally serves
+    // text and fails the assert.
+    let steps = crate::parse_script(indoc! {r#"
+        SWITCH "zzz" {
+            CASE "a" {
+                ECHO "aye"
+            }
+        }
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    let flow = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    assert!(
+        matches!(flow, super::steps::Flow::Done),
+        "bound dispatch yields Done when no arm fires, got {flow:?}",
+    );
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(rendered, "", "no arm fires, so nothing serves");
+}
+
+#[test]
+fn bound_switch_consumes_break() {
+    // Bound-Switch break pin: `BREAK` inside the winning arm exits the
+    // switch, yielding `Done` (consumed, never propagated), exactly like
+    // raw. Parses `SWITCH` with a natural `BREAK` arm, so lowering and
+    // the consume mapping stay wired in one pin with no hand placement
+    // (lowering of `Break` itself rides the B20 pin). A propagate
+    // neuter returning the inner `Break` fails the `matches!`; a
+    // skip-body neuter stays green here and fails only the serve pins.
+    let steps = crate::parse_script(indoc! {r#"
+        SWITCH "a" {
+            CASE "a" {
+                BREAK
+            }
+            DEFAULT {
+                ECHO "trap: BREAK must skip the default"
+            }
+        }
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let inner_is_break = bound.iter().any(|step| {
+        if let super::type_binder::BoundStepKind::Switch { cases, .. } = &step.kind {
+            cases.iter().any(|arm| {
+                arm.body
+                    .iter()
+                    .any(|inner| matches!(inner.kind, super::type_binder::BoundStepKind::Break))
+            })
+        } else {
+            false
+        }
+    });
+    assert!(inner_is_break, "switch arm lowers its break");
+    assert!(
+        !bound[0].sync_env_needles(),
+        "switch never syncs assertion needles"
+    );
+    let mut proc = MockProcessManager::default();
+    let flow = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    assert!(
+        matches!(flow, super::steps::Flow::Done),
+        "bound dispatch consumes the inner break into Done, got {flow:?}",
+    );
+}
+
+#[test]
+fn bound_switch_propagates_return() {
+    // Bound-Switch return pin: `RETURN` inside the winning arm
+    // propagates out unexamined, mirroring raw. Compiles `SWITCH "a" {
+    // CASE "a" { ECHO "hi" } }`, asserts lowering produced the inner
+    // `Echo` (not `Legacy`), then swaps the inner kind for `Return` and
+    // asserts `Flow::Return` escapes the bound `Switch` with its value.
+    // A top-level `RETURN` never compiles and switch arms stay raw until
+    // this slice, so the signal is placed by hand while lowering of
+    // `Return` rides the B20 pin. A swallow neuter mapping `Return` to
+    // switch-exit runs green instead of propagating and fails the
+    // `matches!`.
+    let steps = crate::parse_script(indoc! {r#"
+        SWITCH "a" {
+            CASE "a" {
+                ECHO "hi"
+            }
+        }
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let body = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Switch { cases, .. } = &mut step.kind {
+                Some(&mut cases[0].body)
+            } else {
+                None
+            }
+        })
+        .expect("switch lowers to BoundStepKind::Switch");
+    assert!(
+        matches!(body[0].kind, super::type_binder::BoundStepKind::Echo(_)),
+        "switch arm lowers its echo before the return swap",
+    );
+    body[0].kind = super::type_binder::BoundStepKind::Return {
+        expr: oxdock_parser::Expr::Literal(oxdock_parser::Value::int(42)),
+    };
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    let flow = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    match flow {
+        super::steps::Flow::Return { idx, value } => {
+            assert_eq!(idx, 0, "return carries its inner bound index");
+            assert_eq!(
+                value,
+                oxdock_parser::Value::int(42),
+                "bound dispatch propagates the inner return value"
+            );
+        }
+        other => panic!("expected Flow::Return, got {other:?}"),
+    }
+}
+
+#[test]
+fn bound_legacy_switch_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around `Switch`,
+    // so a hand-built `Legacy(Switch)` at top-level bound dispatch fails
+    // with the bound-legacy key instead of silently running the raw
+    // arm. Rides the shared script harness (a lone `SWITCH` with a
+    // literal discriminant compiles at top level).
+    assert_bound_legacy_fails_closed(
+        indoc! {r#"
+            SWITCH "a" {
+                CASE "a" {
+                    ECHO "hi"
+                }
+            }
+        "#},
+        "Switch",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_SWITCH,
+    );
+}
+
+#[test]
 fn bound_workspace_serves_static_target() {
     // Bound-Workspace pin: the entry unit lowers the static
     // `WorkspaceTarget` once at bind; the test asserts the lowered

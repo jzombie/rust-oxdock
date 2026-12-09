@@ -287,6 +287,15 @@ pub struct BoundElseIf {
     pub body: Vec<BoundStep>,
 }
 
+/// One bound `SWITCH` arm: the `CASE` value list plus its body.
+/// Named (never a bare tuple) so values and bodies cannot transpose
+/// at the lowering or dispatch boundary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundSwitchCase {
+    pub values: Vec<oxdock_parser::Expr>,
+    pub body: Vec<BoundStep>,
+}
+
 /// Payload of one bound step: migrated families carry pre-lowered
 /// arguments; every unmigrated kind rides `Legacy` with its verbatim
 /// `StepKind` until its own slice migrates. `Legacy` is temporary
@@ -509,6 +518,21 @@ pub enum BoundStepKind {
         message: Option<BoundArg>,
         body: Vec<BoundStep>,
     },
+    /// Branch carrier: `SWITCH` binds its discriminant (when present)
+    /// once and every arm (each `CASE` value list plus body, the
+    /// `DEFAULT` body) recursively, so inner leaves dispatch bound
+    /// (unmigrated inner compounds ride the `Legacy` raw re-dispatch
+    /// through the carried raw slices). Arm selection stays in the
+    /// shared handler owner, byte-identical to raw; the winning body
+    /// runs through the shared scoped runners, never a duplicated
+    /// frame rule. `BREAK` is consumed into `Done` here so an
+    /// enclosing loop never sees it; `CONTINUE` and `RETURN`
+    /// propagate unexamined, exactly like raw.
+    Switch {
+        discriminant: Option<oxdock_parser::Expr>,
+        cases: Vec<BoundSwitchCase>,
+        default_body: Option<Vec<BoundStep>>,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -565,6 +589,7 @@ impl BoundStep {
             | BoundStepKind::For { .. }
             | BoundStepKind::Timeout { .. }
             | BoundStepKind::Fail { .. }
+            | BoundStepKind::Switch { .. }
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -871,6 +896,26 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
                     code: code.as_ref().map(lower_bound_arg),
                     message: message.as_ref().map(lower_bound_arg),
                     body: lower_bound_steps(body),
+                },
+                // Seventh recursive body: the discriminant (when
+                // present) clones once and every arm (each `CASE`
+                // value list plus body, the `DEFAULT` body) lowers
+                // through the same owner, so bound and raw stay 1:1
+                // at every depth.
+                StepKind::Switch {
+                    discriminant,
+                    cases,
+                    default_body,
+                } => BoundStepKind::Switch {
+                    discriminant: discriminant.as_deref().cloned(),
+                    cases: cases
+                        .iter()
+                        .map(|(values, body)| BoundSwitchCase {
+                            values: values.clone(),
+                            body: lower_bound_steps(body),
+                        })
+                        .collect(),
+                    default_body: default_body.as_ref().map(|body| lower_bound_steps(body)),
                 },
                 _ => BoundStepKind::Legacy(step.kind.clone()),
             };

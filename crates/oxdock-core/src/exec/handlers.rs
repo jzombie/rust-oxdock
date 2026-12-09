@@ -37,7 +37,7 @@ use super::io::{StreamHandle, TaskTee, TeeStream, write_stderr, write_stdout};
 use super::native::FuncBody;
 use super::state::{CallSiteFrame, ExecState, MAX_CALL_DEPTH, RawFuncDef, TaskPhase};
 use super::steps::{Flow, StepCtx, TtyRequest};
-use super::type_binder::{BoundElseIf, BoundStep, DefSite};
+use super::type_binder::{BoundElseIf, BoundStep, BoundSwitchCase, DefSite};
 use oxdock_pipe::{KeeperGuard, PipeHandle, PipeInner, SharedOutput};
 
 /// Map a Flow reaching a context-free boundary (pipeline top, thread join)
@@ -3922,6 +3922,58 @@ pub(crate) fn if_then_bound<P: ProcessManager>(
     }
 }
 
+/// Single owner for `SWITCH` arm selection: with a discriminant, the
+/// first `CASE` value strictly equal to it wins (values evaluate in
+/// order and stop at the hit, so later calls never run); bare, the
+/// first truthy `CASE` condition wins. Returns the winning arm index,
+/// or `None` when no arm fires (the caller falls back to `DEFAULT`).
+/// Raw and bound share it, so the guard order plus short-circuiting
+/// lives once no matter how many executors ride below; each caller
+/// passes only its guard view.
+fn select_switch_branch<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    discriminant: Option<&Expr>,
+    cases: &[&[Expr]],
+) -> DiagnosticResult<Option<usize>> {
+    if let Some(disc) = discriminant {
+        let target = super::args::evaluate_expr(disc, cx)?;
+        for (idx, values) in cases.iter().enumerate() {
+            for value in values.iter() {
+                let candidate = super::args::evaluate_expr(value, cx)?;
+                if super::args::values_equal(&target, &candidate) {
+                    return Ok(Some(idx));
+                }
+            }
+        }
+    } else {
+        for (idx, conds) in cases.iter().enumerate() {
+            for cond in conds.iter() {
+                let val = super::args::evaluate_expr(cond, cx)?;
+                if super::args::is_truthy(&val)? {
+                    return Ok(Some(idx));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Single owner for the `SWITCH` arm-run mapping: the winning body
+/// runs, `BREAK` is consumed into `Done` (so an enclosing loop never
+/// sees it), and `CONTINUE` plus `RETURN` propagate unexamined.
+/// Raw and bound share it, so the consume rule lives once; each
+/// caller passes only its inner run.
+fn switch_body_flow<P, F>(cx: &mut StepCtx<'_, P>, run_body: F) -> DiagnosticResult<Flow>
+where
+    P: ProcessManager,
+    F: FnOnce(&mut StepCtx<'_, P>) -> DiagnosticResult<Flow>,
+{
+    match run_body(cx)? {
+        Flow::Break { .. } => Ok(Flow::Done),
+        flow => Ok(flow),
+    }
+}
+
 /// Execute a `SWITCH`: with a discriminant, the first `CASE` value
 /// strictly equal to it wins (values evaluate in order and stop at
 /// the hit, so later calls never run); bare, the first truthy `CASE`
@@ -3934,47 +3986,95 @@ pub(crate) fn switch_run<P: ProcessManager>(
     cases: &[(Vec<Expr>, Vec<Step>)],
     default_body: &Option<Vec<Step>>,
 ) -> DiagnosticResult<Flow> {
-    let mut chosen: Option<&Vec<Step>> = None;
-    if let Some(disc) = discriminant {
-        let target = super::args::evaluate_expr(disc, cx)?;
-        'arms: for (values, body) in cases {
-            for value in values {
-                let candidate = super::args::evaluate_expr(value, cx)?;
-                if super::args::values_equal(&target, &candidate) {
-                    chosen = Some(body);
-                    break 'arms;
-                }
-            }
-        }
-    } else {
-        'arms: for (conds, body) in cases {
-            for cond in conds {
-                let val = super::args::evaluate_expr(cond, cx)?;
-                if super::args::is_truthy(&val)? {
-                    chosen = Some(body);
-                    break 'arms;
-                }
-            }
-        }
-    }
-    let body = match chosen.or(default_body.as_ref()) {
-        Some(body) => body,
-        None => return Ok(Flow::Done),
+    let arms: Vec<&[Expr]> = cases.iter().map(|(values, _)| values.as_slice()).collect();
+    let run_raw = |cx: &mut StepCtx<'_, P>, body: &[Step]| {
+        super::steps::execute_scoped_steps(
+            cx.state,
+            cx.process,
+            body,
+            cx.stdin.clone(),
+            false,
+            cx.out.clone(),
+            cx.err.clone(),
+            cx.out_pipe.clone(),
+            cx.stdin_pipe.clone(),
+            false,
+        )
     };
-    match super::steps::execute_scoped_steps(
-        cx.state,
-        cx.process,
-        body,
-        cx.stdin.clone(),
-        false,
-        cx.out.clone(),
-        cx.err.clone(),
-        cx.out_pipe.clone(),
-        cx.stdin_pipe.clone(),
-        false,
-    )? {
-        Flow::Break { .. } => Ok(Flow::Done),
-        flow => Ok(flow),
+    match select_switch_branch(cx, discriminant.as_deref(), &arms)? {
+        Some(idx) => switch_body_flow(cx, |cx| run_raw(cx, &cases[idx].1)),
+        None => match default_body {
+            Some(body) => switch_body_flow(cx, |cx| run_raw(cx, body)),
+            None => Ok(Flow::Done),
+        },
+    }
+}
+
+/// Bound `SWITCH` inputs bundled: the bound discriminant plus arms
+/// alongside their 1:1 raw mirrors (needle windows and error spans
+/// ride raw). One struct parameter so the arm count never becomes
+/// positional soup.
+pub(crate) struct SwitchBound<'a> {
+    pub discriminant: Option<&'a Expr>,
+    pub cases: &'a [BoundSwitchCase],
+    pub default_bound: &'a Option<Vec<BoundStep>>,
+    pub cases_raw: &'a [(Vec<Expr>, Vec<Step>)],
+    pub default_raw: &'a Option<Vec<Step>>,
+}
+
+/// Bound mirror of [`switch_run`]: the same arm-selection owner over
+/// the bound scoped executor. Each winning body dispatches bound
+/// (unmigrated inner compounds ride the carried raw slice through the
+/// `Legacy` re-dispatch); a case-count, per-case value-count, or
+/// `DEFAULT`-shape mismatch against the raw mirror is a binder bug,
+/// failed closed upfront before guard evaluation. `BREAK` is consumed
+/// into `Done` and `CONTINUE` plus `RETURN` propagate unexamined,
+/// exactly like raw.
+pub(crate) fn switch_run_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: SwitchBound<'_>,
+) -> DiagnosticResult<Flow> {
+    let SwitchBound {
+        discriminant,
+        cases,
+        default_bound,
+        cases_raw,
+        default_raw,
+    } = args;
+    if cases.len() != cases_raw.len()
+        || cases
+            .iter()
+            .zip(cases_raw.iter())
+            .any(|(bound_case, raw_case)| bound_case.values.len() != raw_case.0.len())
+        || default_bound.is_some() != default_raw.is_some()
+    {
+        return Err(diag::eval_closure_missing_scope_diverged());
+    }
+    let arms: Vec<&[Expr]> = cases.iter().map(|case| case.values.as_slice()).collect();
+    let run_bound = |cx: &mut StepCtx<'_, P>, bound: &[BoundStep], raw: &[Step]| {
+        super::steps::execute_bound_scoped_steps(super::steps::BoundProgramArgs {
+            state: cx.state,
+            process: cx.process,
+            bound,
+            steps: raw,
+            stdin: cx.stdin.clone(),
+            expose_stdin: false,
+            out: cx.out.clone(),
+            err: cx.err.clone(),
+            out_pipe: cx.out_pipe.clone(),
+            stdin_pipe: cx.stdin_pipe.clone(),
+            wait_at_end: false,
+        })
+    };
+    match select_switch_branch(cx, discriminant, &arms)? {
+        Some(idx) => switch_body_flow(cx, |cx| run_bound(cx, &cases[idx].body, &cases_raw[idx].1)),
+        None => match (default_bound, default_raw) {
+            (Some(bound), Some(raw)) => switch_body_flow(cx, |cx| run_bound(cx, bound, raw)),
+            (None, None) => Ok(Flow::Done),
+            // Unreachable: the shape check above fails closed on any
+            // `Some` / `None` mismatch before guard evaluation.
+            _ => Err(diag::eval_closure_missing_scope_diverged()),
+        },
     }
 }
 

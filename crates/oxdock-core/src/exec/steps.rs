@@ -2312,6 +2312,36 @@ fn execute_bound_inner<P: ProcessManager>(
                             _ => Err(step_diag::eval_closure_missing_scope_diverged()),
                         }
                     }
+                    BoundStepKind::Switch {
+                        discriminant,
+                        cases,
+                        default_body,
+                    } => {
+                        // Same 1:1 mirror contract: every raw arm
+                        // carries spans and needles while its bound twin
+                        // dispatches. A non-`Switch` raw step here is a
+                        // binder bug, failed closed on the scope
+                        // divergence key; arm-count and `DEFAULT`-shape
+                        // mismatches fail closed inside the handler
+                        // owner before guard evaluation.
+                        match &steps[step_idx].kind {
+                            StepKind::Switch {
+                                cases: cases_raw,
+                                default_body: default_raw,
+                                ..
+                            } => handlers::switch_run_bound(
+                                &mut cx,
+                                handlers::SwitchBound {
+                                    discriminant: discriminant.as_ref(),
+                                    cases,
+                                    default_bound: default_body,
+                                    cases_raw,
+                                    default_raw,
+                                },
+                            ),
+                            _ => Err(step_diag::eval_closure_missing_scope_diverged()),
+                        }
+                    }
                     BoundStepKind::Legacy(kind) => {
                         // Single gate table for migrated families: the
                         // binder never emits `Legacy` around these, so
@@ -2465,6 +2495,9 @@ fn execute_bound_inner<P: ProcessManager>(
                             }
                             StepKind::Fail { .. } => {
                                 return Err(step_diag::eval_bound_legacy_fail(bstep));
+                            }
+                            StepKind::Switch { .. } => {
+                                return Err(step_diag::eval_bound_legacy_switch(bstep));
                             }
                             _ => {}
                         }
