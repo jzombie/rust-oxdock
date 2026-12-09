@@ -2206,6 +2206,70 @@ fn execute_bound_inner<P: ProcessManager>(
                         };
                         handlers::while_loop_bound(&mut cx, cond, body, raw_body)
                     }
+                    BoundStepKind::If {
+                        cond,
+                        then_body,
+                        else_ifs,
+                        else_body,
+                    } => {
+                        // Same 1:1 mirror contract: every raw branch
+                        // carries spans and needles while its bound twin
+                        // dispatches. A non-`If` raw step here is a
+                        // binder bug, failed closed on the scope
+                        // divergence key; inner shape mismatches fail
+                        // closed inside the handler owner.
+                        match &steps[step_idx].kind {
+                            StepKind::If {
+                                then_body: then_raw,
+                                else_ifs: else_ifs_raw,
+                                else_body: else_raw,
+                                ..
+                            } => handlers::if_then_bound(
+                                &mut cx,
+                                handlers::IfBound {
+                                    cond,
+                                    then_bound: then_body,
+                                    else_ifs,
+                                    else_bound: else_body,
+                                    then_raw,
+                                    else_ifs_raw,
+                                    else_raw,
+                                },
+                            ),
+                            _ => Err(step_diag::eval_closure_missing_scope_diverged()),
+                        }
+                    }
+                    BoundStepKind::For {
+                        key_var,
+                        key_type,
+                        var,
+                        var_type,
+                        in_expr,
+                        body,
+                    } => {
+                        // Same 1:1 mirror contract: the raw body carries
+                        // spans and needles while the bound body
+                        // dispatches per iteration. A non-`For` raw step
+                        // here is a binder bug, failed closed on the
+                        // scope divergence key.
+                        let site = cx.site;
+                        match &steps[step_idx].kind {
+                            StepKind::For { body: raw_body, .. } => handlers::for_loop_bound(
+                                &mut cx,
+                                handlers::ForLoopBound {
+                                    key_var: key_var.as_deref(),
+                                    key_type: key_type.as_deref(),
+                                    val_var: var,
+                                    val_type: var_type,
+                                    in_expr,
+                                    bound: body,
+                                    raw: raw_body,
+                                    site,
+                                },
+                            ),
+                            _ => Err(step_diag::eval_closure_missing_scope_diverged()),
+                        }
+                    }
                     BoundStepKind::Legacy(kind) => {
                         // Single gate table for migrated families: the
                         // binder never emits `Legacy` around these, so
@@ -2347,6 +2411,12 @@ fn execute_bound_inner<P: ProcessManager>(
                             }
                             StepKind::While { .. } => {
                                 return Err(step_diag::eval_bound_legacy_while(bstep));
+                            }
+                            StepKind::If { .. } => {
+                                return Err(step_diag::eval_bound_legacy_if(bstep));
+                            }
+                            StepKind::For { .. } => {
+                                return Err(step_diag::eval_bound_legacy_for(bstep));
                             }
                             _ => {}
                         }

@@ -37,7 +37,7 @@ use super::io::{StreamHandle, TaskTee, TeeStream, write_stderr, write_stdout};
 use super::native::FuncBody;
 use super::state::{CallSiteFrame, ExecState, MAX_CALL_DEPTH, RawFuncDef, TaskPhase};
 use super::steps::{Flow, StepCtx, TtyRequest};
-use super::type_binder::{BoundStep, DefSite};
+use super::type_binder::{BoundElseIf, BoundStep, DefSite};
 use oxdock_pipe::{KeeperGuard, PipeHandle, PipeInner, SharedOutput};
 
 /// Map a Flow reaching a context-free boundary (pipeline top, thread join)
@@ -2571,19 +2571,75 @@ pub(crate) struct ForLoop<'a> {
     pub(crate) site: DefSite,
 }
 
-pub(crate) fn for_loop<P: ProcessManager>(
+/// Shared `FOR` enumeration inputs: loop-variable spellings, the
+/// head expression, and the step site. Raw and bound project into it
+/// once, so enumeration, declaration, and flow-mapping rules live in
+/// one `for_with` owner instead of twinning per executor.
+#[derive(Clone, Copy)]
+struct ForDrive<'a> {
+    key_var: Option<&'a str>,
+    key_type: Option<&'a str>,
+    val_var: &'a str,
+    val_type: &'a str,
+    in_expr: &'a Expr,
+    site: DefSite,
+}
+
+/// Single owner for one `FOR` iteration: runs the body, restores the
+/// iteration scope, and maps the flow. Returns the exit flow when the
+/// loop must stop (`Break` consumed into `Done`, `Return` propagated)
+/// or `None` to continue. Both list and map arms share it, so the
+/// restore-plus-mapping rule lives once.
+fn run_for_iteration<P, F>(
     cx: &mut StepCtx<'_, P>,
-    args: ForLoop<'_>,
-) -> oxdock_diagnostics::DiagnosticResult<Flow> {
-    let ForLoop {
+    run_body: F,
+) -> oxdock_diagnostics::DiagnosticResult<Option<Flow>>
+where
+    P: ProcessManager,
+    F: FnOnce(&mut StepCtx<'_, P>) -> oxdock_diagnostics::DiagnosticResult<Flow>,
+{
+    let res = run_body(cx);
+    // Restore the iteration scope even when the body failed, but never
+    // let an unwinding failure mask the body's own error.
+    let pop_res = cx.state.pop_scope();
+    let flow = match (res, pop_res) {
+        (Ok(flow), Ok(())) => flow,
+        (Err(e), _) => return Err(e),
+        (Ok(_), Err(e)) => return Err(e),
+    };
+    match flow {
+        Flow::Done | Flow::Continue { .. } => Ok(None),
+        Flow::Break { .. } => Ok(Some(Flow::Done)),
+        flow @ Flow::Return { .. } => Ok(Some(flow)),
+    }
+}
+
+/// Single owner for the `FOR` enumeration lifecycle: head-expression
+/// evaluation, list/map arm selection, per-iteration scope entry plus
+/// loop-variable declarations, body run, scope restore, and the
+/// `Break`-consumes / `Return`-propagates mapping. Raw and bound share
+/// it, so enumeration and declaration rules live once no matter how
+/// many executors ride below; each caller passes only its inner run.
+/// (Declare failures return before the restore, exactly like the raw
+/// owner they replace: the error aborts the run, so no iteration
+/// outlives it.)
+fn for_with<P, F>(
+    cx: &mut StepCtx<'_, P>,
+    drive: &ForDrive<'_>,
+    mut run_body: F,
+) -> oxdock_diagnostics::DiagnosticResult<Flow>
+where
+    P: ProcessManager,
+    F: FnMut(&mut StepCtx<'_, P>) -> oxdock_diagnostics::DiagnosticResult<Flow>,
+{
+    let ForDrive {
         key_var,
         key_type,
         val_var,
         val_type,
         in_expr,
-        body,
         site,
-    } = args;
+    } = *drive;
     let iterable = super::args::evaluate_expr(in_expr, cx)?;
     let clean_val_var = strip_sigil(val_var).to_string();
     let val_tag = cx
@@ -2616,28 +2672,8 @@ pub(crate) fn for_loop<P: ProcessManager>(
                 super::args::coerce_value(item.clone(), &val_tag)?,
             )?;
 
-            let res = super::steps::execute_steps(super::steps::ExecuteSteps {
-                state: cx.state,
-                process: cx.process,
-                steps: body,
-                stdin: cx.stdin.clone(),
-                expose_stdin: false,
-                out: cx.out.clone(),
-                err: cx.err.clone(),
-                out_pipe: cx.out_pipe.clone(),
-                stdin_pipe: cx.stdin_pipe.clone(),
-                wait_at_end: false,
-            });
-            let pop_res = cx.state.pop_scope();
-            let flow = match (res, pop_res) {
-                (Ok(flow), Ok(())) => flow,
-                (Err(e), _) => return Err(e),
-                (Ok(_), Err(e)) => return Err(e),
-            };
-            match flow {
-                Flow::Done | Flow::Continue { .. } => {}
-                Flow::Break { .. } => return Ok(Flow::Done),
-                Flow::Return { .. } => return Ok(flow),
+            if let Some(exit) = run_for_iteration(cx, &mut run_body)? {
+                return Ok(exit);
             }
         }
         return Ok(Flow::Done);
@@ -2671,33 +2707,111 @@ pub(crate) fn for_loop<P: ProcessManager>(
                 super::args::coerce_value(v, &val_tag)?,
             )?;
 
-            let res = super::steps::execute_steps(super::steps::ExecuteSteps {
-                state: cx.state,
-                process: cx.process,
-                steps: body,
-                stdin: cx.stdin.clone(),
-                expose_stdin: false,
-                out: cx.out.clone(),
-                err: cx.err.clone(),
-                out_pipe: cx.out_pipe.clone(),
-                stdin_pipe: cx.stdin_pipe.clone(),
-                wait_at_end: false,
-            });
-            let pop_res = cx.state.pop_scope();
-            let flow = match (res, pop_res) {
-                (Ok(flow), Ok(())) => flow,
-                (Err(e), _) => return Err(e),
-                (Ok(_), Err(e)) => return Err(e),
-            };
-            match flow {
-                Flow::Done | Flow::Continue { .. } => {}
-                Flow::Break { .. } => return Ok(Flow::Done),
-                Flow::Return { .. } => return Ok(flow),
+            if let Some(exit) = run_for_iteration(cx, &mut run_body)? {
+                return Ok(exit);
             }
         }
         return Ok(Flow::Done);
     }
     Err(diag::eval_for_needs_list_or_map(&iterable))
+}
+
+pub(crate) fn for_loop<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: ForLoop<'_>,
+) -> oxdock_diagnostics::DiagnosticResult<Flow> {
+    let ForLoop {
+        key_var,
+        key_type,
+        val_var,
+        val_type,
+        in_expr,
+        body,
+        site,
+    } = args;
+    let drive = ForDrive {
+        key_var,
+        key_type,
+        val_var,
+        val_type,
+        in_expr,
+        site,
+    };
+    for_with(cx, &drive, |cx| {
+        super::steps::execute_steps(super::steps::ExecuteSteps {
+            state: cx.state,
+            process: cx.process,
+            steps: body,
+            stdin: cx.stdin.clone(),
+            expose_stdin: false,
+            out: cx.out.clone(),
+            err: cx.err.clone(),
+            out_pipe: cx.out_pipe.clone(),
+            stdin_pipe: cx.stdin_pipe.clone(),
+            wait_at_end: false,
+        })
+    })
+}
+
+/// Bound `FOR` inputs: the bound head expression plus body alongside
+/// their 1:1 raw mirrors (needle windows and error spans ride raw),
+/// with the loop-variable spellings borrowed from the bound payload.
+/// One struct parameter so the loop shape never becomes positional
+/// soup.
+pub(crate) struct ForLoopBound<'a> {
+    pub(crate) key_var: Option<&'a str>,
+    pub(crate) key_type: Option<&'a str>,
+    pub(crate) val_var: &'a str,
+    pub(crate) val_type: &'a str,
+    pub(crate) in_expr: &'a Expr,
+    pub(crate) bound: &'a [BoundStep],
+    pub(crate) raw: &'a [Step],
+    pub(crate) site: DefSite,
+}
+
+/// Bound mirror of [`for_loop`]: the same enumeration lifecycle over
+/// the bound executor. The bound body dispatches (unmigrated inner
+/// compounds ride the carried raw slice through the `Legacy`
+/// re-dispatch); declarations evaluate against live state exactly like
+/// the raw owner. `Break` is consumed into `Done`, `Return` propagates
+/// unexamined.
+pub(crate) fn for_loop_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: ForLoopBound<'_>,
+) -> oxdock_diagnostics::DiagnosticResult<Flow> {
+    let ForLoopBound {
+        key_var,
+        key_type,
+        val_var,
+        val_type,
+        in_expr,
+        bound,
+        raw,
+        site,
+    } = args;
+    let drive = ForDrive {
+        key_var,
+        key_type,
+        val_var,
+        val_type,
+        in_expr,
+        site,
+    };
+    for_with(cx, &drive, |cx| {
+        super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+            state: cx.state,
+            process: cx.process,
+            bound,
+            steps: raw,
+            stdin: cx.stdin.clone(),
+            expose_stdin: false,
+            out: cx.out.clone(),
+            err: cx.err.clone(),
+            out_pipe: cx.out_pipe.clone(),
+            stdin_pipe: cx.stdin_pipe.clone(),
+            wait_at_end: false,
+        })
+    })
 }
 
 /// Define a user function (`FUNC NAME($p: TYPE, ...) { ... }}).
@@ -3665,6 +3779,29 @@ pub(crate) fn assign_capture<P: ProcessManager>(
     Ok(Flow::Done)
 }
 
+/// Single owner for `IF` branch selection: evaluates the head guard
+/// then each `ELSE IF` guard in order, returning the winning branch
+/// (0 = `THEN`, 1-based `ELSE IF` index) or `None` when nothing is
+/// truthy. Raw and bound share it, so evaluation order and
+/// short-circuiting live once; each caller maps the index to its own
+/// body and runs it through its scoped runner, with `ELSE` as the
+/// `None` fallback.
+fn select_if_branch<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    cond: &Expr,
+    else_conds: &[&Expr],
+) -> DiagnosticResult<Option<usize>> {
+    if super::args::is_truthy(&super::args::evaluate_expr(cond, cx)?)? {
+        return Ok(Some(0));
+    }
+    for (idx, else_cond) in else_conds.iter().enumerate() {
+        if super::args::is_truthy(&super::args::evaluate_expr(else_cond, cx)?)? {
+            return Ok(Some(idx + 1));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn if_then<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     cond: &Expr,
@@ -3672,9 +3809,9 @@ pub(crate) fn if_then<P: ProcessManager>(
     else_ifs: &[(Box<Expr>, Vec<Step>)],
     else_body: &Option<Vec<Step>>,
 ) -> DiagnosticResult<Flow> {
-    let val = super::args::evaluate_expr(cond, cx)?;
-    if super::args::is_truthy(&val)? {
-        return super::steps::execute_scoped_steps(
+    let else_conds: Vec<&Expr> = else_ifs.iter().map(|(guard, _)| guard.as_ref()).collect();
+    match select_if_branch(cx, cond, &else_conds)? {
+        Some(0) => super::steps::execute_scoped_steps(
             cx.state,
             cx.process,
             then_body,
@@ -3685,15 +3822,13 @@ pub(crate) fn if_then<P: ProcessManager>(
             cx.out_pipe.clone(),
             cx.stdin_pipe.clone(),
             false,
-        );
-    }
-    for (else_cond, else_block) in else_ifs {
-        let val = super::args::evaluate_expr(else_cond.as_ref(), cx)?;
-        if super::args::is_truthy(&val)? {
-            return super::steps::execute_scoped_steps(
+        ),
+        Some(idx) => {
+            let (_, body) = &else_ifs[idx - 1];
+            super::steps::execute_scoped_steps(
                 cx.state,
                 cx.process,
-                else_block,
+                body,
                 cx.stdin.clone(),
                 false,
                 cx.out.clone(),
@@ -3701,24 +3836,90 @@ pub(crate) fn if_then<P: ProcessManager>(
                 cx.out_pipe.clone(),
                 cx.stdin_pipe.clone(),
                 false,
-            );
+            )
         }
+        None => match else_body {
+            Some(body) => super::steps::execute_scoped_steps(
+                cx.state,
+                cx.process,
+                body,
+                cx.stdin.clone(),
+                false,
+                cx.out.clone(),
+                cx.err.clone(),
+                cx.out_pipe.clone(),
+                cx.stdin_pipe.clone(),
+                false,
+            ),
+            None => Ok(Flow::Done),
+        },
     }
-    if let Some(body) = else_body {
-        return super::steps::execute_scoped_steps(
-            cx.state,
-            cx.process,
-            body,
-            cx.stdin.clone(),
-            false,
-            cx.out.clone(),
-            cx.err.clone(),
-            cx.out_pipe.clone(),
-            cx.stdin_pipe.clone(),
-            false,
-        );
+}
+
+/// Bound `IF` inputs bundled: the bound head guard plus branch bodies
+/// alongside their 1:1 raw mirrors (needle windows and error spans
+/// ride raw). One struct parameter so the branch count never becomes
+/// positional soup.
+pub(crate) struct IfBound<'a> {
+    pub cond: &'a Expr,
+    pub then_bound: &'a [BoundStep],
+    pub else_ifs: &'a [BoundElseIf],
+    pub else_bound: &'a Option<Vec<BoundStep>>,
+    pub then_raw: &'a [Step],
+    pub else_ifs_raw: &'a [(Box<Expr>, Vec<Step>)],
+    pub else_raw: &'a Option<Vec<Step>>,
+}
+
+/// Bound mirror of [`if_then`]: the same branch-selection owner over
+/// the bound scoped executor. Each winning body dispatches bound
+/// (unmigrated inner compounds ride the carried raw slice through the
+/// `Legacy` re-dispatch); a guard-count or `ELSE`-shape mismatch
+/// against the raw mirror is a binder bug, failed closed upfront on
+/// the scope divergence key before guard evaluation. `Flow`
+/// propagates unexamined, exactly like raw.
+pub(crate) fn if_then_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: IfBound<'_>,
+) -> DiagnosticResult<Flow> {
+    let IfBound {
+        cond,
+        then_bound,
+        else_ifs,
+        else_bound,
+        then_raw,
+        else_ifs_raw,
+        else_raw,
+    } = args;
+    if else_ifs.len() != else_ifs_raw.len() || else_bound.is_some() != else_raw.is_some() {
+        return Err(diag::eval_closure_missing_scope_diverged());
     }
-    Ok(Flow::Done)
+    let else_conds: Vec<&Expr> = else_ifs.iter().map(|branch| &branch.cond).collect();
+    let run_bound = |cx: &mut StepCtx<'_, P>, bound: &[BoundStep], raw: &[Step]| {
+        super::steps::execute_bound_scoped_steps(super::steps::BoundProgramArgs {
+            state: cx.state,
+            process: cx.process,
+            bound,
+            steps: raw,
+            stdin: cx.stdin.clone(),
+            expose_stdin: false,
+            out: cx.out.clone(),
+            err: cx.err.clone(),
+            out_pipe: cx.out_pipe.clone(),
+            stdin_pipe: cx.stdin_pipe.clone(),
+            wait_at_end: false,
+        })
+    };
+    match select_if_branch(cx, cond, &else_conds)? {
+        Some(0) => run_bound(cx, then_bound, then_raw),
+        Some(idx) => run_bound(cx, &else_ifs[idx - 1].body, &else_ifs_raw[idx - 1].1),
+        None => match (else_bound, else_raw) {
+            (Some(bound), Some(raw)) => run_bound(cx, bound, raw),
+            (None, None) => Ok(Flow::Done),
+            // Unreachable: the shape check above fails closed on any
+            // `Some` / `None` mismatch before guard evaluation.
+            _ => Err(diag::eval_closure_missing_scope_diverged()),
+        },
+    }
 }
 
 /// Execute a `SWITCH`: with a discriminant, the first `CASE` value

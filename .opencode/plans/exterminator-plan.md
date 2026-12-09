@@ -2393,6 +2393,136 @@ green (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
 --workspace --no-deps --document-private-items` clean. B2-B22 SHAs
 stamp on explicit user commit request.
 
+Slice B23 landed (uncommitted, If bound end to end): the third
+recursive body carrier and first branch. `BoundStepKind` gains
+`If { cond: Expr, then_body: Vec<BoundStep>, else_ifs:
+Vec<BoundElseIf>, else_body: Option<Vec<BoundStep>> }` with the new
+named `BoundElseIf { cond, body }` (never a bare tuple, so guards and
+bodies cannot transpose); the head guard clones once and every branch
+lowers through the same `lower_bound_steps` owner, so bound and raw
+stay 1:1 at every depth; `sync_env_needles` lists it under `false`;
+dispatch resolves every raw branch from the carried 1:1 raw `If`
+(a non-`If` raw step there is a binder bug, failed closed on the
+existing `dsl.eval.closure_missing_scope_diverged` key) and calls the
+new `handlers::if_then_bound` with the bundled `handlers::IfBound`
+(head guard plus bound and raw branch bodies in one struct parameter,
+never positional soup), which rides the single-owner
+`handlers::select_if_branch` (head guard, then each `ELSE IF` guard
+in order, first truthy wins as 0 = `THEN` / 1-based `ELSE IF` index /
+`None`; evaluation order and short-circuiting live once, raw
+`if_then` and bound `if_then_bound` are thin mappers over their own
+scoped runners) with per-branch `execute_bound_scoped_steps`.
+Guard-count or `ELSE`-shape mismatch against the raw mirror is a
+binder bug, failed closed on the scope divergence key inside the
+handler owner (the per-branch length check rides the scoped runner's
+own 1:1 gate). The raw path is a verbatim mechanical ride (the
+inline guard chain becomes `select_if_branch` plus the same scoped
+calls, so the evaluation rule leaves `handlers.rs` duplicated nowhere;
+proven by the untouched if suite going green over the new owner).
+`Legacy(If)` fails closed with the new `dsl.eval.bound_legacy_if` key
+via the one-line delegator plus one gate-table arm. Unmigrated inner
+compounds keep working inside bound `If` through the carried raw
+slices' `Legacy` raw re-dispatch. Pins:
+`bound_if_serves_winning_branch_embed` (parse `IF false / ELSE IF
+true / ELSE`, tamper the retained middle-branch embed to `tampered
+world`, execute the retained bound program over the raw slice through
+a capture sink and assert the tampered line, so head-guard,
+else-if-guard, selection, lowering, and inner dispatch stay wired in
+one pin; also asserts `sync_env_needles: false`);
+`bound_if_serves_else_fallback` (every guard false; tamper the
+retained `ELSE` embed to `tampered world` and assert it, proving the
+`None` arm serves the bound body rather than the raw body); `bound_if_no_branch_fires_done` (no `ELSE`, assert
+`Done` plus empty output); `bound_legacy_if_fails_closed` via the
+shared script harness (a lone literal-guard `IF/ELSE` compiles at top
+level). Neuters: lowering neuter (emit `Legacy(If)`) fails all three
+serve pins at the fail-closed gate; skip-body dispatch neuter emits
+empty output and fails the embed and fallback asserts (the no-branch
+pin stays green, as documented complementary); selection neuter
+(`THEN` unconditional) serves the wrong text on all three serve pins;
+swapped key fails the fail-closed pin; byte-clean restores verified
+(md5, `cp` restore, never `git checkout`). Post-neuter clippy fix:
+tail-position `return` removed in the new dispatch arm
+(`needless_return`, semantically identical, re-gated after).
+Ninety-three bound pins green. Gates: `cargo test --workspace
+--tests --no-fail-fast` 3097/0 across 69 suites, `cargo clippy
+--workspace --all-targets --all-features -- -D warnings` clean,
+`cargo fmt --check` clean, `cargo deny check` green (advisories ok,
+bans ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
+--document-private-items` clean. B2-B23 SHAs stamp on explicit user
+commit request.
+
+Post-B23 hygiene (landed with B24, uncommitted): the `ELSE`-shape
+mismatch check moves next to the guard-count check at the top of
+`if_then_bound`, so all raw/bound shape mismatches fail closed before
+guard evaluation (the `None`-arm twin is now an unreachable comment);
+`bound_if_serves_else_fallback` tampers the `ELSE` embed, closing the
+raw-runner copy-paste gap in the `None` arm.
+
+Slice B24 landed (uncommitted, For bound end to end): the fourth
+recursive body carrier and second loop, the most complex compound so
+far. `BoundStepKind` gains `For { key_var, key_type, var, var_type,
+in_expr, body }`, cloning the head expression once (evaluation stays
+in the shared arg reader, byte-identical to raw), the loop-variable
+spellings once, and the body through the same `lower_bound_steps`
+owner, so bound and raw stay 1:1 at every depth with no second walk;
+`sync_env_needles` lists it under `false` (per-iteration frames pop,
+so no persistent env mutation escapes); dispatch resolves the raw
+body from the carried 1:1 raw `For` (a non-`For` raw step there is a
+binder bug, failed closed on the existing
+`dsl.eval.closure_missing_scope_diverged` key), stamps the bound
+header site (the `declare` plus tag-resolution rule), and calls the
+new `handlers::for_loop_bound` with the bundled
+`handlers::ForLoopBound` (bound head plus body alongside its 1:1 raw
+mirror plus borrowed spellings in one struct parameter, never
+positional soup). Both raw `for_loop` and bound `for_loop_bound` ride
+the single-owner `handlers::for_with` (head-expression evaluation,
+list/map arm selection, per-iteration scope entry plus loop-variable
+declarations, body run, scope restore, and the `Break`-consumes /
+`Return`-propagates mapping live once; each caller passes only its
+inner run over its own executor), with the restore-plus-mapping rule
+extracted once more as `handlers::run_for_iteration` (both list and
+map arms share it, so the rule lives once, not twice per executor).
+Declare failures return before the restore, exactly like the raw
+owner they replace (the error aborts the run, so no iteration
+outlives it). The raw path is a verbatim mechanical ride (proven by
+the untouched for suite, list indices plus map keys plus declaration
+freshness, going green over the new owner). `Legacy(For)` fails
+closed with the new `dsl.eval.bound_legacy_for` key via the one-line
+delegator plus one gate-table arm. Unmigrated inner compounds keep
+working inside bound `For` through the carried raw slice's `Legacy`
+raw re-dispatch. Pins: `bound_for_serves_inner_embed` (parse `LET
+$items` plus `FOR $x ... { ECHO "hi world" }`, tamper the retained
+inner embed to `tampered world`, assert two tampered lines, so
+lowering, enumeration, and per-item inner dispatch stay wired in one
+pin; also asserts `sync_env_needles: false`);
+`bound_for_binds_loop_var` (body reads `$x`, assert `a`/`b` lines,
+pinning per-iteration declarations against live state);
+`bound_for_iterates_map` (two-entry `MAP<STRING>`, assert sorted
+`a=one`/`b=two` lines, pinning the map arm); `bound_for_consumes_break`
+(parse `FOR` with a natural `BREAK` body, assert lowering produced the
+inner `Break`, execute and assert `Done`); `bound_for_propagates_return`
+(compile `FOR ... { ECHO "hi" }`, assert lowering produced the inner
+`Echo`, swap the inner kind for `Return(7)`, assert `Flow::Return {
+idx: 0, value: 7 }` escapes the bound `For`; a top-level `RETURN`
+never compiles, so the signal is placed by hand while lowering of
+`Return` rides the B20 pin); `bound_legacy_for_fails_closed` via the
+shared script harness (a lone `FOR` over a list literal compiles at
+top level). Neuters: lowering neuter (emit `Legacy(For)`) fails all
+five serve pins at the fail-closed gate; skip-body dispatch neuter
+emits empty output and fails the four serve asserts (the break pin
+stays green, as documented complementary); break-propagate neuter
+leaves the serve pins green and fails only the break pin;
+return-swallow neuter leaves the serve pins green and fails only the
+return pin; swapped key fails the fail-closed pin; byte-clean restores
+verified (md5, `cp` restore, never `git checkout`). Ninety-nine bound
+pins green. Gates: `cargo test --workspace --tests --no-fail-fast`
+3103/0 across 69 suites, `cargo clippy --workspace --all-targets
+--all-features -- -D warnings` clean, `cargo fmt --check` clean,
+`cargo deny check` green (advisories ok, bans ok, licenses ok,
+sources ok), `cargo doc --workspace --no-deps
+--document-private-items` clean. B2-B24 SHAs stamp on explicit user
+commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

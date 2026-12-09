@@ -278,6 +278,15 @@ pub struct BoundStep {
     pub kind: BoundStepKind,
 }
 
+/// One bound `ELSE IF` branch: the guard condition plus its body.
+/// Named (never a bare tuple) so guards and bodies cannot transpose
+/// at the lowering or dispatch boundary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundElseIf {
+    pub cond: oxdock_parser::Expr,
+    pub body: Vec<BoundStep>,
+}
+
 /// Payload of one bound step: migrated families carry pre-lowered
 /// arguments; every unmigrated kind rides `Legacy` with its verbatim
 /// `StepKind` until its own slice migrates. `Legacy` is temporary
@@ -443,6 +452,36 @@ pub enum BoundStepKind {
         cond: oxdock_parser::Expr,
         body: Vec<BoundStep>,
     },
+    /// Branch carrier: `IF` binds its head condition once and every
+    /// branch body recursively, so inner leaves dispatch bound
+    /// (unmigrated inner compounds ride the `Legacy` raw re-dispatch
+    /// through the carried raw slices). Branch selection stays in the
+    /// shared handler owner, byte-identical to raw; each winning body
+    /// runs through the shared scoped runners, never a duplicated
+    /// frame rule.
+    If {
+        cond: oxdock_parser::Expr,
+        then_body: Vec<BoundStep>,
+        else_ifs: Vec<BoundElseIf>,
+        else_body: Option<Vec<BoundStep>>,
+    },
+    /// Loop carrier: `FOR` binds its head expression once (evaluation
+    /// stays in the shared arg reader, byte-identical to raw), clones
+    /// the loop-variable spellings once, and binds its body
+    /// recursively, so inner leaves dispatch bound (unmigrated inner
+    /// compounds ride the `Legacy` raw re-dispatch through the carried
+    /// raw slice). Enumeration, per-iteration declarations, and the
+    /// `Break`-consumes / `Return`-propagates mapping stay in the
+    /// shared handler owner; the per-iteration scope frame rides the
+    /// same enter-plus-restore rule as raw, never a duplicated arm.
+    For {
+        key_var: Option<String>,
+        key_type: Option<String>,
+        var: String,
+        var_type: String,
+        in_expr: oxdock_parser::Expr,
+        body: Vec<BoundStep>,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -495,6 +534,8 @@ impl BoundStep {
             | BoundStepKind::Return { .. }
             | BoundStepKind::Isolated { .. }
             | BoundStepKind::While { .. }
+            | BoundStepKind::If { .. }
+            | BoundStepKind::For { .. }
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -738,6 +779,47 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
                 // every depth.
                 StepKind::While { cond, body } => BoundStepKind::While {
                     cond: cond.as_ref().clone(),
+                    body: lower_bound_steps(body),
+                },
+                // Third recursive body: the head guard clones once and
+                // every branch (each `ELSE IF` guard plus body, the
+                // `ELSE` body) lowers through the same owner, so bound
+                // and raw stay 1:1 at every depth.
+                StepKind::If {
+                    cond,
+                    then_body,
+                    else_ifs,
+                    else_body,
+                } => BoundStepKind::If {
+                    cond: cond.as_ref().clone(),
+                    then_body: lower_bound_steps(then_body),
+                    else_ifs: else_ifs
+                        .iter()
+                        .map(|(guard, body)| BoundElseIf {
+                            cond: guard.as_ref().clone(),
+                            body: lower_bound_steps(body),
+                        })
+                        .collect(),
+                    else_body: else_body.as_ref().map(|body| lower_bound_steps(body)),
+                },
+                // Fourth recursive body: the head expression clones once
+                // (evaluation stays in the shared arg reader,
+                // byte-identical to raw), the loop-variable spellings
+                // clone once, and the body lowers through the same owner,
+                // so bound and raw stay 1:1 at every depth.
+                StepKind::For {
+                    key_var,
+                    key_type,
+                    var,
+                    var_type,
+                    in_expr,
+                    body,
+                } => BoundStepKind::For {
+                    key_var: key_var.clone(),
+                    key_type: key_type.clone(),
+                    var: var.clone(),
+                    var_type: var_type.clone(),
+                    in_expr: in_expr.clone(),
                     body: lower_bound_steps(body),
                 },
                 _ => BoundStepKind::Legacy(step.kind.clone()),
