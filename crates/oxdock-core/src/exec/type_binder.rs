@@ -2974,10 +2974,10 @@ fn collect_step_templates(step: &oxdock_parser::Step, out: &mut Vec<SitedTemplat
 /// Collect every expression-inline block body in one unit plus its
 /// bound lowering: boxed payloads through `walk_boxed_kinds`, child
 /// steps through `walk_child_steps`, inline blocks through
-/// `walk_step_exprs`, then recursion into each found block body so
-/// nested blocks retain too. Same parser-owned enumeration the
-/// template collector uses, so block coverage agrees with template
-/// coverage by construction. Empty bodies never retain: the runtime
+/// `walk_step_exprs` (whose parser-owned `Expr::walk` descent already
+/// reaches nested and compound-expression blocks). Same parser-owned
+/// enumeration the template collector uses, so block coverage agrees
+/// with template coverage by construction. Empty bodies never retain: the runtime
 /// short-circuits them before lookup. Entries dedupe by first-step
 /// site (positions are unique per unit), so repeats within one step
 /// keep a single entry.
