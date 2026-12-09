@@ -12979,13 +12979,14 @@ fn bound_with_io_compound_inner_dispatches_bound() {
 }
 
 #[test]
-fn bound_with_io_legacy_inner_rides_raw() {
-    // Bound-WithIo legacy pin: the wrapped command is unmigrated
-    // (`Call`), so lowering keeps it as `Legacy` and the wrapper
-    // rides the raw re-dispatch with the resolved streams. The callee
-    // writes into the pipe and the outer read carries it to the sink,
-    // proving unresolved inners keep working through the wrapper. A
-    // dispatch neuter skipping the inner serves empty output.
+fn bound_with_io_bound_call_inner_rides_bound() {
+    // Bound-WithIo bound-call pin (retired B28 legacy-inner pin):
+    // `Call` migrated in B29, so the wrapped command now lowers to
+    // `BoundStepKind::Call` (not `Legacy`) and the wrapper rides the
+    // bound single-kind dispatcher with the resolved streams. The
+    // callee writes into the pipe and the outer read carries it to the
+    // sink, proving migrated inners keep working through the wrapper.
+    // A dispatch neuter skipping the inner serves empty output.
     let steps = crate::parse_script(indoc! {r#"
         FUNC HELPER(): VOID {
             ECHO "hi world"
@@ -13005,14 +13006,14 @@ fn bound_with_io_legacy_inner_rides_raw() {
         .get(super::import::ENTRY_UNIT)
         .expect("entry steps retained")
         .clone();
-    let inner_is_legacy = bound.iter().any(|step| {
+    let inner_is_call = bound.iter().any(|step| {
         if let super::type_binder::BoundStepKind::WithIo { cmd, .. } = &step.kind {
-            matches!(cmd.as_ref(), super::type_binder::BoundStepKind::Legacy(_))
+            matches!(cmd.as_ref(), super::type_binder::BoundStepKind::Call { .. })
         } else {
             false
         }
     });
-    assert!(inner_is_legacy, "with_io keeps its unmigrated call raw");
+    assert!(inner_is_call, "with_io lowers its migrated call bound");
     let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
     let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
     let mut proc = MockProcessManager::default();
@@ -13131,6 +13132,164 @@ fn bound_legacy_with_io_fails_closed() {
         },
         "WithIo",
         super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_WITH_IO,
+    );
+}
+
+#[test]
+fn bound_call_serves_bound_args() {
+    // Bound-Call serve pin: the ninth statement leaf. Lowering clones
+    // the name plus argument expressions once; dispatch evaluates them
+    // in the shared call owner, byte-identical to raw, while the callee
+    // body stays raw until `FUNC` migrates. The test tampers the
+    // retained bound arg (raw still renders "hi world") and executes
+    // through the bound program, proving dispatch serves the bound
+    // args rather than re-reading raw. A lowering neuter emitting
+    // `Legacy(Call)` fails closed at the new gate; a dispatch neuter
+    // skipping the call serves empty output.
+    let steps = crate::parse_script(indoc! {r#"
+        FUNC GREET($who: STRING): VOID {
+            ECHO "{{ $who }}"
+        }
+        GREET("hi world")
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let call = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Call { name, args } = &mut step.kind {
+                Some((name, args))
+            } else {
+                None
+            }
+        })
+        .expect("call lowers to BoundStepKind::Call");
+    assert!(
+        call.0.ends_with("GREET"),
+        "bound call keeps its name, got {}",
+        call.0
+    );
+    assert_eq!(call.1.len(), 1, "bound call keeps its arity");
+    call.1[0] =
+        oxdock_parser::Expr::Literal(oxdock_parser::Value::string("tampered world".to_string()));
+    let call_sync = bound
+        .iter()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::Call { .. } = &step.kind {
+                Some(step.sync_env_needles())
+            } else {
+                None
+            }
+        })
+        .expect("call lowers to BoundStepKind::Call");
+    assert!(!call_sync, "call never syncs assertion needles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "tampered world\n",
+        "bound dispatch serves the bound call args"
+    );
+}
+
+#[test]
+fn bound_call_zero_arg_dispatches() {
+    // Bound-Call zero-arg pin: a second serve shape with no tamper
+    // surface, proving the bound arm reaches the shared owner for the
+    // empty-arity case too (the `Legacy(FuncDef)` definition arm runs
+    // first, so the callee registers before the bound call). A
+    // skip-call dispatch neuter serves empty output and fails the
+    // assert.
+    let steps = crate::parse_script(indoc! {r#"
+        FUNC HELPER(): VOID {
+            ECHO "called"
+        }
+        HELPER()
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    assert!(
+        matches!(
+            bound[1].kind,
+            super::type_binder::BoundStepKind::Call { .. }
+        ),
+        "call lowers to BoundStepKind::Call",
+    );
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "called\n",
+        "bound dispatch runs the zero-arg call through the shared owner"
+    );
+}
+
+#[test]
+fn bound_legacy_call_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around `Call`,
+    // so a hand-built `Legacy(Call)` at top-level bound dispatch fails
+    // with the bound-legacy key instead of silently running the raw
+    // arm. Rides the hand-held harness (a bare `CALL` needs its `FUNC`
+    // definition first, so no single-step script form serves the shared
+    // harness).
+    assert_bound_legacy_kind_fails_closed(
+        StepKind::Call {
+            name: "F".into(),
+            args: vec![],
+        },
+        "Call",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_CALL,
     );
 }
 

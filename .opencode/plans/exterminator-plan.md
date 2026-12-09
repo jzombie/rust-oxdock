@@ -2815,6 +2815,47 @@ warnings` clean, `cargo fmt --check` clean, `cargo deny check` green
 --workspace --no-deps --document-private-items` clean. B2-B28 SHAs stamp
 on explicit user commit request.
 
+Slice B29 landed (uncommitted, Call bound end to end): the ninth
+statement leaf. `BoundStepKind` gains `Call { name: String, args:
+Vec<Expr> }`: the name plus argument expressions clone once
+(evaluation stays in the shared `call_func_value` owner,
+byte-identical to raw); the callee body stays raw until `FUNC`
+migrates, so bound dispatch reuses the existing raw body path with no
+second walk. `sync_env_needles` lists it under `false` (a statement
+call mutates no env). Dispatch needs no raw mirror (no body, no spans
+to carry): the arm calls `handlers::call_func_value` and discards the
+return value, exactly like the raw statement arm. `Legacy(Call)` fails
+closed with the new `dsl.eval.bound_legacy_call` key via the one-line
+delegator plus one gate-table arm. Pins: `bound_call_serves_bound_args`
+(`FUNC GREET($who: STRING)` echoing its param, tamper the retained
+bound arg to `"tampered world"`, assert the sink serves it — proving
+bound args dispatch, plus `sync_env_needles: false`; the retained name
+asserts `ends_with("GREET")` since the closure qualifies the spelling
+to `SCRIPT::GREET`); `bound_call_zero_arg_dispatches` (no-arg `HELPER`
+echoing `"called"`, assert lowering plus sink — proving the empty-arity
+path through the shared owner; the `Legacy(FuncDef)` definition arm
+runs first so registration precedes the bound call); `bound_legacy_call_fails_closed`
+via the hand-held harness (a bare `CALL` needs its `FUNC` first, so no
+single-step script form serves the shared harness). Neuters: lowering
+neuter (emit `Legacy(Call)`) fails both serve pins at the fail-closed
+gate; skip-call neuter fails both (empty output); swapped key fails the
+fail-closed pin; byte-clean restores verified (md5, `cp` restore, never
+`git checkout`). One mid-slice churn disclosed: B28's
+`bound_with_io_legacy_inner_rides_raw` asserted the wrapped `Call`
+stayed `Legacy`; with `Call` migrated the inner lowers to bound, so the
+pin is retired in place as `bound_with_io_bound_call_inner_rides_bound`
+(asserting the `Call` inner plus the same pipe round-trip — the
+legacy-inner coverage for `Call` is superseded, remaining legacy-inner
+coverage rides future `AsyncBlock`/`RemoteBlock`/import slices). One
+hundred twenty-five bound pins green (122 + 3 new; the retired pin
+renames in place, count neutral). Gates: `cargo test --workspace
+--tests --no-fail-fast` 3129/0 across 69 suites, `cargo clippy
+--workspace --all-targets --all-features -- -D warnings` clean,
+`cargo fmt --check` clean, `cargo deny check` green (advisories ok,
+bans ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
+--document-private-items` clean. B2-B29 SHAs stamp on explicit user
+commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

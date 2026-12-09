@@ -548,6 +548,17 @@ pub enum BoundStepKind {
         bindings: Vec<oxdock_parser::IoBinding>,
         cmd: Box<BoundStepKind>,
     },
+    /// Statement call: `CALL` binds its name plus argument expressions
+    /// once by clone (evaluation stays in the shared call owner,
+    /// byte-identical to raw). The callee body stays raw until `FUNC`
+    /// migrates: bound dispatch reuses `call_func_value`, so nested
+    /// bodies execute through the existing raw path with no second
+    /// walk. The statement form discards the return value, exactly
+    /// like raw.
+    Call {
+        name: String,
+        args: Vec<oxdock_parser::Expr>,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -606,6 +617,7 @@ impl BoundStep {
             | BoundStepKind::Fail { .. }
             | BoundStepKind::Switch { .. }
             | BoundStepKind::WithIo { .. }
+            | BoundStepKind::Call { .. }
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -957,6 +969,14 @@ fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
         StepKind::WithIo { bindings, cmd } => BoundStepKind::WithIo {
             bindings: bindings.clone(),
             cmd: Box::new(lower_bound_kind(cmd)),
+        },
+        // Ninth statement leaf: the name plus argument expressions
+        // clone once (evaluation stays in the shared call owner,
+        // byte-identical to raw); the callee body stays raw until
+        // `FUNC` migrates.
+        StepKind::Call { name, args } => BoundStepKind::Call {
+            name: name.clone(),
+            args: args.clone(),
         },
         _ => BoundStepKind::Legacy(kind.clone()),
     }

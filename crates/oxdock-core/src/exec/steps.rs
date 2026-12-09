@@ -2305,6 +2305,14 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
                 _ => Err(step_diag::eval_closure_missing_scope_diverged()),
             }
         }
+        BoundStepKind::Call { name, args } => {
+            // Statement call: arguments evaluate in the shared
+            // call owner, byte-identical to raw; the callee body
+            // stays raw until `FUNC` migrates. The return value
+            // discards, exactly like the raw statement arm.
+            let _ = handlers::call_func_value(&mut cx, name, args)?;
+            Ok(Flow::Done)
+        }
         BoundStepKind::Legacy(kind) => {
             // Single gate table for migrated families: the
             // binder never emits `Legacy` around these, so
@@ -2462,6 +2470,9 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
                 }
                 StepKind::WithIo { .. } => {
                     return Err(step_diag::eval_bound_legacy_with_io(bstep));
+                }
+                StepKind::Call { .. } => {
+                    return Err(step_diag::eval_bound_legacy_call(bstep));
                 }
                 _ => {}
             }
