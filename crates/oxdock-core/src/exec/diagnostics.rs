@@ -5737,6 +5737,17 @@ pub fn eval_bound_legacy_bind_await(step: &super::type_binder::BoundStep) -> Dia
     eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_BIND_AWAIT, "BindAwait", step)
 }
 
+pub const KEY_DSL_EVAL_BOUND_LEGACY_BIND_CAPTURE: &str = "dsl.eval.bound_legacy_bind_capture";
+
+/// Bound program holds a raw `BindCapture` step: the binder never emits
+/// `Legacy` around `StepKind::Bind` with a capture rhs, so bound
+/// dispatch reaching one is a binder bug. Takes the bound step for its
+/// header coordinates. Fail-closed: the caller never silently runs it
+/// through the raw arm.
+pub fn eval_bound_legacy_bind_capture(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_BIND_CAPTURE, "BindCapture", step)
+}
+
 pub const KEY_DSL_EVAL_BOUND_LEGACY_BREAK: &str = "dsl.eval.bound_legacy_break";
 
 /// Bound program holds a raw `Break` step: the binder never emits
@@ -5887,6 +5898,17 @@ pub const KEY_DSL_EVAL_BOUND_LEGACY_IMPORT_FUNCS: &str = "dsl.eval.bound_legacy_
 /// the raw arm.
 pub fn eval_bound_legacy_import_funcs(step: &super::type_binder::BoundStep) -> Diagnostic {
     eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_IMPORT_FUNCS, "ImportFuncs", step)
+}
+
+pub const KEY_DSL_EVAL_BOUND_LEGACY_WITH_IO_BLOCK: &str = "dsl.eval.bound_legacy_with_io_block";
+
+/// Bound program holds a raw `WithIoBlock` step: the binder never emits
+/// `Legacy` around `StepKind::WithIoBlock`, so bound dispatch reaching
+/// one is a binder bug. Takes the bound step for its header
+/// coordinates. Fail-closed: the caller never silently runs it through
+/// the raw arm.
+pub fn eval_bound_legacy_with_io_block(step: &super::type_binder::BoundStep) -> Diagnostic {
+    eval_bound_legacy_kind(KEY_DSL_EVAL_BOUND_LEGACY_WITH_IO_BLOCK, "WithIoBlock", step)
 }
 
 pub const KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL: &str = "dsl.eval.template_bare_sigil";

@@ -2122,6 +2122,39 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
             )?;
             Ok(Flow::Done)
         }
+        BoundStepKind::BindCapture {
+            var,
+            decl_type,
+            is_const,
+            cmd,
+        } => {
+            // Same 1:1 mirror contract as the single-command
+            // wrapper: the raw command carries spans plus the shape
+            // probe while the bound command dispatches. A non-`Bind`
+            // capture raw step here is a binder bug, failed closed on
+            // the scope divergence key.
+            let site = cx.site;
+            match raw {
+                StepKind::Bind {
+                    rhs: oxdock_parser::BindRhs::Capture(raw_cmd),
+                    ..
+                } => handlers::assign_capture_bound(
+                    &mut cx,
+                    handlers::AssignCaptureBound {
+                        generation,
+                        idx,
+                        var,
+                        decl_type,
+                        cmd,
+                        raw_cmd,
+                        is_const: *is_const,
+                        site,
+                        bstep,
+                    },
+                ),
+                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
+            }
+        }
         BoundStepKind::Break => Ok(Flow::Break { idx }),
         BoundStepKind::Continue => Ok(Flow::Continue { idx }),
         BoundStepKind::Return { expr } => handlers::handle_return(&mut cx, idx, expr),
@@ -2339,6 +2372,12 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
             )?;
             Ok(Flow::Done)
         }
+        BoundStepKind::WithIoBlock { bindings } => {
+            // Unexpanded block marker: bindings borrow straight into
+            // the shared owner, byte-identical to raw (always errors).
+            handlers::with_io_block(&mut cx, generation, idx, bindings)?;
+            Ok(Flow::Done)
+        }
         BoundStepKind::Legacy(kind) => {
             // Single gate table for migrated families: the
             // binder never emits `Legacy` around these, so
@@ -2464,6 +2503,12 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
                 } => {
                     return Err(step_diag::eval_bound_legacy_bind_await(bstep));
                 }
+                StepKind::Bind {
+                    rhs: oxdock_parser::BindRhs::Capture(_),
+                    ..
+                } => {
+                    return Err(step_diag::eval_bound_legacy_bind_capture(bstep));
+                }
                 StepKind::Break => {
                     return Err(step_diag::eval_bound_legacy_break(bstep));
                 }
@@ -2505,6 +2550,9 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
                 }
                 StepKind::ImportFuncs { .. } => {
                     return Err(step_diag::eval_bound_legacy_import_funcs(bstep));
+                }
+                StepKind::WithIoBlock { .. } => {
+                    return Err(step_diag::eval_bound_legacy_with_io_block(bstep));
                 }
                 _ => {}
             }

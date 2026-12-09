@@ -2608,6 +2608,55 @@ fn peel_capture_command<'a, P: ProcessManager>(
     }
 }
 
+/// Bound mirror of [`peel_capture_command`]: the same `WITH_IO` plus
+/// single-`TIMEOUT` peel over the bound wrapper, so bound dispatch
+/// reaches the same fast-path split with no second walk. Durations
+/// resolve through the bound arg reader; `ImportFuncs` plus every
+/// other shape takes the sink path, exactly like raw.
+fn peel_capture_bound<'a, P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    cmd: &'a BoundStepKind,
+) -> oxdock_diagnostics::DiagnosticResult<PeeledCapture<'a>> {
+    let mut layers: Vec<&Vec<IoBinding>> = Vec::new();
+    let mut deadline: Option<std::time::Duration> = None;
+    let mut current = cmd;
+    loop {
+        match current {
+            BoundStepKind::WithIo { bindings, cmd } => {
+                layers.push(bindings);
+                current = cmd;
+            }
+            BoundStepKind::Timeout { duration, body } if body.len() == 1 => {
+                let dur = super::args::resolve_bound_arg_as_duration(duration, cx)?;
+                deadline = Some(match deadline {
+                    Some(d) => d.min(dur),
+                    None => dur,
+                });
+                current = &body[0].kind;
+            }
+            BoundStepKind::Call { name, args } => {
+                return Ok(PeeledCapture::Call {
+                    bindings: merge_io_layers(&layers),
+                    name,
+                    args,
+                    deadline,
+                });
+            }
+            BoundStepKind::ImportFile { path, alias } => {
+                return Ok(PeeledCapture::Import {
+                    bindings: merge_io_layers(&layers),
+                    path,
+                    alias,
+                    deadline,
+                });
+            }
+            _ => {
+                return Ok(PeeledCapture::Sink);
+            }
+        }
+    }
+}
+
 pub(super) fn exit<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     code: i64,
@@ -3666,23 +3715,47 @@ pub(crate) struct AssignCapture<'a> {
     pub(crate) site: DefSite,
 }
 
-pub(crate) fn assign_capture<P: ProcessManager>(
+/// Capture declaration header shared by the raw and bound capture
+/// owners: the declared name plus type, const flag, and definition
+/// site for the bound-tag lookup. One struct parameter so the fast
+/// paths plus the sink tail never restate the header per executor.
+struct CaptureHeader<'a> {
+    var: &'a str,
+    decl_type: &'a str,
+    is_const: bool,
+    site: DefSite,
+}
+
+/// Single owner for the capture lifecycle: the `RETURN`-payload
+/// shortcut for `CALL` plus whole-file `IMPORT` (stdout-pipe guard,
+/// deadline arm/disarm, stream resolution against the raw shape
+/// probe, binding declaration) and the stdout-sink tail (spill
+/// buffer, flow mapping, strict UTF-8 drain, binding declaration).
+/// Raw and bound share it, so the guard plus ordering rules live
+/// once; each caller passes only its peel over its own kind, the raw
+/// command for the shape probe, and its inner run over its own
+/// executor.
+fn assign_capture_with<P, F>(
     cx: &mut StepCtx<'_, P>,
-    args: AssignCapture<'_>,
-) -> oxdock_diagnostics::DiagnosticResult<Flow> {
+    header: CaptureHeader<'_>,
+    peeled: PeeledCapture<'_>,
+    raw_cmd: &StepKind,
+    run_sink: F,
+) -> oxdock_diagnostics::DiagnosticResult<Flow>
+where
+    P: ProcessManager,
+    F: FnOnce(StepCtx<'_, P>) -> oxdock_diagnostics::DiagnosticResult<Flow>,
+{
     use std::sync::Arc;
 
-    let AssignCapture {
-        generation,
-        idx,
+    let CaptureHeader {
         var,
         decl_type,
-        cmd,
         is_const,
         site,
-    } = args;
+    } = header;
     let kw = if is_const { KEYWORD_CONST } else { KEYWORD_LET };
-    match peel_capture_command(cx, cmd)? {
+    match peeled {
         PeeledCapture::Import {
             bindings,
             path,
@@ -3705,7 +3778,7 @@ pub(crate) fn assign_capture<P: ProcessManager>(
             } else {
                 (|| {
                     let (step_stdin, expose_stdin, step_stdout, step_stderr, out_pipe, stdin_pipe) =
-                        resolve_io_streams(cx, &bindings, cmd)?;
+                        resolve_io_streams(cx, &bindings, raw_cmd)?;
                     let state = &mut *cx.state;
                     let process = &mut *cx.process;
                     let mut sub_cx = super::steps::StepCtx {
@@ -3757,7 +3830,7 @@ pub(crate) fn assign_capture<P: ProcessManager>(
             } else {
                 (|| {
                     let (step_stdin, expose_stdin, step_stdout, step_stderr, out_pipe, stdin_pipe) =
-                        resolve_io_streams(cx, &bindings, cmd)?;
+                        resolve_io_streams(cx, &bindings, raw_cmd)?;
                     // Reborrow state/process for the sub-context; `cx` is unused below.
                     let state = &mut *cx.state;
                     let process = &mut *cx.process;
@@ -3792,12 +3865,9 @@ pub(crate) fn assign_capture<P: ProcessManager>(
     }
     let sink = Arc::new(super::capture::new_spill_buffer());
     let capture_out = Some(StreamHandle::Stream(sink.writer()));
-    let flow = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+    let inner = StepCtx {
         state: cx.state,
         process: cx.process,
-        cmd,
-        generation,
-        idx,
         stdin: cx.stdin.clone(),
         expose_stdin: cx.expose_stdin,
         out: capture_out,
@@ -3812,7 +3882,8 @@ pub(crate) fn assign_capture<P: ProcessManager>(
         // Same step under capture: the inner dispatch resolves the
         // step's own site, never unknown.
         site: cx.site,
-    })?;
+    };
+    let flow = run_sink(inner)?;
     match flow {
         Flow::Done => {}
         Flow::Break { idx } => {
@@ -3838,6 +3909,117 @@ pub(crate) fn assign_capture<P: ProcessManager>(
     cx.state
         .declare_binding(clean_var, tag, Value::string(text), is_const)?;
     Ok(Flow::Done)
+}
+
+pub(crate) fn assign_capture<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: AssignCapture<'_>,
+) -> oxdock_diagnostics::DiagnosticResult<Flow> {
+    let AssignCapture {
+        generation,
+        idx,
+        var,
+        decl_type,
+        cmd,
+        is_const,
+        site,
+    } = args;
+    let peeled = peel_capture_command(cx, cmd)?;
+    assign_capture_with(
+        cx,
+        CaptureHeader {
+            var,
+            decl_type,
+            is_const,
+            site,
+        },
+        peeled,
+        cmd,
+        |inner| {
+            super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+                state: inner.state,
+                process: inner.process,
+                cmd,
+                generation,
+                idx,
+                stdin: inner.stdin,
+                expose_stdin: inner.expose_stdin,
+                out: inner.out,
+                err: inner.err,
+                out_pipe: inner.out_pipe,
+                stdin_pipe: inner.stdin_pipe,
+                tty: inner.tty,
+                site: inner.site,
+            })
+        },
+    )
+}
+
+/// Bound capture-bind inputs bundled: the bound declaration header
+/// plus the bound inner command alongside its 1:1 raw mirror (stream
+/// resolution plus the terminal rule ride raw, byte-identical) and
+/// the enclosing step for fail-closed coordinates plus assertion
+/// identity. One struct parameter, never positional soup.
+pub(crate) struct AssignCaptureBound<'a> {
+    pub(crate) generation: usize,
+    pub(crate) idx: usize,
+    pub(crate) var: &'a str,
+    pub(crate) decl_type: &'a str,
+    pub(crate) cmd: &'a BoundStepKind,
+    pub(crate) raw_cmd: &'a StepKind,
+    pub(crate) is_const: bool,
+    pub(crate) site: DefSite,
+    pub(crate) bstep: &'a BoundStep,
+}
+
+/// Bound mirror of [`assign_capture`]: the same `RETURN`-payload
+/// shortcut for `CALL` plus whole-file `IMPORT` over the bound peel,
+/// otherwise the same stdout-sink path through the bound single-kind
+/// dispatcher. Bindings resolve against live state exactly like raw
+/// (pipe endpoints are runtime lookups, never lowered); the inner
+/// dispatches bound with the carried raw mirror (an unmigrated inner
+/// rides its `Legacy` raw re-dispatch). Assertion generation plus
+/// index ride the parent's, so wrapped asserts key the same windows
+/// as raw; `Flow` maps exactly like raw.
+pub(crate) fn assign_capture_bound<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    args: AssignCaptureBound<'_>,
+) -> oxdock_diagnostics::DiagnosticResult<Flow> {
+    let AssignCaptureBound {
+        generation,
+        idx,
+        var,
+        decl_type,
+        cmd,
+        raw_cmd,
+        is_const,
+        site,
+        bstep,
+    } = args;
+    let peeled = peel_capture_bound(cx, cmd)?;
+    assign_capture_with(
+        cx,
+        CaptureHeader {
+            var,
+            decl_type,
+            is_const,
+            site,
+        },
+        peeled,
+        raw_cmd,
+        |inner| {
+            super::steps::dispatch_bound_kind(
+                inner,
+                super::steps::BoundDispatch {
+                    kind: cmd,
+                    raw: raw_cmd,
+                    bstep,
+                    idx,
+                    generation,
+                },
+            )
+        },
+    )
 }
 
 /// Single owner for `IF` branch selection: evaluates the head guard

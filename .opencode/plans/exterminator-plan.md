@@ -2903,6 +2903,114 @@ warnings` clean, `cargo fmt --check` clean, `cargo deny check` green
 --workspace --no-deps --document-private-items` clean. B2-B30 SHAs
 stamp on explicit user commit request.
 
+Slice B31 landed (uncommitted, WithIoBlock bound end to end): the
+twelfth error-only leaf. `BoundStepKind` gains `WithIoBlock {
+bindings: Vec<IoBinding> }`: bindings clone verbatim (pipe endpoints
+resolve against live state at dispatch, never lowered) and dispatch
+fails closed through the shared `handlers::with_io_block` owner,
+byte-identical to raw (always `dsl.eval.with_io_unexpanded`).
+`sync_env_needles` lists it under `false` (raw never syncs the outer
+step either: the verbatim `matches!` names only `Env` /
+`InheritEnv` / `IsolatedInheritEnv`). Dispatch needs no raw mirror
+(no body, no spans to carry): the arm borrows its owned bindings
+straight into `with_io_block` with the carried generation plus index
+and returns `Done` on the unreachable success path, exactly like the
+raw error arm. `Legacy(WithIoBlock)` fails closed with the new
+`dsl.eval.bound_legacy_with_io_block` key via one-line delegator plus
+one gate-table arm. Pins: `bound_with_io_block_serves_unexpanded_error`
+(hand-built raw `WithIoBlock` with empty bindings, assert lowered
+bindings length plus `sync_env_needles: false`, execute and assert the
+`with_io_unexpanded` key, proving the bound arm reaches the shared
+owner); `bound_legacy_with_io_block_fails_closed` via the hand-held
+harness (the parser never emits a valid top-level block marker).
+Neuters: lowering neuter (emit `Legacy`) fails the serve pin at the
+fail-closed gate; skip-block neuter (`Ok(Done)`) fails the serve pin
+(success instead of the unexpanded error); swapped `WithIo` key fails
+the fail-closed pin; byte-clean restores verified (md5, `cp` restore,
+never `git checkout`). Review follow-up (uncommitted): seed one
+`IoBinding` (`stdout=$p`) in the serve pin and assert equality
+against the lowered slice, so `"block bindings copy verbatim"`
+distinguishes `clone()` from `vec![]`. One hundred thirty-one bound
+pins green (129 + 2 new). Gates: `cargo test --workspace --tests
+--no-fail-fast` 3135/0 across 69 suites, `cargo clippy --workspace
+--all-targets --all-features -- -D warnings` clean, `cargo fmt
+--check` clean, `cargo deny check` green (advisories ok, bans ok,
+licenses ok, sources ok), `cargo doc --workspace --no-deps
+--document-private-items` clean. B2-B31 SHAs stamp on explicit user
+commit request.
+
+Slice B32 landed (uncommitted, BindCapture bound end to end): the
+thirteenth capture leaf and first `Bind` rhs split beyond B19.
+`BoundStepKind` gains `BindCapture { var: String, decl_type: String,
+is_const: bool, cmd: Box<BoundStepKind> }`: the header clones once
+and the single command lowers through the same kind owner, so bound
+and raw stay 1:1 with no second walk; `sync_env_needles` lists it
+under `false` (a capture declaration mutates no env needles, exactly
+like `Bind`/`BindAwait`). Dispatch resolves the raw capture command
+from the carried 1:1 raw `Bind` (a non-`Capture` raw step there is a
+binder bug, failed closed on the existing
+`dsl.eval.closure_missing_scope_diverged` key) and calls the new
+`handlers::assign_capture_bound` with the bundled
+`handlers::AssignCaptureBound` (bound plus raw commands alongside the
+header, generation, index, site, plus the enclosing step for
+fail-closed coordinates in one struct parameter, never positional
+soup). Raw `assign_capture` and bound `assign_capture_bound` share
+one single-owner driver plus four shared helpers: `assign_capture_with`
+(the `RETURN`-payload shortcut for `CALL` plus whole-file `IMPORT`
+with stdout-pipe guard, deadline arm/disarm, stream resolution, spill
+buffer, flow mapping, strict UTF-8 drain, and binding declaration in
+one place); `merge_io_layers`, `resolve_io_streams` plus the terminal
+rule (raw mirror as the shape probe, so `run_terminated` stays on
+`StepKind`), `arm_deadline`/`disarm_deadline` (tightest-deadline
+wins), and `call_func_value`/`import_file` live inside that driver,
+never restated per executor. Each caller passes only three things:
+its peel over its own kind (`peel_capture_command` over `StepKind`
+with `resolve_arg_as_duration`, `peel_capture_bound` over
+`BoundStepKind` with `resolve_bound_arg_as_duration`) returning the
+shared `PeeledCapture` (no `PeeledCaptureBound` twin: neither enum
+carries a kind, both carry identical `&str`/`&[Expr]`/`Vec<IoBinding>`
+slices, so one enum serves both peels), the raw command for the shape
+probe, and its inner run over its own executor (`execute_single_step`
+for raw, `dispatch_bound_kind` for bound) as a `run_sink` closure.
+The sink path runs the bound inner through `dispatch_bound_kind` with
+the capture sink (an unmigrated inner rides its `Legacy` raw
+re-dispatch); `Flow` maps exactly like raw (`Break`/`Continue`/`Return`
+outside their context fail with the same capture-flow keys). Amend
+(uncommitted): deleted the `PeeledCaptureBound` twin and the 180-line
+`assign_capture_bound` copy-paste; factored `CaptureHeader` plus
+`assign_capture_with`; reduced raw to peel plus driver plus
+single-step run, bound to peel plus driver plus bound-kind run
+(`run_sink` takes `StepCtx` by value: bound forwards it directly,
+raw moves its fields into `SingleStepArgs`, no clones);
+re-verified lowering neuter plus all five workspace gates.
+`Legacy(Bind Capture)` fails
+closed with the new `dsl.eval.bound_legacy_bind_capture` key via
+one-line delegator plus one gate-table arm; the remaining `Async` rhs
+is now an explicit `Legacy` arm (no wildcard), documenting the last
+`Bind` shape. Pins: `bound_bind_capture_serves_sink_embed`
+(`LET $got = ECHO "hi world"` plus `WRITE`, tamper the retained
+inner embed to `"tampered world"`, assert the file reads
+`"tampered world\n"` with `sync_env_needles: false`);
+`bound_bind_capture_serves_call_return` (`FUNC GREET` returning its
+arg plus `LET $got = TIMEOUT 10s GREET("hi world")`, the only direct
+shape parsing a call as a capture command, tamper the retained call
+arg inside the timeout body, assert `"tampered world"`, pinning the
+`RETURN`-payload fast path plus the bound deadline peel);
+`bound_legacy_bind_capture_fails_closed` via the hand-held harness.
+Neuters: lowering neuter (emit `Legacy`) fails both serve pins at the
+fail-closed gate; skip neuter (`Ok(Done)`) fails both (unbound
+`$got` fails the trailing write); swapped `BindAwait` key fails the
+fail-closed pin; byte-clean restores verified (md5, `cp` restore,
+never `git checkout`). One clippy repair (collapse nested `if let`
+in the call pin to a let-chain, no `allow`). One hundred thirty-four
+bound pins green (131 + 3 new). Gates: `cargo test --workspace
+--tests --no-fail-fast` 3138/0 across 69 suites (lib 843/0),
+`cargo clippy --workspace --all-targets --all-features -- -D
+warnings` clean, `cargo fmt --check` clean, `cargo deny check` green
+(advisories ok, bans ok, licenses ok, sources ok), `cargo doc
+--workspace --no-deps --document-private-items` clean. B2-B32 SHAs
+stamp on explicit user commit request.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

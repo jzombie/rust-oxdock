@@ -10386,6 +10386,181 @@ fn bound_legacy_bind_await_fails_closed() {
     );
 }
 
+#[test]
+fn bound_bind_capture_serves_sink_embed() {
+    // Bound-BindCapture sink pin: the header plus single command lower
+    // once; dispatch captures the inner stdout through the bound
+    // single-kind dispatcher. The test tampers the retained inner
+    // `ECHO` embed (raw still renders "hi world") and executes,
+    // proving dispatch serves the bound inner rather than re-lowering
+    // raw. A lowering neuter emitting `Legacy` fails closed at the new
+    // gate; a skip neuter leaves `$got` unbound and the trailing write
+    // fails.
+    let steps = crate::parse_script(indoc! {r#"
+        LET $got: STRING = ECHO "hi world"
+        WRITE out.txt "{{ $got }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let capture = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::BindCapture {
+                var,
+                decl_type,
+                is_const,
+                cmd,
+            } = &mut step.kind
+            {
+                Some((var, decl_type, is_const, cmd.as_mut()))
+            } else {
+                None
+            }
+        })
+        .expect("capture lowers to BoundStepKind::BindCapture");
+    assert_eq!(capture.0.as_str(), "got", "capture var copies verbatim");
+    assert_eq!(capture.1.as_str(), "STRING", "capture type copies verbatim");
+    assert!(!*capture.2, "let capture stays non-const");
+    let super::type_binder::BoundStepKind::Echo(arg) = capture.3 else {
+        panic!("capture inner lowers to bound Echo, got {:?}", capture.3);
+    };
+    tamper_bound_template(arg, "hi world", "tampered world");
+    assert!(
+        !bound[0].sync_env_needles(),
+        "capture never syncs assertion needles"
+    );
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound capture dispatches");
+    assert_eq!(
+        file_content(&fs.snapshot(), "out.txt"),
+        b"tampered world\n",
+        "bound dispatch serves the bound capture inner"
+    );
+}
+
+#[test]
+fn bound_bind_capture_serves_call_return() {
+    // Bound-BindCapture call pin: the `CALL` fast path (under a
+    // single-`TIMEOUT` layer, the only direct shape that parses a
+    // function call as a capture command) binds the `RETURN` payload
+    // (not captured stdout) through the shared call owner. The test
+    // tampers the retained bound call arg inside the timeout body
+    // (raw still renders "hi world") and executes, proving the fast
+    // path serves bound args plus the bound deadline. A lowering
+    // neuter fails closed; a skip neuter leaves `$got` unbound.
+    let steps = crate::parse_script(indoc! {r#"
+        FUNC GREET($who: STRING): STRING {
+            RETURN $who
+        }
+        LET $got: STRING = TIMEOUT 10s GREET("hi world")
+        WRITE out.txt "{{ $got }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let bound = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let capture = bound
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::BindCapture { cmd, .. } = &mut step.kind
+                && let super::type_binder::BoundStepKind::Timeout { body, .. } = cmd.as_mut()
+                && let Some(inner) = body.first_mut()
+                && let super::type_binder::BoundStepKind::Call { name, args } = &mut inner.kind
+            {
+                Some((name, args))
+            } else {
+                None
+            }
+        })
+        .expect("capture timeout call lowers to bound Call inner");
+    assert!(
+        capture.0.ends_with("GREET"),
+        "capture call keeps its name, got {}",
+        capture.0
+    );
+    assert_eq!(capture.1.len(), 1, "capture call keeps its arity");
+    capture.1[0] =
+        oxdock_parser::Expr::Literal(oxdock_parser::Value::string("tampered world".to_string()));
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound capture call dispatches");
+    assert_eq!(
+        file_content(&fs.snapshot(), "out.txt"),
+        b"tampered world",
+        "bound dispatch serves the bound capture call args"
+    );
+}
+
+#[test]
+fn bound_legacy_bind_capture_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around a
+    // `Bind` with a capture rhs, so a hand-held `Legacy(Bind)` of that
+    // shape at top-level bound dispatch fails with the bind-capture key
+    // instead of silently running the raw arm. Rides the shared
+    // hand-held harness (the lone capture names no special task, but
+    // the harness keeps bind pins beside `Set`/`Await` without a second
+    // script).
+    assert_bound_legacy_kind_fails_closed(
+        StepKind::Bind {
+            var: "got".to_string(),
+            decl_type: "STRING".to_string(),
+            is_const: false,
+            rhs: oxdock_parser::BindRhs::Capture(Box::new(StepKind::Echo("hi".into()))),
+        },
+        "BindCapture",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_BIND_CAPTURE,
+    );
+}
+
 /// Execute hand-built migrated bound steps over a same-length `ECHO`
 /// placeholder: stray flow signals never compile at top level (the
 /// static walk rejects them where execution would), so these pins
@@ -13514,6 +13689,83 @@ fn bound_legacy_import_funcs_fails_closed() {
         },
         "ImportFuncs",
         super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_IMPORT_FUNCS,
+    );
+}
+
+#[test]
+fn bound_with_io_block_serves_unexpanded_error() {
+    // Bound-WithIoBlock serve pin: the twelfth error-only leaf.
+    // Lowering clones the bindings verbatim; dispatch borrows them
+    // straight into the shared `with_io_block` owner, byte-identical
+    // to raw (always the unexpanded error). The parser never emits a
+    // valid top-level `WithIoBlock`, so the test hand-builds the raw
+    // step and lowers it directly, proving the binder maps it 1:1. A
+    // lowering neuter emitting `Legacy(WithIoBlock)` fails closed at
+    // the new gate; a skip-block neuter returns `Done` instead of the
+    // unexpanded error.
+    use oxdock_parser::Step;
+    let bindings = vec![oxdock_parser::IoBinding {
+        stream: oxdock_parser::IoStream::Stdout,
+        pipe: Some(oxdock_parser::PipeTarget::Var { name: "p".into() }),
+    }];
+    let raw = vec![Step {
+        guard: None,
+        kind: StepKind::WithIoBlock {
+            bindings: bindings.clone(),
+        },
+        scope_enter: 0,
+        scope_exit: 0,
+        line: 0,
+        col: 0,
+    }];
+    let bound = super::type_binder::lower_bound_steps(&raw);
+    let lowered = bound
+        .iter()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::WithIoBlock { bindings } = &step.kind {
+                Some((bindings.clone(), step.sync_env_needles()))
+            } else {
+                None
+            }
+        })
+        .expect("block marker lowers to BoundStepKind::WithIoBlock");
+    assert_eq!(lowered.0, bindings, "block bindings copy verbatim");
+    assert!(!lowered.1, "block marker never syncs assertion needles");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &raw,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("bound with_io_block must fail with the unexpanded error");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_DSL_EVAL_WITH_IO_UNEXPANDED,
+        "bound dispatch reaches the shared unexpanded owner: {err:?}"
+    );
+}
+
+#[test]
+fn bound_legacy_with_io_block_fails_closed() {
+    // Fail-closed pin: the binder never emits `Legacy` around
+    // `WithIoBlock`, so a hand-built `Legacy(WithIoBlock)` at
+    // top-level bound dispatch fails with the bound-legacy key instead
+    // of silently running the raw arm. Rides the hand-held harness
+    // (the parser never emits a valid top-level block marker).
+    assert_bound_legacy_kind_fails_closed(
+        StepKind::WithIoBlock { bindings: vec![] },
+        "WithIoBlock",
+        super::diagnostics::KEY_DSL_EVAL_BOUND_LEGACY_WITH_IO_BLOCK,
     );
 }
 

@@ -439,6 +439,17 @@ pub enum BoundStepKind {
         is_const: bool,
         task_var: String,
     },
+    /// Capture bind: `LET $v: T = <cmd>` binds its header once by
+    /// clone and its single command recursively, so an inner migrated
+    /// leaf dispatches bound (an unmigrated inner rides the `Legacy`
+    /// raw re-dispatch through the carried raw command). Evaluation
+    /// stays in the shared capture owner, byte-identical to raw.
+    BindCapture {
+        var: String,
+        decl_type: String,
+        is_const: bool,
+        cmd: Box<BoundStepKind>,
+    },
     Break,
     Continue,
     Return {
@@ -580,6 +591,15 @@ pub enum BoundStepKind {
         func_names: Vec<String>,
         type_names: Vec<String>,
     },
+    /// Unexpanded block marker: `WITH_IO` with a bare bracket (no
+    /// inner command) never reaches execution in valid scripts; the
+    /// parser holds it transiently and the raw path fails closed with
+    /// `dsl.eval.with_io_unexpanded`. The bound shape clones its
+    /// bindings verbatim and fails closed through the same shared
+    /// owner, byte-identical to raw.
+    WithIoBlock {
+        bindings: Vec<oxdock_parser::IoBinding>,
+    },
     Legacy(oxdock_parser::StepKind),
 }
 
@@ -627,6 +647,7 @@ impl BoundStep {
             | BoundStepKind::Expand { .. }
             | BoundStepKind::Bind { .. }
             | BoundStepKind::BindAwait { .. }
+            | BoundStepKind::BindCapture { .. }
             | BoundStepKind::Break
             | BoundStepKind::Continue
             | BoundStepKind::Return { .. }
@@ -641,6 +662,7 @@ impl BoundStep {
             | BoundStepKind::Call { .. }
             | BoundStepKind::ImportFile { .. }
             | BoundStepKind::ImportFuncs { .. }
+            | BoundStepKind::WithIoBlock { .. }
             | BoundStepKind::Legacy(_) => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
@@ -876,7 +898,15 @@ fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
                 is_const: *is_const,
                 task_var: task_var.clone(),
             },
-            _ => BoundStepKind::Legacy(kind.clone()),
+            oxdock_parser::BindRhs::Capture(cmd) => BoundStepKind::BindCapture {
+                var: var.clone(),
+                decl_type: decl_type.clone(),
+                is_const: *is_const,
+                cmd: Box::new(lower_bound_kind(cmd)),
+            },
+            // `Async` bodies stay raw until the task-spawn path
+            // migrates to the bound executor.
+            oxdock_parser::BindRhs::Async(_) => BoundStepKind::Legacy(kind.clone()),
         },
         StepKind::Break => BoundStepKind::Break,
         StepKind::Continue => BoundStepKind::Continue,
@@ -1022,6 +1052,12 @@ fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
             alias: alias.clone(),
             func_names: func_names.clone(),
             type_names: type_names.clone(),
+        },
+        // Twelfth error-only leaf: the unexpanded block marker clones
+        // its bindings verbatim (dispatch fails closed through the
+        // shared owner, byte-identical to raw).
+        StepKind::WithIoBlock { bindings } => BoundStepKind::WithIoBlock {
+            bindings: bindings.clone(),
         },
         _ => BoundStepKind::Legacy(kind.clone()),
     }
