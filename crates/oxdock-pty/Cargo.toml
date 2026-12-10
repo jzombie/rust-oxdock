@@ -14,11 +14,11 @@ publish.workspace = true
 libc.workspace = true
 signal-hook.workspace = true
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_IO"] }
-
 [target.'cfg(windows)'.dev-dependencies]
 oxdock-process.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_IO"] }
 
 [dependencies]
 anyhow.workspace = true
