@@ -4356,7 +4356,7 @@ fn timeout_preserves_preexisting_cancellation() {
     // scope (e.g. an outer deadline already fired while an inner region was
     // entered): a body that still completes must restore the signal, not
     // erase it, so nested deadline propagation keeps working. Calls
-    // handlers::timeout directly : the step loop's own pre-check would bail
+    // handlers::timeout_bound directly : the step loop's own pre-check would bail
     // before dispatch, which is a separate (already covered) path.
     let fs = MockFs::new();
     let mut state = create_exec_state(fs.clone());
@@ -4376,7 +4376,7 @@ fn timeout_preserves_preexisting_cancellation() {
         tty: None,
         site: super::type_binder::DefSite::unknown(),
     };
-    super::handlers::timeout(&mut cx, &std::time::Duration::from_secs(30), &[])
+    super::handlers::timeout_bound(&mut cx, &std::time::Duration::from_secs(30), &[], &[])
         .expect("empty body must succeed");
     assert!(
         cx.state
@@ -7244,57 +7244,6 @@ fn diagnostics_prefer_retention_over_registry_tables() {
 }
 
 #[test]
-fn bound_templates_prefer_retention_over_relowering() {
-    // Retention-preference pin for the precompute cutover: the entry
-    // unit lowers `WRITE` templates once at bind; the test tampers the
-    // retained literal and executes, proving runtime expansion serves
-    // retention rather than re-lowering the step source.
-    let steps = crate::parse_script(indoc! {r#"
-        IMPORT [STD]
-        LET $who: STRING = "world"
-        WRITE out.txt "hi {{ $who }}"
-    "#})
-    .expect("parse ok");
-    let fs = MockFs::new();
-    let mut state = create_exec_state(fs.clone());
-    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
-    // Tamper the retained entry: re-lowering the step source would
-    // render "hi world", retention serves "tampered world".
-    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
-    let entries = retained
-        .templates
-        .get_mut(super::import::ENTRY_UNIT)
-        .expect("entry templates retained");
-    let entry = entries
-        .iter_mut()
-        .find(|entry| entry.source == "hi {{ $who }}")
-        .expect("write template retained");
-    let super::type_binder::BoundTemplatePart::Lit { text } = &mut entry.template.parts[0] else {
-        panic!("first part is the greeting literal");
-    };
-    *text = "tampered ".to_string();
-    let mut proc = MockProcessManager::default();
-    super::steps::execute_steps(super::steps::ExecuteSteps {
-        state: &mut state,
-        process: &mut proc,
-        steps: &steps,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        wait_at_end: true,
-    })
-    .expect("run succeeds");
-    assert_eq!(
-        file_content(&fs.snapshot(), "out.txt"),
-        b"tampered world",
-        "runtime expansion serves the retained template"
-    );
-}
-
-#[test]
 fn bound_expr_serves_retention_over_reclassification() {
     // Bound-`Expr` pin: the reader serves the retained `BoundExpr`,
     // never re-classifies the source. Tampering the retained
@@ -7310,16 +7259,21 @@ fn bound_expr_serves_retention_over_reclassification() {
     let mut state = create_exec_state(fs.clone());
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
     let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
-    let entries = retained
-        .templates
+    let bound = retained
+        .steps
         .get_mut(super::import::ENTRY_UNIT)
-        .expect("entry templates retained");
-    let entry = entries
+        .expect("entry steps retained");
+    let contents = bound
         .iter_mut()
-        .find(|entry| entry.source == "hi {{ $who }}")
-        .expect("write template retained");
-    let Some(super::type_binder::BoundTemplatePart::Expr { expr }) = entry
-        .template
+        .find_map(|step| match &mut step.kind {
+            super::type_binder::BoundStepKind::Write { contents, .. } => contents.as_mut(),
+            _ => None,
+        })
+        .expect("write contents retained");
+    let super::type_binder::BoundArg::Template(template) = contents else {
+        panic!("write contents lower to a template");
+    };
+    let Some(super::type_binder::BoundTemplatePart::Expr { expr }) = template
         .parts
         .iter_mut()
         .find(|part| matches!(part, super::type_binder::BoundTemplatePart::Expr { .. }))
@@ -7329,10 +7283,17 @@ fn bound_expr_serves_retention_over_reclassification() {
     *expr = super::type_binder::BoundExpr::Bare {
         key: "NOPE".to_string(),
     };
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    let err = super::steps::execute_steps(super::steps::ExecuteSteps {
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -7351,39 +7312,72 @@ fn bound_expr_serves_retention_over_reclassification() {
 }
 
 #[test]
-fn bound_template_miss_fails_closed_without_silent_fallback() {
-    // No-silent-fallback pin for the precompute cutover: a compiled
-    // unit whose site has no retained entry fails with the unbound
-    // key instead of re-lowering the source. Unknown sites (synthetic
-    // steps with no static identity) keep the dynamic fallback with
-    // byte-identical diagnostics.
+fn resolve_static_template_prefers_retention_over_relowering() {
+    // Retention-preference pin for the live static-template reader:
+    // the entry unit lowers `WRITE` templates once at bind. Tampering
+    // the retained literal and calling `resolve_static_template`
+    // directly proves runtime expansion serves retention rather than
+    // re-lowering the source text.
     let steps = crate::parse_script(indoc! {r#"
         IMPORT [STD]
-        LET $who: STRING = "world"
-        WRITE out.txt "hi {{ $who }}"
+        WRITE out.txt "hi world"
     "#})
     .expect("parse ok");
     let fs = MockFs::new();
     let mut state = create_exec_state(fs.clone());
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let site = super::type_binder::DefSite::from_step(&steps[1]);
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let entries = retained
+        .templates
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry templates retained");
+    let entry = entries
+        .iter_mut()
+        .find(|entry| entry.source == "hi world")
+        .expect("write template retained");
+    let super::type_binder::BoundTemplatePart::Lit { text } = &mut entry.template.parts[0] else {
+        panic!("literal template lowers to one literal part");
+    };
+    *text = "tampered world".to_string();
+    let rendered = super::args::resolve_static_template(super::args::ResolveStaticTemplate {
+        text: "hi world",
+        site,
+        env: &state.envs,
+        state: &state,
+    })
+    .expect("retained template expands");
+    assert_eq!(
+        rendered, "tampered world",
+        "reader serves the retained template, never re-lowers the source"
+    );
+}
+
+#[test]
+fn resolve_static_template_compiled_unit_miss_fails_closed() {
+    // Fail-closed pin for the live static-template reader: a compiled
+    // unit whose site has no retained entry fails with the unbound key
+    // instead of silently re-lowering the source.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        WRITE out.txt "hi world"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let site = super::type_binder::DefSite::from_step(&steps[1]);
     let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
     retained
         .templates
         .get_mut(super::import::ENTRY_UNIT)
         .expect("entry templates retained")
         .clear();
-    let mut proc = MockProcessManager::default();
-    let err = super::steps::execute_steps(super::steps::ExecuteSteps {
-        state: &mut state,
-        process: &mut proc,
-        steps: &steps,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        wait_at_end: true,
+    let err = super::args::resolve_static_template(super::args::ResolveStaticTemplate {
+        text: "hi world",
+        site,
+        env: &state.envs,
+        state: &state,
     })
     .expect_err("missing retention must fail closed");
     assert_eq!(
@@ -7391,6 +7385,15 @@ fn bound_template_miss_fails_closed_without_silent_fallback() {
         super::diagnostics::KEY_DSL_EVAL_TEMPLATE_UNBOUND_SITE,
         "compiled-unit miss never silently re-lowers: {err:?}"
     );
+}
+
+#[test]
+fn resolve_static_template_unknown_site_falls_back_dynamically() {
+    // Unknown sites (synthetic steps with no static identity) keep the
+    // dynamic fallback with byte-identical diagnostics: the static
+    // template reader re-lowers the source instead of failing closed.
+    let fs = MockFs::new();
+    let state = create_exec_state(fs.clone());
     let fallback = super::args::resolve_static_template(super::args::ResolveStaticTemplate {
         text: "{{ }}",
         site: super::type_binder::DefSite::unknown(),
@@ -10998,8 +11001,298 @@ fn bound_imported_func_serves_retained_bound_body() {
         panic!("script body expected");
     };
     assert!(
-        def.bound_body.is_some(),
+        !def.bound_body.is_empty(),
         "import registration stores the retained bound body, never raw-only"
+    );
+}
+
+#[test]
+fn frame_walk_qualified_lookup_serves_retained_bound_body() {
+    // Qualified-lookup pin: frame-walk materialization receives the
+    // qualified spelling (`SCRIPT::CALLEE`) while retention keys the
+    // bare `FuncDef` name, so `build_script_entry` strips the
+    // qualifier via `base_name`. The nested call always forces the
+    // frame walk (registered script entries never serve the
+    // registry path directly: the file frame owns every script
+    // spelling); tampering the retained bound `RETURN` proves the
+    // call serves retention, and renaming the retained entry fails
+    // closed on the closure-missing key instead of silently running
+    // raw.
+    let steps = crate::parse_script(indoc! {r#"
+        FUNC CALLER(): STRING {
+            RETURN CALLEE()
+        }
+        FUNC CALLEE(): STRING {
+            RETURN "original"
+        }
+        LET $x: STRING = CALLER()
+        ECHO "{{ $x }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::validate_closure_for_run(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let entry_steps = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let body = entry_steps
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::FuncDef { name, body, .. } = &mut step.kind {
+                (name == "CALLEE").then_some(body)
+            } else {
+                None
+            }
+        })
+        .expect("callee funcdef retained with its bound body");
+    assert_eq!(body.len(), 1, "callee func body keeps its length");
+    let super::type_binder::BoundStepKind::Return { expr } = &mut body[0].kind else {
+        panic!("callee func body lowers its return, got {:?}", body[0].kind);
+    };
+    *expr = oxdock_parser::Expr::Literal(oxdock_parser::Value::string("tampered".to_string()));
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "tampered\n",
+        "frame-walked qualified call serves the retained bound body"
+    );
+}
+
+#[test]
+fn frame_walk_qualified_lookup_miss_fails_closed() {
+    // Fail-closed neuter of the qualified-lookup pin: renaming the
+    // retained `CALLEE` entry (lengths stay 1:1) makes the frame-walk
+    // body lookup miss, failing closed on the closure-missing key
+    // instead of running the raw body.
+    let steps = crate::parse_script(indoc! {r#"
+        FUNC CALLER(): STRING {
+            RETURN CALLEE()
+        }
+        FUNC CALLEE(): STRING {
+            RETURN "original"
+        }
+        LET $x: STRING = CALLER()
+        ECHO "{{ $x }}"
+    "#})
+    .expect("parse ok");
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs.clone());
+    super::validate_closure_for_run(&mut state, &steps).expect("closure compiles");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let entry_steps = retained
+        .steps
+        .get_mut(super::import::ENTRY_UNIT)
+        .expect("entry steps retained");
+    let name = entry_steps
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::FuncDef { name, .. } = &mut step.kind {
+                (name == "CALLEE").then_some(name)
+            } else {
+                None
+            }
+        })
+        .expect("callee funcdef retained");
+    *name = "RENAMED".to_string();
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("renamed retention must fail closed");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
+        "frame-walk body miss never silently runs raw: {err:?}"
+    );
+}
+
+#[test]
+fn import_funcs_harvest_serves_retained_bound_body() {
+    // Harvest serve pin: `import_funcs` registers the retained
+    // bound body (never raw-only), so a bare call into a harvested
+    // `FUNC` dispatches bound. Seeds a lib exporting `GREET`,
+    // harvests it unaliased, tampers the retained bound `RETURN`
+    // inside the library unit's `FuncDef` body (raw still renders
+    // "original"), calls through, and asserts the tampered value.
+    // Proves the harvest path shares the retained lookup with file
+    // imports and frame walks.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            FUNC GREET(): STRING {
+                RETURN "original"
+            }
+            EXPORT GREET
+        "#},
+    );
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [GREET FROM "lib.oxfile"]
+        LET $got: STRING = GREET()
+        ECHO "{{ $got }}"
+    "#})
+    .expect("parse ok");
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let lib_key = state
+        .modules
+        .keys()
+        .find(|k| k.as_str() != super::import::ENTRY_UNIT)
+        .cloned()
+        .expect("lib module recorded");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    let lib_steps = retained
+        .steps
+        .get_mut(lib_key.as_str())
+        .expect("lib unit steps retained under the module key");
+    let body = lib_steps
+        .iter_mut()
+        .find_map(|step| {
+            if let super::type_binder::BoundStepKind::FuncDef { name, body, .. } = &mut step.kind {
+                (name == "GREET").then_some(body)
+            } else {
+                None
+            }
+        })
+        .expect("lib funcdef retained with its bound body");
+    assert_eq!(body.len(), 1, "lib func body keeps its length");
+    let super::type_binder::BoundStepKind::Return { expr } = &mut body[0].kind else {
+        panic!("lib func body lowers its return, got {:?}", body[0].kind);
+    };
+    *expr = oxdock_parser::Expr::Literal(oxdock_parser::Value::string("tampered".to_string()));
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: Some(StreamHandle::Stream(sink)),
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("bound run succeeds");
+    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
+    assert_eq!(
+        rendered, "tampered\n",
+        "harvested call serves the retained bound body"
+    );
+}
+
+#[test]
+fn import_funcs_missing_retained_body_fails_closed() {
+    // Harvest fail-closed pin: `import_funcs` never runs
+    // `ensure_module_init` and relies solely on the retained bound
+    // body lookup, so a missing library-unit entry fails closed on
+    // the closure-missing key instead of registering raw-only.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            FUNC GREET(): STRING {
+                RETURN "original"
+            }
+            EXPORT GREET
+        "#},
+    );
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [GREET FROM "lib.oxfile"]
+        LET $got: STRING = GREET()
+        ECHO "{{ $got }}"
+    "#})
+    .expect("parse ok");
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let lib_key = state
+        .modules
+        .keys()
+        .find(|k| k.as_str() != super::import::ENTRY_UNIT)
+        .cloned()
+        .expect("lib module recorded");
+    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
+    retained.steps.remove(lib_key.as_str());
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("missing lib retention must fail closed");
+    assert_eq!(
+        err.key(),
+        super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
+        "harvest body miss never registers raw-only: {err:?}"
+    );
+    assert!(
+        format!("{err:?}").contains("step 1,"),
+        "harvest gate fires at the IMPORT step, before any call: {err:?}"
     );
 }
 
@@ -18433,7 +18726,7 @@ fn builder_host_harvest_check_precedes_missing_file() {
 #[test]
 fn harvest_through_nested_harvest_resolves_dependency() {
     // The harvested file's own top-level harvest runs in the
-    // `import_funcs` pre-pass through `dispatch_import`: `M`
+    // `import_funcs` pre-pass through `run_import`: `M`
     // resolves only when the nested `T` harvest executes first.
     let fs = MockFs::new();
     seed_lib(
@@ -27097,41 +27390,51 @@ fn capture_bind_serves_bound_tag_without_spelling() {
     // Mismatched coordinates miss the retained bind and fall back
     // to the spelling, which fails closed on the unknown name.
     let mut proc = MockProcessManager::default();
-    let err = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
-        state: &mut state,
-        process: &mut proc,
-        cmd: &kind,
-        generation: 0,
-        idx: 0,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        tty: None,
-        site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
-    })
+    let err = super::steps::dispatch_bound_kind(
+        super::steps::StepCtx {
+            state: &mut state,
+            process: &mut proc,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
+        },
+        super::steps::BoundDispatch {
+            kind: &super::type_binder::lower_bound_kind(&kind),
+            raw: &kind,
+            idx: 0,
+            generation: 0,
+        },
+    )
     .expect_err("mismatched coordinates must fall back to spelling");
     assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
     // Exact coordinates serve the retained `STRING` tag with no
     // spelling resolution, binding the captured stdout.
     let mut proc = MockProcessManager::default();
-    let flow = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
-        state: &mut state,
-        process: &mut proc,
-        cmd: &kind,
-        generation: 0,
-        idx: 0,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        tty: None,
-        site: super::type_binder::DefSite::new(LINE, COL),
-    })
+    let flow = super::steps::dispatch_bound_kind(
+        super::steps::StepCtx {
+            state: &mut state,
+            process: &mut proc,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            site: super::type_binder::DefSite::new(LINE, COL),
+        },
+        super::steps::BoundDispatch {
+            kind: &super::type_binder::lower_bound_kind(&kind),
+            raw: &kind,
+            idx: 0,
+            generation: 0,
+        },
+    )
     .expect("bound tag serves the capture without spelling");
     assert!(matches!(flow, super::steps::Flow::Done));
     let (tag, value) = state.get_var_typed("s").expect("capture binds $s");
@@ -27149,7 +27452,7 @@ fn capture_bind_serves_bound_tag_without_spelling() {
 fn async_bind_serves_bound_tag_without_spelling() {
     // Bound-only async pin: the spawn arm serves the retained bound
     // tag when the spelling cannot resolve, proving
-    // `dispatch_assign_async` reads `bound_bind_tag_or_resolve` (and
+    // `assign_async_bound` reads `bound_bind_tag_or_resolve` (and
     // the flow path threads real coordinates) instead of spelling
     // alone.
     use super::closure::UnitId;
@@ -27205,41 +27508,51 @@ fn async_bind_serves_bound_tag_without_spelling() {
     // Mismatched coordinates miss the retained bind and fall back
     // to the spelling, which fails closed on the unknown name.
     let mut proc = MockProcessManager::default();
-    let err = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
-        state: &mut state,
-        process: &mut proc,
-        cmd: &kind,
-        generation: 0,
-        idx: 0,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        tty: None,
-        site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
-    })
+    let err = super::steps::dispatch_bound_kind(
+        super::steps::StepCtx {
+            state: &mut state,
+            process: &mut proc,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
+        },
+        super::steps::BoundDispatch {
+            kind: &super::type_binder::lower_bound_kind(&kind),
+            raw: &kind,
+            idx: 0,
+            generation: 0,
+        },
+    )
     .expect_err("mismatched coordinates must fall back to spelling");
     assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
     // Exact coordinates serve the retained handle tag with no
     // spelling resolution, binding the spawned task handle.
     let mut proc = MockProcessManager::default();
-    let flow = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
-        state: &mut state,
-        process: &mut proc,
-        cmd: &kind,
-        generation: 0,
-        idx: 0,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        tty: None,
-        site: super::type_binder::DefSite::new(LINE, COL),
-    })
+    let flow = super::steps::dispatch_bound_kind(
+        super::steps::StepCtx {
+            state: &mut state,
+            process: &mut proc,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            site: super::type_binder::DefSite::new(LINE, COL),
+        },
+        super::steps::BoundDispatch {
+            kind: &super::type_binder::lower_bound_kind(&kind),
+            raw: &kind,
+            idx: 0,
+            generation: 0,
+        },
+    )
     .expect("bound tag serves the async spawn without spelling");
     assert!(matches!(flow, super::steps::Flow::Done));
     let (tag, value) = state.get_var_typed("t").expect("async binds $t");
@@ -27338,13 +27651,10 @@ fn await_bind_serves_bound_tag_without_spelling() {
         let mut state = create_exec_state(MockFs::new());
         state.closure = std::sync::Arc::clone(&retained);
         let mut proc = MockProcessManager::default();
-        let flow =
-            super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
+        let flow = super::steps::dispatch_bound_kind(
+            super::steps::StepCtx {
                 state: &mut state,
                 process: &mut proc,
-                cmd: &spawn,
-                generation: 0,
-                idx: 0,
                 stdin: CommandStdin::Null,
                 expose_stdin: false,
                 out: None,
@@ -27353,25 +27663,37 @@ fn await_bind_serves_bound_tag_without_spelling() {
                 stdin_pipe: None,
                 tty: None,
                 site: super::type_binder::DefSite::new(T_LINE, T_COL),
-            })
-            .expect("async spawn binds through the bound tag");
+            },
+            super::steps::BoundDispatch {
+                kind: &super::type_binder::lower_bound_kind(&spawn),
+                raw: &spawn,
+                idx: 0,
+                generation: 0,
+            },
+        )
+        .expect("async spawn binds through the bound tag");
         assert!(matches!(flow, super::steps::Flow::Done));
         let mut proc = MockProcessManager::default();
-        match super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
-            state: &mut state,
-            process: &mut proc,
-            cmd: &join,
-            generation: 0,
-            idx,
-            stdin: CommandStdin::Null,
-            expose_stdin: false,
-            out: None,
-            err: None,
-            out_pipe: None,
-            stdin_pipe: None,
-            tty: None,
-            site,
-        }) {
+        match super::steps::dispatch_bound_kind(
+            super::steps::StepCtx {
+                state: &mut state,
+                process: &mut proc,
+                stdin: CommandStdin::Null,
+                expose_stdin: false,
+                out: None,
+                err: None,
+                out_pipe: None,
+                stdin_pipe: None,
+                tty: None,
+                site,
+            },
+            super::steps::BoundDispatch {
+                kind: &super::type_binder::lower_bound_kind(&join),
+                raw: &join,
+                idx,
+                generation: 0,
+            },
+        ) {
             Ok(flow) => {
                 assert!(matches!(flow, super::steps::Flow::Done));
                 Ok(state)
@@ -27504,41 +27826,51 @@ fn for_loop_serves_bound_tags_without_spelling() {
     // Mismatched coordinates miss the retained binds and fall back
     // to the spellings, which fail closed on the unknown name.
     let mut proc = MockProcessManager::default();
-    let err = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
-        state: &mut state,
-        process: &mut proc,
-        cmd: &kind,
-        generation: 0,
-        idx: 0,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        tty: None,
-        site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
-    })
+    let err = super::steps::dispatch_bound_kind(
+        super::steps::StepCtx {
+            state: &mut state,
+            process: &mut proc,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
+        },
+        super::steps::BoundDispatch {
+            kind: &super::type_binder::lower_bound_kind(&kind),
+            raw: &kind,
+            idx: 0,
+            generation: 0,
+        },
+    )
     .expect_err("mismatched coordinates must fall back to spelling");
     assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
     // Exact coordinates serve the retained `INT`/`STRING` tags with
     // no spelling resolution, running the loop to Done.
     let mut proc = MockProcessManager::default();
-    let flow = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
-        state: &mut state,
-        process: &mut proc,
-        cmd: &kind,
-        generation: 0,
-        idx: 0,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        tty: None,
-        site: super::type_binder::DefSite::new(LINE, COL),
-    })
+    let flow = super::steps::dispatch_bound_kind(
+        super::steps::StepCtx {
+            state: &mut state,
+            process: &mut proc,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            site: super::type_binder::DefSite::new(LINE, COL),
+        },
+        super::steps::BoundDispatch {
+            kind: &super::type_binder::lower_bound_kind(&kind),
+            raw: &kind,
+            idx: 0,
+            generation: 0,
+        },
+    )
     .expect("bound tags serve the loop header without spelling");
     assert!(matches!(flow, super::steps::Flow::Done));
     // Map half: the same shared key-tag owner serves the map arm, so
@@ -27556,39 +27888,49 @@ fn for_loop_serves_bound_tags_without_spelling() {
         body: Vec::new(),
     };
     let mut proc = MockProcessManager::default();
-    let err = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
-        state: &mut state,
-        process: &mut proc,
-        cmd: &map_kind,
-        generation: 0,
-        idx: 1,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        tty: None,
-        site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
-    })
+    let err = super::steps::dispatch_bound_kind(
+        super::steps::StepCtx {
+            state: &mut state,
+            process: &mut proc,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
+        },
+        super::steps::BoundDispatch {
+            kind: &super::type_binder::lower_bound_kind(&map_kind),
+            raw: &map_kind,
+            idx: 1,
+            generation: 0,
+        },
+    )
     .expect_err("mismatched coordinates must fall back to spelling");
     assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
     let mut proc = MockProcessManager::default();
-    let flow = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
-        state: &mut state,
-        process: &mut proc,
-        cmd: &map_kind,
-        generation: 0,
-        idx: 2,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        tty: None,
-        site: super::type_binder::DefSite::new(LINE, COL),
-    })
+    let flow = super::steps::dispatch_bound_kind(
+        super::steps::StepCtx {
+            state: &mut state,
+            process: &mut proc,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            site: super::type_binder::DefSite::new(LINE, COL),
+        },
+        super::steps::BoundDispatch {
+            kind: &super::type_binder::lower_bound_kind(&map_kind),
+            raw: &map_kind,
+            idx: 2,
+            generation: 0,
+        },
+    )
     .expect("bound tags serve the map header without spelling");
     assert!(matches!(flow, super::steps::Flow::Done));
 }
@@ -27650,41 +27992,51 @@ fn define_func_serves_bound_sig_without_spelling() {
     // Mismatched coordinates miss the retained signature and fall
     // back to the spellings, which fail closed on the unknown name.
     let mut proc = MockProcessManager::default();
-    let err = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
-        state: &mut state,
-        process: &mut proc,
-        cmd: &kind,
-        generation: 0,
-        idx: 0,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        tty: None,
-        site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
-    })
+    let err = super::steps::dispatch_bound_kind(
+        super::steps::StepCtx {
+            state: &mut state,
+            process: &mut proc,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
+        },
+        super::steps::BoundDispatch {
+            kind: &super::type_binder::lower_bound_kind(&kind),
+            raw: &kind,
+            idx: 0,
+            generation: 0,
+        },
+    )
     .expect_err("mismatched coordinates must fall back to spelling");
     assert_eq!(err.key(), diagnostics::KEY_DSL_FUNC_PARAM_TYPE);
     // Exact coordinates serve the retained `INT` param and `STRING`
     // return with no spelling resolution, defining `f`.
     let mut proc = MockProcessManager::default();
-    let flow = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
-        state: &mut state,
-        process: &mut proc,
-        cmd: &kind,
-        generation: 0,
-        idx: 1,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        tty: None,
-        site: super::type_binder::DefSite::new(LINE, COL),
-    })
+    let flow = super::steps::dispatch_bound_kind(
+        super::steps::StepCtx {
+            state: &mut state,
+            process: &mut proc,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            site: super::type_binder::DefSite::new(LINE, COL),
+        },
+        super::steps::BoundDispatch {
+            kind: &super::type_binder::lower_bound_kind(&kind),
+            raw: &kind,
+            idx: 1,
+            generation: 0,
+        },
+    )
     .expect("bound signature serves the definition without spelling");
     assert!(matches!(flow, super::steps::Flow::Done));
     let entry = state
@@ -27773,6 +28125,27 @@ fn seeded_cross_unit_frame(seed: CrossUnitFrameSeed<'_>) -> ExecState<MockProces
         .type_aliases
         .insert(ENTRY_UNIT.to_string(), Vec::new());
     retained.type_aliases.insert(LIB.to_string(), Vec::new());
+    // Bound-body retention mirrors production (`compile_closure`
+    // retains every unit's lowered steps): frame-walk
+    // materialization resolves the lib `FuncDef` body through this
+    // lookup and fails closed on a miss, so the manual seed carries
+    // a lowered `F` body at its definition site.
+    retained.steps.insert(
+        LIB.to_string(),
+        vec![super::type_binder::BoundStep {
+            site: seed.def_site,
+            guard: None,
+            scope_enter: 0,
+            scope_exit: 0,
+            kind: super::type_binder::BoundStepKind::FuncDef {
+                name: "F".to_string(),
+                params: Vec::new(),
+                return_type: String::new(),
+                is_async: false,
+                body: super::type_binder::lower_bound_steps(&seed.body),
+            },
+        }],
+    );
     retained.func_harvests.insert(
         ENTRY_UNIT.to_string(),
         vec![RetainedFuncHarvest {
@@ -27919,21 +28292,26 @@ fn frame_walk_serves_bound_sig_without_spelling() {
             }),
         };
         let mut proc = MockProcessManager::default();
-        super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
-            state,
-            process: &mut proc,
-            cmd: &kind,
-            generation: 0,
-            idx: 0,
-            stdin: CommandStdin::Null,
-            expose_stdin: false,
-            out: None,
-            err: None,
-            out_pipe: None,
-            stdin_pipe: None,
-            tty: None,
-            site: super::type_binder::DefSite::new(1, 0),
-        })
+        super::steps::dispatch_bound_kind(
+            super::steps::StepCtx {
+                state,
+                process: &mut proc,
+                stdin: CommandStdin::Null,
+                expose_stdin: false,
+                out: None,
+                err: None,
+                out_pipe: None,
+                stdin_pipe: None,
+                tty: None,
+                site: super::type_binder::DefSite::new(1, 0),
+            },
+            super::steps::BoundDispatch {
+                kind: &super::type_binder::lower_bound_kind(&kind),
+                raw: &kind,
+                idx: 0,
+                generation: 0,
+            },
+        )
     };
     let seed_body = body.clone();
     let def_site = super::type_binder::DefSite::new(def_line, def_col);
@@ -28014,21 +28392,26 @@ fn frame_walk_falls_back_to_defining_unit_namespace() {
             }),
         };
         let mut proc = MockProcessManager::default();
-        super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
-            state,
-            process: &mut proc,
-            cmd: &kind,
-            generation: 0,
-            idx: 0,
-            stdin: CommandStdin::Null,
-            expose_stdin: false,
-            out: None,
-            err: None,
-            out_pipe: None,
-            stdin_pipe: None,
-            tty: None,
-            site: super::type_binder::DefSite::new(1, 0),
-        })
+        super::steps::dispatch_bound_kind(
+            super::steps::StepCtx {
+                state,
+                process: &mut proc,
+                stdin: CommandStdin::Null,
+                expose_stdin: false,
+                out: None,
+                err: None,
+                out_pipe: None,
+                stdin_pipe: None,
+                tty: None,
+                site: super::type_binder::DefSite::new(1, 0),
+            },
+            super::steps::BoundDispatch {
+                kind: &super::type_binder::lower_bound_kind(&kind),
+                raw: &kind,
+                idx: 0,
+                generation: 0,
+            },
+        )
     };
     let seed_body = body.clone();
     let def_site = super::type_binder::DefSite::new(def_line, def_col);
@@ -28078,30 +28461,47 @@ fn import_funcs_serves_bound_sig_without_spelling() {
     const LIB_SRC: &str = "FUNC F($x: INT): INT {\nRETURN $x\n}\nEXPORT F\n";
     fn probe_lib(fs: MockFs) -> (MockFs, String, super::type_binder::DefSite) {
         let mut probe = create_exec_state(fs.clone());
-        let kind = StepKind::ImportFuncs {
-            path: "lib.oxfile".to_string(),
-            alias: None,
-            func_names: vec!["F".to_string()],
-            type_names: Vec::new(),
+        let step = Step {
+            guard: None,
+            kind: StepKind::ImportFuncs {
+                path: "lib.oxfile".to_string(),
+                alias: None,
+                func_names: vec!["F".to_string()],
+                type_names: Vec::new(),
+            },
+            scope_enter: 0,
+            scope_exit: 0,
+            line: 1,
+            col: 0,
         };
+        // Production-shaped probe: compile first so retention owns
+        // the lib steps, then dispatch the retained bound program.
+        // Registration resolves the bound body through the retained
+        // lookup and fails closed on a miss, so a closure-less
+        // probe cannot register.
+        super::closure::compile_closure(&mut probe, std::slice::from_ref(&step))
+            .expect("probe compiles");
+        let bound = probe
+            .closure
+            .steps
+            .get(super::import::ENTRY_UNIT)
+            .expect("entry steps retained")
+            .clone();
         let mut proc = MockProcessManager::default();
-        let flow =
-            super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
-                state: &mut probe,
-                process: &mut proc,
-                cmd: &kind,
-                generation: 0,
-                idx: 0,
-                stdin: CommandStdin::Null,
-                expose_stdin: false,
-                out: None,
-                err: None,
-                out_pipe: None,
-                stdin_pipe: None,
-                tty: None,
-                site: super::type_binder::DefSite::new(1, 0),
-            })
-            .expect("probe harvest registers");
+        let flow = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+            state: &mut probe,
+            process: &mut proc,
+            bound: &bound,
+            steps: std::slice::from_ref(&step),
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            wait_at_end: true,
+        })
+        .expect("probe harvest registers");
         assert!(matches!(flow, super::steps::Flow::Done));
         let (key, def_site) = probe
             .modules
@@ -28145,6 +28545,18 @@ fn import_funcs_serves_bound_sig_without_spelling() {
                 falls_through: false,
             }],
         );
+        // Retained bound body for the lib unit: harvest
+        // registration resolves it through the retained lookup and
+        // fails closed on a miss, so the hand-built retention must
+        // carry the lowered lib steps alongside the signature
+        // tables. The lib text matches the seeded file, so the
+        // parsed definition site agrees with the probe by
+        // construction.
+        let lib_steps = crate::parse_script(LIB_SRC).expect("lib parses");
+        retained.steps.insert(
+            key.to_string(),
+            super::type_binder::lower_bound_steps(&lib_steps),
+        );
         let mut state = create_exec_state(fs);
         state.closure = std::sync::Arc::new(retained);
         state
@@ -28157,21 +28569,26 @@ fn import_funcs_serves_bound_sig_without_spelling() {
             type_names: Vec::new(),
         };
         let mut proc = MockProcessManager::default();
-        super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
-            state,
-            process: &mut proc,
-            cmd: &kind,
-            generation: 0,
-            idx: 0,
-            stdin: CommandStdin::Null,
-            expose_stdin: false,
-            out: None,
-            err: None,
-            out_pipe: None,
-            stdin_pipe: None,
-            tty: None,
-            site: super::type_binder::DefSite::new(1, 0),
-        })
+        super::steps::dispatch_bound_kind(
+            super::steps::StepCtx {
+                state,
+                process: &mut proc,
+                stdin: CommandStdin::Null,
+                expose_stdin: false,
+                out: None,
+                err: None,
+                out_pipe: None,
+                stdin_pipe: None,
+                tty: None,
+                site: super::type_binder::DefSite::new(1, 0),
+            },
+            super::steps::BoundDispatch {
+                kind: &super::type_binder::lower_bound_kind(&kind),
+                raw: &kind,
+                idx: 0,
+                generation: 0,
+            },
+        )
     };
     // Seed the lib, probe the production loader for the unit key
     // and definition coordinates, then drive the harvest against a
@@ -28255,21 +28672,26 @@ fn import_file_serves_bound_sig_without_spelling() {
             alias: "LIB".to_string(),
         };
         let mut proc = MockProcessManager::default();
-        let err = super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
-            state: &mut probe,
-            process: &mut proc,
-            cmd: &kind,
-            generation: 0,
-            idx: 0,
-            stdin: CommandStdin::Null,
-            expose_stdin: false,
-            out: None,
-            err: None,
-            out_pipe: None,
-            stdin_pipe: None,
-            tty: None,
-            site: super::type_binder::DefSite::new(1, 0),
-        })
+        let err = super::steps::dispatch_bound_kind(
+            super::steps::StepCtx {
+                state: &mut probe,
+                process: &mut proc,
+                stdin: CommandStdin::Null,
+                expose_stdin: false,
+                out: None,
+                err: None,
+                out_pipe: None,
+                stdin_pipe: None,
+                tty: None,
+                site: super::type_binder::DefSite::new(1, 0),
+            },
+            super::steps::BoundDispatch {
+                kind: &super::type_binder::lower_bound_kind(&kind),
+                raw: &kind,
+                idx: 0,
+                generation: 0,
+            },
+        )
         .expect_err("unseeded import must fail closed, never run raw");
         assert_eq!(
             err.key(),
@@ -28338,21 +28760,26 @@ fn import_file_serves_bound_sig_without_spelling() {
             alias: "LIB".to_string(),
         };
         let mut proc = MockProcessManager::default();
-        super::steps::execute_single_step_with_generation(super::steps::SingleStepArgs {
-            state,
-            process: &mut proc,
-            cmd: &kind,
-            generation: 0,
-            idx: 0,
-            stdin: CommandStdin::Null,
-            expose_stdin: false,
-            out: None,
-            err: None,
-            out_pipe: None,
-            stdin_pipe: None,
-            tty: None,
-            site: super::type_binder::DefSite::new(1, 0),
-        })
+        super::steps::dispatch_bound_kind(
+            super::steps::StepCtx {
+                state,
+                process: &mut proc,
+                stdin: CommandStdin::Null,
+                expose_stdin: false,
+                out: None,
+                err: None,
+                out_pipe: None,
+                stdin_pipe: None,
+                tty: None,
+                site: super::type_binder::DefSite::new(1, 0),
+            },
+            super::steps::BoundDispatch {
+                kind: &super::type_binder::lower_bound_kind(&kind),
+                raw: &kind,
+                idx: 0,
+                generation: 0,
+            },
+        )
     };
     // Wrong-coordinates signature: the miss falls back to the
     // spellings, which fail closed on the unknown name.

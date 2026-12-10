@@ -3567,12 +3567,146 @@ fmt --check` clean, `cargo deny check` green (advisories ok, bans
 ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
 --document-private-items` clean.
 
+Raw-retirement slice R4 (uncommitted, raw execution deleted):
+`execute_steps` over raw `&[Step]` is gone, with it every raw-only
+mirror and every raw-only dispatch owner. `FuncDefData::bound_body`,
+`DefineFunc::bound_body`, and both registry `define_*` params retire
+from `Option<Arc<[BoundStep]>>` to bare `Arc<[BoundStep]>`: every
+definition path stores its bound mirror and every call dispatches
+it. `execute_call_entry` runs the bound program directly (length
+divergence still fails closed first); the `None` fallback arm is
+deleted. `build_script_entry` plus both import registration paths
+fail closed on a retained-body miss (`eval_closure_missing`) instead
+of registering raw-only. The lookup keys the bare defining-unit
+name: the frame walk passes the qualified spelling
+(`SCRIPT::NAME`), and retention keys the bare `BoundStepKind::FuncDef`
+name with the exact site selecting the overload (found live: the
+old `None` fallback had masked the mismatch by silently running
+raw; the existing `bound_imported_func_serves_retained_bound_body`
+pin plus the forward-reference suite going green over the stripped
+lookup covers it). Deletions (`steps.rs` ~770 lines,
+`handlers.rs` ~1220 lines): `ExecuteSteps`, `execute_steps`,
+`InnerArgs`, `execute_steps_inner`, `execute_scoped_steps`, the raw
+`execute_scoped_remote_body` (guest mode rides
+`execute_bound_scoped_remote_body` through `remote_with`; the
+leftover guest branch in `run_remote_block` deletes with it),
+`SingleStepArgs`, `execute_single_step_with_generation` (the whole
+raw leaf match), `dispatch_flow_step`, `compound_step_pat!`,
+`step_routes_to_flow` plus its `routing_tests`, the raw
+`resolve_assert_target` (the shared `finalize_assert_target_value`
+stays), the raw twins `for_loop`, `while_loop`, `if_then`,
+`switch_run`, `fail`, `timeout`, `isolated`, `with_io`,
+`assign_capture` plus `peel_capture_command`, `dispatch_async_block`,
+`dispatch_assign_async`, `dispatch_for_loop`, `dispatch_func_def`,
+all 50-odd `dispatch_*` pipeline wrappers (cores stay: every bound
+arm already calls the core directly), the `define_pipeline!` macro
+plus its `lib.rs` table invocation (generated `execute_command`
+had zero in-repo callers) plus the now-empty `pipeline.rs` module
+and the `mod.rs` re-export block, and the `top_level_flow` helper
+(its only callers were the deleted wrappers). Shared owners stay:
+`drive_step`/`StepView`, `with_body_scope`, `reap_pipeline_end`,
+`restore_scopes`, `pre_register_assertions` plus needle sync (they
+walk the carried raw slice, which still rides alongside bound
+dispatch for spans and needle bookkeeping), `run_import`,
+`assign_capture_with` plus `CaptureHeader` plus `PeeledCapture`,
+`assign_async_with` plus `AsyncHeader`/`AsyncWorker`,
+`async_block_with`, `fail_with`, `timeout_with`, `isolated_with`,
+`with_io` stream owners, all `*_bound` arms, and
+`copy_transfer_with` (raw `copy_transfer` deletes; the lazy
+guest-guard plus zero-resolution boundary live once in the owner).
+Raw `Arg` resolvers retire with their only readers
+(`resolve_arg`, `resolve_arg_opt`, `evaluate_assert_operand`,
+`resolve_overrides`, `resolve_arg_as_int`,
+`resolve_arg_as_duration`); the retention-backed
+`resolve_static_template` plus `resolve_arg_at` plus
+`resolve_arg_state` stay (remote transfer declarations and needle
+pre-registration still read raw args). The pre-pass rides
+`run_import` through an inline `as_import` gate. `bind_prompt_var`
+restores as a shared helper (the deleted wrapper had owned it).
+Tests: the 3 R3 retention pins resolve (`prefer_retention` retires,
+superseded by the bound `WRITE` embed pin; `reclassification`
+tampers the retained bound embed and runs bound; `miss` trims to
+the unknown-site dynamic-fallback pin, renamed
+`resolve_static_template_unknown_site_falls_back_dynamically`).
+All 18 `execute_single_step` pins migrate to `lower_bound_kind`
+(raised to `pub(crate)`) plus `dispatch_bound_kind` (the
+frame-walk and import harvest/whole-file pins additionally seed
+retained `steps` for the lib unit, mirroring production). The
+direct `handlers::timeout` pin retargets to `timeout_bound`.
+Net slice diff: 586 insertions against 2822 deletions across 14
+files. Verification is arithmetic plus gates (nothing to neuter:
+the deleted code has no live callers left, and the compiler proves
+every match stayed exhaustive): lib suite drops 811 to 808 (one
+retired pin plus two retired router pins), workspace drops 3106 to
+3103 across the same 69 suites. Gates: `cargo test --workspace
+--tests --no-fail-fast` 3103/0 across 69 suites (lib 808/0),
+`cargo clippy --workspace --all-targets --all-features --
+-D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok), `cargo
+doc --workspace --no-deps --document-private-items` clean.
+
+R4-amend (uncommitted, review findings): twelve dangling
+intra-doc links to deleted raw fns rewritten to plain bound-runner
+docs (`resolve_arg` site-override owner reworded; `for_loop`,
+`while_loop`, `assign_capture`, `if_then`, `switch_run`,
+`dispatch_remote`, `dispatch_bind_step`, `fail`, `timeout`,
+`isolated`, `with_io`, `copy_transfer`,
+`execute_scoped_remote_body` links dropped), plus the remaining
+`Raw and bound` / `both peels` / `exactly like raw` dual-executor
+comments in `handlers.rs`, `remote.rs`, `steps.rs` reworded to the
+bound-only owners (grep for `Raw and bound|raw and bound|both
+peels|Bound mirror of [|Bound twin of [` clean across `exec/`).
+Doc gate hardened to `RUSTDOCFLAGS="-D warnings" cargo doc
+--workspace --no-deps --document-private-items`, zero warnings.
+Live-reader pins restored directly against
+`super::args::resolve_static_template` (which stays live for
+needle pre-registration and host `REMOTE` transfers):
+`resolve_static_template_prefers_retention_over_relowering`
+(tampered literal served, never re-lowered) and
+`resolve_static_template_compiled_unit_miss_fails_closed`
+(cleared `ENTRY_UNIT` templates fail on
+`KEY_DSL_EVAL_TEMPLATE_UNBOUND_SITE`), beside the kept
+unknown-site dynamic-fallback pin. Frame-walk qualified lookup
+pinned end to end (`frame_walk_qualified_lookup_serves_retained_bound_body`
+tampers the retained callee `RETURN` through the
+`SCRIPT::`-qualified nested call; `..._miss_fails_closed`
+renames the retained entry and fails on `KEY_EVAL_CLOSURE_MISSING`;
+neuter check removing `base_name` fails the serve pin):
+registered script entries never serve the registry path, so every
+nested call frame-walks with the qualified spelling while
+retention keys the bare name; pins run the engine path
+(`validate_closure_for_run`, which indexes the entry `top_funcs`
+frame — direct `compile_closure` leaves it empty). Harvest path
+pinned the same way (`import_funcs_harvest_serves_retained_bound_body`
+plus `import_funcs_missing_retained_body_fails_closed`, whose
+`step 1` context proves the registration gate fires at the
+`IMPORT` step, before any call). `native.rs` test constructors
+keep the 1:1 invariant via
+`lower_bound_steps(&body)` instead of `Arc::from([])`.
+Suite moves 808 to 814 lib (6 new pins), workspace 3103 to 3109
+across the same 69 suites. Gates: `cargo test --workspace
+--tests --no-fail-fast` 3109/0 across 69 suites (lib 814/0),
+`cargo clippy --workspace --all-targets --all-features --
+-D warnings` clean, `cargo fmt --check` clean, `cargo deny check`
+green (advisories ok, bans ok, licenses ok, sources ok),
+`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+--document-private-items` clean.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is
   deleted; public `&[Step]` Rust wrappers compile via `compile_closure`
   before calling `execute_bound_program`. `McpSession` tool calls go through
   `execute_bound_func`; `BoundStep::RemoteBlock` keeps its transport payload.
+  [SATISFIED by R4 (uncommitted working tree): `execute_steps`,
+  `execute_steps_inner`, `execute_scoped_steps`, raw
+  `execute_scoped_remote_body`, `SingleStepArgs` /
+  `execute_single_step_with_generation`, `dispatch_flow_step`,
+  all raw twins and all `dispatch_*` wrappers deleted; grep for
+  `execute_steps|execute_single_step|SingleStepArgs|dispatch_import|define_pipeline!|execute_command`
+  hits only stale comments (fixed) plus history text; `bound_body`
+  is bare `Arc` on every definition path with fail-closed
+  `eval_closure_missing` gates; gates 3109/0 workspace, lib 814/0.]
 - `grep -rn "scope_enter\\|scope_exit" crates/oxdock-core/src/exec`
   hits only `closure.rs`.
 - `grep -rn "resolve_tag\\|parse_spelling" crates/oxdock-core/src/exec`

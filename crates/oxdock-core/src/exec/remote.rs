@@ -45,36 +45,8 @@ const MAX_TRANSFER_ENTRIES: usize = 100_000;
 /// packing, so collection itself is metadata-only.
 type FetchedEntries = (Vec<(String, GuardedPath)>, Vec<String>);
 
-/// Acknowledge a flagged `COPY --from-host` / `--to-host` step at execution
-/// time. `--from-host` entries were already fulfilled by the session
-/// before execution, so they succeed without re-copying. `--to-host`
-/// entries resolve their paths against live scope and append the evaluated
-/// `(guest_src, host_dst)` pair to the execution manifest (plus the staged
-/// sink when present): the guest packs exactly executed declarations, so
-/// dead branches contribute nothing and dynamic paths (`$var`,
-/// `{{ ... }}`) resolve normally. Outside guest mode these steps are
-/// unreachable (the parser rejects flagged copies outside `REMOTE`
-/// bodies, and hosts never execute `REMOTE` bodies), so reaching here
-/// bails defensively.
-pub(super) fn copy_transfer<P: ProcessManager>(
-    cx: &mut StepCtx<'_, P>,
-    from_host: bool,
-    to_host: bool,
-    from: &oxdock_parser::Arg,
-    to: &oxdock_parser::Arg,
-) -> DiagnosticResult<()> {
-    copy_transfer_with(cx, from_host, to_host, |cx| {
-        // Resolve now, against live scope: the manifest records what
-        // ran, not what was written. Dynamic paths evaluate normally
-        // here, strictly after the guest guard and only for `to-host`.
-        let guest_src = super::args::resolve_arg(from, cx)?;
-        let host_dst = super::args::resolve_arg(to, cx)?;
-        Ok((guest_src, host_dst))
-    })
-}
-
-/// Bound twin of [`copy_transfer`]: resolves `BoundArg`s through the
-/// same [`copy_transfer_with`] owner, so raw and bound transfer paths
+/// Bound `COPY` transfer runner: resolves `BoundArg`s through the
+/// same [`copy_transfer_with`] owner, so bound transfer paths
 /// share the guest guard and the lazy `to-host`-only resolution. One
 /// expression, never a restated guard.
 pub(super) fn copy_transfer_bound<P: ProcessManager>(
@@ -94,8 +66,8 @@ pub(super) fn copy_transfer_bound<P: ProcessManager>(
 /// Single transfer owner for flagged `COPY`: the guest guard runs
 /// first (an outside-guest step never evaluates its paths), and path
 /// resolution runs lazily inside `if to_host` (a `--from-host`
-/// acknowledgement stays a zero-resolution no-op). Raw and bound
-/// paths arrive as one `resolve` closure, so the guard precedence and
+/// acknowledgement stays a zero-resolution no-op). Bound transfer
+/// calls arrive as one `resolve` closure, so the guard precedence and
 /// the lazy boundary live once and cannot drift.
 fn copy_transfer_with<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
@@ -657,18 +629,14 @@ fn route_stdio<P: ProcessManager>(
     Ok(())
 }
 
-/// Execute one `REMOTE` block: resolve the header, render the script,
-/// resolve declared `--from-host` transfers, run the transport, route
-/// stdio, and apply declared `--to-host` pushes to the active root. Scope
-/// unwinds through the normal step machinery; this function pushes
-/// nothing and switches no selection. The guest starts empty: only
-/// declared entries cross in either direction.
-///
-/// Guest mode (serve loop only): the shipped text keeps its `REMOTE`
-/// wrapper so flagged `COPY` declarations validate, and the block body
-/// executes locally through the standard scoped machinery. Header
-/// resolution and transfer collection are skipped: injections already ran
-/// as leading steps, and the session fulfilled the declarations.
+/// Execute one `REMOTE` block in host mode: resolve the header, render
+/// the script, resolve declared `--from-host` transfers, run the
+/// transport, route stdio, and apply declared `--to-host` pushes to
+/// the active root. Scope unwinds through the normal step machinery;
+/// this function pushes nothing and switches no selection. The guest
+/// starts empty: only declared entries cross in either direction.
+/// Guest mode never reaches this owner: `remote_with` routes guests
+/// through the bound scoped runner before this host-only path.
 pub(super) fn run_remote_block<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     target: &str,
@@ -676,19 +644,6 @@ pub(super) fn run_remote_block<P: ProcessManager>(
     env_names: &[String],
     body: &[Step],
 ) -> DiagnosticResult<()> {
-    if cx.state.io.is_remote_guest() {
-        return super::steps::execute_scoped_remote_body(
-            cx.state,
-            cx.process,
-            body,
-            cx.stdin.clone(),
-            cx.expose_stdin,
-            cx.out.clone(),
-            cx.err.clone(),
-            cx.out_pipe.clone(),
-            cx.stdin_pipe.clone(),
-        );
-    }
     let runner = cx
         .state
         .io

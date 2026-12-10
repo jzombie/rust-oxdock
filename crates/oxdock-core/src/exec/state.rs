@@ -471,8 +471,8 @@ impl RetainedClosure {
     /// frame-walk materializations share one lookup and can never
     /// disagree. Scans the retained bound top steps for the matching
     /// `FuncDef` (site plus name select the exact overload) and
-    /// shares its body by `Arc`; misses (never-bound paths, nested
-    /// defs without retention) return `None` and callers execute raw.
+    /// shares its body by `Arc`; misses return `None` and callers fail
+    /// closed (no call ever runs raw).
     pub(super) fn bound_func_body(
         &self,
         unit: &str,

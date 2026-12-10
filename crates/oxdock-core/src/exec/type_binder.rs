@@ -784,7 +784,9 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
 /// single-command wrappers (`WITH_IO`) ride it for the wrapped
 /// command, so the wrapped structure lowers through the same owner
 /// and bound stays 1:1 with raw at every depth with no second walk.
-fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
+/// Test-only single-step pins ride it directly to lower one hand-built
+/// kind for `dispatch_bound_kind`.
+pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
     match kind {
         StepKind::Echo(arg) => BoundStepKind::Echo(lower_bound_arg(arg)),
         StepKind::Env { key, value } => BoundStepKind::Env {

@@ -892,7 +892,7 @@ fn collect_module_lets_lowered<P: ProcessManager>(
 /// expansion already loaded everything) and EXPORT-gate each name.
 /// Collision checking lives in `build_unit_tables` (top-level only);
 /// persistence belongs to execution, so this records nothing and
-/// leaves runtime harvest state empty for `execute_steps`.
+/// leaves no runtime harvest state behind.
 /// Validate one `FileHarvest` site's type names against the defining
 /// file's exports. Strict file resolution: the builder already
 /// classified this site as a file harvest and resolved its defining

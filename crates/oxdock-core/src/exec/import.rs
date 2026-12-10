@@ -359,10 +359,15 @@ pub(crate) fn import_funcs<P: ProcessManager>(
         let saved_calls = std::mem::take(&mut cx.state.call_site_frames);
         let saved_init_depths = std::mem::take(&mut cx.state.init_scope_depths);
         // One shared pass: the file-vs-harvest choice lives once in
-        // `handlers::dispatch_import`, so the pre-pass cannot drift
-        // from execution on what each shape runs.
+        // `handlers::run_import` (parser-owned `StepKind::as_import`
+        // classification), so the pre-pass cannot drift from
+        // execution on what each shape runs.
         let pass_outcome = walk_live_top_level(&steps, &mut *cx, |cx, step| {
-            super::handlers::dispatch_import(&step.kind, cx)
+            if let Some(import) = step.kind.as_import() {
+                super::handlers::run_import(import, cx)
+            } else {
+                Ok(())
+            }
         });
         cx.state.scope_stack = saved_scope;
         cx.state.call_site_frames = saved_calls;
@@ -441,7 +446,13 @@ pub(crate) fn import_funcs<P: ProcessManager>(
             // the canonical file key, never the importer alias. The
             // bound body resolves through the same retained lookup the
             // frame walk shares, so harvested calls dispatch bound.
-            let bound_body = cx.state.closure.bound_func_body(&key, name, def.site);
+            // A miss is a binder bug and fails closed: no registration
+            // runs raw.
+            let bound_body = cx
+                .state
+                .closure
+                .bound_func_body(&key, name, def.site)
+                .ok_or_else(|| import_diag::eval_closure_missing(&key))?;
             match alias {
                 Some(_) => {
                     let canonical = super::native::file_func_key(&key, name);
@@ -1258,7 +1269,11 @@ pub(crate) fn import_file<P: ProcessManager>(
                         .map(|raw| Arc::clone(&raw.body))
                         .unwrap_or_else(|| Arc::from(body.as_slice()));
                     let site = super::type_binder::DefSite::from_step(step);
-                    let bound_body = cx.state.closure.bound_func_body(&key, name, site);
+                    let bound_body = cx
+                        .state
+                        .closure
+                        .bound_func_body(&key, name, site)
+                        .ok_or_else(|| import_diag::eval_closure_missing(&key))?;
                     cx.state.functions.define_file_func(
                         name,
                         &resolved_params,
