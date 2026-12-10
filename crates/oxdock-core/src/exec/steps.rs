@@ -1955,6 +1955,53 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
                 _ => Err(step_diag::eval_closure_missing_scope_diverged()),
             }
         }
+        BoundStepKind::Block { body } => {
+            // Single-step scope frame (transitional R5-c1): the outer
+            // shares its raw mirror with the single inner leaf, so
+            // keeper expiry, needle sync, and error spans stay on the
+            // outer drive_step with the outer index. Push one mapped
+            // scope, dispatch the inner leaf, pop on all paths
+            // including `Break`/`Continue`/`Return` (the `?` above
+            // propagates only after `pop_scope`, never before).
+            // Multi-step bodies fail closed here until R5-c2 carries
+            // raw-index mapping. Single-level unwrap shared with
+            // `peel_capture_bound` and `bound_func_body`; R5-c2
+            // replaces all three with unified block traversal.
+            if body.len() != 1 {
+                return Err(step_diag::eval_closure_missing_scope_diverged());
+            }
+            let unit = super::import::active_unit_key(cx.state);
+            let site = cx.site;
+            cx.state.enter_block_scope(&unit, site);
+            let inner = &body[0];
+            let flow = if guard_option_allows(inner.guard.as_ref(), &cx.state.envs) {
+                let inner_cx = StepCtx {
+                    state: &mut *cx.state,
+                    process: &mut *cx.process,
+                    stdin: cx.stdin.clone(),
+                    expose_stdin: cx.expose_stdin,
+                    out: cx.out.clone(),
+                    err: cx.err.clone(),
+                    out_pipe: cx.out_pipe.clone(),
+                    stdin_pipe: cx.stdin_pipe.clone(),
+                    tty: cx.tty,
+                    site: inner.site,
+                };
+                dispatch_bound_kind(
+                    inner_cx,
+                    BoundDispatch {
+                        kind: &inner.kind,
+                        raw,
+                        idx,
+                        generation,
+                    },
+                )?
+            } else {
+                Flow::Done
+            };
+            cx.state.pop_scope()?;
+            Ok(flow)
+        }
     }
 }
 

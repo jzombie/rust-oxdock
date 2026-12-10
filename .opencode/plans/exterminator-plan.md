@@ -3813,6 +3813,53 @@ slice), `cargo clippy --workspace --all-targets
 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 --document-private-items` clean, `cargo deny check` green.
 
+R5-c1 single-step Block execution (uncommitted): `BoundStepKind`
+gains `Block { body }` for lone markers (`scope_enter == 1 and
+scope_exit == 1` on one raw step). `lower_bound_steps` folds
+those to one outer `Block` (zeroed counts both levels; outer site
+is the opener, outer guard `None`, inner leaf keeps step guard and
+payload) and keeps every other shape flat with counts intact.
+`dispatch_bound_kind` gains the `Block` arm: fail closed unless
+`body.len() == 1`, push one mapped scope via `enter_block_scope`
+with the opener site, guard-check and dispatch the inner leaf
+with the shared raw mirror and outer index (keeper expiry,
+needle sync, and error spans stay on the outer `drive_step`),
+pop on all paths including `Break`/`Continue`/`Return`.
+`peel_capture_bound` sees through one-deep `Block` so wrapped
+`Call`/`ImportFile` keeps its fast path; `bound_func_body` sees
+through one-deep `Block` so a lone `FuncDef` in a one-step block
+still resolves by its site. Multi-step boundaries stay flat with
+counts (transitional): deleting the `BoundStep` header fields
+needs raw-index mapping for keeper and needle keys across folded
+multi-step bodies, deferred to R5-c2. Transitional read cost:
+`type_binder.rs` dot-read lines rise until R5-c2 deletes the
+header; `import.rs` stays zero, all other files unchanged. The
+three single-level unwraps (`Block` arm, `peel_capture_bound`,
+`bound_func_body`) cross-reference each other; R5-c2 replaces all
+three with unified block traversal. Pins:
+`single_step_markers_fold_to_block` (one marker folds to `Block`
+with zeroed counts; three-step open/interior/close stays flat);
+neuter disabling the fold fails the pin. Runtime
+`block_dispatch_balances_scope_and_propagates_flow` (false inner
+guard skips to `Done` with stacks balanced; live inner `Break`
+propagates with stacks balanced, proving pop on the
+control-flow path); neuter always-running the guard fails the
+`Done` case, neuter dropping the pop fails the balance asserts;
+restoring passes. Neuter forcing the `Block` arm to fail closed
+fails the lib suite (existing one-step guarded blocks now ride
+the arm); restoring passes.
+Supersedes the R5-b roadmap: R5-c splits into c1 (this slice,
+single-step) and c2 (multi-step fold plus header deletion);
+R5-d walks `LoweredStep` in the checker, R5-e retires the raw
+pre-pass scans. Both Section 7 grep bullets stay UNSATISFIED.
+Gates: `cargo test --workspace --tests --no-fail-fast` 3113/0
+across 69 suites (lib 818/0, +1 shape pin and +1 runtime pin),
+`cargo clippy
+--workspace --all-targets --all-features -- -D warnings` clean,
+`cargo fmt --check` clean, `RUSTDOCFLAGS="-D warnings" cargo doc
+--workspace --no-deps --document-private-items` clean,
+`cargo deny check` green.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

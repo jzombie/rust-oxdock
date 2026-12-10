@@ -2485,6 +2485,12 @@ fn peel_capture_bound<'a, P: ProcessManager>(
                 layers.push(bindings);
                 current = cmd;
             }
+            BoundStepKind::Block { body } if body.len() == 1 => {
+                // Single-level unwrap shared with the `Block` dispatch
+                // arm and `bound_func_body`; R5-c2 replaces all three
+                // with unified block traversal.
+                current = &body[0].kind;
+            }
             BoundStepKind::Timeout { duration, body } if body.len() == 1 => {
                 let dur = super::args::resolve_bound_arg_as_duration(duration, cx)?;
                 deadline = Some(match deadline {

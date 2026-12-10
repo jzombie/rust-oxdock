@@ -18975,6 +18975,72 @@ fn walk_live_top_level_skips_nested_and_dead_steps() {
 }
 
 #[test]
+fn block_dispatch_balances_scope_and_propagates_flow() {
+    // Runtime pin for the R5-c1 `Block` arm: a false inner guard
+    // skips without running and pops the pushed scope, while a live
+    // inner `Break` propagates its flow with the scope popped on the
+    // control-flow path. Both assert stack balance, so a future
+    // early-return split that leaks the pop fails here.
+    use super::type_binder::{BoundStep, BoundStepKind, DefSite};
+    let false_guard = GuardExpr::Predicate(Guard::Attr {
+        ns: oxdock_parser::Ns::Bool,
+        key: None,
+        val: Some("false".to_string()),
+    });
+    let inner = |guard| BoundStep {
+        site: DefSite::unknown(),
+        guard,
+        scope_enter: 0,
+        scope_exit: 0,
+        kind: BoundStepKind::Break,
+    };
+    let block = |guard| BoundStep {
+        site: DefSite::unknown(),
+        guard: None,
+        scope_enter: 0,
+        scope_exit: 0,
+        kind: BoundStepKind::Block {
+            body: vec![inner(guard)],
+        },
+    };
+    let raw = StepKind::Break;
+    let run = |state: &mut ExecState<MockProcessManager>, kind: &BoundStepKind| {
+        let mut proc = MockProcessManager::default();
+        super::steps::dispatch_bound_kind(
+            super::steps::StepCtx {
+                state,
+                process: &mut proc,
+                stdin: CommandStdin::Null,
+                expose_stdin: false,
+                out: None,
+                err: None,
+                out_pipe: None,
+                stdin_pipe: None,
+                tty: None,
+                site: DefSite::unknown(),
+            },
+            super::steps::BoundDispatch {
+                kind,
+                raw: &raw,
+                idx: 0,
+                generation: 0,
+            },
+        )
+    };
+    let mut state = create_exec_state(MockFs::new());
+    let before = state.scope_stack.len();
+    let marks_before = state.scope_marks.len();
+    let flow = run(&mut state, &block(Some(false_guard)).kind).expect("false-guarded Block runs");
+    assert!(matches!(flow, super::steps::Flow::Done));
+    assert_eq!(state.scope_stack.len(), before);
+    assert_eq!(state.scope_marks.len(), marks_before);
+    let flow = run(&mut state, &block(None).kind).expect("live Block runs");
+    assert!(matches!(flow, super::steps::Flow::Break { .. }));
+    assert_eq!(state.scope_stack.len(), before);
+    assert_eq!(state.scope_marks.len(), marks_before);
+}
+
+#[test]
 fn file_import_from_cycle_fails_instead_of_recursing() {
     let fs = MockFs::new();
     seed_lib(

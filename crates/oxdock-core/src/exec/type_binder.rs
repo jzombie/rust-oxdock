@@ -647,6 +647,18 @@ pub enum BoundStepKind {
         is_async: bool,
         body: Vec<BoundStep>,
     },
+    /// Bare-block scope frame: single-step markers (`scope_enter == 1
+    /// and `scope_exit == 1` on one raw step) fold here, so the driver
+    /// pushes one mapped scope around the inner leaf instead of
+    /// counting flat markers. Transitional: only single-step markers
+    /// lower to `Block` (outer header zeros counts, inner leaf zeros
+    /// counts); multi-step boundaries stay flat until R5-c2 carries
+    /// raw-index mapping for keeper and needle keys. The outer header
+    /// carries the opener site with no guard; the inner leaf carries
+    /// the step guard and payload.
+    Block {
+        body: Vec<BoundStep>,
+    },
 }
 
 impl BoundStep {
@@ -709,7 +721,8 @@ impl BoundStep {
             | BoundStepKind::WithIoBlock { .. }
             | BoundStepKind::AsyncBlock { .. }
             | BoundStepKind::RemoteBlock { .. }
-            | BoundStepKind::FuncDef { .. } => false,
+            | BoundStepKind::FuncDef { .. }
+            | BoundStepKind::Block { .. } => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
             | BoundStepKind::IsolatedInheritEnv { .. } => true,
@@ -762,18 +775,38 @@ pub(crate) fn lower_bound_assert_target(target: &oxdock_parser::AssertTarget) ->
 /// pre-lowers through the kind owner below (exhaustive, no wildcard).
 /// The header (site, guard, scope counts) lifts once per step
 /// regardless of kind, so the bound sequence stays 1:1 with the raw
-/// top-level slice by construction.
+/// top-level slice by construction. Single-step markers fold to
+/// `Block` with zeroed counts on both levels; all other shapes keep
+/// flat counts until R5-c2.
 pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep> {
     steps
         .iter()
         .map(|step| {
-            let kind = lower_bound_kind(&step.kind);
-            BoundStep {
-                site: DefSite::from_step(step),
-                guard: step.guard.clone(),
-                scope_enter: step.scope_enter,
-                scope_exit: step.scope_exit,
-                kind,
+            let site = DefSite::from_step(step);
+            if step.scope_enter == 1 && step.scope_exit == 1 {
+                let inner = BoundStep {
+                    site,
+                    guard: step.guard.clone(),
+                    scope_enter: 0,
+                    scope_exit: 0,
+                    kind: lower_bound_kind(&step.kind),
+                };
+                BoundStep {
+                    site,
+                    guard: None,
+                    scope_enter: 0,
+                    scope_exit: 0,
+                    kind: BoundStepKind::Block { body: vec![inner] },
+                }
+            } else {
+                let kind = lower_bound_kind(&step.kind);
+                BoundStep {
+                    site,
+                    guard: step.guard.clone(),
+                    scope_enter: step.scope_enter,
+                    scope_exit: step.scope_exit,
+                    kind,
+                }
             }
         })
         .collect()
@@ -3897,6 +3930,39 @@ mod tests {
             line: 0,
             col: 0,
         }))
+    }
+
+    #[test]
+    fn single_step_markers_fold_to_block() {
+        // Shape pin for the R5-c1 cutover: a lone marker step folds
+        // to one outer `Block` with zeroed counts on both levels,
+        // while multi-step boundaries stay flat until R5-c2 carries
+        // raw-index mapping.
+        let step = |enter: usize, exit: usize| oxdock_parser::Step {
+            guard: None,
+            kind: StepKind::Break,
+            scope_enter: enter,
+            scope_exit: exit,
+            line: 0,
+            col: 0,
+        };
+        let single = lower_bound_steps(&[step(1, 1)]);
+        assert_eq!(single.len(), 1);
+        assert!(matches!(
+            &single[0].kind,
+            BoundStepKind::Block { body } if body.len() == 1
+        ));
+        assert_eq!(single[0].scope_enter, 0);
+        assert_eq!(single[0].scope_exit, 0);
+        let multi = lower_bound_steps(&[step(1, 0), step(0, 0), step(0, 1)]);
+        assert_eq!(multi.len(), 3);
+        assert!(
+            multi
+                .iter()
+                .all(|s| !matches!(s.kind, BoundStepKind::Block { .. }))
+        );
+        assert_eq!(multi[0].scope_enter, 1);
+        assert_eq!(multi[2].scope_exit, 1);
     }
 
     fn guarded_leaf(kind: StepKind, guard: GuardExpr) -> LoweredStep {

@@ -481,13 +481,24 @@ impl RetainedClosure {
     ) -> Option<std::sync::Arc<[super::type_binder::BoundStep]>> {
         let steps = self.steps.get(unit)?;
         for step in steps {
+            // See through single-step Block frames, shared with the
+            // `Block` dispatch arm and `peel_capture_bound`; R5-c2
+            // replaces all three with unified block traversal. A lone
+            // FuncDef inside a one-step block retains under its own
+            // site, identical to the flat marker it replaced.
+            let (kind, site_key) = match &step.kind {
+                super::type_binder::BoundStepKind::Block { body } if body.len() == 1 => {
+                    (&body[0].kind, body[0].site)
+                }
+                _ => (&step.kind, step.site),
+            };
             if let super::type_binder::BoundStepKind::FuncDef {
                 name: bound_name,
                 body,
                 ..
-            } = &step.kind
+            } = kind
                 && bound_name == name
-                && step.site == site
+                && site_key == site
             {
                 return Some(std::sync::Arc::from(body.as_slice()));
             }
