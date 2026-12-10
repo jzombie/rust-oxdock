@@ -1,4 +1,3 @@
-use super::steps::{ExecuteSteps, execute_steps};
 use super::*;
 
 use indoc::indoc;
@@ -1075,10 +1074,18 @@ fn with_io_pipe_routes_stdout_to_run_stdin() {
 
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -1397,10 +1404,17 @@ fn run_with_mock_fs(steps: &[Step]) -> (GuardedPath, HashMap<String, Vec<u8>>) {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs.clone());
     super::closure::compile_closure(&mut state, steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -1566,10 +1580,18 @@ fn for_int_key_binds_list_indices() {
     .expect("parse");
     let fs = MockFs::new();
     let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    let err = execute_steps(ExecuteSteps {
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -1624,10 +1646,18 @@ fn declared_bool_vs_string_treatment_differs() {
     .expect("parse");
     let fs = MockFs::new();
     let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    let err = execute_steps(ExecuteSteps {
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -2150,11 +2180,19 @@ fn mock_fs_rejects_absolute_windows_paths() {
     }];
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
     let sink = Arc::new(Mutex::new(Vec::new()));
-    let err = execute_steps(ExecuteSteps {
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -2517,10 +2555,18 @@ fn with_io_rejects_duplicate_stdout_binding() {
     ];
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    let err = execute_steps(ExecuteSteps {
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -2578,10 +2624,18 @@ fn with_io_rejects_duplicate_stdin_and_stderr_bindings() {
         ];
         let fs = MockFs::new();
         let mut state = create_exec_state(fs);
+        super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+        let bound = state
+            .closure
+            .steps
+            .get(super::import::ENTRY_UNIT)
+            .expect("entry steps retained")
+            .clone();
         let mut proc = MockProcessManager::default();
-        let err = execute_steps(ExecuteSteps {
+        let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
             state: &mut state,
             process: &mut proc,
+            bound: &bound,
             steps: &steps,
             stdin: CommandStdin::Null,
             expose_stdin: false,
@@ -2641,10 +2695,18 @@ fn with_io_async_outer_pipe_stays_script() {
     ];
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -2697,10 +2759,18 @@ fn with_io_async_guarded_and_exec_form_outer_pipe_stays_script() {
         let steps = crate::parse_script(script).expect("parse fixture script");
         let fs = MockFs::new();
         let mut state = create_exec_state(fs);
+        super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+        let bound = state
+            .closure
+            .steps
+            .get(super::import::ENTRY_UNIT)
+            .expect("entry steps retained")
+            .clone();
         let mut proc = MockProcessManager::default();
-        execute_steps(ExecuteSteps {
+        super::steps::execute_bound_program(super::steps::BoundProgramArgs {
             state: &mut state,
             process: &mut proc,
+            bound: &bound,
             steps: &steps,
             stdin: CommandStdin::Null,
             expose_stdin: false,
@@ -2763,10 +2833,18 @@ fn with_io_async_dsl_body_stays_script_pipe() {
     ];
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -2802,10 +2880,18 @@ fn with_io_block_form_bails_unexpanded() {
     }];
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    let err = execute_steps(ExecuteSteps {
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -2827,10 +2913,18 @@ fn write_without_contents_or_stdin_bails() {
     })];
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    let err = execute_steps(ExecuteSteps {
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -2853,10 +2947,18 @@ fn stderr_stream_handle_reaches_manager() {
     let steps = vec![step(StepKind::Run("emits-stderr".into()))];
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -2890,10 +2992,18 @@ fn inherit_stdout_override_forces_inherit_modes() {
     ];
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -4213,9 +4323,17 @@ fn cancelled_end_poll_reaps_and_bails() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     proc.push_bg_plan(usize::MAX, success_status());
     let steps = vec![async_step("stuck")];
-    let err = execute_steps(ExecuteSteps {
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -4798,10 +4916,17 @@ fn aliased_file_imports_share_top_funcs_body_arc() {
         let steps = vec![write];
         let mut state = create_exec_state(fs.clone());
         super::closure::compile_closure(&mut state, &steps).expect("write compiles");
+        let bound = state
+            .closure
+            .steps
+            .get(super::import::ENTRY_UNIT)
+            .expect("entry steps retained")
+            .clone();
         let mut proc = MockProcessManager::default();
-        execute_steps(ExecuteSteps {
+        super::steps::execute_bound_program(super::steps::BoundProgramArgs {
             state: &mut state,
             process: &mut proc,
+            bound: &bound,
             steps: &steps,
             stdin: CommandStdin::Null,
             expose_stdin: false,
@@ -4827,10 +4952,17 @@ fn aliased_file_imports_share_top_funcs_body_arc() {
     .expect("entry parses");
     let mut state = create_exec_state(fs.clone());
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -4923,10 +5055,17 @@ fn cached_imports_share_module_steps_arc() {
         let steps = vec![write];
         let mut state = create_exec_state(fs.clone());
         super::closure::compile_closure(&mut state, &steps).expect("write compiles");
+        let bound = state
+            .closure
+            .steps
+            .get(super::import::ENTRY_UNIT)
+            .expect("entry steps retained")
+            .clone();
         let mut proc = MockProcessManager::default();
-        execute_steps(ExecuteSteps {
+        super::steps::execute_bound_program(super::steps::BoundProgramArgs {
             state: &mut state,
             process: &mut proc,
+            bound: &bound,
             steps: &steps,
             stdin: CommandStdin::Null,
             expose_stdin: false,
@@ -4970,10 +5109,17 @@ fn run_mock_steps(
         state_envs.insert(key, value);
     }
     super::closure::compile_closure(&mut state, steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -5372,10 +5518,18 @@ fn host_round_trip_through_adapters() {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs.clone());
     state.register_module(module);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -5498,10 +5652,18 @@ fn expand_placeholder_calls_pure_host_function() {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs.clone());
     state.register_module(module);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -6671,10 +6833,17 @@ fn qualified_file_targets_prefer_retention_over_registry_tables() {
     "#});
     let mut state = create_exec_state(fs.clone());
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -6849,10 +7018,17 @@ fn script_params_prefer_retention_over_registry_tables() {
     "#});
     let mut state = create_exec_state(fs.clone());
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -6952,10 +7128,17 @@ fn diagnostics_prefer_retention_over_registry_tables() {
     "#});
     let mut state = create_exec_state(fs.clone());
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -7091,7 +7274,7 @@ fn bound_templates_prefer_retention_over_relowering() {
     };
     *text = "tampered ".to_string();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_steps(super::steps::ExecuteSteps {
         state: &mut state,
         process: &mut proc,
         steps: &steps,
@@ -7147,7 +7330,7 @@ fn bound_expr_serves_retention_over_reclassification() {
         key: "NOPE".to_string(),
     };
     let mut proc = MockProcessManager::default();
-    let err = execute_steps(ExecuteSteps {
+    let err = super::steps::execute_steps(super::steps::ExecuteSteps {
         state: &mut state,
         process: &mut proc,
         steps: &steps,
@@ -7190,7 +7373,7 @@ fn bound_template_miss_fails_closed_without_silent_fallback() {
         .expect("entry templates retained")
         .clear();
     let mut proc = MockProcessManager::default();
-    let err = execute_steps(ExecuteSteps {
+    let err = super::steps::execute_steps(super::steps::ExecuteSteps {
         state: &mut state,
         process: &mut proc,
         steps: &steps,
@@ -15763,10 +15946,18 @@ fn host_take_twice_on_os_bails() {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs.clone());
     state.register_module(module);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -15801,10 +15992,18 @@ fn bare_let_pipe_mints_distinct_unspellable_names() {
     .expect("parse ok");
     let fs = MockFs::new();
     let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -17056,14 +17255,20 @@ fn file_import_isolates_bindings_and_env() {
         IMPORT ["lib.oxdock" AS LIB]
     "#});
     let mut state = create_exec_state(fs);
-    // Closure-compiled (retention populated) with a raw top-level
-    // driver: the import init body dispatches bound while the entry
-    // steps still ride raw.
+    // Closure-compiled (retention populated); the entry steps ride
+    // the bound program.
     super::validate_closure_for_run(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -17560,14 +17765,20 @@ fn file_import_reverts_workdir() {
     let steps = parse_entry("IMPORT [\"lib.oxdock\" AS LIB]\n");
     let mut state = create_exec_state(fs);
     let before = state.cwd.clone();
-    // Closure-compiled (retention populated) with a raw top-level
-    // driver: the import init body dispatches bound while the entry
-    // steps still ride raw.
+    // Closure-compiled (retention populated); the entry steps ride
+    // the bound program.
     super::validate_closure_for_run(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -17686,14 +17897,20 @@ fn file_import_pipe_names_do_not_cross_talk() {
         WITH_IO [stdout=$p] ECHO entry
     "#});
     let mut state = create_exec_state(fs);
-    // Closure-compiled (retention populated) with a raw top-level
-    // driver: the import init body dispatches bound while the entry
-    // steps still ride raw.
+    // Closure-compiled (retention populated); the entry steps ride
+    // the bound program.
     super::validate_closure_for_run(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -19792,10 +20009,17 @@ fn file_import_from_leaves_no_stack_or_frame_behind() {
     "#});
     let mut state = create_exec_state(fs);
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -21610,10 +21834,17 @@ fn module_init_envs_share_arc_across_calls() {
     "#});
     let mut state = create_exec_state(fs.clone());
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -28321,10 +28552,17 @@ fn aliased_harvest_subset_introspection_gates_unharvested() {
     "#});
     let mut state = create_exec_state(fs);
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -28476,10 +28714,17 @@ fn active_scopes_mark_taken_guarded_blocks() {
     let _untaken = graph
         .find_child_scope(root, openers[2])
         .expect("untaken scope bound");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -28581,10 +28826,17 @@ fn active_scopes_mark_call_arm_and_clear_on_return() {
     let arm = graph
         .find_child_scope(func_scope, arm_first)
         .expect("arm scope bound");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -28666,10 +28918,17 @@ fn active_scopes_leave_dark_subtree_unmarked() {
         .expect("entry graph retained")
         .find_child_scope(entry_root, openers[0])
         .expect("skipped scope bound");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -28741,10 +29000,17 @@ fn active_scopes_mark_live_block_with_guarded_first_step() {
     let outer = graph
         .find_child_scope(root, openers[0])
         .expect("live block scope bound");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -28826,10 +29092,17 @@ fn active_scopes_keep_outer_call_marked_across_recursion() {
     let arm = graph
         .find_child_scope(func_scope, arm_first)
         .expect("arm scope bound");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -28940,10 +29213,17 @@ fn active_scopes_track_cross_unit_markers() {
     let init_scope = lib_graph
         .find_child_scope(lib_root, init_opener)
         .expect("init marker bound");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -29084,10 +29364,17 @@ fn introspection_exact_parity_for_lists_and_describes() {
     .expect("parse ok");
     let mut state = create_exec_state(fs);
     super::validate_closure_for_run(&mut state, &steps).expect("validate ok");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
     let mut proc = MockProcessManager::default();
-    execute_steps(ExecuteSteps {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
+        bound: &bound,
         steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
@@ -29107,10 +29394,17 @@ fn introspection_exact_parity_for_lists_and_describes() {
             .expect("probe parses");
         let mut state = create_exec_state(MockFs::new());
         super::validate_closure_for_run(&mut state, &steps).expect("probe validates");
+        let bound = state
+            .closure
+            .steps
+            .get(super::import::ENTRY_UNIT)
+            .expect("entry steps retained")
+            .clone();
         let mut proc = MockProcessManager::default();
-        let err = execute_steps(ExecuteSteps {
+        let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
             state: &mut state,
             process: &mut proc,
+            bound: &bound,
             steps: &steps,
             stdin: CommandStdin::Null,
             expose_stdin: false,

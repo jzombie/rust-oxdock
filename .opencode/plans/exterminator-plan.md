@@ -3534,6 +3534,39 @@ fmt --check` clean, `cargo deny check` green (advisories ok, bans
 ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
 --document-private-items` clean.
 
+Raw-retirement slice R3-tests (uncommitted, `tests.rs` only):
+migrated 40 of 43 `execute_steps(ExecuteSteps` call sites in
+`crates/oxdock-core/src/exec/tests.rs` to
+`execute_bound_program(BoundProgramArgs)` with the entry-unit bound
+clone (2 helpers `run_with_mock_fs` and `run_mock_steps`, 15
+already-compiled `compile_closure` sites, 18 genuinely raw-only sites
+gaining `compile_closure`, 5 `validate_closure_for_run` sites gaining
+only the bound fetch: 3 file-import tests plus 2 in
+`introspection_exact_parity_for_lists_and_describes`); deleted the
+now-unused `ExecuteSteps` import. Three retention pins stay raw
+deliberately (`bound_templates_prefer_retention_over_relowering`,
+`bound_expr_serves_retention_over_reclassification`,
+`bound_template_miss_fails_closed_without_silent_fallback`): they
+tamper entries in the retained templates table (the second tampers
+the embedded expression inside a template entry), which only the raw
+reader serves; the bound path serves the embedded `BoundStep`
+payload, so swapping the executor flips them red. They convert to
+embed-tampering (or retire) in the raw-deletion slice. Amend
+(review, same uncommitted slice): removed three duplicate
+`compile_closure` calls the bulk migration inserted after
+`ScopeId` extraction in `active_scopes_mark_call_arm_and_clear_on_
+return`, `active_scopes_keep_outer_call_marked_across_recursion`,
+and `active_scopes_track_cross_unit_markers` (each already compiled
+via `validate_closure_for_run` before minting scope handles);
+rewrote three stale file-import comments that still claimed a raw
+top-level driver above the migrated bound calls. Gates re-run after
+the amend (all five): `cargo test --workspace --tests --no-fail-fast`
+3106/0 across 69 suites (lib 811/0), `cargo clippy --workspace
+--all-targets --all-features -- -D warnings` clean, `cargo
+fmt --check` clean, `cargo deny check` green (advisories ok, bans
+ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
+--document-private-items` clean.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is
