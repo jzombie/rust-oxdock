@@ -970,6 +970,10 @@ fn harvested_func_observes_guarded_top_level_jail() {
     );
 }
 
+#[cfg_attr(
+    miri,
+    ignore = "GLOB iteration needs host filesystem traversal; blocked under Miri isolation"
+)]
 #[test]
 fn harvested_func_runs_init_for_conditional_top_level_jail() {
     // Block scopes unwind on exit and can never establish a module
@@ -1074,6 +1078,10 @@ fn function_local_import_seals_definition_site_jails() {
     );
 }
 
+#[cfg_attr(
+    miri,
+    ignore = "GLOB iteration needs host filesystem traversal; blocked under Miri isolation"
+)]
 #[test]
 fn harvested_func_ignores_nested_funcdef_jail() {
     // `WORKSPACE` inside a nested `FUNC` body never counts: it runs
