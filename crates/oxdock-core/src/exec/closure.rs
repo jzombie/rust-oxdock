@@ -747,6 +747,25 @@ struct BlockMeta {
     site: super::type_binder::DefSite,
 }
 
+/// Flat-marker top-level steps: single owner for the import
+/// pre-pass depth arithmetic. Add-enter, test zero, then sub-exit,
+/// so a single-step block (`scope_enter` and `scope_exit` on one
+/// step) reads nested while the following sibling restores zero,
+/// and an unclosed `scope_enter` tail stays non-top-level. Excess
+/// `scope_exit` clamps at zero via `saturating_sub`, so an
+/// unbalanced close reads top-level like the parser-emitted tail
+/// after it: callers must only feed balanced parser output, and
+/// `lower_blocks` below owns that folding separately.
+pub(crate) fn flat_top_level_steps(steps: &[Step]) -> impl Iterator<Item = &Step> {
+    let mut depth: usize = 0;
+    steps.iter().filter(move |step| {
+        depth = depth.saturating_add(step.scope_enter);
+        let top = depth == 0;
+        depth = depth.saturating_sub(step.scope_exit);
+        top
+    })
+}
+
 pub fn lower_blocks(steps: &[Step]) -> Vec<LoweredStep> {
     use super::type_binder::DefSite;
     let mut stack: Vec<Vec<LoweredStep>> = vec![Vec::new()];
@@ -1289,6 +1308,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                     ctx: &bind_ctx,
                     unit_top_entries: &unit_entries,
                 },
+                unit_directives,
             )?,
         );
         binds.insert(unit, program.binds);
@@ -1844,6 +1864,35 @@ mod tests {
             }
             LoweredStep::Leaf(_) => panic!("block boundary lost"),
         }
+    }
+
+    #[test]
+    fn flat_top_level_steps_skips_single_and_unclosed_blocks() {
+        // Boundary pin for the pre-pass depth owner: a single-step
+        // block reads nested while the next sibling restores top,
+        // multi-step blocks skip open through close, and an unclosed
+        // opener keeps its tail non-top-level.
+        let step = |line: usize, enter: usize, exit: usize| Step {
+            guard: None,
+            kind: StepKind::Break,
+            scope_enter: enter,
+            scope_exit: exit,
+            line,
+            col: 0,
+        };
+        let steps = vec![
+            step(0, 0, 0),
+            step(1, 1, 1),
+            step(2, 0, 0),
+            step(3, 1, 0),
+            step(4, 0, 0),
+            step(5, 0, 1),
+            step(6, 0, 0),
+            step(7, 1, 0),
+            step(8, 0, 0),
+        ];
+        let kept: Vec<usize> = flat_top_level_steps(&steps).map(|s| s.line).collect();
+        assert_eq!(kept, vec![0, 2, 6]);
     }
 
     #[test]

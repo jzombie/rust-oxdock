@@ -622,8 +622,7 @@ pub struct Example {
 /// Trait for command metadata and lowering. No execution types.
 ///
 /// This trait lives in `oxdock-parser` and has zero dependencies on
-/// `oxdock-core`. Execution dispatch is handled separately by the
-/// `define_pipeline!` macro in `oxdock-core`.
+/// `oxdock-core`.
 pub trait CommandSpec {
     const NAME: &'static str;
 

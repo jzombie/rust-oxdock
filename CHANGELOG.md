@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [0.51.0-alpha] - 2026-12-10
+
+### Changed
+
+- [breaking] Host Rust API only, scripts are unaffected: execution runs entirely from the compile-once bound program. Raw `&[Step]` execution is deleted. The public `run_steps_*` wrappers keep their signatures and compile through the static gate before the first step runs, so valid scripts behave exactly as before and invalid scripts fail at the same gate.
+- [breaking] Host Rust API only, scripts are unaffected: the `pipeline` module, the `define_pipeline!` macro, the generated `execute_command`, and `ExecState::resolve_tag` are removed. Register host functions through `#[oxdock_func]` and `HostModule`, and resolve declaration types with `ExecState::resolve_tag_for_unit`, which scopes the lookup to the defining unit instead of live import state.
+- Script introspection reads the bound retention table: `FUNCTIONS()` and `DESCRIBE()` list exactly the defined-and-live script functions with identical output.
+
+### Dependencies
+
+- Routine dependency refresh with no script-visible changes.
+
 ## [0.50.1-alpha] - 2026-12-09
 
 ### Dependencies

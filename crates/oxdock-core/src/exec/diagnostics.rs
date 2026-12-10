@@ -815,7 +815,7 @@ pub const KEY_DSL_IMPORT_UNKNOWN_TYPE: &str = "dsl.import.unknown_type";
 
 /// IMPORT file with no such `TYPE`. Takes the optional resolution
 /// failure; chained and bare are the same failure mode. By value:
-/// every caller passes a `resolve_tag` failure, and the whole
+/// every caller passes a tag-resolution failure, and the whole
 /// typing_* family carries zero `with_source`, so the bare render
 /// matches the retired anyhow-chain bytes exactly.
 pub fn import_unknown_type(path: &str, name: &str, reason: Option<Diagnostic>) -> Diagnostic {

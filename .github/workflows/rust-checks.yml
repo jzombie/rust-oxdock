@@ -102,27 +102,16 @@ jobs:
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
           RUN ["rustup", "component", "add", "rustfmt", "clippy"]
 
-      # Tool-install rules: rustup and cargo binstall run as direct
-      # typed argv, never through sh. The curl to bash binstall
-      # bootstrap stays a YAML shell step below, never an OxDock leg.
-      - name: Install cargo-binstall bootstrap
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! command -v cargo-binstall >/dev/null 2>&1; then
-            curl -sSfL https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
-          fi
-
+      # Tool-install rules: rustup runs as direct typed argv, never
+      # through sh. Lint tools install via a reusable action so the
+      # same step works on ubuntu and windows runners without
+      # shell bootstrap dependencies.
       - name: Install lint tools
-        shell: oxdock --script {0}
-        run: |
-          IMPORT [STD]
-          INHERIT_ENV [GITHUB_WORKSPACE]
-          WORKSPACE SYSTEM
-          WORKDIR {{ env:GITHUB_WORKSPACE }}
-          LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
-          ENV CARGO_TARGET_DIR="{{ $targetdir }}"
-          RUN ["cargo", "binstall", "--no-confirm", "--no-symlinks", "--force", "cargo-deny", "cargo-audit", "cargo-sort"]
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-deny,cargo-audit,cargo-sort
+          checksum: true
+          fallback: none
 
       - name: Check Cargo manifest sorting
         shell: oxdock --script {0}
@@ -381,9 +370,11 @@ jobs:
           components: llvm-tools-preview
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-llvm-cov
+          checksum: true
+          fallback: none
 
       - name: Install OxDock engine
         uses: ./
