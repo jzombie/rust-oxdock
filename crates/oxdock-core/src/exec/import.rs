@@ -694,26 +694,24 @@ fn resolve_own_type_harvests_inner<P: ProcessManager>(
     })
 }
 
-/// Lexical top-level pass over flat steps: owns the `scope_enter` /
-/// `scope_exit` depth arithmetic and the `pre_pass_live` liveness
-/// gate, invoking `visit` once per live `depth == 0` step. Single
-/// owner shared by the `import_funcs` nested-import loop and
+/// Lexical top-level pass over flat steps: consumes the closure
+/// top-level iterator plus the `pre_pass_live` liveness gate,
+/// invoking `visit` once per live top-level step. Single consumer
+/// shared by the `import_funcs` nested-import loop and
 /// `resolve_own_type_harvests_inner`, so the pre-pass cannot record
 /// or run what init will never run: block-nested imports run when
 /// their block executes at init, dead guards never execute.
+/// Marker arithmetic lives once in `super::closure::flat_top_level_steps`.
 /// Unit-tested directly (`walk_live_top_level_skips_nested_and_dead_steps`).
 pub(crate) fn walk_live_top_level<P: ProcessManager>(
     steps: &[Step],
     cx: &mut StepCtx<'_, P>,
     mut visit: impl FnMut(&mut StepCtx<'_, P>, &Step) -> DiagnosticResult<()>,
 ) -> DiagnosticResult<()> {
-    let mut depth: usize = 0;
-    for step in steps {
-        depth = depth.saturating_add(step.scope_enter);
-        if depth == 0 && pre_pass_live(cx, step) {
+    for step in super::closure::flat_top_level_steps(steps) {
+        if pre_pass_live(cx, step) {
             visit(cx, step)?;
         }
-        depth = depth.saturating_sub(step.scope_exit);
     }
     Ok(())
 }

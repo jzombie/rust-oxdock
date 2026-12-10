@@ -3753,6 +3753,66 @@ only, no code impact; key-rotation guidance does not apply:
 the crate never signs with P-521, the dep arrives transitively
 via SSH/TLS stacks).
 
+R5-b flat-marker ownership (uncommitted): `closure.rs` owns
+the import pre-pass depth arithmetic via zero-allocation
+`flat_top_level_steps` (`&[Step] -> impl Iterator<Item = &Step>`:
+add-enter, test zero, then sub-exit, lazy with no `Vec`
+allocation). `import.rs::walk_live_top_level` iterates the owner
+directly and keeps only its guard gate (`pre_pass_live`),
+deleting its direct `.scope_enter`/`.scope_exit` reads. No
+`StepCtx` cycle: the iterator is pure, guard gating stays in
+`import.rs`. `lower_blocks` folding is a separate owner in the
+same file (full stack push/pop plus leaf zeroing), not a caller
+of the pre-pass iterator: audited, no flat `depth == 0` scan in
+`closure.rs` outside the new owner. `import.rs` now carries zero
+`scope_enter|scope_exit` hits (reads and total); `handlers.rs`,
+`steps.rs`, `import.rs`, `args.rs` still carry zero
+`resolve_tag|parse_spelling` hits. Pins: existing
+`walk_live_top_level_skips_nested_and_dead_steps` covers the
+delegated path (nested bodies plus dead guards skipped, live
+top-level in order), plus new direct boundary pin
+`flat_top_level_steps_skips_single_and_unclosed_blocks`
+(single-step `enter:1/exit:1` nested with sibling restored,
+multi-step open-through-close skipped, unclosed opener tail kept
+non-top-level); neuter nulling the enter-add fails both pins,
+restoring passes. Doc states the true invariant: single-step
+blocks classify nested while restoring zero for the sibling,
+unclosed `scope_enter` tails stay non-top-level; excess
+`scope_exit` clamps at zero and reads top-level, so callers feed
+only balanced parser output. Full confinement remains
+outstanding by design: reads still live in `closure.rs` (folding
+plus pre-pass owner plus zeroing/test asserts), `static_check.rs`
+(checker push/pop), `steps.rs` (bound driver `BoundStep` header
+plus `drive_step`), `type_binder.rs` (`lower_bound_steps` header
+copy), and `tests.rs` (Step constructions plus closure zeroing
+asserts). Closing sequence: R5-c deletes the `BoundStep`
+flat header for a `Block` variant and walks `LoweredStep` in the
+bound driver; R5-d walks `LoweredStep` in the static checker;
+R5-e retires the remaining raw pre-pass scans. Only then do both
+Section 7 grep bullets flip to SATISFIED.
+Grep `scope_enter|scope_exit` over `exec/`: 293 total hits in 6
+files (`closure.rs` 21, `state.rs` 1 comment, `static_check.rs`
+30, `steps.rs` 13, `tests.rs` 180 constructions, `type_binder.rs`
+48); reads (`\.scope_enter|\.scope_exit`) in 5 files
+(`closure.rs` 8, `static_check.rs` 2, `steps.rs` 3,
+`type_binder.rs` 2, `tests.rs` 10) with `import.rs` at zero.
+Grep `resolve_tag|parse_spelling` over `exec/`: 112 total hits
+in 5 files (`native.rs` 8, `static_check.rs` 9, `tests.rs` 71,
+`type_binder.rs` 5, `typing.rs` 19); zero hits in
+`handlers.rs`, `steps.rs`, `import.rs`, `args.rs`. Remaining
+hits are owner or deliberate per R5-a (live `for_unit`
+delegations plus one visibility-gate `parse_spelling`,
+`Checker::resolve_tag` static owner plus callers,
+core owners, test pins plus history notes). Section 7 bullets
+for both greps stay UNSATISFIED with this itemized outstanding
+list and the R5-c/d/e closing sequence above.
+Gates: `cargo test --workspace --tests --no-fail-fast` 3111/0
+across 69 suites (lib 816/0, +1 boundary pin over the mask
+slice), `cargo clippy --workspace --all-targets
+--all-features -- -D warnings` clean, `cargo fmt --check` clean,
+`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+--document-private-items` clean, `cargo deny check` green.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is
