@@ -4141,9 +4141,10 @@ helpers in `native.rs`). Gates: `cargo test --workspace --tests
 -D warnings` clean, `cargo fmt --check` clean,
 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 --document-private-items` clean, `cargo deny check` green.
-Next: commit N1+N2 only on explicit user request; leftover
-toward BoundProgram closeout is the stale `FUNCS()` spelling in
-the ExecState bullet and any follow-up slices the user orders.
+Next: N1+N2 committed as `4d73b2ec`, the two PASS doc nits
+as `59a06e91`, and this ExecState-bullet closeout in the working
+tree; commit the remainder only on explicit user request. Any
+further slices wait on user orders.
 
 ## 7. Acceptance
 
@@ -4192,34 +4193,35 @@ the ExecState bullet and any follow-up slices the user orders.
 - `ExecState` carries no `AliasTargets`-, `HarvestEntry`-,
   alias/harvest-frame, or `validated_modules` fields; dynamic
   `[env:...]` tracking rides `BitSet<ImportSiteId>` over the
-  `ScopeGraph` for types, with function listing outstanding-blocked.
-  [PARTIALLY SATISFIED (tree `79d178d0`, docs-only verification):
-  field audit over the `ExecState` definition (`state.rs` 71-292)
-  shows none of the four: the remaining `HarvestEntry` /
-  `HarvestBindings` names in `state.rs` are projection return and
-  local types, `AliasTargets` a doc mention, and the surviving
-  `harvest_frames` live on the checker's compile-time `Env` (the
-  static side of the seam table), never on `ExecState`;
-  `validated_modules`, `executed_alias_targets`, and every
-  alias-frame name are zero hits repo-wide in `exec`. `TYPES()`
-  filters retained `SitedDirective`s through the merged executed
-  `ImportSiteSet` (`visible_host_types_through_sites`), unit-local
-  aliases through the execution `ScopeSet`
-  (`live_type_alias_names`), and harvests through the executed-site
-  projection (`harvest_visible_for_unit`); `TYPE_DESCRIBE` resolves
-  through the same owners. `FUNCTIONS()` (the bullet's `FUNCS()`
-  spelling is stale; the builtin is `FUNCTIONS()`) and `DESCRIBE()`
-  source script metadata from the bound retention table through the
-  registry executed set (N2, uncommitted working tree):
-  `retention_script_sig` joins registry presence (only
-  defined-and-live entries list: never not-yet-defined, never
-  scope-exited) with `verified_any_func_sig` (executed imports plus
-  return proof, any level) and returns only the override payload,
-  rebuilt through the single `script_func_params` owner; misses keep
-  the registry meta byte-identical. Func visibility follows registration order by
+  `ScopeGraph` for types, and script-function listing/describing
+  reads the bound retention table through the registry executed
+  set.
+  [SATISFIED (field audit tree `79d178d0`, sourcing N2 tree
+  `4d73b2ec` plus doc-nit working tree): field audit over the
+  `ExecState` definition (`state.rs` 71-292) shows none of the four:
+  the remaining `HarvestEntry` / `HarvestBindings` names in
+  `state.rs` are projection return and local types, `AliasTargets`
+  a doc mention, and the surviving `harvest_frames` live on the
+  checker's compile-time `Env` (the static side of the seam table),
+  never on `ExecState`; `validated_modules`,
+  `executed_alias_targets`, and every alias-frame name are zero
+  hits repo-wide in `exec`. `TYPES()` filters retained
+  `SitedDirective`s through the merged executed `ImportSiteSet`
+  (`visible_host_types_through_sites`), unit-local aliases through
+  the execution `ScopeSet` (`live_type_alias_names`), and harvests
+  through the executed-site projection
+  (`harvest_visible_for_unit`); `TYPE_DESCRIBE` resolves through
+  the same owners. `FUNCTIONS()` and `DESCRIBE()` source script
+  metadata from the bound retention table through the registry
+  executed set (N2): `retention_script_sig` joins registry presence
+  (only defined-and-live entries list: never not-yet-defined,
+  never scope-exited) with `verified_any_func_sig` (executed
+  imports plus return proof, any level) and returns only the
+  override payload, rebuilt through the single
+  `script_func_params` owner; misses keep the registry meta
+  byte-identical. Func visibility follows registration order by
   recorded decision (defining-scope gating stays abandoned per the
-  BitSet-3a parity-e2e proof); the sourcing half is satisfied,
-  with the stale `FUNCS()` spelling above left verbatim.]
+  BitSet-3a parity-e2e proof).]
 - `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo fmt --check`, `cargo test --workspace --tests` green.
 
