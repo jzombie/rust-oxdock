@@ -767,57 +767,39 @@ pub(crate) fn lower_bound_assert_target(target: &oxdock_parser::AssertTarget) ->
     }
 }
 
-/// Single lowering owner for flat steps: every kind pre-lowers
-/// through the kind owner below (exhaustive, no wildcard), folding
-/// `scope_enter` / `scope_exit` markers through one stack so the
-/// bound tree nests `Block` frames. Depth-first leaf order matches
-/// raw order by construction, so the driver maps keeper, needles,
-/// and error spans by raw cursor with no stored index.
+/// Single lowering owner for flat steps: fold once through
+/// `closure::lower_blocks` (the single `scope_enter` / `scope_exit`
+/// reader), then map the folded tree below. Depth-first leaf order
+/// matches raw order by construction, so the driver maps keeper,
+/// needles, and error spans by raw cursor with no stored index.
 pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep> {
-    let mut stack: Vec<Vec<BoundStep>> = vec![Vec::new()];
-    let mut meta: Vec<DefSite> = Vec::new();
-    for step in steps {
-        for _ in 0..step.scope_enter {
-            stack.push(Vec::new());
-            meta.push(DefSite::from_step(step));
-        }
-        let leaf = BoundStep {
-            site: DefSite::from_step(step),
-            guard: step.guard.clone(),
-            kind: lower_bound_kind(&step.kind),
-        };
-        if let Some(top) = stack.last_mut() {
-            top.push(leaf);
-        }
-        for _ in 0..step.scope_exit {
-            if stack.len() <= 1 {
-                break;
-            }
-            let body = stack.pop().unwrap_or_default();
-            let site = meta.pop().unwrap_or(DefSite::unknown());
-            let block = BoundStep {
-                site,
-                guard: None,
-                kind: BoundStepKind::Block { body },
-            };
-            if let Some(top) = stack.last_mut() {
-                top.push(block);
-            }
-        }
-    }
-    while stack.len() > 1 {
-        let body = stack.pop().unwrap_or_default();
-        let site = meta.pop().unwrap_or(DefSite::unknown());
-        let block = BoundStep {
-            site,
-            guard: None,
-            kind: BoundStepKind::Block { body },
-        };
-        if let Some(top) = stack.last_mut() {
-            top.push(block);
-        }
-    }
-    stack.pop().unwrap_or_default()
+    lower_bound_from_lowered(&super::closure::lower_blocks(steps))
+}
+
+/// Folded-tree map behind `lower_bound_steps`: one leaf per
+/// `LoweredStep::Leaf` (site plus guard plus kind), one `Block`
+/// frame per `LoweredStep::Block` (folded site plus folded guard,
+/// body recursed). Carries the folded guard verbatim
+/// (`lower_blocks` never emits guarded blocks today; synthetic
+/// trees may).
+fn lower_bound_from_lowered(lowered: &[LoweredStep]) -> Vec<BoundStep> {
+    lowered
+        .iter()
+        .map(|node| match node {
+            LoweredStep::Leaf(step) => BoundStep {
+                site: DefSite::from_step(step),
+                guard: step.guard.clone(),
+                kind: lower_bound_kind(&step.kind),
+            },
+            LoweredStep::Block { guard, body, site } => BoundStep {
+                site: *site,
+                guard: guard.clone(),
+                kind: BoundStepKind::Block {
+                    body: lower_bound_from_lowered(body),
+                },
+            },
+        })
+        .collect()
 }
 
 /// Leaf count for the bound tree: single owner for the
@@ -4027,6 +4009,38 @@ mod tests {
         assert_eq!(outer_body[0].site, DefSite::new(1, 1));
         assert_eq!(outer_body[2].site, DefSite::new(4, 1));
         assert_eq!(bound_leaf_count(&nested), 4);
+    }
+
+    #[test]
+    fn bound_lowering_rides_closure_fold() {
+        // R5-e pin: `lower_bound_steps` folds through the single
+        // `closure::lower_blocks` owner, so a double opener on one
+        // step nests two `Block` frames carrying the opener site. A
+        // flat map ignoring markers would emit bare leaves and fail
+        // the `Block` asserts.
+        let step = |enter: usize, exit: usize| oxdock_parser::Step {
+            guard: None,
+            kind: StepKind::Break,
+            scope_enter: enter,
+            scope_exit: exit,
+            line: 1,
+            col: 1,
+        };
+        let bound = lower_bound_steps(&[step(2, 0), step(0, 2)]);
+        assert_eq!(bound.len(), 1, "double opener folds to one outer Block");
+        assert_eq!(bound[0].site, DefSite::new(1, 1));
+        let outer_body = match &bound[0].kind {
+            BoundStepKind::Block { body } => body,
+            other => panic!("double opener must fold to Block, got {other:?}"),
+        };
+        assert_eq!(outer_body.len(), 1);
+        assert_eq!(outer_body[0].site, DefSite::new(1, 1));
+        let inner_body = match &outer_body[0].kind {
+            BoundStepKind::Block { body } => body,
+            other => panic!("second level must fold to Block, got {other:?}"),
+        };
+        assert_eq!(inner_body.len(), 2);
+        assert_eq!(bound_leaf_count(&bound), 2);
     }
 
     fn guarded_leaf(kind: StepKind, guard: GuardExpr) -> LoweredStep {

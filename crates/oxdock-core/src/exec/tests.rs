@@ -29336,15 +29336,26 @@ fn scope_set(scopes: &[super::type_binder::ScopeId]) -> super::type_binder::Scop
     set
 }
 
-/// First scope-enter opener in source order: bare blocks open at
-/// their first step, so scanning for `scope_enter > 0` in execution
-/// order yields openers outer-before-inner.
+/// Block openers in source order: bare blocks open at their first
+/// step, so a pre-order walk of the folded tree yields openers
+/// outer-before-inner with no marker reads (single folding owner
+/// lives in `closure::lower_blocks`).
 fn block_openers(steps: &[Step]) -> Vec<super::type_binder::DefSite> {
-    steps
-        .iter()
-        .filter(|step| step.scope_enter > 0)
-        .map(super::type_binder::DefSite::from_step)
-        .collect()
+    fn collect(
+        lowered: &[super::closure::LoweredStep],
+        out: &mut Vec<super::type_binder::DefSite>,
+    ) {
+        for node in lowered {
+            if let super::closure::LoweredStep::Block { body, site, .. } = node {
+                out.push(*site);
+                collect(body, out);
+            }
+        }
+    }
+    let lowered = super::closure::lower_blocks(steps);
+    let mut out = Vec::new();
+    collect(&lowered, &mut out);
+    out
 }
 
 #[test]
@@ -29886,15 +29897,16 @@ fn active_scopes_track_cross_unit_markers() {
     // Init marker opens at the lib top-level opener step (same rule
     // as entry top level); the init frame parks the importer cursor,
     // so the marker resolves under the module root.
-    let init_opener = state
-        .modules
-        .get(&lib_key)
-        .map(|record| record.steps.clone())
-        .expect("lib steps loaded")
-        .iter()
-        .find(|step| step.scope_enter > 0)
-        .map(super::type_binder::DefSite::from_step)
-        .expect("init bare opener");
+    let init_opener = block_openers(
+        &state
+            .modules
+            .get(&lib_key)
+            .map(|record| record.steps.clone())
+            .expect("lib steps loaded"),
+    )
+    .into_iter()
+    .next()
+    .expect("init bare opener");
     let init_scope = lib_graph
         .find_child_scope(lib_root, init_opener)
         .expect("init marker bound");

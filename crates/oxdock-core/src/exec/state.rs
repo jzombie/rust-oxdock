@@ -2203,7 +2203,7 @@ impl<P: ProcessManager> ExecState<P> {
     /// block runs); a guard-failed block pushes bare so skipped
     /// blocks never mark. Unresolvable sites push bare, exactly
     /// like `push_scope`. Single owner for the marker resolve-guard
-    /// rule; the step loop routes every `scope_enter` here.
+    /// rule; the bound walker routes every `Block` frame here.
     pub(super) fn enter_block_scope(&mut self, unit: &str, site: super::type_binder::DefSite) {
         let resolved = self.resolve_child_scope(unit, site);
         match resolved {

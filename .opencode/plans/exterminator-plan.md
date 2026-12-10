@@ -3909,6 +3909,41 @@ across 69 suites (lib 818/0), `cargo clippy --workspace
 fmt --check` clean, `RUSTDOCFLAGS="-D warnings" cargo doc
 --workspace --no-deps --document-private-items` clean, `cargo deny
 check` green.
+R5-d checker walks `LoweredStep` (uncommitted): the raw
+`walk_body` (flat slice plus `scope_enter` / `scope_exit`
+push/pop) is deleted; all 14 nested-body call sites (`FUNC`
+bodies, `ASYNC` / `TIMEOUT` / `FAIL` / `ISOLATED` / `REMOTE`
+bodies, `IF` / `SWITCH` arms, `FOR` / `WHILE` bodies, `Expr::Block`)
+route through the new `walk_body_steps` owner (fold once via
+`lower_blocks`, then `walk_body_lowered` with a fresh visible
+counter, so per-body step numbering restarts exactly like the
+flat walk). `walk_checked_leaf` is the untouched shared leaf
+owner, so dead-guard and terminal semantics agree by
+construction. Stale flat-walk prose reworded (`Env` frames,
+import visibility, collection, leaf and block-walk docs). Pin:
+`nested_block_walk_isolates_let_bindings` (braced-block `LET`
+leaks fail closed as `KEY_DSL_CHECK_UNDEFINED_VAR` past the
+block, in-block reads resolve); neuter dropping the `Block`
+`push_frame` fails the pin, restoring passes.
+R5-e single folding owner (uncommitted):
+`lower_bound_steps` delegates to `closure::lower_blocks` plus
+the new `lower_bound_from_lowered` map (one leaf per `Leaf`,
+one `Block` frame per `Block` carrying the folded site plus
+guard verbatim), deleting the `type_binder.rs` marker stack;
+test helpers `block_openers` / lib init-opener walk the folded
+tree (pre-order `Block` sites) instead of scanning markers;
+`state.rs` scope-entry comment reworded to the bound walker.
+Marker-dot reads now live only in `closure.rs`
+(`flat_top_level_steps`, `lower_blocks` folding plus zeroing,
+zeroing asserts). Pin: `bound_lowering_rides_closure_fold`
+(double opener on one step nests two `Block`s with the opener
+site, leaf count 2); neuter emptying the fold input fails the
+pin, restoring passes. Gates: `cargo test --workspace --tests
+--no-fail-fast` 3115/0 across 69 suites (lib 820/0, +1 R5-d pin
+and +1 R5-e pin), `cargo clippy --workspace --all-targets
+--all-features -- -D warnings` clean, `cargo fmt --check` clean,
+`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+--document-private-items` clean, `cargo deny check` green.
 
 ## 7. Acceptance
 
