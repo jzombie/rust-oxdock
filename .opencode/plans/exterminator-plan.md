@@ -3676,7 +3676,7 @@ registered script entries never serve the registry path, so every
 nested call frame-walks with the qualified spelling while
 retention keys the bare name; pins run the engine path
 (`validate_closure_for_run`, which indexes the entry `top_funcs`
-frame — direct `compile_closure` leaves it empty). Harvest path
+frame; direct `compile_closure` leaves it empty). Harvest path
 pinned the same way (`import_funcs_harvest_serves_retained_bound_body`
 plus `import_funcs_missing_retained_body_fails_closed`, whose
 `step 1` context proves the registration gate fires at the
