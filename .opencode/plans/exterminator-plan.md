@@ -4072,6 +4072,78 @@ zero failure lines. Next: N2 wires the nested consumer gate
 (proofs plus `verified`-style executed-set gating) and the
 `FUNCTIONS()` / `DESCRIBE()` sourcing migration onto the bound
 retention table.
+N2 nested consumer gate plus retention-sourced introspection
+(uncommitted): every bound row proves (binder unit test
+`nested_func_sig_unresolvable_at_unit_top_skips` and friends
+unchanged; `nested_func_sigs_bind_with_scope_identity` fixtures
+now carry `RETURN` bodies and assert 4 proofs, one per sig, with
+no unit-top-only filter). `prove_unit_func_returns` collects
+bodies through new `collect_proof_bodies_lowered` /
+`collect_proof_bodies_raw` owners (folded `Block` frames skipping
+unsatisfiable guards, `FUNC` bodies, every structured kind and
+value-block interior via the single `child_bodies` owner: the
+same definition set `collect_sigs` binds; raw slices borrow from
+the walked inputs, never lowered temporaries, so no allocation
+and no dangling borrows). The N1 shadow-set hygiene lands too:
+`non_unit_top_names` borrows (`Option<&str>`, `Vec<&str>`),
+`provided_names` builds the `HashSet<&str>` once in
+`bind_unit_func_sigs`, and `collect_sigs` threads the reference
+instead of rebuilding per nested `FuncDef`. `state.rs` gains
+`func_sig_any` (pure identity read, no `is_unit_top` filter) and
+`verified_any_func_sig` (same executed-set gate
+`unit_top_cache_ready` plus proof check as `verified_func_sig`,
+any level); `bound_func_sig_or_resolve_for_unit` calls only
+`verified_any_func_sig` (strict superset of the unit-top gate:
+same `(unit, name, site)` identity, so one cache-gate plus linear
+scan serves both; `verified_func_sig` deleted as dead),
+then spelling fallback (skipped rows still miss the gate and
+fall back exactly like before N1). `native.rs` gains single-owner
+`script_func_params` (replaces both `define_script` /
+`define_file_func` inline projections), `script_def_info`
+(registry executed-set identity: bare base, owning module,
+definition site), and `retention_script_sig` (registry presence
+plus `verified_any_func_sig` join; returns only the
+`(params, returns)` payload, never a `FuncMeta`, so
+`list_functions` mutates each entry in place with zero extra
+clones and `describe_function` clones at most once; misses keep
+the registry meta byte-identical).
+`list_functions` / `describe_function` project retention through
+that payload, so the two surfaces cannot disagree and
+registration-order visibility is unchanged (registry stays the
+executed set: never not-yet-defined, never scope-exited).
+Proof-body traversal deduplicated: `collect_proof_bodies_step`
+owns the single leaf body (`FUNC` record plus recurse, else
+`child_bodies` loop); the lowered and raw walkers delegate to it.
+Pins: `define_nested_func_serves_bound_sig_without_spelling`
+(bound-only nested define plus listing/describe parity),
+`retention_sources_script_describe_over_registry`
+(sourcing-direction: divergent retention tags win over the
+registry copy in both `list_functions` and `describe_function`;
+describe-only neuter fails it), `nested_return_proofs_cover_two_levels_and_reject_fallthrough`
+(binder unit pin: `FUNC`-in-`FUNC`-in-`FUNC` proves 3/3, nested
+non-`VOID` fallthrough without `RETURN` fails closed),
+`retained_nested_func_introspection_lists_live_and_describes_bound`
+(e2e: nested `FUNCTIONS()` membership plus `DESCRIBE()` shapes
+while live, absence after block exit). N1 pins updated for N2
+proofs (`nested_func_sigs_bind_with_scope_identity` asserts 4/4
+proofs; block/arm, shadow, and value-block pins assert
+`has_return_proof`).
+Neuters: shared-step `FUNC`-body descent removed fails the
+two-level pin, the scope-identity pin, and the nested shadow pin
+(retention e2e unaffected: it exercises live execution, not
+binder discovery); describe-only swap neuter fails only the
+direction pin (listing parity byte-identical by design);
+byte-clean restores. `func_sig` is now `#[cfg(test)]` (its only
+readers are the gate-contract pins; precedent: existing test
+helpers in `native.rs`). Gates: `cargo test --workspace --tests
+--no-fail-fast` 3126/0 across 69 suites (lib 831/0, +4 pins),
+`cargo clippy --workspace --all-targets --all-features --
+-D warnings` clean, `cargo fmt --check` clean,
+`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+--document-private-items` clean, `cargo deny check` green.
+Next: commit N1+N2 only on explicit user request; leftover
+toward BoundProgram closeout is the stale `FUNCS()` spelling in
+the ExecState bullet and any follow-up slices the user orders.
 
 ## 7. Acceptance
 
@@ -4137,14 +4209,17 @@ retention table.
   projection (`harvest_visible_for_unit`); `TYPE_DESCRIBE` resolves
   through the same owners. `FUNCTIONS()` (the bullet's `FUNCS()`
   spelling is stale; the builtin is `FUNCTIONS()`) and `DESCRIBE()`
-  still project the `FunctionRegistry` views (`entries_metas` clone
-  in `list_functions`, `meta(name)` lookup in `describe_function`)
-  with no `ScopeGraph` / `BitSet` filtering: retention-sourcing the
-  listing would newly list not-yet-defined funcs, and
-  defining-scope gating wrongly suppresses callees after return
-  (BitSet-3a attempt, abandoned with parity-e2e proof). Func
-  visibility follows registration order by recorded decision; the
-  migration waits on nested-func binding, not on gating.]
+  source script metadata from the bound retention table through the
+  registry executed set (N2, uncommitted working tree):
+  `retention_script_sig` joins registry presence (only
+  defined-and-live entries list: never not-yet-defined, never
+  scope-exited) with `verified_any_func_sig` (executed imports plus
+  return proof, any level) and returns only the override payload,
+  rebuilt through the single `script_func_params` owner; misses keep
+  the registry meta byte-identical. Func visibility follows registration order by
+  recorded decision (defining-scope gating stays abandoned per the
+  BitSet-3a parity-e2e proof); the sourcing half is satisfied,
+  with the stale `FUNCS()` spelling above left verbatim.]
 - `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo fmt --check`, `cargo test --workspace --tests` green.
 

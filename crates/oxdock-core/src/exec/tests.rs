@@ -19977,8 +19977,8 @@ fn retained_closure_nested_func_shadow_falls_back() {
         "nested sig misses the unit-top gate"
     );
     assert!(
-        !state.closure.has_return_proof(unit, inner.sym),
-        "nested sigs carry no proof rows until the N2 consumer gate"
+        state.closure.has_return_proof(unit, inner.sym),
+        "N2 proves every bound row, nested included"
     );
     let body = state
         .closure
@@ -19996,11 +19996,11 @@ fn retained_closure_nested_func_shadow_falls_back() {
 
 #[test]
 fn retained_closure_nested_block_and_arm_sigs_match_bodies() {
-    // N1 parity pin: binder emission and retention lookup share one
+    // N1 parity pin plus N2 proofs: binder emission and retention lookup share one
     // traversal (unit-top leaves, `Block` interiors, structured kind
     // interiors). Every live nested `FUNC` binds a sig with its
-    // enclosing scope identity, misses the unit-top gate, and has
-    // its body found at the same `(name, site)`.
+    // enclosing scope identity, misses the unit-top gate, proves its
+    // return, and has its body found at the same `(name, site)`.
     let fs = MockFs::new();
     let steps = parse_entry(indoc! {r#"
         IMPORT [STD]
@@ -20044,8 +20044,8 @@ fn retained_closure_nested_block_and_arm_sigs_match_bodies() {
             "nested sig misses the unit-top gate at exact coordinates"
         );
         assert!(
-            !state.closure.has_return_proof(unit, sig.sym),
-            "nested sigs carry no proof rows until the N2 consumer gate"
+            state.closure.has_return_proof(unit, sig.sym),
+            "N2 proves every bound row, nested included"
         );
         let body = state
             .closure
@@ -20212,6 +20212,10 @@ fn retained_closure_nested_value_block_sig_matches_body() {
         .bound_func_body(unit, "INLINE", sig.site)
         .expect("value-block body found through the bound_blocks loop");
     assert_eq!(body.len(), 1);
+    assert!(
+        probed.closure.has_return_proof(unit, sig.sym),
+        "N2 proves every bound row, nested value-block rows included"
+    );
     let (_, _, bindings) = run_steps_with_manager(
         Box::new(fs),
         &steps,
@@ -20220,6 +20224,42 @@ fn retained_closure_nested_value_block_sig_matches_body() {
     )
     .expect("value-block func runs");
     assert_eq!(bindings.get("v").and_then(|v| v.as_str()), Some("v"));
+}
+
+#[test]
+fn retained_nested_func_introspection_lists_live_and_describes_bound() {
+    // N2 listing parity e2e: a nested `FUNC` lists in `FUNCTIONS()`
+    // and describes from its bound row while its block is live
+    // (registration order: defined-and-live entries list), and
+    // leaves the listing when the block scope exits. `DESCRIBE()`
+    // reports the bound param/return shapes.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        LET $cond: BOOL = true
+        IF $cond {
+            FUNC INNER($x: INT): STRING {
+                RETURN "in"
+            }
+            LET $names: LIST<STRING> = FUNCTIONS()
+            ASSERT_CONTAINS $names "SCRIPT::INNER"
+            LET $info: MAP<ANY> = DESCRIBE("SCRIPT::INNER")
+            ASSERT_EQ $info.name "SCRIPT::INNER"
+            ASSERT_CONTAINS $info.returns "STRING"
+            LET $v: STRING = INNER(41)
+        }
+        LET $after: LIST<STRING> = FUNCTIONS()
+        LET $gone: BOOL = CONTAINS($after, "SCRIPT::INNER")
+        ASSERT_EQ $gone false
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("nested introspection run ok");
+    assert_eq!(bindings.get("cond").and_then(|v| v.as_bool()), Some(true));
 }
 
 #[test]
@@ -28575,6 +28615,289 @@ fn define_func_serves_bound_sig_without_spelling() {
                 .is_some_and(|tag| super::typing::tags_equal(tag, &oxdock_parser::TypeTag::Int))
             && !p.optional),
         "bound param tag is INT {param:?}"
+    );
+}
+
+#[test]
+fn define_nested_func_serves_bound_sig_without_spelling() {
+    // N2 consumer-gate pin: `define_func` serves a proven nested row
+    // through `verified_any_func_sig` when the spellings cannot
+    // resolve, exactly like the unit-top gate. Pre-gate this falls
+    // back to spelling and fails closed on the unknown alias; the
+    // nested gate keeps it bound-only with no new failure modes.
+    use super::import::ENTRY_UNIT;
+    use super::state::RetainedClosure;
+    use super::type_binder::{BoundFuncSig, FuncReturnProof, FuncSymId};
+    const LINE: usize = 41;
+    const COL: usize = 7;
+    const MISSING: &str = "BOUND_ONLY_MISSING_ALIAS";
+    let mut retained = RetainedClosure::default();
+    retained
+        .directives
+        .insert(ENTRY_UNIT.to_string(), Vec::new());
+    retained.func_sigs.insert(
+        ENTRY_UNIT.to_string(),
+        vec![BoundFuncSig {
+            sym: FuncSymId(0),
+            name: "f".to_string(),
+            params: vec![("x".to_string(), oxdock_parser::TypeTag::Int, false)],
+            return_tag: oxdock_parser::TypeTag::String,
+            scope: super::type_binder::ScopeId(0),
+            is_unit_top: false,
+            is_async: false,
+            site: super::type_binder::DefSite::new(LINE, COL),
+        }],
+    );
+    retained.return_proofs.insert(
+        ENTRY_UNIT.to_string(),
+        vec![FuncReturnProof {
+            sym: FuncSymId(0),
+            effective_return: oxdock_parser::TypeTag::String,
+            has_return: true,
+            falls_through: false,
+        }],
+    );
+    let mut state = create_exec_state(MockFs::new());
+    state.closure = std::sync::Arc::new(retained);
+    let kind = StepKind::FuncDef {
+        name: "f".to_string(),
+        params: vec![oxdock_parser::SpelledParam {
+            name: "$x".to_string(),
+            type_spelling: MISSING.to_string(),
+            optional: false,
+        }],
+        return_type: MISSING.to_string(),
+        is_async: false,
+        body: Vec::new(),
+        docs: None,
+    };
+    // Mismatched coordinates miss the nested row too and fall back
+    // to the spellings, which fail closed on the unknown name.
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::dispatch_bound_kind(
+        super::steps::StepCtx {
+            state: &mut state,
+            process: &mut proc,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
+        },
+        super::steps::BoundDispatch {
+            kind: &super::type_binder::lower_bound_kind(&kind),
+            raw: &kind,
+            idx: 0,
+            generation: 0,
+        },
+    )
+    .expect_err("mismatched coordinates must fall back to spelling");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_FUNC_PARAM_TYPE);
+    // Exact coordinates serve the retained `INT` param and `STRING`
+    // return with no spelling resolution, defining `f`.
+    let mut proc = MockProcessManager::default();
+    let flow = super::steps::dispatch_bound_kind(
+        super::steps::StepCtx {
+            state: &mut state,
+            process: &mut proc,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            site: super::type_binder::DefSite::new(LINE, COL),
+        },
+        super::steps::BoundDispatch {
+            kind: &super::type_binder::lower_bound_kind(&kind),
+            raw: &kind,
+            idx: 1,
+            generation: 0,
+        },
+    )
+    .expect("bound nested signature serves the definition without spelling");
+    assert!(matches!(flow, super::steps::Flow::Done));
+    let entry = state
+        .functions
+        .get(&oxdock_parser::qualify(
+            oxdock_parser::SCRIPT_MODULE_NAME,
+            "f",
+        ))
+        .expect("define binds f");
+    let param = entry.meta.params.as_ref().and_then(|ps| ps.first());
+    assert!(
+        param.is_some_and(|p| p.name == "x"
+            && p.param_type
+                .as_ref()
+                .is_some_and(|tag| super::typing::tags_equal(tag, &oxdock_parser::TypeTag::Int))
+            && !p.optional),
+        "nested bound param tag is INT {param:?}"
+    );
+    // N2 listing parity: the registry slot introspects from the
+    // same bound row, so `FUNCTIONS()` metadata and `DESCRIBE()`
+    // agree with the definition path by construction.
+    let listed = state
+        .list_functions()
+        .into_iter()
+        .find(|meta| meta.name == "SCRIPT::f")
+        .expect("defined nested func lists");
+    assert!(
+        listed
+            .params
+            .as_ref()
+            .and_then(|ps| ps.first())
+            .and_then(|p| p.param_type.as_ref())
+            .is_some_and(|tag| super::typing::tags_equal(tag, &oxdock_parser::TypeTag::Int)),
+        "listed params project the bound row"
+    );
+    let described = state
+        .describe_function("SCRIPT::f")
+        .expect("defined nested func describes");
+    let described = described.as_map().expect("DESCRIBE returns a MAP");
+    assert_eq!(
+        described.get("name").and_then(|v| v.as_str()),
+        Some("SCRIPT::f"),
+        "describe names the qualified entry"
+    );
+}
+
+#[test]
+fn retention_sources_script_describe_over_registry() {
+    // Sourcing-direction pin: script introspection projects the
+    // bound retention table, not the registry copy. Define through
+    // spelling (registry holds `STRING`), then publish a verified
+    // retention row with different tags (`INT`): `DESCRIBE()` and
+    // `FUNCTIONS()` metadata report the retention tags. Removing the
+    // swap returns the registry copy and fails this pin.
+    use super::import::ENTRY_UNIT;
+    use super::state::RetainedClosure;
+    use super::type_binder::{BoundFuncSig, FuncReturnProof, FuncSymId};
+    const LINE: usize = 9;
+    const COL: usize = 3;
+    let mut state = create_exec_state(MockFs::new());
+    state.closure = std::sync::Arc::new(RetainedClosure::default());
+    let kind = StepKind::FuncDef {
+        name: "f".to_string(),
+        params: vec![oxdock_parser::SpelledParam {
+            name: "$x".to_string(),
+            type_spelling: "STRING".to_string(),
+            optional: false,
+        }],
+        return_type: "STRING".to_string(),
+        is_async: false,
+        body: vec![],
+        docs: None,
+    };
+    let mut proc = MockProcessManager::default();
+    super::steps::dispatch_bound_kind(
+        super::steps::StepCtx {
+            state: &mut state,
+            process: &mut proc,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            site: super::type_binder::DefSite::new(LINE, COL),
+        },
+        super::steps::BoundDispatch {
+            kind: &super::type_binder::lower_bound_kind(&kind),
+            raw: &kind,
+            idx: 0,
+            generation: 0,
+        },
+    )
+    .expect("spelling define binds f");
+    // Registry holds the spelling tags before retention publishes.
+    let described_before = state
+        .describe_function("SCRIPT::f")
+        .expect("f describes before retention");
+    let before = described_before.as_map().expect("DESCRIBE returns a MAP");
+    assert_eq!(
+        before.get("name").and_then(|v| v.as_str()),
+        Some("SCRIPT::f"),
+        "registry copy names the entry"
+    );
+    // Publish a verified retention row with divergent tags.
+    let mut retained = RetainedClosure::default();
+    retained
+        .directives
+        .insert(ENTRY_UNIT.to_string(), Vec::new());
+    retained.func_sigs.insert(
+        ENTRY_UNIT.to_string(),
+        vec![BoundFuncSig {
+            sym: FuncSymId(0),
+            name: "f".to_string(),
+            params: vec![("x".to_string(), oxdock_parser::TypeTag::Int, false)],
+            return_tag: oxdock_parser::TypeTag::Int,
+            scope: super::type_binder::ScopeId(0),
+            is_unit_top: true,
+            is_async: false,
+            site: super::type_binder::DefSite::new(LINE, COL),
+        }],
+    );
+    retained.return_proofs.insert(
+        ENTRY_UNIT.to_string(),
+        vec![FuncReturnProof {
+            sym: FuncSymId(0),
+            effective_return: oxdock_parser::TypeTag::Int,
+            has_return: true,
+            falls_through: false,
+        }],
+    );
+    state.closure = std::sync::Arc::new(retained);
+    let listed = state
+        .list_functions()
+        .into_iter()
+        .find(|meta| meta.name == "SCRIPT::f")
+        .expect("f still lists after retention publishes");
+    assert!(
+        listed
+            .params
+            .as_ref()
+            .and_then(|ps| ps.first())
+            .and_then(|p| p.param_type.as_ref())
+            .is_some_and(|tag| super::typing::tags_equal(tag, &oxdock_parser::TypeTag::Int)),
+        "listing projects retention, not the registry copy"
+    );
+    assert!(
+        listed
+            .returns
+            .as_ref()
+            .is_some_and(|tag| super::typing::tags_equal(tag, &oxdock_parser::TypeTag::Int)),
+        "listing return projects retention"
+    );
+    // Same divergent row through `DESCRIBE()`: the describe surface
+    // reads the same retention payload, so removing either swap
+    // fails this pin.
+    let described = state
+        .describe_function("SCRIPT::f")
+        .expect("f describes after retention publishes");
+    let after = described.as_map().expect("DESCRIBE returns a MAP");
+    assert_eq!(
+        after.get("returns").and_then(|v| v.as_str()),
+        Some("INT"),
+        "describe return projects retention, not the registry copy"
+    );
+    let params = after
+        .get("params")
+        .and_then(|v| v.as_list())
+        .expect("DESCRIBE params is a LIST");
+    assert_eq!(params.len(), 1, "describe keeps the single param");
+    let first = params
+        .first()
+        .and_then(|v| v.as_map())
+        .expect("param is a MAP");
+    assert_eq!(
+        first.get("param_type").and_then(|v| v.as_str()),
+        Some("INT"),
+        "describe param projects retention, not the registry copy"
     );
 }
 

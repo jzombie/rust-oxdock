@@ -446,7 +446,11 @@ impl RetainedClosure {
     /// and nested-`FUNC` definitions (bound with the flag false
     /// since the collector descends) never hit the unit-top cache
     /// gate: their spellings can observe non-unit-top imports the
-    /// gate never checks.
+    /// gate never checks. Test-only oracle for the gate contract
+    /// (production reads through the verified gates below);
+    /// `#[cfg(test)]` instead of a lint override, matching the
+    /// existing test helpers in `native.rs`.
+    #[cfg(test)]
     pub(super) fn func_sig(
         &self,
         unit: &str,
@@ -457,6 +461,25 @@ impl RetainedClosure {
             .get(unit)?
             .iter()
             .find(|s| s.is_unit_top && s.name == name && s.site == site)
+    }
+
+    /// Any-level function signature by exact definition site: the
+    /// N2 consumer gate's lookup. Same `(name, site)` identity as
+    /// `func_sig` but without the `is_unit_top` filter, so proven
+    /// nested rows serve bound definitions; skipped rows (no bound
+    /// row) still miss and fall back to spelling resolution. Proof
+    /// and executed-import checks stay with the caller (`verified`
+    /// gates), so this stays a pure identity read.
+    pub(super) fn func_sig_any(
+        &self,
+        unit: &str,
+        name: &str,
+        site: super::type_binder::DefSite,
+    ) -> Option<&super::type_binder::BoundFuncSig> {
+        self.func_sigs
+            .get(unit)?
+            .iter()
+            .find(|s| s.name == name && s.site == site)
     }
 
     /// Presence of the return proof for a bound signature.
@@ -709,14 +732,22 @@ impl RetainedClosure {
         best.map(|edge| edge.defining.as_str())
     }
 
-    /// Verified unit-top function signature in one lookup: combines
-    /// the unit-top cache gate, the exact-coordinate `func_sig`
-    /// scan, and the return-proof check. Single owner for the
-    /// cache-hit rule shared by `define_func` and
-    /// `build_script_entry`, so the two can never disagree on what
-    /// counts as a hit. Returns `None` on any miss; callers fall
-    /// back to spelling resolve and fail closed there.
-    pub(super) fn verified_func_sig(
+    /// Verified function signature in one lookup: the N2 consumer
+    /// gate. Combines the executed-set gate
+    /// (`unit_top_cache_ready` over the caller's executed sites),
+    /// the exact-coordinate `func_sig_any` scan, and the
+    /// return-proof check. Single owner for the cache-hit rule
+    /// shared by `define_func` and `build_script_entry`, so the two
+    /// can never disagree on what counts as a hit. Proven nested
+    /// rows hit; skipped nested rows (no bound row: shadowed or
+    /// unit-top-unresolvable spellings) still miss and fall back to
+    /// spelling resolution exactly like before N1. Registry
+    /// presence stays with the caller (define-time definitions are
+    /// executing now; introspection iterates the registry, which is
+    /// the executed set), so this stays a pure retention read.
+    /// Returns `None` on any miss; callers fall back to spelling
+    /// resolve and fail closed there.
+    pub(super) fn verified_any_func_sig(
         &self,
         unit: &str,
         executed_sites: &HashMap<String, super::closure::ImportSiteSet>,
@@ -726,7 +757,7 @@ impl RetainedClosure {
         if !self.unit_top_cache_ready(unit, executed_sites) {
             return None;
         }
-        let sig = self.func_sig(unit, name, site)?;
+        let sig = self.func_sig_any(unit, name, site)?;
         if !self.has_return_proof(unit, sig.sym) {
             return None;
         }

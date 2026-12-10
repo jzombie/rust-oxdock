@@ -1267,10 +1267,12 @@ pub fn resolve_script_params_with_targets_visible<P: ProcessManager>(
     )
 }
 
-/// Bound unit-top `FUNC` signature or spelling fallback: exact
+/// Bound `FUNC` signature or spelling fallback: exact
 /// `(line, col)` coordinates select the bound signature through the
-/// unit-top cache gate (plus the return-proof check); misses fall
-/// back to the `for_unit` spelling triple and fail closed there.
+/// unit-top cache gate (plus the return-proof check), then the N2
+/// nested gate (same executed-set gate plus proof, any level);
+/// misses fall back to the `for_unit` spelling triple and fail
+/// closed there.
 /// Single owner for every defining-unit signature
 /// (`define_func`, func-harvest registration, file-full registration,
 /// frame-walk materialization) so the paths can never disagree.
@@ -1294,7 +1296,12 @@ pub fn bound_func_sig_or_resolve_for_unit<P: ProcessManager>(
     state: &ExecState<P>,
     input: &FuncSigResolve<'_>,
 ) -> DiagnosticResult<ResolvedFuncSig> {
-    if let Some(sig) = state.closure.verified_func_sig(
+    // Single gate: `verified_any_func_sig` is a strict superset of
+    // the unit-top gate (same executed-set gate plus proof, any
+    // level: `(unit, name, site)` is unique per declaration), so one
+    // call serves unit-top and proven nested rows. Skipped rows (no
+    // bound row) miss here and fall back to spelling below.
+    if let Some(sig) = state.closure.verified_any_func_sig(
         input.unit,
         &state.executed_import_sites,
         input.name,
@@ -1872,6 +1879,22 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         self.entries.get(name).cloned()
     }
 
+    /// Retention identity for one script entry: bare base name,
+    /// owning module, and definition site. The registry is the
+    /// executed set (only defined-and-live entries appear), while
+    /// retention is the bound source of truth; introspection joins
+    /// the two through this key. `None` for native/host entries,
+    /// which never have bound rows.
+    pub(super) fn script_def_info(&self, name: &str) -> Option<(String, Option<String>, DefSite)> {
+        let entry = self.entries.get(name)?;
+        match &entry.body {
+            FuncBody::Script(def) => {
+                Some((base_name(name).to_string(), def.module.clone(), def.site))
+            }
+            _ => None,
+        }
+    }
+
     /// Number of live function scope frames. Callers record this as
     /// their frame floor so nested lookup stays within the current
     /// call (or init), never reaching caller frames.
@@ -2147,6 +2170,27 @@ impl<P: ProcessManager> FunctionRegistry<P> {
     /// Definition-site coordinates ride the `DefSite` bundle (never
     /// bare tuples), so the registry can resolve the bound `FuncBody`
     /// scope for call-time marking.
+    /// Script `FUNC` param entries from resolved tags: the single
+    /// owner for the registry `FuncMeta.params` projection, shared
+    /// by both definition paths below and the retention-sourced
+    /// introspection swap, so the three can never disagree. Script
+    /// params carry no prose: declarations have no doc syntax.
+    /// Infallible: tags are already resolved and zero-value-gated
+    /// by the caller, so no `?` and no `DiagnosticResult` wrapper.
+    fn script_func_params(params: &[(String, TypeTag, bool)]) -> Vec<FuncParam> {
+        params
+            .iter()
+            .map(|(pname, param_type, optional)| FuncParam {
+                name: pname.clone(),
+                param_type: Some(param_type.clone()),
+                allowed: None,
+                docs: "",
+                options: None,
+                optional: *optional,
+            })
+            .collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn define_script(
         &mut self,
@@ -2192,23 +2236,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                     name: qualified.clone(),
                     module: SCRIPT_MODULE_NAME.to_string(),
                     kind: FuncKind::Script,
-                    params: Some(
-                        params
-                            .iter()
-                            .map(|(pname, param_type, optional)| {
-                                Ok(FuncParam {
-                                    name: pname.clone(),
-                                    param_type: Some(param_type.clone()),
-                                    allowed: None,
-                                    // Script `FUNC` params carry no prose:
-                                    // declarations have no doc syntax.
-                                    docs: "",
-                                    options: None,
-                                    optional: *optional,
-                                })
-                            })
-                            .collect::<DiagnosticResult<_>>()?,
-                    ),
+                    params: Some(Self::script_func_params(params)),
                     returns: Some(return_type.clone()),
                     rpn: false,
                     summary: "DSL-defined function.",
@@ -2292,21 +2320,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                     name: qualified.clone(),
                     module: defining.to_string(),
                     kind: FuncKind::Script,
-                    params: Some(
-                        params
-                            .iter()
-                            .map(|(pname, param_type, optional)| {
-                                Ok(FuncParam {
-                                    name: pname.clone(),
-                                    param_type: Some(param_type.clone()),
-                                    allowed: None,
-                                    docs: "",
-                                    options: None,
-                                    optional: *optional,
-                                })
-                            })
-                            .collect::<DiagnosticResult<_>>()?,
-                    ),
+                    params: Some(Self::script_func_params(params)),
                     returns: Some(return_type.clone()),
                     rpn: false,
                     summary: "DSL-defined function.",
@@ -6861,8 +6875,21 @@ impl<P: ProcessManager> ExecState<P> {
     }
 
     /// All visible functions: natives plus hosts plus current DSL definitions.
+    /// N2 retention sourcing: script entries keep their registry
+    /// slot (the registry is the executed set: only defined-and-live
+    /// entries list, never not-yet-defined or scope-exited ones),
+    /// but their params/returns project from the verified bound row
+    /// (`verified_any_func_sig`: executed imports plus return proof,
+    /// any level). Misses keep the registry meta, so output is
+    /// byte-identical wherever retention has nothing bound to say.
     pub fn list_functions(&self) -> Vec<FuncMeta> {
         let mut out: Vec<FuncMeta> = self.functions.entries_metas().into_iter().collect();
+        for meta in out.iter_mut() {
+            if let Some((params, returns)) = self.retention_script_sig(&meta.name) {
+                meta.params = Some(params);
+                meta.returns = Some(returns);
+            }
+        }
         if !out.iter().any(|m| m.name == KEYWORD_INSPECT) {
             out.push(inspect_virtual_meta());
         }
@@ -6870,9 +6897,39 @@ impl<P: ProcessManager> ExecState<P> {
         out
     }
 
+    /// Retention-sourced bound payload for one live script entry:
+    /// joins the registry's executed set (presence plus definition
+    /// site) with the bound retention table through the N2 verified
+    /// gate, and projects params/returns through the single
+    /// `script_func_params` owner. Returns only the override payload
+    /// (never a `FuncMeta`), so `list_functions` mutates each entry
+    /// in place and `describe_function` clones at most once. `None`
+    /// for native/host entries, skipped nested rows, and unready
+    /// caches: callers keep the registry meta there.
+    fn retention_script_sig(&self, qualified: &str) -> Option<(Vec<FuncParam>, TypeTag)> {
+        let (bare, module, site) = self.functions.script_def_info(qualified)?;
+        let unit = super::import::unit_key(module.as_deref());
+        let sig =
+            self.closure
+                .verified_any_func_sig(unit, &self.executed_import_sites, &bare, site)?;
+        Some((
+            FunctionRegistry::<P>::script_func_params(&sig.params),
+            sig.return_tag.clone(),
+        ))
+    }
+
     /// Describe one function by name, or `None` when unknown.
+    /// Script entries describe from the same retention payload as
+    /// `list_functions`, so the two surfaces can never disagree;
+    /// registry presence stays the executed-set gate.
     pub fn describe_function(&self, name: &str) -> Option<Value> {
         if let Some(meta) = self.functions.meta(name) {
+            if let Some((params, returns)) = self.retention_script_sig(name) {
+                let mut owned = (*meta).clone();
+                owned.params = Some(params);
+                owned.returns = Some(returns);
+                return Some(meta_to_value(&owned));
+            }
             return Some(meta_to_value(&meta));
         }
         // Virtual entry (`inspect_virtual_meta` above): `INSPECT`
