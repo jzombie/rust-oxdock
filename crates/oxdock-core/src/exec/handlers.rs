@@ -2486,9 +2486,12 @@ fn peel_capture_bound<'a, P: ProcessManager>(
                 current = cmd;
             }
             BoundStepKind::Block { body } if body.len() == 1 => {
-                // Single-level unwrap shared with the `Block` dispatch
-                // arm and `bound_func_body`; R5-c2 replaces all three
-                // with unified block traversal.
+                // Single-leaf frames see through to the capturable
+                // command; multi-step frames fall through to `Sink`
+                // below, since a block is not a single command. The
+                // walker owns scope frames, this peel owns capture
+                // unwrapping, `find_func_body` owns definition
+                // lookup: no site restates another's traversal.
                 current = &body[0].kind;
             }
             BoundStepKind::Timeout { duration, body } if body.len() == 1 => {
@@ -3262,7 +3265,7 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
                     // fails closed before any body step runs; every
                     // definition stores its bound mirror, so there is
                     // no raw fallback.
-                    if def.bound_body.len() != def.body.len() {
+                    if super::type_binder::bound_leaf_count(&def.bound_body) != def.body.len() {
                         return Err(diag::eval_closure_missing_scope_diverged());
                     }
                     super::steps::execute_bound_program(super::steps::BoundProgramArgs {
@@ -3370,7 +3373,7 @@ pub(crate) fn block_value<P: ProcessManager>(
     let Some(bound) = cx.state.closure.bound_block(&unit, site) else {
         return Err(super::diagnostics::eval_closure_missing_block(&unit, &site));
     };
-    if bound.len() != body.len() {
+    if super::type_binder::bound_leaf_count(bound.as_ref()) != body.len() {
         return Err(super::diagnostics::eval_closure_missing_scope_diverged());
     }
     cx.state.push_scope();
@@ -4341,7 +4344,7 @@ pub(crate) fn async_block_bound<P: ProcessManager>(
     // the worker thread would surface only when the background join
     // reaps it, after later steps already ran. Same 1:1 contract as
     // the branch carriers.
-    if body.len() != raw_body.len() {
+    if super::type_binder::bound_leaf_count(body) != raw_body.len() {
         return Err(diag::eval_closure_missing_scope_diverged());
     }
     let bound_owned = body.to_vec();
@@ -4431,7 +4434,7 @@ pub(crate) fn remote_bound<P: ProcessManager>(
     // transport): a length-diverged mirror is a binder bug, and host
     // mode would otherwise ship raw text the bound body no longer
     // matches. Same 1:1 contract as the branch carriers.
-    if body.len() != raw_body.len() {
+    if super::type_binder::bound_leaf_count(body) != raw_body.len() {
         return Err(diag::eval_closure_missing_scope_diverged());
     }
     remote_with(cx, target, vars, env, raw_body, |cx| {
@@ -4848,7 +4851,7 @@ pub(crate) fn func_def_bound<P: ProcessManager>(
     // length-diverged mirror is a binder bug, and registering raw
     // text the bound body no longer matches would split definition
     // from execution. Same 1:1 contract as the branch carriers.
-    if body.len() != raw_body.len() {
+    if super::type_binder::bound_leaf_count(body) != raw_body.len() {
         return Err(diag::eval_closure_missing_scope_diverged());
     }
     let bound_shared = std::sync::Arc::from(body);
@@ -5183,7 +5186,7 @@ pub(crate) fn assign_async_bound<P: ProcessManager>(
     // length-diverged mirror is a binder bug, and deferring it into
     // the worker thread would lose it if the handle is cancelled or
     // never awaited. Same 1:1 contract as the branch carriers.
-    if body.len() != raw_body.len() {
+    if super::type_binder::bound_leaf_count(body) != raw_body.len() {
         return Err(diag::eval_closure_missing_scope_diverged());
     }
     let bound_owned = body.to_vec();

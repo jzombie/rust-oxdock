@@ -3860,6 +3860,56 @@ across 69 suites (lib 818/0, +1 shape pin and +1 runtime pin),
 --workspace --no-deps --document-private-items` clean,
 `cargo deny check` green.
 
+R5-c2 multi-step fold plus header deletion (uncommitted):
+`BoundStep` drops `scope_enter` / `scope_exit`; scopes ride `Block`
+nesting only. `lower_bound_steps` folds every marker level through
+one stack owner (single and multi-step share the path): outer
+carries the opener site with no guard, inner leaves keep their own
+site and guard; depth-first leaf order matches raw order, so the
+driver maps keeper, needles, and error spans by raw cursor with no
+stored index. New `bound_leaf_count` owns the fail-closed
+tripwire (leaf count vs raw length) shared by the walker, func
+calls, block values, async/remote/bind wrappers, init bodies, and
+the MCP entry. `drive_bound_slice` is the single walker owner:
+`Block` frames push one mapped scope, recurse, and pop on all
+paths including `Break` / `Continue` / `Return` (error path pops
+before propagating, never masking the inner error); leaves drive
+through the shared `drive_step` with the cursor as index, so inner
+`Env` leaves sync needles via their own flag (closing the R5-c1
+gap where the single-step arm bypassed sync). `dispatch_bound_kind`
+`Block` arm is now fail-closed (walker owns frames; direct
+dispatch is a bug). `peel_capture_bound` sees through single-leaf
+frames and sinks multi-step frames; `find_func_body` does unified
+depth-first definition lookup through folded blocks. `StepView`
+drops site and scope counts; `restore_scopes` deleted. Pins:
+`single_step_markers_fold_to_block` updated (one marker folds to
+one `Block` with one leaf; open-interior-close folds to one
+`Block` with three leaves in raw order; leaf counts 1 and 3);
+neuter nulling the enter fold fails the pin. Runtime
+`block_dispatch_balances_scope_and_propagates_flow` rewritten
+end-to-end (false-guarded block skips with stacks balanced,
+true multi-step block runs all three files with stacks balanced,
+`BREAK` inside a `WHILE` block exits the loop with stacks
+balanced, nested true/true blocks run all four files in raw order
+with both scopes popped); neuter skipping block bodies fails the
+multi-step files case; neuter dropping the walker pop fails the
+balance asserts; restoring passes. Shape pin extended with nested
+folding (outer opener line 1, inner opener line 2: one outer
+`Block` with site line 1 holding outer-open leaf, inner `Block`
+with site line 2 holding two leaves, outer-close leaf; leaf count
+4); neuter forcing all `Block` sites to unknown fails the site
+asserts. Fixed six flat-length tripwires to
+leaf counts (`def.bound_body`, block values, async/remote/funcdef/
+bind-async bodies, init bodies, MCP entry). Both Section 7 grep
+bullets stay UNSATISFIED (raw `scope_enter` reads remain in the
+parser-fed lowering plus checker pre-passes for R5-d/e).
+Gates: `cargo test --workspace --tests --no-fail-fast` 3113/0
+across 69 suites (lib 818/0), `cargo clippy --workspace
+--all-targets --all-features -- -D warnings` clean, `cargo
+fmt --check` clean, `RUSTDOCFLAGS="-D warnings" cargo doc
+--workspace --no-deps --document-private-items` clean, `cargo deny
+check` green.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

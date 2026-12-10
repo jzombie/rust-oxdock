@@ -1028,7 +1028,7 @@ fn ensure_module_init<P: ProcessManager>(
                 .steps
                 .get(key)
                 .ok_or_else(|| super::diagnostics::eval_closure_missing(key))?;
-            if bound.len() != steps.len() {
+            if super::type_binder::bound_leaf_count(bound) != steps.len() {
                 return Err(super::diagnostics::eval_closure_missing_scope_diverged());
             }
             super::steps::execute_bound_program(super::steps::BoundProgramArgs {

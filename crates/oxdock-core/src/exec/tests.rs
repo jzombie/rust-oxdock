@@ -9304,8 +9304,6 @@ fn bound_copy_to_host_records_manifest() {
     let bound = vec![super::type_binder::BoundStep {
         site: super::type_binder::DefSite::from_step(&steps[0]),
         guard: steps[0].guard.clone(),
-        scope_enter: steps[0].scope_enter,
-        scope_exit: steps[0].scope_exit,
         kind: lowered[0].kind.clone(),
     }];
     let fs = MockFs::new();
@@ -9353,8 +9351,6 @@ fn bound_copy_to_host_records_manifest() {
     let outside = vec![super::type_binder::BoundStep {
         site: super::type_binder::DefSite::from_step(&steps[0]),
         guard: steps[0].guard.clone(),
-        scope_enter: steps[0].scope_enter,
-        scope_exit: steps[0].scope_exit,
         kind: super::type_binder::BoundStepKind::Copy {
             from_workspace: None,
             from_host: false,
@@ -9390,8 +9386,6 @@ fn bound_copy_to_host_records_manifest() {
     let from_host_only = vec![super::type_binder::BoundStep {
         site: super::type_binder::DefSite::from_step(&steps[0]),
         guard: steps[0].guard.clone(),
-        scope_enter: steps[0].scope_enter,
-        scope_exit: steps[0].scope_exit,
         kind: super::type_binder::BoundStepKind::Copy {
             from_workspace: None,
             from_host: true,
@@ -12162,8 +12156,6 @@ fn run_handbuilt_bound(kinds: Vec<super::type_binder::BoundStepKind>) -> super::
         .map(|(raw, kind)| super::type_binder::BoundStep {
             site: super::type_binder::DefSite::from_step(raw),
             guard: raw.guard.clone(),
-            scope_enter: raw.scope_enter,
-            scope_exit: raw.scope_exit,
             kind,
         })
         .collect();
@@ -18976,68 +18968,105 @@ fn walk_live_top_level_skips_nested_and_dead_steps() {
 
 #[test]
 fn block_dispatch_balances_scope_and_propagates_flow() {
-    // Runtime pin for the R5-c1 `Block` arm: a false inner guard
-    // skips without running and pops the pushed scope, while a live
-    // inner `Break` propagates its flow with the scope popped on the
-    // control-flow path. Both assert stack balance, so a future
-    // early-return split that leaks the pop fails here.
-    use super::type_binder::{BoundStep, BoundStepKind, DefSite};
-    let false_guard = GuardExpr::Predicate(Guard::Attr {
-        ns: oxdock_parser::Ns::Bool,
-        key: None,
-        val: Some("false".to_string()),
-    });
-    let inner = |guard| BoundStep {
-        site: DefSite::unknown(),
-        guard,
-        scope_enter: 0,
-        scope_exit: 0,
-        kind: BoundStepKind::Break,
-    };
-    let block = |guard| BoundStep {
-        site: DefSite::unknown(),
-        guard: None,
-        scope_enter: 0,
-        scope_exit: 0,
-        kind: BoundStepKind::Block {
-            body: vec![inner(guard)],
-        },
-    };
-    let raw = StepKind::Break;
-    let run = |state: &mut ExecState<MockProcessManager>, kind: &BoundStepKind| {
+    // Runtime pin for the R5-c2 walker: a false-guarded block
+    // skips to `Done` with stacks balanced, a true multi-step
+    // block runs every leaf in order with stacks balanced, and a
+    // `Break` inside a block propagates with the scope popped on
+    // the control-flow path.
+    let run = |script: &str| {
+        let steps = crate::parse_script(script).expect("parse ok");
+        let fs = MockFs::new();
+        let mut state = create_exec_state(fs.clone());
+        super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+        let bound = state
+            .closure
+            .steps
+            .get(super::import::ENTRY_UNIT)
+            .expect("entry steps retained")
+            .clone();
+        let before = state.scope_stack.len();
+        let marks_before = state.scope_marks.len();
         let mut proc = MockProcessManager::default();
-        super::steps::dispatch_bound_kind(
-            super::steps::StepCtx {
-                state,
-                process: &mut proc,
-                stdin: CommandStdin::Null,
-                expose_stdin: false,
-                out: None,
-                err: None,
-                out_pipe: None,
-                stdin_pipe: None,
-                tty: None,
-                site: DefSite::unknown(),
-            },
-            super::steps::BoundDispatch {
-                kind,
-                raw: &raw,
-                idx: 0,
-                generation: 0,
-            },
+        let flow = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+            state: &mut state,
+            process: &mut proc,
+            bound: &bound,
+            steps: &steps,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            wait_at_end: true,
+        })
+        .expect("block run ok");
+        let files = fs.snapshot();
+        (
+            flow,
+            files,
+            state.scope_stack.len(),
+            state.scope_marks.len(),
+            before,
+            marks_before,
         )
     };
-    let mut state = create_exec_state(MockFs::new());
-    let before = state.scope_stack.len();
-    let marks_before = state.scope_marks.len();
-    let flow = run(&mut state, &block(Some(false_guard)).kind).expect("false-guarded Block runs");
+    let (flow, files, after, marks_after, before, marks_before) = run(indoc! {r#"
+        [bool:false] {
+            WRITE skipped.txt nope
+        }
+        WRITE after.txt yes
+    "#});
     assert!(matches!(flow, super::steps::Flow::Done));
-    assert_eq!(state.scope_stack.len(), before);
-    assert_eq!(state.scope_marks.len(), marks_before);
-    let flow = run(&mut state, &block(None).kind).expect("live Block runs");
-    assert!(matches!(flow, super::steps::Flow::Break { .. }));
-    assert_eq!(state.scope_stack.len(), before);
-    assert_eq!(state.scope_marks.len(), marks_before);
+    assert!(files.keys().any(|k| k.ends_with("after.txt")));
+    assert!(!files.keys().any(|k| k.ends_with("skipped.txt")));
+    assert_eq!(after, before);
+    assert_eq!(marks_after, marks_before);
+    let (flow, files, after, marks_after, before, marks_before) = run(indoc! {r#"
+        [bool:true] {
+            WRITE a.txt a
+            WRITE b.txt b
+        }
+        WRITE c.txt c
+    "#});
+    assert!(matches!(flow, super::steps::Flow::Done));
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        assert!(files.keys().any(|k| k.ends_with(name)), "expected {name}");
+    }
+    assert_eq!(after, before);
+    assert_eq!(marks_after, marks_before);
+    let (flow, files, after, marks_after, before, marks_before) = run(indoc! {r#"
+        LET $n: INT = 0
+        WHILE $n < 3 {
+            [bool:true] {
+                BREAK
+            }
+        }
+        WRITE done.txt yes
+    "#});
+    assert!(matches!(flow, super::steps::Flow::Done));
+    assert!(files.keys().any(|k| k.ends_with("done.txt")));
+    assert_eq!(after, before);
+    assert_eq!(marks_after, marks_before);
+    // Nested blocks: outer frame holds the inner frame; every leaf
+    // runs in raw order and both scopes pop, so a `meta` site swap
+    // or a missing inner pop would leak the stack or drop a file.
+    let (flow, files, after, marks_after, before, marks_before) = run(indoc! {r#"
+        [bool:true] {
+            WRITE outer1.txt a
+            [bool:true] {
+                WRITE inner.txt b
+            }
+            WRITE outer2.txt c
+        }
+        WRITE tail.txt d
+    "#});
+    assert!(matches!(flow, super::steps::Flow::Done));
+    for name in ["outer1.txt", "inner.txt", "outer2.txt", "tail.txt"] {
+        assert!(files.keys().any(|k| k.ends_with(name)), "expected {name}");
+    }
+    assert_eq!(after, before);
+    assert_eq!(marks_after, marks_before);
 }
 
 #[test]
@@ -28366,8 +28395,6 @@ fn seeded_cross_unit_frame(seed: CrossUnitFrameSeed<'_>) -> ExecState<MockProces
         vec![super::type_binder::BoundStep {
             site: seed.def_site,
             guard: None,
-            scope_enter: 0,
-            scope_exit: 0,
             kind: super::type_binder::BoundStepKind::FuncDef {
                 name: "F".to_string(),
                 params: Vec::new(),

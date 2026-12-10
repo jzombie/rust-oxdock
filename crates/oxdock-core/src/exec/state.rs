@@ -480,27 +480,35 @@ impl RetainedClosure {
         site: super::type_binder::DefSite,
     ) -> Option<std::sync::Arc<[super::type_binder::BoundStep]>> {
         let steps = self.steps.get(unit)?;
+        Self::find_func_body(steps, name, site).map(std::sync::Arc::from)
+    }
+
+    /// Single owner for `FuncDef` lookup through folded `Block`
+    /// frames: depth-first search, so definitions nested inside
+    /// multi-step blocks resolve by their own site exactly like
+    /// top-level ones. Shared with the walker (which owns scope
+    /// frames) and `peel_capture_bound` (which owns capture
+    /// unwrapping); no call site restates the traversal.
+    fn find_func_body(
+        steps: &[super::type_binder::BoundStep],
+        name: &str,
+        site: super::type_binder::DefSite,
+    ) -> Option<Vec<super::type_binder::BoundStep>> {
         for step in steps {
-            // See through single-step Block frames, shared with the
-            // `Block` dispatch arm and `peel_capture_bound`; R5-c2
-            // replaces all three with unified block traversal. A lone
-            // FuncDef inside a one-step block retains under its own
-            // site, identical to the flat marker it replaced.
-            let (kind, site_key) = match &step.kind {
-                super::type_binder::BoundStepKind::Block { body } if body.len() == 1 => {
-                    (&body[0].kind, body[0].site)
-                }
-                _ => (&step.kind, step.site),
-            };
+            if let super::type_binder::BoundStepKind::Block { body } = &step.kind
+                && let Some(found) = Self::find_func_body(body, name, site)
+            {
+                return Some(found);
+            }
             if let super::type_binder::BoundStepKind::FuncDef {
                 name: bound_name,
                 body,
                 ..
-            } = kind
+            } = &step.kind
                 && bound_name == name
-                && site_key == site
+                && step.site == site
             {
-                return Some(std::sync::Arc::from(body.as_slice()));
+                return Some(body.clone());
             }
         }
         None

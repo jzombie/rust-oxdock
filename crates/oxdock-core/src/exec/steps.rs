@@ -856,17 +856,15 @@ fn step_error(steps: &[Step], step: &Step, idx: usize, mut err: Diagnostic) -> D
     err.with_contexts(vec![loc])
 }
 
-/// Positional identity of one loop iteration, step agnostic: the
-/// site, guard, scope counts, index, generation, env needle sync
-/// flag, and raw slice. Single owner so the driver and the bound loop
-/// cannot disagree on identity. The carried raw slice serves keeper
-/// expiry and needle sync by slice identity, and only the needle flag
-/// differs per step.
+/// Positional identity of one leaf step, block agnostic: the
+/// site, guard, index, generation, env needle sync flag, and raw
+/// slice. Single owner so the driver and the bound walker cannot
+/// disagree on identity. The carried raw slice serves keeper expiry
+/// and needle sync by slice identity, and only the needle flag
+/// differs per step. Scopes ride `Block` nesting in the walker,
+/// never flat counts.
 struct StepView<'a> {
-    site: super::type_binder::DefSite,
     guard: Option<&'a oxdock_parser::GuardExpr>,
-    scope_enter: usize,
-    scope_exit: usize,
     idx: usize,
     generation: usize,
     sync_env_needles: bool,
@@ -891,11 +889,9 @@ where
     wrap_err: W,
 }
 
-/// Single owner for one indexed step: cancel check, guard gate,
-/// scope-enter pushes, dispatch policy, position wrap policy,
-/// scope-exit restore, and keeper expiry. Verbatim semantics of the
-/// former raw loop body, which the bound loop reuses
-/// directly.
+/// Single owner for one indexed leaf step: cancel check, guard
+/// gate, dispatch policy, position wrap policy, and keeper expiry.
+/// Scopes ride `Block` frames in the bound walker, never here.
 fn drive_step<P, D, W>(args: DriveStep<'_, '_, P, D, W>) -> DiagnosticResult<Flow>
 where
     P: ProcessManager,
@@ -910,10 +906,7 @@ where
         wrap_err,
     } = args;
     let StepView {
-        site,
         guard,
-        scope_enter,
-        scope_exit,
         idx,
         generation,
         sync_env_needles,
@@ -923,18 +916,7 @@ where
     if state.cancel_token.load(Ordering::SeqCst) {
         return Err(step_diag::eval_async_cancelled());
     }
-    // Block-guard marking: the block's own static guard decides
-    // (see `enter_block_scope`), not the opening step's combined
-    // guard, so a live block whose first inner step carries its
-    // own failing guard still marks. The push itself stays
-    // structural either way.
     let should_run = guard_option_allows(guard, &state.envs);
-    if scope_enter > 0 {
-        let unit = super::import::active_unit_key(state);
-        for _ in 0..scope_enter {
-            state.enter_block_scope(&unit, site);
-        }
-    }
     // One position wrap per iteration: the closure funnels every
     // error path (including `?` inside match arms, which would
     // otherwise return past a post-hoc wrap) through the wrap
@@ -952,7 +934,6 @@ where
     })()
     .map_err(wrap_err);
 
-    let restore_result = restore_scopes(state, scope_exit);
     // Keeper expiry: drop spawn-time pins whose final producer step
     // just completed, so later consumer steps in the same task observe
     // EOF. Gated on slice identity, so nested bodies executing through
@@ -966,7 +947,6 @@ where
         state.keeper_expiry = None;
     }
     let flow = flow_result?;
-    restore_result?;
     Ok(flow)
 }
 
@@ -1199,8 +1179,8 @@ fn reap_pipeline_end<P: ProcessManager>(
 
 /// Bundled inputs for [`execute_bound_program`]: the retained
 /// entry-unit bound steps plus the raw top-level slice they stay
-/// 1:1 with. The raw slice serves positions, needles, and the
-/// length-divergence tripwire only; dispatch never reads raw args.
+/// leaf-aligned with. The raw slice serves positions, needles, and
+/// the leaf-count tripwire only; dispatch never reads raw args.
 /// One struct parameter so the entry point takes no positional soup.
 pub(super) struct BoundProgramArgs<'a, 'b, P: ProcessManager> {
     pub(super) state: &'a mut ExecState<P>,
@@ -1955,65 +1935,24 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
                 _ => Err(step_diag::eval_closure_missing_scope_diverged()),
             }
         }
-        BoundStepKind::Block { body } => {
-            // Single-step scope frame (transitional R5-c1): the outer
-            // shares its raw mirror with the single inner leaf, so
-            // keeper expiry, needle sync, and error spans stay on the
-            // outer drive_step with the outer index. Push one mapped
-            // scope, dispatch the inner leaf, pop on all paths
-            // including `Break`/`Continue`/`Return` (the `?` above
-            // propagates only after `pop_scope`, never before).
-            // Multi-step bodies fail closed here until R5-c2 carries
-            // raw-index mapping. Single-level unwrap shared with
-            // `peel_capture_bound` and `bound_func_body`; R5-c2
-            // replaces all three with unified block traversal.
-            if body.len() != 1 {
-                return Err(step_diag::eval_closure_missing_scope_diverged());
-            }
-            let unit = super::import::active_unit_key(cx.state);
-            let site = cx.site;
-            cx.state.enter_block_scope(&unit, site);
-            let inner = &body[0];
-            let flow = if guard_option_allows(inner.guard.as_ref(), &cx.state.envs) {
-                let inner_cx = StepCtx {
-                    state: &mut *cx.state,
-                    process: &mut *cx.process,
-                    stdin: cx.stdin.clone(),
-                    expose_stdin: cx.expose_stdin,
-                    out: cx.out.clone(),
-                    err: cx.err.clone(),
-                    out_pipe: cx.out_pipe.clone(),
-                    stdin_pipe: cx.stdin_pipe.clone(),
-                    tty: cx.tty,
-                    site: inner.site,
-                };
-                dispatch_bound_kind(
-                    inner_cx,
-                    BoundDispatch {
-                        kind: &inner.kind,
-                        raw,
-                        idx,
-                        generation,
-                    },
-                )?
-            } else {
-                Flow::Done
-            };
-            cx.state.pop_scope()?;
-            Ok(flow)
+        BoundStepKind::Block { .. } => {
+            // Blocks never dispatch directly: the bound walker owns
+            // `Block` frames (enter scope, recurse, pop), so a direct
+            // dispatch here is a binder or caller bug, failed closed.
+            Err(step_diag::eval_closure_missing_scope_diverged())
         }
     }
 }
 
 /// Bound pipeline body: pre-registers needles from the raw slice,
-/// drives each bound step through the shared driver, then rides the
-/// shared reap tail. One `drive_step` call per iteration over one
-/// header-built `StepView` and one `StepCtx`: bound leaves
+/// walks the folded bound tree with a raw cursor, then rides the
+/// shared reap tail. One `drive_step` call per leaf over one
+/// site-guard-built `StepView` and one `StepCtx`: bound leaves
 /// resolve their embedded payloads (the embed is the single
-/// source: no retention lookup, no re-lower). Length divergence
-/// between the bound sequence and the raw slice fails closed before
+/// source: no retention lookup, no re-lower). Leaf-count divergence
+/// between the folded tree and the raw slice fails closed before
 /// the first dispatch. New leaves add handler lines inside
-/// `dispatch_bound_kind` only.
+/// `dispatch_bound_kind` only; `Block` frames never dispatch.
 fn execute_bound_inner<P: ProcessManager>(
     args: BoundInnerArgs<'_, '_, P>,
 ) -> DiagnosticResult<Flow> {
@@ -2031,36 +1970,135 @@ fn execute_bound_inner<P: ProcessManager>(
         stdin_pipe,
         wait_at_end,
     } = args;
-    if bound.len() != steps.len() {
+    if super::type_binder::bound_leaf_count(bound) != steps.len() {
         return Err(step_diag::eval_closure_missing_scope_diverged());
     }
     // Pre-register assertion windows for this generation
     pre_register_assertions(state, steps, generation)?;
 
-    for (idx, bstep) in bound.iter().enumerate() {
-        // One view plus one driver call per iteration: the header
-        // feeds the view, a single `StepCtx` feeds every leaf arm,
-        // and the kind match holds only handler sequences. New
-        // leaves add 3-5 lines inside `dispatch`, never another
-        // `drive_step`, `wrap_err`, view, or context assembly.
+    let mut cursor = 0usize;
+    let flow = drive_bound_slice(DriveBoundSlice {
+        state,
+        process,
+        bound,
+        steps,
+        cursor: &mut cursor,
+        generation,
+        stdin: &stdin,
+        expose_stdin,
+        out: &out,
+        err: &err,
+        out_pipe: &out_pipe,
+        stdin_pipe: &stdin_pipe,
+    })?;
+    match flow {
+        Flow::Done => reap_pipeline_end(state, wait_at_end),
+        Flow::Break { .. } | Flow::Continue { .. } | Flow::Return { .. } => Ok(flow),
+    }
+}
+
+/// Bundled inputs for the recursive bound walker: the bound slice
+/// plus the raw slice they stay leaf-aligned with, the advancing
+/// raw cursor, and the shared IO handles. One struct parameter so
+/// recursion takes no positional soup.
+struct DriveBoundSlice<'a, 'b, P: ProcessManager> {
+    state: &'a mut ExecState<P>,
+    process: &'a mut P,
+    bound: &'b [super::type_binder::BoundStep],
+    steps: &'b [Step],
+    cursor: &'a mut usize,
+    generation: usize,
+    stdin: &'a CommandStdin,
+    expose_stdin: bool,
+    out: &'a Option<StreamHandle>,
+    err: &'a Option<StreamHandle>,
+    out_pipe: &'a Option<Arc<PipeInner>>,
+    stdin_pipe: &'a Option<Arc<PipeInner>>,
+}
+
+/// Single owner for the folded-tree walk: `Block` frames push one
+/// mapped scope, recurse, and pop on all paths (including
+/// `Break` / `Continue` / `Return`); leaves drive through the
+/// shared `drive_step` with the raw cursor as index, so keeper
+/// expiry, needle sync, and error spans key by raw position.
+/// Depth-first leaf order matches raw order by lowering
+/// construction, so the cursor stays aligned without a stored
+/// index.
+fn drive_bound_slice<P: ProcessManager>(
+    args: DriveBoundSlice<'_, '_, P>,
+) -> DiagnosticResult<Flow> {
+    let DriveBoundSlice {
+        state,
+        process,
+        bound,
+        steps,
+        cursor,
+        generation,
+        stdin,
+        expose_stdin,
+        out,
+        err,
+        out_pipe,
+        stdin_pipe,
+    } = args;
+    for bstep in bound {
+        if let super::type_binder::BoundStepKind::Block { body } = &bstep.kind {
+            if guard_option_allows(bstep.guard.as_ref(), &state.envs) {
+                let unit = super::import::active_unit_key(state);
+                let site = bstep.site;
+                state.enter_block_scope(&unit, site);
+                let inner = drive_bound_slice(DriveBoundSlice {
+                    state: &mut *state,
+                    process: &mut *process,
+                    bound: body,
+                    steps,
+                    cursor: &mut *cursor,
+                    generation,
+                    stdin,
+                    expose_stdin,
+                    out,
+                    err,
+                    out_pipe,
+                    stdin_pipe,
+                });
+                let flow = match inner {
+                    Ok(flow) => flow,
+                    Err(e) => {
+                        let _ = state.pop_scope();
+                        return Err(e);
+                    }
+                };
+                state.pop_scope()?;
+                match flow {
+                    Flow::Done => {}
+                    Flow::Break { .. } | Flow::Continue { .. } | Flow::Return { .. } => {
+                        return Ok(flow);
+                    }
+                }
+            } else {
+                *cursor += super::type_binder::bound_leaf_count(body);
+                if *cursor > steps.len() {
+                    return Err(step_diag::eval_closure_missing_scope_diverged());
+                }
+            }
+            continue;
+        }
+        let raw_idx = *cursor;
+        if raw_idx >= steps.len() {
+            return Err(step_diag::eval_closure_missing_scope_diverged());
+        }
+        *cursor += 1;
         let view = StepView {
-            site: bstep.site,
             guard: bstep.guard.as_ref(),
-            scope_enter: bstep.scope_enter,
-            scope_exit: bstep.scope_exit,
-            idx,
+            idx: raw_idx,
             generation,
             sync_env_needles: bstep.sync_env_needles(),
             steps,
         };
-        // Assert leaves need the step index and generation inside
-        // `dispatch`, which takes only state and process: copy the two
-        // `Copy` scalars out before `view` moves into the driver.
-        let step_idx = view.idx;
         let step_generation = view.generation;
         let flow = drive_step(DriveStep {
-            state,
-            process,
+            state: &mut *state,
+            process: &mut *process,
             view,
             dispatch: |state: &mut ExecState<P>, process: &mut P| {
                 let cx = StepCtx {
@@ -2079,13 +2117,13 @@ fn execute_bound_inner<P: ProcessManager>(
                     cx,
                     BoundDispatch {
                         kind: &bstep.kind,
-                        raw: &steps[step_idx].kind,
-                        idx: step_idx,
+                        raw: &steps[raw_idx].kind,
+                        idx: raw_idx,
                         generation: step_generation,
                     },
                 )
             },
-            wrap_err: |err| step_error(steps, &steps[idx], idx, err),
+            wrap_err: |err| step_error(steps, &steps[raw_idx], raw_idx, err),
         })?;
         match flow {
             Flow::Done => {}
@@ -2094,18 +2132,7 @@ fn execute_bound_inner<P: ProcessManager>(
             }
         }
     }
-
-    reap_pipeline_end(state, wait_at_end)
-}
-
-fn restore_scopes<P: ProcessManager>(
-    state: &mut ExecState<P>,
-    count: usize,
-) -> DiagnosticResult<()> {
-    for _ in 0..count {
-        state.pop_scope()?;
-    }
-    Ok(())
+    Ok(Flow::Done)
 }
 
 /// Single owner for the remote-body flow mapping: a completed body
