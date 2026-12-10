@@ -1308,6 +1308,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
                     ctx: &bind_ctx,
                     unit_top_entries: &unit_entries,
                 },
+                unit_directives,
             )?,
         );
         binds.insert(unit, program.binds);

@@ -19953,20 +19953,273 @@ fn retained_closure_nested_func_shadow_falls_back() {
     let mut state = create_exec_state(fs);
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
     let unit = super::import::ENTRY_UNIT;
-    // Unit-top sig matches at its own coordinates.
+    // Unit-top sig matches at its own coordinates; the nested `F`
+    // shadows it inside `OUTER` only (registration order at runtime
+    // is unchanged: this pins retention, not execution).
     let top = state.closure.func_sigs[unit]
         .iter()
-        .find(|s| s.name == "F")
+        .find(|s| s.name == "F" && s.is_unit_top)
         .expect("unit-top F sig");
     let top_site = top.site;
     assert!(state.closure.func_sig(unit, "F", top_site).is_some());
-    // Zero coordinates never match a parsed definition.
+    // The nested `F` binds with its own scope identity, misses the
+    // unit-top gate at exact coordinates, and its retained body is
+    // found by the shared traversal (binder emission and retention
+    // lookup agree).
+    let inner = state.closure.func_sigs[unit]
+        .iter()
+        .find(|s| s.name == "F" && !s.is_unit_top)
+        .expect("nested F sig");
+    assert_ne!(inner.site, top_site);
+    assert_ne!(inner.scope, top.scope);
+    assert!(
+        state.closure.func_sig(unit, "F", inner.site).is_none(),
+        "nested sig misses the unit-top gate"
+    );
+    assert!(
+        !state.closure.has_return_proof(unit, inner.sym),
+        "nested sigs carry no proof rows until the N2 consumer gate"
+    );
+    let body = state
+        .closure
+        .bound_func_body(unit, "F", inner.site)
+        .expect("nested body found");
+    assert_eq!(body.len(), 1);
+    // Zero coordinates match nothing.
     assert!(
         state
             .closure
             .func_sig(unit, "F", super::type_binder::DefSite::unknown())
             .is_none()
     );
+}
+
+#[test]
+fn retained_closure_nested_block_and_arm_sigs_match_bodies() {
+    // N1 parity pin: binder emission and retention lookup share one
+    // traversal (unit-top leaves, `Block` interiors, structured kind
+    // interiors). Every live nested `FUNC` binds a sig with its
+    // enclosing scope identity, misses the unit-top gate, and has
+    // its body found at the same `(name, site)`.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        FUNC TOP(): STRING {
+            RETURN "top"
+        }
+        [bool:true] {
+            FUNC BLOCKED(): STRING {
+                RETURN "b"
+            }
+        }
+        LET $c: STRING = "1"
+        IF $c == "1" {
+            FUNC ARM(): STRING {
+                RETURN "a"
+            }
+        }
+    "#});
+    let mut state = create_exec_state(fs);
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let unit = super::import::ENTRY_UNIT;
+    let sigs = &state.closure.func_sigs[unit];
+    let names: Vec<&str> = sigs.iter().map(|sig| sig.name.as_str()).collect();
+    assert_eq!(names, vec!["TOP", "BLOCKED", "ARM"]);
+    for (idx, sig) in sigs.iter().enumerate() {
+        assert_eq!(sig.sym, super::type_binder::FuncSymId(idx as u32));
+    }
+    assert!(sigs[0].is_unit_top);
+    assert!(state.closure.func_sig(unit, "TOP", sigs[0].site).is_some());
+    assert!(state.closure.has_return_proof(unit, sigs[0].sym));
+    for sig in &sigs[1..] {
+        assert!(!sig.is_unit_top, "nested sig leaves the gate");
+        assert_eq!(
+            sig.scope,
+            super::type_binder::func_scope_id(&state.closure.scopes[unit], &sig.name, sig.site)
+                .expect("nested scope identity"),
+            "retained scope matches the scope graph"
+        );
+        assert!(
+            state.closure.func_sig(unit, &sig.name, sig.site).is_none(),
+            "nested sig misses the unit-top gate at exact coordinates"
+        );
+        assert!(
+            !state.closure.has_return_proof(unit, sig.sym),
+            "nested sigs carry no proof rows until the N2 consumer gate"
+        );
+        let body = state
+            .closure
+            .bound_func_body(unit, &sig.name, sig.site)
+            .expect("nested body found through the shared traversal");
+        assert_eq!(body.len(), 1);
+    }
+}
+
+#[test]
+fn retained_closure_nested_unrelated_block_import_still_binds() {
+    // No-over-skip pin: the shadow check is spelling-specific. A
+    // block-local `IMPORT` of an unrelated alias never withholds a
+    // nested row whose spellings only touch unit-top names: the
+    // nested `L::T` binds the outer tag and runs.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxfile",
+        indoc! {r#"
+                TYPE T = INT
+                EXPORT [TYPE T]
+            "#},
+    );
+    seed_lib(
+        &fs,
+        "b.oxfile",
+        indoc! {r#"
+                FUNC F(): STRING {
+                    RETURN "b"
+                }
+                EXPORT F
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        IMPORT ["a.oxfile" AS L]
+        LET $v: STRING = "unset"
+        LET $cond: BOOL = true
+        IF $cond {
+            IMPORT ["b.oxfile" AS M]
+            FUNC INNER($x: L::T): STRING {
+                RETURN "m"
+            }
+            $v = INNER(42)
+        }
+    "#});
+    let mut probed = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut probed, &steps).expect("closure compiles");
+    let unit = super::import::ENTRY_UNIT;
+    let sig = probed.closure.func_sigs[unit]
+        .iter()
+        .find(|sig| sig.name == "INNER")
+        .expect("unrelated block import never withholds the nested row");
+    assert!(!sig.is_unit_top);
+    assert!(super::typing::tags_equal(&sig.params[0].1, &TypeTag::Int));
+    let body = probed
+        .closure
+        .bound_func_body(unit, "INNER", sig.site)
+        .expect("retained body found");
+    assert_eq!(body.len(), 1);
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("nested unit-top sig runs");
+    assert_eq!(bindings.get("v").and_then(|v| v.as_str()), Some("m"));
+}
+
+#[test]
+fn retained_closure_nested_live_shadow_stays_statically_rejected() {
+    // Boundary pin for the SEV-1 contract: a nested `FUNC` spelling
+    // shadowed by a *live* non-unit-top `IMPORT` of the same alias
+    // never reaches the binder. Both imports are guard-gated (the
+    // parser only admits duplicate aliases when every visible
+    // same-alias entry is guarded), and the static layer fail-closes
+    // the overlapping distinct shapes before `collect_sigs` runs.
+    // This is why the binder's shadow skip (unit tests
+    // `nested_func_sig_shadowed_by_block_import_skips` and
+    // `nested_func_sig_unresolvable_at_unit_top_skips`) is the
+    // load-bearing half: no compiling script can carry a live
+    // shadowing alias into the binder, so widening static
+    // acceptance without scope-aware binding must update this pin.
+    // (`TYPE` aliases only parse at unit top, and the parser rejects
+    // guard-overlapping duplicate aliases, so guarded alias overlap
+    // is the expressible analogue of the `TYPE`-shadowing case.)
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxfile",
+        indoc! {r#"
+                TYPE T = INT
+                EXPORT [TYPE T]
+            "#},
+    );
+    seed_lib(
+        &fs,
+        "b.oxfile",
+        indoc! {r#"
+                TYPE T = STRING
+                EXPORT [TYPE T]
+            "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        ENV OFF = ""
+        ENV ON = "1"
+        [env:OFF] IMPORT ["a.oxfile" AS L]
+        LET $v: STRING = "unset"
+        LET $cond: BOOL = true
+        IF $cond {
+            [env:ON] IMPORT ["b.oxfile" AS L]
+            FUNC INNER($x: L::T): STRING {
+                RETURN "fixed"
+            }
+            $v = "defined"
+        }
+    "#});
+    let mut probed = create_exec_state(fs);
+    let err = match super::closure::compile_closure(&mut probed, &steps) {
+        Ok(_) => panic!("live alias overlap must fail closed"),
+        Err(err) => err,
+    };
+    assert!(
+        format!("{err:?}").contains("ambiguous"),
+        "overlapping distinct shapes fail closed, got: {err:#}"
+    );
+}
+
+#[test]
+fn retained_closure_nested_value_block_sig_matches_body() {
+    // SEV-2 pin: a `FUNC` inside an `Expr::Block` value binds its
+    // signature (the binder's `lowered_children` walk descends
+    // direct value blocks) while its body lowers into the
+    // value-block table (never the step tree), so retention finds
+    // it through the `bound_blocks` loop.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        LET $v: STRING = {
+            FUNC INLINE(): STRING {
+                RETURN "v"
+            }
+            RETURN INLINE()
+        }
+    "#});
+    let mut probed = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut probed, &steps).expect("closure compiles");
+    let unit = super::import::ENTRY_UNIT;
+    let sig = probed.closure.func_sigs[unit]
+        .iter()
+        .find(|sig| sig.name == "INLINE")
+        .expect("value-block FUNC binds a sig");
+    assert!(!sig.is_unit_top);
+    assert_eq!(
+        sig.scope,
+        super::type_binder::func_scope_id(&probed.closure.scopes[unit], "INLINE", sig.site)
+            .expect("value-block scope identity")
+    );
+    let body = probed
+        .closure
+        .bound_func_body(unit, "INLINE", sig.site)
+        .expect("value-block body found through the bound_blocks loop");
+    assert_eq!(body.len(), 1);
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("value-block func runs");
+    assert_eq!(bindings.get("v").and_then(|v| v.as_str()), Some("v"));
 }
 
 #[test]

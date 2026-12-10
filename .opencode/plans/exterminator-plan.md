@@ -3944,6 +3944,134 @@ and +1 R5-e pin), `cargo clippy --workspace --all-targets
 --all-features -- -D warnings` clean, `cargo fmt --check` clean,
 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 --document-private-items` clean, `cargo deny check` green.
+Section 7 grep-bullet flip (docs-only, tree `79d178d0`, no code
+change): both R5-b bullets flip to SATISFIED with the criterion
+restated as reads, not literal field names. Marker dot-reads
+(`\.scope_enter|\.scope_exit`) hit only `closure.rs` (6 code
+lines plus 2 zeroing asserts); every other broad-grep hit is a
+non-interpreting field initializer, an owner-fed folding pin, a
+single-owner doc line, or a test name. `resolve_tag|parse_spelling`
+carries zero hits in `handlers.rs`, `steps.rs`, `import.rs`,
+`args.rs`, `state.rs`, and `diagnostics.rs`; the global
+`resolve_tag` stays deleted since R5-a and every production path
+resolves through the unit-scoped owners. Acceptance evidence is
+the two greps re-run on the clean tree; code gates carried from
+`79d178d0` (workspace 3115/0 across 69 suites, lib 820/0,
+clippy `-D warnings` clean, `fmt --check` clean, `doc` clean,
+`deny` green). Outstanding toward BoundProgram closeout: the
+`ExecState` bullet (harvest/alias tracking now rides
+`executed_import_sites` plus `scope_site_frames`; `HarvestEntry` /
+`HarvestBindings` types plus `func_floors` remain) and the final
+clippy/fmt/test green on the closeout tree.
+ExecState-bullet verification (docs-only, tree `79d178d0`, no code
+change): the field half flips to SATISFIED (full `ExecState`
+definition audit plus repo-wide zero-hit greps for
+`validated_modules`, `executed_alias_targets`, and alias-frame
+names; surviving `harvest_frames` are the checker's `Env`, and
+`HarvestEntry` / `HarvestBindings` survive only as projection
+types). The tracking half splits: `TYPES()` / `TYPE_DESCRIBE`
+ride `ImportSiteSet` over `SitedDirective`s plus `ScopeSet` over
+the retained `ScopeGraph` (owners cited in the bullet);
+`FUNCTIONS()` / `DESCRIBE()` still project registry views with no
+`ScopeGraph` / `BitSet` filtering, blocked per the recorded
+BitSet-3a decision (registration-order visibility; unblocked by
+nested-func binding, not by gating). No behavior change; code
+gates carried from `79d178d0`.
+N1 nested-func retention (uncommitted, first binding-program
+slice): the binder emits signatures for every live nested
+definition, and retention finds every bound body through one
+shared traversal. `collect_sigs_top` becomes recursive
+`collect_sigs` (Block interiors skipping unsatisfiable guards,
+`FuncDef` bodies lowered once, structured kind interiors via the
+single `lowered_children` owner), mirroring the scope walk's
+`FuncDef` visitation set exactly; nested rows bind
+`is_unit_top: false` with the enclosing `FuncBody` scope identity,
+so the unit-top cache gate keeps missing them and every existing
+consumer falls back exactly like before. `find_func_body`
+descends the same frames over bound steps (`Block`, `FuncDef`
+bodies, all structured kind bodies via an exhaustive no-wildcard
+kind match that fails compile on new variants, single-command
+wrappers into the wrapped kind) plus the value-block table for
+`Expr::Block` interiors, which lower outside the step tree.
+Return proofs skip non-unit-top rows (proofs land with the N2
+consumer gate; proven output is byte-identical). Visibility and
+shadowing are unchanged runtime behavior (innermost registry
+frame wins; retention holds all rows keyed by unit plus
+`(name, site)` plus scope; misses fail closed through the
+existing `eval_closure_missing` paths). Pins:
+`nested_func_sigs_bind_with_scope_identity` (block, func-in-func,
+and top-level rows with scope identity, dense walk-order syms,
+no proof rows for nested syms),
+`retained_closure_nested_block_and_arm_sigs_match_bodies`
+(end-to-end: sig-to-body agreement, gate misses, no proofs),
+extended `retained_closure_nested_func_shadow_falls_back`
+(nested shadowing row plus body lookup), reworked
+`func_sigs_skip_dead_but_bind_live_nested` (dead skipped,
+live nested bound). Neuters verified: dropping `Block` descent
+fails both binder pins; dropping kind-children descent fails the
+reworked skip test; dropping `FuncDef`-body descent fails the
+shadow test at the inner body lookup while block/arm lookups
+still pass (proving the routes independently load-bearing);
+byte-clean restores. Review remediation (uncommitted): the binder
+no longer applies unit-top-only resolution to nested rows.
+`collect_sigs` takes the unit's `SitedDirective`s; a nested row
+whose param/return spellings touch any name a non-unit-top
+`IMPORT` provides (`non_unit_top_names` single owner for the
+alias/host plus harvested-bare projection; word-overlap check,
+conservative and order-blind) skips outright, and a nested row
+the unit-top resolvers fail skips instead of aborting (`?` stays
+only for unit-top rows). Skipped rows still descend into their
+bodies, so deeper definitions bind; N2's scope-aware consumer
+gate then has nothing poisoned to read. Retention lookup drops
+the mid-search `Vec` clone: `find_func_body` / `find_in_step` /
+`find_in_kind` borrow (`Option<&[BoundStep]>`), and the single
+copy happens once in `bound_func_body` sharing into a new `Arc`.
+New pins: `nested_func_sig_unresolvable_at_unit_top_skips`
+(nested failure skips never aborts, subtree still binds),
+`nested_func_sig_shadowed_by_block_import_skips` (shadowed row
+skips even when unit-top resolution would succeed; unrelated
+nested spelling in the same unit still binds),
+`retained_closure_nested_unrelated_block_import_still_binds`
+(e2e no-over-skip: unrelated block alias never withholds the
+nested row, `INT` tag bound, body found, run ok),
+`retained_closure_nested_live_shadow_stays_statically_rejected`
+(boundary: live alias overlap fail-closes in the static layer
+before the binder, so the binder skip is load-bearing; widening
+static acceptance without scope-aware binding must update this
+pin), `retained_closure_nested_value_block_sig_matches_body`
+(e2e: `FUNC` in an `Expr::Block` value binds a sig and resolves
+its body through the `bound_blocks` loop, run ok). Expressibility
+notes (verified by experiment, pre-existing behavior unchanged
+by N1): `TYPE` aliases only parse at unit top; the parser admits
+duplicate `IMPORT` aliases only when every visible same-alias
+entry is guarded and the static layer fail-closes overlapping
+distinct shapes — so a compiling script's nested spelling always
+resolves identically at unit top and at any live scope (or the
+definition fails closed at runtime before any row is consumed).
+A nested spelling only a block-local import provides is
+statically rejected (fail-closed, unchanged pre/post N1);
+changing that acceptance is walk-order-sensitive collection,
+beyond N1's retention-only contract — the binder unit tests pin
+the skip contract at the layer N1 owns. Neuters: shadow check
+forced false fails the shadow unit test; nested resolvers back
+to `?` fails the unresolvable unit test; `bound_blocks` loop
+dropped fails the value-block pin while block/arm parity still
+passes; byte-clean restores. Gates: `cargo test --workspace
+--tests --no-fail-fast` 3122/0 across 69 suites (lib 827/0, +5 pins),
+`cargo clippy --workspace --all-targets --all-features --
+-D warnings` clean (one `collapsible_if` fixed by collapsing to a
+let-chain), `cargo fmt --check` clean, `RUSTDOCFLAGS="-D warnings"
+cargo doc --workspace --no-deps --document-private-items` clean,
+`cargo deny check` green. Flake note: one interim workspace run
+reported 3116/1 with zero code changes between runs; two
+surrounding runs plus the final verification report 3117/0 with
+zero failure lines, same parallel-load signature as the R1
+ledger flake (failing test name not captured from the
+totals-only log). Remediation verification reports 3122/0 with
+zero failure lines. Next: N2 wires the nested consumer gate
+(proofs plus `verified`-style executed-set gating) and the
+`FUNCTIONS()` / `DESCRIBE()` sourcing migration onto the bound
+retention table.
 
 ## 7. Acceptance
 
@@ -3960,15 +4088,63 @@ and +1 R5-e pin), `cargo clippy --workspace --all-targets
   hits only stale comments (fixed) plus history text; `bound_body`
   is bare `Arc` on every definition path with fail-closed
   `eval_closure_missing` gates; gates 3109/0 workspace, lib 814/0.]
-- `grep -rn "scope_enter\\|scope_exit" crates/oxdock-core/src/exec`
-  hits only `closure.rs`.
-- `grep -rn "resolve_tag\\|parse_spelling" crates/oxdock-core/src/exec`
-  hits only `type_binder.rs` / `typing.rs`. Zero hits in `handlers.rs`,
-  `steps.rs`, `import.rs`, `args.rs`.
-- `ExecState` has no `AliasTargets`, `HarvestEntry`, alias/harvest
-  frames, or `validated_modules`. Dynamic `[env:...]` tracking for
-  `TYPES()` / `TYPE_DESCRIBE()` / `FUNCS()` / `DESCRIBE()` uses
-  `BitSet<ImportSiteId>` over the `ScopeGraph`.
+- Marker reads are confined to `closure.rs`: `grep -rn
+  "\.scope_enter\|\.scope_exit" crates/oxdock-core/src/exec` hits only
+  `closure.rs`. [SATISFIED post R5-e (tree `79d178d0`): 6 code lines
+  (pre-pass depth arithmetic, fold push/pop, leaf zeroing) plus 2
+  zeroing asserts. The broad `scope_enter|scope_exit` grep still
+  names the fields outside `closure.rs`, all non-interpreting by
+  construction: parser-field initializers (every `Step` literal must
+  set both fields, including one production synthetic `Step` in
+  `steps.rs` needle sync and test `step_at` helpers), folding pins
+  that feed markers through the single owner (`type_binder`
+  Block-fold pins, the `static_check` nested-walk helper, folded-tree
+  `block_openers`), two doc lines stating the single-owner
+  invariant, and one test name. Hiding parser-owned field names
+  behind constructors would be grep-gaming renames, which this plan
+  forbids; the seam criterion is reads, and reads are confined.]
+- Production type resolution runs through the unit-scoped owners:
+  `grep -rn "resolve_tag\|parse_spelling" crates/oxdock-core/src/exec`
+  carries zero hits in `handlers.rs`, `steps.rs`, `import.rs`,
+  `args.rs`, `state.rs`, and `diagnostics.rs`. [SATISFIED post R5-a
+  through R5-e (tree `79d178d0`): `typing.rs` 19 (snapshot owner
+  plus `resolve_tag_for_unit`), `type_binder.rs` 5 (spelling owner
+  plus delegation), `static_check.rs` 9 (compile-time
+  `Checker::resolve_tag` static owner, its walk-site callers, the
+  `resolve_static_unit_tag` delegate), `native.rs` 8 (unit-scoped
+  delegations, two owner-naming docs, the one deliberate
+  `parse_spelling` import-visibility gate in `type_describe`),
+  `tests.rs` 71 (`for_unit` calls plus history notes). The global
+  `resolve_tag` is deleted; no production path resolves without a
+  unit.]
+- `ExecState` carries no `AliasTargets`-, `HarvestEntry`-,
+  alias/harvest-frame, or `validated_modules` fields; dynamic
+  `[env:...]` tracking rides `BitSet<ImportSiteId>` over the
+  `ScopeGraph` for types, with function listing outstanding-blocked.
+  [PARTIALLY SATISFIED (tree `79d178d0`, docs-only verification):
+  field audit over the `ExecState` definition (`state.rs` 71-292)
+  shows none of the four: the remaining `HarvestEntry` /
+  `HarvestBindings` names in `state.rs` are projection return and
+  local types, `AliasTargets` a doc mention, and the surviving
+  `harvest_frames` live on the checker's compile-time `Env` (the
+  static side of the seam table), never on `ExecState`;
+  `validated_modules`, `executed_alias_targets`, and every
+  alias-frame name are zero hits repo-wide in `exec`. `TYPES()`
+  filters retained `SitedDirective`s through the merged executed
+  `ImportSiteSet` (`visible_host_types_through_sites`), unit-local
+  aliases through the execution `ScopeSet`
+  (`live_type_alias_names`), and harvests through the executed-site
+  projection (`harvest_visible_for_unit`); `TYPE_DESCRIBE` resolves
+  through the same owners. `FUNCTIONS()` (the bullet's `FUNCS()`
+  spelling is stale; the builtin is `FUNCTIONS()`) and `DESCRIBE()`
+  still project the `FunctionRegistry` views (`entries_metas` clone
+  in `list_functions`, `meta(name)` lookup in `describe_function`)
+  with no `ScopeGraph` / `BitSet` filtering: retention-sourcing the
+  listing would newly list not-yet-defined funcs, and
+  defining-scope gating wrongly suppresses callees after return
+  (BitSet-3a attempt, abandoned with parity-e2e proof). Func
+  visibility follows registration order by recorded decision; the
+  migration waits on nested-func binding, not on gating.]
 - `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo fmt --check`, `cargo test --workspace --tests` green.
 

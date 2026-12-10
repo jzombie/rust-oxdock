@@ -443,9 +443,10 @@ impl RetainedClosure {
     /// Same-name overloads and shadowed nested `L::T` functions
     /// never alias; misses fall back to walk-time resolution. The
     /// `is_unit_top` flag must match too, so block, branch, loop,
-    /// and nested-`FUNC` definitions never hit the unit-top cache
-    /// gate even if a future collector binds them: their spellings
-    /// can observe non-unit-top imports the gate never checks.
+    /// and nested-`FUNC` definitions (bound with the flag false
+    /// since the collector descends) never hit the unit-top cache
+    /// gate: their spellings can observe non-unit-top imports the
+    /// gate never checks.
     pub(super) fn func_sig(
         &self,
         unit: &str,
@@ -469,49 +470,190 @@ impl RetainedClosure {
     /// definition site and name: the single owner for the raw-to-bound
     /// body projection, so file imports, harvest registrations, and
     /// frame-walk materializations share one lookup and can never
-    /// disagree. Scans the retained bound top steps for the matching
-    /// `FuncDef` (site plus name select the exact overload) and
-    /// shares its body by `Arc`; misses return `None` and callers fail
-    /// closed (no call ever runs raw).
+    /// disagree. Scans the retained bound top steps, then the
+    /// value-block bodies (a `FUNC` nested in an `Expr::Block` value
+    /// binds its signature but lowers its body into
+    /// `BoundProgramData.blocks`, never the step tree). Misses return
+    /// `None` and callers fail closed (no call ever runs raw). The
+    /// lookup borrows (no `Vec` clone mid-search); the single copy
+    /// happens once here sharing the slice into a new `Arc`.
     pub(super) fn bound_func_body(
         &self,
         unit: &str,
         name: &str,
         site: super::type_binder::DefSite,
     ) -> Option<std::sync::Arc<[super::type_binder::BoundStep]>> {
-        let steps = self.steps.get(unit)?;
-        Self::find_func_body(steps, name, site).map(std::sync::Arc::from)
-    }
-
-    /// Single owner for `FuncDef` lookup through folded `Block`
-    /// frames: depth-first search, so definitions nested inside
-    /// multi-step blocks resolve by their own site exactly like
-    /// top-level ones. Shared with the walker (which owns scope
-    /// frames) and `peel_capture_bound` (which owns capture
-    /// unwrapping); no call site restates the traversal.
-    fn find_func_body(
-        steps: &[super::type_binder::BoundStep],
-        name: &str,
-        site: super::type_binder::DefSite,
-    ) -> Option<Vec<super::type_binder::BoundStep>> {
-        for step in steps {
-            if let super::type_binder::BoundStepKind::Block { body } = &step.kind
-                && let Some(found) = Self::find_func_body(body, name, site)
-            {
-                return Some(found);
-            }
-            if let super::type_binder::BoundStepKind::FuncDef {
-                name: bound_name,
-                body,
-                ..
-            } = &step.kind
-                && bound_name == name
-                && step.site == site
-            {
-                return Some(body.clone());
+        if let Some(steps) = self.steps.get(unit)
+            && let Some(body) = Self::find_func_body(steps, name, site)
+        {
+            return Some(std::sync::Arc::from(body));
+        }
+        if let Some(blocks) = self.bound_blocks.get(unit) {
+            for entry in blocks {
+                if let Some(body) = Self::find_func_body(&entry.body, name, site) {
+                    return Some(std::sync::Arc::from(body));
+                }
             }
         }
         None
+    }
+
+    /// Single owner for `FuncDef` lookup through folded `Block`
+    /// frames, structured kind bodies, value-block bodies, and nested
+    /// `FuncDef` bodies: depth-first search, so definitions nested
+    /// anywhere the binder's sig collector walks (its `collect_sigs`
+    /// descends the same frames over `LoweredStep`) resolve by their
+    /// own site exactly like top-level ones. Shared with the walker
+    /// (which owns scope frames) and `peel_capture_bound` (which owns
+    /// capture unwrapping); no call site restates the traversal. The
+    /// kind match is exhaustive (no wildcard) so a new
+    /// body-carrying variant fails compile instead of silently
+    /// skipping retention lookup. Borrows the matched body (no clone):
+    /// the single allocation happens once in `bound_func_body` when
+    /// it shares the slice through a new `Arc`.
+    fn find_func_body<'a>(
+        steps: &'a [super::type_binder::BoundStep],
+        name: &str,
+        site: super::type_binder::DefSite,
+    ) -> Option<&'a [super::type_binder::BoundStep]> {
+        for step in steps {
+            if let Some(found) = Self::find_in_step(step, name, site) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// One bound step's `FuncDef` check plus descent: a `FuncDef`
+    /// matches on its own step site (kinds carry no site, so a bare
+    /// wrapped kind can never match, only contribute its bodies);
+    /// everything else descends through `find_in_kind`.
+    fn find_in_step<'a>(
+        step: &'a super::type_binder::BoundStep,
+        name: &str,
+        site: super::type_binder::DefSite,
+    ) -> Option<&'a [super::type_binder::BoundStep]> {
+        if let super::type_binder::BoundStepKind::FuncDef {
+            name: bound_name,
+            body,
+            ..
+        } = &step.kind
+            && *bound_name == name
+            && step.site == site
+        {
+            return Some(body.as_slice());
+        }
+        Self::find_in_kind(&step.kind, name, site)
+    }
+
+    /// One bound kind's body descent: the retention-side mirror of
+    /// the binder's `lowered_children` walk. `Block`, every
+    /// structured body carrier, and nested `FuncDef` bodies recurse;
+    /// single-command wrappers (`WithIo`, `BindCapture`) recurse into
+    /// the wrapped kind (which carries no site, so it only
+    /// contributes deeper bodies). Inline `Expr::Block` value bodies
+    /// never appear here (they lower into `BoundProgramData.blocks`,
+    /// searched separately in `bound_func_body`); every other shape
+    /// the binder walks is covered.
+    fn find_in_kind<'a>(
+        kind: &'a super::type_binder::BoundStepKind,
+        name: &str,
+        site: super::type_binder::DefSite,
+    ) -> Option<&'a [super::type_binder::BoundStep]> {
+        use super::type_binder::BoundStepKind;
+        match kind {
+            BoundStepKind::Block { body }
+            | BoundStepKind::FuncDef { body, .. }
+            | BoundStepKind::BindAsync { body, .. }
+            | BoundStepKind::Isolated { body, .. }
+            | BoundStepKind::While { body, .. }
+            | BoundStepKind::For { body, .. }
+            | BoundStepKind::Timeout { body, .. }
+            | BoundStepKind::Fail { body, .. }
+            | BoundStepKind::AsyncBlock { body, .. }
+            | BoundStepKind::RemoteBlock { body, .. } => Self::find_func_body(body, name, site),
+            BoundStepKind::If {
+                then_body,
+                else_ifs,
+                else_body,
+                ..
+            } => {
+                if let Some(found) = Self::find_func_body(then_body, name, site) {
+                    return Some(found);
+                }
+                for arm in else_ifs {
+                    if let Some(found) = Self::find_func_body(&arm.body, name, site) {
+                        return Some(found);
+                    }
+                }
+                if let Some(arm) = else_body {
+                    return Self::find_func_body(arm, name, site);
+                }
+                None
+            }
+            BoundStepKind::Switch {
+                cases,
+                default_body,
+                ..
+            } => {
+                for case in cases {
+                    if let Some(found) = Self::find_func_body(&case.body, name, site) {
+                        return Some(found);
+                    }
+                }
+                if let Some(arm) = default_body {
+                    return Self::find_func_body(arm, name, site);
+                }
+                None
+            }
+            BoundStepKind::WithIo { cmd, .. } | BoundStepKind::BindCapture { cmd, .. } => {
+                Self::find_in_kind(cmd, name, site)
+            }
+            BoundStepKind::Echo(_)
+            | BoundStepKind::Env { .. }
+            | BoundStepKind::Run(_)
+            | BoundStepKind::Workdir(_)
+            | BoundStepKind::Mkdir(_)
+            | BoundStepKind::Exit(_)
+            | BoundStepKind::Sleep { .. }
+            | BoundStepKind::Write { .. }
+            | BoundStepKind::Append { .. }
+            | BoundStepKind::SetExecutable(_)
+            | BoundStepKind::AppendLine { .. }
+            | BoundStepKind::Remove { .. }
+            | BoundStepKind::Install { .. }
+            | BoundStepKind::Symlink { .. }
+            | BoundStepKind::Ls(_)
+            | BoundStepKind::Read(_)
+            | BoundStepKind::Archive { .. }
+            | BoundStepKind::Unarchive { .. }
+            | BoundStepKind::CopyGit { .. }
+            | BoundStepKind::Workspace(_)
+            | BoundStepKind::InheritEnv { .. }
+            | BoundStepKind::IsolatedInheritEnv { .. }
+            | BoundStepKind::ReadLine { .. }
+            | BoundStepKind::Prompt { .. }
+            | BoundStepKind::Set { .. }
+            | BoundStepKind::Await { .. }
+            | BoundStepKind::Cancel { .. }
+            | BoundStepKind::TypeAlias
+            | BoundStepKind::Copy { .. }
+            | BoundStepKind::RunExec { .. }
+            | BoundStepKind::ListAppend { .. }
+            | BoundStepKind::AssertEq { .. }
+            | BoundStepKind::AssertNe { .. }
+            | BoundStepKind::AssertContains { .. }
+            | BoundStepKind::Expand { .. }
+            | BoundStepKind::Bind { .. }
+            | BoundStepKind::BindAwait { .. }
+            | BoundStepKind::Break
+            | BoundStepKind::Continue
+            | BoundStepKind::Return { .. }
+            | BoundStepKind::Call { .. }
+            | BoundStepKind::ImportFile { .. }
+            | BoundStepKind::ImportFuncs { .. }
+            | BoundStepKind::WithIoBlock { .. } => None,
+        }
     }
 
     /// Retained bound body for one expression-inline block by exact
