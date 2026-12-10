@@ -165,7 +165,7 @@ impl<P: ProcessManager> McpSession<P> {
             .steps
             .get(super::import::ENTRY_UNIT)
             .ok_or_else(|| super::diagnostics::eval_closure_missing(super::import::ENTRY_UNIT))?;
-        if bound.len() != parsed.steps.len() {
+        if super::type_binder::bound_leaf_count(bound) != parsed.steps.len() {
             return Err(super::diagnostics::eval_closure_missing_scope_diverged());
         }
         let flow = super::steps::execute_bound_program(super::steps::BoundProgramArgs {

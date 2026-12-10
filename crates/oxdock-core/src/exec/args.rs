@@ -453,18 +453,8 @@ pub(crate) fn resolve_arg_state<P: ProcessManager>(
     }
 }
 
-/// Resolve an [`Arg`] : handles all variants.
-pub(crate) fn resolve_arg<P: ProcessManager>(
-    arg: &Arg,
-    cx: &mut StepCtx<'_, P>,
-) -> DiagnosticResult<String> {
-    let site = cx.site;
-    resolve_arg_at(arg, site, cx)
-}
-
 /// Resolve an [`Arg`] as if executing at `site`: single owner for
-/// site-override resolution alongside [`resolve_arg`], so the two
-/// can never disagree on variant handling. Remote transfer
+/// site-override resolution. Remote transfer
 /// declarations evaluate body-step args under their declaring
 /// step's site while the dispatch site names the `REMOTE` wrapper;
 /// every other caller resolves under its own dispatch site.
@@ -554,19 +544,7 @@ pub(crate) fn resolve_bound_arg<P: ProcessManager>(
     }
 }
 
-/// Resolve an optional [`Arg`]. Returns `Ok(None)` when `None` is passed.
-pub(crate) fn resolve_arg_opt<P: ProcessManager>(
-    arg: &Option<Arg>,
-    cx: &mut StepCtx<'_, P>,
-) -> DiagnosticResult<Option<String>> {
-    match arg {
-        Some(a) => resolve_arg(a, cx).map(Some),
-        None => Ok(None),
-    }
-}
-
-/// Resolve an optional [`super::type_binder::BoundArg`]: the bound twin of
-/// `resolve_arg_opt`, same `None`-passthrough, byte-identical
+/// Resolve an optional [`super::type_binder::BoundArg`] with the same `None`-passthrough, byte-identical
 /// diagnostics. Optional-contents leaves (`Write`, `Append`) ride
 /// this instead of restating the match at the dispatch site.
 pub(crate) fn resolve_bound_arg_opt<P: ProcessManager>(
@@ -579,22 +557,7 @@ pub(crate) fn resolve_bound_arg_opt<P: ProcessManager>(
     }
 }
 
-/// Evaluate an assertion operand to a typed [`Value`]: expressions
-/// evaluate (variables, key-paths, calls, pre-typed literals); strings,
-/// templates, and parts render to `String`. This is what makes
-/// `ASSERT_EQ`/`ASSERT_NE` strict: no coercion happens here.
-pub(crate) fn evaluate_assert_operand<P: ProcessManager>(
-    arg: &Arg,
-    cx: &mut StepCtx<'_, P>,
-) -> DiagnosticResult<Value> {
-    match arg {
-        Arg::Expr(expr) => evaluate_expr(expr, cx),
-        _ => Ok(Value::string(resolve_arg(arg, cx)?)),
-    }
-}
-
-/// Evaluate a pre-lowered assertion operand to a typed [`Value`]: the
-/// bound twin of [`evaluate_assert_operand`], same strict rule
+/// Evaluate a pre-lowered assertion operand to a typed [`Value`] with the same strict rule
 /// (expressions evaluate, templates render to `String`, no coercion).
 /// Operand leaves (`ListAppend`, later asserts) ride this instead of
 /// restating the match at the dispatch site.
@@ -608,19 +571,7 @@ pub(crate) fn evaluate_bound_assert_operand<P: ProcessManager>(
     }
 }
 
-/// Resolve a list of `(name, Arg)` override pairs.
-pub(crate) fn resolve_overrides<P: ProcessManager>(
-    overrides: &[(String, Arg)],
-    cx: &mut StepCtx<'_, P>,
-) -> DiagnosticResult<Vec<(String, String)>> {
-    overrides
-        .iter()
-        .map(|(k, v)| resolve_arg(v, cx).map(|val| (k.clone(), val)))
-        .collect()
-}
-
-/// Resolve a list of pre-lowered `(name, BoundArg)` override pairs:
-/// the bound twin of `resolve_overrides`, same order plus key clone,
+/// Resolve a list of pre-lowered `(name, BoundArg)` override pairs with the same order plus key clone,
 /// byte-identical diagnostics. `Expand` rides this instead of
 /// restating the map at the dispatch site.
 pub(crate) fn resolve_bound_overrides<P: ProcessManager>(
@@ -634,10 +585,8 @@ pub(crate) fn resolve_bound_overrides<P: ProcessManager>(
 }
 
 /// Parse an already-resolved string to an integer, enforcing the
-/// declared `int` type. Single owner for the strip-plus-parse tail
-/// shared by the raw and bound int resolvers, so both agree on digit
-/// separators and diagnostics by construction until the raw resolver
-/// retires with `execute_steps`.
+/// declared `int` type. Single owner for the strip-plus-parse tail,
+/// so digit separators and diagnostics agree by construction.
 fn parse_resolved_int(resolved: DiagnosticResult<String>) -> DiagnosticResult<i64> {
     let resolved = resolved.map_err(|err| args_diag::eval_int_arg_resolve(&err))?;
     oxdock_parser::command::strip_digit_separators(&resolved)
@@ -645,28 +594,7 @@ fn parse_resolved_int(resolved: DiagnosticResult<String>) -> DiagnosticResult<i6
         .map_err(|_| args_diag::eval_expected_int(&resolved))
 }
 
-/// Resolve an [`Arg`] to an integer, enforcing the declared `int` type
-/// on the interpolated value. Dynamics (`$var`, templates) validate
-/// here : lower time only sees their unevaluated form.
-pub(crate) fn resolve_arg_as_int<P: ProcessManager>(
-    arg: &Arg,
-    cx: &mut StepCtx<'_, P>,
-) -> DiagnosticResult<i64> {
-    parse_resolved_int(resolve_arg(arg, cx))
-}
-
-/// Resolve an [`Arg`] to a duration, enforcing the declared `duration`
-/// type on the interpolated value. Same lower/runtime split as ints.
-pub(crate) fn resolve_arg_as_duration<P: ProcessManager>(
-    arg: &Arg,
-    cx: &mut StepCtx<'_, P>,
-) -> DiagnosticResult<std::time::Duration> {
-    let resolved = resolve_arg(arg, cx)?;
-    oxdock_parser::command::parse_duration(&resolved)
-}
-
-/// Resolve a [`super::type_binder::BoundArg`] to an integer: the bound twin of
-/// `resolve_arg_as_int`, sharing the strip-plus-parse tail owner,
+/// Resolve a [`super::type_binder::BoundArg`] to an integer, sharing the strip-plus-parse tail owner,
 /// byte-identical diagnostics. Scalar-converting leaves (`Exit`) ride
 /// this instead of restating the sequence at the dispatch site.
 pub(crate) fn resolve_bound_arg_as_int<P: ProcessManager>(
@@ -676,8 +604,7 @@ pub(crate) fn resolve_bound_arg_as_int<P: ProcessManager>(
     parse_resolved_int(resolve_bound_arg(arg, cx))
 }
 
-/// Resolve a [`super::type_binder::BoundArg`] to a duration: the bound twin of
-/// `resolve_arg_as_duration`, same parser owner, byte-identical
+/// Resolve a [`super::type_binder::BoundArg`] to a duration with the same parser owner, byte-identical
 /// diagnostics. Scalar-converting leaves (`Sleep`) ride this instead
 /// of restating the resolve-plus-parse sequence at the dispatch site.
 pub(crate) fn resolve_bound_arg_as_duration<P: ProcessManager>(

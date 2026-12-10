@@ -279,17 +279,15 @@ pub enum BoundArgPart {
     Expr(oxdock_parser::Expr),
 }
 
-/// One bound top-level step: the common header (dispatch site,
-/// guard, scope counts) plus the per-kind payload. The header lives
-/// once on the struct, never repeated per variant, so a new migrated
-/// leaf adds only its payload arm. Every field is read by the bound
-/// driver or dispatch; nothing speculative rides along.
+/// One bound top-level step: the dispatch site, guard, plus the
+/// per-kind payload. Scopes ride `Block` nesting, never flat
+/// counts, so a new leaf adds only its payload arm. Every field is
+/// read by the bound driver or dispatch; nothing speculative rides
+/// along.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoundStep {
     pub site: DefSite,
     pub guard: Option<GuardExpr>,
-    pub scope_enter: usize,
-    pub scope_exit: usize,
     pub kind: BoundStepKind,
 }
 
@@ -451,10 +449,9 @@ pub enum BoundStepKind {
         task_var: String,
     },
     /// Capture bind: `LET $v: T = <cmd>` binds its header once by
-    /// clone and its single command recursively, so an inner migrated
-    /// leaf dispatches bound (an unmigrated inner rides the `Legacy`
-    /// raw re-dispatch through the carried raw command). Evaluation
-    /// stays in the shared capture owner, byte-identical to raw.
+    /// clone and its single command recursively, so the inner dispatches
+    /// bound through `dispatch_bound_kind` with the carried raw command.
+    /// Evaluation stays in the shared capture owner, byte-identical to raw.
     BindCapture {
         var: String,
         decl_type: String,
@@ -462,10 +459,9 @@ pub enum BoundStepKind {
         cmd: Box<BoundStepKind>,
     },
     /// Async bind: `LET $var: TYPE = ASYNC { ... }` binds its
-    /// header once by clone and its task body recursively, so an
-    /// inner migrated leaf dispatches bound in the worker thread (an
-    /// unmigrated inner rides the `Legacy` raw re-dispatch through
-    /// the carried raw body). Evaluation stays in the shared async
+    /// header once by clone and its task body recursively, so the inner
+    /// dispatches bound in the worker thread through `dispatch_bound_kind`
+    /// with the carried raw body. Evaluation stays in the shared async
     /// owner, byte-identical to raw.
     BindAsync {
         var: String,
@@ -479,29 +475,28 @@ pub enum BoundStepKind {
         expr: oxdock_parser::Expr,
     },
     /// Scoped body carrier: `ISOLATED` binds its body recursively, so
-    /// inner leaves dispatch bound (unmigrated inner compounds ride
-    /// the `Legacy` raw re-dispatch through the carried raw slice).
-    /// The first compound family; body-less leaves stay flat.
+    /// inner leaves dispatch bound through `dispatch_bound_kind` with
+    /// the carried raw slice. The first compound family; body-less
+    /// leaves stay flat.
     Isolated {
         body: Vec<BoundStep>,
     },
     /// Loop carrier: `WHILE` binds its condition once (evaluation
     /// stays in the arg reader, byte-identical to raw) and its body
-    /// recursively, so inner leaves dispatch bound (unmigrated inner
-    /// compounds ride the `Legacy` raw re-dispatch through the carried
-    /// raw slice). The per-iteration scope frame rides the shared
-    /// scoped runners, never a duplicated arm rule.
+    /// recursively, so inner leaves dispatch bound through
+    /// `dispatch_bound_kind` with the carried raw slice. The
+    /// per-iteration scope frame rides the shared scoped runners, never
+    /// a duplicated arm rule.
     While {
         cond: oxdock_parser::Expr,
         body: Vec<BoundStep>,
     },
     /// Branch carrier: `IF` binds its head condition once and every
-    /// branch body recursively, so inner leaves dispatch bound
-    /// (unmigrated inner compounds ride the `Legacy` raw re-dispatch
-    /// through the carried raw slices). Branch selection stays in the
-    /// shared handler owner, byte-identical to raw; each winning body
-    /// runs through the shared scoped runners, never a duplicated
-    /// frame rule.
+    /// branch body recursively, so inner leaves dispatch bound through
+    /// `dispatch_bound_kind` with the carried raw slices. Branch
+    /// selection stays in the shared handler owner, byte-identical to
+    /// raw; each winning body runs through the shared scoped runners,
+    /// never a duplicated frame rule.
     If {
         cond: oxdock_parser::Expr,
         then_body: Vec<BoundStep>,
@@ -511,9 +506,8 @@ pub enum BoundStepKind {
     /// Loop carrier: `FOR` binds its head expression once (evaluation
     /// stays in the shared arg reader, byte-identical to raw), clones
     /// the loop-variable spellings once, and binds its body
-    /// recursively, so inner leaves dispatch bound (unmigrated inner
-    /// compounds ride the `Legacy` raw re-dispatch through the carried
-    /// raw slice). Enumeration, per-iteration declarations, and the
+    /// recursively, so inner leaves dispatch bound through
+    /// `dispatch_bound_kind` with the carried raw slice. Enumeration, per-iteration declarations, and the
     /// `Break`-consumes / `Return`-propagates mapping stay in the
     /// shared handler owner; the per-iteration scope frame rides the
     /// same enter-plus-restore rule as raw, never a duplicated arm.
@@ -528,9 +522,8 @@ pub enum BoundStepKind {
     /// Deadline carrier: `TIMEOUT` pre-lowers its duration once
     /// (resolution stays in the shared arg reader, byte-identical to
     /// raw) and binds its body recursively, so inner leaves dispatch
-    /// bound (unmigrated inner compounds ride the `Legacy` raw
-    /// re-dispatch through the carried raw slice). Arming, scoped
-    /// execution, and disarming stay in the shared handler owner, so
+    /// bound through `dispatch_bound_kind` with the carried raw slice.
+    /// Arming, scoped execution, and disarming stay in the shared handler owner, so
     /// the deadline lifecycle lives once no matter how many executors
     /// ride below; `Flow` propagates unexamined, exactly like raw.
     Timeout {
@@ -541,9 +534,8 @@ pub enum BoundStepKind {
     /// message once (resolution stays in the shared arg readers,
     /// byte-identical to raw, and runs after the body exactly like
     /// raw) and binds its body recursively, so inner leaves dispatch
-    /// bound (unmigrated inner compounds ride the `Legacy` raw
-    /// re-dispatch through the carried raw slice). The stdout reroute,
-    /// body-first ordering, and exit path stay in the shared handler
+    /// bound through `dispatch_bound_kind` with the carried raw slice.
+    /// The stdout reroute, body-first ordering, and exit path stay in the shared handler
     /// owner, so the failure lifecycle lives once no matter how many
     /// executors ride below; non-`Done` body flow returns before arg
     /// resolution, exactly like raw.
@@ -555,8 +547,7 @@ pub enum BoundStepKind {
     /// Branch carrier: `SWITCH` binds its discriminant (when present)
     /// once and every arm (each `CASE` value list plus body, the
     /// `DEFAULT` body) recursively, so inner leaves dispatch bound
-    /// (unmigrated inner compounds ride the `Legacy` raw re-dispatch
-    /// through the carried raw slices). Arm selection stays in the
+    /// through `dispatch_bound_kind` with the carried raw slices. Arm selection stays in the
     /// shared handler owner, byte-identical to raw; the winning body
     /// runs through the shared scoped runners, never a duplicated
     /// frame rule. `BREAK` is consumed into `Done` here so an
@@ -568,9 +559,8 @@ pub enum BoundStepKind {
         default_body: Option<Vec<BoundStep>>,
     },
     /// Stream-override wrapper: `WITH_IO` binds its single wrapped
-    /// command recursively, so an inner migrated leaf dispatches bound
-    /// (an unmigrated inner rides the `Legacy` raw re-dispatch through
-    /// the carried raw command). Bindings clone verbatim: pipe
+    /// command recursively, so the inner dispatches bound through
+    /// `dispatch_bound_kind` with the carried raw command. Bindings clone verbatim: pipe
     /// endpoints are runtime `$var` lookups against live state, never
     /// lowered. Stream resolution plus the terminal rule stay in the
     /// shared handler owner, byte-identical to raw; the inner runs
@@ -621,9 +611,8 @@ pub enum BoundStepKind {
         bindings: Vec<oxdock_parser::IoBinding>,
     },
     /// Fire-and-forget spawn: `ASYNC` binds its body recursively, so
-    /// an inner migrated leaf dispatches bound in the worker thread
-    /// (an unmigrated inner rides the `Legacy` raw re-dispatch
-    /// through the carried raw body). Evaluation stays in the shared
+    /// the inner dispatches bound in the worker thread through
+    /// `dispatch_bound_kind` with the carried raw body. Evaluation stays in the shared
     /// spawn owner, byte-identical to raw: keepers, state fork, and
     /// the flow-crosses-async mapping live once.
     AsyncBlock {
@@ -631,9 +620,8 @@ pub enum BoundStepKind {
     },
     /// Sealed remote body: `REMOTE` binds its header (target plus
     /// declared vars plus env names) once by clone and its body
-    /// recursively, so an inner migrated leaf dispatches bound in
-    /// guest mode (an unmigrated inner rides the `Legacy` raw
-    /// re-dispatch through the carried raw body). Host-mode shipping
+    /// recursively, so the inner dispatches bound in guest mode through
+    /// `dispatch_bound_kind` with the carried raw body. Host-mode shipping
     /// (script render plus transfer declarations plus transport)
     /// reads the raw mirror verbatim through the shared remote
     /// owner, byte-identical to raw.
@@ -645,8 +633,8 @@ pub enum BoundStepKind {
     },
     /// Function definition: `FUNC` binds its header (name plus param
     /// spellings plus return spelling plus async flag) once by clone
-    /// and its body recursively, so an inner migrated leaf dispatches
-    /// bound at call time. Definition stores both the raw body (spans,
+    /// and its body recursively, so the inner dispatches bound at call
+    /// time. Definition stores both the raw body (spans,
     /// keeper walks, needle bookkeeping ride raw) and the bound body
     /// (dispatch rides bound) through the shared define owner,
     /// byte-identical to raw. Docs ride parser-only and never lower.
@@ -657,12 +645,22 @@ pub enum BoundStepKind {
         is_async: bool,
         body: Vec<BoundStep>,
     },
+    /// Bare-block scope frame: flat markers fold here through the
+    /// same stack owner, so the driver pushes one mapped scope
+    /// around the body instead of counting flat markers. The outer
+    /// carries the opener site with no guard; each inner leaf carries
+    /// its own site and guard. Keeper, needles, and error spans key
+    /// by raw position in depth-first leaf order, which matches raw
+    /// order by construction.
+    Block {
+        body: Vec<BoundStep>,
+    },
 }
 
 impl BoundStep {
-    /// Single needle-sync owner for the bound loop: migrated
+    /// Single needle-sync owner for the bound loop: bound
     /// env-mutating leaves keep the raw needle rule, every other
-    /// migrated leaf skips it. A new migrated leaf adds one arm here, never a restated
+    /// leaf skips it. A new leaf adds one arm here, never a restated
     /// `matches!` at the dispatch site.
     pub(crate) fn sync_env_needles(&self) -> bool {
         match &self.kind {
@@ -719,7 +717,8 @@ impl BoundStep {
             | BoundStepKind::WithIoBlock { .. }
             | BoundStepKind::AsyncBlock { .. }
             | BoundStepKind::RemoteBlock { .. }
-            | BoundStepKind::FuncDef { .. } => false,
+            | BoundStepKind::FuncDef { .. }
+            | BoundStepKind::Block { .. } => false,
             BoundStepKind::Env { .. }
             | BoundStepKind::InheritEnv { .. }
             | BoundStepKind::IsolatedInheritEnv { .. } => true,
@@ -768,25 +767,53 @@ pub(crate) fn lower_bound_assert_target(target: &oxdock_parser::AssertTarget) ->
     }
 }
 
-/// Single lowering owner for one top-level step: every kind
-/// pre-lowers through the kind owner below (exhaustive, no wildcard).
-/// The header (site, guard, scope counts) lifts once per step
-/// regardless of kind, so the bound sequence stays 1:1 with the raw
-/// top-level slice by construction.
+/// Single lowering owner for flat steps: fold once through
+/// `closure::lower_blocks` (the single `scope_enter` / `scope_exit`
+/// reader), then map the folded tree below. Depth-first leaf order
+/// matches raw order by construction, so the driver maps keeper,
+/// needles, and error spans by raw cursor with no stored index.
 pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep> {
-    steps
+    lower_bound_from_lowered(&super::closure::lower_blocks(steps))
+}
+
+/// Folded-tree map behind `lower_bound_steps`: one leaf per
+/// `LoweredStep::Leaf` (site plus guard plus kind), one `Block`
+/// frame per `LoweredStep::Block` (folded site plus folded guard,
+/// body recursed). Carries the folded guard verbatim
+/// (`lower_blocks` never emits guarded blocks today; synthetic
+/// trees may).
+fn lower_bound_from_lowered(lowered: &[LoweredStep]) -> Vec<BoundStep> {
+    lowered
         .iter()
-        .map(|step| {
-            let kind = lower_bound_kind(&step.kind);
-            BoundStep {
+        .map(|node| match node {
+            LoweredStep::Leaf(step) => BoundStep {
                 site: DefSite::from_step(step),
                 guard: step.guard.clone(),
-                scope_enter: step.scope_enter,
-                scope_exit: step.scope_exit,
-                kind,
-            }
+                kind: lower_bound_kind(&step.kind),
+            },
+            LoweredStep::Block { guard, body, site } => BoundStep {
+                site: *site,
+                guard: guard.clone(),
+                kind: BoundStepKind::Block {
+                    body: lower_bound_from_lowered(body),
+                },
+            },
         })
         .collect()
+}
+
+/// Leaf count for the bound tree: single owner for the
+/// length-divergence tripwire, so the driver fails closed when the
+/// folded leaf count disagrees with the raw slice length. Blocks
+/// recurse, leaves count one.
+pub(crate) fn bound_leaf_count(bound: &[BoundStep]) -> usize {
+    bound
+        .iter()
+        .map(|step| match &step.kind {
+            BoundStepKind::Block { body } => bound_leaf_count(body),
+            _ => 1,
+        })
+        .sum()
 }
 
 /// Single kind-structure owner for the lowering walk: one `StepKind`
@@ -794,7 +821,9 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
 /// single-command wrappers (`WITH_IO`) ride it for the wrapped
 /// command, so the wrapped structure lowers through the same owner
 /// and bound stays 1:1 with raw at every depth with no second walk.
-fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
+/// Test-only single-step pins ride it directly to lower one hand-built
+/// kind for `dispatch_bound_kind`.
+pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
     match kind {
         StepKind::Echo(arg) => BoundStepKind::Echo(lower_bound_arg(arg)),
         StepKind::Env { key, value } => BoundStepKind::Env {
@@ -1536,12 +1565,12 @@ pub struct BoundFuncSig {
     pub return_tag: TypeTag,
     pub scope: ScopeId,
     /// True when the `FUNC` statement sits at unit top. The collector
-    /// visits unit-root leaves only (block, branch, loop-body, and
-    /// nested-`FUNC` definitions skip binding), so this is always true
-    /// today; the flag pins the invariant so a future collector that
-    /// descends into blocks cannot serve non-unit-top spellings
-    /// through the unit-top cache gate, which never checks the
-    /// non-unit-top imports those spellings can observe.
+    /// descends into blocks, kind bodies, and `FUNC` bodies (mirroring
+    /// the scope walk's `FuncDef` visitation exactly), so nested
+    /// definitions bind with this false; the unit-top-only read
+    /// (`func_sig`) requires true, so nested spellings never ride
+    /// the gate that never checks the non-unit-top imports they can
+    /// observe.
     pub is_unit_top: bool,
     pub is_async: bool,
     pub site: DefSite,
@@ -1565,13 +1594,110 @@ pub fn bind_unit_func_sigs(
         &[oxdock_parser::SpelledParam],
     ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>>,
     resolve_return: &mut impl FnMut(&str, &str) -> DiagnosticResult<TypeTag>,
+    directives: &[SitedDirective],
 ) -> DiagnosticResult<Vec<BoundFuncSig>> {
     let mut out = Vec::new();
-    collect_sigs_top(lowered, scopes, resolve_params, resolve_return, &mut out)?;
+    // Hoisted once per unit: the non-unit-top alias/host/bare set is
+    // built here (borrowed `&str`s, zero clones) and threaded through
+    // the whole recursion, so `nested_sig_shadowed` never rebuilds
+    // it per nested `FuncDef`.
+    let provided = provided_names(directives);
+    collect_sigs(
+        lowered,
+        scopes,
+        resolve_params,
+        resolve_return,
+        true,
+        &provided,
+        &mut out,
+    )?;
     Ok(out)
 }
 
-fn collect_sigs_top(
+/// Names a non-unit-top `IMPORT` provides: its alias (or host name)
+/// plus harvested bare type names. Single owner for the shadow
+/// projection, so the skip check never restates the
+/// four-variant match. Borrows (zero clones): the hoisted set in
+/// `bind_unit_func_sigs` owns the only traversal.
+fn non_unit_top_names(directive: &super::closure::ImportDirective) -> (Option<&str>, Vec<&str>) {
+    match directive {
+        super::closure::ImportDirective::HostModule { host, .. } => {
+            (Some(host.as_str()), Vec::new())
+        }
+        super::closure::ImportDirective::HostTypes { alias, types, .. } => {
+            (alias.as_deref(), types.iter().map(String::as_str).collect())
+        }
+        super::closure::ImportDirective::FileFull { alias, .. } => {
+            (Some(alias.as_str()), Vec::new())
+        }
+        super::closure::ImportDirective::FileHarvest { alias, types, .. } => {
+            (alias.as_deref(), types.iter().map(String::as_str).collect())
+        }
+    }
+}
+
+/// Hoisted shadow set: every name any non-unit-top `IMPORT`
+/// provides, borrowed from the directives (no clones). Built once
+/// in `bind_unit_func_sigs`, shared by the whole `collect_sigs`
+/// recursion.
+fn provided_names(directives: &[SitedDirective]) -> HashSet<&str> {
+    let mut provided: HashSet<&str> = HashSet::new();
+    for sited in directives.iter().filter(|sited| !sited.is_unit_top) {
+        let (alias, bare) = non_unit_top_names(&sited.directive);
+        if let Some(name) = alias {
+            provided.insert(name);
+        }
+        for name in bare {
+            provided.insert(name);
+        }
+    }
+    provided
+}
+
+/// Whether a nested `FUNC`'s spellings touch a name a non-unit-top
+/// `IMPORT` provides: any word token of its param/return spellings
+/// matching a block- or call-local alias, host, or harvested bare
+/// name. Conservative (word overlap, not scope-exact): a hit skips
+/// the nested row instead of storing the outer unit-top tag, and
+/// the runtime spelling fallback resolves it exactly like before
+/// N1. No new failure modes: over-skipping only withholds rows
+/// whose consumers stay gated off.
+fn nested_sig_shadowed(
+    params: &[oxdock_parser::SpelledParam],
+    return_spelling: &str,
+    provided: &HashSet<&str>,
+) -> bool {
+    if provided.is_empty() {
+        return false;
+    }
+    let mut spellings: Vec<&str> = params
+        .iter()
+        .map(|param| param.type_spelling.as_str())
+        .collect();
+    spellings.push(return_spelling);
+    for spelling in spellings {
+        for token in spelling.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+            if !token.is_empty() && provided.contains(token) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Recursive `FuncDef` collector: the binder half of the shared
+/// discovery rule. Descends `Block` frames (skipping unsatisfiable
+/// guards exactly like the scope walk), `FUNC` bodies (lowered once
+/// here, mirroring `walk_leaf`), and structured kind interiors
+/// through the single `lowered_children` owner (`IF` arms, loops,
+/// `TIMEOUT`/`FAIL`/`ISOLATED`/`ASYNC`/`REMOTE` bodies). `is_unit_top`
+/// is true only for unit-root leaves; every deeper level binds
+/// false, so the unit-top cache gate can never serve a nested
+/// spelling. Mirrors the scope walk's `FuncDef` visitation set
+/// exactly, so `func_scope_id` hits every emitted row and the
+/// retention lookup (`find_func_body`, which descends the same
+/// frames over bound steps) finds every bound body.
+fn collect_sigs(
     lowered: &[LoweredStep],
     scopes: &ScopeGraph,
     resolve_params: &mut impl FnMut(
@@ -1579,42 +1705,116 @@ fn collect_sigs_top(
         &[oxdock_parser::SpelledParam],
     ) -> DiagnosticResult<Vec<(String, TypeTag, bool)>>,
     resolve_return: &mut impl FnMut(&str, &str) -> DiagnosticResult<TypeTag>,
+    is_unit_top: bool,
+    provided: &HashSet<&str>,
     out: &mut Vec<BoundFuncSig>,
 ) -> DiagnosticResult<()> {
     for node in lowered {
-        let LoweredStep::Leaf(step) = node else {
-            continue;
-        };
-        if !step_live(step) {
-            continue;
+        match node {
+            LoweredStep::Block { body, guard, .. } => {
+                if guard
+                    .as_ref()
+                    .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                {
+                    continue;
+                }
+                collect_sigs(
+                    body,
+                    scopes,
+                    resolve_params,
+                    resolve_return,
+                    false,
+                    provided,
+                    out,
+                )?;
+            }
+            LoweredStep::Leaf(step) => {
+                if !step_live(step) {
+                    continue;
+                }
+                if let StepKind::FuncDef {
+                    name,
+                    params,
+                    return_type,
+                    is_async,
+                    body,
+                    ..
+                } = &step.kind
+                {
+                    // Nested rows never abort the closure and never
+                    // store an outer tag: a spelling a non-unit-top
+                    // `IMPORT` provides skips outright (the runtime
+                    // spelling fallback resolves it exactly like
+                    // before N1), and a unit-top failure skips instead
+                    // of failing closed (order/guard-conditional
+                    // locals the unit-top tables cannot see). Only
+                    // unit-top rows fail closed here. Skipped rows
+                    // still descend into their bodies below, so deeper
+                    // definitions bind; N2's scope-aware consumer gate
+                    // then has nothing poisoned to read.
+                    let shadowed =
+                        !is_unit_top && nested_sig_shadowed(params, return_type, provided);
+                    let pair = if shadowed {
+                        None
+                    } else if is_unit_top {
+                        Some((
+                            resolve_params(name, params)?,
+                            resolve_return(name, return_type)?,
+                        ))
+                    } else {
+                        match resolve_params(name, params) {
+                            Ok(resolved) => match resolve_return(name, return_type) {
+                                Ok(return_tag) => Some((resolved, return_tag)),
+                                Err(_) => None,
+                            },
+                            Err(_) => None,
+                        }
+                    };
+                    if let Some((resolved, return_tag)) = pair {
+                        let Some(scope) = func_scope_id(scopes, name, DefSite::from_step(step))
+                        else {
+                            return Err(super::diagnostics::eval_closure_missing_func_scope(name));
+                        };
+                        out.push(BoundFuncSig {
+                            sym: FuncSymId(out.len() as u32),
+                            name: name.clone(),
+                            params: resolved,
+                            return_tag,
+                            scope,
+                            is_unit_top,
+                            is_async: *is_async,
+                            site: DefSite::from_step(step),
+                        });
+                    }
+                    // `FUNC`-in-`FUNC`: the inner body lowers once here
+                    // (mirroring `walk_leaf`), never through the kind
+                    // pass below, so the visitation set stays exactly
+                    // the scope walk's.
+                    let lowered_body = super::closure::lower_blocks(body);
+                    collect_sigs(
+                        &lowered_body,
+                        scopes,
+                        resolve_params,
+                        resolve_return,
+                        false,
+                        provided,
+                        out,
+                    )?;
+                    continue;
+                }
+                for lowered_body in super::closure::lowered_children(&step.kind) {
+                    collect_sigs(
+                        &lowered_body,
+                        scopes,
+                        resolve_params,
+                        resolve_return,
+                        false,
+                        provided,
+                        out,
+                    )?;
+                }
+            }
         }
-        let StepKind::FuncDef {
-            name,
-            params,
-            return_type,
-            is_async,
-            ..
-        } = &step.kind
-        else {
-            continue;
-        };
-        let resolved = resolve_params(name, params)?;
-        let return_tag = resolve_return(name, return_type)?;
-        let Some(scope) = func_scope_id(scopes, name, DefSite::from_step(step)) else {
-            return Err(super::diagnostics::eval_closure_missing_func_scope(name));
-        };
-        out.push(BoundFuncSig {
-            sym: FuncSymId(out.len() as u32),
-            name: name.clone(),
-            params: resolved,
-            return_tag,
-            scope,
-            // The collector visits unit-root leaves only: every
-            // emitted signature is a unit-top declaration.
-            is_unit_top: true,
-            is_async: *is_async,
-            site: DefSite::from_step(step),
-        });
     }
     Ok(())
 }
@@ -2419,19 +2619,24 @@ fn resolve_sig_return(
         })
 }
 
-/// Bind every unit-top `FUNC` signature through the seed: the two
+/// Bind every `FUNC` signature through the seed: the two
 /// named resolvers above serve `bind_unit_func_sigs`, so the
-/// closure builder owns no spelling logic.
+/// closure builder owns no spelling logic. Nested rows that a
+/// non-unit-top `IMPORT` shadows (or that unit-top tables cannot
+/// see) skip instead of aborting or poisoning: the runtime
+/// spelling fallback resolves them exactly like before N1.
 pub(crate) fn bind_unit_func_sigs_for_seed(
     lowered: &[LoweredStep],
     scopes: &ScopeGraph,
     seed: &SigResolveSeed<'_>,
+    directives: &[SitedDirective],
 ) -> DiagnosticResult<Vec<BoundFuncSig>> {
     bind_unit_func_sigs(
         lowered,
         scopes,
         &mut |name, params| resolve_sig_params(seed, name, params),
         &mut |name, spelling| resolve_sig_return(seed, name, spelling),
+        directives,
     )
 }
 
@@ -3432,26 +3637,89 @@ pub fn async_payload_tag(tag: &TypeTag) -> Option<TypeTag> {
     }
 }
 
+/// Single step of proof-body discovery: the leaf body shared by
+/// the lowered and raw walkers. `FUNC` bodies recurse explicitly
+/// and skip the generic child loop (which would revisit the same
+/// body); every other kind recurses through `child_bodies` once.
+/// Dead steps contribute nothing. Single owner so the two walkers
+/// can never disagree on the set.
+fn collect_proof_bodies_step<'a>(
+    step: &'a oxdock_parser::Step,
+    scopes: &ScopeGraph,
+    out: &mut HashMap<ScopeId, &'a [oxdock_parser::Step]>,
+) {
+    if !step_live(step) {
+        return;
+    }
+    if let StepKind::FuncDef { name, body, .. } = &step.kind {
+        if let Some(scope) = func_scope_id(scopes, name, DefSite::from_step(step)) {
+            out.insert(scope, body.as_slice());
+        }
+        collect_proof_bodies_raw(body, scopes, out);
+        return;
+    }
+    for child in super::import::child_bodies(&step.kind) {
+        collect_proof_bodies_raw(child, scopes, out);
+    }
+}
+
+/// Proof-body discovery: the return-proof half of the shared
+/// `FuncDef` visitation rule. Walks folded `Block` frames (skipping
+/// unsatisfiable guards exactly like the scope walk and
+/// `collect_sigs`), `FUNC` bodies, and every structured kind and
+/// value-block interior through the single `child_bodies` owner
+/// (the same definition set `collect_sigs` binds). Raw slices borrow
+/// from the walked inputs (never lowered temporaries): `FUNC`
+/// bodies borrow from their declaring step, child interiors from
+/// their parent step. Single owner for the lowered/raw split, so
+/// the two walkers can never disagree on the set.
+fn collect_proof_bodies_lowered<'a>(
+    lowered: &'a [LoweredStep],
+    scopes: &ScopeGraph,
+    out: &mut HashMap<ScopeId, &'a [oxdock_parser::Step]>,
+) {
+    for node in lowered {
+        match node {
+            LoweredStep::Block { body, guard, .. } => {
+                if guard
+                    .as_ref()
+                    .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+                {
+                    continue;
+                }
+                collect_proof_bodies_lowered(body, scopes, out);
+            }
+            LoweredStep::Leaf(step) => collect_proof_bodies_step(step, scopes, out),
+        }
+    }
+}
+
+/// Raw half of proof-body discovery: linear scan (scope markers
+/// ride the steps, never separate nodes), delegating each step to
+/// the shared owner above.
+fn collect_proof_bodies_raw<'a>(
+    steps: &'a [oxdock_parser::Step],
+    scopes: &ScopeGraph,
+    out: &mut HashMap<ScopeId, &'a [oxdock_parser::Step]>,
+) {
+    for step in steps {
+        collect_proof_bodies_step(step, scopes, out);
+    }
+}
+
 pub fn prove_unit_func_returns(
     lowered: &[LoweredStep],
     sigs: &[BoundFuncSig],
     scopes: &ScopeGraph,
 ) -> DiagnosticResult<Vec<FuncReturnProof>> {
+    // N2: bodies collected through the same discovery rule as
+    // `collect_sigs` (folded `Block` frames, `FUNC` bodies, all
+    // structured kind and value-block interiors), so every bound
+    // row (unit-top or nested) proves. Raw slices borrow from
+    // the walked inputs (never lowered temporaries), so no
+    // allocation and no dangling borrows.
     let mut bodies: HashMap<ScopeId, &[oxdock_parser::Step]> = HashMap::new();
-    for node in lowered {
-        let LoweredStep::Leaf(step) = node else {
-            continue;
-        };
-        if !step_live(step) {
-            continue;
-        }
-        let StepKind::FuncDef { name, body, .. } = &step.kind else {
-            continue;
-        };
-        if let Some(scope) = func_scope_id(scopes, name, DefSite::from_step(step)) {
-            bodies.insert(scope, body.as_slice());
-        }
-    }
+    collect_proof_bodies_lowered(lowered, scopes, &mut bodies);
     let mut out = Vec::with_capacity(sigs.len());
     for sig in sigs {
         let Some(body) = bodies.get(&sig.scope).copied() else {
@@ -3907,6 +4175,113 @@ mod tests {
         }))
     }
 
+    #[test]
+    fn single_step_markers_fold_to_block() {
+        // Shape pin for the R5-c2 cutover: lone and multi-step
+        // markers fold through the same stack owner. A lone marker
+        // becomes one outer `Block` with one leaf; an
+        // open-interior-close run becomes one outer `Block` with
+        // three leaves in raw order. Nested openers fold to nested
+        // `Block`s carrying their own opener sites, so a `meta`
+        // push/pop swap would mis-key the scope graph lookup.
+        let step = |enter: usize, exit: usize| oxdock_parser::Step {
+            guard: None,
+            kind: StepKind::Break,
+            scope_enter: enter,
+            scope_exit: exit,
+            line: 0,
+            col: 0,
+        };
+        let single = lower_bound_steps(&[step(1, 1)]);
+        assert_eq!(single.len(), 1);
+        assert!(matches!(
+            &single[0].kind,
+            BoundStepKind::Block { body } if body.len() == 1
+        ));
+        let multi = lower_bound_steps(&[step(1, 0), step(0, 0), step(0, 1)]);
+        assert_eq!(multi.len(), 1);
+        match &multi[0].kind {
+            BoundStepKind::Block { body } => {
+                assert_eq!(body.len(), 3);
+                assert!(
+                    body.iter()
+                        .all(|s| !matches!(s.kind, BoundStepKind::Block { .. }))
+                );
+            }
+            other => panic!("multi-step must fold to Block, got {other:?}"),
+        }
+        assert_eq!(bound_leaf_count(&single), 1);
+        assert_eq!(bound_leaf_count(&multi), 3);
+        // Nested run: outer opener at line 1, inner opener at line 2.
+        // Expect outer `Block` (site line 1) holding the outer-open
+        // leaf, one inner `Block` (site line 2), and the outer-close
+        // leaf; the inner `Block` holds its two leaves in raw order.
+        let sited = |enter: usize, exit: usize, line: usize| oxdock_parser::Step {
+            guard: None,
+            kind: StepKind::Break,
+            scope_enter: enter,
+            scope_exit: exit,
+            line,
+            col: 1,
+        };
+        let nested = lower_bound_steps(&[
+            sited(1, 0, 1),
+            sited(1, 0, 2),
+            sited(0, 1, 3),
+            sited(0, 1, 4),
+        ]);
+        assert_eq!(nested.len(), 1, "nested run folds to one outer Block");
+        let outer_body = match &nested[0].kind {
+            BoundStepKind::Block { body } => body,
+            other => panic!("nested run must fold to Block, got {other:?}"),
+        };
+        assert_eq!(nested[0].site, DefSite::new(1, 1));
+        assert_eq!(outer_body.len(), 3);
+        let inner_body = match &outer_body[1].kind {
+            BoundStepKind::Block { body } => body,
+            other => panic!("middle element must be the inner Block, got {other:?}"),
+        };
+        assert_eq!(outer_body[1].site, DefSite::new(2, 1));
+        assert_eq!(inner_body.len(), 2);
+        assert_eq!(inner_body[0].site, DefSite::new(2, 1));
+        assert_eq!(inner_body[1].site, DefSite::new(3, 1));
+        assert_eq!(outer_body[0].site, DefSite::new(1, 1));
+        assert_eq!(outer_body[2].site, DefSite::new(4, 1));
+        assert_eq!(bound_leaf_count(&nested), 4);
+    }
+
+    #[test]
+    fn bound_lowering_rides_closure_fold() {
+        // R5-e pin: `lower_bound_steps` folds through the single
+        // `closure::lower_blocks` owner, so a double opener on one
+        // step nests two `Block` frames carrying the opener site. A
+        // flat map ignoring markers would emit bare leaves and fail
+        // the `Block` asserts.
+        let step = |enter: usize, exit: usize| oxdock_parser::Step {
+            guard: None,
+            kind: StepKind::Break,
+            scope_enter: enter,
+            scope_exit: exit,
+            line: 1,
+            col: 1,
+        };
+        let bound = lower_bound_steps(&[step(2, 0), step(0, 2)]);
+        assert_eq!(bound.len(), 1, "double opener folds to one outer Block");
+        assert_eq!(bound[0].site, DefSite::new(1, 1));
+        let outer_body = match &bound[0].kind {
+            BoundStepKind::Block { body } => body,
+            other => panic!("double opener must fold to Block, got {other:?}"),
+        };
+        assert_eq!(outer_body.len(), 1);
+        assert_eq!(outer_body[0].site, DefSite::new(1, 1));
+        let inner_body = match &outer_body[0].kind {
+            BoundStepKind::Block { body } => body,
+            other => panic!("second level must fold to Block, got {other:?}"),
+        };
+        assert_eq!(inner_body.len(), 2);
+        assert_eq!(bound_leaf_count(&bound), 2);
+    }
+
     fn guarded_leaf(kind: StepKind, guard: GuardExpr) -> LoweredStep {
         LoweredStep::Leaf(Box::new(oxdock_parser::Step {
             guard: Some(guard),
@@ -4254,7 +4629,7 @@ mod tests {
             funcdef("G", Vec::new(), Vec::new()),
         ];
         let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
-        let sigs = bind_unit_func_sigs(&lowered, &scopes, &mut stub_params, &mut stub_return)
+        let sigs = bind_unit_func_sigs(&lowered, &scopes, &mut stub_params, &mut stub_return, &[])
             .expect("stubs resolve");
         assert_eq!(sigs.len(), 2);
         assert_eq!(sigs[0].sym, FuncSymId(0));
@@ -4277,7 +4652,11 @@ mod tests {
     }
 
     #[test]
-    fn func_sigs_skip_dead_nested_and_block_local() {
+    fn func_sigs_skip_dead_but_bind_live_nested() {
+        // Dead definitions never bind; live nested definitions bind
+        // with `is_unit_top: false` (the unit-top cache gate keeps
+        // missing them by exact flag, falling back to walk-time
+        // resolution exactly like before).
         let lowered = vec![
             LoweredStep::Leaf(Box::new(oxdock_parser::Step {
                 guard: Some(dead_guard()),
@@ -4323,9 +4702,237 @@ mod tests {
             },
         ];
         let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
-        let sigs = bind_unit_func_sigs(&lowered, &scopes, &mut stub_params, &mut stub_return)
+        let sigs = bind_unit_func_sigs(&lowered, &scopes, &mut stub_params, &mut stub_return, &[])
             .expect("stubs resolve");
-        assert!(sigs.is_empty());
+        assert_eq!(sigs.len(), 2);
+        assert!(sigs.iter().all(|sig| !sig.is_unit_top));
+        let nested = sigs
+            .iter()
+            .find(|sig| sig.name == "NESTED")
+            .expect("if-arm sig");
+        assert_eq!(
+            nested.scope,
+            func_scope_id(&scopes, "NESTED", DefSite::unknown()).expect("nested scope")
+        );
+        let blocked = sigs
+            .iter()
+            .find(|sig| sig.name == "BLOCKED")
+            .expect("block sig");
+        assert_eq!(
+            blocked.scope,
+            func_scope_id(&scopes, "BLOCKED", DefSite::unknown()).expect("block scope")
+        );
+        assert!(!sigs.iter().any(|sig| sig.name == "DEAD"));
+    }
+
+    #[test]
+    fn nested_func_sigs_bind_with_scope_identity() {
+        // N1 pin plus N2 proofs: the binder's discovery (unit-top leaves, `Block`
+        // interiors, `FUNC` bodies, structured kind interiors) binds
+        // every live definition the scope walk sees, keyed by unit
+        // plus `(name, DefSite)` plus the enclosing `FuncBody`
+        // scope. Top-level rows keep `is_unit_top: true` with dense
+        // walk-order syms; nested rows bind false and now carry
+        // return-proof rows (N2 proves every bound row).
+        fn funcdef_at(
+            name: &str,
+            line: usize,
+            col: usize,
+            body: Vec<oxdock_parser::Step>,
+        ) -> LoweredStep {
+            LoweredStep::Leaf(Box::new(oxdock_parser::Step {
+                guard: None,
+                kind: StepKind::FuncDef {
+                    name: name.to_string(),
+                    params: Vec::new(),
+                    return_type: "STRING".to_string(),
+                    is_async: false,
+                    body,
+                    docs: None,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line,
+                col,
+            }))
+        }
+        fn rawdef(name: &str, line: usize, col: usize) -> oxdock_parser::Step {
+            // Proof-passing body: every bound row proves in N2, so
+            // nested fixtures carry a `RETURN` like their unit-top
+            // siblings.
+            let body = vec![ret()];
+            oxdock_parser::Step {
+                guard: None,
+                kind: StepKind::FuncDef {
+                    name: name.to_string(),
+                    params: Vec::new(),
+                    return_type: "STRING".to_string(),
+                    is_async: false,
+                    body,
+                    docs: None,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line,
+                col,
+            }
+        }
+        fn ret() -> oxdock_parser::Step {
+            oxdock_parser::Step {
+                guard: None,
+                kind: StepKind::Return {
+                    expr: Box::new(oxdock_parser::Expr::Var {
+                        name: "$x".to_string(),
+                    }),
+                    is_bare: false,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 0,
+                col: 0,
+            }
+        }
+        let inner_body = vec![rawdef("INNER", 4, 1)];
+        let lowered = vec![
+            funcdef_at("TOP", 1, 1, vec![ret()]),
+            LoweredStep::Block {
+                guard: None,
+                body: vec![LoweredStep::Leaf(Box::new(rawdef("BLOCKED", 2, 1)))],
+                site: DefSite::new(2, 1),
+            },
+            funcdef_at("OUTER", 3, 1, {
+                let mut body = inner_body;
+                body.push(ret());
+                body
+            }),
+        ];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let sigs = bind_unit_func_sigs(&lowered, &scopes, &mut stub_params, &mut stub_return, &[])
+            .expect("stubs resolve");
+        assert_eq!(sigs.len(), 4);
+        for (idx, sig) in sigs.iter().enumerate() {
+            assert_eq!(sig.sym, FuncSymId(idx as u32));
+        }
+        let top = &sigs[0];
+        assert_eq!(top.name, "TOP");
+        assert!(top.is_unit_top);
+        let blocked = sigs
+            .iter()
+            .find(|sig| sig.name == "BLOCKED")
+            .expect("block sig");
+        assert!(!blocked.is_unit_top);
+        assert_eq!(
+            blocked.scope,
+            func_scope_id(&scopes, "BLOCKED", DefSite::new(2, 1)).expect("block scope")
+        );
+        let outer = sigs
+            .iter()
+            .find(|sig| sig.name == "OUTER")
+            .expect("outer sig");
+        assert!(outer.is_unit_top);
+        let inner = sigs
+            .iter()
+            .find(|sig| sig.name == "INNER")
+            .expect("inner sig");
+        assert!(!inner.is_unit_top);
+        assert_eq!(
+            inner.scope,
+            func_scope_id(&scopes, "INNER", DefSite::new(4, 1)).expect("inner scope")
+        );
+        assert_ne!(inner.scope, outer.scope);
+        // N2: every bound row proves, nested included.
+        let proofs = prove_unit_func_returns(&lowered, &sigs, &scopes).expect("proofs prove");
+        assert_eq!(proofs.len(), 4);
+        for proof in &proofs {
+            assert!(
+                sigs.iter().any(|sig| sig.sym == proof.sym),
+                "every proof rows a bound sig"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_return_proofs_cover_two_levels_and_reject_fallthrough() {
+        // N2 proof-discovery pin: `FUNC` inside a `FUNC` body inside
+        // a unit-top `FUNC` proves (two-level descent through the
+        // raw walker), and a non-`VOID` nested `FUNC` whose body
+        // falls through without `RETURN` fails closed.
+        fn rawdef_with(
+            name: &str,
+            line: usize,
+            body: Vec<oxdock_parser::Step>,
+        ) -> oxdock_parser::Step {
+            oxdock_parser::Step {
+                guard: None,
+                kind: StepKind::FuncDef {
+                    name: name.to_string(),
+                    params: Vec::new(),
+                    return_type: "STRING".to_string(),
+                    is_async: false,
+                    body,
+                    docs: None,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line,
+                col: 1,
+            }
+        }
+        fn ret() -> oxdock_parser::Step {
+            oxdock_parser::Step {
+                guard: None,
+                kind: StepKind::Return {
+                    expr: Box::new(oxdock_parser::Expr::Var {
+                        name: "$x".to_string(),
+                    }),
+                    is_bare: false,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 0,
+                col: 0,
+            }
+        }
+        // Two-level nest: DEEP lives in MID's body, MID in OUTER's.
+        let lowered = vec![LoweredStep::Leaf(Box::new(rawdef_with(
+            "OUTER",
+            1,
+            vec![
+                rawdef_with("MID", 2, vec![rawdef_with("DEEP", 3, vec![ret()]), ret()]),
+                ret(),
+            ],
+        )))];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let sigs = bind_unit_func_sigs(&lowered, &scopes, &mut stub_params, &mut stub_return, &[])
+            .expect("stubs resolve");
+        assert_eq!(sigs.len(), 3);
+        assert!(
+            sigs.iter()
+                .any(|sig| sig.name == "DEEP" && !sig.is_unit_top)
+        );
+        let proofs = prove_unit_func_returns(&lowered, &sigs, &scopes).expect("deep nest proves");
+        assert_eq!(proofs.len(), 3);
+        // Fallthrough: a nested non-`VOID` body with no `RETURN`
+        // fails closed exactly like a unit-top one.
+        let bad = vec![LoweredStep::Leaf(Box::new(rawdef_with(
+            "OUTER",
+            1,
+            vec![rawdef_with("NORET", 2, Vec::new()), ret()],
+        )))];
+        let bad_scopes = build_scope_graph(UnitId::ENTRY, &bad);
+        let bad_sigs =
+            bind_unit_func_sigs(&bad, &bad_scopes, &mut stub_params, &mut stub_return, &[])
+                .expect("stubs resolve");
+        assert!(
+            bad_sigs
+                .iter()
+                .any(|sig| sig.name == "NORET" && !sig.is_unit_top),
+            "fallthrough fixture binds a nested row"
+        );
+        assert!(
+            prove_unit_func_returns(&bad, &bad_sigs, &bad_scopes).is_err(),
+            "nested fallthrough without RETURN fails closed"
+        );
     }
 
     #[test]
@@ -4393,11 +5000,156 @@ mod tests {
         let first = func_scope_id(&scopes, "F", DefSite::new(1, 1)).expect("first scope");
         let second = func_scope_id(&scopes, "F", DefSite::new(2, 5)).expect("second scope");
         assert_ne!(first, second);
-        let sigs = bind_unit_func_sigs(&lowered, &scopes, &mut stub_params, &mut stub_return)
+        let sigs = bind_unit_func_sigs(&lowered, &scopes, &mut stub_params, &mut stub_return, &[])
             .expect("stubs resolve");
         assert_eq!(sigs.len(), 2);
         assert_eq!(sigs[0].scope, first);
         assert_eq!(sigs[1].scope, second);
+    }
+
+    #[test]
+    fn nested_func_sig_unresolvable_at_unit_top_skips() {
+        // SEV-1 pin: a nested `FUNC` whose spellings the unit-top
+        // tables cannot see skips instead of aborting the closure.
+        // Skipping never prunes the subtree: deeper definitions
+        // inside the skipped body still bind.
+        fn nested_with(spelling: &str, body: Vec<oxdock_parser::Step>) -> LoweredStep {
+            LoweredStep::Leaf(Box::new(oxdock_parser::Step {
+                guard: None,
+                kind: StepKind::FuncDef {
+                    name: "INNER".to_string(),
+                    params: vec![oxdock_parser::SpelledParam {
+                        name: "$x".to_string(),
+                        type_spelling: spelling.to_string(),
+                        optional: false,
+                    }],
+                    return_type: "STRING".to_string(),
+                    is_async: false,
+                    body,
+                    docs: None,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line: 2,
+                col: 1,
+            }))
+        }
+        fn rawdef(name: &str, line: usize, col: usize) -> oxdock_parser::Step {
+            oxdock_parser::Step {
+                guard: None,
+                kind: StepKind::FuncDef {
+                    name: name.to_string(),
+                    params: Vec::new(),
+                    return_type: "STRING".to_string(),
+                    is_async: false,
+                    body: Vec::new(),
+                    docs: None,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line,
+                col,
+            }
+        }
+        let mut params_no_qualified = |_name: &str, params: &[oxdock_parser::SpelledParam]| {
+            for param in params {
+                if param.type_spelling.contains("::") {
+                    return Err(oxdock_diagnostics::Diagnostic::new(
+                        "dsl.test.unknown",
+                        "unknown".to_string(),
+                        oxdock_diagnostics::Diagnostic::make_fields(&[]),
+                    ));
+                }
+            }
+            stub_params(_name, params)
+        };
+        let lowered = vec![
+            funcdef("TOP", Vec::new(), Vec::new()),
+            LoweredStep::Block {
+                guard: None,
+                body: vec![nested_with("L::T", vec![rawdef("DEEP", 3, 1)])],
+                site: DefSite::unknown(),
+            },
+        ];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let sigs = bind_unit_func_sigs(
+            &lowered,
+            &scopes,
+            &mut params_no_qualified,
+            &mut stub_return,
+            &[],
+        )
+        .expect("nested failure skips, never aborts");
+        let names: Vec<&str> = sigs.iter().map(|sig| sig.name.as_str()).collect();
+        assert_eq!(names, vec!["TOP", "DEEP"]);
+        assert!(
+            sigs.iter()
+                .all(|sig| sig.is_unit_top == (sig.name == "TOP"))
+        );
+    }
+
+    #[test]
+    fn nested_func_sig_shadowed_by_block_import_skips() {
+        // SEV-1 pin: a nested `FUNC` spelling that a non-unit-top
+        // `IMPORT` provides never stores the outer unit-top tag,
+        // even when unit-top resolution would succeed. The skip is
+        // spelling-specific: an unrelated nested spelling in the
+        // same unit still binds.
+        use super::super::closure::{ImportDirective, ImportSiteId, SitedDirective};
+        let directives = vec![SitedDirective {
+            unit: UnitId::ENTRY,
+            site: ImportSiteId(0),
+            step_idx: 0,
+            is_unit_top: false,
+            guard: None,
+            defining: Some("b.oxfile".to_string()),
+            directive: ImportDirective::FileFull {
+                path: "b.oxfile".to_string(),
+                alias: "L".to_string(),
+                span: oxdock_diagnostics::Span::default(),
+            },
+        }];
+        fn nested_named(name: &str, spelling: &str, line: usize) -> LoweredStep {
+            LoweredStep::Leaf(Box::new(oxdock_parser::Step {
+                guard: None,
+                kind: StepKind::FuncDef {
+                    name: name.to_string(),
+                    params: vec![oxdock_parser::SpelledParam {
+                        name: "$x".to_string(),
+                        type_spelling: spelling.to_string(),
+                        optional: false,
+                    }],
+                    return_type: "STRING".to_string(),
+                    is_async: false,
+                    body: Vec::new(),
+                    docs: None,
+                },
+                scope_enter: 0,
+                scope_exit: 0,
+                line,
+                col: 1,
+            }))
+        }
+        let lowered = vec![LoweredStep::Block {
+            guard: None,
+            body: vec![
+                nested_named("SHADOWED", "L::T", 2),
+                nested_named("CLEAN", "STRING", 3),
+            ],
+            site: DefSite::unknown(),
+        }];
+        let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
+        let sigs = bind_unit_func_sigs(
+            &lowered,
+            &scopes,
+            &mut stub_params,
+            &mut stub_return,
+            &directives,
+        )
+        .expect("shadow skips, never poisons");
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].name, "CLEAN");
+        assert!(!sigs[0].is_unit_top);
     }
 
     #[test]
@@ -4414,7 +5166,9 @@ mod tests {
                 ))
             })
         };
-        assert!(bind_unit_func_sigs(&lowered, &scopes, &mut stub_params, &mut failing).is_err());
+        assert!(
+            bind_unit_func_sigs(&lowered, &scopes, &mut stub_params, &mut failing, &[]).is_err()
+        );
     }
 
     fn bind_program_stub(
@@ -5555,6 +6309,7 @@ mod tests {
                 }
                 _ => Ok(TypeTag::String),
             },
+            &[],
         )
         .expect("sigs resolve")
     }

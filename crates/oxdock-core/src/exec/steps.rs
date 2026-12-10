@@ -223,7 +223,7 @@ impl Drop for ThreadJoinHandle {
 }
 
 /// Monotonically increasing generation counter for assert_windows key scoping.
-/// Each execute_steps invocation gets a unique generation, preventing key
+/// Each bound-program invocation gets a unique generation, preventing key
 /// collisions between nested scopes (for_loop bodies, WithIo blocks).
 static ASSERT_GENERATION: AtomicUsize = AtomicUsize::new(0);
 
@@ -298,30 +298,10 @@ pub(super) enum ResolvedAssertTarget {
     Pipe(Vec<u8>),
 }
 
-/// Evaluate an assertion target. `Arg::Expr` evaluates typed;
-/// strings, templates, and parts render to `String`; stream markers
-/// resolve to live buffers (peeked, never consumed). A `$var` holding a
-/// `PIPE` likewise peeks its backend bytes: lowering cannot know variable
-/// types, so the pipe dispatch lives here where the value exists.
-pub(super) fn resolve_assert_target<P: ProcessManager>(
-    target: &AssertTarget,
-    cx: &mut StepCtx<'_, P>,
-) -> DiagnosticResult<ResolvedAssertTarget> {
-    match target {
-        AssertTarget::Value(arg) => {
-            let value = super::args::evaluate_assert_operand(arg, cx)?;
-            finalize_assert_target_value(value, cx)
-        }
-        AssertTarget::Stdout => Ok(ResolvedAssertTarget::Stdout),
-        AssertTarget::Stderr => Ok(ResolvedAssertTarget::Stderr),
-    }
-}
-
 /// Single owner for the evaluated-value tail of assertion-target
 /// resolution: a `$var` holding a `PIPE` peeks its backend bytes,
-/// every other value stays typed. Raw and bound target resolvers share
-/// this, so pipe-peek semantics cannot drift until `execute_steps`
-/// retires.
+/// every other value stays typed. Bound target resolution shares
+/// this, so pipe-peek semantics live once.
 fn finalize_assert_target_value<P: ProcessManager>(
     value: Value,
     cx: &mut StepCtx<'_, P>,
@@ -337,8 +317,7 @@ fn finalize_assert_target_value<P: ProcessManager>(
     Ok(ResolvedAssertTarget::Value(value))
 }
 
-/// Evaluate a pre-lowered assertion target: the bound twin of
-/// [`resolve_assert_target`], same strict rule (expressions evaluate
+/// Evaluate a pre-lowered assertion target with the same strict rule (expressions evaluate
 /// typed through `evaluate_bound_assert_operand`, a `$var` holding a
 /// `PIPE` peeks its backend bytes, stream markers resolve to live
 /// buffers). Assert leaves ride this instead of restating the match
@@ -455,9 +434,8 @@ pub(super) fn sync_iteration_assert_needles<P: ProcessManager>(
     Ok(())
 }
 
-/// Single owner for the `InheritEnv` inner needle sync: the raw arm
-/// runs this after `handlers::inherit_env`, and bound dispatch runs
-/// the same owner after its own `handlers::inherit_env` call. The
+/// Single owner for the `InheritEnv` inner needle sync: the bound arm
+/// runs this after `handlers::inherit_env`. The
 /// synthetic single step carries the same keys the handler just
 /// consumed (today `extract_stream_needle` returns `None` for it, so
 /// the pass is a no-op besides the poisoned-lock error; the shared
@@ -776,69 +754,6 @@ impl<'a, P: ProcessManager> StepCtx<'a, P> {
     }
 }
 
-/// Bundled inputs for [`execute_steps`]. One struct parameter keeps
-/// the entry point under the argument-count lint without an
-/// override; `generation` is allocated inside and threaded to
-/// [`execute_steps_inner`] with the rest.
-pub(super) struct ExecuteSteps<'a, P: ProcessManager> {
-    pub(super) state: &'a mut ExecState<P>,
-    pub(super) process: &'a mut P,
-    pub(super) steps: &'a [Step],
-    pub(super) stdin: CommandStdin,
-    pub(super) expose_stdin: bool,
-    pub(super) out: Option<StreamHandle>,
-    pub(super) err: Option<StreamHandle>,
-    pub(super) out_pipe: Option<Arc<PipeInner>>,
-    pub(super) stdin_pipe: Option<Arc<PipeInner>>,
-    pub(super) wait_at_end: bool,
-}
-
-pub(super) fn execute_steps<P: ProcessManager>(
-    args: ExecuteSteps<'_, P>,
-) -> DiagnosticResult<Flow> {
-    let ExecuteSteps {
-        state,
-        process,
-        steps,
-        stdin,
-        expose_stdin,
-        out,
-        err,
-        out_pipe,
-        stdin_pipe,
-        wait_at_end,
-    } = args;
-    let generation = allocate_assert_generation();
-    let flow = match execute_steps_inner(InnerArgs {
-        state,
-        process,
-        generation,
-        steps,
-        stdin,
-        expose_stdin,
-        out,
-        err,
-        out_pipe,
-        stdin_pipe,
-        wait_at_end,
-    }) {
-        Ok(flow) => flow,
-        Err(e) => {
-            // A step failed before end-of-pipeline reaping ran. Join
-            // background work now so the parent owns teardown: otherwise the
-            // parent drops its task-registry reference while a worker still
-            // lives, leaving the worker as the last registry owner to drop
-            // (and join) its own handle on thread exit.
-            teardown_tasks_on_error(state);
-            cleanup_assertion_generation(state, generation)?;
-            return Err(e);
-        }
-    };
-    // Cleanup: remove all assertion state for this generation
-    cleanup_assertion_generation(state, generation)?;
-    Ok(flow)
-}
-
 /// Remove per-generation assertion observers. Runs on success and on step
 /// failure so a failed pipeline never leaks windows into later runs.
 fn cleanup_assertion_generation<P: ProcessManager>(
@@ -906,372 +821,6 @@ fn teardown_tasks_on_error<P: ProcessManager>(state: &mut ExecState<P>) {
     }
 }
 
-/// Single owner for flow-vs-leaf routing. The single-step `match cmd`
-/// dispatches through this; `routing_tests` pins it via the test-only
-/// `step_routes_to_flow`, so a new compound shape updates once.
-macro_rules! compound_step_pat {
-    () => {
-        StepKind::FuncDef { .. }
-            | StepKind::Call { .. }
-            | StepKind::Return { .. }
-            | StepKind::ImportFile { .. }
-            | StepKind::ImportFuncs { .. }
-            | StepKind::While { .. }
-            | StepKind::Break
-            | StepKind::Continue
-            | StepKind::For { .. }
-            | StepKind::If { .. }
-            | StepKind::Switch { .. }
-            | StepKind::Timeout { .. }
-            | StepKind::Fail { .. }
-            | StepKind::Isolated { .. }
-            | StepKind::WithIo { .. }
-            | StepKind::Bind {
-                rhs: oxdock_parser::BindRhs::Capture(_),
-                ..
-            }
-    };
-}
-
-/// Test-only router consuming the single structural pattern. Production
-/// needs no router: the single-step `match cmd` below dispatches through
-/// its own `compound_step_pat!` arm.
-#[cfg(test)]
-fn step_routes_to_flow(cmd: &StepKind) -> bool {
-    if let compound_step_pat!() = cmd {
-        return true;
-    }
-    false
-}
-
-/// Bundled inputs for [`execute_single_step_with_generation`]. One
-/// struct parameter keeps the call sites readable without an
-/// argument-count override; `with_io`, capture setup, and the inner
-/// loop all construct it from the same named fields.
-pub(super) struct SingleStepArgs<'a, P: ProcessManager> {
-    pub(super) state: &'a mut ExecState<P>,
-    pub(super) process: &'a mut P,
-    pub(super) cmd: &'a StepKind,
-    pub(super) generation: usize,
-    pub(super) idx: usize,
-    pub(super) stdin: CommandStdin,
-    pub(super) expose_stdin: bool,
-    pub(super) out: Option<StreamHandle>,
-    pub(super) err: Option<StreamHandle>,
-    pub(super) out_pipe: Option<Arc<PipeInner>>,
-    pub(super) stdin_pipe: Option<Arc<PipeInner>>,
-    pub(super) tty: Option<TtyRequest>,
-    pub(super) site: super::type_binder::DefSite,
-}
-
-/// Execute a single step with an explicit generation and index.
-/// Used by `with_io` to preserve the parent step's index for assertion window keys.
-pub(super) fn execute_single_step_with_generation<P: ProcessManager>(
-    args: SingleStepArgs<'_, P>,
-) -> DiagnosticResult<Flow> {
-    let SingleStepArgs {
-        state,
-        process,
-        cmd,
-        generation,
-        idx,
-        stdin,
-        expose_stdin,
-        out,
-        err,
-        out_pipe,
-        stdin_pipe,
-        tty,
-        site,
-    } = args;
-    let mut cx = StepCtx {
-        state,
-        process,
-        stdin,
-        expose_stdin,
-        out,
-        err,
-        out_pipe,
-        stdin_pipe,
-        tty,
-        site,
-    };
-    // Compound steps (loops, functions, imports, scoped wrappers)
-    // participate in Flow and dispatch through the Flow path; every
-    // other variant runs a leaf arm below and yields Done. `Bind`
-    // captures run through the flow path; every other `Bind` rhs
-    // runs leaf. The compound arm lives once in `compound_step_pat!`,
-    // so this `match` stays wildcard-free with zero `unreachable!`.
-    match cmd {
-        StepKind::Run(arg) => {
-            let cmd = super::args::resolve_arg(arg, &mut cx)?;
-            let cmd = super::args::expand_dsl_vars(&cmd, cx.state)?;
-            handlers::run(&mut cx, &cmd)
-        }
-        StepKind::RunExec { argv } => {
-            let resolved = handlers::resolve_run_exec_argv(argv, &mut cx)?;
-            handlers::run_argv(&mut cx, &resolved)
-        }
-        StepKind::Echo(arg) => {
-            let msg = super::args::resolve_arg(arg, &mut cx)?;
-            handlers::echo(&mut cx, &msg)
-        }
-        StepKind::AsyncBlock { .. } => handlers::dispatch_async_block(cmd, &mut cx),
-        StepKind::Workdir(arg) => {
-            let path = super::args::resolve_arg(arg, &mut cx)?;
-            handlers::workdir(&mut cx, &path)
-        }
-        StepKind::Workspace(target) => handlers::workspace(&mut cx, target),
-        StepKind::RemoteBlock {
-            target,
-            vars,
-            env,
-            body,
-        } => super::remote::run_remote_block(&mut cx, target, vars, env, body),
-        StepKind::Env { key, value } => {
-            let resolved = super::args::resolve_arg(value, &mut cx)?;
-            handlers::env(&mut cx, key, &resolved)
-        }
-        StepKind::InheritEnv { keys } => {
-            handlers::inherit_env(&mut cx, keys)?;
-            sync_inherit_env_inner_needles(cx.state, keys, generation)?;
-            Ok(())
-        }
-        StepKind::IsolatedInheritEnv { keys } => {
-            handlers::isolated_inherit_env(&mut cx, keys)?;
-            Ok(())
-        }
-        StepKind::Copy {
-            from_workspace,
-            from_host,
-            to_host,
-            from,
-            to,
-        } => {
-            if *from_host || *to_host {
-                super::remote::copy_transfer(&mut cx, *from_host, *to_host, from, to)
-            } else {
-                let from_resolved = super::args::resolve_arg(from, &mut cx)?;
-                let to_resolved = super::args::resolve_arg(to, &mut cx)?;
-                handlers::copy(
-                    &mut cx,
-                    from_workspace.clone(),
-                    &from_resolved,
-                    &to_resolved,
-                )
-            }
-        }
-        StepKind::CopyGit {
-            rev,
-            from,
-            to,
-            include_dirty,
-        } => {
-            let rev_resolved = super::args::resolve_arg(rev, &mut cx)?;
-            let from_resolved = super::args::resolve_arg(from, &mut cx)?;
-            let to_resolved = super::args::resolve_arg(to, &mut cx)?;
-            handlers::copy_git(
-                &mut cx,
-                &rev_resolved,
-                &from_resolved,
-                &to_resolved,
-                *include_dirty,
-            )
-        }
-        StepKind::Archive { src, dst, raw } => {
-            let src_resolved = super::args::resolve_arg(src, &mut cx)?;
-            let dst_resolved = super::args::resolve_arg(dst, &mut cx)?;
-            handlers::archive(&mut cx, &src_resolved, &dst_resolved, *raw)
-        }
-        StepKind::Unarchive {
-            src,
-            dst,
-            max_bytes,
-        } => {
-            let src_resolved = super::args::resolve_arg(src, &mut cx)?;
-            let dst_resolved = super::args::resolve_arg(dst, &mut cx)?;
-            let cap_resolved = super::args::resolve_arg_opt(max_bytes, &mut cx)?;
-            handlers::unarchive(
-                &mut cx,
-                &src_resolved,
-                &dst_resolved,
-                cap_resolved.as_deref(),
-            )
-        }
-        StepKind::Symlink {
-            from_workspace,
-            from,
-            to,
-        } => {
-            let from_resolved = super::args::resolve_arg(from, &mut cx)?;
-            let to_resolved = super::args::resolve_arg(to, &mut cx)?;
-            handlers::symlink(
-                &mut cx,
-                from_workspace.clone(),
-                &from_resolved,
-                &to_resolved,
-            )
-        }
-        StepKind::Mkdir(arg) => {
-            let path = super::args::resolve_arg(arg, &mut cx)?;
-            handlers::mkdir(&mut cx, &path)
-        }
-        StepKind::Install { from, to } => {
-            let from_resolved = super::args::resolve_arg(from, &mut cx)?;
-            let to_resolved = super::args::resolve_arg(to, &mut cx)?;
-            handlers::install(&mut cx, &from_resolved, &to_resolved)
-        }
-        StepKind::SetExecutable { path } => {
-            let resolved = super::args::resolve_arg(path, &mut cx)?;
-            handlers::set_executable(&mut cx, &resolved)
-        }
-        StepKind::Ls(arg) => {
-            let resolved = super::args::resolve_arg_opt(arg, &mut cx)?;
-            handlers::ls(&mut cx, &resolved)
-        }
-        StepKind::Read(arg) => {
-            let resolved = super::args::resolve_arg_opt(arg, &mut cx)?;
-            handlers::read(&mut cx, &resolved)
-        }
-        StepKind::ReadLine { var } => handlers::read_line(&mut cx, var),
-        StepKind::Prompt {
-            var,
-            message,
-            default,
-        } => {
-            let message_resolved = super::args::resolve_arg(message, &mut cx)?;
-            let default_resolved = match default {
-                Some(d) => Some(super::args::resolve_arg(d, &mut cx)?),
-                None => None,
-            };
-            handlers::prompt(&mut cx, var, &message_resolved, default_resolved.as_deref())
-        }
-        StepKind::ListAppend { list, item } => {
-            let value = super::args::evaluate_assert_operand(item, &mut cx)?;
-            handlers::push_into(&mut cx, list, value)
-        }
-        StepKind::Write { path, contents } => {
-            let path_resolved = super::args::resolve_arg(path, &mut cx)?;
-            let contents_resolved = super::args::resolve_arg_opt(contents, &mut cx)?;
-            handlers::write(&mut cx, &path_resolved, contents_resolved.as_deref())
-        }
-        StepKind::Append { path, contents } => {
-            let path_resolved = super::args::resolve_arg(path, &mut cx)?;
-            let contents_resolved = super::args::resolve_arg_opt(contents, &mut cx)?;
-            handlers::append(&mut cx, &path_resolved, contents_resolved.as_deref())
-        }
-        StepKind::AppendLine { path, contents } => {
-            let path_resolved = super::args::resolve_arg(path, &mut cx)?;
-            let contents_resolved = super::args::resolve_arg(contents, &mut cx)?;
-            handlers::append_line(&mut cx, &path_resolved, &contents_resolved)
-        }
-        StepKind::Remove { path, recursive } => {
-            let path_resolved = super::args::resolve_arg(path, &mut cx)?;
-            handlers::remove(&mut cx, &path_resolved, *recursive)
-        }
-        StepKind::Expand { path, overrides } => {
-            let path_resolved = super::args::resolve_arg_opt(path, &mut cx)?;
-            let overrides_resolved = super::args::resolve_overrides(overrides, &mut cx)?;
-            handlers::replace(&mut cx, &path_resolved, &overrides_resolved)
-        }
-        StepKind::AssertEq {
-            hash,
-            actual,
-            expected,
-        }
-        | StepKind::AssertNe {
-            hash,
-            actual,
-            expected,
-        } => {
-            let (verb, expect_equal) = match cmd {
-                StepKind::AssertEq { .. } => (Command::AssertEq.as_str(), true),
-                _ => (Command::AssertNe.as_str(), false),
-            };
-            let target = resolve_assert_target(actual, &mut cx)?;
-            let expected_resolved = match expected {
-                Some(e) => Some(super::args::evaluate_assert_operand(e, &mut cx)?),
-                None => None,
-            };
-            handlers::assert_equality(
-                &mut cx,
-                generation,
-                verb,
-                expect_equal,
-                hash,
-                &target,
-                expected_resolved.as_ref(),
-            )
-        }
-        StepKind::AssertContains { haystack, needle } => {
-            let target = resolve_assert_target(haystack, &mut cx)?;
-            let needle = super::args::resolve_arg(needle, &mut cx)?;
-            handlers::assert_contains(&mut cx, generation, idx, &target, &needle)
-        }
-        StepKind::WithIoBlock { .. } => Err(step_diag::eval_with_io_unexpanded()),
-        StepKind::Exit(code) => {
-            let code = super::args::resolve_arg_as_int(code, &mut cx)?;
-            handlers::exit(&mut cx, code)
-        }
-        StepKind::Bind {
-            var,
-            decl_type,
-            is_const,
-            rhs: oxdock_parser::BindRhs::Expr(expr),
-        } => handlers::assign(&mut cx, var, decl_type.clone(), expr, *is_const, site),
-        StepKind::Bind {
-            var,
-            decl_type,
-            is_const,
-            rhs: oxdock_parser::BindRhs::Async(body),
-        } => handlers::dispatch_assign_async(
-            &mut cx,
-            handlers::AssignAsync {
-                var,
-                decl_type,
-                body,
-                is_const: *is_const,
-                site,
-            },
-        ),
-        StepKind::Bind {
-            var,
-            decl_type,
-            is_const,
-            rhs: oxdock_parser::BindRhs::Await { task_var, .. },
-        } => handlers::dispatch_await_capture(
-            &mut cx,
-            handlers::AwaitBind {
-                out_var: var,
-                out_type: decl_type,
-                task_var,
-                is_const: *is_const,
-                site,
-            },
-        ),
-        StepKind::Set { var, expr } => handlers::set_var_value(&mut cx, var, expr),
-        StepKind::Await { var, .. } => handlers::dispatch_await(var, &mut cx),
-        StepKind::Cancel { var, .. } => handlers::dispatch_cancel(var, &mut cx),
-        StepKind::Sleep { duration } => {
-            let duration = super::args::resolve_arg_as_duration(duration, &mut cx)?;
-            handlers::sleep(&mut cx, &duration)
-        }
-        StepKind::TypeAlias { .. } => {
-            // Static declaration: collected before the run and
-            // resolved at first coercion. Nothing to execute.
-            Ok(())
-        }
-        // Single compound dispatch owner: every flow shape runs the
-        // Flow path straight from its arm, so there is no pre-match
-        // gate and zero `unreachable!()` branches.
-        compound_step_pat!() => {
-            return dispatch_flow_step(cmd, &mut cx, generation, idx, site);
-        }
-    }?;
-    Ok(Flow::Done)
-}
-
-#[allow(clippy::too_many_arguments)]
 /// Position context wrapping a failing step's error: `step N` plus
 /// `line L` / `col C` when the step carries coordinates (parsed
 /// scripts do; hand-built steps keep the historical bare rendering).
@@ -1307,35 +856,15 @@ fn step_error(steps: &[Step], step: &Step, idx: usize, mut err: Diagnostic) -> D
     err.with_contexts(vec![loc])
 }
 
-/// Bundled inputs for [`execute_steps_inner`]. One struct parameter
-/// keeps the function under the argument-count lint without an
-/// override; call sites construct it from the same values.
-struct InnerArgs<'a, P: ProcessManager> {
-    state: &'a mut ExecState<P>,
-    process: &'a mut P,
-    generation: usize,
-    steps: &'a [Step],
-    stdin: CommandStdin,
-    expose_stdin: bool,
-    out: Option<StreamHandle>,
-    err: Option<StreamHandle>,
-    out_pipe: Option<Arc<PipeInner>>,
-    stdin_pipe: Option<Arc<PipeInner>>,
-    wait_at_end: bool,
-}
-
-/// Positional identity of one loop iteration, step agnostic: the
-/// site, guard, scope counts, index, generation, env needle sync
-/// flag, and raw slice. Single owner so the driver and every loop
-/// (raw and bound) cannot disagree on identity. The raw slice
-/// serves keeper expiry and needle sync by slice identity; the bound
-/// loop passes the same 1:1 slice, so keeper parity holds on both
-/// paths and only the needle flag differs per step.
+/// Positional identity of one leaf step, block agnostic: the
+/// site, guard, index, generation, env needle sync flag, and raw
+/// slice. Single owner so the driver and the bound walker cannot
+/// disagree on identity. The carried raw slice serves keeper expiry
+/// and needle sync by slice identity, and only the needle flag
+/// differs per step. Scopes ride `Block` nesting in the walker,
+/// never flat counts.
 struct StepView<'a> {
-    site: super::type_binder::DefSite,
     guard: Option<&'a oxdock_parser::GuardExpr>,
-    scope_enter: usize,
-    scope_exit: usize,
     idx: usize,
     generation: usize,
     sync_env_needles: bool,
@@ -1345,9 +874,8 @@ struct StepView<'a> {
 /// Bundled per-step driver input: mutable engine handles plus the
 /// step view plus dispatch and error wrap policies. One struct
 /// parameter so the driver takes no positional bool or usize soup.
-/// Raw execution supplies `execute_single_step_with_generation`
-/// and `step_error`; bound execution supplies its own dispatch and
-/// wrap without rewriting the driver.
+/// The bound loop supplies `dispatch_bound_kind` and `step_error` as
+/// dispatch and wrap policies without rewriting the driver.
 struct DriveStep<'a, 'b, P, D, W>
 where
     P: ProcessManager,
@@ -1361,11 +889,9 @@ where
     wrap_err: W,
 }
 
-/// Single owner for one indexed step: cancel check, guard gate,
-/// scope-enter pushes, dispatch policy, position wrap policy,
-/// scope-exit restore, and keeper expiry. Verbatim semantics of the
-/// former `execute_steps_inner` loop, so the raw loop rides it with
-/// zero behavior change and the bound loop reuses it directly.
+/// Single owner for one indexed leaf step: cancel check, guard
+/// gate, dispatch policy, position wrap policy, and keeper expiry.
+/// Scopes ride `Block` frames in the bound walker, never here.
 fn drive_step<P, D, W>(args: DriveStep<'_, '_, P, D, W>) -> DiagnosticResult<Flow>
 where
     P: ProcessManager,
@@ -1380,10 +906,7 @@ where
         wrap_err,
     } = args;
     let StepView {
-        site,
         guard,
-        scope_enter,
-        scope_exit,
         idx,
         generation,
         sync_env_needles,
@@ -1393,18 +916,7 @@ where
     if state.cancel_token.load(Ordering::SeqCst) {
         return Err(step_diag::eval_async_cancelled());
     }
-    // Block-guard marking: the block's own static guard decides
-    // (see `enter_block_scope`), not the opening step's combined
-    // guard, so a live block whose first inner step carries its
-    // own failing guard still marks. The push itself stays
-    // structural either way.
     let should_run = guard_option_allows(guard, &state.envs);
-    if scope_enter > 0 {
-        let unit = super::import::active_unit_key(state);
-        for _ in 0..scope_enter {
-            state.enter_block_scope(&unit, site);
-        }
-    }
     // One position wrap per iteration: the closure funnels every
     // error path (including `?` inside match arms, which would
     // otherwise return past a post-hoc wrap) through the wrap
@@ -1422,7 +934,6 @@ where
     })()
     .map_err(wrap_err);
 
-    let restore_result = restore_scopes(state, scope_exit);
     // Keeper expiry: drop spawn-time pins whose final producer step
     // just completed, so later consumer steps in the same task observe
     // EOF. Gated on slice identity, so nested bodies executing through
@@ -1436,81 +947,14 @@ where
         state.keeper_expiry = None;
     }
     let flow = flow_result?;
-    restore_result?;
     Ok(flow)
-}
-
-fn execute_steps_inner<P: ProcessManager>(args: InnerArgs<'_, P>) -> DiagnosticResult<Flow> {
-    let InnerArgs {
-        state,
-        process,
-        generation,
-        steps,
-        stdin,
-        expose_stdin,
-        out,
-        err,
-        out_pipe,
-        stdin_pipe,
-        wait_at_end,
-    } = args;
-    // Pre-register assertion windows for this generation
-    pre_register_assertions(state, steps, generation)?;
-
-    for (idx, step) in steps.iter().enumerate() {
-        let flow = drive_step(DriveStep {
-            state,
-            process,
-            view: StepView {
-                site: super::type_binder::DefSite::from_step(step),
-                guard: step.guard.as_ref(),
-                scope_enter: step.scope_enter,
-                scope_exit: step.scope_exit,
-                idx,
-                generation,
-                sync_env_needles: matches!(
-                    &step.kind,
-                    StepKind::Env { .. }
-                        | StepKind::InheritEnv { .. }
-                        | StepKind::IsolatedInheritEnv { .. }
-                ),
-                steps,
-            },
-            dispatch: |state: &mut ExecState<P>, process: &mut P| {
-                execute_single_step_with_generation(SingleStepArgs {
-                    state,
-                    process,
-                    cmd: &step.kind,
-                    generation,
-                    idx,
-                    stdin: stdin.clone(),
-                    expose_stdin,
-                    out: out.clone(),
-                    err: err.clone(),
-                    out_pipe: out_pipe.clone(),
-                    stdin_pipe: stdin_pipe.clone(),
-                    tty: None,
-                    site: super::type_binder::DefSite::from_step(step),
-                })
-            },
-            wrap_err: |err| step_error(steps, step, idx, err),
-        })?;
-        match flow {
-            Flow::Done => {}
-            Flow::Break { .. } | Flow::Continue { .. } | Flow::Return { .. } => {
-                return Ok(flow);
-            }
-        }
-    }
-
-    reap_pipeline_end(state, wait_at_end)
 }
 
 /// Single owner for the end-of-pipeline reap: anonymous background
 /// handles plus un-awaited named tasks join here (or fail fast with
-/// shared teardown). Both the raw and the bound pipeline tails ride
+/// shared teardown). The bound pipeline tail rides
 /// this owner, so reaping semantics live once. Verbatim body of the
-/// former `execute_steps_inner` tail.
+/// former raw pipeline tail.
 fn reap_pipeline_end<P: ProcessManager>(
     state: &mut ExecState<P>,
     wait_at_end: bool,
@@ -1735,8 +1179,8 @@ fn reap_pipeline_end<P: ProcessManager>(
 
 /// Bundled inputs for [`execute_bound_program`]: the retained
 /// entry-unit bound steps plus the raw top-level slice they stay
-/// 1:1 with. The raw slice serves positions, needles, and the
-/// length-divergence tripwire only; dispatch never reads raw args.
+/// leaf-aligned with. The raw slice serves positions, needles, and
+/// the leaf-count tripwire only; dispatch never reads raw args.
 /// One struct parameter so the entry point takes no positional soup.
 pub(super) struct BoundProgramArgs<'a, 'b, P: ProcessManager> {
     pub(super) state: &'a mut ExecState<P>,
@@ -1833,7 +1277,7 @@ pub(super) struct BoundDispatch<'a> {
 /// compound bodies lives in this one
 /// match. The top-level bound loop rides it per step and the `WITH_IO`
 /// single-command wrapper rides it for the wrapped command, so inner
-/// dispatch never duplicates the match. New migrated leaves add
+/// dispatch never duplicates the match. New leaves add
 /// handler lines inside this match only, never another driver.
 pub(super) fn dispatch_bound_kind<P: ProcessManager>(
     mut cx: StepCtx<'_, P>,
@@ -2368,10 +1812,10 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
         }
         BoundStepKind::Call { name, args } => {
             // Statement call: arguments evaluate in the shared
-            // call owner, byte-identical to raw; the callee body
+            // call owner; the callee body
             // dispatches bound when the definition stored one (all
-            // bound definitions do), else raw. The return value
-            // discards, exactly like the raw statement arm.
+            // bound definitions do). The return value
+            // discards.
             let _ = handlers::call_func_value(&mut cx, name, args)?;
             Ok(Flow::Done)
         }
@@ -2491,18 +1935,24 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
                 _ => Err(step_diag::eval_closure_missing_scope_diverged()),
             }
         }
+        BoundStepKind::Block { .. } => {
+            // Blocks never dispatch directly: the bound walker owns
+            // `Block` frames (enter scope, recurse, pop), so a direct
+            // dispatch here is a binder or caller bug, failed closed.
+            Err(step_diag::eval_closure_missing_scope_diverged())
+        }
     }
 }
 
 /// Bound pipeline body: pre-registers needles from the raw slice,
-/// drives each bound step through the shared driver, then rides the
-/// shared reap tail. One `drive_step` call per iteration over one
-/// header-built `StepView` and one `StepCtx`: migrated leaves
+/// walks the folded bound tree with a raw cursor, then rides the
+/// shared reap tail. One `drive_step` call per leaf over one
+/// site-guard-built `StepView` and one `StepCtx`: bound leaves
 /// resolve their embedded payloads (the embed is the single
-/// source: no retention lookup, no re-lower). Length divergence
-/// between the bound sequence and the raw slice fails closed before
+/// source: no retention lookup, no re-lower). Leaf-count divergence
+/// between the folded tree and the raw slice fails closed before
 /// the first dispatch. New leaves add handler lines inside
-/// `dispatch_bound_kind` only.
+/// `dispatch_bound_kind` only; `Block` frames never dispatch.
 fn execute_bound_inner<P: ProcessManager>(
     args: BoundInnerArgs<'_, '_, P>,
 ) -> DiagnosticResult<Flow> {
@@ -2520,36 +1970,135 @@ fn execute_bound_inner<P: ProcessManager>(
         stdin_pipe,
         wait_at_end,
     } = args;
-    if bound.len() != steps.len() {
+    if super::type_binder::bound_leaf_count(bound) != steps.len() {
         return Err(step_diag::eval_closure_missing_scope_diverged());
     }
     // Pre-register assertion windows for this generation
     pre_register_assertions(state, steps, generation)?;
 
-    for (idx, bstep) in bound.iter().enumerate() {
-        // One view plus one driver call per iteration: the header
-        // feeds the view, a single `StepCtx` feeds every leaf arm,
-        // and the kind match holds only handler sequences. New
-        // leaves add 3-5 lines inside `dispatch`, never another
-        // `drive_step`, `wrap_err`, view, or context assembly.
+    let mut cursor = 0usize;
+    let flow = drive_bound_slice(DriveBoundSlice {
+        state,
+        process,
+        bound,
+        steps,
+        cursor: &mut cursor,
+        generation,
+        stdin: &stdin,
+        expose_stdin,
+        out: &out,
+        err: &err,
+        out_pipe: &out_pipe,
+        stdin_pipe: &stdin_pipe,
+    })?;
+    match flow {
+        Flow::Done => reap_pipeline_end(state, wait_at_end),
+        Flow::Break { .. } | Flow::Continue { .. } | Flow::Return { .. } => Ok(flow),
+    }
+}
+
+/// Bundled inputs for the recursive bound walker: the bound slice
+/// plus the raw slice they stay leaf-aligned with, the advancing
+/// raw cursor, and the shared IO handles. One struct parameter so
+/// recursion takes no positional soup.
+struct DriveBoundSlice<'a, 'b, P: ProcessManager> {
+    state: &'a mut ExecState<P>,
+    process: &'a mut P,
+    bound: &'b [super::type_binder::BoundStep],
+    steps: &'b [Step],
+    cursor: &'a mut usize,
+    generation: usize,
+    stdin: &'a CommandStdin,
+    expose_stdin: bool,
+    out: &'a Option<StreamHandle>,
+    err: &'a Option<StreamHandle>,
+    out_pipe: &'a Option<Arc<PipeInner>>,
+    stdin_pipe: &'a Option<Arc<PipeInner>>,
+}
+
+/// Single owner for the folded-tree walk: `Block` frames push one
+/// mapped scope, recurse, and pop on all paths (including
+/// `Break` / `Continue` / `Return`); leaves drive through the
+/// shared `drive_step` with the raw cursor as index, so keeper
+/// expiry, needle sync, and error spans key by raw position.
+/// Depth-first leaf order matches raw order by lowering
+/// construction, so the cursor stays aligned without a stored
+/// index.
+fn drive_bound_slice<P: ProcessManager>(
+    args: DriveBoundSlice<'_, '_, P>,
+) -> DiagnosticResult<Flow> {
+    let DriveBoundSlice {
+        state,
+        process,
+        bound,
+        steps,
+        cursor,
+        generation,
+        stdin,
+        expose_stdin,
+        out,
+        err,
+        out_pipe,
+        stdin_pipe,
+    } = args;
+    for bstep in bound {
+        if let super::type_binder::BoundStepKind::Block { body } = &bstep.kind {
+            if guard_option_allows(bstep.guard.as_ref(), &state.envs) {
+                let unit = super::import::active_unit_key(state);
+                let site = bstep.site;
+                state.enter_block_scope(&unit, site);
+                let inner = drive_bound_slice(DriveBoundSlice {
+                    state: &mut *state,
+                    process: &mut *process,
+                    bound: body,
+                    steps,
+                    cursor: &mut *cursor,
+                    generation,
+                    stdin,
+                    expose_stdin,
+                    out,
+                    err,
+                    out_pipe,
+                    stdin_pipe,
+                });
+                let flow = match inner {
+                    Ok(flow) => flow,
+                    Err(e) => {
+                        let _ = state.pop_scope();
+                        return Err(e);
+                    }
+                };
+                state.pop_scope()?;
+                match flow {
+                    Flow::Done => {}
+                    Flow::Break { .. } | Flow::Continue { .. } | Flow::Return { .. } => {
+                        return Ok(flow);
+                    }
+                }
+            } else {
+                *cursor += super::type_binder::bound_leaf_count(body);
+                if *cursor > steps.len() {
+                    return Err(step_diag::eval_closure_missing_scope_diverged());
+                }
+            }
+            continue;
+        }
+        let raw_idx = *cursor;
+        if raw_idx >= steps.len() {
+            return Err(step_diag::eval_closure_missing_scope_diverged());
+        }
+        *cursor += 1;
         let view = StepView {
-            site: bstep.site,
             guard: bstep.guard.as_ref(),
-            scope_enter: bstep.scope_enter,
-            scope_exit: bstep.scope_exit,
-            idx,
+            idx: raw_idx,
             generation,
             sync_env_needles: bstep.sync_env_needles(),
             steps,
         };
-        // Assert leaves need the step index and generation inside
-        // `dispatch`, which takes only state and process: copy the two
-        // `Copy` scalars out before `view` moves into the driver.
-        let step_idx = view.idx;
         let step_generation = view.generation;
         let flow = drive_step(DriveStep {
-            state,
-            process,
+            state: &mut *state,
+            process: &mut *process,
             view,
             dispatch: |state: &mut ExecState<P>, process: &mut P| {
                 let cx = StepCtx {
@@ -2568,13 +2117,13 @@ fn execute_bound_inner<P: ProcessManager>(
                     cx,
                     BoundDispatch {
                         kind: &bstep.kind,
-                        raw: &steps[step_idx].kind,
-                        idx: step_idx,
+                        raw: &steps[raw_idx].kind,
+                        idx: raw_idx,
                         generation: step_generation,
                     },
                 )
             },
-            wrap_err: |err| step_error(steps, &steps[idx], idx, err),
+            wrap_err: |err| step_error(steps, &steps[raw_idx], raw_idx, err),
         })?;
         match flow {
             Flow::Done => {}
@@ -2583,25 +2132,14 @@ fn execute_bound_inner<P: ProcessManager>(
             }
         }
     }
-
-    reap_pipeline_end(state, wait_at_end)
-}
-
-fn restore_scopes<P: ProcessManager>(
-    state: &mut ExecState<P>,
-    count: usize,
-) -> DiagnosticResult<()> {
-    for _ in 0..count {
-        state.pop_scope()?;
-    }
-    Ok(())
+    Ok(Flow::Done)
 }
 
 /// Single owner for the remote-body flow mapping: a completed body
 /// yields `Ok`, while stray control-flow signals crossing the block
 /// edge become step-numbered errors, mirroring the pipeline-top
-/// mapping. Raw and bound scoped remote bodies share it, so the arms
-/// live once no matter how many executors ride below.
+/// mapping. The bound scoped remote body shares it, so the arms
+/// live once.
 fn map_remote_body_flow(flow: Flow) -> DiagnosticResult<()> {
     match flow {
         Flow::Done => Ok(()),
@@ -2616,43 +2154,10 @@ fn map_remote_body_flow(flow: Flow) -> DiagnosticResult<()> {
     }
 }
 
-/// Execute a `REMOTE` body locally inside a fresh lexical scope: the
-/// guest-mode path, where the shipped text keeps its `REMOTE` wrapper and
-/// the session already fulfilled the transfer declarations. Scope,
-/// pipes, and filesystem effects behave exactly like any local block;
-/// control-flow signals crossing the block edge become step-numbered
-/// errors, mirroring the pipeline-top mapping.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn execute_scoped_remote_body<P: ProcessManager>(
-    state: &mut ExecState<P>,
-    process: &mut P,
-    steps: &[Step],
-    stdin: CommandStdin,
-    expose_stdin: bool,
-    out: Option<StreamHandle>,
-    err: Option<StreamHandle>,
-    out_pipe: Option<Arc<PipeInner>>,
-    stdin_pipe: Option<Arc<PipeInner>>,
-) -> DiagnosticResult<()> {
-    let flow = execute_scoped_steps(
-        state,
-        process,
-        steps,
-        stdin,
-        expose_stdin,
-        out,
-        err,
-        out_pipe,
-        stdin_pipe,
-        true,
-    )?;
-    map_remote_body_flow(flow)
-}
-
-/// Bound mirror of [`execute_scoped_remote_body`]: the same scoped
+/// Scoped bound remote runner: the same scoped
 /// machinery around the bound program over the carried raw slice
 /// (length and needle bookkeeping ride the raw steps, dispatch rides
-/// the bound ones), sharing the stray-flow mapping with raw.
+/// the bound ones), sharing the stray-flow mapping.
 /// Takes the existing [`BoundProgramArgs`] bundle, so no new
 /// positional soup and no new lint override.
 pub(super) fn execute_bound_scoped_remote_body<P: ProcessManager>(
@@ -2672,9 +2177,8 @@ pub(super) fn first_step_coords(steps: &[Step]) -> Option<super::type_binder::De
 }
 
 /// Single owner for scoped-body framing: arm-open scope entry
-/// around a body run plus the restoring pop. Raw and bound scoped
-/// bodies share it, so the arm-open rule lives once no matter how
-/// many executors ride below.
+/// around a body run plus the restoring pop. The bound scoped
+/// body shares it, so the arm-open rule lives once.
 fn with_body_scope<P, F>(state: &mut ExecState<P>, steps: &[Step], run: F) -> DiagnosticResult<Flow>
 where
     P: ProcessManager,
@@ -2700,45 +2204,12 @@ where
     }
 }
 
-/// Execute steps inside a fresh lexical scope (IF branches, TIMEOUT bodies).
-/// Blocks scope everything (LET/ENV/WORKDIR/WORKSPACE); only pipes and
-/// filesystem effects cross. Restores even when the body fails. Propagates
-/// Flow signals (BREAK/CONTINUE/RETURN) to the caller after restoring.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn execute_scoped_steps<P: ProcessManager>(
-    state: &mut ExecState<P>,
-    process: &mut P,
-    steps: &[Step],
-    stdin: CommandStdin,
-    expose_stdin: bool,
-    out: Option<StreamHandle>,
-    err: Option<StreamHandle>,
-    out_pipe: Option<Arc<PipeInner>>,
-    stdin_pipe: Option<Arc<PipeInner>>,
-    wait_at_end: bool,
-) -> DiagnosticResult<Flow> {
-    with_body_scope(state, steps, |state| {
-        execute_steps(ExecuteSteps {
-            state,
-            process,
-            steps,
-            stdin,
-            expose_stdin,
-            out,
-            err,
-            out_pipe,
-            stdin_pipe,
-            wait_at_end,
-        })
-    })
-}
-
-/// Bound mirror of [`execute_scoped_steps`]: the same scope framing
+/// Scoped bound runner: the same scope framing
 /// around the bound program over the carried raw slice (length and
 /// needle bookkeeping ride the raw steps, dispatch rides the bound
 /// ones). Takes the existing [`BoundProgramArgs`] bundle, so no new
 /// positional soup and no new lint override. `Flow` propagates
-/// unexamined, exactly like the raw owner.
+/// unexamined.
 pub(super) fn execute_bound_scoped_steps<P: ProcessManager>(
     args: BoundProgramArgs<'_, '_, P>,
 ) -> DiagnosticResult<Flow> {
@@ -2770,122 +2241,6 @@ pub(super) fn execute_bound_scoped_steps<P: ProcessManager>(
             wait_at_end,
         })
     })
-}
-
-/// Dispatch one compound step (loops, functions, scoped wrappers) through
-/// the Flow path. Called with the caller's generation/idx so assertion
-/// windows and error attribution match the leaf pipeline.
-fn dispatch_flow_step<P: ProcessManager>(
-    cmd: &StepKind,
-    cx: &mut StepCtx<'_, P>,
-    generation: usize,
-    idx: usize,
-    site: super::type_binder::DefSite,
-) -> DiagnosticResult<Flow> {
-    // Single import-dispatch owner (`handlers::run_import`, shared
-    // with the pipeline table via `dispatch_import` and the pre-pass):
-    // the `ImportFile` / `ImportFuncs` match lives once in parser-owned
-    // `StepKind::as_import`, so the flow table never restates the
-    // discriminant. Any import shape runs here; everything else falls
-    // through to the compound match. The gated payload passes straight
-    // to `run_import`, so `as_import()` evaluates once per import.
-    if let Some(import) = cmd.as_import() {
-        handlers::run_import(import, cx)?;
-        return Ok(Flow::Done);
-    }
-    match cmd {
-        StepKind::FuncDef {
-            name,
-            params,
-            return_type,
-            is_async,
-            body,
-            ..
-        } => {
-            handlers::define_func(
-                cx,
-                handlers::DefineFunc {
-                    name,
-                    params,
-                    return_type,
-                    is_async: *is_async,
-                    body,
-                    bound_body: None,
-                    site,
-                },
-            )?;
-            Ok(Flow::Done)
-        }
-        StepKind::Call { name, args } => {
-            let _ = handlers::call_func_value(cx, name, args)?;
-            Ok(Flow::Done)
-        }
-        StepKind::Return { expr, .. } => handlers::handle_return(cx, idx, expr),
-        StepKind::While { cond, body } => handlers::while_loop(cx, cond, body),
-        StepKind::Break => Ok(Flow::Break { idx }),
-        StepKind::Continue => Ok(Flow::Continue { idx }),
-        StepKind::For {
-            key_var,
-            key_type,
-            var,
-            var_type,
-            in_expr,
-            body,
-        } => handlers::for_loop(
-            cx,
-            handlers::ForLoop {
-                key_var: key_var.as_deref(),
-                key_type: key_type.as_deref(),
-                val_var: var,
-                val_type: var_type,
-                in_expr,
-                body,
-                site,
-            },
-        ),
-        StepKind::If {
-            cond,
-            then_body,
-            else_ifs,
-            else_body,
-        } => handlers::if_then(cx, cond, then_body, else_ifs, else_body),
-        StepKind::Switch {
-            discriminant,
-            cases,
-            default_body,
-        } => handlers::switch_run(cx, discriminant, cases, default_body),
-        StepKind::Timeout { duration, body } => {
-            let duration = super::args::resolve_arg_as_duration(duration, cx)?;
-            handlers::timeout(cx, &duration, body)
-        }
-        StepKind::Fail {
-            code,
-            message,
-            body,
-        } => handlers::fail(cx, code, message, body),
-        StepKind::Isolated { body } => handlers::isolated(cx, body),
-        StepKind::WithIo { bindings, cmd } => handlers::with_io(cx, generation, idx, bindings, cmd),
-        StepKind::Bind {
-            var,
-            decl_type,
-            is_const,
-            rhs: oxdock_parser::BindRhs::Capture(cmd),
-        } => handlers::assign_capture(
-            cx,
-            handlers::AssignCapture {
-                generation,
-                idx,
-                var,
-                decl_type,
-                cmd,
-                is_const: *is_const,
-                site,
-            },
-        ),
-        _ => {
-            unreachable!("dispatch_flow_step handles only compound steps")
-        }
-    }
 }
 
 #[cfg(test)]
@@ -3097,64 +2452,5 @@ mod step_error_tests {
             format!("{err:#}").starts_with("step 1, line 7: "),
             "prefix names the line with no column: {err:#}"
         );
-    }
-}
-
-#[cfg(test)]
-mod routing_tests {
-    use super::step_routes_to_flow;
-    use oxdock_parser::StepKind;
-
-    /// Both import shapes route to Flow through the single
-    /// `compound_step_pat!()` owner. Dropping the macro's import pair
-    /// fails compilation (`E0004`) at
-    /// `execute_single_step_with_generation`.
-    #[test]
-    fn both_import_shapes_route_to_flow() {
-        let full = StepKind::ImportFile {
-            path: "mod.ox".to_string(),
-            alias: "m".to_string(),
-        };
-        assert!(step_routes_to_flow(&full), "full import routes to Flow");
-        let harvest = StepKind::ImportFuncs {
-            path: "mod.ox".to_string(),
-            alias: None,
-            func_names: vec!["f".to_string()],
-            type_names: vec![],
-        };
-        assert!(
-            step_routes_to_flow(&harvest),
-            "harvest import routes to Flow"
-        );
-    }
-
-    #[test]
-    fn leaf_and_compound_sanity() {
-        use oxdock_parser::BindRhs;
-        use oxdock_parser::Expr;
-        let ctrl = StepKind::Break;
-        // Break is compound (loop control), so it routes to Flow.
-        assert!(step_routes_to_flow(&ctrl));
-        let leaf = StepKind::TypeAlias {
-            name: "T".to_string(),
-            target: "TEXT".to_string(),
-        };
-        assert!(!step_routes_to_flow(&leaf), "leaf TYPE stays leaf");
-        // `Bind` splits on payload: `Capture` runs the Flow path,
-        // every other rhs runs leaf.
-        let capture = StepKind::Bind {
-            var: "x".to_string(),
-            decl_type: "TEXT".to_string(),
-            is_const: false,
-            rhs: BindRhs::Capture(Box::new(StepKind::Break)),
-        };
-        assert!(step_routes_to_flow(&capture), "bind capture routes to Flow");
-        let expr = StepKind::Bind {
-            var: "x".to_string(),
-            decl_type: "TEXT".to_string(),
-            is_const: false,
-            rhs: BindRhs::Expr(Expr::FreshPipe),
-        };
-        assert!(!step_routes_to_flow(&expr), "bind expr stays leaf");
     }
 }

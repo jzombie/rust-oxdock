@@ -1100,13 +1100,12 @@ pub(super) struct FuncDefData {
     /// on dispatch, fork, and frame-walk materialization.
     pub(super) body: Arc<[Step]>,
     /// Shared bound body: the 1:1 bound mirror of `body`, allocated
-    /// once at definition and cloned by `Arc` on dispatch. `Some`
-    /// for bound definitions (top-level and nested `FUNC`s dispatched
-    /// through the bound program, plus file and harvest registrations
-    /// resolved against the retained bound steps); `None` for
-    /// never-bound paths (raw-only tests, forward refs without
-    /// retention), which execute the raw body.
-    pub(super) bound_body: Option<Arc<[super::type_binder::BoundStep]>>,
+    /// once at definition and cloned by `Arc` on dispatch. Always
+    /// present: every definition path (executed, file, harvest, and
+    /// frame-walk materializations) resolves through the retained
+    /// bound steps and fails closed on a miss, so no call ever runs
+    /// raw.
+    pub(super) bound_body: Arc<[super::type_binder::BoundStep]>,
     /// Definition site in the defining unit: the `FUNC` step's site.
     /// Runtime resolves the bound `FuncBody` scope through the exact
     /// `(name, site)` key, so calls mark the callee's compile-time
@@ -1268,10 +1267,11 @@ pub fn resolve_script_params_with_targets_visible<P: ProcessManager>(
     )
 }
 
-/// Bound unit-top `FUNC` signature or spelling fallback: exact
+/// Bound `FUNC` signature or spelling fallback: exact
 /// `(line, col)` coordinates select the bound signature through the
-/// unit-top cache gate (plus the return-proof check); misses fall
-/// back to the `for_unit` spelling triple and fail closed there.
+/// single verified gate (executed-set gate plus return-proof check,
+/// any level); misses fall back to the `for_unit` spelling triple
+/// and fail closed there.
 /// Single owner for every defining-unit signature
 /// (`define_func`, func-harvest registration, file-full registration,
 /// frame-walk materialization) so the paths can never disagree.
@@ -1295,7 +1295,12 @@ pub fn bound_func_sig_or_resolve_for_unit<P: ProcessManager>(
     state: &ExecState<P>,
     input: &FuncSigResolve<'_>,
 ) -> DiagnosticResult<ResolvedFuncSig> {
-    if let Some(sig) = state.closure.verified_func_sig(
+    // Single gate: `verified_any_func_sig` is a strict superset of
+    // the unit-top gate (same executed-set gate plus proof, any
+    // level: `(unit, name, site)` is unique per declaration), so one
+    // call serves unit-top and proven nested rows. Skipped rows (no
+    // bound row) miss here and fall back to spelling below.
+    if let Some(sig) = state.closure.verified_any_func_sig(
         input.unit,
         &state.executed_import_sites,
         input.name,
@@ -1873,6 +1878,22 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         self.entries.get(name).cloned()
     }
 
+    /// Retention identity for one script entry: bare base name,
+    /// owning module, and definition site. The registry is the
+    /// executed set (only defined-and-live entries appear), while
+    /// retention is the bound source of truth; introspection joins
+    /// the two through this key. `None` for native/host entries,
+    /// which never have bound rows.
+    pub(super) fn script_def_info(&self, name: &str) -> Option<(String, Option<String>, DefSite)> {
+        let entry = self.entries.get(name)?;
+        match &entry.body {
+            FuncBody::Script(def) => {
+                Some((base_name(name).to_string(), def.module.clone(), def.site))
+            }
+            _ => None,
+        }
+    }
+
     /// Number of live function scope frames. Callers record this as
     /// their frame floor so nested lookup stays within the current
     /// call (or init), never reaching caller frames.
@@ -2148,6 +2169,27 @@ impl<P: ProcessManager> FunctionRegistry<P> {
     /// Definition-site coordinates ride the `DefSite` bundle (never
     /// bare tuples), so the registry can resolve the bound `FuncBody`
     /// scope for call-time marking.
+    /// Script `FUNC` param entries from resolved tags: the single
+    /// owner for the registry `FuncMeta.params` projection, shared
+    /// by both definition paths below and the retention-sourced
+    /// introspection swap, so the three can never disagree. Script
+    /// params carry no prose: declarations have no doc syntax.
+    /// Infallible: tags are already resolved and zero-value-gated
+    /// by the caller, so no `?` and no `DiagnosticResult` wrapper.
+    fn script_func_params(params: &[(String, TypeTag, bool)]) -> Vec<FuncParam> {
+        params
+            .iter()
+            .map(|(pname, param_type, optional)| FuncParam {
+                name: pname.clone(),
+                param_type: Some(param_type.clone()),
+                allowed: None,
+                docs: "",
+                options: None,
+                optional: *optional,
+            })
+            .collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn define_script(
         &mut self,
@@ -2157,7 +2199,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         return_spelling: &str,
         is_async: bool,
         body: Arc<[Step]>,
-        bound_body: Option<Arc<[super::type_binder::BoundStep]>>,
+        bound_body: Arc<[super::type_binder::BoundStep]>,
         module: Option<&str>,
         def_jail: Option<(WorkspaceSelection, GuardedPath)>,
         site: DefSite,
@@ -2193,23 +2235,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                     name: qualified.clone(),
                     module: SCRIPT_MODULE_NAME.to_string(),
                     kind: FuncKind::Script,
-                    params: Some(
-                        params
-                            .iter()
-                            .map(|(pname, param_type, optional)| {
-                                Ok(FuncParam {
-                                    name: pname.clone(),
-                                    param_type: Some(param_type.clone()),
-                                    allowed: None,
-                                    // Script `FUNC` params carry no prose:
-                                    // declarations have no doc syntax.
-                                    docs: "",
-                                    options: None,
-                                    optional: *optional,
-                                })
-                            })
-                            .collect::<DiagnosticResult<_>>()?,
-                    ),
+                    params: Some(Self::script_func_params(params)),
                     returns: Some(return_type.clone()),
                     rpn: false,
                     summary: "DSL-defined function.",
@@ -2252,7 +2278,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         return_spelling: &str,
         is_async: bool,
         body: Arc<[Step]>,
-        bound_body: Option<Arc<[super::type_binder::BoundStep]>>,
+        bound_body: Arc<[super::type_binder::BoundStep]>,
         defining: &str,
         site: DefSite,
     ) -> DiagnosticResult<()> {
@@ -2293,21 +2319,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                     name: qualified.clone(),
                     module: defining.to_string(),
                     kind: FuncKind::Script,
-                    params: Some(
-                        params
-                            .iter()
-                            .map(|(pname, param_type, optional)| {
-                                Ok(FuncParam {
-                                    name: pname.clone(),
-                                    param_type: Some(param_type.clone()),
-                                    allowed: None,
-                                    docs: "",
-                                    options: None,
-                                    optional: *optional,
-                                })
-                            })
-                            .collect::<DiagnosticResult<_>>()?,
-                    ),
+                    params: Some(Self::script_func_params(params)),
                     returns: Some(return_type.clone()),
                     rpn: false,
                     summary: "DSL-defined function.",
@@ -3913,9 +3925,10 @@ fn coerce_flags(
 /// types and non-scalar fields fail naming the flag.
 fn resolve_flags_specs<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<CliSpecs> {
     let name = "FLAGS";
+    let unit = super::import::active_unit_key(cx.state);
     let tag = cx
         .state
-        .resolve_tag(name)
+        .resolve_tag_for_unit(&unit, name)
         .map_err(|err| std_diag::std_parse_args_schema_type(name, &err))?;
     let TypeTag::Record(fields) = tag else {
         return Err(std_diag::std_parse_args_schema_shape(name));
@@ -4224,7 +4237,9 @@ fn types<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
         // Visible harvests list only when they resolve (unit-top or
         // live scope) and are not live unit-local aliases (already
         // listed above); hidden caller frames never leak via TYPES().
-        if cx.state.resolve_tag(&name).is_ok() && !cx.state.is_live_local_alias(&unit, &name) {
+        if cx.state.resolve_tag_for_unit(&unit, &name).is_ok()
+            && !cx.state.is_live_local_alias(&unit, &name)
+        {
             names.push(name);
         }
     }
@@ -4584,7 +4599,7 @@ fn type_describe<P: ProcessManager>(
         let executed = super::import::executed_import_sites_for_unit(cx.state, &unit);
         check_spelled_visible(cx.state, &unit, directives, &executed, &spelled, &name)?;
     }
-    if let Ok(tag) = cx.state.resolve_tag(&resolve_target) {
+    if let Ok(tag) = cx.state.resolve_tag_for_unit(&unit, &resolve_target) {
         // Record schemas have no static descriptor: describe from the
         // resolved shape so every name TYPES() lists also describes.
         // Only identifier spellings (`NAME` or `ALIAS::NAME`) qualify:
@@ -4599,7 +4614,6 @@ fn type_describe<P: ProcessManager>(
         // local alias or a file-harvest target counts as an alias.
         // Display uses the bare schema name, so a qualified
         // `TEST::EMP` reports `EMP`.
-        let unit = super::import::active_unit_key(cx.state);
         let is_script_alias = is_schema_identifier(&name)
             && (cx.state.is_live_local_alias(&unit, &name)
                 || (cx.state.alias_target_for_unit(&unit, &name).is_some()
@@ -6860,8 +6874,21 @@ impl<P: ProcessManager> ExecState<P> {
     }
 
     /// All visible functions: natives plus hosts plus current DSL definitions.
+    /// N2 retention sourcing: script entries keep their registry
+    /// slot (the registry is the executed set: only defined-and-live
+    /// entries list, never not-yet-defined or scope-exited ones),
+    /// but their params/returns project from the verified bound row
+    /// (`verified_any_func_sig`: executed imports plus return proof,
+    /// any level). Misses keep the registry meta, so output is
+    /// byte-identical wherever retention has nothing bound to say.
     pub fn list_functions(&self) -> Vec<FuncMeta> {
         let mut out: Vec<FuncMeta> = self.functions.entries_metas().into_iter().collect();
+        for meta in out.iter_mut() {
+            if let Some((params, returns)) = self.retention_script_sig(&meta.name) {
+                meta.params = Some(params);
+                meta.returns = Some(returns);
+            }
+        }
         if !out.iter().any(|m| m.name == KEYWORD_INSPECT) {
             out.push(inspect_virtual_meta());
         }
@@ -6869,9 +6896,39 @@ impl<P: ProcessManager> ExecState<P> {
         out
     }
 
+    /// Retention-sourced bound payload for one live script entry:
+    /// joins the registry's executed set (presence plus definition
+    /// site) with the bound retention table through the N2 verified
+    /// gate, and projects params/returns through the single
+    /// `script_func_params` owner. Returns only the override payload
+    /// (never a `FuncMeta`), so `list_functions` mutates each entry
+    /// in place and `describe_function` clones at most once. `None`
+    /// for native/host entries, skipped nested rows, and unready
+    /// caches: callers keep the registry meta there.
+    fn retention_script_sig(&self, qualified: &str) -> Option<(Vec<FuncParam>, TypeTag)> {
+        let (bare, module, site) = self.functions.script_def_info(qualified)?;
+        let unit = super::import::unit_key(module.as_deref());
+        let sig =
+            self.closure
+                .verified_any_func_sig(unit, &self.executed_import_sites, &bare, site)?;
+        Some((
+            FunctionRegistry::<P>::script_func_params(&sig.params),
+            sig.return_tag.clone(),
+        ))
+    }
+
     /// Describe one function by name, or `None` when unknown.
+    /// Script entries describe from the same retention payload as
+    /// `list_functions`, so the two surfaces can never disagree;
+    /// registry presence stays the executed-set gate.
     pub fn describe_function(&self, name: &str) -> Option<Value> {
         if let Some(meta) = self.functions.meta(name) {
+            if let Some((params, returns)) = self.retention_script_sig(name) {
+                let mut owned = (*meta).clone();
+                owned.params = Some(params);
+                owned.returns = Some(returns);
+                return Some(meta_to_value(&owned));
+            }
             return Some(meta_to_value(&meta));
         }
         // Virtual entry (`inspect_virtual_meta` above): `INSPECT`
@@ -7965,13 +8022,14 @@ mod tests {
     }
 
     fn test_shared_def(body: Arc<[Step]>) -> SharedFuncDef {
+        let bound_body = Arc::from(super::super::type_binder::lower_bound_steps(&body));
         SharedFuncDef::new(FuncDefData {
             params: Vec::new(),
             return_type: TypeTag::Void,
             return_spelling: "VOID".to_string(),
             is_async: false,
             body,
-            bound_body: None,
+            bound_body,
             site: DefSite::unknown(),
             module: None,
             def_jail: None,
@@ -7991,7 +8049,7 @@ mod tests {
             "VOID",
             false,
             Arc::clone(&body),
-            None,
+            Arc::from(super::super::type_binder::lower_bound_steps(&body)),
             None,
             None,
             DefSite::unknown(),
@@ -8048,7 +8106,7 @@ mod tests {
             "VOID",
             false,
             Arc::clone(&body),
-            None,
+            Arc::from(super::super::type_binder::lower_bound_steps(&body)),
             None,
             None,
             DefSite::unknown(),
@@ -8061,7 +8119,7 @@ mod tests {
             "VOID",
             false,
             Arc::clone(&body),
-            None,
+            Arc::from(super::super::type_binder::lower_bound_steps(&body)),
             None,
             Some((
                 WorkspaceSelection::Snapshot,
@@ -8091,6 +8149,7 @@ mod tests {
             reg.shares_entries_with(&forked),
             "already-sealed entry must not detach the shared map"
         );
+        let bound_b = Arc::from(super::super::type_binder::lower_bound_steps(&body));
         forked
             .define_script(
                 "B",
@@ -8099,7 +8158,7 @@ mod tests {
                 "VOID",
                 false,
                 body,
-                None,
+                bound_b,
                 None,
                 None,
                 DefSite::unknown(),

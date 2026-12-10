@@ -225,8 +225,8 @@ fn seed_map(bindings: &[GuardedLet]) -> HashMap<String, Vec<Binding>> {
 }
 
 /// Lexical environment: a stack of frames mirroring the runtime
-/// `var_scopes`. Frames push on `scope_enter` markers, branch and
-/// loop bodies, and function entries; they pop on `scope_exit` or are
+/// `var_scopes`. Frames push on folded `Block` levels, branch and
+/// loop bodies, and function entries; they pop on block exit or are
 /// discarded with a fork. `LET` declares in the top frame only (a
 /// duplicate there mirrors the runtime redeclaration error);
 /// shadowing an outer frame is legal exactly where the runtime
@@ -791,6 +791,35 @@ fn module_lets_indexed_for_unit_with_input<P: ProcessManager>(
     Ok(out)
 }
 
+/// Single owner for snapshot-pure static unit tag resolution:
+/// the owning unit's tables plus top-level harvest origins with the
+/// walk's unit-top alias targets (never caller globals), so
+/// unimported `ALIAS::NAME` fails closed per body. Harvests stay
+/// snapshot-pure (`None` bindings fail closed like unresolvable
+/// names), so single-file probes never observe live runtime state.
+fn resolve_static_unit_tag<P: ProcessManager>(
+    exec: &ExecState<P>,
+    unit: &str,
+    alias_targets: &super::native::AliasTargets,
+    type_exports: &HashMap<String, Vec<String>>,
+    harvest_bindings: Option<&super::state::HarvestBindings>,
+    decl_type: &str,
+) -> DiagnosticResult<TypeTag> {
+    exec.type_env.resolve_tag_with_targets_visible(
+        unit,
+        alias_targets,
+        type_exports,
+        decl_type,
+        super::typing::ResolveVisibility {
+            harvest_visible: None,
+            harvest_entries: harvest_bindings,
+            // Static collection stays snapshot-pure.
+            local_aliases: None,
+            defining_aliases: None,
+        },
+    )
+}
+
 /// One lowered walk behind `module_lets_indexed_for_unit_with_input`:
 /// block recursion plus per-leaf binding collection. Flat positions
 /// advance past every leaf (definitions included, dead guards
@@ -841,23 +870,15 @@ fn collect_module_lets_lowered<P: ProcessManager>(
                         // fail closed for harvests exactly like
                         // unresolvable names, so single-file probes
                         // never observe live runtime state.
-                        let tag = input
-                            .exec
-                            .type_env
-                            .resolve_tag_with_targets_visible(
-                                input.unit,
-                                input.alias_targets,
-                                input.type_exports,
-                                decl_type,
-                                super::typing::ResolveVisibility {
-                                    harvest_visible: None,
-                                    harvest_entries: input.harvest_bindings,
-                                    // Static collection stays snapshot-pure.
-                                    local_aliases: None,
-                                    defining_aliases: None,
-                                },
-                            )
-                            .map_err(|err| check_diag::check_var_tag(var, err))?;
+                        let tag = resolve_static_unit_tag(
+                            input.exec,
+                            input.unit,
+                            input.alias_targets,
+                            input.type_exports,
+                            input.harvest_bindings,
+                            decl_type,
+                        )
+                        .map_err(|err| check_diag::check_var_tag(var, err))?;
                         out.push((
                             GuardedLet {
                                 name: clean_var(var),
@@ -892,7 +913,7 @@ fn collect_module_lets_lowered<P: ProcessManager>(
 /// expansion already loaded everything) and EXPORT-gate each name.
 /// Collision checking lives in `build_unit_tables` (top-level only);
 /// persistence belongs to execution, so this records nothing and
-/// leaves runtime harvest state empty for `execute_steps`.
+/// leaves no runtime harvest state behind.
 /// Validate one `FileHarvest` site's type names against the defining
 /// file's exports. Strict file resolution: the builder already
 /// classified this site as a file harvest and resolved its defining
@@ -2328,7 +2349,7 @@ fn file_env_union(steps: &[Step]) -> HashSet<String> {
 /// Outbound imports of one unit's top-level steps: each visible
 /// `AS` alias mapped to its defining file keys. Block-nested imports
 /// never land here: `StepKind` bodies scope lexically and bare guard
-/// blocks scope through `scope_enter`/`scope_exit` markers, so both
+/// blocks scope through folded `Block` levels, so both
 /// resolve from the walk's lexical frames instead — a read past the
 /// block fails closed instead of seeing a binding whose step may
 /// never execute. `FUNC` bodies never land here either (their
@@ -3441,18 +3462,13 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// at walk sites; this top-level entry covers collection and
     /// other unit-top-only paths.
     fn resolve_tag(&self, name: &str) -> DiagnosticResult<TypeTag> {
-        self.exec.type_env.resolve_tag_with_targets_visible(
+        resolve_static_unit_tag(
+            self.exec,
             &self.active_unit,
             &self.alias_targets,
             &self.module_type_exports,
+            self.harvest_bindings.get(&self.active_unit),
             name,
-            super::typing::ResolveVisibility {
-                harvest_visible: None,
-                harvest_entries: self.harvest_bindings.get(&self.active_unit),
-                // Static walk stays snapshot-pure: tables stay.
-                local_aliases: None,
-                defining_aliases: None,
-            },
         )
     }
 
@@ -3547,7 +3563,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     }
 
     /// Phase A: collect every `FuncDef` in the tree, resolving param
-    /// type words now (the same `resolve_tag` execution uses, so an
+    /// type words now (the same unit-scoped tag reader execution uses, so an
     /// unknown word fails here with the identical message). Dead
     /// steps are skipped: unregistered code is never checked.
     /// Each function is keyed by bare and `SCRIPT::`-qualified name
@@ -3564,7 +3580,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
 
     /// Lowered collection owner: walks pre-folded blocks and collects
     /// each live leaf through the shared `collect_step`, so block-nested
-    /// `FUNC` defs register exactly like the flat walk (blocks scope
+    /// `FUNC` defs register exactly like top-level leaves (blocks scope
     /// execution frames, never definition visibility). Dead blocks
     /// contribute nothing, like the unit walks.
     fn collect_owned_lowered(
@@ -4823,7 +4839,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             ))
             .cloned();
         let saved = overlay.map(|targets| std::mem::replace(&mut self.alias_targets, targets));
-        let out = self.walk_body(&info.body, &mut env, &scope, depth + 1);
+        let out = self.walk_body_steps(&info.body, &mut env, &scope, depth + 1);
         if pushed_harvest {
             let _ = self.func_harvest_stack.pop();
         }
@@ -4887,9 +4903,9 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// discard it (arm and loop declarations are scope-local at
     /// runtime); `$var = <expr>` reassignment cannot change types (runtime
     /// coerces), so no merge is needed — discarding is exact.
-    /// Single leaf owner behind `walk_body` and `walk_body_lowered`:
+    /// Single leaf owner behind every body walk:
     /// site conjunction, guard-env gating, classification, and the
-    /// `walk_step` dispatch live here, so the flat and folded walks
+    /// `walk_step` dispatch live here, so nested and top-level walks
     /// cannot drift. Returns true when the walk terminates here.
     #[allow(clippy::too_many_arguments)]
     fn walk_checked_leaf(
@@ -4968,13 +4984,13 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         count
     }
 
-    /// Folded top-level walk: one `push_frame` per `Block`, which is the
-    /// same count execution pushes (`lower_blocks` nests one `Block` per
-    /// `scope_enter` level; runtime pushes once per level in `steps.rs`).
+    /// Folded body walk: one `push_frame` per `Block`, which is the
+    /// same count execution pushes (`lower_blocks` nests one `Block`
+    /// per scope level; the bound walker pushes once per level).
     /// Frame mechanics stay owned by `Env::push_frame`, leaves by the
     /// shared `walk_checked_leaf`, so neither is restated here. Dead
     /// blocks advance visible numbering and contribute nothing; dead
-    /// leaves behave exactly like the flat walk.
+    /// leaves skip dispatch exactly like live-walk dead guards.
     fn walk_body_lowered(
         &mut self,
         lowered: &[super::closure::LoweredStep],
@@ -5071,7 +5087,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     // A conditional block never terminates the enclosing
                     // walk: some path passes through it. Only an
                     // unconditional terminal block ends the walk, exactly
-                    // like the flat walk's guard semantics.
+                    // like leaf guard semantics.
                     if !inner.falls_through
                         && matches!(classify_guard(guard.as_ref()), GuardClass::Unconditional)
                     {
@@ -5098,64 +5114,21 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         }
         Ok(out)
     }
-    #[allow(clippy::too_many_lines)]
-    fn walk_body(
+    /// Raw-slice entry behind every nested-body walk: fold once via
+    /// `lower_blocks`, then walk the folded tree with a fresh visible
+    /// counter (step numbering restarts per body, exactly like
+    /// top-level numbering). Single owner so no caller re-reads
+    /// `scope_enter` / `scope_exit`.
+    fn walk_body_steps(
         &mut self,
         steps: &[Step],
         env: &mut Env,
         scope: &Scope,
         depth: usize,
     ) -> DiagnosticResult<WalkOut> {
-        if depth > MAX_STATIC_DEPTH {
-            return Err(check_diag::check_depth_scope(scope.label));
-        }
-        let base_frames = env.frames.len();
-        let base_env_frames = env.env_frames.len();
-        let base_func_frames = env.func_frames.len();
-        let base_import_frames = env.import_frames.len();
-        let base_harvest_frames = env.harvest_frames.len();
-        let mut out = WalkOut {
-            falls_through: true,
-            has_return: false,
-            bare_return: false,
-            types: Vec::new(),
-        };
-        for (idx, step) in steps.iter().enumerate() {
-            self.visits += 1;
-            // User-visible numbering skips bare module markers so
-            // `IMPORT [MOD]` directives never shift `step N` in errors.
-            let visible_idx = oxdock_parser::visible_step_number(steps, idx).saturating_sub(1);
-            // Positional scopes mirror execution exactly: pushed
-            // before the guard check, restored after the step, even
-            // for dead steps (net effect zero there).
-            for _ in 0..step.scope_enter {
-                env.push_frame();
-            }
-            if self.walk_checked_leaf(step, env, scope, depth, visible_idx, &mut out)? {
-                return Ok(out);
-            }
-            for _ in 0..step.scope_exit {
-                if env.frames.len() > base_frames {
-                    env.frames.pop();
-                }
-                if env.env_frames.len() > base_env_frames {
-                    env.env_frames.pop();
-                }
-                if env.func_frames.len() > base_func_frames {
-                    env.func_frames.pop();
-                }
-                if env.import_frames.len() > base_import_frames {
-                    env.import_frames.pop();
-                }
-                if env.harvest_frames.len() > base_harvest_frames {
-                    env.harvest_frames.pop();
-                }
-            }
-            // Early terminal returns above skip the pops and discard
-            // the env, matching observable runtime behavior (restore
-            // then propagate out of the body).
-        }
-        Ok(out)
+        let lowered = super::closure::lower_blocks(steps);
+        let mut visible = 0usize;
+        self.walk_body_lowered(&lowered, env, scope, depth, &mut visible)
     }
 
     /// Walk a single live step. The returned `falls_through` is
@@ -5343,7 +5316,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             pos: scope.pos,
             idx: scope.idx,
         };
-        let inner = self.walk_body(body, &mut fork, &task, depth + 1)?;
+        let inner = self.walk_body_steps(body, &mut fork, &task, depth + 1)?;
         // HANDLE-headed first (the async rule owns that
         // message), then the shared position rule for nested
         // VOID (HANDLE<LIST<VOID>> and friends).
@@ -5601,7 +5574,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 }
                 for arm in arms {
                     let mut fork = env.fork();
-                    let arm_out = self.walk_body(arm, &mut fork, scope, depth + 1)?;
+                    let arm_out = self.walk_body_steps(arm, &mut fork, scope, depth + 1)?;
                     out.has_return |= arm_out.has_return;
                     out.bare_return |= arm_out.bare_return;
                     out.types.extend(arm_out.types);
@@ -5610,7 +5583,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 match else_body {
                     Some(arm) => {
                         let mut fork = env.fork();
-                        let arm_out = self.walk_body(arm, &mut fork, scope, depth + 1)?;
+                        let arm_out = self.walk_body_steps(arm, &mut fork, scope, depth + 1)?;
                         out.has_return |= arm_out.has_return;
                         out.bare_return |= arm_out.bare_return;
                         out.types.extend(arm_out.types);
@@ -5638,7 +5611,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     let mut fork = env.fork();
                     let mut inner_scope = scope.clone();
                     inner_scope.switches += 1;
-                    let arm_out = self.walk_body(arm, &mut fork, &inner_scope, depth + 1)?;
+                    let arm_out = self.walk_body_steps(arm, &mut fork, &inner_scope, depth + 1)?;
                     out.has_return |= arm_out.has_return;
                     out.bare_return |= arm_out.bare_return;
                     out.types.extend(arm_out.types);
@@ -5649,7 +5622,8 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                         let mut fork = env.fork();
                         let mut inner_scope = scope.clone();
                         inner_scope.switches += 1;
-                        let arm_out = self.walk_body(arm, &mut fork, &inner_scope, depth + 1)?;
+                        let arm_out =
+                            self.walk_body_steps(arm, &mut fork, &inner_scope, depth + 1)?;
                         out.has_return |= arm_out.has_return;
                         out.bare_return |= arm_out.bare_return;
                         out.types.extend(arm_out.types);
@@ -5685,7 +5659,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 }
                 let mut inner_scope = scope.clone();
                 inner_scope.loops += 1;
-                let body_out = self.walk_body(body, &mut fork, &inner_scope, depth + 1)?;
+                let body_out = self.walk_body_steps(body, &mut fork, &inner_scope, depth + 1)?;
                 let mut out = live;
                 out.has_return = body_out.has_return;
                 out.bare_return = body_out.bare_return;
@@ -5697,7 +5671,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 let mut fork = env.fork();
                 let mut inner_scope = scope.clone();
                 inner_scope.loops += 1;
-                let body_out = self.walk_body(body, &mut fork, &inner_scope, depth + 1)?;
+                let body_out = self.walk_body_steps(body, &mut fork, &inner_scope, depth + 1)?;
                 let mut out = live;
                 out.has_return = body_out.has_return;
                 out.bare_return = body_out.bare_return;
@@ -5845,7 +5819,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     pos: scope.pos,
                     idx: scope.idx,
                 };
-                self.walk_body(body, &mut fork, &task, depth + 1)?;
+                self.walk_body_steps(body, &mut fork, &task, depth + 1)?;
                 Ok(live)
             }
             StepKind::Timeout { body, .. } => {
@@ -5860,7 +5834,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 env.func_frames.push(HashMap::new());
                 env.import_frames.push(HashMap::new());
                 env.harvest_frames.push(HashMap::new());
-                let inner = self.walk_body(body, env, scope, depth + 1);
+                let inner = self.walk_body_steps(body, env, scope, depth + 1);
                 env.frames.pop();
                 env.func_frames.pop();
                 env.import_frames.pop();
@@ -5888,7 +5862,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 env.func_frames.push(HashMap::new());
                 env.import_frames.push(HashMap::new());
                 env.harvest_frames.push(HashMap::new());
-                let inner = self.walk_body(body, env, scope, depth + 1);
+                let inner = self.walk_body_steps(body, env, scope, depth + 1);
                 env.frames.pop();
                 env.func_frames.pop();
                 env.import_frames.pop();
@@ -5926,7 +5900,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 env.func_frames.push(HashMap::new());
                 env.import_frames.push(HashMap::new());
                 env.harvest_frames.push(HashMap::new());
-                let inner = self.walk_body(body, env, scope, depth + 1);
+                let inner = self.walk_body_steps(body, env, scope, depth + 1);
                 env.frames.pop();
                 env.func_frames.pop();
                 env.import_frames.pop();
@@ -6014,7 +5988,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     pos: scope.pos,
                     idx: scope.idx,
                 };
-                self.walk_body(body, &mut sealed, &remote, depth + 1)?;
+                self.walk_body_steps(body, &mut sealed, &remote, depth + 1)?;
                 Ok(live)
             }
             StepKind::WithIo { bindings, cmd } => {
@@ -7260,7 +7234,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 // bindings: fork, check, discard. Same terminal rules
                 // as function bodies, with block-worded errors.
                 let mut fork = env.fork();
-                let out = self.walk_body(
+                let out = self.walk_body_steps(
                     steps,
                     &mut fork,
                     &Scope {
@@ -7870,6 +7844,64 @@ mod tests {
             .check_template_env("{{ NOPE::F(bare) }}", &mut env, &scope, 0)
             .expect_err("bare nested arg must fail before callee check");
         assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_BARE_SIGIL);
+    }
+
+    #[test]
+    fn nested_block_walk_isolates_let_bindings() {
+        // R5-d pin: every nested body folds through `lower_blocks`
+        // before walking, so a braced-block `LET` never leaks past
+        // the block. The trailing read fails closed as undefined; a
+        // walk without `Block` framing would declare into the outer
+        // frame and let it pass. The in-block read proves the walk
+        // still declares and resolves (never vacuously fails).
+        use indoc::indoc;
+        use oxdock_fs::MockFs;
+        let fs = MockFs::new();
+        let state: ExecState<MockProcessManager> =
+            crate::exec::new_state(Box::new(fs), crate::exec::ExecIo::new()).expect("state");
+        let scope_of = || Scope {
+            label: "test",
+            ret: RetCtx::Top,
+            loops: 0,
+            switches: 0,
+            site: None,
+            pos: super::super::type_binder::DefSite::unknown(),
+            idx: 0,
+        };
+        let env_of = || Env {
+            frames: vec![HashMap::new()],
+            module: None,
+            env_frames: vec![HashSet::new()],
+            func_frames: vec![HashMap::new()],
+            import_frames: vec![HashMap::new()],
+            harvest_frames: vec![HashMap::new()],
+        };
+        let leaking = crate::parse_script(indoc! {r#"
+            [bool:true] {
+                LET $inner: INT = 1
+            }
+            LET $outer: INT = $inner
+        "#})
+        .expect("parse ok");
+        let mut checker = Checker::new(&state);
+        let err = match checker.walk_body_steps(&leaking, &mut env_of(), &scope_of(), 0) {
+            Ok(_) => panic!("block-local read past the block must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.key(), check_diag::KEY_DSL_CHECK_UNDEFINED_VAR);
+        let contained = crate::parse_script(indoc! {r#"
+            [bool:true] {
+                LET $inner: INT = 1
+                LET $use: INT = $inner
+            }
+        "#})
+        .expect("parse ok");
+        if checker
+            .walk_body_steps(&contained, &mut env_of(), &scope_of(), 0)
+            .is_err()
+        {
+            panic!("in-block read resolves");
+        }
     }
 
     #[test]

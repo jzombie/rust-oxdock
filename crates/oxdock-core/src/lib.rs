@@ -1,7 +1,6 @@
 extern crate self as oxdock_core;
 
 pub mod exec;
-pub mod pipeline;
 pub use exec::*;
 pub use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 pub use oxdock_parser::{
@@ -9,55 +8,6 @@ pub use oxdock_parser::{
     all_metadata, all_structural_metadata, lower_command,
 };
 pub use oxdock_process::ProcessManager;
-
-define_pipeline! {
-    StepKind::Run(..) => exec::dispatch_run,
-    StepKind::RunExec { .. } => exec::dispatch_run_exec,
-    StepKind::AsyncBlock { .. } => exec::dispatch_async_block,
-    StepKind::Echo(..) => exec::dispatch_echo,
-    StepKind::Workdir(..) => exec::dispatch_workdir,
-    StepKind::Workspace(..) => exec::dispatch_workspace,
-    StepKind::RemoteBlock { .. } => exec::dispatch_remote,
-    StepKind::Env { .. } => exec::dispatch_env,
-    StepKind::Copy { .. } => exec::dispatch_copy,
-    StepKind::CopyGit { .. } => exec::dispatch_copy_git,
-    StepKind::Archive { .. } => exec::dispatch_archive,
-    StepKind::Unarchive { .. } => exec::dispatch_unarchive,
-    StepKind::Symlink { .. } => exec::dispatch_symlink,
-    StepKind::Mkdir(..) => exec::dispatch_mkdir,
-    StepKind::Install { .. } => exec::dispatch_install,
-    StepKind::SetExecutable { .. } => exec::dispatch_set_executable,
-    StepKind::Ls(..) => exec::dispatch_ls,
-    StepKind::Read(..) => exec::dispatch_read,
-    StepKind::ReadLine { .. } => exec::dispatch_read_line,
-    StepKind::Prompt { .. } => exec::dispatch_prompt,
-    StepKind::Write { .. } => exec::dispatch_write,
-    StepKind::Append { .. } => exec::dispatch_append,
-    StepKind::AppendLine { .. } => exec::dispatch_append_line,
-    StepKind::Remove { .. } => exec::dispatch_remove,
-    StepKind::Expand { .. } => exec::dispatch_expand,
-    StepKind::AssertEq { .. } => exec::dispatch_assert_eq,
-    StepKind::AssertNe { .. } => exec::dispatch_assert_ne,
-    StepKind::AssertContains { .. } => exec::dispatch_assert_contains,
-    StepKind::Exit(..) => exec::dispatch_exit,
-    StepKind::Fail { .. } => exec::dispatch_fail,
-    StepKind::Bind { .. } => exec::dispatch_bind_step,
-    StepKind::Set { .. } => exec::dispatch_set,
-    StepKind::Await { .. } => exec::dispatch_await_step,
-    StepKind::Cancel { .. } => exec::dispatch_cancel_step,
-    StepKind::Timeout { .. } => exec::dispatch_timeout_step,
-    StepKind::Isolated { .. } => exec::dispatch_isolated_step,
-    StepKind::IsolatedInheritEnv { .. } => exec::dispatch_isolated_inherit_env,
-    StepKind::Sleep { .. } => exec::dispatch_sleep_step,
-    StepKind::ListAppend { .. } => exec::dispatch_push_into_step,
-    StepKind::FuncDef { .. } => exec::dispatch_func_def,
-    StepKind::ImportFile { .. } | StepKind::ImportFuncs { .. } => exec::dispatch_import,
-    StepKind::Call { .. } => exec::dispatch_call,
-    StepKind::Return { .. } => exec::dispatch_return,
-    StepKind::While { .. } => exec::dispatch_while_loop,
-    StepKind::Break => exec::dispatch_break,
-    StepKind::Continue => exec::dispatch_continue,
-}
 
 /// Parse a script using the production `lower_command` dispatcher.
 /// The typed `ParseError` lifts into a `Diagnostic` at this boundary

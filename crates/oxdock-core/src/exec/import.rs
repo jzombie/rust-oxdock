@@ -359,10 +359,15 @@ pub(crate) fn import_funcs<P: ProcessManager>(
         let saved_calls = std::mem::take(&mut cx.state.call_site_frames);
         let saved_init_depths = std::mem::take(&mut cx.state.init_scope_depths);
         // One shared pass: the file-vs-harvest choice lives once in
-        // `handlers::dispatch_import`, so the pre-pass cannot drift
-        // from execution on what each shape runs.
+        // `handlers::run_import` (parser-owned `StepKind::as_import`
+        // classification), so the pre-pass cannot drift from
+        // execution on what each shape runs.
         let pass_outcome = walk_live_top_level(&steps, &mut *cx, |cx, step| {
-            super::handlers::dispatch_import(&step.kind, cx)
+            if let Some(import) = step.kind.as_import() {
+                super::handlers::run_import(import, cx)
+            } else {
+                Ok(())
+            }
         });
         cx.state.scope_stack = saved_scope;
         cx.state.call_site_frames = saved_calls;
@@ -441,7 +446,13 @@ pub(crate) fn import_funcs<P: ProcessManager>(
             // the canonical file key, never the importer alias. The
             // bound body resolves through the same retained lookup the
             // frame walk shares, so harvested calls dispatch bound.
-            let bound_body = cx.state.closure.bound_func_body(&key, name, def.site);
+            // A miss is a binder bug and fails closed: no registration
+            // runs raw.
+            let bound_body = cx
+                .state
+                .closure
+                .bound_func_body(&key, name, def.site)
+                .ok_or_else(|| import_diag::eval_closure_missing(&key))?;
             match alias {
                 Some(_) => {
                     let canonical = super::native::file_func_key(&key, name);
@@ -683,26 +694,24 @@ fn resolve_own_type_harvests_inner<P: ProcessManager>(
     })
 }
 
-/// Lexical top-level pass over flat steps: owns the `scope_enter` /
-/// `scope_exit` depth arithmetic and the `pre_pass_live` liveness
-/// gate, invoking `visit` once per live `depth == 0` step. Single
-/// owner shared by the `import_funcs` nested-import loop and
+/// Lexical top-level pass over flat steps: consumes the closure
+/// top-level iterator plus the `pre_pass_live` liveness gate,
+/// invoking `visit` once per live top-level step. Single consumer
+/// shared by the `import_funcs` nested-import loop and
 /// `resolve_own_type_harvests_inner`, so the pre-pass cannot record
 /// or run what init will never run: block-nested imports run when
 /// their block executes at init, dead guards never execute.
+/// Marker arithmetic lives once in `super::closure::flat_top_level_steps`.
 /// Unit-tested directly (`walk_live_top_level_skips_nested_and_dead_steps`).
 pub(crate) fn walk_live_top_level<P: ProcessManager>(
     steps: &[Step],
     cx: &mut StepCtx<'_, P>,
     mut visit: impl FnMut(&mut StepCtx<'_, P>, &Step) -> DiagnosticResult<()>,
 ) -> DiagnosticResult<()> {
-    let mut depth: usize = 0;
-    for step in steps {
-        depth = depth.saturating_add(step.scope_enter);
-        if depth == 0 && pre_pass_live(cx, step) {
+    for step in super::closure::flat_top_level_steps(steps) {
+        if pre_pass_live(cx, step) {
             visit(cx, step)?;
         }
-        depth = depth.saturating_sub(step.scope_exit);
     }
     Ok(())
 }
@@ -1019,7 +1028,7 @@ fn ensure_module_init<P: ProcessManager>(
                 .steps
                 .get(key)
                 .ok_or_else(|| super::diagnostics::eval_closure_missing(key))?;
-            if bound.len() != steps.len() {
+            if super::type_binder::bound_leaf_count(bound) != steps.len() {
                 return Err(super::diagnostics::eval_closure_missing_scope_diverged());
             }
             super::steps::execute_bound_program(super::steps::BoundProgramArgs {
@@ -1258,7 +1267,11 @@ pub(crate) fn import_file<P: ProcessManager>(
                         .map(|raw| Arc::clone(&raw.body))
                         .unwrap_or_else(|| Arc::from(body.as_slice()));
                     let site = super::type_binder::DefSite::from_step(step);
-                    let bound_body = cx.state.closure.bound_func_body(&key, name, site);
+                    let bound_body = cx
+                        .state
+                        .closure
+                        .bound_func_body(&key, name, site)
+                        .ok_or_else(|| import_diag::eval_closure_missing(&key))?;
                     cx.state.functions.define_file_func(
                         name,
                         &resolved_params,
