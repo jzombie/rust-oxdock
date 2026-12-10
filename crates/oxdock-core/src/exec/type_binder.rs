@@ -3637,16 +3637,6 @@ pub fn async_payload_tag(tag: &TypeTag) -> Option<TypeTag> {
     }
 }
 
-/// Proof-body discovery: the return-proof half of the shared
-/// `FuncDef` visitation rule. Walks folded `Block` frames (skipping
-/// unsatisfiable guards exactly like the scope walk and
-/// `collect_sigs`), `FUNC` bodies, and every structured kind and
-/// value-block interior through the single `child_bodies` owner
-/// (the same definition set `collect_sigs` binds). Raw slices borrow
-/// from the walked inputs (never lowered temporaries): `FUNC`
-/// bodies borrow from their declaring step, child interiors from
-/// their parent step. Single owner for the lowered/raw split, so
-/// the two walkers can never disagree on the set.
 /// Single step of proof-body discovery: the leaf body shared by
 /// the lowered and raw walkers. `FUNC` bodies recurse explicitly
 /// and skip the generic child loop (which would revisit the same
@@ -3673,6 +3663,16 @@ fn collect_proof_bodies_step<'a>(
     }
 }
 
+/// Proof-body discovery: the return-proof half of the shared
+/// `FuncDef` visitation rule. Walks folded `Block` frames (skipping
+/// unsatisfiable guards exactly like the scope walk and
+/// `collect_sigs`), `FUNC` bodies, and every structured kind and
+/// value-block interior through the single `child_bodies` owner
+/// (the same definition set `collect_sigs` binds). Raw slices borrow
+/// from the walked inputs (never lowered temporaries): `FUNC`
+/// bodies borrow from their declaring step, child interiors from
+/// their parent step. Single owner for the lowered/raw split, so
+/// the two walkers can never disagree on the set.
 fn collect_proof_bodies_lowered<'a>(
     lowered: &'a [LoweredStep],
     scopes: &ScopeGraph,

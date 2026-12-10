@@ -1269,10 +1269,9 @@ pub fn resolve_script_params_with_targets_visible<P: ProcessManager>(
 
 /// Bound `FUNC` signature or spelling fallback: exact
 /// `(line, col)` coordinates select the bound signature through the
-/// unit-top cache gate (plus the return-proof check), then the N2
-/// nested gate (same executed-set gate plus proof, any level);
-/// misses fall back to the `for_unit` spelling triple and fail
-/// closed there.
+/// single verified gate (executed-set gate plus return-proof check,
+/// any level); misses fall back to the `for_unit` spelling triple
+/// and fail closed there.
 /// Single owner for every defining-unit signature
 /// (`define_func`, func-harvest registration, file-full registration,
 /// frame-walk materialization) so the paths can never disagree.
