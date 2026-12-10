@@ -3174,8 +3174,8 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
             }
             // Per-unit frozen namespace: the callee resolves in its
             // own unit's tables (built in the defining file's
-            // namespace), never caller entries. `resolve_tag` reads
-            // `active_unit_key` plus `unit_alias_targets`, which
+            // namespace), never caller entries. The unit-scoped tag
+            // reader takes `active_unit_key` plus `unit_alias_targets`, which
             // already see the pushed call frame, so no clone, diff,
             // wipe, or restore here: function-local and block-local
             // `IMPORT`s work for types exactly like `FUNC` calls.

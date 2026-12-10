@@ -1607,7 +1607,7 @@ impl TypeSnapshot {
     }
 
     /// Single owner for host-type harvest validation: ownership only,
-    /// never caller-scope `resolve_tag`. Returns the owned tag when
+    /// never caller-scope tag resolution. Returns the owned tag when
     /// `module` owns `name`, `None` otherwise. STD seeds builtin
     /// descriptors, so bare `PIPE` harvests validate and then resolve
     /// to the builtin tag (never the `Custom` descriptor) via the
@@ -1618,7 +1618,7 @@ impl TypeSnapshot {
 
     /// Single owner for host-harvest validation over a name list:
     /// returns the first name `module` does not own, `None` when all
-    /// are owned. Ownership-only, never caller-scope `resolve_tag`,
+    /// are owned. Ownership-only, never caller-scope tag resolution,
     /// so `STRING` or caller-visible aliases cannot validate a
     /// foreign harvest and no `expect_err` can panic.
     pub(super) fn missing_host_harvest(&self, module: &str, names: &[String]) -> Option<String> {
@@ -1630,42 +1630,6 @@ impl TypeSnapshot {
 }
 
 impl<P: ProcessManager> ExecState<P> {
-    /// Resolve a source-level type name via live alias targets.
-    /// Impure wrapper around the pure snapshot query: derives
-    /// targets from import state, then delegates to
-    /// `TypeSnapshot::resolve_tag_with_targets` so LSP and runtime
-    /// share one owner. Bare file harvests gate on execution order:
-    /// only harvests whose `IMPORT` has run (unit-top raws plus live
-    /// scope frames) resolve, so a use before its import fails closed
-    /// exactly like the static walk's lexical base.
-    pub fn resolve_tag(&self, name: &str) -> DiagnosticResult<TypeTag> {
-        let unit = super::import::active_unit_key(self);
-        let alias_targets = super::import::unit_alias_targets(self, &unit);
-        let exports = Self::module_type_exports(self);
-        let visible = super::import::harvest_visible_for_unit(self, &unit);
-        let entries = self.visible_harvest_entries_for_unit(&unit);
-        // Live scoped bindings resolve at the leaf level inside the
-        // snapshot query, so composite spellings (`LIST<T>`,
-        // `MAP<k: T>`, unions) and `FUNC` params serve harvested
-        // shapes on every path with no verbatim-only fallback.
-        // Live unit-local aliases ride the same query when the unit
-        // is execution-ready (retained vectors plus a seeded live
-        // set); otherwise the legacy table read stays.
-        let locals = self.live_local_aliases(&unit);
-        self.type_env.resolve_tag_with_targets_visible(
-            &unit,
-            &alias_targets,
-            &exports,
-            name,
-            ResolveVisibility {
-                harvest_visible: Some(&visible),
-                harvest_entries: Some(&entries),
-                local_aliases: locals,
-                defining_aliases: Some(&self.closure.type_aliases),
-            },
-        )
-    }
-
     /// Unit-scoped resolution for checkers holding only `&ExecState`.
     /// Derives live targets for `unit`, then delegates to the snapshot.
     /// Compile-once fast paths run first: verified unit-top aliases
@@ -1686,7 +1650,13 @@ impl<P: ProcessManager> ExecState<P> {
             // Builtins never touch harvest state: they resolve
             // globally without heap allocation, so skip both the
             // verified alias probe and the executed-site build.
-            if let Some(tag) = TypeTag::builtin(&bare) {
+            // Bare `LIST` / `MAP` stay out: they are runtime words,
+            // never declaration types, so they fall through to the
+            // shared snapshot query and fail closed there exactly
+            // like every other spelling position.
+            if let Some(tag) = TypeTag::builtin(&bare)
+                && !matches!(tag, TypeTag::List | TypeTag::Map)
+            {
                 return Ok(tag);
             }
             if let Some(tag) =
@@ -1763,7 +1733,7 @@ impl<P: ProcessManager> ExecState<P> {
         self.closure
             .verified_unit_top_bind_tag(&unit, &self.executed_import_sites, clean_var, site)
             .cloned()
-            .map_or_else(|| self.resolve_tag(decl_type), Ok)
+            .map_or_else(|| self.resolve_tag_for_unit(&unit, decl_type), Ok)
     }
 
     /// Type exports per file key from live modules.

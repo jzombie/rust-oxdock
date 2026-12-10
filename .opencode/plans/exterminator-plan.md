@@ -3692,6 +3692,67 @@ green (advisories ok, bans ok, licenses ok, sources ok),
 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 --document-private-items` clean.
 
+R5-a tag-resolution retirement (uncommitted): `ExecState::resolve_tag`
+deleted outright (`typing.rs`); every production caller now runs
+the unit-scoped owner. `native.rs` live paths (`resolve_flags_specs`,
+`TYPES()`, `TYPE_DESCRIBE()`) route via
+`ExecState::resolve_tag_for_unit` with the explicit calling unit
+(the verified-alias plus executed-harvest fast path, falling back
+to the shared snapshot query); the shadowed `active_unit_key`
+rebind inside `type_describe` deletes with it. One
+`parse_spelling` remains in `type_describe` for the import
+visibility gate (`check_spelled_visible` walks the parsed
+`Spelled` tree): spelling shape work the tag owner cannot see,
+kept deliberately. `typing.rs` `bound_bind_tag_or_resolve`
+falls back to `resolve_tag_for_unit(&unit, ...)` instead of the
+deleted global. `static_check.rs` gains one static owner
+(`resolve_static_unit_tag`, snapshot-pure): the free
+`collect_module_lets_lowered` query and `Checker::resolve_tag`
+both delegate, so the visibility tuple lives once
+(`Checker::resolve_tag_in_env` and its walk-site callers
+unchanged: walk-order gating is a distinct static contract, not
+a duplicate). `tests.rs` migrates all 42 `state.resolve_tag`
+calls to `resolve_tag_for_unit(ENTRY_UNIT, ...)` and renames the
+8 `resolve_tag_*` spelling tests to `resolve_tag_for_unit_*`;
+stale `resolve_tag` prose in `handlers.rs`, `static_check.rs`,
+`typing.rs`, `diagnostics.rs`, and two test comments reworded to
+the unit-scoped reader (the new pin's `retired resolve_tag`
+history notes stay verbatim).
+Behavior fix found by the migrated suite: the builtin fast path
+accepted bare `MAP`/`LIST`, which the snapshot rejects as
+non-declaration types (the renamed bare-collections test failed).
+`resolve_tag_for_unit` now skips the shortcut for
+`TypeTag::List | TypeTag::Map`, falling through to fail closed.
+Pin: `resolve_tag_for_unit_prefers_verified_retention_over_tables`
+(compiled lib import executed, tables poisoned to `INT`, both
+units unseeded) serves retained `STRING` via the verified fast
+path on entry `U` and lib `T`, while the isolated snapshot-only
+query reads poisoned `INT`; neuter nulling
+`verified_unit_top_alias_tag` fails the pin, restoring passes.
+Grep `resolve_tag|parse_spelling` over `exec/`: zero hits in
+`handlers.rs`, `steps.rs`, `import.rs`, `args.rs`. Remaining hits
+are owner or deliberate: `type_binder.rs` (owner reads plus one
+test name), `typing.rs` (owner impl plus two owner comments),
+`native.rs` (three `resolve_tag_for_unit` delegations plus the
+one deliberate `parse_spelling` visibility gate),
+`static_check.rs` (`Checker::resolve_tag` static owner, its five
+walk-site callers, one `resolve_static_unit_tag` delegate),
+`state.rs` (`verified_unit_top_alias_tag` /
+`executed_type_harvest_tag` fast-path owners), `diagnostics.rs`
+key consts, `tests.rs` (`for_unit` calls plus history notes).
+Gates: `cargo test --workspace --tests --no-fail-fast` 3110/0
+across 69 suites (lib 815/0, +1 pin over R4-amend), `cargo clippy
+--workspace --all-targets --all-features -- -D warnings` clean,
+`cargo fmt --check` clean, `RUSTDOCFLAGS="-D warnings" cargo doc
+--workspace --no-deps --document-private-items` clean,
+`cargo deny check` green (advisories ok, bans ok, licenses ok,
+sources ok) after the minimal advisory-prescribed bump
+`ecdsa 0.17.0->0.17.1`, `elliptic-curve 0.14.1->0.14.3`,
+`p521 0.14.0->0.14.1` for `RUSTSEC-2026-0662` (`Cargo.lock`
+only, no code impact; key-rotation guidance does not apply:
+the crate never signs with P-521, the dep arrives transitively
+via SSH/TLS stacks).
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

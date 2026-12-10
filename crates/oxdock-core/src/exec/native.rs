@@ -3912,9 +3912,10 @@ fn coerce_flags(
 /// types and non-scalar fields fail naming the flag.
 fn resolve_flags_specs<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<CliSpecs> {
     let name = "FLAGS";
+    let unit = super::import::active_unit_key(cx.state);
     let tag = cx
         .state
-        .resolve_tag(name)
+        .resolve_tag_for_unit(&unit, name)
         .map_err(|err| std_diag::std_parse_args_schema_type(name, &err))?;
     let TypeTag::Record(fields) = tag else {
         return Err(std_diag::std_parse_args_schema_shape(name));
@@ -4223,7 +4224,9 @@ fn types<P: ProcessManager>(cx: &mut StepCtx<P>) -> DiagnosticResult<Value> {
         // Visible harvests list only when they resolve (unit-top or
         // live scope) and are not live unit-local aliases (already
         // listed above); hidden caller frames never leak via TYPES().
-        if cx.state.resolve_tag(&name).is_ok() && !cx.state.is_live_local_alias(&unit, &name) {
+        if cx.state.resolve_tag_for_unit(&unit, &name).is_ok()
+            && !cx.state.is_live_local_alias(&unit, &name)
+        {
             names.push(name);
         }
     }
@@ -4583,7 +4586,7 @@ fn type_describe<P: ProcessManager>(
         let executed = super::import::executed_import_sites_for_unit(cx.state, &unit);
         check_spelled_visible(cx.state, &unit, directives, &executed, &spelled, &name)?;
     }
-    if let Ok(tag) = cx.state.resolve_tag(&resolve_target) {
+    if let Ok(tag) = cx.state.resolve_tag_for_unit(&unit, &resolve_target) {
         // Record schemas have no static descriptor: describe from the
         // resolved shape so every name TYPES() lists also describes.
         // Only identifier spellings (`NAME` or `ALIAS::NAME`) qualify:
@@ -4598,7 +4601,6 @@ fn type_describe<P: ProcessManager>(
         // local alias or a file-harvest target counts as an alias.
         // Display uses the bare schema name, so a qualified
         // `TEST::EMP` reports `EMP`.
-        let unit = super::import::active_unit_key(cx.state);
         let is_script_alias = is_schema_identifier(&name)
             && (cx.state.is_live_local_alias(&unit, &name)
                 || (cx.state.alias_target_for_unit(&unit, &name).is_some()

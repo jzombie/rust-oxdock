@@ -4636,7 +4636,7 @@ mod escape_props {
             // Declared type always matches the value's descriptor: the
             // property under test is expansion, not coercion.
             let kind = state
-                .resolve_tag(v.type_name())
+                .resolve_tag_for_unit(super::import::ENTRY_UNIT, v.type_name())
                 .expect("startup types resolve");
             let _ = state.declare_var(k.clone(), kind, v.clone());
         }
@@ -5711,28 +5711,32 @@ fn parse_text_matches_file_loader_and_placeholder() {
 }
 
 #[test]
-fn resolve_tag_accepts_unknown_map_spelling() {
+fn resolve_tag_for_unit_accepts_unknown_map_spelling() {
     // `MAP<ANY>` is the declared unknown map: it resolves to a value
     // shape, and spaced or nested forms canonicalize onto shared
     // entries like every other spelling.
     let fs = MockFs::new();
     let state = create_exec_state(fs);
-    let tag = state.resolve_tag("MAP<ANY>").expect("MAP<ANY> resolves");
+    let tag = state
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "MAP<ANY>")
+        .expect("MAP<ANY> resolves");
     assert!(matches!(tag, TypeTag::MapOf(_)));
     let nested = state
-        .resolve_tag("LIST<MAP<ANY>>")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "LIST<MAP<ANY>>")
         .expect("nested resolves");
     assert!(matches!(nested, TypeTag::ListOf(_)));
 }
 
 #[test]
-fn resolve_tag_rejects_bare_collections() {
+fn resolve_tag_for_unit_rejects_bare_collections() {
     // Bare collections are runtime words, never declaration types:
     // every spelling position fails naming the explicit form.
     let fs = MockFs::new();
     let state = create_exec_state(fs);
     for bad in ["MAP", "LIST", "LIST<MAP>", "LIST<LIST>", "MAP<name: MAP>"] {
-        let err = state.resolve_tag(bad).expect_err("bare form must fail");
+        let err = state
+            .resolve_tag_for_unit(super::import::ENTRY_UNIT, bad)
+            .expect_err("bare form must fail");
         assert!(
             format!("{err:#}").contains("not a declaration type"),
             "{bad}: {err:#}"
@@ -5741,13 +5745,16 @@ fn resolve_tag_rejects_bare_collections() {
 }
 
 #[test]
-fn resolve_tag_accepts_optional_fields() {
+fn resolve_tag_for_unit_accepts_optional_fields() {
     // A `?` suffix marks one field optional: it resolves into the
     // flag, and identical spellings build structurally equal tags.
     let fs = MockFs::new();
     let state = create_exec_state(fs);
     let tag = state
-        .resolve_tag("MAP<held: BOOL, permit?: PERMIT>")
+        .resolve_tag_for_unit(
+            super::import::ENTRY_UNIT,
+            "MAP<held: BOOL, permit?: PERMIT>",
+        )
         .expect("optional field resolves");
     match &tag {
         TypeTag::Record(fields) => {
@@ -5759,7 +5766,7 @@ fn resolve_tag_accepts_optional_fields() {
         other => panic!("expected record, got {other:?}"),
     }
     let again = state
-        .resolve_tag("MAP<held: BOOL,permit?: PERMIT>")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "MAP<held: BOOL,permit?: PERMIT>")
         .expect("resolves");
     assert!(
         super::typing::tags_equal(&tag, &again),
@@ -5768,14 +5775,18 @@ fn resolve_tag_accepts_optional_fields() {
 }
 
 #[test]
-fn resolve_tag_builds_equal_tags_for_identical_spellings() {
+fn resolve_tag_for_unit_builds_equal_tags_for_identical_spellings() {
     // Identical canonical spellings build equal tags; spaced forms
     // canonicalize onto the same shape, nesting included. No shared
     // cache stands behind this: every resolve builds fresh.
     let fs = MockFs::new();
     let state = create_exec_state(fs);
-    let first = state.resolve_tag("LIST<MAP<ANY>>").expect("resolves");
-    let second = state.resolve_tag("LIST< MAP< ANY > >").expect("resolves");
+    let first = state
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "LIST<MAP<ANY>>")
+        .expect("resolves");
+    let second = state
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "LIST< MAP< ANY > >")
+        .expect("resolves");
     assert!(
         super::typing::tags_equal(&first, &second),
         "canonical spellings build equal tags"
@@ -5783,27 +5794,27 @@ fn resolve_tag_builds_equal_tags_for_identical_spellings() {
 }
 
 #[test]
-fn resolve_tag_rejects_generic_arity_violations() {
+fn resolve_tag_for_unit_rejects_generic_arity_violations() {
     // Arity violations parse (see tag.rs `spellings_parse_to_shapes`)
     // but fail here at resolution, naming the rule.
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
     let err = state
-        .resolve_tag("LIST<MAP, STRING>")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "LIST<MAP, STRING>")
         .expect_err("LIST with two args must fail");
     assert!(
         format!("{err:#}").contains("`LIST` takes exactly one bare type argument"),
         "{err:#}"
     );
     let err = state
-        .resolve_tag("STRING<INT>")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "STRING<INT>")
         .expect_err("arguments on a scalar must fail");
     assert!(
         format!("{err:#}").contains("`STRING` takes no type arguments"),
         "{err:#}"
     );
     let err = state
-        .resolve_tag("MAP<STRING, INT>")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "MAP<STRING, INT>")
         .expect_err("bare MAP field must fail");
     assert!(
         format!("{err:#}").contains("`MAP` fields require `name: TYPE`"),
@@ -5824,13 +5835,15 @@ fn resolve_tag_rejects_generic_arity_violations() {
 }
 
 #[test]
-fn resolve_tag_unions_admit_member_sets() {
+fn resolve_tag_for_unit_unions_admit_member_sets() {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
     // Canonical spelling interns one shared instance.
-    let first = state.resolve_tag("STRING|PIPE").expect("union resolves");
+    let first = state
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "STRING|PIPE")
+        .expect("union resolves");
     let second = state
-        .resolve_tag("STRING|PIPE")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "STRING|PIPE")
         .expect("union resolves again");
     let TypeTag::Union(_, members) = &first else {
         panic!("union resolves to a union, got {first:?}");
@@ -5840,26 +5853,32 @@ fn resolve_tag_unions_admit_member_sets() {
     assert_eq!(members.len(), 2);
     assert!(std::ptr::eq(&first, &second) || super::static_check::tags_equal(&first, &second));
     // Written order is preserved; behavior is order-free either way.
-    let swapped = state.resolve_tag("PIPE|STRING").expect("order resolves");
+    let swapped = state
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "PIPE|STRING")
+        .expect("order resolves");
     assert!(super::static_check::tags_equal(&first, &swapped));
     assert_eq!(swapped.name(), "PIPE|STRING");
     // Spacing canonicalizes away.
     let spaced = state
-        .resolve_tag("  STRING | PIPE ")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "  STRING | PIPE ")
         .expect("spacing resolves");
     assert!(super::static_check::tags_equal(&first, &spaced));
     // Lone survivors collapse: no union is minted.
     assert!(matches!(
-        state.resolve_tag("STRING|STRING").expect("dedup"),
+        state
+            .resolve_tag_for_unit(super::import::ENTRY_UNIT, "STRING|STRING")
+            .expect("dedup"),
         TypeTag::String
     ));
     assert!(matches!(
-        state.resolve_tag("STRING|ANY").expect("absorb"),
+        state
+            .resolve_tag_for_unit(super::import::ENTRY_UNIT, "STRING|ANY")
+            .expect("absorb"),
         TypeTag::Any
     ));
     // Shapes combine as members.
     let shaped = state
-        .resolve_tag("LIST<STRING>|PIPE")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "LIST<STRING>|PIPE")
         .expect("shaped member");
     let TypeTag::Union(_, shaped_members) = shaped else {
         panic!("shaped union resolves to a union");
@@ -5867,7 +5886,7 @@ fn resolve_tag_unions_admit_member_sets() {
     assert_eq!(shaped_members.len(), 2);
     // Four-way sets render in written order, `|`-joined.
     let wide = state
-        .resolve_tag("STRING|PIPE|LIST<ANY>|MAP<ANY>")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "STRING|PIPE|LIST<ANY>|MAP<ANY>")
         .expect("wide union resolves");
     assert_eq!(wide.name(), "STRING|PIPE|LIST<ANY>|MAP<ANY>");
     assert_eq!(
@@ -5877,7 +5896,7 @@ fn resolve_tag_unions_admit_member_sets() {
     // Bare LIST and MAP reject as members exactly like top level:
     // unions combine spellings, never relax them.
     let err = state
-        .resolve_tag("STRING|LIST")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "STRING|LIST")
         .expect_err("bare LIST member fails");
     assert!(
         format!("{err:#}").contains("bare `LIST` is not a declaration type"),
@@ -5885,11 +5904,11 @@ fn resolve_tag_unions_admit_member_sets() {
     );
     // Empty members and unknown names fail naming the rule.
     let err = state
-        .resolve_tag("STRING|")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "STRING|")
         .expect_err("empty member fails");
     assert!(format!("{err:#}").contains("expected type name"), "{err:#}");
     let err = state
-        .resolve_tag("NOPE|STRING")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "NOPE|STRING")
         .expect_err("unknown member fails");
     assert!(
         format!("{err:#}").contains("unknown type `NOPE`"),
@@ -5897,14 +5916,14 @@ fn resolve_tag_unions_admit_member_sets() {
     );
     // Unions combine inside generics: members resolve as siblings.
     let nested = state
-        .resolve_tag("LIST<STRING|PIPE>")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "LIST<STRING|PIPE>")
         .expect("nested union resolves");
     assert_eq!(
         oxdock_parser::render_structural(&nested),
         "LIST<STRING|PIPE>"
     );
     let mapped = state
-        .resolve_tag("MAP<name: STRING|PIPE>")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "MAP<name: STRING|PIPE>")
         .expect("union field resolves");
     assert_eq!(
         oxdock_parser::render_structural(&mapped),
@@ -5917,7 +5936,7 @@ fn resolve_tag_unions_admit_member_sets() {
     )
     .expect("test tables build");
     let aliased = state
-        .resolve_tag("TEXTISH")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "TEXTISH")
         .expect("alias to union resolves");
     assert!(super::static_check::tags_equal(&first, &aliased));
 }
@@ -6014,9 +6033,13 @@ fn union_nests_inside_generics() {
         ("LIST<LIST<INT|BOOL>>", "LIST<LIST<INT|BOOL>>"),
         ("LIST<STRING>|MAP<ANY>", "LIST<STRING>|MAP<ANY>"),
     ] {
-        let tag = state.resolve_tag(spelling).expect("union nest resolves");
+        let tag = state
+            .resolve_tag_for_unit(super::import::ENTRY_UNIT, spelling)
+            .expect("union nest resolves");
         assert_eq!(render_structural(&tag), rendered, "{spelling}");
-        let again = state.resolve_tag(spelling).expect("resolves");
+        let again = state
+            .resolve_tag_for_unit(super::import::ENTRY_UNIT, spelling)
+            .expect("resolves");
         assert!(
             super::typing::tags_equal(&tag, &again),
             "identical spellings build equal tags for {spelling}"
@@ -6029,7 +6052,9 @@ fn union_nests_inside_generics() {
         HashMap::from([("U".to_string(), "INT|STRING".to_string())]),
     )
     .expect("test tables build");
-    let tag = aliased.resolve_tag("LIST<U>").expect("alias leaf combines");
+    let tag = aliased
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "LIST<U>")
+        .expect("alias leaf combines");
     assert_eq!(render_structural(&tag), "LIST<INT|STRING>");
     // Value shapes combine at the constructor level: a union member
     // inside `MAP<...>` renders structurally and checks element-wise.
@@ -6275,7 +6300,7 @@ fn func_bare_return_fails_non_string_slot() {
 }
 
 #[test]
-fn resolve_tag_combines_schema_and_alias_leaves() {
+fn resolve_tag_for_unit_combines_schema_and_alias_leaves() {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs);
     try_build_test_tables(
@@ -6287,15 +6312,15 @@ fn resolve_tag_combines_schema_and_alias_leaves() {
     )
     .expect("test tables build");
     let tag = state
-        .resolve_tag("LIST<PERSON>")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "LIST<PERSON>")
         .expect("alias leaf combines");
     assert!(matches!(tag, TypeTag::ListOf(_)));
     let tag = state
-        .resolve_tag("LIST<EMP>")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "LIST<EMP>")
         .expect("schema leaf combines");
     assert!(matches!(tag, TypeTag::ListOf(_)));
     let err = state
-        .resolve_tag("LIST<MISSING>")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "LIST<MISSING>")
         .expect_err("unknown leaf must fail");
     assert!(
         format!("{err:#}").contains("unknown type `MISSING`"),
@@ -6304,7 +6329,7 @@ fn resolve_tag_combines_schema_and_alias_leaves() {
 }
 
 #[test]
-fn resolve_tag_rejects_deep_alias_chains() {
+fn resolve_tag_for_unit_rejects_deep_alias_chains() {
     // Alias hops share the syntactic depth budget: a chain longer
     // than the cap bails instead of recursing.
     let fs = MockFs::new();
@@ -6342,7 +6367,7 @@ fn resolve_spelling_never_shares_across_alias_scopes() {
     )
     .expect("test tables build");
     let one = first
-        .resolve_tag("MAP<flags: FLAGS>")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "MAP<flags: FLAGS>")
         .expect("first scope resolves");
     let fs = MockFs::new();
     let mut second = create_exec_state(fs);
@@ -6355,7 +6380,7 @@ fn resolve_spelling_never_shares_across_alias_scopes() {
     )
     .expect("test tables build");
     let two = second
-        .resolve_tag("MAP<flags: FLAGS>")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "MAP<flags: FLAGS>")
         .expect("second scope resolves");
     fn flag_fields(tag: &TypeTag) -> Vec<String> {
         let TypeTag::Record(fields) = tag else {
@@ -6384,7 +6409,7 @@ fn retained_local_aliases_shadow_registry_tables() {
     // Precedence pin for the resolution cutover: when a unit has
     // retained bound vectors plus a seeded live set,
     // `ExecState::live_local_aliases` yields `Some` (authoritative)
-    // and `resolve_tag` serves retention instead of the projected
+    // and `resolve_tag_for_unit` serves retention instead of the projected
     // registry tables. Tables say `T = INT`; retention says
     // `T = STRING` on a live scope: `STRING` must win, including
     // inside the composite walker (`LIST<T>`).
@@ -6397,7 +6422,9 @@ fn retained_local_aliases_shadow_registry_tables() {
     .expect("test tables build");
     assert!(
         matches!(
-            state.resolve_tag("T").expect("table resolves"),
+            state
+                .resolve_tag_for_unit(super::import::ENTRY_UNIT, "T")
+                .expect("table resolves"),
             TypeTag::Int
         ),
         "tables alone serve INT"
@@ -6419,12 +6446,16 @@ fn retained_local_aliases_shadow_registry_tables() {
     let mut live = ScopeSet::new();
     live.insert(ScopeId(0));
     state.active_scopes.insert(unit.to_string(), live);
-    let tag = state.resolve_tag("T").expect("retained resolves");
+    let tag = state
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "T")
+        .expect("retained resolves");
     assert!(
         matches!(tag, TypeTag::String),
         "retention shadows tables: {tag:?}"
     );
-    let list = state.resolve_tag("LIST<T>").expect("composite resolves");
+    let list = state
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "LIST<T>")
+        .expect("composite resolves");
     assert_eq!(
         oxdock_parser::render_structural(&list),
         "LIST<STRING>",
@@ -6877,7 +6908,10 @@ fn qualified_file_targets_prefer_retention_over_registry_tables() {
         "qualified file target serves retention, not poisoned INT"
     );
     assert!(
-        matches!(state.resolve_tag("L::T"), Ok(TypeTag::String)),
+        matches!(
+            state.resolve_tag_for_unit(super::import::ENTRY_UNIT, "L::T"),
+            Ok(TypeTag::String)
+        ),
         "active-unit qualified path agrees"
     );
     // Isolated snapshot read: no harvest entries, so only
@@ -7104,6 +7138,133 @@ fn script_params_prefer_retention_over_registry_tables() {
 }
 
 #[test]
+fn resolve_tag_for_unit_prefers_verified_retention_over_tables() {
+    // Disagreement pin for the tag cutover: the lib retains
+    // `T = STRING` and the entry retains `U = STRING`; the test
+    // executes the import, then poisons both tables to `INT`.
+    // `resolve_tag_for_unit` (the reader behind `PARSE_ARGS`
+    // schema loads, `TYPES()` membership, and `TYPE_DESCRIBE()`)
+    // serves the verified retained alias, while the snapshot-only
+    // query the old `resolve_tag` ran serves the poisoned `INT`.
+    use super::import::ENTRY_UNIT;
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT TYPE T
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        IMPORT ["lib.oxfile" AS L]
+        TYPE U = STRING
+        LET $v: U = "x"
+    "#});
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        steps: &steps,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect("import executes");
+    let unit = ENTRY_UNIT;
+    let lib_key = state
+        .closure
+        .type_aliases
+        .keys()
+        .find(|k| *k != unit)
+        .expect("lib unit retained")
+        .clone();
+    if let Some(map) = state.type_env.type_registry.units.get_mut(&lib_key) {
+        map.insert("T".to_string(), TypeTag::Int);
+    }
+    if let Some(map) = state.type_env.type_registry.units.get_mut(unit) {
+        map.insert("U".to_string(), TypeTag::Int);
+    }
+    state.set_raw_aliases_for_unit(
+        &lib_key,
+        HashMap::from([("T".to_string(), "INT".to_string())]),
+    );
+    state.set_raw_aliases_for_unit(unit, HashMap::from([("U".to_string(), "INT".to_string())]));
+    // Unseed both units: with no live seed the snapshot query falls
+    // back to the poisoned tables, while the verified unit-top fast
+    // path (directives executed above, retention intact) still serves
+    // the retained alias. This is the exact divergence the retired
+    // `resolve_tag` could not observe: it ran the snapshot query
+    // only, so it served `INT` here.
+    state.active_scopes.remove(unit);
+    state.active_scopes.remove(&lib_key);
+    assert!(
+        matches!(
+            state
+                .resolve_tag_for_unit(unit, "U")
+                .expect("retained U resolves"),
+            TypeTag::String
+        ),
+        "entry alias serves retention, not poisoned INT"
+    );
+    assert!(
+        matches!(
+            state
+                .resolve_tag_for_unit(&lib_key, "T")
+                .expect("retained T resolves"),
+            TypeTag::String
+        ),
+        "lib alias serves retention, not poisoned INT"
+    );
+    // Snapshot isolation: the query the retired `resolve_tag` ran
+    // (no verified-alias fast path) reads the poisoned tables on
+    // the unseeded units, so a neuter reverting the native call
+    // sites to it fails the retention assertions above.
+    let alias_targets = super::import::unit_alias_targets(&state, unit);
+    let exports = super::typing::module_type_exports_map(&state);
+    let visible = super::import::harvest_visible_for_unit(&state, unit);
+    let entries = state.visible_harvest_entries_for_unit(unit);
+    let locals = state.live_local_aliases(unit);
+    assert!(
+        locals.is_none(),
+        "entry unit stays unseeded, so only the verified fast path serves retention"
+    );
+    let tabled = state
+        .type_env
+        .resolve_tag_with_targets_visible(
+            unit,
+            &alias_targets,
+            &exports,
+            "U",
+            super::typing::ResolveVisibility {
+                harvest_visible: Some(&visible),
+                harvest_entries: Some(&entries),
+                local_aliases: locals,
+                defining_aliases: Some(&state.closure.type_aliases),
+            },
+        )
+        .expect("snapshot query resolves");
+    assert!(
+        matches!(tabled, TypeTag::Int),
+        "snapshot-only query reads the poisoned table"
+    );
+}
+
+#[test]
 fn diagnostics_prefer_retention_over_registry_tables() {
     // Disagreement pin for the diagnostics cutover: the entry
     // retains `U = STRING`; the test executes the import, then
@@ -7176,7 +7337,9 @@ fn diagnostics_prefer_retention_over_registry_tables() {
         !types.iter().any(|i| i == "BOGUS"),
         "poisoned table name never lists as type: {types:?}"
     );
-    let err = state.resolve_tag("NOPE").expect_err("unknown fails");
+    let err = state
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "NOPE")
+        .expect_err("unknown fails");
     let rendered = format!("{err:#}");
     assert!(
         rendered.contains("U"),
@@ -7189,7 +7352,7 @@ fn diagnostics_prefer_retention_over_registry_tables() {
     // Qualified miss (`resolve_qualified_frozen`): same retention
     // hints, never the poisoned table.
     let err = state
-        .resolve_tag("L::NOPE")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "L::NOPE")
         .expect_err("qualified unknown fails");
     let rendered = format!("{err:#}");
     assert!(
@@ -7203,7 +7366,9 @@ fn diagnostics_prefer_retention_over_registry_tables() {
     // Malformed multi-separator and qualified-builtin misses
     // (`SpelledLookup::unknown`), bare and inside a composite.
     for spelling in ["A::B::C", "L::INT", "LIST<L::INT>"] {
-        let err = state.resolve_tag(spelling).expect_err("malformed fails");
+        let err = state
+            .resolve_tag_for_unit(super::import::ENTRY_UNIT, spelling)
+            .expect_err("malformed fails");
         let rendered = format!("{err:#}");
         assert!(
             rendered.contains("U"),
@@ -15743,7 +15908,7 @@ fn alias_revert_never_serves_stale_tags() {
     )
     .expect("test tables build");
     let tag = reverting
-        .resolve_tag("LIST<A>")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "LIST<A>")
         .expect("reverted scope resolves");
     assert!(
         matches!(inner_scalar(&tag), TypeTag::Int),
@@ -15755,7 +15920,7 @@ fn alias_revert_never_serves_stale_tags() {
     )
     .expect("test tables build");
     let tag = string_only
-        .resolve_tag("LIST<A>")
+        .resolve_tag_for_unit(super::import::ENTRY_UNIT, "LIST<A>")
         .expect("string scope resolves");
     assert!(
         matches!(inner_scalar(&tag), TypeTag::String),
@@ -27874,7 +28039,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
     .expect("bound tags serve the loop header without spelling");
     assert!(matches!(flow, super::steps::Flow::Done));
     // Map half: the same shared key-tag owner serves the map arm, so
-    // reverting the map call site to `resolve_tag` fails here while
+    // reverting the map call site to the snapshot query fails here while
     // the list half stays green.
     let map_kind = StepKind::For {
         key_var: Some("$k".to_string()),

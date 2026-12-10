@@ -791,6 +791,35 @@ fn module_lets_indexed_for_unit_with_input<P: ProcessManager>(
     Ok(out)
 }
 
+/// Single owner for snapshot-pure static unit tag resolution:
+/// the owning unit's tables plus top-level harvest origins with the
+/// walk's unit-top alias targets (never caller globals), so
+/// unimported `ALIAS::NAME` fails closed per body. Harvests stay
+/// snapshot-pure (`None` bindings fail closed like unresolvable
+/// names), so single-file probes never observe live runtime state.
+fn resolve_static_unit_tag<P: ProcessManager>(
+    exec: &ExecState<P>,
+    unit: &str,
+    alias_targets: &super::native::AliasTargets,
+    type_exports: &HashMap<String, Vec<String>>,
+    harvest_bindings: Option<&super::state::HarvestBindings>,
+    decl_type: &str,
+) -> DiagnosticResult<TypeTag> {
+    exec.type_env.resolve_tag_with_targets_visible(
+        unit,
+        alias_targets,
+        type_exports,
+        decl_type,
+        super::typing::ResolveVisibility {
+            harvest_visible: None,
+            harvest_entries: harvest_bindings,
+            // Static collection stays snapshot-pure.
+            local_aliases: None,
+            defining_aliases: None,
+        },
+    )
+}
+
 /// One lowered walk behind `module_lets_indexed_for_unit_with_input`:
 /// block recursion plus per-leaf binding collection. Flat positions
 /// advance past every leaf (definitions included, dead guards
@@ -841,23 +870,15 @@ fn collect_module_lets_lowered<P: ProcessManager>(
                         // fail closed for harvests exactly like
                         // unresolvable names, so single-file probes
                         // never observe live runtime state.
-                        let tag = input
-                            .exec
-                            .type_env
-                            .resolve_tag_with_targets_visible(
-                                input.unit,
-                                input.alias_targets,
-                                input.type_exports,
-                                decl_type,
-                                super::typing::ResolveVisibility {
-                                    harvest_visible: None,
-                                    harvest_entries: input.harvest_bindings,
-                                    // Static collection stays snapshot-pure.
-                                    local_aliases: None,
-                                    defining_aliases: None,
-                                },
-                            )
-                            .map_err(|err| check_diag::check_var_tag(var, err))?;
+                        let tag = resolve_static_unit_tag(
+                            input.exec,
+                            input.unit,
+                            input.alias_targets,
+                            input.type_exports,
+                            input.harvest_bindings,
+                            decl_type,
+                        )
+                        .map_err(|err| check_diag::check_var_tag(var, err))?;
                         out.push((
                             GuardedLet {
                                 name: clean_var(var),
@@ -3441,18 +3462,13 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// at walk sites; this top-level entry covers collection and
     /// other unit-top-only paths.
     fn resolve_tag(&self, name: &str) -> DiagnosticResult<TypeTag> {
-        self.exec.type_env.resolve_tag_with_targets_visible(
+        resolve_static_unit_tag(
+            self.exec,
             &self.active_unit,
             &self.alias_targets,
             &self.module_type_exports,
+            self.harvest_bindings.get(&self.active_unit),
             name,
-            super::typing::ResolveVisibility {
-                harvest_visible: None,
-                harvest_entries: self.harvest_bindings.get(&self.active_unit),
-                // Static walk stays snapshot-pure: tables stay.
-                local_aliases: None,
-                defining_aliases: None,
-            },
         )
     }
 
@@ -3547,7 +3563,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     }
 
     /// Phase A: collect every `FuncDef` in the tree, resolving param
-    /// type words now (the same `resolve_tag` execution uses, so an
+    /// type words now (the same unit-scoped tag reader execution uses, so an
     /// unknown word fails here with the identical message). Dead
     /// steps are skipped: unregistered code is never checked.
     /// Each function is keyed by bare and `SCRIPT::`-qualified name
