@@ -281,8 +281,8 @@ pub enum BoundArgPart {
 
 /// One bound top-level step: the common header (dispatch site,
 /// guard, scope counts) plus the per-kind payload. The header lives
-/// once on the struct, never repeated per variant, so a new migrated
-/// leaf adds only its payload arm. Every field is read by the bound
+/// once on the struct, never repeated per variant, so a new leaf
+/// adds only its payload arm. Every field is read by the bound
 /// driver or dispatch; nothing speculative rides along.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoundStep {
@@ -451,10 +451,9 @@ pub enum BoundStepKind {
         task_var: String,
     },
     /// Capture bind: `LET $v: T = <cmd>` binds its header once by
-    /// clone and its single command recursively, so an inner migrated
-    /// leaf dispatches bound (an unmigrated inner rides the `Legacy`
-    /// raw re-dispatch through the carried raw command). Evaluation
-    /// stays in the shared capture owner, byte-identical to raw.
+    /// clone and its single command recursively, so the inner dispatches
+    /// bound through `dispatch_bound_kind` with the carried raw command.
+    /// Evaluation stays in the shared capture owner, byte-identical to raw.
     BindCapture {
         var: String,
         decl_type: String,
@@ -462,10 +461,9 @@ pub enum BoundStepKind {
         cmd: Box<BoundStepKind>,
     },
     /// Async bind: `LET $var: TYPE = ASYNC { ... }` binds its
-    /// header once by clone and its task body recursively, so an
-    /// inner migrated leaf dispatches bound in the worker thread (an
-    /// unmigrated inner rides the `Legacy` raw re-dispatch through
-    /// the carried raw body). Evaluation stays in the shared async
+    /// header once by clone and its task body recursively, so the inner
+    /// dispatches bound in the worker thread through `dispatch_bound_kind`
+    /// with the carried raw body. Evaluation stays in the shared async
     /// owner, byte-identical to raw.
     BindAsync {
         var: String,
@@ -479,29 +477,28 @@ pub enum BoundStepKind {
         expr: oxdock_parser::Expr,
     },
     /// Scoped body carrier: `ISOLATED` binds its body recursively, so
-    /// inner leaves dispatch bound (unmigrated inner compounds ride
-    /// the `Legacy` raw re-dispatch through the carried raw slice).
-    /// The first compound family; body-less leaves stay flat.
+    /// inner leaves dispatch bound through `dispatch_bound_kind` with
+    /// the carried raw slice. The first compound family; body-less
+    /// leaves stay flat.
     Isolated {
         body: Vec<BoundStep>,
     },
     /// Loop carrier: `WHILE` binds its condition once (evaluation
     /// stays in the arg reader, byte-identical to raw) and its body
-    /// recursively, so inner leaves dispatch bound (unmigrated inner
-    /// compounds ride the `Legacy` raw re-dispatch through the carried
-    /// raw slice). The per-iteration scope frame rides the shared
-    /// scoped runners, never a duplicated arm rule.
+    /// recursively, so inner leaves dispatch bound through
+    /// `dispatch_bound_kind` with the carried raw slice. The
+    /// per-iteration scope frame rides the shared scoped runners, never
+    /// a duplicated arm rule.
     While {
         cond: oxdock_parser::Expr,
         body: Vec<BoundStep>,
     },
     /// Branch carrier: `IF` binds its head condition once and every
-    /// branch body recursively, so inner leaves dispatch bound
-    /// (unmigrated inner compounds ride the `Legacy` raw re-dispatch
-    /// through the carried raw slices). Branch selection stays in the
-    /// shared handler owner, byte-identical to raw; each winning body
-    /// runs through the shared scoped runners, never a duplicated
-    /// frame rule.
+    /// branch body recursively, so inner leaves dispatch bound through
+    /// `dispatch_bound_kind` with the carried raw slices. Branch
+    /// selection stays in the shared handler owner, byte-identical to
+    /// raw; each winning body runs through the shared scoped runners,
+    /// never a duplicated frame rule.
     If {
         cond: oxdock_parser::Expr,
         then_body: Vec<BoundStep>,
@@ -511,9 +508,8 @@ pub enum BoundStepKind {
     /// Loop carrier: `FOR` binds its head expression once (evaluation
     /// stays in the shared arg reader, byte-identical to raw), clones
     /// the loop-variable spellings once, and binds its body
-    /// recursively, so inner leaves dispatch bound (unmigrated inner
-    /// compounds ride the `Legacy` raw re-dispatch through the carried
-    /// raw slice). Enumeration, per-iteration declarations, and the
+    /// recursively, so inner leaves dispatch bound through
+    /// `dispatch_bound_kind` with the carried raw slice. Enumeration, per-iteration declarations, and the
     /// `Break`-consumes / `Return`-propagates mapping stay in the
     /// shared handler owner; the per-iteration scope frame rides the
     /// same enter-plus-restore rule as raw, never a duplicated arm.
@@ -528,9 +524,8 @@ pub enum BoundStepKind {
     /// Deadline carrier: `TIMEOUT` pre-lowers its duration once
     /// (resolution stays in the shared arg reader, byte-identical to
     /// raw) and binds its body recursively, so inner leaves dispatch
-    /// bound (unmigrated inner compounds ride the `Legacy` raw
-    /// re-dispatch through the carried raw slice). Arming, scoped
-    /// execution, and disarming stay in the shared handler owner, so
+    /// bound through `dispatch_bound_kind` with the carried raw slice.
+    /// Arming, scoped execution, and disarming stay in the shared handler owner, so
     /// the deadline lifecycle lives once no matter how many executors
     /// ride below; `Flow` propagates unexamined, exactly like raw.
     Timeout {
@@ -541,9 +536,8 @@ pub enum BoundStepKind {
     /// message once (resolution stays in the shared arg readers,
     /// byte-identical to raw, and runs after the body exactly like
     /// raw) and binds its body recursively, so inner leaves dispatch
-    /// bound (unmigrated inner compounds ride the `Legacy` raw
-    /// re-dispatch through the carried raw slice). The stdout reroute,
-    /// body-first ordering, and exit path stay in the shared handler
+    /// bound through `dispatch_bound_kind` with the carried raw slice.
+    /// The stdout reroute, body-first ordering, and exit path stay in the shared handler
     /// owner, so the failure lifecycle lives once no matter how many
     /// executors ride below; non-`Done` body flow returns before arg
     /// resolution, exactly like raw.
@@ -555,8 +549,7 @@ pub enum BoundStepKind {
     /// Branch carrier: `SWITCH` binds its discriminant (when present)
     /// once and every arm (each `CASE` value list plus body, the
     /// `DEFAULT` body) recursively, so inner leaves dispatch bound
-    /// (unmigrated inner compounds ride the `Legacy` raw re-dispatch
-    /// through the carried raw slices). Arm selection stays in the
+    /// through `dispatch_bound_kind` with the carried raw slices. Arm selection stays in the
     /// shared handler owner, byte-identical to raw; the winning body
     /// runs through the shared scoped runners, never a duplicated
     /// frame rule. `BREAK` is consumed into `Done` here so an
@@ -568,9 +561,8 @@ pub enum BoundStepKind {
         default_body: Option<Vec<BoundStep>>,
     },
     /// Stream-override wrapper: `WITH_IO` binds its single wrapped
-    /// command recursively, so an inner migrated leaf dispatches bound
-    /// (an unmigrated inner rides the `Legacy` raw re-dispatch through
-    /// the carried raw command). Bindings clone verbatim: pipe
+    /// command recursively, so the inner dispatches bound through
+    /// `dispatch_bound_kind` with the carried raw command. Bindings clone verbatim: pipe
     /// endpoints are runtime `$var` lookups against live state, never
     /// lowered. Stream resolution plus the terminal rule stay in the
     /// shared handler owner, byte-identical to raw; the inner runs
@@ -621,9 +613,8 @@ pub enum BoundStepKind {
         bindings: Vec<oxdock_parser::IoBinding>,
     },
     /// Fire-and-forget spawn: `ASYNC` binds its body recursively, so
-    /// an inner migrated leaf dispatches bound in the worker thread
-    /// (an unmigrated inner rides the `Legacy` raw re-dispatch
-    /// through the carried raw body). Evaluation stays in the shared
+    /// the inner dispatches bound in the worker thread through
+    /// `dispatch_bound_kind` with the carried raw body. Evaluation stays in the shared
     /// spawn owner, byte-identical to raw: keepers, state fork, and
     /// the flow-crosses-async mapping live once.
     AsyncBlock {
@@ -631,9 +622,8 @@ pub enum BoundStepKind {
     },
     /// Sealed remote body: `REMOTE` binds its header (target plus
     /// declared vars plus env names) once by clone and its body
-    /// recursively, so an inner migrated leaf dispatches bound in
-    /// guest mode (an unmigrated inner rides the `Legacy` raw
-    /// re-dispatch through the carried raw body). Host-mode shipping
+    /// recursively, so the inner dispatches bound in guest mode through
+    /// `dispatch_bound_kind` with the carried raw body. Host-mode shipping
     /// (script render plus transfer declarations plus transport)
     /// reads the raw mirror verbatim through the shared remote
     /// owner, byte-identical to raw.
@@ -645,8 +635,8 @@ pub enum BoundStepKind {
     },
     /// Function definition: `FUNC` binds its header (name plus param
     /// spellings plus return spelling plus async flag) once by clone
-    /// and its body recursively, so an inner migrated leaf dispatches
-    /// bound at call time. Definition stores both the raw body (spans,
+    /// and its body recursively, so the inner dispatches bound at call
+    /// time. Definition stores both the raw body (spans,
     /// keeper walks, needle bookkeeping ride raw) and the bound body
     /// (dispatch rides bound) through the shared define owner,
     /// byte-identical to raw. Docs ride parser-only and never lower.
@@ -660,9 +650,9 @@ pub enum BoundStepKind {
 }
 
 impl BoundStep {
-    /// Single needle-sync owner for the bound loop: migrated
+    /// Single needle-sync owner for the bound loop: bound
     /// env-mutating leaves keep the raw needle rule, every other
-    /// migrated leaf skips it. A new migrated leaf adds one arm here, never a restated
+    /// leaf skips it. A new leaf adds one arm here, never a restated
     /// `matches!` at the dispatch site.
     pub(crate) fn sync_env_needles(&self) -> bool {
         match &self.kind {

@@ -3499,6 +3499,41 @@ clean (0), `cargo fmt --check` clean, `cargo deny check` green
 (advisories ok, bans ok, licenses ok, sources ok), `cargo doc
 --workspace --no-deps --document-private-items` clean (0).
 
+Raw-retirement slice R2-docs (uncommitted, stale `Legacy`
+adjectives deleted): the docs-only deferred item from R1. Every
+`Legacy` plus `unmigrated inner` adjective in `type_binder.rs`
+variant docs (12 sites: `BindCapture`, `BindAsync`, `Isolated`,
+`While`, `If`, `For`, `Timeout`, `Fail`, `Switch`, `WithIo`,
+`AsyncBlock`, `RemoteBlock`) plus `handlers.rs` owner docs (12
+sites: `with_io_bound`, `for_loop_bound`, `while_loop_bound`,
+`if_then_bound`, `switch_run_bound`, `async_block_bound`,
+`remote_bound`, `fail_bound`, `func_def_bound`,
+`assign_async_bound`, `timeout_bound`, `isolated_bound`) now names
+the live mechanism (inner leaves dispatch bound through
+`dispatch_bound_kind` with the carried raw slice) instead of a
+variant deleted in R1. No behavior change (comments only, no
+prose em dashes, serve-pin history comments untouched verbatim).
+Pin: arithmetic plus gates (nothing to neuter: no code changed).
+Grep proves the cut: zero `Legacy` plus `unmigrated inner` hits in
+both files, except the one accurate completion statement
+(`func_def_bound`: "no unmigrated family remains"). Amend (review,
+same uncommitted slice): fixed a duplicated
+"returns-value walk read the raw" line the as-landed
+`assign_async_bound` reflow introduced; swept the remaining stale
+`migrated` qualifiers now that every family is bound
+(`BoundStep` header doc, `FuncDef` variant doc, `sync_env_needles`
+doc in `type_binder.rs`; `dispatch_bound_kind` plus
+`execute_bound_inner` docs in `steps.rs`). The queued
+`collect_bound_blocks` stale clause ("then recursion into each
+found block body") does not exist in-tree: the collector doc plus
+the inline comment already state the `Expr::walk` descent rule, so
+no edit there. Gates re-run after the amend (docs/format only): `cargo test --workspace --tests --no-fail-fast`
+3106/0 across 69 suites (lib 811/0), `cargo clippy --workspace
+--all-targets --all-features -- -D warnings` clean, `cargo
+fmt --check` clean, `cargo deny check` green (advisories ok, bans
+ok, licenses ok, sources ok), `cargo doc --workspace --no-deps
+--document-private-items` clean.
+
 ## 7. Acceptance
 
 - `execute_steps` over raw `&[Step]` (internal `steps::execute_steps`) is

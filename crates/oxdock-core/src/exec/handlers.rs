@@ -2265,9 +2265,8 @@ pub(crate) struct WithIoBound<'a> {
 /// Bound mirror of [`with_io`]: the same stream-resolution owner over
 /// the bound single-kind dispatcher. Bindings resolve against live
 /// state exactly like raw (pipe endpoints are runtime `$var`
-/// lookups, never lowered); the inner dispatches bound (an unmigrated
-/// inner rides its `Legacy` raw re-dispatch through the carried raw
-/// command). Assertion generation plus index ride the parent's, so
+/// lookups, never lowered); the inner dispatches bound through
+/// `dispatch_bound_kind` with the carried raw command. Assertion generation plus index ride the parent's, so
 /// wrapped asserts key the same windows as raw; `Flow` propagates
 /// unexamined, exactly like raw.
 pub(crate) fn with_io_bound<P: ProcessManager>(
@@ -2876,9 +2875,8 @@ pub(crate) struct ForLoopBound<'a> {
 }
 
 /// Bound mirror of [`for_loop`]: the same enumeration lifecycle over
-/// the bound executor. The bound body dispatches (unmigrated inner
-/// compounds ride the carried raw slice through the `Legacy`
-/// re-dispatch); declarations evaluate against live state exactly like
+/// the bound executor. The bound body dispatches through
+/// `dispatch_bound_kind` with the carried raw slice; declarations evaluate against live state exactly like
 /// the raw owner. `Break` is consumed into `Done`, `Return` propagates
 /// unexamined.
 pub(crate) fn for_loop_bound<P: ProcessManager>(
@@ -3671,9 +3669,8 @@ pub(crate) fn while_loop<P: ProcessManager>(
 }
 
 /// Bound mirror of [`while_loop`]: the same loop lifecycle over the
-/// bound scoped executor. The bound body dispatches (unmigrated inner
-/// compounds ride the carried raw slice through the `Legacy`
-/// re-dispatch); the raw body carries needle windows and error
+/// bound scoped executor. The bound body dispatches through
+/// `dispatch_bound_kind` with the carried raw slice; the raw body carries needle windows and error
 /// spans. `Break` is consumed into `Done`, `Return` propagates
 /// unexamined, exactly like the raw owner.
 pub(crate) fn while_loop_bound<P: ProcessManager>(
@@ -4171,8 +4168,7 @@ pub(crate) struct IfBound<'a> {
 
 /// Bound mirror of [`if_then`]: the same branch-selection owner over
 /// the bound scoped executor. Each winning body dispatches bound
-/// (unmigrated inner compounds ride the carried raw slice through the
-/// `Legacy` re-dispatch); a guard-count or `ELSE`-shape mismatch
+/// through `dispatch_bound_kind` with the carried raw slice; a guard-count or `ELSE`-shape mismatch
 /// against the raw mirror is a binder bug, failed closed upfront on
 /// the scope divergence key before guard evaluation. `Flow`
 /// propagates unexamined, exactly like raw.
@@ -4323,8 +4319,7 @@ pub(crate) struct SwitchBound<'a> {
 
 /// Bound mirror of [`switch_run`]: the same arm-selection owner over
 /// the bound scoped executor. Each winning body dispatches bound
-/// (unmigrated inner compounds ride the carried raw slice through the
-/// `Legacy` re-dispatch); a case-count, per-case value-count, or
+/// through `dispatch_bound_kind` with the carried raw slice; a case-count, per-case value-count, or
 /// `DEFAULT`-shape mismatch against the raw mirror is a binder bug,
 /// failed closed upfront before guard evaluation. `BREAK` is consumed
 /// into `Done` and `CONTINUE` plus `RETURN` propagate unexamined,
@@ -4769,8 +4764,7 @@ pub(crate) struct AsyncBlockBound<'a> {
 
 /// Bound mirror of [`dispatch_async_block`]: the same spawn lifecycle
 /// over the bound body, so the worker thread dispatches bound leaves
-/// (an unmigrated inner rides its `Legacy` raw re-dispatch through
-/// the carried raw body). Keeper expiry reads the raw mirror exactly
+/// through `dispatch_bound_kind` with the carried raw body. Keeper expiry reads the raw mirror exactly
 /// like raw; the stray-flow mapping stays in the shared owner.
 pub(crate) fn async_block_bound<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
@@ -4914,10 +4908,9 @@ pub(crate) struct RemoteBound<'a> {
 }
 
 /// Bound mirror of [`dispatch_remote`]: guest mode dispatches the
-/// bound body locally through the shared scoped machinery (an
-/// unmigrated inner rides its `Legacy` raw re-dispatch through the
-/// carried raw body); host mode ships from the raw mirror through
-/// the shared remote owner, byte-identical to raw. The guest/host
+/// bound body locally through the shared scoped machinery (inner
+/// leaves ride `dispatch_bound_kind` with the carried raw body);
+/// host mode ships from the raw mirror through the shared remote owner, byte-identical to raw. The guest/host
 /// routing stays in the shared owner.
 pub(crate) fn remote_bound<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
@@ -5600,8 +5593,7 @@ pub(crate) struct FailBound<'a> {
 
 /// Bound mirror of [`fail`]: the same reroute-plus-ordering lifecycle
 /// around the bound scoped executor. The bound body dispatches
-/// (unmigrated inner compounds ride the carried raw slice through the
-/// `Legacy` re-dispatch); code plus message resolve through the shared
+/// through `dispatch_bound_kind` with the carried raw slice; code plus message resolve through the shared
 /// bound readers after the body, exactly like the raw owner. A
 /// non-`Done` body flow returns before arg resolution; otherwise the
 /// message prints and the pipeline exits, exactly like raw.
@@ -5871,10 +5863,9 @@ pub(crate) struct FuncDefBound<'a> {
 }
 
 /// Bound mirror of [`dispatch_func_def`]: the same registration
-/// lifecycle over the bound body, so calls dispatch bound leaves (an
-/// unmigrated inner would ride its `Legacy` raw re-dispatch through
-/// the carried raw body, but no unmigrated family remains). Stores
-/// both mirrors so call-time execution shares the raw spans with
+/// lifecycle over the bound body, so calls dispatch bound leaves
+/// through `dispatch_bound_kind` with the carried raw body (no
+/// unmigrated family remains). Stores both mirrors so call-time execution shares the raw spans with
 /// bound dispatch.
 pub(crate) fn func_def_bound<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
@@ -6337,9 +6328,9 @@ pub(crate) struct AssignAsyncBound<'a> {
 
 /// Bound mirror of [`dispatch_assign_async`]: the same spawn
 /// lifecycle over the bound body, so the worker thread dispatches
-/// bound leaves (an unmigrated inner rides its `Legacy` raw
-/// re-dispatch through the carried raw body). Keeper expiry plus the
-/// returns-value walk read the raw mirror exactly like raw; the
+/// bound leaves through `dispatch_bound_kind` with the carried raw
+/// body. Keeper expiry plus the returns-value walk read the raw
+/// mirror exactly like raw; the
 /// `RETURN`-publishes-value plus stray-flow mapping stays in the
 /// shared owner.
 pub(crate) fn assign_async_bound<P: ProcessManager>(
@@ -7011,9 +7002,8 @@ where
 }
 
 /// Bound mirror of [`timeout`]: the same deadline lifecycle around the
-/// bound scoped executor. The bound body dispatches (unmigrated inner
-/// compounds ride the carried raw slice through the `Legacy`
-/// re-dispatch); the raw slice carries needle windows and error spans.
+/// bound scoped executor. The bound body dispatches through
+/// `dispatch_bound_kind` with the carried raw slice; the raw slice carries needle windows and error spans.
 /// `Flow` propagates unexamined and the deadline disarms on every
 /// path, exactly like the raw owner.
 pub(crate) fn timeout_bound<P: ProcessManager>(
@@ -7135,9 +7125,8 @@ pub(crate) fn isolated<P: ProcessManager>(
 }
 
 /// Bound mirror of [`isolated`]: the same guard lifecycle around the
-/// bound scoped executor. The bound body dispatches (unmigrated inner
-/// compounds ride the carried raw slice through the `Legacy`
-/// re-dispatch); the raw body carries needle windows and error
+/// bound scoped executor. The bound body dispatches through
+/// `dispatch_bound_kind` with the carried raw slice; the raw body carries needle windows and error
 /// spans. `Flow` propagates unexamined and the guard restores on
 /// every path, exactly like the raw owner.
 pub(crate) fn isolated_bound<P: ProcessManager>(

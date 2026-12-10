@@ -1833,7 +1833,7 @@ pub(super) struct BoundDispatch<'a> {
 /// compound bodies lives in this one
 /// match. The top-level bound loop rides it per step and the `WITH_IO`
 /// single-command wrapper rides it for the wrapped command, so inner
-/// dispatch never duplicates the match. New migrated leaves add
+/// dispatch never duplicates the match. New leaves add
 /// handler lines inside this match only, never another driver.
 pub(super) fn dispatch_bound_kind<P: ProcessManager>(
     mut cx: StepCtx<'_, P>,
@@ -2497,7 +2497,7 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
 /// Bound pipeline body: pre-registers needles from the raw slice,
 /// drives each bound step through the shared driver, then rides the
 /// shared reap tail. One `drive_step` call per iteration over one
-/// header-built `StepView` and one `StepCtx`: migrated leaves
+/// header-built `StepView` and one `StepCtx`: bound leaves
 /// resolve their embedded payloads (the embed is the single
 /// source: no retention lookup, no re-lower). Length divergence
 /// between the bound sequence and the raw slice fails closed before
