@@ -3718,8 +3718,15 @@ mod tests {
         // directly.
         use oxdock_fs::{MockFs, WorkspaceFs};
         let fs: Box<dyn WorkspaceFs> = Box::new(MockFs::new());
+        // Explicit probe entry through the production layering path:
+        // under Miri isolation the host contributes nothing
+        // (`host_var` resolves absent by design), so grabbing an
+        // arbitrary seeded var reads empty. The `io` override wins in
+        // `new_state` on every platform, keeping this hermetic.
+        let mut io = crate::exec::io::ExecIo::new();
+        io.insert_inherit_env("SEED_PROBE", "seed-probe-value");
         let state: ExecState<oxdock_process::MockProcessManager> =
-            crate::exec::new_state(fs, crate::exec::io::ExecIo::new()).expect("state");
+            crate::exec::new_state(fs, io).expect("state");
         let env = std::collections::HashMap::from([("GREETING".to_string(), "hi".to_string())]);
         let bound =
             crate::exec::type_binder::lower_inline_template("a\\n{{ env: GREETING }}b\\{{c");
@@ -3730,12 +3737,14 @@ mod tests {
         })
         .expect("bound template expands");
         assert_eq!(rendered, "a\nhib{{c");
-        let probe: (String, String) = state
-            .envs
-            .iter()
-            .next()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .expect("seeded script env is non-empty");
+        // The staged override rides the seed layering into `envs`,
+        // so the fallback probe is hermetic on every platform.
+        let probe = ("SEED_PROBE".to_string(), "seed-probe-value".to_string());
+        assert_eq!(
+            state.envs.get(&probe.0),
+            Some(&probe.1),
+            "override rides the seed layering"
+        );
         let empty_map = std::collections::HashMap::new();
         let via_state =
             crate::exec::type_binder::lower_inline_template(&format!("{{{{ env:{} }}}}", probe.0));
