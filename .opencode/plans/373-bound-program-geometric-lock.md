@@ -4,6 +4,10 @@ Source: https://github.com/jzombie/rust-oxdock/issues/373
 State: open
 Labels: enhancement
 Status: In progress (started)
+Scope amendment: Issue text says no new crate. That constraint is
+superseded. The adopted lock uses Cargo DAG isolation with three new
+crates (oxdock-types, oxdock-binder, oxdock-exec) plus the oxdock-core
+facade. See Section 8. Scanner Section 7 is deleted.
 Author: @jzombie
 Created: 2026-12-10T21:28:08Z
 Updated: 2026-12-11T00:04:20Z
@@ -510,3 +514,182 @@ Negative proofs (permanent unit tests, not ad hoc):
   control. Clamped the cooked-string `\\` advance to `bytes.len()` so a
   trailing backslash at EOF ends the literal instead of panicking the slice,
   with a regression test.
+
+### 8. Adopted direction: Cargo DAG isolation plus sealed constructors
+
+Finding: intra crate sealing is insufficient. Inside one crate every
+module can name `oxdock_parser` via the crate wide extern, so sealing
+by module privacy still needs a lint to forbid `use oxdock_parser` in
+runtime files. Verified survivors: `BoundProgramArgs.steps` plus
+`DriveBoundSlice.steps` in steps.rs, `BoundDispatch.raw: &StepKind`,
+`raw_body` threading for If Switch For While Timeout Fail WithIo
+BindCapture BindAsync AsyncBlock RemoteBlock FuncDef, `BoundStepKind`
+carrying `oxdock_parser::Expr` including `Expr::Block(Vec<Step>)`,
+`decl_type: String` plus `var_type: String` plus `Vec<SpelledParam>`
+into runtime, and `Value` plus `TypeTag` plus `GuardExpr` defined in
+oxdock-parser so any runtime Value use keeps Step in scope. As long as
+these values flow, a fresh name bypass compiles.
+
+Lock rule: rustc plus Cargo reject the bypass regardless of names.
+Omit `oxdock_parser` from the executor crate Cargo.toml and keep
+`BoundProgram` constructors private to the binder crate. Cargo passes
+extern flags only for direct deps, so oxdock-exec cannot name Step,
+parse_spelling, or fold helpers (E0433). No scanner needed after this.
+
+Layers (cycle free):
+
+1. oxdock-types: leaf types with zero parser and zero runtime deps.
+See Cut 1 for the closed list.
+2. oxdock-parser: Step, StepKind, ScopeMarkers with private fields,
+fold_scope, parse_script, parse_spelling. Depends on oxdock-types.
+Re-exports `pub use oxdock_types::*` so existing `oxdock!` expansions
+and downstream `oxdock_parser::*` imports keep compiling.
+3. oxdock-binder: closure, static_check, type_binder, typing core,
+plus compile halves of native (metadata), import (file loading), and
+diagnostics (check and import diags). Consumes Step slices, mints
+sealed BoundProgram and BoundUnit. Constructors are pub(crate) to
+binder. Read only views are public. Owns CompileEnv and BindInputs
+instead of ExecState. Has no dep on oxdock-process or oxdock-pty.
+4. oxdock-exec: ExecState, HostModule single sourced, steps, handlers,
+args, io, fs_ops, remote, exit, capture, runtime halves of native
+(dispatch), import (init), diagnostics (eval diags). Depends only on
+oxdock-types plus oxdock-binder plus fs and process. No oxdock-parser
+dep. Exposes states_of_type generic accessor, never PreRunCheck type.
+Exposes pub bound execution entrypoints
+(execute_bound_program, call_func_value, ExecState accessors) for core,
+omitted from core pub use surface. Pub is required across crates.
+Signatures demand binder sealed handles, so no bypass surface opens.
+5. oxdock-core: thin facade plus orchestration. Owns PreRunCheck type
+plus pub run_pre_run_checks helper plus McpSession and McpCallOutput
+plus Engine and EngineOutput plus conformance. Keeps McpSession init
+and Engine run_steps signatures verbatim with ParsedScript and Example
+types where the parser is linked, passing only sealed BoundClosure and
+Exports into exec entrypoints.
+
+Cycle breaks (binder never names exec state):
+
+1. Replace `&ExecState` and `&mut ExecState` in compile_closure,
+static_check Checker, module_lets_for_unit,
+merge_harvests_from_conservative, and typing impl blocks with
+CompileEnv and BindInputs owned by binder: mutable TypeSnapshot,
+seeded FuncSigCatalog of FuncMeta, ModuleTable, reserved names set,
+entry_file GuardedPath, seed envs, and WorkspaceFs for import
+discovery. Core constructs CompileEnv from exec metadata at the
+facade boundary, so binder never calls into exec.
+2. Split native.rs on the compile and runtime line. Binder gets pure
+types and rules: FuncKind, FuncMeta, FuncParam, ParamOption,
+RecordSchema, AliasTarget, AliasTargets, ModuleGraphView,
+chase_const_forward, classify_alias_call, missing_import_hint.
+Exec keeps HostModule, NativeFn, OxDockFn, HostRegistration,
+FunctionRegistry dispatch, stdlib impls, builtin_function_metas,
+builtin_function_names, and std_module_table single sourced from
+oxdock_func annotations, so metadata never duplicates. Core seeds
+CompileEnv FuncSigCatalog, ModuleTable, and reserved names from those
+exec getters (reserved set feeds load_module_file). Parser linked
+PreRunCheck stays in oxdock-core only: exec exposes generic
+states_of_type::<T> on HostModule by downcasting ModuleState, with zero
+knowledge of Step. Core defines pub run_pre_run_checks helper that
+iterates states_of_type::<PreRunCheck> at the two runner call sites
+(run_steps_with_manager_with_modules_and_entry and McpSession init)
+plus the five service_enforcement test call sites (lines 254, 304,
+315, 325, 336) migrated to oxdock_core run_pre_run_checks.
+Plugins keep calling with_state with Arc PreRunCheck unchanged.
+3. Split import.rs and diagnostics.rs the same way. Binder keeps
+compile time file loading, harvest gating, check and import diags.
+Exec keeps ensure_module_init, scope site projection, eval and std
+diags.
+4. Keep McpSession, Engine, and conformance together in oxdock-core
+where the parser is linked. McpSession init with parsed ParsedScript
+plus check_pre_run, Engine run_steps with Step slices, and conformance
+with Example types keep verbatim signatures. Exec exposes bound
+execution entrypoints consumed by core. No inherent impl in core for
+an exec defined struct, so no orphan violation.
+
+Six cuts to sever oxdock-exec from oxdock-parser:
+
+1. Extract oxdock-types from oxdock-parser. Closed list, all moved
+verbatim without parse_spelling: Value, TypeDescriptor, HandleValue,
+TypeTag, Field, check_value, check_value_at, check_options,
+const_mutation_error, render_structural, render_dsl_literal,
+render_quoted, GuardExpr, Guard, Ns, EnvLookup, guard_option_allows,
+guard_expr_allows, guard_valid, WorkspaceTarget, IoBinding, IoStream,
+PipeTarget, ArithOp, CompareOp, LogicalOp, MathOp, ModuleTable,
+ModuleFuncs, DefSite, Exports, ExportKind, Example, duration and byte
+count parsers and formatters, strip_digit_separators, qualify,
+split_qualified, base_name, MODULE_SEPARATOR, SCRIPT_MODULE_NAME,
+STD_MODULE_NAME, KEYWORD constants, TraverseError with Value
+traverse_key_path, and macro_rules union_tag with TypeTag paths rooted
+in oxdock-types. Example covers FuncMeta examples and oxdock_func
+example expansions. MathOp covers CompiledMath evaluation in args.
+ModuleTable and ModuleFuncs cover ExecState module_table,
+std_module_table, and Engine module_table. TraverseError covers args
+traverse matching. union_tag covers args and native tag dispatch.
+Update `oxdock-func-macro` to emit `#crate_path::HandleValue` and
+update `value.rs` oxdock_type attributes to
+`crate_path = "::oxdock_types"`. Keep
+`pub use oxdock_types::*` in oxdock-parser. Commit to `extern crate
+self as oxdock_core` in oxdock-exec lib root and re-export the
+complete macro root set at exec root: DiagnosticResult, Example,
+Field, FuncKind, FuncMeta, FuncParam, HandleValue, HostRegistration,
+NativeFn, OxDockFn, OxDockType, ParamOption, ProcessManager, PureFn,
+StepCtx, TypeTag, Value, check_options, check_value_at,
+const_mutation_error. Expose `pub mod exec { pub mod diagnostics }`
+in exec re-exporting func_arg_arity_exact, func_arg_arity_range,
+func_arg_expects_custom, func_arg_must_be_bool,
+func_arg_must_be_bool_or_string, func_arg_must_be_finite,
+func_arg_must_be_handle, func_arg_must_be_one_of, func_arg_must_be_pipe,
+func_arg_must_be_semaphore, func_arg_must_be_string from the exec half
+of diagnostics, with check_options accessible via binder. All 65
+stdlib oxdock_func items then compile in exec unmodified.
+2. Lower Expr to BoundExpr. Replace parser Expr inside BoundStepKind
+and BoundArg with BoundExpr. Turn Expr Block Vec Step into BoundExpr
+Block Vec BoundStep so bound expressions carry zero raw steps.
+3. Stamp spans and needles onto BoundStep. Precompute
+visible_step_number and error labels at bind time. Run
+pre_register_assertions and sync_iteration_assert_needles over bound
+slices. Delete steps from BoundProgramArgs and DriveBoundSlice and
+raw from BoundDispatch. Keep step_error over spans, not raw slices.
+4. Move IO plus Async keepers plus Remote off raw bodies, with
+transfer decls preserved. Rewrite resolve_io_streams, tty_request,
+is_single_run over BoundStepKind. Rewrite pin_async_keepers and
+body_returns_value over bound slices keyed by bound node id. For
+RemoteBlock, lower at bind time both the prerendered guest
+wrapped_body_text String and Vec BoundTransferDecl with from_host,
+unconditional, from BoundArg, to BoundArg, from_workspace, site.
+Runtime remote evaluates headers with oxdock_types render helpers
+and decl from and to with resolve_bound_arg_at. No Step or Arg types
+in exec remote.
+5. Move import parsing and Describe into binder. Keep
+load_module_file with parse_script_with_modules_and_exports in binder
+and store Arc of BoundStep on ModuleRecord. Route STD Describe
+dynamic lookup through BoundClosure describe_type_in_unit instead of
+native parse_spelling call.
+6. Prebind declaration tags. Replace decl_type String, var_type String,
+Vec SpelledParam on BoundStepKind with binder minted handles such as
+BoundBindId and BoundFuncId or sealed ResolvedTag looked up from
+BoundClosure.
+
+Crate and doc deliverables (per AGENTS.md):
+
+1. Register oxdock-types, oxdock-binder, oxdock-exec in root
+Cargo.toml workspace members plus workspace dependencies.
+2. Create `<crate>/.oxdock/template/` trees for all three crates:
+target.json, values.json, master README template, fragments overview
+with at least one runnable oxdock fence proving the primary use.
+Each target.json maps the shared group to
+`.oxdock/template/shared/header.md.tmpl` and
+`.oxdock/template/shared/footer.md.tmpl` and the master template uses
+`$files.shared.header` and `$files.shared.footer`. No per crate
+header or footer files.
+3. Run `cargo run -p oxdock-render` and commit regenerated READMEs.
+Wire each README and module into the standard std environment fence
+list in docs_conformance, verifying fences parse and execute cleanly.
+Do not wire into the HostModule plugin table (SSH, NET, MARKDOWN).
+
+Done state: oxdock-exec Cargo.toml lists no oxdock-parser. Delete
+architectural_fitness.rs in the same change, or keep a five line
+Cargo.toml assertion that exec never readds the parser dep. Prove with
+attempted raw loop and parse_spelling call in handlers, both rejected
+with E0433, plus sealed constructor fabrication rejected by privacy,
+plus full gates green: workspace tests, clippy all targets all
+features, miri cfg clippy, fmt check, rustdoc warnings deny.
