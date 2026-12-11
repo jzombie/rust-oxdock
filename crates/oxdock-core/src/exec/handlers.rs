@@ -2908,19 +2908,12 @@ fn build_script_entry<P: ProcessManager>(
             name: name.to_string(),
             module: module.clone().unwrap_or_default(),
             kind: super::native::FuncKind::Script,
-            params: Some(
-                resolved_params
-                    .iter()
-                    .map(|(pname, param_type, optional)| super::native::FuncParam {
-                        name: pname.clone(),
-                        param_type: Some(param_type.clone()),
-                        allowed: None,
-                        docs: "",
-                        options: None,
-                        optional: *optional,
-                    })
-                    .collect(),
-            ),
+            // Single owner (`script_func_params`): the frame-walk
+            // materialization projects params exactly like the
+            // registry definition paths, never a parallel literal.
+            params: Some(super::native::FunctionRegistry::<P>::script_func_params(
+                &resolved_params,
+            )),
             returns: Some(return_tag.clone()),
             rpn: false,
             summary: "DSL-defined function.",

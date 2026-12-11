@@ -84,7 +84,7 @@
 
 use crate::ast::{
     Arg, ArithOp, CompareOp, Expr, Guard, GuardExpr, IoBinding, IoStream, LogicalOp, ModuleTable,
-    Ns, Step, StepKind, Value,
+    Ns, ScopeMarkers, Step, StepKind, Value,
 };
 use crate::command::ArgType;
 use crate::commands::{
@@ -3989,8 +3989,7 @@ fn parse_timeout_single(
             vec![Step {
                 guard: None,
                 kind: cmd,
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -4049,8 +4048,7 @@ fn parse_isolated_single(
             vec![Step {
                 guard: None,
                 kind: cmd,
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -4242,8 +4240,7 @@ fn parse_async_single(
     let body = vec![Step {
         guard: None,
         kind: cmd,
-        scope_enter: 0,
-        scope_exit: 0,
+        scope: ScopeMarkers::NONE,
         line: 0,
         col: 0,
     }];
@@ -7952,8 +7949,7 @@ fn try_let_with_io_rhs(
                             .kind,
                     ),
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             };
@@ -7991,8 +7987,7 @@ fn try_let_with_io_rhs(
                 bindings,
                 cmd: Box::new(cmd),
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: ScopeMarkers::NONE,
             line: 0,
             col: 0,
         };
@@ -8125,8 +8120,7 @@ fn parse_let_async_rhs(
         rhs: BindRhs::Async(vec![Step {
             guard: None,
             kind: cmd,
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: ScopeMarkers::NONE,
             line: 0,
             col: 0,
         }]),
@@ -8477,10 +8471,10 @@ fn parse_brace_head(
         // Trailing elements ride outside, unmarked.
         if mark {
             if let Some(first) = steps.first_mut() {
-                first.scope_enter += 1;
+                first.scope.enter += 1;
             }
             if let Some(last) = steps.last_mut() {
-                last.scope_exit += 1;
+                last.scope.exit += 1;
             }
         }
         // Trailing elements loop on guardless outside.
@@ -8523,10 +8517,10 @@ fn parse_brace_head(
         });
     }
     if let Some(first) = steps.first_mut() {
-        first.scope_enter += 1;
+        first.scope.enter += 1;
     }
     if let Some(last) = steps.last_mut() {
-        last.scope_exit += 1;
+        last.scope.exit += 1;
     }
     if stmt.body.len() > 1 {
         let mut rest = parse_elements(&stmt.body[1..], idx, ctx, None, in_block)?;
@@ -8648,8 +8642,7 @@ fn parse_elements(
                             func_names: vec![],
                             type_names: vec![],
                         },
-                        scope_enter: 0,
-                        scope_exit: 0,
+                        scope: ScopeMarkers::NONE,
                         line: iline,
                         col: icol,
                     });
@@ -8658,8 +8651,7 @@ fn parse_elements(
                     steps.push(Step {
                         guard: guard.clone(),
                         kind,
-                        scope_enter: 0,
-                        scope_exit: 0,
+                        scope: ScopeMarkers::NONE,
                         line: iline,
                         col: icol,
                     });
@@ -8701,8 +8693,7 @@ fn parse_element_at(
     let step = |kind: StepKind| Step {
         guard: first_guard.clone(),
         kind,
-        scope_enter: 0,
-        scope_exit: 0,
+        scope: ScopeMarkers::NONE,
         line: 0,
         col: 0,
     };
@@ -9068,8 +9059,7 @@ fn parse_with_io_element(
             vec![Step {
                 guard: first_guard,
                 kind,
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -9089,8 +9079,7 @@ fn parse_with_io_element(
                 vec![Step {
                     guard: first_guard,
                     kind,
-                    scope_enter: 0,
-                    scope_exit: 0,
+                    scope: ScopeMarkers::NONE,
                     line: 0,
                     col: 0,
                 }],
@@ -9153,10 +9142,10 @@ fn parse_with_io_element(
                 .map_err(|e| lower_err(stmt, e))?;
         }
         if let Some(first) = steps.first_mut() {
-            first.scope_enter += 1;
+            first.scope.enter += 1;
         }
         if let Some(last) = steps.last_mut() {
-            last.scope_exit += 1;
+            last.scope.exit += 1;
         }
         return Ok((steps, rest + 1 - pos));
     }
@@ -9167,8 +9156,7 @@ fn parse_with_io_element(
             vec![Step {
                 guard: first_guard,
                 kind: StepKind::WithIoBlock { bindings },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -9210,8 +9198,7 @@ fn parse_with_io_element(
         vec![Step {
             guard: first_guard,
             kind,
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: ScopeMarkers::NONE,
             line: 0,
             col: 0,
         }],

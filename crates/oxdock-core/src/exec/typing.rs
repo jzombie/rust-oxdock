@@ -645,7 +645,7 @@ impl TypeSnapshot {
     /// Bare file harvests stay unrestricted here (build phase, LSP,
     /// import-time validation); order-sensitive paths run through
     /// [`TypeSnapshot::resolve_tag_with_targets_visible`] instead.
-    pub fn resolve_tag_with_targets(
+    pub(crate) fn resolve_tag_with_targets(
         &self,
         unit: &str,
         alias_targets: &AliasTargets,
@@ -667,7 +667,7 @@ impl TypeSnapshot {
     /// the live unit-local alias tags. The visibility rule itself
     /// lives in `resolve_bare_frozen`, so both layers share one
     /// owner; this entry point only threads the position.
-    pub fn resolve_tag_with_targets_visible(
+    pub(crate) fn resolve_tag_with_targets_visible(
         &self,
         unit: &str,
         alias_targets: &AliasTargets,
@@ -1265,7 +1265,7 @@ pub fn type_alias_spellings(steps: &[Step]) -> impl Iterator<Item = TypeAliasSpe
 /// domain, so raw maps and bound vectors share one owner instead of
 /// parallel `target` / site maps that can skew.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpelledTypeAlias {
+pub(crate) struct SpelledTypeAlias {
     pub target: String,
     pub site: super::type_binder::DefSite,
 }
@@ -1280,7 +1280,7 @@ pub struct SpelledTypeAlias {
 /// Takes only the snapshot so LSP builds aliases without an
 /// `ExecState`. Single enumeration over `type_alias_spellings`,
 /// so coverage can never drift between targets and coordinates.
-pub fn collect_spelled_type_aliases(
+pub(crate) fn collect_spelled_type_aliases(
     steps: &[Step],
     type_env: &TypeSnapshot,
 ) -> DiagnosticResult<HashMap<String, SpelledTypeAlias>> {
@@ -1395,7 +1395,7 @@ fn check_spelled_aliases<'a>(
 /// projection over `collect_spelled_type_aliases` for callers that
 /// need target text only (harvest gating, raw introspection);
 /// validation and enumeration live in the spelled owner.
-pub fn collect_type_aliases(
+pub(crate) fn collect_type_aliases(
     steps: &[Step],
     type_env: &TypeSnapshot,
 ) -> DiagnosticResult<HashMap<String, String>> {
@@ -1415,7 +1415,7 @@ pub fn collect_type_aliases(
 /// these, so one function's local harvest never leaks into a sibling
 /// body, mirroring the per-function import overlays.
 #[derive(Debug, Clone)]
-pub struct HarvestRequest {
+pub(crate) struct HarvestRequest {
     pub importer: String,
     pub origin: super::state::TypeHarvestOrigin,
     pub name: String,
@@ -1430,7 +1430,7 @@ pub struct HarvestRequest {
 /// the import graph they resolve against. One struct so future
 /// call sites (directives) never grow positional args.
 #[derive(Debug, Clone, Copy)]
-pub struct BuildUnitTablesInput<'a> {
+pub(crate) struct BuildUnitTablesInput<'a> {
     pub raw_bare: &'a HashMap<String, HashMap<String, SpelledTypeAlias>>,
     pub targets: &'a HashMap<String, super::native::AliasTargets>,
     pub exports: &'a HashMap<String, Vec<String>>,
@@ -1443,7 +1443,7 @@ pub struct BuildUnitTablesInput<'a> {
 /// (`bind_type_aliases` backing `bind_program`) so tables and bound
 /// vectors never drift. Returns the bound vectors per unit key for
 /// `ClosureGraph` retention without a second table lookup.
-pub fn build_unit_tables(
+pub(crate) fn build_unit_tables(
     type_env: &mut TypeSnapshot,
     input: &BuildUnitTablesInput<'_>,
 ) -> DiagnosticResult<HashMap<String, Vec<super::type_binder::BoundTypeAlias>>> {
@@ -1583,16 +1583,6 @@ impl TypeSnapshot {
             TypeTag::Custom(descriptor) => Some(descriptor),
             _ => None,
         }
-    }
-
-    /// Every registered type name: startup descriptors plus script
-    /// aliases. Module-owned types never list here. Scoped listings
-    /// (`TYPES()`) show bare for imports.
-    /// Unit-scoped type names for error listings: startup descriptors
-    /// plus only that unit's aliases. Prevents cross-file leakage in
-    /// `unknown type` diagnostics.
-    pub fn type_names_for_unit(&self, unit: &str) -> Vec<String> {
-        type_names_from_aliases(&self.alias_names_for_unit(unit))
     }
 
     /// Direct qualified host tag for `MODULE::NAME` from the unified
@@ -1901,53 +1891,6 @@ impl<P: ProcessManager> ExecState<P> {
     pub fn is_host_harvest_for_unit(&self, unit: &str, name: &str) -> bool {
         self.harvest_entry_for_unit(unit, name)
             .is_some_and(|entry| entry.from_host)
-    }
-
-    pub fn resolve_tag_with_targets(
-        &self,
-        unit: &str,
-        alias_targets: &AliasTargets,
-        exports: &HashMap<String, Vec<String>>,
-        name: &str,
-    ) -> DiagnosticResult<TypeTag> {
-        // No retained projection: target-explicit callers serve
-        // bind/static/test-table phases; the legacy table read stays
-        // until those phases source retention.
-        self.type_env
-            .resolve_tag_with_targets(unit, alias_targets, exports, name)
-    }
-
-    /// Order-sensitive target-explicit resolution: `harvest_visible`
-    /// names the bare file-harvest names visible at this position
-    /// (`None` keeps every harvest visible), plus the live scoped
-    /// bindings for leaf-level shapes. The static top-level
-    /// walk passes its accumulated walk-order set; every other path
-    /// keeps the unrestricted query above. No retained projection:
-    /// target-explicit callers serve bind/static/test-table phases,
-    /// so both `resolve_tag_with_targets*` methods keep the legacy
-    /// table read; `resolve_tag` and `resolve_tag_for_unit` are the
-    /// authoritative runtime retention readers.
-    pub fn resolve_tag_with_targets_visible(
-        &self,
-        unit: &str,
-        alias_targets: &AliasTargets,
-        exports: &HashMap<String, Vec<String>>,
-        name: &str,
-        harvest_visible: Option<&HashSet<String>>,
-    ) -> DiagnosticResult<TypeTag> {
-        let entries = self.visible_harvest_entries_for_unit(unit);
-        self.type_env.resolve_tag_with_targets_visible(
-            unit,
-            alias_targets,
-            exports,
-            name,
-            ResolveVisibility {
-                harvest_visible,
-                harvest_entries: Some(&entries),
-                local_aliases: None,
-                defining_aliases: None,
-            },
-        )
     }
 
     pub(super) fn set_raw_aliases_for_unit(&mut self, unit: &str, next: HashMap<String, String>) {

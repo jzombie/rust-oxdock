@@ -532,8 +532,7 @@ pub fn collect_env_references(steps: &[Step]) -> BTreeSet<String> {
         let step_like = Step {
             guard: None,
             kind: kind.clone(),
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         };
@@ -711,8 +710,7 @@ mod tests {
                 key: "A".into(),
                 value: Arg::String("{{ env:SEED }}".to_string(), false),
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         };

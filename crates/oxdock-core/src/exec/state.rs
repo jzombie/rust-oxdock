@@ -132,7 +132,7 @@ pub struct ExecState<P: ProcessManager> {
     /// run's host descriptors. Embedded snapshot so LSP queries types
     /// without instantiating `ExecState<P>`. Each entry carries its
     /// owning module (`""` for startup globals).
-    pub type_env: TypeSnapshot,
+    pub(crate) type_env: TypeSnapshot,
     /// Module-shared state stashed at registration, keyed by owning
     /// module name plus value type. Bodies fetch it through
     /// `StepCtx::module_state` instead of hand-built closures, so
@@ -312,7 +312,7 @@ pub(super) struct RetainedFuncHarvest {
 /// for file harvests or the owning host module for host harvests.
 /// Single enum so the empty and double origins are unrepresentable.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TypeHarvestOrigin {
+pub(crate) enum TypeHarvestOrigin {
     File { file: String },
     Host { host: String },
 }
@@ -1334,7 +1334,7 @@ pub(crate) struct RawTarget(pub(crate) String);
 /// entry (raw spelling plus defining-namespace shape). Snapshot
 /// leaf resolution and runtime visibility builders share this one
 /// alias, so a second copy of the map shape cannot drift.
-pub type HarvestBindings = HashMap<String, HarvestEntry>;
+pub(crate) type HarvestBindings = HashMap<String, HarvestEntry>;
 
 /// One executed bare harvest: its source spelling plus the shape
 /// resolved in the defining file's namespace (`None` for builtins
@@ -1347,7 +1347,7 @@ pub type HarvestBindings = HashMap<String, HarvestEntry>;
 /// harvest or local alias (script alias), even when the raw target
 /// text coincides (`TEST::EMP` as a file re-export spelling).
 #[derive(Clone, Debug)]
-pub struct HarvestEntry {
+pub(crate) struct HarvestEntry {
     pub(crate) raw: RawTarget,
     pub(crate) shape: Option<TypeTag>,
     pub(crate) from_host: bool,
@@ -1377,7 +1377,7 @@ pub(super) struct CallSiteFrame {
 /// sentinels. A module cannot hold both a descriptor and a schema
 /// under one bare name: one entry per `(module, name)`.
 #[derive(Clone)]
-pub struct RegisteredType {
+pub(crate) struct RegisteredType {
     pub tag: TypeTag,
 }
 
@@ -1395,7 +1395,7 @@ pub struct HostModuleTypes {
 /// table, so function-local and block-local `IMPORT`s work for
 /// types exactly like they do for `FUNC` calls.
 #[derive(Clone, Default)]
-pub struct TypeRegistry {
+pub(crate) struct TypeRegistry {
     /// Defining unit key to bare `NAME` to resolved tag.
     pub units: HashMap<String, HashMap<String, TypeTag>>,
 }
@@ -1407,7 +1407,7 @@ pub struct TypeRegistry {
 /// descriptors; `Default` does the same so `default()` never yields
 /// an empty directory that misses builtins.
 #[derive(Clone)]
-pub struct TypeSnapshot {
+pub(crate) struct TypeSnapshot {
     pub host_modules: HashMap<String, HostModuleTypes>,
     /// Per-unit raw alias spellings: defining unit to bare `NAME`
     /// to canonical target. Single owner for raw spellings; resolved

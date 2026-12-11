@@ -16,8 +16,7 @@ fn platform_guard_display_uses_namespaces() {
     let step = Step {
         guard: Some(guard.into()),
         kind: StepKind::Workdir("a".into()),
-        scope_enter: 0,
-        scope_exit: 0,
+        scope: oxdock_parser::ScopeMarkers::NONE,
         line: 0,
         col: 0,
     };
@@ -43,8 +42,7 @@ fn arch_guard_display_round_trips() {
             .into(),
         ),
         kind: StepKind::Workdir("a".into()),
-        scope_enter: 0,
-        scope_exit: 0,
+        scope: oxdock_parser::ScopeMarkers::NONE,
         line: 0,
         col: 0,
     };

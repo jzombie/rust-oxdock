@@ -776,12 +776,32 @@ pub enum Expr {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScopeMarkers {
+    pub(crate) enter: usize,
+    pub(crate) exit: usize,
+}
+
+impl ScopeMarkers {
+    pub const NONE: Self = Self { enter: 0, exit: 0 };
+
+    #[doc(hidden)]
+    pub const fn __from_macro(enter: usize, exit: usize) -> Self {
+        Self { enter, exit }
+    }
+
+    #[cfg(feature = "proc-macro-api")]
+    #[doc(hidden)]
+    pub const fn __macro_counts(self) -> (usize, usize) {
+        (self.enter, self.exit)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Step {
     pub guard: Option<GuardExpr>,
     pub kind: StepKind,
-    pub scope_enter: usize,
-    pub scope_exit: usize,
+    pub scope: ScopeMarkers,
     /// 1-based source line of the statement that produced this step
     /// (`0` when unknown: hand-built steps, synthetic streams). Stamped
     /// at lower time from the split statement, so runtime errors can
@@ -797,16 +817,17 @@ pub struct Step {
 
 impl PartialEq for Step {
     fn eq(&self, other: &Self) -> bool {
-        self.guard == other.guard
-            && self.kind == other.kind
-            && self.scope_enter == other.scope_enter
-            && self.scope_exit == other.scope_exit
+        self.guard == other.guard && self.kind == other.kind && self.scope == other.scope
     }
 }
 
 impl Eq for Step {}
 
 impl Step {
+    pub fn clear_scope_markers(&mut self) {
+        self.scope = ScopeMarkers::NONE;
+    }
+
     /// Definition span for this step in the shared transport type.
     /// Derived from the stamped `line`/`col` provenance (no new data,
     /// so equality and rendering are untouched): line-only when the
@@ -832,6 +853,62 @@ impl Step {
             _ => None,
         }
     }
+}
+
+/// One folded scope event for a flat step slice. Single owner for
+/// marker arithmetic: `oxdock-core` builds block trees from these
+/// events without ever reading marker counts.
+#[derive(Debug, Clone, Copy)]
+pub enum ScopeFold<'a> {
+    Enter { line: usize, col: usize },
+    Leaf(&'a Step),
+    Exit,
+}
+
+/// Fold flat scope markers into open, leaf, and close events. Enters
+/// precede the leaf and exits follow it; excess exits clamp at zero
+/// and an unclosed tail closes at the end, matching the historical
+/// `lower_blocks` folding exactly.
+pub fn fold_scope(steps: &[Step]) -> Vec<ScopeFold<'_>> {
+    let mut out = Vec::new();
+    let mut depth: usize = 0;
+    for step in steps {
+        for _ in 0..step.scope.enter {
+            out.push(ScopeFold::Enter {
+                line: step.line,
+                col: step.col,
+            });
+            depth += 1;
+        }
+        out.push(ScopeFold::Leaf(step));
+        for _ in 0..step.scope.exit {
+            if depth == 0 {
+                break;
+            }
+            out.push(ScopeFold::Exit);
+            depth -= 1;
+        }
+    }
+    while depth > 0 {
+        out.push(ScopeFold::Exit);
+        depth -= 1;
+    }
+    out
+}
+
+/// Flat-marker top-level steps: single owner for the import
+/// pre-pass depth arithmetic. Add-enter, test zero, then sub-exit,
+/// so a single-step block reads nested while the following sibling
+/// restores zero, and an unclosed tail stays non-top-level. Excess
+/// exits clamp at zero via `saturating_sub`.
+pub fn flat_top_level_steps(steps: &[Step]) -> impl Iterator<Item = &Step> {
+    let mut depth: usize = 0;
+    steps.iter().filter(move |step| {
+        depth = depth.saturating_add(step.scope.enter);
+        let top = depth == 0;
+        depth = depth.saturating_sub(step.scope.exit);
+        top
+    })
 }
 
 impl Expr {
@@ -1675,8 +1752,7 @@ mod tests {
                 crate::commands::lower_command(kw, Vec::new()).map(|kind| crate::Step {
                     guard: None,
                     kind,
-                    scope_enter: 0,
-                    scope_exit: 0,
+                    scope: ScopeMarkers::NONE,
                     line: 0,
                     col: 0,
                 });
@@ -1778,8 +1854,7 @@ mod tests {
                 name: "EMP".to_string(),
                 target: "MAP<n: STRING>".to_string(),
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: ScopeMarkers::NONE,
             line: 3,
             col: 5,
         };
@@ -1798,8 +1873,7 @@ mod tests {
                 body: Vec::new(),
                 docs: None,
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: ScopeMarkers::NONE,
             line: 7,
             col: 1,
         };
@@ -1810,8 +1884,7 @@ mod tests {
         let plain = Step {
             guard: None,
             kind: StepKind::Break,
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: ScopeMarkers::NONE,
             line: 9,
             col: 1,
         };
@@ -1820,8 +1893,7 @@ mod tests {
         let unknown = Step {
             guard: None,
             kind: StepKind::Break,
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: ScopeMarkers::NONE,
             line: 0,
             col: 0,
         };

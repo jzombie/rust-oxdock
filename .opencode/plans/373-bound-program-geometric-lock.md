@@ -207,8 +207,13 @@ entrypoint outside `closure.rs` fails the fitness test.
   `__macro_counts` accessor at expansion time and emit the unconditional
   `ScopeMarkers::__from_macro(enter, exit)` or `Step::__from_macro(...)`
   constructor into the caller token stream.
-  The fitness test bans `__from_macro` and the raw parser fold entrypoint
-  everywhere in `oxdock-core` outside `closure.rs`.
+  The fitness test bans `__from_macro` in both spans of every `exec/`
+  file except `closure.rs` test spans (the fold owner's own unit tests),
+  bans `__macro_counts` in both spans of every `exec/` file including
+  `closure.rs` (workspace feature unification compiles the gated
+  accessor in for workspace-wide runs, so an unchecked read would
+  build), and bans the raw parser fold entrypoint everywhere in
+  `oxdock-core` outside `closure.rs`.
 - Convert synthetic non-zero marker unit tests in `static_check.rs:7550` and
   `type_binder.rs:4190,4222,4263,6487` to parse real DSL strings via
   `oxdock_parser::parse_script` or to construct `LoweredStep::Block` directly.
@@ -240,6 +245,13 @@ Result: parser constructors keep setting markers, but no code outside `closure.r
   `exec/`) from `pub` to `pub(crate)`, so narrowing `BoundTypeAlias` does not
   trigger `private_interfaces` on the still-exported `ClosureGraph::type_aliases`
   returned by `compile_graph_with_fs_modules_and_entry` (`mod.rs:480`).
+  Implementation note: only `type_aliases` is narrowed, and then removed
+  outright (see below). Narrowing all 13 fields exposes the write-only
+  production tables to dead-code analysis (they are read only by tests),
+  and `pub(crate)` fields cannot carry exemptions in `oxdock-core`. The
+  other twelve fields stay `pub`, so their types remain reachable from
+  the exported `ClosureGraph` and the existing test-inspection reads
+  keep compiling with no behavior change.
   Remove `FunctionRegistry` from `pub use` in `mod.rs:47` and narrow both
   `FunctionRegistry` (`native.rs:1729`) and
   `FunctionRegistry::exported_metas` (`native.rs:2503`, called exclusively in
@@ -255,6 +267,17 @@ Result: parser constructors keep setting markers, but no code outside `closure.r
   `resolve_script_params_with_targets_visible` from `pub` to `pub(crate)` or
   narrower. Leave `ExecState::resolve_tag_for_unit` and
   `resolve_script_params_for_unit` as the sole runtime resolution entry points.
+  Implementation note: `ExecState::resolve_tag_with_targets` and its
+  `_visible` twin had zero callers (all production paths go through
+  `resolve_tag_for_unit` or `TypeSnapshot` directly), so both are deleted
+  rather than narrowed; the Audit 3 allowlist stays live through the
+  `TypeSnapshot` definitions. `TypeSnapshot::type_names_for_unit` was
+  likewise uncalled and is deleted (`ExecState::type_names_for_unit` stays
+  for diagnostics). `ScopeSet::len` and `iter` are test-only helpers and
+  move to a `#[cfg(test)]` impl. `ClosureGraph::type_aliases` was
+  write-only in production and read only by one test, so the field is
+  removed and that test asserts the retained copy in `state.closure`
+  instead; no other `ClosureGraph` tables change.
 - Audit `BoundProgramArgs` (`exec/mod.rs:568`, `exec/steps.rs:1185`): verify whether
   raw `steps: &[Step]` can be eliminated, or confine it strictly to diagnostic span
   lookup if still required, so handlers and `StepCtx` have zero access to raw
@@ -343,8 +366,15 @@ Audits (each assertion carries a comment naming the invariant it encodes):
 - Audit 1 (zero legacy raw execution): across every `.rs` file in `exec/` in
   both production and test spans, with zero exemptions permitted, ban identifiers
   `execute_steps`, `execute_single_step`,
-  `SingleStepArgs`, `define_pipeline`, `execute_command`, and the macros
-  `include`, `include_str`, `include_bytes` (prevents out-of-directory inclusion).
+  `SingleStepArgs`, `define_pipeline`, `execute_command`, and the `include!`
+  code-inclusion macro (an out-of-directory file would otherwise ride into
+  `exec/` unscanned). `include_str!` and `include_bytes!` load data, never
+  code: banned in production spans, permitted in test spans for fixture text
+  (as `tests.rs` does to audit handler sources). The `StepCtx` handler
+  context carries no `Step`, `StepKind`, or `steps` tokens in its struct
+  span, so handlers cannot regain raw dispatch access through the context;
+  raw slices stay confined to `steps.rs` plumbing (positions, needles, leaf
+  alignment, and the documented capture and async payload passthrough).
 - Audit 2 (fold-marker confinement): across every `.rs` file in `exec/` except
   `closure.rs`, in both production and test spans with zero other exemptions,
   ban tokens `scope_enter`,
@@ -362,7 +392,11 @@ Audits (each assertion carries a comment naming the invariant it encodes):
   introspection); `canonicalize_spelling` only in files with live call sites
   today (`typing.rs`, `native.rs`; add `type_binder.rs`, `state.rs`, or
   `closure.rs` only with a verified call site, otherwise fail);
-  `resolve_tag_with_targets` variants and `resolve_script_params_*visible` only in
+  `resolve_tag` has zero exemptions (the `Checker` method is renamed to
+  `resolve_static_tag`); `resolve_tag_with_targets` only in `typing.rs` and
+  `type_binder.rs` (verified live: `native.rs` and `static_check.rs` carry
+  zero production occurrences, so the liveness rule excludes them);
+  `resolve_tag_with_targets_visible` only in
   `typing.rs`, `type_binder.rs`, `static_check.rs`, `native.rs`.
   Every allowlist entry must be asserted live: if an allowlisted
   `(file, symbol)` pair has zero actual occurrences in that file, fail the
@@ -405,25 +439,74 @@ Negative proofs (permanent unit tests, not ad hoc):
 - Full gates green: `cargo test --workspace --tests --no-fail-fast`, clippy with
   `-D warnings`, `cargo fmt --check`, rustdoc with `-D warnings`.
 
-### 6. Work items
+### 6. Work items (implementation record)
 
-- [ ] Parser seam: privatize markers behind `ScopeMarkers`, add `Step::unmarked`
-  constructors and `clear_scope_markers`, move fold kernel to parser, split
-  gated `__macro_counts` from unconditional `__from_macro`.
-- [ ] Migrate macro codegen (`oxdock-macros`), production literals (`steps.rs`,
+- [x] Parser seam: privatized markers behind `ScopeMarkers`, added `Step::unmarked`
+  constructors and `clear_scope_markers`, moved fold kernel to parser (`fold_scope`,
+  `flat_top_level_steps`, `ScopeFold`), split gated `__macro_counts` from
+  unconditional `__from_macro`. `emit_step` reads via `__macro_counts` and emits
+  `__from_macro`. Follow-up fix: `Step::unmarked` and `unmarked_at` had zero
+  callers and zero tests, so both were deleted; all sites use
+  `ScopeMarkers::NONE` or `clear_scope_markers` directly.
+- [x] Migrated macro codegen (`oxdock-macros`), production literals (`steps.rs`,
   `static_check.rs`, `track.rs`), parser tests (`lib.rs`, `platform_display.rs`),
-  integration suites (`commands.rs` 46 sites, `incremental.rs` 3 sites,
-  `oxdock_macro_corpus.rs` 1 site), and synthetic tests to the new constructors,
-  including all 83 `scope_enter`
-  and `scope_exit` sites in `exec/tests.rs`.
-- [ ] Visibility lockdown: prune `exec/mod.rs` re-exports (including
-  `FunctionRegistry`), narrow `ClosureGraph` fields, `FunctionRegistry`,
-  `exported_metas`, `ExecState::type_env`, and `resolve_*` visibility, rename
-  `Checker::resolve_tag`, audit `BoundProgramArgs.steps`.
-- [ ] Fitness test at `crates/oxdock-core/tests/architectural_fitness.rs`:
+  integration suites (`commands.rs`, `incremental.rs`, `oxdock_macro_corpus.rs`,
+  `oxdock-cli` script tests, net-plugin inventory, fuzz parity), and synthetic
+  tests to the new constructors, including all `scope_enter`
+  and `scope_exit` sites in `exec/tests.rs`. Non-zero marker tests now parse
+  real DSL or build pre-folded trees; `clear_scope_markers` covers parity mutation.
+- [x] Visibility lockdown: pruned `exec/mod.rs` re-exports, narrowed
+  `FunctionRegistry`, `exported_metas`, `ExecState::type_env`,
+  `ClosureGraph::type_aliases` (then removed as write-only), and `resolve_*`
+  methods to `pub(crate)`, renamed `Checker::resolve_tag`, audited
+  `BoundProgramArgs.steps`. Dead-code fallout from the narrowed reachability
+  resolved without `#[allow]`: deleted uncalled `ExecState::resolve_tag_with_targets*`
+  and `TypeSnapshot::type_names_for_unit`, moved test-only `ScopeSet::len` and
+  `iter` to `#[cfg(test)]`, removed the write-only `ClosureGraph::type_aliases`
+  field with its one test rewritten against the retained copy.
+- [x] Fitness test at `crates/oxdock-core/tests/architectural_fitness.rs`:
   out-of-file `#[cfg(test)]` classification,
-  partitioned audit scope (Audits 1, 2, 4 both spans; Audit 3 and wildcard ban
-  production spans only), lexical stripper, recursive walk, live allowlists,
-  pure-function unit tests with negative proofs.
-- [ ] Prove-it-fails-then-revert demonstration for at least one audit from each
-  list, then run full gates.
+  partitioned audit scope (Audits 1 (with the `include!` versus data-macro
+  split), 2, 4 both spans; Audit 3 and wildcard ban
+  production spans only), Edition 2024 lexer with raw-identifier normalization,
+  recursive walk with symlink rejection and deterministic order, live
+  allowlists, pure-function unit tests with negative proofs.
+- [x] Prove-it-fails-then-revert: temporary `resolve_tag` bypass in
+  `handlers.rs` failed Audit 3 as specified, then reverted. Audit 4 shape
+  violations break compilation first (struct and literal shape), with the
+  scanner logic covered by permanent negative proofs. Full gates green on
+  the final tree: `cargo test --workspace --tests --no-fail-fast`
+  (70 suites ok, 0 failures), `cargo clippy --workspace --all-targets
+  --all-features -- -D warnings`, `cargo fmt --check`, `cargo doc
+  --workspace --no-deps --document-private-items` under `RUSTDOCFLAGS="-D
+  warnings"`, plus `oxdock-core --all-features` tests green.
+- [x] Scanner hardening round: rewrote the fitness-test string lexer around
+  an explicit opener parser (`string_open` returning raw flag, hash count,
+  and quote position) so `r#`, `br#`, `cr#` forms close only on the exact
+  hash count and raw byte/C strings never honor backslash escapes; fixed
+  char and byte-char lexing for `\xNN` escapes (escape-aware scan, no
+  hardcoded width) and multibyte UTF-8 scalars via `plain_char_body_len`.
+  Tightened Audit 2 to ban `__macro_counts` in both spans of every `exec/`
+  file and to confine `__from_macro` to `closure.rs` test spans. Closed
+  the `literal_spans` turbofish gap (`ExecState::<P> { ... }`). Implemented
+  the Section 3 single-owner audit (`audit_single_owners`: `FuncParam`
+  construction confined to `native.rs` production, `collect_proof_bodies_step`
+  confined to `type_binder.rs`) and unified the `handlers.rs` frame-walk
+  materialization onto the single `script_func_params` owner (widened to
+  `pub(super)`), removing the fourth parallel synthesis. Added negative
+  proofs for each new rule and raw-string/char edge-case lexer tests. Full
+  gates re-verified: `oxdock-core` tests (831 + 19 + 683 + 12), `oxdock-parser`
+  tests (272 + 303), clippy `--all-targets --all-features -D warnings`,
+  `fmt --check`, rustdoc `--document-private-items -D warnings` all green.
+- [x] Multi-segment path hardening: `audit_fold_markers` no longer matches a
+  fixed 4-token `oxdock_parser :: helper` path (evadable via the public
+  `oxdock_parser::ast` module). Outside `closure.rs`, `fold_scope` is banned
+  outright by identifier and every `flat_top_level_steps` must read
+  `closure :: flat_top_level_steps` positionally, so `use` imports, aliased
+  modules, and `oxdock_parser::[ast::]flat_top_level_steps` all fail alike
+  while `super::closure::flat_top_level_steps` (`import.rs`) keeps passing.
+  Added `audit_rejects_multisegment_parser_path_bypass` (including the
+  leading-`::` and direct-path variants) plus the sanctioned-wrapper positive
+  control. Clamped the cooked-string `\\` advance to `bytes.len()` so a
+  trailing backslash at EOF ends the literal instead of panicking the slice,
+  with a regression test.

@@ -44,27 +44,21 @@ pub use self::io::PushManifestSink;
 pub use self::io::{StreamChunk, StreamHook, TeeStream};
 pub use self::mcp::{McpCallOutput, McpSession};
 pub use self::native::{
-    AliasTarget, AliasTargets, FuncKind, FuncMeta, FuncParam, FunctionRegistry, HostModule,
-    HostRegistration, NativeFn, OxDockFn, ParamOption, PreRunCheck, PureFn, PureTable,
-    RecordSchema, StreamingResolveInput, TemplateCallResolver, builtin_function_metas,
-    builtin_function_names, check_script_param_tags, fill_optional_args, optional_zero_value,
-    placeholder_resolver, required_arity, resolve_script_params_for_unit, std_module_table,
-    streaming_placeholder_resolver,
+    FuncKind, FuncMeta, FuncParam, HostModule, HostRegistration, NativeFn, OxDockFn, ParamOption,
+    PreRunCheck, PureFn, PureTable, RecordSchema, StreamingResolveInput, TemplateCallResolver,
+    builtin_function_metas, builtin_function_names, check_script_param_tags, fill_optional_args,
+    optional_zero_value, placeholder_resolver, required_arity, resolve_script_params_for_unit,
+    std_module_table, streaming_placeholder_resolver,
 };
-pub use self::state::{
-    ExecState, HarvestBindings, HarvestEntry, MAX_RUNNING_TASKS, RegisteredType, TypeHarvestOrigin,
-    TypeRegistry, TypeSnapshot, const_mutation_error,
-};
+pub use self::state::{ExecState, MAX_RUNNING_TASKS, const_mutation_error};
 pub use self::static_check::check_exact_tags;
 pub use self::steps::StepCtx;
-pub use self::type_binder::BoundTypeAlias;
 pub use self::typing::{
-    BuildUnitTablesInput, Field, HarvestRequest, LIST_TAG, MAP_TAG, OxDockType, SpelledTypeAlias,
-    TypeDescriptor, TypeTag, Value, ValuePayload, build_unit_tables, check_options, check_value,
-    check_value_at, clone_boxed, clone_copy, clone_shared, collect_spelled_type_aliases,
-    collect_type_aliases, drop_boxed, drop_noop, drop_shared, eq_boxed, eq_inline, eq_shared,
-    fmt_boxed, fmt_inline, fmt_shared, load_inline, startup_descriptors, store_inline, type_anchor,
-    unshare_boxed, unshare_inline, unshare_shared,
+    Field, LIST_TAG, MAP_TAG, OxDockType, TypeDescriptor, TypeTag, Value, ValuePayload,
+    check_options, check_value, check_value_at, clone_boxed, clone_copy, clone_shared, drop_boxed,
+    drop_noop, drop_shared, eq_boxed, eq_inline, eq_shared, fmt_boxed, fmt_inline, fmt_shared,
+    load_inline, startup_descriptors, store_inline, type_anchor, unshare_boxed, unshare_inline,
+    unshare_shared,
 };
 
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult};

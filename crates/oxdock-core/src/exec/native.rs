@@ -126,7 +126,7 @@ pub(super) enum AliasResolution {
 /// `host` is `Some` for host harvests, `guard` carries the import
 /// guard when present.
 #[derive(Clone, Debug, PartialEq)]
-pub struct AliasTarget {
+pub(crate) struct AliasTarget {
     pub file: Option<String>,
     pub host: Option<String>,
     pub guard: Option<GuardExpr>,
@@ -136,7 +136,7 @@ pub struct AliasTarget {
     pub allowed: Option<Vec<String>>,
 }
 
-pub type AliasTargets = HashMap<String, Vec<AliasTarget>>;
+pub(crate) type AliasTargets = HashMap<String, Vec<AliasTarget>>;
 
 /// Shared frame-walk precedence for script resolution (#322):
 /// innermost nested frames, then the owning file top-level, then
@@ -1169,7 +1169,7 @@ impl TypeSnapshot {
     /// gate itself lives in `resolve_bare_frozen` (bare) and the
     /// qualified file-target branch; this entry point only threads
     /// the bundle.
-    pub fn resolve_script_params_visible(
+    pub(crate) fn resolve_script_params_visible(
         &self,
         unit: &str,
         alias_targets: &AliasTargets,
@@ -1238,11 +1238,11 @@ pub fn resolve_script_params_for_unit<P: ProcessManager>(
 /// signatures: the static top-level walk passes its accumulated
 /// walk-order set, so a `FUNC` declared before its harvest import
 /// fails closed. Table-pure (symmetric with
-/// `ExecState::resolve_tag_with_targets_visible`): `None` /
+/// `TypeSnapshot::resolve_tag_with_targets_visible`): `None` /
 /// `None`, so caller-supplied targets never collide with a prior
 /// run's retention on a reused `ExecState`. Runtime callers use
 /// `resolve_script_params_for_unit` above.
-pub fn resolve_script_params_with_targets_visible<P: ProcessManager>(
+pub(crate) fn resolve_script_params_with_targets_visible<P: ProcessManager>(
     state: &ExecState<P>,
     unit: &str,
     alias_targets: &AliasTargets,
@@ -1726,7 +1726,7 @@ impl PlaceholderClasses {
     }
 }
 
-pub struct FunctionRegistry<P: ProcessManager> {
+pub(crate) struct FunctionRegistry<P: ProcessManager> {
     /// Shared entry map: `fork` (every `ASYNC` spawn) clones the `Arc`
     /// instead of the map keys, while definitions detach through
     /// `entries_mut` copy-on-write. Sealed before fan-out, so the
@@ -2171,12 +2171,13 @@ impl<P: ProcessManager> FunctionRegistry<P> {
     /// scope for call-time marking.
     /// Script `FUNC` param entries from resolved tags: the single
     /// owner for the registry `FuncMeta.params` projection, shared
-    /// by both definition paths below and the retention-sourced
-    /// introspection swap, so the three can never disagree. Script
+    /// by both definition paths below, the retention-sourced
+    /// introspection swap, and the frame-walk materialization in
+    /// `handlers.rs`, so the four can never disagree. Script
     /// params carry no prose: declarations have no doc syntax.
     /// Infallible: tags are already resolved and zero-value-gated
     /// by the caller, so no `?` and no `DiagnosticResult` wrapper.
-    fn script_func_params(params: &[(String, TypeTag, bool)]) -> Vec<FuncParam> {
+    pub(super) fn script_func_params(params: &[(String, TypeTag, bool)]) -> Vec<FuncParam> {
         params
             .iter()
             .map(|(pname, param_type, optional)| FuncParam {
@@ -2500,7 +2501,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
     /// name the first missing export; callers fail fast before serving.
     /// Qualified names resolve through `resolve_file_call_key`, so
     /// re-exported file functions serve under the export spelling.
-    pub fn exported_metas(
+    pub(crate) fn exported_metas(
         &self,
         func_exports: &[String],
         unit_targets: &AliasTargets,

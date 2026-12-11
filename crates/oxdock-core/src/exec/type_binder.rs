@@ -1303,12 +1303,15 @@ impl ScopeSet {
             .is_some_and(|w| (w & (1u64 << (idx % 64))) != 0)
     }
 
-    pub fn len(&self) -> usize {
-        self.bits.iter().map(|w| w.count_ones() as usize).sum()
-    }
-
     pub fn is_empty(&self) -> bool {
         self.bits.is_empty()
+    }
+}
+
+#[cfg(test)]
+impl ScopeSet {
+    pub fn len(&self) -> usize {
+        self.bits.iter().map(|w| w.count_ones() as usize).sum()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = ScopeId> + '_ {
@@ -1847,7 +1850,7 @@ pub struct BoundBind {
 /// hand-built) and never lists as live. `is_unit_top` mirrors
 /// `BoundBind`.
 #[derive(Debug, Clone)]
-pub struct BoundTypeAlias {
+pub(crate) struct BoundTypeAlias {
     pub name: String,
     pub tag: TypeTag,
     pub target: String,
@@ -4168,8 +4171,7 @@ mod tests {
         LoweredStep::Leaf(Box::new(oxdock_parser::Step {
             guard: None,
             kind,
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         }))
@@ -4184,21 +4186,19 @@ mod tests {
         // three leaves in raw order. Nested openers fold to nested
         // `Block`s carrying their own opener sites, so a `meta`
         // push/pop swap would mis-key the scope graph lookup.
-        let step = |enter: usize, exit: usize| oxdock_parser::Step {
-            guard: None,
-            kind: StepKind::Break,
-            scope_enter: enter,
-            scope_exit: exit,
-            line: 0,
-            col: 0,
-        };
-        let single = lower_bound_steps(&[step(1, 1)]);
+        // Marked steps come from the parser (the only marker owner),
+        // never from synthetic literals.
+        let single = lower_bound_steps(
+            &crate::parse_script("[env:A] {\nBREAK\n}").expect("single block parses"),
+        );
         assert_eq!(single.len(), 1);
         assert!(matches!(
             &single[0].kind,
             BoundStepKind::Block { body } if body.len() == 1
         ));
-        let multi = lower_bound_steps(&[step(1, 0), step(0, 0), step(0, 1)]);
+        let multi = lower_bound_steps(
+            &crate::parse_script("[env:A] {\nBREAK\nBREAK\nBREAK\n}").expect("multi block parses"),
+        );
         assert_eq!(multi.len(), 1);
         match &multi[0].kind {
             BoundStepKind::Block { body } => {
@@ -4212,41 +4212,31 @@ mod tests {
         }
         assert_eq!(bound_leaf_count(&single), 1);
         assert_eq!(bound_leaf_count(&multi), 3);
-        // Nested run: outer opener at line 1, inner opener at line 2.
-        // Expect outer `Block` (site line 1) holding the outer-open
-        // leaf, one inner `Block` (site line 2), and the outer-close
+        // Nested run: outer opener at line 2, inner opener at line 4.
+        // Expect outer `Block` (site line 2) holding the outer-open
+        // leaf, one inner `Block` (site line 4), and the outer-close
         // leaf; the inner `Block` holds its two leaves in raw order.
-        let sited = |enter: usize, exit: usize, line: usize| oxdock_parser::Step {
-            guard: None,
-            kind: StepKind::Break,
-            scope_enter: enter,
-            scope_exit: exit,
-            line,
-            col: 1,
-        };
-        let nested = lower_bound_steps(&[
-            sited(1, 0, 1),
-            sited(1, 0, 2),
-            sited(0, 1, 3),
-            sited(0, 1, 4),
-        ]);
+        let nested = lower_bound_steps(
+            &crate::parse_script("[env:A] {\nBREAK\n[env:B] {\nBREAK\nBREAK\n}\nBREAK\n}")
+                .expect("nested blocks parse"),
+        );
         assert_eq!(nested.len(), 1, "nested run folds to one outer Block");
         let outer_body = match &nested[0].kind {
             BoundStepKind::Block { body } => body,
             other => panic!("nested run must fold to Block, got {other:?}"),
         };
-        assert_eq!(nested[0].site, DefSite::new(1, 1));
+        assert_eq!(nested[0].site, DefSite::new(2, 1));
         assert_eq!(outer_body.len(), 3);
         let inner_body = match &outer_body[1].kind {
             BoundStepKind::Block { body } => body,
             other => panic!("middle element must be the inner Block, got {other:?}"),
         };
-        assert_eq!(outer_body[1].site, DefSite::new(2, 1));
+        assert_eq!(outer_body[1].site, DefSite::new(4, 1));
         assert_eq!(inner_body.len(), 2);
-        assert_eq!(inner_body[0].site, DefSite::new(2, 1));
-        assert_eq!(inner_body[1].site, DefSite::new(3, 1));
-        assert_eq!(outer_body[0].site, DefSite::new(1, 1));
-        assert_eq!(outer_body[2].site, DefSite::new(4, 1));
+        assert_eq!(inner_body[0].site, DefSite::new(4, 1));
+        assert_eq!(inner_body[1].site, DefSite::new(5, 1));
+        assert_eq!(outer_body[0].site, DefSite::new(2, 1));
+        assert_eq!(outer_body[2].site, DefSite::new(7, 1));
         assert_eq!(bound_leaf_count(&nested), 4);
     }
 
@@ -4256,24 +4246,19 @@ mod tests {
         // `closure::lower_blocks` owner, so a double opener on one
         // step nests two `Block` frames carrying the opener site. A
         // flat map ignoring markers would emit bare leaves and fail
-        // the `Block` asserts.
-        let step = |enter: usize, exit: usize| oxdock_parser::Step {
-            guard: None,
-            kind: StepKind::Break,
-            scope_enter: enter,
-            scope_exit: exit,
-            line: 1,
-            col: 1,
-        };
-        let bound = lower_bound_steps(&[step(2, 0), step(0, 2)]);
+        // the `Block` asserts. Marked steps come from the parser.
+        let bound = lower_bound_steps(
+            &crate::parse_script("[env:A] {\n[env:B] {\nBREAK\nBREAK\n}\n}")
+                .expect("double block parses"),
+        );
         assert_eq!(bound.len(), 1, "double opener folds to one outer Block");
-        assert_eq!(bound[0].site, DefSite::new(1, 1));
+        assert_eq!(bound[0].site, DefSite::new(3, 1));
         let outer_body = match &bound[0].kind {
             BoundStepKind::Block { body } => body,
             other => panic!("double opener must fold to Block, got {other:?}"),
         };
         assert_eq!(outer_body.len(), 1);
-        assert_eq!(outer_body[0].site, DefSite::new(1, 1));
+        assert_eq!(outer_body[0].site, DefSite::new(3, 1));
         let inner_body = match &outer_body[0].kind {
             BoundStepKind::Block { body } => body,
             other => panic!("second level must fold to Block, got {other:?}"),
@@ -4286,8 +4271,7 @@ mod tests {
         LoweredStep::Leaf(Box::new(oxdock_parser::Step {
             guard: Some(guard),
             kind,
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         }))
@@ -4374,8 +4358,7 @@ mod tests {
                             name: "$p".to_string(),
                         }),
                     },
-                    scope_enter: 0,
-                    scope_exit: 0,
+                    scope: oxdock_parser::ScopeMarkers::NONE,
                     line: 0,
                     col: 0,
                 }],
@@ -4392,8 +4375,7 @@ mod tests {
                 body: vec![oxdock_parser::Step {
                     guard: None,
                     kind: StepKind::Break,
-                    scope_enter: 0,
-                    scope_exit: 0,
+                    scope: oxdock_parser::ScopeMarkers::NONE,
                     line: 0,
                     col: 0,
                 }],
@@ -4451,8 +4433,7 @@ mod tests {
                     name: "H".to_string(),
                     args: Vec::new(),
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -4480,8 +4461,7 @@ mod tests {
                     name: "HELPER".to_string(),
                     args: Vec::new(),
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -4563,8 +4543,7 @@ mod tests {
                     name: "WIN_HELPER".to_string(),
                     args: Vec::new(),
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -4668,8 +4647,7 @@ mod tests {
                     body: Vec::new(),
                     docs: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             })),
@@ -4687,8 +4665,7 @@ mod tests {
                         body: Vec::new(),
                         docs: None,
                     },
-                    scope_enter: 0,
-                    scope_exit: 0,
+                    scope: oxdock_parser::ScopeMarkers::NONE,
                     line: 0,
                     col: 0,
                 }],
@@ -4750,8 +4727,7 @@ mod tests {
                     body,
                     docs: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line,
                 col,
             }))
@@ -4771,8 +4747,7 @@ mod tests {
                     body,
                     docs: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line,
                 col,
             }
@@ -4786,8 +4761,7 @@ mod tests {
                     }),
                     is_bare: false,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }
@@ -4872,8 +4846,7 @@ mod tests {
                     body,
                     docs: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line,
                 col: 1,
             }
@@ -4887,8 +4860,7 @@ mod tests {
                     }),
                     is_bare: false,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }
@@ -4947,8 +4919,7 @@ mod tests {
                     name: "$other".to_string(),
                 }),
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         };
@@ -4966,8 +4937,7 @@ mod tests {
                 body: vec![inner],
                 docs: None,
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         }))];
@@ -4989,8 +4959,7 @@ mod tests {
                     body: Vec::new(),
                     docs: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line,
                 col,
             }))
@@ -5028,8 +4997,7 @@ mod tests {
                     body,
                     docs: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 2,
                 col: 1,
             }))
@@ -5045,8 +5013,7 @@ mod tests {
                     body: Vec::new(),
                     docs: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line,
                 col,
             }
@@ -5124,8 +5091,7 @@ mod tests {
                     body: Vec::new(),
                     docs: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line,
                 col: 1,
             }))
@@ -6247,8 +6213,7 @@ mod tests {
         oxdock_parser::Step {
             guard: None,
             kind,
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         }
@@ -6288,8 +6253,7 @@ mod tests {
                 body,
                 docs: None,
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         }))
@@ -6479,30 +6443,13 @@ mod tests {
         assert!(proofs[0].has_return);
         assert!(!proofs[0].falls_through);
 
-        let marker = oxdock_parser::Step {
-            guard: None,
-            kind: StepKind::WithIoBlock {
-                bindings: Vec::new(),
-            },
-            scope_enter: 1,
-            scope_exit: 0,
-            line: 0,
-            col: 0,
-        };
-        let tail = oxdock_parser::Step {
-            guard: None,
-            kind: StepKind::Return {
-                expr: Box::new(oxdock_parser::Expr::Literal(oxdock_parser::Value::string(
-                    "ok".to_string(),
-                ))),
-                is_bare: false,
-            },
-            scope_enter: 0,
-            scope_exit: 1,
-            line: 0,
-            col: 0,
-        };
-        let block = vec![func_leaf("BLOCKED", "STRING", false, vec![marker, tail])];
+        let mut inner = crate::parse_script("[env:A] {\nRETURN \"ok\"\n}").expect("block parses");
+        // Guards cleared: the pin is return visibility through the
+        // folded block, not guard-conditional fallthrough.
+        for s in &mut inner {
+            s.guard = None;
+        }
+        let block = vec![func_leaf("BLOCKED", "STRING", false, inner)];
         let scopes = build_scope_graph(UnitId::ENTRY, &block);
         let sigs = sigs_for(&block, &scopes);
         let proofs = prove_unit_func_returns(&block, &sigs, &scopes).expect("block holds");
@@ -6625,8 +6572,7 @@ mod tests {
                     name: "$top".to_string(),
                 }),
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         };
@@ -6876,8 +6822,7 @@ mod tests {
                 name: name.to_string(),
                 target: "STRING".to_string(),
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line,
             col,
         }
@@ -6922,8 +6867,7 @@ mod tests {
             oxdock_parser::Step {
                 guard: None,
                 kind: StepKind::Break,
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             },
@@ -7158,8 +7102,7 @@ mod tests {
                 path: oxdock_parser::Arg::String("{{ $x }}".to_string(), false),
                 contents: Some(oxdock_parser::Arg::String("{{ $x }}".to_string(), false)),
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 3,
             col: 1,
         };
@@ -7187,8 +7130,7 @@ mod tests {
                     false,
                 )),
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 5,
             col: 9,
         };
@@ -7201,8 +7143,7 @@ mod tests {
                     body: vec![inner],
                 }),
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 2,
             col: 1,
         };

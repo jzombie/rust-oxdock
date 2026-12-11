@@ -454,8 +454,7 @@ fn sync_inherit_env_inner_needles<P: ProcessManager>(
             kind: StepKind::InheritEnv {
                 keys: keys.to_vec(),
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         }],
@@ -2373,8 +2372,7 @@ mod step_error_tests {
         Step {
             guard: None,
             kind: StepKind::Break,
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line,
             col,
         }
