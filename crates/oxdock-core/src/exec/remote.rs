@@ -274,7 +274,7 @@ fn collect_transfer_decls(body: &[Step]) -> Vec<TransferDecl> {
         // separate static-false disjunct would be subsumed by `is_some`.
         visit(
             &step.kind,
-            super::type_binder::DefSite::from_step(step),
+            super::type_binder::def_site_from_step(step),
             guarded || step.guard.is_some(),
             dead,
             out,

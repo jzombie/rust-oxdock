@@ -135,7 +135,7 @@ use super::{
     ExecState, FuncMeta, FuncParam, diagnostics as check_diag,
     import::{ClosureFile, ClosureSite},
     required_arity,
-    type_binder::DefSite,
+    type_binder::{DefSite, def_site_from_step},
 };
 
 /// Maximum expression nesting and nested-body descent. Parser-bounded
@@ -626,7 +626,7 @@ pub(crate) fn harvest_touches_module<P: ProcessManager>(
                 return_type: return_type.clone(),
                 is_async: *is_async,
                 body: body.clone(),
-                site: DefSite::from_step(step),
+                site: def_site_from_step(step),
             }),
             _ => None,
         }) else {
@@ -2856,7 +2856,7 @@ fn collect_body_scopes_lowered(
                         UnitFuncSite::new(
                             module_key.to_string(),
                             name.clone(),
-                            DefSite::from_step(step),
+                            def_site_from_step(step),
                         ),
                         unit_top.clone(),
                     );
@@ -4258,7 +4258,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     *is_async,
                     body,
                     Some(file.key.as_str()),
-                    DefSite::from_step(step),
+                    def_site_from_step(step),
                 )?;
                 self.harvest_first.insert(key, info);
             }
@@ -4289,7 +4289,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 *is_async,
                 body,
                 module,
-                DefSite::from_step(step),
+                def_site_from_step(step),
             )?;
             self.home_funcs
                 .entry((owner.to_string(), name.clone()))
@@ -4403,7 +4403,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 *is_async,
                 body,
                 module,
-                DefSite::from_step(step),
+                def_site_from_step(step),
             )?;
             return Ok(());
         }
@@ -4546,7 +4546,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                                     *is_async,
                                     body,
                                     Some(module),
-                                    DefSite::from_step(step),
+                                    def_site_from_step(step),
                                 )?;
                             }
                             None => {
@@ -4564,7 +4564,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                                     *is_async,
                                     body,
                                     Some(module),
-                                    DefSite::from_step(step),
+                                    def_site_from_step(step),
                                 )?;
                             }
                         }
@@ -4928,7 +4928,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             loops: scope.loops,
             switches: scope.switches,
             site,
-            pos: DefSite::from_step(step),
+            pos: def_site_from_step(step),
             idx: visible_idx,
         };
         let scope = &scoped;
@@ -5719,7 +5719,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     body: body.clone(),
                     module: env.module.as_ref().map(|scope| scope.key.clone()),
                     name: name.clone(),
-                    site: DefSite::from_step(step),
+                    site: def_site_from_step(step),
                 };
                 // Register before validating the body: later steps in
                 // this walk resolve the nested def (mirroring runtime

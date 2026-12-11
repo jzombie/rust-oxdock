@@ -695,3 +695,50 @@ attempted raw loop and parse_spelling call in handlers, both rejected
 with E0433, plus sealed constructor fabrication rejected by privacy,
 plus full gates green: workspace tests, clippy all targets all
 features, miri cfg clippy, fmt check, rustdoc warnings deny.
+
+### 8.1 Cut 1 execution record (in progress)
+
+Moved to `oxdock-types` so far, all verbatim plus path updates:
+
+- `constants.rs` (whole file, doc link fixed), `value.rs` (whole file
+  plus tests, `crate_path` retargeted to `::oxdock_types`),
+  `literal.rs` (whole file plus tests), tag leaf (`TypeTag`, `Field`,
+  consts, `union_tag!`, `render_structural`, `render_default_value`,
+  `check_value`, `check_value_at`), command leaf (`Example`,
+  `parse_duration`, `format_duration`, `parse_byte_count`,
+  `format_byte_count`, `strip_digit_separators`, private
+  `join_single_space`), `diagnostics.rs` (12 numeric, render, and
+  shape-check constructors plus keys), `modules.rs` (`ModuleTable`,
+  `ModuleFuncs`, `ExportKind`, `Exports`), `guards.rs` (`Guard`, `Ns`,
+  `ARCH_VALUES`, `GuardExpr`, `WorkspaceTarget`, `EnvLookup`, all guard
+  evaluation and validation plus displays), `ops.rs` (`IoStream`,
+  `IoBinding`, `PipeTarget`, `CompareOp`, `ArithOp`, `MathOp`,
+  `LogicalOp`, displays, `format_compiled_math` now pub), `sites.rs`
+  (`DefSite` plus `new` and `unknown`).
+- `oxdock-parser` keeps spelling machinery (`Spelled`,
+  `parse_spelling`, `canonicalize_spelling`), `Step`, commands, and
+  all parse diagnostics; moved items are `pub use` shims so every
+  existing path keeps compiling.
+- `DefSite::from_step` became the free function
+  `type_binder::def_site_from_step` (inherent impl would violate the
+  orphan rule from the binder side); all call sites migrated.
+- `oxdock-types` registered in workspace members plus
+  `workspace.dependencies`; `oxdock-parser` and `oxdock-core` depend
+  on it. Template tree, rendered README, and `CRATE_FENCE_DOCUMENTS`
+  wiring in `docs_conformance.rs` done; the fence executes green.
+- Deferred to the exec cut: the one `::oxdock_parser::value::HandleValue`
+  path emitted by `oxdock-func-macro` (line 883). It resolves today
+  through the parser shim; it moves to a `::oxdock_core::` shim path
+  when `oxdock-exec` gains `extern crate self as oxdock_core`.
+- `const_mutation_error` stays in exec with the eval diagnostics and
+  is re-exported at the exec root per the shim surface; it is not
+  moving to types despite its Cut 1 list mention.
+- Verified: `cargo check --workspace`, `cargo test -p oxdock-types`
+  (10 ok), `cargo test -p oxdock-parser` (lib 262 ok), parser
+  integration (303 ok), `cargo test
+  -p oxdock-logic-tests --test docs_conformance crate_readme` ok,
+  full `cargo test --workspace --tests --no-fail-fast` green (every
+  suite 0 failed), `cargo fmt --check` clean, `cargo clippy
+  -p oxdock-types -p oxdock-parser --all-targets --all-features
+  -D warnings` clean, `cargo doc -p oxdock-types -p oxdock-parser`
+  under `-D warnings` clean.

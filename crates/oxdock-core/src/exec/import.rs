@@ -417,7 +417,7 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                             return_spelling: return_type.as_str(),
                             is_async: *is_async,
                             body: Arc::from(body.as_slice()),
-                            site: super::type_binder::DefSite::from_step(step),
+                            site: super::type_binder::def_site_from_step(step),
                         }),
                         _ => None,
                     })
@@ -1245,7 +1245,7 @@ pub(crate) fn import_file<P: ProcessManager>(
                             name,
                             params,
                             return_spelling: return_type,
-                            site: super::type_binder::DefSite::from_step(step),
+                            site: super::type_binder::def_site_from_step(step),
                         },
                     )?;
                     // Share the defining file's `top_funcs` body for this
@@ -1261,12 +1261,12 @@ pub(crate) fn import_file<P: ProcessManager>(
                         .and_then(|record| record.top_funcs.get(name))
                         .and_then(|defs| {
                             defs.iter().find(|raw| {
-                                raw.site == super::type_binder::DefSite::from_step(step)
+                                raw.site == super::type_binder::def_site_from_step(step)
                             })
                         })
                         .map(|raw| Arc::clone(&raw.body))
                         .unwrap_or_else(|| Arc::from(body.as_slice()));
-                    let site = super::type_binder::DefSite::from_step(step);
+                    let site = super::type_binder::def_site_from_step(step);
                     let bound_body = cx
                         .state
                         .closure
@@ -1703,7 +1703,7 @@ pub(super) fn collect_top_funcs(steps: &[Step]) -> HashMap<String, Vec<RawFuncDe
                 body: Arc::from(body.as_slice()),
                 guard: step.guard.clone(),
                 jail: None,
-                site: super::type_binder::DefSite::from_step(step),
+                site: super::type_binder::def_site_from_step(step),
             });
         }
     }

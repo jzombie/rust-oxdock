@@ -10,29 +10,13 @@ use super::closure::{LoweredStep, SitedDirective, UnitId};
 /// scope-key, and retention call sites cannot transpose the pair.
 /// Copy for cheap key threading; no `Default` so synthetic `(0, 0)`
 /// origins stay explicit via `unknown()` at each call site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct DefSite {
-    pub line: usize,
-    pub col: usize,
-}
+pub use oxdock_types::sites::DefSite;
 
-impl DefSite {
-    pub fn new(line: usize, col: usize) -> Self {
-        Self { line, col }
-    }
-
-    /// Synthetic origin for unit roots and unbalanced drains:
-    /// hand-built steps with no coordinates land here too.
-    pub fn unknown() -> Self {
-        Self { line: 0, col: 0 }
-    }
-
-    pub fn from_step(step: &oxdock_parser::Step) -> Self {
-        Self {
-            line: step.line,
-            col: step.col,
-        }
-    }
+/// Definition site of one parsed step. Free function (not a method):
+/// `DefSite` lives in `oxdock-types`, which never sees a parser
+/// `Step`, so the projection stays at the crate that links both.
+pub fn def_site_from_step(step: &oxdock_parser::Step) -> DefSite {
+    DefSite::new(step.line, step.col)
 }
 
 /// One pre-segmented inline template: literal spans already
@@ -787,7 +771,7 @@ fn lower_bound_from_lowered(lowered: &[LoweredStep]) -> Vec<BoundStep> {
         .iter()
         .map(|node| match node {
             LoweredStep::Leaf(step) => BoundStep {
-                site: DefSite::from_step(step),
+                site: def_site_from_step(step),
                 guard: step.guard.clone(),
                 kind: lower_bound_kind(&step.kind),
             },
@@ -1427,7 +1411,7 @@ fn walk_lowered(graph: &mut ScopeGraph, root: ScopeId, lowered: &[LoweredStep], 
 /// Arm bodies are never empty (the lowering filters them).
 fn lowered_open_coords(lowered_body: &[LoweredStep]) -> Option<DefSite> {
     match lowered_body.first() {
-        Some(LoweredStep::Leaf(step)) => Some(DefSite::from_step(step)),
+        Some(LoweredStep::Leaf(step)) => Some(def_site_from_step(step)),
         Some(LoweredStep::Block { site, .. }) => Some(*site),
         None => None,
     }
@@ -1446,13 +1430,13 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
     if matches!(step.kind, StepKind::TypeAlias { .. }) {
         graph
             .type_decl_scopes
-            .insert(DefSite::from_step(step), current);
+            .insert(def_site_from_step(step), current);
     }
     if let StepKind::FuncDef {
         name, params, body, ..
     } = &step.kind
     {
-        let site = DefSite::from_step(step);
+        let site = def_site_from_step(step);
         let func_scope = push_scope(
             graph,
             graph.unit,
@@ -1483,7 +1467,7 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
             graph.unit,
             Some(current),
             ScopeKind::Block,
-            DefSite::from_step(step),
+            def_site_from_step(step),
             None,
         );
         if let Some(key) = key_var {
@@ -1774,7 +1758,7 @@ fn collect_sigs(
                         }
                     };
                     if let Some((resolved, return_tag)) = pair {
-                        let Some(scope) = func_scope_id(scopes, name, DefSite::from_step(step))
+                        let Some(scope) = func_scope_id(scopes, name, def_site_from_step(step))
                         else {
                             return Err(super::diagnostics::eval_closure_missing_func_scope(name));
                         };
@@ -1786,7 +1770,7 @@ fn collect_sigs(
                             scope,
                             is_unit_top,
                             is_async: *is_async,
-                            site: DefSite::from_step(step),
+                            site: def_site_from_step(step),
                         });
                     }
                     // `FUNC`-in-`FUNC`: the inner body lowers once here
@@ -3176,7 +3160,7 @@ fn collect_unit_templates(lowered: &[LoweredStep], out: &mut Vec<SitedTemplate>)
 /// payloads, child steps, and expression-inline blocks, so a future
 /// nesting shape lands in exactly one place.
 fn collect_step_templates(step: &oxdock_parser::Step, out: &mut Vec<SitedTemplate>) {
-    collect_kind_templates(&step.kind, DefSite::from_step(step), out);
+    collect_kind_templates(&step.kind, def_site_from_step(step), out);
 }
 
 /// Collect every expression-inline block body in one unit plus its
@@ -3217,7 +3201,7 @@ fn collect_kind_bound_blocks(kind: &StepKind, out: &mut Vec<SitedBoundBlock>) {
             return;
         };
         if let Some(first) = body.first() {
-            let site = DefSite::from_step(first);
+            let site = def_site_from_step(first);
             if !out.iter().any(|entry| entry.site == site) {
                 out.push(SitedBoundBlock {
                     site,
@@ -3384,7 +3368,7 @@ fn walk_program_leaf(
                 // child loop scope: a unit-top header stays gated.
                 is_unit_top: current == root,
                 is_const: false,
-                site: DefSite::from_step(step),
+                site: def_site_from_step(step),
             });
         }
         let stripped = oxdock_parser::strip_sigil(var);
@@ -3400,7 +3384,7 @@ fn walk_program_leaf(
             // child loop scope: a unit-top header stays gated.
             is_unit_top: current == root,
             is_const: false,
-            site: DefSite::from_step(step),
+            site: def_site_from_step(step),
         });
         if !body.is_empty() {
             state.push_paired(child, frame);
@@ -3436,7 +3420,7 @@ fn walk_program_leaf(
             scope: current,
             is_unit_top: current == root,
             is_const,
-            site: DefSite::from_step(step),
+            site: def_site_from_step(step),
         });
         return Ok(());
     }
@@ -3655,7 +3639,7 @@ fn collect_proof_bodies_step<'a>(
         return;
     }
     if let StepKind::FuncDef { name, body, .. } = &step.kind {
-        if let Some(scope) = func_scope_id(scopes, name, DefSite::from_step(step)) {
+        if let Some(scope) = func_scope_id(scopes, name, def_site_from_step(step)) {
             out.insert(scope, body.as_slice());
         }
         collect_proof_bodies_raw(body, scopes, out);

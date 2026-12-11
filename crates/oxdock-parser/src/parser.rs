@@ -9749,50 +9749,7 @@ pub struct ParsedScript {
     pub func_docs: std::collections::HashMap<String, (String, String)>,
 }
 
-/// One `EXPORT` list kind. Single owner for the func/type/const
-/// distinction, so the duplicate rule and every holder never restate
-/// the three-way split.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExportKind {
-    Func,
-    Type,
-    Const,
-}
-
-/// Single-file `EXPORT` metadata: per-kind names in source order.
-/// Separate lists (never one mixed vec) so the MCP server never
-/// confuses a type for a tool, and reads stay kind-addressed.
-#[derive(Debug, Clone, Default)]
-pub struct Exports {
-    pub funcs: Vec<String>,
-    pub types: Vec<String>,
-    pub consts: Vec<String>,
-}
-
-impl Exports {
-    /// Record one `EXPORT` name, enforcing the duplicate rule.
-    /// Uniqueness is by exported base name for every kind: `EXPORT FOO`
-    /// and `EXPORT LIB::FOO` name one servable tool, `EXPORT CONST $N`
-    /// and `EXPORT CONST $A::N` name one read, so the second spelling
-    /// shapes the same `duplicate EXPORT` instead of silently
-    /// shadowing. One base name rides exactly one export kind.
-    /// `Err` carries the `duplicate EXPORT` message unchanged.
-    pub fn insert(&mut self, kind: ExportKind, name: String) -> Result<(), String> {
-        let base = crate::base_name(&name);
-        let clash = [&self.funcs, &self.types, &self.consts]
-            .iter()
-            .any(|list| list.iter().any(|e| crate::base_name(e) == base));
-        if clash {
-            return Err(format!("duplicate {KEYWORD_EXPORT} `{name}`"));
-        }
-        match kind {
-            ExportKind::Func => self.funcs.push(name),
-            ExportKind::Type => self.types.push(name),
-            ExportKind::Const => self.consts.push(name),
-        }
-        Ok(())
-    }
-}
+pub use oxdock_types::modules::{ExportKind, Exports};
 
 fn collect_func_docs(
     input: &str,

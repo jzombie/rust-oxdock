@@ -1254,7 +1254,7 @@ pub fn type_alias_spellings(steps: &[Step]) -> impl Iterator<Item = TypeAliasSpe
         StepKind::TypeAlias { name, target } => Some(TypeAliasSpelling {
             name: name.as_str(),
             target: target.as_str(),
-            site: super::type_binder::DefSite::from_step(step),
+            site: super::type_binder::def_site_from_step(step),
         }),
         _ => None,
     })
@@ -1342,7 +1342,7 @@ fn walk_defined_lowered<'a>(
                     spellings.push(TypeAliasSpelling {
                         name: name.as_str(),
                         target: target.as_str(),
-                        site: super::type_binder::DefSite::from_step(step),
+                        site: super::type_binder::def_site_from_step(step),
                     });
                 }
                 _ => {}

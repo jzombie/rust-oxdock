@@ -15,6 +15,13 @@ const CRATE_DOCS_NAME: &str = "oxdock/docs/crate_docs.md";
 /// command reference, the `oxdock` README mirrors the shared sections
 /// without bundling it, and the crate docs feed rustdoc.
 const FENCE_DOCUMENTS: &[&str] = &[README_NAME, OXDOCK_README_NAME];
+/// Leaf-crate READMEs under conformance: generated crate references
+/// whose oxdock fences execute end to end with the standard module
+/// set. Kept separate from FENCE_DOCUMENTS (workspace command
+/// reference) and from the plugin table (HostModule fences need their
+/// modules and network): these crates document leaf vocabulary, so
+/// plain execution proves their fences.
+const CRATE_FENCE_DOCUMENTS: &[&str] = &["crates/oxdock-types/README.md"];
 const ANCHOR_DOCUMENTS: &[&str] = &[README_NAME, OXDOCK_README_NAME, CRATE_DOCS_NAME];
 
 fn repo_root() -> Result<String> {
@@ -579,6 +586,26 @@ fn readme_anchors_resolve() -> Result<()> {
 fn readme_snippets_execute_as_documented() -> Result<()> {
     pin_doc_cache_dir()?;
     for name in FENCE_DOCUMENTS {
+        for block in load_blocks(name)? {
+            execute_block(&block, name).with_context(|| {
+                format!(
+                    "{name}: while executing example opened at line {}",
+                    block.line_no
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "examples execute real processes (RUN/ASYNC RUN/git) against host tempdirs"
+)]
+fn crate_readme_snippets_execute_as_documented() -> Result<()> {
+    pin_doc_cache_dir()?;
+    for name in CRATE_FENCE_DOCUMENTS {
         for block in load_blocks(name)? {
             execute_block(&block, name).with_context(|| {
                 format!(

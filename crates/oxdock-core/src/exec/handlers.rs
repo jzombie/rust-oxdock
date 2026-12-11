@@ -3362,7 +3362,7 @@ pub(crate) fn block_value<P: ProcessManager>(
         };
     }
     let unit = super::import::active_unit_key(cx.state);
-    let site = super::type_binder::DefSite::from_step(&body[0]);
+    let site = super::type_binder::def_site_from_step(&body[0]);
     let Some(bound) = cx.state.closure.bound_block(&unit, site) else {
         return Err(super::diagnostics::eval_closure_missing_block(&unit, &site));
     };

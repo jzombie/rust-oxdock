@@ -373,7 +373,7 @@ pub(super) fn pre_register_assertions<P: ProcessManager>(
             let resolved = super::args::resolve_arg_state(
                 arg,
                 state,
-                super::type_binder::DefSite::from_step(step),
+                super::type_binder::def_site_from_step(step),
             )?;
             let map = match stream {
                 AssertStream::Stdout => &mut windows,
@@ -425,7 +425,7 @@ pub(super) fn sync_iteration_assert_needles<P: ProcessManager>(
                 let resolved = super::args::resolve_arg_state(
                     arg,
                     state,
-                    super::type_binder::DefSite::from_step(step),
+                    super::type_binder::def_site_from_step(step),
                 )?;
                 w.update_needle(resolved.into_bytes());
             }
@@ -2172,7 +2172,7 @@ pub(super) fn execute_bound_scoped_remote_body<P: ProcessManager>(
 /// the walk agree without sharing code. `None` for empty bodies,
 /// which own no compile-time scope.
 pub(super) fn first_step_coords(steps: &[Step]) -> Option<super::type_binder::DefSite> {
-    steps.first().map(super::type_binder::DefSite::from_step)
+    steps.first().map(super::type_binder::def_site_from_step)
 }
 
 /// Single owner for scoped-body framing: arm-open scope entry

@@ -7419,7 +7419,7 @@ fn resolve_static_template_prefers_retention_over_relowering() {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs.clone());
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
-    let site = super::type_binder::DefSite::from_step(&steps[1]);
+    let site = super::type_binder::def_site_from_step(&steps[1]);
     let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
     let entries = retained
         .templates
@@ -7459,7 +7459,7 @@ fn resolve_static_template_compiled_unit_miss_fails_closed() {
     let fs = MockFs::new();
     let mut state = create_exec_state(fs.clone());
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
-    let site = super::type_binder::DefSite::from_step(&steps[1]);
+    let site = super::type_binder::def_site_from_step(&steps[1]);
     let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
     retained
         .templates
@@ -9229,7 +9229,7 @@ fn bound_copy_to_host_records_manifest() {
     );
     let steps = crate::parse_script("ECHO \"hi\"\n").expect("parse ok");
     let bound = vec![super::type_binder::BoundStep {
-        site: super::type_binder::DefSite::from_step(&steps[0]),
+        site: super::type_binder::def_site_from_step(&steps[0]),
         guard: steps[0].guard.clone(),
         kind: lowered[0].kind.clone(),
     }];
@@ -9276,7 +9276,7 @@ fn bound_copy_to_host_records_manifest() {
         })
     };
     let outside = vec![super::type_binder::BoundStep {
-        site: super::type_binder::DefSite::from_step(&steps[0]),
+        site: super::type_binder::def_site_from_step(&steps[0]),
         guard: steps[0].guard.clone(),
         kind: super::type_binder::BoundStepKind::Copy {
             from_workspace: None,
@@ -9311,7 +9311,7 @@ fn bound_copy_to_host_records_manifest() {
     // A `--from-host` acknowledgement in guest mode resolves nothing:
     // the same unresolvable paths succeed with an empty manifest.
     let from_host_only = vec![super::type_binder::BoundStep {
-        site: super::type_binder::DefSite::from_step(&steps[0]),
+        site: super::type_binder::def_site_from_step(&steps[0]),
         guard: steps[0].guard.clone(),
         kind: super::type_binder::BoundStepKind::Copy {
             from_workspace: None,
@@ -12081,7 +12081,7 @@ fn run_handbuilt_bound(kinds: Vec<super::type_binder::BoundStepKind>) -> super::
         .iter()
         .zip(kinds)
         .map(|(raw, kind)| super::type_binder::BoundStep {
-            site: super::type_binder::DefSite::from_step(raw),
+            site: super::type_binder::def_site_from_step(raw),
             guard: raw.guard.clone(),
             kind,
         })
@@ -30015,7 +30015,7 @@ fn active_scopes_mark_call_arm_and_clear_on_return() {
     let arm_first = match &raw.body.first().map(|step| &step.kind) {
         Some(StepKind::If { then_body, .. }) => then_body
             .first()
-            .map(super::type_binder::DefSite::from_step)
+            .map(super::type_binder::def_site_from_step)
             .expect("arm nonempty"),
         other => panic!("F body must open with IF, got {other:?}"),
     };
@@ -30281,7 +30281,7 @@ fn active_scopes_keep_outer_call_marked_across_recursion() {
     let arm_first = match &raw.body.first().map(|step| &step.kind) {
         Some(StepKind::If { then_body, .. }) => then_body
             .first()
-            .map(super::type_binder::DefSite::from_step)
+            .map(super::type_binder::def_site_from_step)
             .expect("arm nonempty"),
         other => panic!("F body must open with IF, got {other:?}"),
     };
