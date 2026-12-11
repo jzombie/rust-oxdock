@@ -579,8 +579,8 @@ facade boundary, so binder never calls into exec.
 2. Split native.rs on the compile and runtime line. Binder gets pure
 types and rules: FuncKind, FuncMeta, FuncParam, ParamOption,
 RecordSchema, AliasTarget, AliasTargets, ModuleGraphView,
-chase_const_forward, classify_alias_call, missing_import_hint.
-Exec keeps HostModule, NativeFn, OxDockFn, HostRegistration,
+chase_const_forward, classify_alias_call, missing_import_hint,
+check_options. Exec keeps HostModule, NativeFn, OxDockFn, HostRegistration,
 FunctionRegistry dispatch, stdlib impls, builtin_function_metas,
 builtin_function_names, and std_module_table single sourced from
 oxdock_func annotations, so metadata never duplicates. Core seeds
@@ -609,7 +609,7 @@ Six cuts to sever oxdock-exec from oxdock-parser:
 
 1. Extract oxdock-types from oxdock-parser. Closed list, all moved
 verbatim without parse_spelling: Value, TypeDescriptor, HandleValue,
-TypeTag, Field, check_value, check_value_at, check_options,
+TypeTag, Field, check_value, check_value_at,
 const_mutation_error, render_structural, render_dsl_literal,
 render_quoted, GuardExpr, Guard, Ns, EnvLookup, guard_option_allows,
 guard_expr_allows, guard_valid, WorkspaceTarget, IoBinding, IoStream,
@@ -632,14 +632,16 @@ self as oxdock_core` in oxdock-exec lib root and re-export the
 complete macro root set at exec root: DiagnosticResult, Example,
 Field, FuncKind, FuncMeta, FuncParam, HandleValue, HostRegistration,
 NativeFn, OxDockFn, OxDockType, ParamOption, ProcessManager, PureFn,
-StepCtx, TypeTag, Value, check_options, check_value_at,
-const_mutation_error. Expose `pub mod exec { pub mod diagnostics }`
+StepCtx, TypeTag, Value, check_value_at,
+const_mutation_error, plus check_options and ParamOption re-exported
+from binder. Expose `pub mod exec { pub mod diagnostics }`
 in exec re-exporting func_arg_arity_exact, func_arg_arity_range,
 func_arg_expects_custom, func_arg_must_be_bool,
 func_arg_must_be_bool_or_string, func_arg_must_be_finite,
 func_arg_must_be_handle, func_arg_must_be_one_of, func_arg_must_be_pipe,
 func_arg_must_be_semaphore, func_arg_must_be_string from the exec half
-of diagnostics, with check_options accessible via binder. All 65
+of diagnostics. check_options stays in binder with ParamOption taking
+slice of ParamOption, so no split across crates. All 65
 stdlib oxdock_func items then compile in exec unmodified.
 2. Lower Expr to BoundExpr. Replace parser Expr inside BoundStepKind
 and BoundArg with BoundExpr. Turn Expr Block Vec Step into BoundExpr
