@@ -3306,14 +3306,14 @@ ASSERT_EQ stdout "falsy-passes\nzero-passes\nnegated-passes\n"
 
 **Example: undeclared env guard fails**
 
-```oxdock expect_error:"undeclared environment variable `env:OXDOCK_DOC_NO_SUCH_GUARD`"
+```oxdock expect_error:"env:OXDOCK_DOC_NO_SUCH_GUARD"
 # Guard names need the same declaration as reads: no
 # ENV or INHERIT_ENV declares this name, so the static
 # gate fails closed before anything runs.
 [env:OXDOCK_DOC_NO_SUCH_GUARD] ECHO never-runs
 ```
 
-**Expected error:** `undeclared environment variable `env:OXDOCK_DOC_NO_SUCH_GUARD``
+**Expected error:** `env:OXDOCK_DOC_NO_SUCH_GUARD`
 
 
 ### INHERIT_ENV

@@ -1070,3 +1070,84 @@ cursor, and fail-open gaps:
   green, `cargo fmt --check` clean, `cargo clippy --workspace
   --all-targets --all-features -D warnings` clean, `cargo doc
   --workspace --no-deps -D warnings` clean.
+
+### 8.9 Cut 6a third audit remediation (done, uncommitted)
+
+Closed the cursor-order, transfer-guard, shape-isolation, and
+namespace-shadow gaps plus the missing regression pins:
+
+- Ordered `(0, 0)` cursor consumption to match the walk:
+  `If` lowers its head cond plus every `ELSE IF` cond before any
+  arm body, and `Switch` lowers its discriminant plus every case
+  value list before any arm body. `child_bodies` lists
+  expression-inline block bodies (top-level only, in immediate
+  expression order) before arm bodies, so the scope walk and the
+  bind walk visit cond and case-value blocks before arms exactly
+  like the lowering consumes them. `Bind` value-block and `ASYNC`
+  bodies were already inner-first on both sides and stay so.
+- Forwarded `guarded` through `BoundStepKind::Block` in the
+  transfer collector: an unguarded brace block wrapping
+  `--from-host` `COPY` records `unconditional == true`
+  (fail-fast), a guarded one records `false` (best-effort skip).
+  Every other nesting shape still forces conditional.
+- Isolated `shape_for_site` from the importing unit's locals by
+  resolving through the site's own targets under an empty unit
+  key, and dropped the dead builtin fallback. A same-named
+  unit-top `TYPE` alias can never shadow the site's own harvest
+  shape.
+- Shadowed alias providers by namespace alone: the winning frame
+  is the innermost frame providing the alias regardless of base,
+  with base and shape filtering applied only within the winning
+  level. Unit-top mirrors the same namespace rule.
+- Added five regression pins in `exec::tests`: disjoint
+  conflicting same-scope harvests fail closed (static ambiguous
+  preempts the gate, never leaking a shape); skipped host
+  harvest `TYPE DEMO_TYPE FROM "DEMO"` fails at the gate key;
+  platform-dead inner harvest shadowing a unit-top local fails at
+  the gate key with an `INT` value (static passes, gate fails);
+  `(0, 0)` same-name binds for value blocks, `ASYNC` bodies, and
+  `IF` cond blocks plus arm bodies bind distinctly with exact
+  values; guarded versus unguarded brace-block transfers record
+  the correct `unconditional` flag.
+- Verified: `cargo test -p oxdock-core --lib` 841 ok (836 prior
+  plus 5 new), `cargo test --workspace --tests` 71 suites ok 0
+  failed, `cargo clippy --workspace --all-targets -D warnings`
+  clean, `cargo fmt --check` clean. Rustdoc `-D warnings` clean,
+  `docs_conformance` 10 passed (9 prior plus the new
+  `example_fence_meta_contains_no_backticks` pin).
+
+### 8.10 Fence-info backtick corruption fix (done, uncommitted)
+
+Corrected the §8.9 rustdoc diagnosis: the
+`invalid_rust_codeblocks` failure was not pre-existing. It was
+introduced with the `undeclared env guard fails` example whose
+`fence_meta` embedded backticks around the env name, which is
+illegal in a CommonMark backtick-fence info string. The broken
+opener parsed as paragraph text, its closer opened an unlabeled
+Rust block swallowing `**Expected error:**` through the
+`INHERIT_ENV` example, failing rustdoc and blinding
+`extract_fenced_blocks` for both examples.
+
+- `commands.rs`: `undeclared env guard fails` `fence_meta` is now
+  `expect_error:"env:OXDOCK_DOC_NO_SUCH_GUARD"`, matching the
+  backtick-free convention of the `ECHO` and `ISOLATED`
+  env-diagnostic examples. Regenerated
+  `generated/command-body.md.tmpl`, `README.md`,
+  `command_reference.md`, and `crate_docs.md`; zero backticks
+  remain in any `oxdock` fence info string.
+- `docs_conformance.rs`: new `example_fence_meta_contains_no_backticks`
+  test asserts over `all_metadata()`, `all_structural_metadata()`
+  (via `all_metadata`), and `builtin_function_metas()` that no
+  `Example.fence_meta` contains a backtick, so no future example
+  can rebreak the fence.
+- Minor hygiene: dropped the dead `base: &str` parameter from
+  `frame_has_alias_provider` and `unit_top_has_alias_provider`
+  (namespace-only shadowing), and tied
+  `StepKind::walk_exprs<'a>(&'a self, ... FnMut(&'a Expr))` so
+  `child_bodies` collects expression blocks directly with no
+  `unsafe` pointer vector.
+- Verified: `RUSTDOCFLAGS="-D warnings" cargo doc --workspace
+  --no-deps` clean, `cargo test -p oxdock-logic-tests --test
+  docs_conformance` 10 passed, `cargo test --workspace --tests`
+  71 suites ok 0 failed, `cargo clippy --workspace --all-targets
+  -D warnings` clean, `cargo fmt --check` clean.

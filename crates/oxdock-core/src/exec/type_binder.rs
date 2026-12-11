@@ -1190,7 +1190,9 @@ fn bound_step_returns_value(kind: &BoundStepKind) -> bool {
 /// branches, mirroring the walk skip, so dead transfers emit no
 /// rows. `guarded` tracks whether any ancestor carries a guard:
 /// nested bodies are always conditional (`unconditional = false`).
-fn collect_bound_transfer_decls_from_bound(body: &[BoundStep]) -> Vec<BoundTransferDecl> {
+pub(crate) fn collect_bound_transfer_decls_from_bound(
+    body: &[BoundStep],
+) -> Vec<BoundTransferDecl> {
     fn visit_kind(
         kind: &BoundStepKind,
         site: DefSite,
@@ -1271,10 +1273,14 @@ fn collect_bound_transfer_decls_from_bound(body: &[BoundStep]) -> Vec<BoundTrans
             | BoundStepKind::Isolated { body }
             | BoundStepKind::AsyncBlock { body }
             | BoundStepKind::RemoteBlock { body, .. }
-            | BoundStepKind::FuncDef { body, .. }
-            | BoundStepKind::Block { body } => {
+            | BoundStepKind::FuncDef { body, .. } => {
                 for step in body {
                     visit_step(step, true, out);
+                }
+            }
+            BoundStepKind::Block { body } => {
+                for step in body {
+                    visit_step(step, guarded, out);
                 }
             }
             BoundStepKind::WithIo { cmd, .. } => visit_kind(cmd, site, true, out),
@@ -1633,26 +1639,41 @@ pub(crate) fn lower_bound_kind(
         // Third recursive body: the head guard clones once and
         // every branch (each `ELSE IF` guard plus body, the
         // `ELSE` body) lowers through the same owner, so bound
-        // and raw stay 1:1 at every depth.
+        // and raw stay 1:1 at every depth. All step-level
+        // expressions lower before any branch body, matching the
+        // walk's all-exprs-then-queued-bodies order, so the
+        // `(site, name)` cursor consumes `(0, 0)` repeats in walk
+        // order.
         StepKind::If {
             cond,
             then_body,
             else_ifs,
             else_body,
-        } => BoundStepKind::If {
-            cond: lower_bound_expr(cond, binds, cursor, dead),
-            then_body: lower_bound_steps_with_cursor(then_body, binds, cursor, dead),
-            else_ifs: else_ifs
+        } => {
+            let lowered_cond = lower_bound_expr(cond, binds, cursor, dead);
+            let lowered_else_conds: Vec<BoundExpr> = else_ifs
                 .iter()
-                .map(|(guard, body)| BoundElseIf {
-                    cond: lower_bound_expr(guard, binds, cursor, dead),
+                .map(|(guard, _)| lower_bound_expr(guard, binds, cursor, dead))
+                .collect();
+            let lowered_then = lower_bound_steps_with_cursor(then_body, binds, cursor, dead);
+            let lowered_branches: Vec<BoundElseIf> = else_ifs
+                .iter()
+                .zip(lowered_else_conds)
+                .map(|((_, body), lowered_guard)| BoundElseIf {
+                    cond: lowered_guard,
                     body: lower_bound_steps_with_cursor(body, binds, cursor, dead),
                 })
-                .collect(),
-            else_body: else_body
+                .collect();
+            let lowered_else = else_body
                 .as_ref()
-                .map(|body| lower_bound_steps_with_cursor(body, binds, cursor, dead)),
-        },
+                .map(|body| lower_bound_steps_with_cursor(body, binds, cursor, dead));
+            BoundStepKind::If {
+                cond: lowered_cond,
+                then_body: lowered_then,
+                else_ifs: lowered_branches,
+                else_body: lowered_else,
+            }
+        }
         // Fourth recursive body: the head expression clones once
         // (evaluation stays in the shared arg reader,
         // byte-identical to raw), the loop-variable spellings
@@ -1702,29 +1723,43 @@ pub(crate) fn lower_bound_kind(
         // present) clones once and every arm (each `CASE`
         // value list plus body, the `DEFAULT` body) lowers
         // through the same owner, so bound and raw stay 1:1
-        // at every depth.
+        // at every depth. Discriminant plus all case values
+        // lower before any arm body, matching the walk's
+        // all-exprs-then-queued-bodies order.
         StepKind::Switch {
             discriminant,
             cases,
             default_body,
-        } => BoundStepKind::Switch {
-            discriminant: discriminant
+        } => {
+            let lowered_disc = discriminant
                 .as_deref()
-                .map(|e| lower_bound_expr(e, binds, cursor, dead)),
-            cases: cases
+                .map(|e| lower_bound_expr(e, binds, cursor, dead));
+            let lowered_case_values: Vec<Vec<BoundExpr>> = cases
                 .iter()
-                .map(|(values, body)| BoundSwitchCase {
-                    values: values
+                .map(|(values, _)| {
+                    values
                         .iter()
                         .map(|e| lower_bound_expr(e, binds, cursor, dead))
-                        .collect(),
+                        .collect()
+                })
+                .collect();
+            let lowered_cases: Vec<BoundSwitchCase> = cases
+                .iter()
+                .zip(lowered_case_values)
+                .map(|((_, body), values)| BoundSwitchCase {
+                    values,
                     body: lower_bound_steps_with_cursor(body, binds, cursor, dead),
                 })
-                .collect(),
-            default_body: default_body
+                .collect();
+            let lowered_default = default_body
                 .as_ref()
-                .map(|body| lower_bound_steps_with_cursor(body, binds, cursor, dead)),
-        },
+                .map(|body| lower_bound_steps_with_cursor(body, binds, cursor, dead));
+            BoundStepKind::Switch {
+                discriminant: lowered_disc,
+                cases: lowered_cases,
+                default_body: lowered_default,
+            }
+        }
         // Eighth single-command wrapper: the bindings clone
         // verbatim (pipe endpoints resolve against live state
         // at dispatch, never lowered) and the wrapped command
@@ -4179,7 +4214,7 @@ fn alias_provider_sites(
     expected: Option<&TypeTag>,
 ) -> Option<Vec<super::closure::ImportSiteId>> {
     for frame_state in state.imports.iter().rev() {
-        if !frame_has_alias_provider(state, frame_state, alias, base) {
+        if !frame_has_alias_provider(state, frame_state, alias) {
             continue;
         }
         let mut sites = Vec::new();
@@ -4206,7 +4241,7 @@ fn alias_provider_sites(
             state, alias, base, sites, expected,
         ));
     }
-    if unit_top_has_alias_provider(state, alias, base) {
+    if unit_top_has_alias_provider(state, alias) {
         let mut base_sites = Vec::new();
         for sited in state.directives.iter().filter(|s| s.is_unit_top) {
             if sited
@@ -4232,37 +4267,30 @@ fn alias_provider_sites(
 }
 
 /// Whether one walked frame contains any alias provider for
-/// `alias`/`base`, ignoring `guard_platform_dead`. Single owner for
-/// the winning-level check so shadowing never falls through a dead
+/// `alias`, ignoring `guard_platform_dead`. The winning level
+/// shadows by alias namespace alone (an inner frame rebinding
+/// `AS LIB` shadows the outer one even when the inner module does
+/// not export the base); the surviving level then filters by base
+/// and shape with no fallthrough. Single owner for the
+/// winning-level check so shadowing never falls through a dead
 /// inner shadow.
-fn frame_has_alias_provider(
-    state: &BindState,
-    frame_state: &ImportFrame,
-    alias: &str,
-    base: &str,
-) -> bool {
+fn frame_has_alias_provider(state: &BindState, frame_state: &ImportFrame, alias: &str) -> bool {
     for site in frame_state.sites.iter() {
         let Some(sited) = state.directives.iter().find(|s| s.site == *site) else {
             continue;
         };
-        if !directive_provides_alias(&sited.directive, alias) {
-            continue;
-        }
-        if site_provides_base(state, site, alias, base) {
+        if directive_provides_alias(&sited.directive, alias) {
             return true;
         }
     }
     false
 }
 
-/// Whether any unit-top directive provides `alias`/`base`, ignoring
-/// guards. Single owner for the unit-top winning-level check.
-fn unit_top_has_alias_provider(state: &BindState, alias: &str, base: &str) -> bool {
+/// Whether any unit-top directive provides `alias`, ignoring guards.
+/// Namespace-only, mirroring the frame check above.
+fn unit_top_has_alias_provider(state: &BindState, alias: &str) -> bool {
     for sited in state.directives.iter().filter(|s| s.is_unit_top) {
-        if !directive_provides_alias(&sited.directive, alias) {
-            continue;
-        }
-        if site_provides_base(state, &sited.site, alias, base) {
+        if directive_provides_alias(&sited.directive, alias) {
             return true;
         }
     }
@@ -4492,16 +4520,16 @@ fn filter_sites_by_shape(
 /// Concrete shape for one bare site from its own directive output,
 /// never the overwritten scope-wide map. Host modules and host
 /// harvests read the owned host tag; file harvests resolve through
-/// the site's own targets (falling back to the recorded entry shape,
-/// then builtins). `None` means unknown (conservative keep).
+/// the site's own targets (falling back to the recorded entry shape).
+/// The importing unit's locals stay isolated (empty unit key), so a
+/// same-named unit-top `TYPE` alias can never shadow the site's own harvest
+/// shape. `None` means unknown (conservative keep).
 fn shape_for_site(
     state: &BindState,
     word: &str,
     site: &super::closure::ImportSiteId,
 ) -> Option<TypeTag> {
-    let Some(sited) = state.directives.iter().find(|s| s.site == *site) else {
-        return None;
-    };
+    let sited = state.directives.iter().find(|s| s.site == *site)?;
     match &sited.directive {
         super::closure::ImportDirective::HostModule { host, .. } => {
             state.ctx.snapshot.host_owned_tag_free(host, word)
@@ -4512,7 +4540,7 @@ fn shape_for_site(
         super::closure::ImportDirective::FileHarvest { .. } => {
             let frame = state.site_frames.get(site)?;
             if let Ok(tag) = state.ctx.snapshot.resolve_tag_with_targets_visible(
-                state.ctx.unit_key,
+                "",
                 &frame.targets,
                 state.ctx.type_exports,
                 word,
@@ -4529,7 +4557,6 @@ fn shape_for_site(
                 .entries
                 .get(word)
                 .and_then(|entry| entry.shape.clone())
-                .or_else(|| TypeTag::builtin(word))
         }
         super::closure::ImportDirective::FileFull { .. } => None,
     }

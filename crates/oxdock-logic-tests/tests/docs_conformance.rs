@@ -302,6 +302,42 @@ fn readme_snippets_parse_and_cover_every_command() -> Result<()> {
 }
 
 #[test]
+fn example_fence_meta_contains_no_backticks() -> Result<()> {
+    // CommonMark §4.5: info strings on backtick code fences cannot
+    // contain backticks. A backtick inside `fence_meta` inverts the
+    // fence (the intended closer opens an unlabeled Rust block),
+    // corrupting rendered docs and blinding `extract_fenced_blocks`.
+    // Every command, structural statement, and builtin function
+    // example rides this one owner so no future example can rebreak
+    // the fence.
+    for meta in oxdock_parser::all_metadata() {
+        for example in meta.examples {
+            if let Some(fence) = example.fence_meta {
+                assert!(
+                    !fence.contains('`'),
+                    "command '{}' example '{}' fence_meta must not contain backticks: {fence:?}",
+                    meta.name,
+                    example.name
+                );
+            }
+        }
+    }
+    for meta in oxdock_core::builtin_function_metas() {
+        for example in meta.examples {
+            if let Some(fence) = example.fence_meta {
+                assert!(
+                    !fence.contains('`'),
+                    "function '{}' example '{}' fence_meta must not contain backticks: {fence:?}",
+                    meta.name,
+                    example.name
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[cfg_attr(
     miri,
     ignore = "requires CARGO_MANIFEST_DIR and host filesystem for README resolution"

@@ -1392,36 +1392,62 @@ pub(crate) fn child_bodies(kind: &StepKind) -> Vec<&[Step]> {
         }
         _ => Vec::new(),
     };
-    // Inline blocks run in the enclosing dynamic scope, so their
-    // contents belong to the enclosing walk, exactly like child
-    // bodies above. Only direct child expressions are inspected;
-    // blocks nested deeper inside collection literals never contain
-    // imports. (`Return` boxes its expression; the rest do not.)
-    match kind {
-        StepKind::Bind {
-            rhs: oxdock_parser::BindRhs::Expr(expr),
-            ..
+    // Expression-inline blocks lower as steps at runtime, so the walk
+    // binds them before arm bodies, matching the lowering's
+    // all-exprs-then-bodies order. Only top-level blocks are listed
+    // here (a block interior walks recursively when its body is
+    // visited); deeper nesting inside collection literals is collected
+    // through the same immediate-expression order the lowering
+    // consumes, so `(0, 0)` repeats resolve in walk order.
+    let mut expr_blocks: Vec<&[Step]> = Vec::new();
+    kind.walk_exprs(&mut |expr| collect_top_block_bodies(expr, &mut expr_blocks));
+    if !expr_blocks.is_empty() {
+        let mut full = std::mem::take(&mut expr_blocks);
+        full.extend(out);
+        out = full;
+    }
+    // Legacy direct shapes stay covered by the generic collector above
+    // (`Bind`/`Set`/`Return`/`Call` direct blocks ride `walk_exprs`),
+    // so no second push here: one owner for expression blocks.
+    out
+}
+
+/// Top-level inline block bodies inside one immediate expression:
+/// a direct `Block` names its body and stops (its interior walks
+/// recursively), while composite expressions recurse into their
+/// children in the same order the lowering consumes them.
+fn collect_top_block_bodies<'a>(
+    expr: &'a oxdock_parser::Expr,
+    out: &mut Vec<&'a [oxdock_parser::Step]>,
+) {
+    match expr {
+        oxdock_parser::Expr::Block(body) => {
+            out.push(body);
         }
-        | StepKind::Set { expr, .. } => {
-            if let oxdock_parser::Expr::Block(body) = expr {
-                out.push(body);
-            }
-        }
-        StepKind::Return { expr, .. } => {
-            if let oxdock_parser::Expr::Block(body) = expr.as_ref() {
-                out.push(body);
-            }
-        }
-        StepKind::Call { args, .. } => {
+        oxdock_parser::Expr::Call { args, .. } => {
             for arg in args {
-                if let oxdock_parser::Expr::Block(body) = arg {
-                    out.push(body);
-                }
+                collect_top_block_bodies(arg, out);
             }
         }
+        oxdock_parser::Expr::List(items) => {
+            for item in items {
+                collect_top_block_bodies(item, out);
+            }
+        }
+        oxdock_parser::Expr::Map(entries) => {
+            for (_, value) in entries {
+                collect_top_block_bodies(value, out);
+            }
+        }
+        oxdock_parser::Expr::Compare { left, right, .. }
+        | oxdock_parser::Expr::Arithmetic { left, right, .. }
+        | oxdock_parser::Expr::Logical { left, right, .. } => {
+            collect_top_block_bodies(left, out);
+            collect_top_block_bodies(right, out);
+        }
+        oxdock_parser::Expr::Not(inner) => collect_top_block_bodies(inner, out),
         _ => {}
     }
-    out
 }
 
 /// Record an import site, deduping identical sites (diamonds share one

@@ -863,9 +863,9 @@ macro_rules! define_expr_walkers {
         /// or use [`walk_step_exprs`](Self::walk_step_exprs) for the full
         /// tree. Exhaustive: a new variant fails compilation here, so AST
         /// passes built on this visitor can never silently miss a command.
-        pub fn walk_exprs(&self, $f: &mut impl FnMut(&Expr)) {
+        pub fn walk_exprs<'a>(&'a self, $f: &mut impl FnMut(&'a Expr)) {
             // One `Arg`: the typed expressions inside; literal text is skipped.
-            fn $wa(arg: &Arg, $f: &mut impl FnMut(&Expr)) {
+            fn $wa<'a>(arg: &'a Arg, $f: &mut impl FnMut(&'a Expr)) {
                 match arg {
                     Arg::Expr(expr) => $f(expr),
                     Arg::Parts(parts) => {
@@ -879,13 +879,13 @@ macro_rules! define_expr_walkers {
                 }
             }
             // An optional `Arg`, when present.
-            fn $wo(arg: &Option<Arg>, $f: &mut impl FnMut(&Expr)) {
+            fn $wo<'a>(arg: &'a Option<Arg>, $f: &mut impl FnMut(&'a Expr)) {
                 if let Some(arg) = arg {
                     $wa(arg, $f);
                 }
             }
             // An assertion target holding a value.
-            fn $wt(target: &AssertTarget, $f: &mut impl FnMut(&Expr)) {
+            fn $wt<'a>(target: &'a AssertTarget, $f: &mut impl FnMut(&'a Expr)) {
                 if let AssertTarget::Value(arg) = target {
                     $wa(arg, $f);
                 }
@@ -1929,7 +1929,7 @@ declare_commands! {
                 # Exact stdout proves the skipped guard never emitted.
                 ASSERT_EQ stdout "falsy-passes\nzero-passes\nnegated-passes\n"
             "#} },
-            Example { name: "undeclared env guard fails", fence_meta: Some("expect_error:\"undeclared environment variable `env:OXDOCK_DOC_NO_SUCH_GUARD`\""), code: indoc! {r#"
+            Example { name: "undeclared env guard fails", fence_meta: Some("expect_error:\"env:OXDOCK_DOC_NO_SUCH_GUARD\""), code: indoc! {r#"
                 # Guard names need the same declaration as reads: no
                 # ENV or INHERIT_ENV declares this name, so the static
                 # gate fails closed before anything runs.

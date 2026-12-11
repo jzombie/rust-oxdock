@@ -20205,6 +20205,381 @@ fn if_branches_same_named_lets_bind_distinctly() {
 }
 
 #[test]
+fn disjoint_conflicting_harvests_fail_closed() {
+    // Disjoint conflicting pin: two same-scope harvests for `T` with
+    // opposite dynamic guards and different shapes fail closed at
+    // static bind (ambiguous) instead of leaking either shape. The
+    // gate-level disjoint-same-shape case (which succeeds either
+    // branch) is pinned separately; conflicting shapes never reach
+    // the gate because the collision preempts it.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "int.oxfile",
+        indoc! {r#"
+            TYPE T = INT
+            EXPORT [TYPE T]
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "str.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        ENV FLIP = ""
+        [not(env:FLIP)] IMPORT [TYPE T FROM "int.oxfile"]
+        [env:FLIP] IMPORT [TYPE T FROM "str.oxfile"]
+        LET $x: T = "hello"
+    "#});
+    let result = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    );
+    assert!(
+        result.is_err(),
+        "disjoint conflicting harvests must fail closed, never bind"
+    );
+}
+
+#[test]
+fn skipped_bare_host_module_fails_closed_on_gate() {
+    // Skipped host-harvest pin: a guarded `IMPORT [TYPE DEMO_TYPE
+    // FROM "DEMO"]` (alias-free host harvest owning `DEMO_TYPE`)
+    // leaves the bind with an unexecuted `ImportAny` clause, so
+    // dispatch fails closed with the gate key instead of trusting
+    // the static tag. The quoted form exercises the same
+    // `directive_provides_bare` owner as the bare `[DEMO]` marker
+    // without requiring parse-time module registration.
+    #[oxdock_func_macro::oxdock_type(name = "DEMO_TYPE")]
+    #[derive(Debug, Clone, PartialEq)]
+    struct DemoTag(String);
+    impl std::fmt::Display for DemoTag {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "demo:{}", self.0)
+        }
+    }
+    let make: PureFn = Arc::new(|_| {
+        Ok(Value::mint_heap(
+            DemoTag::descriptor(),
+            DemoTag("demo".to_string()),
+        ))
+    });
+    let module = HostModule {
+        name: "DEMO".to_string(),
+        funcs: vec![HostRegistration::Pure {
+            name: "MAKE".to_string(),
+            meta: FuncMeta {
+                name: "DEMO::MAKE".to_string(),
+                module: "DEMO".to_string(),
+                kind: FuncKind::HostPure,
+                params: Some(vec![]),
+                returns: Some(TypeTag::Custom(DemoTag::descriptor())),
+                rpn: false,
+                summary: "test-only",
+                docs: "test-only",
+                examples: &[],
+            },
+            func: make,
+        }],
+        types: vec![DemoTag::descriptor()],
+        record_schemas: vec![],
+        states: Vec::new(),
+    };
+    let steps = {
+        let mut table = super::native::std_module_table();
+        table.modules.insert(
+            "DEMO".to_string(),
+            Some(oxdock_parser::ModuleFuncs {
+                func_names: std::collections::HashSet::from(["MAKE".to_string()]),
+            }),
+        );
+        crate::parse_script_with_modules(
+            indoc! {r#"
+                IMPORT [STD]
+                ENV SKIP = ""
+                [env:SKIP] IMPORT [TYPE DEMO_TYPE FROM "DEMO"]
+                LET $x: DEMO_TYPE = DEMO::MAKE()
+            "#},
+            table,
+        )
+        .expect("entry parses")
+    };
+    let err = match run_steps_with_manager_with_modules(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+        vec![module],
+    ) {
+        Ok(_) => panic!("skipped bare host harvest must fail closed"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        err.key(),
+        diagnostics::KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT,
+        "skipped bare host harvest must fail at the gate: {err:?}"
+    );
+}
+
+#[test]
+fn platform_dead_inner_harvest_shadows_unit_top_local() {
+    // Platform-dead shadow pin: a unit-top `TYPE T = INT` shadowed
+    // inside a taken branch by a platform-dead `STRING` harvest. The
+    // dead inner frame still wins the shadowing decision (no
+    // fallthrough to the unit-top local), its survivors filter to
+    // empty by shape, and the gate fails closed. The value matches
+    // the outer `INT` so the static check passes and the gate (not a
+    // static mismatch) is what fails.
+    let dead_guard = if std::env::consts::FAMILY == "windows" {
+        "[family:unix]"
+    } else {
+        "[family:windows]"
+    };
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "str.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    let src = format!(
+        "IMPORT [STD]\nTYPE T = INT\nLET $go: BOOL = true\nIF $go {{\n    {dead_guard} IMPORT [TYPE T FROM \"str.oxfile\"]\n    LET $x: T = 42\n}}\n"
+    );
+    let steps = parse_entry(&src);
+    let err = match run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("platform-dead shadow must fail closed"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        err.key(),
+        diagnostics::KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT,
+        "platform-dead inner shadow must fail at the gate: {err:?}"
+    );
+}
+
+#[test]
+fn zero_zero_nested_and_branched_binds_consume_in_walk_order() {
+    // Cursor order pin across nesting shapes sharing synthetic
+    // `(0, 0)` coordinates: inner bodies bind before outer headers
+    // (value blocks and `ASYNC`), and `IF` conditions bind before arm
+    // bodies. Success with the exact values proves each `(0, 0)`
+    // repeat consumed the row the walk pushed, not its neighbor.
+    fn zero_sites(steps: &mut [oxdock_parser::Step]) {
+        for step in steps.iter_mut() {
+            step.line = 0;
+            step.col = 0;
+            zero_kind(&mut step.kind);
+        }
+    }
+    fn zero_kind(kind: &mut oxdock_parser::StepKind) {
+        kind.walk_exprs_mut(&mut |expr| zero_expr(expr));
+        use oxdock_parser::StepKind as SK;
+        match kind {
+            SK::WithIo { cmd, .. } => zero_kind(cmd),
+            SK::Bind {
+                rhs: oxdock_parser::BindRhs::Capture(cmd),
+                ..
+            } => zero_kind(cmd),
+            SK::Bind {
+                rhs: oxdock_parser::BindRhs::Async(body),
+                ..
+            }
+            | SK::For { body, .. }
+            | SK::While { body, .. }
+            | SK::FuncDef { body, .. }
+            | SK::Timeout { body, .. }
+            | SK::Fail { body, .. }
+            | SK::Isolated { body }
+            | SK::AsyncBlock { body }
+            | SK::RemoteBlock { body, .. } => zero_sites(body),
+            SK::If {
+                then_body,
+                else_ifs,
+                else_body,
+                ..
+            } => {
+                zero_sites(then_body);
+                for (_, body) in else_ifs.iter_mut() {
+                    zero_sites(body);
+                }
+                if let Some(body) = else_body.as_mut() {
+                    zero_sites(body);
+                }
+            }
+            SK::Switch {
+                cases,
+                default_body,
+                ..
+            } => {
+                for (_, body) in cases.iter_mut() {
+                    zero_sites(body);
+                }
+                if let Some(body) = default_body.as_mut() {
+                    zero_sites(body);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn zero_expr(expr: &mut oxdock_parser::Expr) {
+        use oxdock_parser::Expr as E;
+        match expr {
+            E::Block(body) => zero_sites(body),
+            E::Call { args, .. } => {
+                for arg in args {
+                    zero_expr(arg);
+                }
+            }
+            E::List(items) => {
+                for item in items {
+                    zero_expr(item);
+                }
+            }
+            E::Map(entries) => {
+                for (_, value) in entries {
+                    zero_expr(value);
+                }
+            }
+            E::Compare { left, right, .. }
+            | E::Arithmetic { left, right, .. }
+            | E::Logical { left, right, .. } => {
+                zero_expr(left);
+                zero_expr(right);
+            }
+            E::Not(inner) => zero_expr(inner),
+            _ => {}
+        }
+    }
+    // (a) value block: inner INT before outer STRING.
+    let mut block_steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        LET $x: STRING = { LET $x: INT = 1; RETURN "hello" }
+    "#});
+    zero_sites(&mut block_steps);
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &block_steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("value-block nested same-name binds must not collide");
+    assert_eq!(
+        bindings.get("x").and_then(|v| v.as_str()),
+        Some("hello"),
+        "outer STRING must bind the block value, not the inner INT"
+    );
+    // (b) ASYNC body: inner STRING before outer handle.
+    let mut async_steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        LET $x: HANDLE<VOID> = ASYNC { LET $x: STRING = "hello" }
+    "#});
+    zero_sites(&mut async_steps);
+    run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &async_steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("async nested same-name binds must not collide");
+    // (c) branched cond block before arm bodies.
+    let mut if_steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        IF false {
+            LET $x: INT = 1
+        } ELSE IF ({ LET $x: BOOL = true; RETURN $x }) {
+            LET $x: STRING = "hello"
+        }
+        LET $done: STRING = "ok"
+    "#});
+    zero_sites(&mut if_steps);
+    run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &if_steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("branched cond-block same-name binds must not collide");
+}
+
+#[test]
+fn remote_brace_block_guard_controls_transfer_unconditional() {
+    // Transfer guard pin: an unguarded `Block` wrapping `--from-host`
+    // `COPY` records `unconditional == true` (fail-fast on a missing
+    // host path), while a `[env:A]`-guarded `Block` records
+    // `unconditional == false` (best-effort skip). Hand-built bound
+    // steps pin the `Block` forwarding owner directly: `Block`
+    // forwards its incoming `guarded` flag instead of forcing `true`
+    // like every other nesting shape.
+    use super::type_binder::{BoundArg, BoundExpr, BoundStep, BoundStepKind, DefSite};
+    use oxdock_types::{Guard, GuardExpr, Ns};
+    fn copy_step() -> BoundStep {
+        BoundStep {
+            site: DefSite::unknown(),
+            guard: None,
+            kind: BoundStepKind::Copy {
+                from_workspace: None,
+                from_host: true,
+                to_host: false,
+                from: BoundArg::Expr(BoundExpr::Literal(oxdock_types::Value::string(
+                    "a".to_string(),
+                ))),
+                to: BoundArg::Expr(BoundExpr::Literal(oxdock_types::Value::string(
+                    "b".to_string(),
+                ))),
+            },
+        }
+    }
+    let unguarded = vec![BoundStep {
+        site: DefSite::unknown(),
+        guard: None,
+        kind: BoundStepKind::Block {
+            body: vec![copy_step()],
+        },
+    }];
+    let transfers = super::type_binder::collect_bound_transfer_decls_from_bound(&unguarded);
+    assert_eq!(
+        transfers.len(),
+        1,
+        "unguarded block must record one transfer"
+    );
+    assert!(
+        transfers[0].unconditional,
+        "unguarded brace-block copy must be unconditional (fail-fast)"
+    );
+    let guarded = vec![BoundStep {
+        site: DefSite::unknown(),
+        guard: Some(GuardExpr::Predicate(Guard::Attr {
+            ns: Ns::Env,
+            key: Some("A".to_string()),
+            val: None,
+        })),
+        kind: BoundStepKind::Block {
+            body: vec![copy_step()],
+        },
+    }];
+    let transfers = super::type_binder::collect_bound_transfer_decls_from_bound(&guarded);
+    assert_eq!(transfers.len(), 1, "guarded block must record one transfer");
+    assert!(
+        !transfers[0].unconditional,
+        "guarded brace-block copy must be conditional (best-effort skip)"
+    );
+}
+
+#[test]
 fn remote_dead_copy_with_let_lowes_without_panic() {
     // Dead transfer pin: a statically dead `[bool:false]` COPY
     // inside REMOTE never lowers its inner LET, so compilation
