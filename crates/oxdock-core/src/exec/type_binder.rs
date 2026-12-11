@@ -21,7 +21,7 @@ pub fn def_site_from_step(step: &oxdock_parser::Step) -> DefSite {
 
 /// One pre-segmented inline template: literal spans already
 /// unescaped, environment reads pre-split, expression bodies
-/// pre-classified into owned `BoundExpr` once. The binder owns
+/// pre-classified into owned `BoundTemplateExpr` once. The binder owns
 /// segmentation plus the DSL `push_unescaped_template_text` flavor
 /// once, so the runtime never re-scans the source string;
 /// `expand_bound_template` iterates these parts snapshot-pure.
@@ -38,7 +38,7 @@ pub struct BoundTemplate {
 pub enum BoundTemplatePart {
     Lit { text: String },
     Env { key: String, script_only: bool },
-    Expr { expr: BoundExpr },
+    Expr { expr: BoundTemplateExpr },
 }
 
 /// One pre-bound inline expression: the owned classification of a
@@ -54,7 +54,7 @@ pub enum BoundTemplatePart {
 /// reader matches this enum directly and never re-classifies, so
 /// bind-time and run-time shapes agree by construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BoundExpr {
+pub enum BoundTemplateExpr {
     Empty,
     Dollar {
         base: String,
@@ -87,6 +87,113 @@ pub enum BoundExpr {
     },
 }
 
+/// One pre-bound value expression: the owned mirror of
+/// `oxdock_parser::Expr` with zero raw steps. Every variant clones
+/// verbatim except `Block`, which lowers recursively through
+/// `lower_bound_steps`, so bound expressions never name
+/// `oxdock_parser::Step`. Lowering is infallible and total: one
+/// `Expr` in, one `BoundExpr` out.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoundExpr {
+    Literal(oxdock_parser::Value),
+    Var {
+        name: String,
+    },
+    ConstRef {
+        alias: String,
+        name: String,
+        keys: Vec<String>,
+    },
+    Env(String),
+    KeyPath {
+        base: String,
+        keys: Vec<String>,
+    },
+    List(Vec<BoundExpr>),
+    Map(Vec<(String, BoundExpr)>),
+    Block(Vec<BoundStep>),
+    Call {
+        name: String,
+        args: Vec<BoundExpr>,
+    },
+    Inspect {
+        name: String,
+    },
+    Compare {
+        op: oxdock_parser::CompareOp,
+        left: Box<BoundExpr>,
+        right: Box<BoundExpr>,
+    },
+    Arithmetic {
+        op: oxdock_parser::ArithOp,
+        left: Box<BoundExpr>,
+        right: Box<BoundExpr>,
+    },
+    CompiledMath(Vec<oxdock_parser::MathOp>),
+    FreshPipe,
+    UnsignedIntBoundary(u64),
+    Not(Box<BoundExpr>),
+    Logical {
+        op: oxdock_parser::LogicalOp,
+        left: Box<BoundExpr>,
+        right: Box<BoundExpr>,
+    },
+}
+
+/// Single lowering owner for one value expression: verbatim for
+/// every leaf, recursive for `List`, `Map`, `Call` args, unary and
+/// binary operands, and `Block` bodies (which lower through
+/// `lower_bound_steps`). One `Expr` in, one `BoundExpr` out.
+pub(crate) fn lower_bound_expr(expr: &oxdock_parser::Expr) -> BoundExpr {
+    use oxdock_parser::Expr as Raw;
+    match expr {
+        Raw::Literal(v) => BoundExpr::Literal(v.clone()),
+        Raw::Var { name } => BoundExpr::Var { name: name.clone() },
+        Raw::ConstRef { alias, name, keys } => BoundExpr::ConstRef {
+            alias: alias.clone(),
+            name: name.clone(),
+            keys: keys.clone(),
+        },
+        Raw::Env(key) => BoundExpr::Env(key.clone()),
+        Raw::KeyPath { base, keys } => BoundExpr::KeyPath {
+            base: base.clone(),
+            keys: keys.clone(),
+        },
+        Raw::List(items) => BoundExpr::List(items.iter().map(lower_bound_expr).collect()),
+        Raw::Map(entries) => BoundExpr::Map(
+            entries
+                .iter()
+                .map(|(key, value)| (key.clone(), lower_bound_expr(value)))
+                .collect(),
+        ),
+        Raw::Block(body) => BoundExpr::Block(lower_bound_steps(body)),
+        Raw::Call { name, args } => BoundExpr::Call {
+            name: name.clone(),
+            args: args.iter().map(lower_bound_expr).collect(),
+        },
+        Raw::Inspect { name } => BoundExpr::Inspect { name: name.clone() },
+        Raw::Compare { op, left, right } => BoundExpr::Compare {
+            op: *op,
+            left: Box::new(lower_bound_expr(left)),
+            right: Box::new(lower_bound_expr(right)),
+        },
+        Raw::Arithmetic { op, left, right } => BoundExpr::Arithmetic {
+            op: *op,
+            left: Box::new(lower_bound_expr(left)),
+            right: Box::new(lower_bound_expr(right)),
+        },
+        Raw::CompiledMath(ops) => BoundExpr::CompiledMath(ops.clone()),
+        Raw::FreshPipe => BoundExpr::FreshPipe,
+        Raw::UnsignedIntBoundary(n) => BoundExpr::UnsignedIntBoundary(*n),
+        Raw::Not(inner) => BoundExpr::Not(Box::new(lower_bound_expr(inner))),
+        Raw::Logical { op, left, right } => BoundExpr::Logical {
+            op: *op,
+            left: Box::new(lower_bound_expr(left)),
+            right: Box::new(lower_bound_expr(right)),
+        },
+    }
+}
+
 /// Call-site scope view for one static template read: the
 /// executing unit plus the dispatch site. Bundled (never a bare
 /// pair) so unit and site cannot transpose at the retention
@@ -104,7 +211,7 @@ pub struct ScopeViewId {
 /// through the shared parser owner and maps `Env` / `ScriptEnv`
 /// directly to `BoundTemplatePart::Env` (trimmed key plus the
 /// script-only flag) and every remaining shape to
-/// `BoundTemplatePart::Expr` with its owned `BoundExpr`. Module-less
+/// `BoundTemplatePart::Expr` with its owned `BoundTemplateExpr`. Module-less
 /// `FUNC(...)` heads land as `Bare` without an arg split (they
 /// share the missing-key diagnostic); malformed `$` paths land as
 /// `Invalid`, never as `Dollar`. Lowering is infallible and
@@ -121,65 +228,65 @@ pub(crate) fn lower_placeholder(key: &str) -> BoundTemplatePart {
             script_only: true,
         },
         PlaceholderKey::Empty => BoundTemplatePart::Expr {
-            expr: BoundExpr::Empty,
+            expr: BoundTemplateExpr::Empty,
         },
         PlaceholderKey::Dollar(rest) => match oxdock_parser::template::parse_var_path(rest) {
             Some(path) => {
                 let mut segments = path.into_iter();
                 match segments.next() {
                     Some(base) => BoundTemplatePart::Expr {
-                        expr: BoundExpr::Dollar {
+                        expr: BoundTemplateExpr::Dollar {
                             base,
                             keys: segments.collect(),
                         },
                     },
                     None => BoundTemplatePart::Expr {
-                        expr: BoundExpr::Invalid {
+                        expr: BoundTemplateExpr::Invalid {
                             rest: rest.to_string(),
                         },
                     },
                 }
             }
             None => BoundTemplatePart::Expr {
-                expr: BoundExpr::Invalid {
+                expr: BoundTemplateExpr::Invalid {
                     rest: rest.to_string(),
                 },
             },
         },
         PlaceholderKey::DollarQualified { alias, name, keys } => BoundTemplatePart::Expr {
-            expr: BoundExpr::DollarQualified {
+            expr: BoundTemplateExpr::DollarQualified {
                 alias: alias.to_string(),
                 name: name.to_string(),
                 keys,
             },
         },
         PlaceholderKey::Invalid(rest) => BoundTemplatePart::Expr {
-            expr: BoundExpr::Invalid {
+            expr: BoundTemplateExpr::Invalid {
                 rest: rest.to_string(),
             },
         },
         PlaceholderKey::ConstRef { .. }
         | PlaceholderKey::KeyPath { .. }
         | PlaceholderKey::Var(_) => BoundTemplatePart::Expr {
-            expr: BoundExpr::BareSigil {
+            expr: BoundTemplateExpr::BareSigil {
                 key: key.trim().to_string(),
             },
         },
         PlaceholderKey::Bare(bare) => BoundTemplatePart::Expr {
-            expr: BoundExpr::Bare {
+            expr: BoundTemplateExpr::Bare {
                 key: bare.to_string(),
             },
         },
         PlaceholderKey::Call(call) => match call.module {
             Some(module) => BoundTemplatePart::Expr {
-                expr: BoundExpr::Call {
+                expr: BoundTemplateExpr::Call {
                     module: module.to_string(),
                     name: call.name.to_string(),
                     args: oxdock_parser::template::split_placeholder_args(call.args_raw),
                 },
             },
             None => BoundTemplatePart::Expr {
-                expr: BoundExpr::Bare {
+                expr: BoundTemplateExpr::Bare {
                     key: key.to_string(),
                 },
             },
@@ -232,35 +339,39 @@ pub struct SitedTemplate {
 /// The body shares by `Arc`: built once at bind time, cloned per
 /// evaluation, so block reads never re-lower or deep-clone. The
 /// reader matches the executing block body's first-step site, so
-/// inline value-blocks dispatch bound without re-lowering.
+/// inline value-blocks dispatch bound without re-lowering. The raw
+/// mirror rides alongside for the raw-dependent driver bits (spans,
+/// needles, keeper expiry, compound-arm raw bodies) until Cut 3
+/// stamps spans onto `BoundStep` and drops raw from the driver; the
+/// bound expression itself carries zero raw steps.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SitedBoundBlock {
     pub site: DefSite,
     pub body: std::sync::Arc<[BoundStep]>,
+    pub raw: std::sync::Arc<[oxdock_parser::Step]>,
 }
 
 /// One pre-lowered command argument: mirrors `oxdock_parser::Arg`
 /// with zero speculative fields, so the next `Arg`-bearing leaf
 /// (`Env`, `Set`, `Run`, ...) reuses this carrier without churning
 /// the binder. `String` fragments lower once through the shared
-/// `lower_inline_template` owner; raw `Expr` fragments ride
-/// unparsed and evaluate at runtime through the existing
-/// `evaluate_expr` plus `format_value_for_string` owners. Full
-/// expression binding is a named later slice, never smuggled in.
+/// `lower_inline_template` owner; `Expr` fragments lower once
+/// through `lower_bound_expr` and evaluate at runtime through
+/// `evaluate_expr` plus `format_value_for_string`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundArg {
     Template(BoundTemplate),
     Parts(Vec<BoundArgPart>),
-    Expr(oxdock_parser::Expr),
+    Expr(BoundExpr),
 }
 
 /// One pre-lowered fragment of a mixed `BoundArg::Parts` value:
 /// mirrors `oxdock_parser::ArgPart` with the same lowering rule as
-/// `BoundArg` (text pre-lowers, expressions ride through).
+/// `BoundArg` (text pre-lowers, expressions lower once).
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundArgPart {
     Text(BoundTemplate),
-    Expr(oxdock_parser::Expr),
+    Expr(BoundExpr),
 }
 
 /// One bound top-level step: the dispatch site, guard, plus the
@@ -280,7 +391,7 @@ pub struct BoundStep {
 /// at the lowering or dispatch boundary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoundElseIf {
-    pub cond: oxdock_parser::Expr,
+    pub cond: BoundExpr,
     pub body: Vec<BoundStep>,
 }
 
@@ -289,7 +400,7 @@ pub struct BoundElseIf {
 /// at the lowering or dispatch boundary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoundSwitchCase {
-    pub values: Vec<oxdock_parser::Expr>,
+    pub values: Vec<BoundExpr>,
     pub body: Vec<BoundStep>,
 }
 
@@ -375,7 +486,7 @@ pub enum BoundStepKind {
     },
     Set {
         var: String,
-        expr: oxdock_parser::Expr,
+        expr: BoundExpr,
     },
     Await {
         var: String,
@@ -424,7 +535,7 @@ pub enum BoundStepKind {
         var: String,
         decl_type: String,
         is_const: bool,
-        expr: oxdock_parser::Expr,
+        expr: BoundExpr,
     },
     BindAwait {
         var: String,
@@ -456,7 +567,7 @@ pub enum BoundStepKind {
     Break,
     Continue,
     Return {
-        expr: oxdock_parser::Expr,
+        expr: BoundExpr,
     },
     /// Scoped body carrier: `ISOLATED` binds its body recursively, so
     /// inner leaves dispatch bound through `dispatch_bound_kind` with
@@ -472,7 +583,7 @@ pub enum BoundStepKind {
     /// per-iteration scope frame rides the shared scoped runners, never
     /// a duplicated arm rule.
     While {
-        cond: oxdock_parser::Expr,
+        cond: BoundExpr,
         body: Vec<BoundStep>,
     },
     /// Branch carrier: `IF` binds its head condition once and every
@@ -482,7 +593,7 @@ pub enum BoundStepKind {
     /// raw; each winning body runs through the shared scoped runners,
     /// never a duplicated frame rule.
     If {
-        cond: oxdock_parser::Expr,
+        cond: BoundExpr,
         then_body: Vec<BoundStep>,
         else_ifs: Vec<BoundElseIf>,
         else_body: Option<Vec<BoundStep>>,
@@ -500,7 +611,7 @@ pub enum BoundStepKind {
         key_type: Option<String>,
         var: String,
         var_type: String,
-        in_expr: oxdock_parser::Expr,
+        in_expr: BoundExpr,
         body: Vec<BoundStep>,
     },
     /// Deadline carrier: `TIMEOUT` pre-lowers its duration once
@@ -538,7 +649,7 @@ pub enum BoundStepKind {
     /// enclosing loop never sees it; `CONTINUE` and `RETURN`
     /// propagate unexamined, exactly like raw.
     Switch {
-        discriminant: Option<oxdock_parser::Expr>,
+        discriminant: Option<BoundExpr>,
         cases: Vec<BoundSwitchCase>,
         default_body: Option<Vec<BoundStep>>,
     },
@@ -564,7 +675,7 @@ pub enum BoundStepKind {
     /// statement form discards the return value, exactly like raw.
     Call {
         name: String,
-        args: Vec<oxdock_parser::Expr>,
+        args: Vec<BoundExpr>,
     },
     /// Whole-file import: `IMPORT ["path" AS ALIAS]` binds its path
     /// plus alias once by clone (resolution plus loading stay in the
@@ -712,8 +823,8 @@ impl BoundStep {
 
 /// Single lowering owner for one command argument: `String`
 /// fragments pre-lower once, `Parts` lower per fragment, `Expr`
-/// rides through verbatim. Infallible: lowering never fails, so the
-/// binder gains no new fail-closed paths here.
+/// lowers once through `lower_bound_expr`. Infallible: lowering
+/// never fails, so the binder gains no new fail-closed paths here.
 pub(crate) fn lower_bound_arg(arg: &Arg) -> BoundArg {
     match arg {
         Arg::String(text, _) => BoundArg::Template(lower_inline_template(text)),
@@ -722,11 +833,11 @@ pub(crate) fn lower_bound_arg(arg: &Arg) -> BoundArg {
                 .iter()
                 .map(|part| match part {
                     ArgPart::Text(text, _) => BoundArgPart::Text(lower_inline_template(text)),
-                    ArgPart::Expr(expr) => BoundArgPart::Expr(expr.clone()),
+                    ArgPart::Expr(expr) => BoundArgPart::Expr(lower_bound_expr(expr)),
                 })
                 .collect(),
         ),
-        Arg::Expr(expr) => BoundArg::Expr(expr.clone()),
+        Arg::Expr(expr) => BoundArg::Expr(lower_bound_expr(expr)),
     }
 }
 
@@ -895,7 +1006,7 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
         },
         StepKind::Set { var, expr } => BoundStepKind::Set {
             var: var.clone(),
-            expr: expr.clone(),
+            expr: lower_bound_expr(expr),
         },
         StepKind::Await { var } => BoundStepKind::Await { var: var.clone() },
         StepKind::Cancel { var } => BoundStepKind::Cancel { var: var.clone() },
@@ -959,7 +1070,7 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
                 var: var.clone(),
                 decl_type: decl_type.clone(),
                 is_const: *is_const,
-                expr: expr.clone(),
+                expr: lower_bound_expr(expr),
             },
             oxdock_parser::BindRhs::Await { task_var } => BoundStepKind::BindAwait {
                 var: var.clone(),
@@ -992,7 +1103,7 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
         // ignores it too, so the bound shape carries only the
         // evaluated payload, never a dead flag.
         StepKind::Return { expr, .. } => BoundStepKind::Return {
-            expr: expr.as_ref().clone(),
+            expr: lower_bound_expr(expr),
         },
         // First recursive body: the inner slice lowers through
         // the same owner, so bound and raw stay 1:1 at every
@@ -1006,7 +1117,7 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
         // through the same owner, so bound and raw stay 1:1 at
         // every depth.
         StepKind::While { cond, body } => BoundStepKind::While {
-            cond: cond.as_ref().clone(),
+            cond: lower_bound_expr(cond),
             body: lower_bound_steps(body),
         },
         // Third recursive body: the head guard clones once and
@@ -1019,12 +1130,12 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
             else_ifs,
             else_body,
         } => BoundStepKind::If {
-            cond: cond.as_ref().clone(),
+            cond: lower_bound_expr(cond),
             then_body: lower_bound_steps(then_body),
             else_ifs: else_ifs
                 .iter()
                 .map(|(guard, body)| BoundElseIf {
-                    cond: guard.as_ref().clone(),
+                    cond: lower_bound_expr(guard),
                     body: lower_bound_steps(body),
                 })
                 .collect(),
@@ -1047,7 +1158,7 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
             key_type: key_type.clone(),
             var: var.clone(),
             var_type: var_type.clone(),
-            in_expr: in_expr.clone(),
+            in_expr: lower_bound_expr(in_expr),
             body: lower_bound_steps(body),
         },
         // Fifth recursive body: the duration pre-lowers once
@@ -1081,11 +1192,11 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
             cases,
             default_body,
         } => BoundStepKind::Switch {
-            discriminant: discriminant.as_deref().cloned(),
+            discriminant: discriminant.as_deref().map(lower_bound_expr),
             cases: cases
                 .iter()
                 .map(|(values, body)| BoundSwitchCase {
-                    values: values.clone(),
+                    values: values.iter().map(lower_bound_expr).collect(),
                     body: lower_bound_steps(body),
                 })
                 .collect(),
@@ -1106,7 +1217,7 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
         // when the definition stored one.
         StepKind::Call { name, args } => BoundStepKind::Call {
             name: name.clone(),
-            args: args.clone(),
+            args: args.iter().map(lower_bound_expr).collect(),
         },
         // Tenth import leaf: the path plus alias clone once
         // (resolution plus loading stay in the shared import
@@ -3206,6 +3317,7 @@ fn collect_kind_bound_blocks(kind: &StepKind, out: &mut Vec<SitedBoundBlock>) {
                 out.push(SitedBoundBlock {
                     site,
                     body: std::sync::Arc::from(lower_bound_steps(body)),
+                    raw: std::sync::Arc::from(body.as_slice()),
                 });
             }
         }
@@ -6912,7 +7024,7 @@ mod tests {
         // arrive unescaped, `env:` shapes pre-split with their trimmed
         // key plus the script-only flag, escaped openers and unclosed
         // spans stay text, and every remaining shape binds once into
-        // an owned `BoundExpr` (`$x` to `Dollar`, `{{ }}` to `Empty`).
+        // an owned `BoundTemplateExpr` (`$x` to `Dollar`, `{{ }}` to `Empty`).
         let bound = super::lower_inline_template(
             "a\\n{{ env:GREETING }}b{{ script_env: ONLY }}c{{ $x }}d{{ }}e\\{{f{{ unclosed",
         );
@@ -6952,7 +7064,7 @@ mod tests {
         assert_eq!(
             bound.parts[5],
             super::BoundTemplatePart::Expr {
-                expr: super::BoundExpr::Dollar {
+                expr: super::BoundTemplateExpr::Dollar {
                     base: "x".to_string(),
                     keys: Vec::new(),
                 },
@@ -6967,7 +7079,7 @@ mod tests {
         assert_eq!(
             bound.parts[7],
             super::BoundTemplatePart::Expr {
-                expr: super::BoundExpr::Empty,
+                expr: super::BoundTemplateExpr::Empty,
             }
         );
         assert_eq!(
@@ -7003,7 +7115,7 @@ mod tests {
         assert_eq!(
             super::lower_placeholder("$x.y"),
             super::BoundTemplatePart::Expr {
-                expr: super::BoundExpr::Dollar {
+                expr: super::BoundTemplateExpr::Dollar {
                     base: "x".to_string(),
                     keys: vec!["y".to_string()],
                 },
@@ -7012,7 +7124,7 @@ mod tests {
         assert_eq!(
             super::lower_placeholder("$LIB::NAME.k"),
             super::BoundTemplatePart::Expr {
-                expr: super::BoundExpr::DollarQualified {
+                expr: super::BoundTemplateExpr::DollarQualified {
                     alias: "LIB".to_string(),
                     name: "NAME".to_string(),
                     keys: vec!["k".to_string()],
@@ -7022,7 +7134,7 @@ mod tests {
         assert_eq!(
             super::lower_placeholder("$LIB::LIMITS."),
             super::BoundTemplatePart::Expr {
-                expr: super::BoundExpr::Invalid {
+                expr: super::BoundTemplateExpr::Invalid {
                     rest: "LIB::LIMITS.".to_string(),
                 },
             }
@@ -7030,14 +7142,14 @@ mod tests {
         assert_eq!(
             super::lower_placeholder(""),
             super::BoundTemplatePart::Expr {
-                expr: super::BoundExpr::Empty,
+                expr: super::BoundTemplateExpr::Empty,
             }
         );
         for sigil in ["NAME", "a.b", "LIB::X"] {
             assert_eq!(
                 super::lower_placeholder(sigil),
                 super::BoundTemplatePart::Expr {
-                    expr: super::BoundExpr::BareSigil {
+                    expr: super::BoundTemplateExpr::BareSigil {
                         key: sigil.to_string(),
                     },
                 },
@@ -7047,7 +7159,7 @@ mod tests {
         assert_eq!(
             super::lower_placeholder("has-dash"),
             super::BoundTemplatePart::Expr {
-                expr: super::BoundExpr::Bare {
+                expr: super::BoundTemplateExpr::Bare {
                     key: "has-dash".to_string(),
                 },
             }
@@ -7057,7 +7169,7 @@ mod tests {
         assert_eq!(
             super::lower_placeholder("STD::PING($x, \"hi\")"),
             super::BoundTemplatePart::Expr {
-                expr: super::BoundExpr::Call {
+                expr: super::BoundTemplateExpr::Call {
                     module: "STD".to_string(),
                     name: "PING".to_string(),
                     args: vec!["$x".to_string(), "\"hi\"".to_string()],
@@ -7069,7 +7181,7 @@ mod tests {
         assert_eq!(
             super::lower_placeholder("MISSING()"),
             super::BoundTemplatePart::Expr {
-                expr: super::BoundExpr::Bare {
+                expr: super::BoundTemplateExpr::Bare {
                     key: "MISSING()".to_string(),
                 },
             }

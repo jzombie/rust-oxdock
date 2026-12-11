@@ -7373,7 +7373,7 @@ fn bound_expr_serves_retention_over_reclassification() {
     else {
         panic!("write template binds one expression");
     };
-    *expr = super::type_binder::BoundExpr::Bare {
+    *expr = super::type_binder::BoundTemplateExpr::Bare {
         key: "NOPE".to_string(),
     };
     let bound = state
@@ -9269,7 +9269,7 @@ fn bound_copy_to_host_records_manifest() {
     let bad_arg = || {
         super::type_binder::BoundArg::Template(super::type_binder::BoundTemplate {
             parts: vec![super::type_binder::BoundTemplatePart::Expr {
-                expr: super::type_binder::BoundExpr::Bare {
+                expr: super::type_binder::BoundTemplateExpr::Bare {
                     key: "missing".to_string(),
                 },
             }],
@@ -9390,7 +9390,9 @@ fn bound_run_exec_serves_embedded_templates() {
         3,
         "argv lowers element-wise, one bound arg each"
     );
-    let super::type_binder::BoundArg::Expr(Expr::Literal(value)) = &mut argv[2] else {
+    let super::type_binder::BoundArg::Expr(super::type_binder::BoundExpr::Literal(value)) =
+        &mut argv[2]
+    else {
         panic!("run-exec string element lowers to an expr literal");
     };
     let text = value
@@ -10289,8 +10291,9 @@ fn bound_bind_capture_serves_call_return() {
         capture.0
     );
     assert_eq!(capture.1.len(), 1, "capture call keeps its arity");
-    capture.1[0] =
-        oxdock_parser::Expr::Literal(oxdock_parser::Value::string("tampered world".to_string()));
+    capture.1[0] = super::type_binder::BoundExpr::Literal(oxdock_parser::Value::string(
+        "tampered world".to_string(),
+    ));
     let bound = state
         .closure
         .steps
@@ -10372,7 +10375,9 @@ fn bound_bind_async_serves_return_value() {
     let super::type_binder::BoundStepKind::Return { expr } = &mut task.3[0].kind else {
         panic!("async body lowers its return, got {:?}", task.3[0].kind);
     };
-    *expr = oxdock_parser::Expr::Literal(oxdock_parser::Value::string("tampered".to_string()));
+    *expr = super::type_binder::BoundExpr::Literal(oxdock_parser::Value::string(
+        "tampered".to_string(),
+    ));
     assert!(
         !bound[0].sync_env_needles(),
         "async never syncs assertion needles"
@@ -11049,7 +11054,9 @@ fn bound_imported_func_serves_retained_bound_body() {
     let super::type_binder::BoundStepKind::Return { expr } = &mut body[0].kind else {
         panic!("lib func body lowers its return, got {:?}", body[0].kind);
     };
-    *expr = oxdock_parser::Expr::Literal(oxdock_parser::Value::string("tampered".to_string()));
+    *expr = super::type_binder::BoundExpr::Literal(oxdock_parser::Value::string(
+        "tampered".to_string(),
+    ));
     let bound = state
         .closure
         .steps
@@ -11137,7 +11144,9 @@ fn frame_walk_qualified_lookup_serves_retained_bound_body() {
     let super::type_binder::BoundStepKind::Return { expr } = &mut body[0].kind else {
         panic!("callee func body lowers its return, got {:?}", body[0].kind);
     };
-    *expr = oxdock_parser::Expr::Literal(oxdock_parser::Value::string("tampered".to_string()));
+    *expr = super::type_binder::BoundExpr::Literal(oxdock_parser::Value::string(
+        "tampered".to_string(),
+    ));
     let bound = state
         .closure
         .steps
@@ -11286,7 +11295,9 @@ fn import_funcs_harvest_serves_retained_bound_body() {
     let super::type_binder::BoundStepKind::Return { expr } = &mut body[0].kind else {
         panic!("lib func body lowers its return, got {:?}", body[0].kind);
     };
-    *expr = oxdock_parser::Expr::Literal(oxdock_parser::Value::string("tampered".to_string()));
+    *expr = super::type_binder::BoundExpr::Literal(oxdock_parser::Value::string(
+        "tampered".to_string(),
+    ));
     let bound = state
         .closure
         .steps
@@ -11411,7 +11422,9 @@ fn bound_block_value_serves_retained_body() {
     let super::type_binder::BoundStepKind::Return { expr } = &mut body[0].kind else {
         panic!("block body lowers its return, got {:?}", body[0].kind);
     };
-    *expr = oxdock_parser::Expr::Literal(oxdock_parser::Value::string("tampered".to_string()));
+    *expr = super::type_binder::BoundExpr::Literal(oxdock_parser::Value::string(
+        "tampered".to_string(),
+    ));
     let bound = state
         .closure
         .steps
@@ -11616,7 +11629,9 @@ fn bound_block_value_serves_nested_lib_body() {
     let super::type_binder::BoundStepKind::Return { expr } = &mut body[0].kind else {
         panic!("inner block lowers its return, got {:?}", body[0].kind);
     };
-    *expr = oxdock_parser::Expr::Literal(oxdock_parser::Value::string("tampered".to_string()));
+    *expr = super::type_binder::BoundExpr::Literal(oxdock_parser::Value::string(
+        "tampered".to_string(),
+    ));
     let bound = state
         .closure
         .steps
@@ -11916,7 +11931,9 @@ fn bound_module_init_serves_wrapped_capture_body() {
             }
         })
         .expect("lib return lowers to BoundStep::Return");
-    *returned = oxdock_parser::Expr::Literal(oxdock_parser::Value::string("tampered".to_string()));
+    *returned = super::type_binder::BoundExpr::Literal(oxdock_parser::Value::string(
+        "tampered".to_string(),
+    ));
     let bound = state
         .closure
         .steps
@@ -12213,7 +12230,9 @@ fn bound_return_serves_expr() {
             var: "who".to_string(),
             decl_type: "STRING".to_string(),
             is_const: false,
-            expr: oxdock_parser::Expr::Literal(oxdock_parser::Value::string("world".to_string())),
+            expr: super::type_binder::BoundExpr::Literal(oxdock_parser::Value::string(
+                "world".to_string(),
+            )),
         },
         lowered[0].kind.clone(),
     ]);
@@ -12581,7 +12600,7 @@ fn bound_while_propagates_return() {
         "while body lowers its echo before the return swap",
     );
     body[0].kind = super::type_binder::BoundStepKind::Return {
-        expr: oxdock_parser::Expr::Literal(oxdock_parser::Value::int(42)),
+        expr: super::type_binder::BoundExpr::Literal(oxdock_parser::Value::int(42)),
     };
     let bound = state
         .closure
@@ -13134,7 +13153,7 @@ fn bound_for_propagates_return() {
         "for body lowers its echo before the return swap",
     );
     body[0].kind = super::type_binder::BoundStepKind::Return {
-        expr: oxdock_parser::Expr::Literal(oxdock_parser::Value::int(7)),
+        expr: super::type_binder::BoundExpr::Literal(oxdock_parser::Value::int(7)),
     };
     let bound = state
         .closure
@@ -14224,7 +14243,7 @@ fn bound_switch_propagates_return() {
         "switch arm lowers its echo before the return swap",
     );
     body[0].kind = super::type_binder::BoundStepKind::Return {
-        expr: oxdock_parser::Expr::Literal(oxdock_parser::Value::int(42)),
+        expr: super::type_binder::BoundExpr::Literal(oxdock_parser::Value::int(42)),
     };
     let bound = state
         .closure
@@ -14580,7 +14599,7 @@ fn bound_with_io_propagates_return() {
         "with_io lowers its wrapped echo before the return swap",
     );
     *cmd = super::type_binder::BoundStepKind::Return {
-        expr: oxdock_parser::Expr::Literal(oxdock_parser::Value::int(42)),
+        expr: super::type_binder::BoundExpr::Literal(oxdock_parser::Value::int(42)),
     };
     let bound = state
         .closure
@@ -14658,8 +14677,9 @@ fn bound_call_serves_bound_args() {
         call.0
     );
     assert_eq!(call.1.len(), 1, "bound call keeps its arity");
-    call.1[0] =
-        oxdock_parser::Expr::Literal(oxdock_parser::Value::string("tampered world".to_string()));
+    call.1[0] = super::type_binder::BoundExpr::Literal(oxdock_parser::Value::string(
+        "tampered world".to_string(),
+    ));
     let call_sync = bound
         .iter()
         .find_map(|step| {

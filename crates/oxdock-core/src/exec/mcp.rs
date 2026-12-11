@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use oxdock_diagnostics::DiagnosticResult;
-use oxdock_parser::{Expr, ParsedScript, StepKind};
+use oxdock_parser::{ParsedScript, StepKind};
 use oxdock_process::{CommandStdin, ProcessManager, SharedOutput};
 
 use super::Value;
@@ -238,7 +238,10 @@ impl<P: ProcessManager> McpSession<P> {
                 }
             }
         };
-        let exprs: Vec<Expr> = args.into_iter().map(Expr::Literal).collect();
+        let exprs: Vec<super::type_binder::BoundExpr> = args
+            .into_iter()
+            .map(super::type_binder::BoundExpr::Literal)
+            .collect();
         let assert_windows = Arc::clone(&self.state.assert_windows);
         let assert_windows_stderr = Arc::clone(&self.state.assert_windows_stderr);
         let exact_stdout = Arc::clone(&self.state.exact_stdout);

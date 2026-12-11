@@ -1565,10 +1565,10 @@ pub fn streaming_placeholder_resolver(
                 ))
             }
             super::type_binder::BoundTemplatePart::Expr { expr } => match expr {
-                super::type_binder::BoundExpr::Empty => {
+                super::type_binder::BoundTemplateExpr::Empty => {
                     Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
                 }
-                super::type_binder::BoundExpr::Dollar { base, keys } => {
+                super::type_binder::BoundTemplateExpr::Dollar { base, keys } => {
                     if keys.is_empty() {
                         if let Some(val) = vars.get(base.as_str()) {
                             return oxdock_process::format_value_for_string(val);
@@ -1601,13 +1601,13 @@ pub fn streaming_placeholder_resolver(
                     )?;
                     oxdock_process::format_value_for_string(reached)
                 }
-                super::type_binder::BoundExpr::DollarQualified { .. } => {
+                super::type_binder::BoundTemplateExpr::DollarQualified { .. } => {
                     Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
                 }
                 // Malformed `$` tails land here from the binder (the
                 // binder owns `$` validity); the streaming contract
                 // rejects every invalid shape with the same key.
-                super::type_binder::BoundExpr::Invalid { .. } => {
+                super::type_binder::BoundTemplateExpr::Invalid { .. } => {
                     Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
                 }
                 // Bare-sigil spellings (`NAME`, `a.b`, `LIB::X`) and
@@ -1616,8 +1616,8 @@ pub fn streaming_placeholder_resolver(
                 // with no arg split) share one override gate:
                 // identifier-only names miss through the override
                 // check, everything else is an invalid placeholder.
-                super::type_binder::BoundExpr::BareSigil { key: sigil }
-                | super::type_binder::BoundExpr::Bare { key: sigil } => {
+                super::type_binder::BoundTemplateExpr::BareSigil { key: sigil }
+                | super::type_binder::BoundTemplateExpr::Bare { key: sigil } => {
                     if !sigil.is_empty()
                         && sigil
                             .chars()
@@ -1637,7 +1637,7 @@ pub fn streaming_placeholder_resolver(
                     }
                     Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
                 }
-                super::type_binder::BoundExpr::Call { module, name, args } => {
+                super::type_binder::BoundTemplateExpr::Call { module, name, args } => {
                     let Some(resolver) = calls.as_ref() else {
                         return Err(oxdock_process::diagnostics::call_without_registry(
                             module.as_str(),

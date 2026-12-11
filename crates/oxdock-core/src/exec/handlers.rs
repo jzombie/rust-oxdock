@@ -18,8 +18,8 @@ use oxdock_parser::constants::{
     KEYWORD_READ, KEYWORD_READ_LINE, KEYWORD_RETURN, KEYWORD_WRITE,
 };
 use oxdock_parser::{
-    Command, Expr, IoBinding, IoStream, PipeTarget, Step, StepKind, TypeTag, Value,
-    WorkspaceTarget, render_structural, sigil_var, strip_sigil,
+    Command, IoBinding, IoStream, PipeTarget, Step, StepKind, TypeTag, Value, WorkspaceTarget,
+    render_structural, sigil_var, strip_sigil,
 };
 use oxdock_process::{
     BackgroundHandle, CommandOptions, CommandResult, CommandStderr, CommandStdin, CommandStdout,
@@ -37,7 +37,9 @@ use super::io::{StreamHandle, TaskTee, TeeStream, write_stderr, write_stdout};
 use super::native::FuncBody;
 use super::state::{CallSiteFrame, ExecState, MAX_CALL_DEPTH, RawFuncDef, TaskPhase};
 use super::steps::{Flow, StepCtx, TtyRequest};
-use super::type_binder::{BoundElseIf, BoundStep, BoundStepKind, BoundSwitchCase, DefSite};
+use super::type_binder::{
+    BoundElseIf, BoundExpr, BoundStep, BoundStepKind, BoundSwitchCase, DefSite,
+};
 use oxdock_pipe::{KeeperGuard, PipeHandle, PipeInner, SharedOutput};
 
 pub(super) fn inherit_env<P: ProcessManager>(
@@ -609,11 +611,11 @@ pub(super) fn resolve_bound_run_exec_argv<P: ProcessManager>(
 /// semantics cannot drift. The borrow is direct: `argv` and `cx` are
 /// disjoint, so no intermediate allocation is needed.
 fn push_exec_expr<P: ProcessManager>(
-    expr: &Expr,
+    expr: &BoundExpr,
     cx: &mut StepCtx<'_, P>,
     out: &mut Vec<String>,
 ) -> oxdock_diagnostics::DiagnosticResult<()> {
-    if let Expr::Literal(v) = expr
+    if let BoundExpr::Literal(v) = expr
         && let Some(s) = v.as_str()
     {
         out.push(super::args::expand_string(s, &cx.state.envs, cx.state)?);
@@ -2442,7 +2444,7 @@ enum PeeledCapture<'a> {
     Call {
         bindings: Vec<IoBinding>,
         name: &'a str,
-        args: &'a [Expr],
+        args: &'a [BoundExpr],
         deadline: Option<std::time::Duration>,
     },
     Import {
@@ -2549,7 +2551,7 @@ struct ForDrive<'a> {
     key_type: Option<&'a str>,
     val_var: &'a str,
     val_type: &'a str,
-    in_expr: &'a Expr,
+    in_expr: &'a BoundExpr,
     site: DefSite,
 }
 
@@ -2692,7 +2694,7 @@ pub(crate) struct ForLoopBound<'a> {
     pub(crate) key_type: Option<&'a str>,
     pub(crate) val_var: &'a str,
     pub(crate) val_type: &'a str,
-    pub(crate) in_expr: &'a Expr,
+    pub(crate) in_expr: &'a BoundExpr,
     pub(crate) bound: &'a [BoundStep],
     pub(crate) raw: &'a [Step],
     pub(crate) site: DefSite,
@@ -3042,7 +3044,7 @@ pub(crate) fn gate_call<P: ProcessManager>(
 pub(crate) fn call_func_value<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     name: &str,
-    args: &[Expr],
+    args: &[BoundExpr],
 ) -> DiagnosticResult<Value> {
     // Resolve, gate, evaluate, execute: the phase owners below serve
     // statement calls, expression calls, and RPN math alike.
@@ -3351,9 +3353,9 @@ pub(crate) fn execute_call_entry<P: ProcessManager>(
 /// divergence, never raw.
 pub(crate) fn block_value<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
-    body: &[Step],
+    bound_inline: &[BoundStep],
 ) -> oxdock_diagnostics::DiagnosticResult<Value> {
-    if body.is_empty() {
+    if bound_inline.is_empty() {
         cx.state.push_scope();
         let pop_res = cx.state.pop_scope();
         return match pop_res {
@@ -3362,11 +3364,14 @@ pub(crate) fn block_value<P: ProcessManager>(
         };
     }
     let unit = super::import::active_unit_key(cx.state);
-    let site = super::type_binder::def_site_from_step(&body[0]);
+    let site = bound_inline[0].site;
     let Some(bound) = cx.state.closure.bound_block(&unit, site) else {
         return Err(super::diagnostics::eval_closure_missing_block(&unit, &site));
     };
-    if super::type_binder::bound_leaf_count(bound.as_ref()) != body.len() {
+    let Some(raw) = cx.state.closure.value_block_raw(&unit, site) else {
+        return Err(super::diagnostics::eval_closure_missing_block(&unit, &site));
+    };
+    if super::type_binder::bound_leaf_count(bound.as_ref()) != raw.len() {
         return Err(super::diagnostics::eval_closure_missing_scope_diverged());
     }
     cx.state.push_scope();
@@ -3375,7 +3380,7 @@ pub(crate) fn block_value<P: ProcessManager>(
             state: cx.state,
             process: cx.process,
             bound: &bound,
-            steps: body,
+            steps: &raw,
             stdin: cx.stdin.clone(),
             expose_stdin: false,
             out: cx.out.clone(),
@@ -3409,7 +3414,7 @@ pub(crate) fn block_value<P: ProcessManager>(
 pub(crate) fn handle_return<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     idx: usize,
-    expr: &Expr,
+    expr: &BoundExpr,
 ) -> DiagnosticResult<Flow> {
     let value = super::args::evaluate_expr(expr, cx)?;
     Ok(Flow::Return { idx, value })
@@ -3429,7 +3434,7 @@ pub(crate) fn handle_return<P: ProcessManager>(
 /// logic duplicates here.
 fn while_with<P, F>(
     cx: &mut StepCtx<'_, P>,
-    cond: &Expr,
+    cond: &BoundExpr,
     mut run_body: F,
 ) -> oxdock_diagnostics::DiagnosticResult<Flow>
 where
@@ -3460,7 +3465,7 @@ where
 /// unexamined.
 pub(crate) fn while_loop_bound<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
-    cond: &Expr,
+    cond: &BoundExpr,
     bound: &[BoundStep],
     raw: &[Step],
 ) -> oxdock_diagnostics::DiagnosticResult<Flow> {
@@ -3500,7 +3505,7 @@ pub(crate) fn assign<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     var: &str,
     decl_type: String,
-    expr: &Expr,
+    expr: &BoundExpr,
     is_const: bool,
     site: DefSite,
 ) -> DiagnosticResult<()> {
@@ -3522,7 +3527,7 @@ pub(crate) fn assign<P: ProcessManager>(
 pub(crate) fn set_var_value<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     var: &str,
-    expr: &Expr,
+    expr: &BoundExpr,
 ) -> DiagnosticResult<()> {
     let value = super::args::evaluate_expr(expr, cx)?;
     let clean_var = strip_sigil(var).to_string();
@@ -3797,8 +3802,8 @@ pub(crate) fn assign_capture_bound<P: ProcessManager>(
 /// `None` fallback.
 fn select_if_branch<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
-    cond: &Expr,
-    else_conds: &[&Expr],
+    cond: &BoundExpr,
+    else_conds: &[&BoundExpr],
 ) -> DiagnosticResult<Option<usize>> {
     if super::args::is_truthy(&super::args::evaluate_expr(cond, cx)?)? {
         return Ok(Some(0));
@@ -3816,12 +3821,12 @@ fn select_if_branch<P: ProcessManager>(
 /// ride raw). One struct parameter so the branch count never becomes
 /// positional soup.
 pub(crate) struct IfBound<'a> {
-    pub cond: &'a Expr,
+    pub cond: &'a BoundExpr,
     pub then_bound: &'a [BoundStep],
     pub else_ifs: &'a [BoundElseIf],
     pub else_bound: &'a Option<Vec<BoundStep>>,
     pub then_raw: &'a [Step],
-    pub else_ifs_raw: &'a [(Box<Expr>, Vec<Step>)],
+    pub else_ifs_raw: &'a [(Box<oxdock_parser::Expr>, Vec<Step>)],
     pub else_raw: &'a Option<Vec<Step>>,
 }
 
@@ -3847,7 +3852,7 @@ pub(crate) fn if_then_bound<P: ProcessManager>(
     if else_ifs.len() != else_ifs_raw.len() || else_bound.is_some() != else_raw.is_some() {
         return Err(diag::eval_closure_missing_scope_diverged());
     }
-    let else_conds: Vec<&Expr> = else_ifs.iter().map(|branch| &branch.cond).collect();
+    let else_conds: Vec<&BoundExpr> = else_ifs.iter().map(|branch| &branch.cond).collect();
     let run_bound = |cx: &mut StepCtx<'_, P>, bound: &[BoundStep], raw: &[Step]| {
         super::steps::execute_bound_scoped_steps(super::steps::BoundProgramArgs {
             state: cx.state,
@@ -3885,8 +3890,8 @@ pub(crate) fn if_then_bound<P: ProcessManager>(
 /// lives once; the caller passes only its guard view.
 fn select_switch_branch<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
-    discriminant: Option<&Expr>,
-    cases: &[&[Expr]],
+    discriminant: Option<&BoundExpr>,
+    cases: &[&[BoundExpr]],
 ) -> DiagnosticResult<Option<usize>> {
     if let Some(disc) = discriminant {
         let target = super::args::evaluate_expr(disc, cx)?;
@@ -3932,10 +3937,10 @@ where
 /// ride raw). One struct parameter so the arm count never becomes
 /// positional soup.
 pub(crate) struct SwitchBound<'a> {
-    pub discriminant: Option<&'a Expr>,
+    pub discriminant: Option<&'a BoundExpr>,
     pub cases: &'a [BoundSwitchCase],
     pub default_bound: &'a Option<Vec<BoundStep>>,
-    pub cases_raw: &'a [(Vec<Expr>, Vec<Step>)],
+    pub cases_raw: &'a [(Vec<oxdock_parser::Expr>, Vec<Step>)],
     pub default_raw: &'a Option<Vec<Step>>,
 }
 
@@ -3965,7 +3970,7 @@ pub(crate) fn switch_run_bound<P: ProcessManager>(
     {
         return Err(diag::eval_closure_missing_scope_diverged());
     }
-    let arms: Vec<&[Expr]> = cases.iter().map(|case| case.values.as_slice()).collect();
+    let arms: Vec<&[BoundExpr]> = cases.iter().map(|case| case.values.as_slice()).collect();
     let run_bound = |cx: &mut StepCtx<'_, P>, bound: &[BoundStep], raw: &[Step]| {
         super::steps::execute_bound_scoped_steps(super::steps::BoundProgramArgs {
             state: cx.state,

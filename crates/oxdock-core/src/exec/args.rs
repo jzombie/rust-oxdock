@@ -3,7 +3,7 @@ use oxdock_fs::EntryKind;
 use oxdock_fs::env as oxdock_env;
 use oxdock_fs::to_forward_slashes;
 use oxdock_parser::{
-    Arg, ArgPart, ArithOp, CompareOp, Expr, LogicalOp, MathOp, TypeTag, VAR_SIGIL_CHAR, Value,
+    Arg, ArgPart, ArithOp, CompareOp, LogicalOp, MathOp, TypeTag, VAR_SIGIL_CHAR, Value,
 };
 use oxdock_pipe::{SharedInput, SharedOutput, SpillBuffer};
 use oxdock_process::{ProcessManager, format_value_for_string};
@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::diagnostics as args_diag;
 use super::state::ExecState;
 use super::steps::StepCtx;
+use super::type_binder::BoundExpr;
 use super::typing::{CoercionOp, CoercionPlanInput, plan_coercion};
 
 /// Single mismatch constructor for the coercion path: names the
@@ -471,7 +472,7 @@ pub(crate) fn resolve_arg_at<P: ProcessManager>(
             state: cx.state,
         }),
         Arg::Expr(e) => {
-            let val = evaluate_expr(e, cx)?;
+            let val = evaluate_expr(&super::type_binder::lower_bound_expr(e), cx)?;
             Ok(format_value_for_string(&val)?)
         }
         Arg::Parts(parts) => {
@@ -487,7 +488,7 @@ pub(crate) fn resolve_arg_at<P: ProcessManager>(
                         })?);
                     }
                     ArgPart::Expr(e) => {
-                        let val = evaluate_expr(e, cx)?;
+                        let val = evaluate_expr(&super::type_binder::lower_bound_expr(e), cx)?;
                         out.push_str(&format_value_for_string(&val)?);
                     }
                 }
@@ -502,7 +503,7 @@ pub(crate) fn resolve_arg_at<P: ProcessManager>(
 /// leaf carrying an `Arg` rides here: `Echo`, `Env`, ...). `Template` and `Text`
 /// fragments expand through the embedded `BoundTemplate` directly
 /// (no retention lookup, no re-lowering fallback: the embed is the
-/// single source); `Expr` fragments evaluate through the existing
+/// single source); `BoundExpr` fragments evaluate through the existing
 /// `evaluate_expr` plus `format_value_for_string` owners. Diagnostics
 /// and formatting stay byte-identical to `resolve_arg_at` by
 /// construction: same expanding reader, same expression evaluator,
@@ -615,7 +616,7 @@ pub(crate) fn resolve_bound_arg_as_duration<P: ProcessManager>(
     oxdock_parser::command::parse_duration(&resolved)
 }
 
-/// Evaluate an [`Expr`] to a [`Value`].
+/// Evaluate a [`BoundExpr`] to a [`Value`].
 /// Single owner for binding reads at runtime: every `Var`,
 /// `KeyPath` base, and `Inspect` read gates here, so AST and RPN
 /// agree by construction. `$` reads whichever family the name was
@@ -631,41 +632,41 @@ pub(crate) fn load_var_binding<P: ProcessManager>(
 }
 
 pub(crate) fn evaluate_expr<P: ProcessManager>(
-    expr: &Expr,
+    expr: &BoundExpr,
     cx: &mut StepCtx<'_, P>,
 ) -> DiagnosticResult<Value> {
     match expr {
-        Expr::Literal(v) => {
+        BoundExpr::Literal(v) => {
             if let Some(s) = v.as_str() {
                 // Expand {{ $var }} and {{ env:KEY }} in string literals
                 return Ok(Value::string(expand_string(s, &cx.state.envs, cx.state)?));
             }
             Ok(v.clone())
         }
-        Expr::Var { name } => Ok(load_var_binding(cx.state, name)?),
-        Expr::ConstRef { alias, name, keys } => {
+        BoundExpr::Var { name } => Ok(load_var_binding(cx.state, name)?),
+        BoundExpr::ConstRef { alias, name, keys } => {
             let base = super::import::resolve_const_ref(cx.state, alias, name)?;
             Ok(descend_value(base, keys)?)
         }
-        Expr::Env(key) => match cx.state.get_env(key) {
+        BoundExpr::Env(key) => match cx.state.get_env(key) {
             Some(v) => Ok(Value::string(v.to_string())),
             // Declared-but-absent reads empty, exactly like a host
             // that bridged nothing: undeclared names never reach here,
             // the static gate rejects them before any step runs.
             None => Ok(Value::string(String::new())),
         },
-        Expr::KeyPath { base, keys } => {
+        BoundExpr::KeyPath { base, keys } => {
             let base_value = load_var_binding(cx.state, base)?;
             Ok(descend_value(base_value, keys)?)
         }
-        Expr::List(items) => {
+        BoundExpr::List(items) => {
             let mut result = Vec::new();
             for item in items {
                 result.push(evaluate_expr(item, cx)?);
             }
             Ok(Value::list(result))
         }
-        Expr::Map(entries) => {
+        BoundExpr::Map(entries) => {
             let mut result = std::collections::BTreeMap::new();
             for (key, val_expr) in entries {
                 let val = evaluate_expr(val_expr, cx)?;
@@ -673,16 +674,16 @@ pub(crate) fn evaluate_expr<P: ProcessManager>(
             }
             Ok(Value::map(result))
         }
-        // Inline block (`LET $a: STRING = { ... }`): run the steps in a
+        // Inline block (`LET $a: STRING = { ... }`): run the bound steps in a
         // fresh scope and yield the boundary value, mirroring a zero-arg
         // function body (see `handlers::block_value`).
-        Expr::Block(body) => super::handlers::block_value(cx, body),
-        Expr::Call { name, args } => super::handlers::call_func_value(cx, name, args),
+        BoundExpr::Block(body) => super::handlers::block_value(cx, body),
+        BoundExpr::Call { name, args } => super::handlers::call_func_value(cx, name, args),
         // Variable inspection carries the binding name unevaluated (see
-        // `Expr::Inspect`): no function-name matching happens here.
+        // `BoundExpr::Inspect`): no function-name matching happens here.
         // Gates through the single owner so reads fail exactly like
         // ordinary reads.
-        Expr::Inspect { name } => {
+        BoundExpr::Inspect { name } => {
             let _ = load_var_binding(cx.state, name)?;
             Ok(evaluate_inspect_var(name, cx)?)
         }
@@ -690,20 +691,20 @@ pub(crate) fn evaluate_expr<P: ProcessManager>(
         // the declaring task. Backends materialize lazily on first
         // binding, so declaration never pre-commits a backend type with
         // zero usage context.
-        Expr::FreshPipe => Ok(Value::pipe_fresh_in_task(cx.state.task_id)),
-        Expr::Arithmetic { op, left, right } => {
+        BoundExpr::FreshPipe => Ok(Value::pipe_fresh_in_task(cx.state.task_id)),
+        BoundExpr::Arithmetic { op, left, right } => {
             let left_val = evaluate_expr(left, cx)?;
             let right_val = evaluate_expr(right, cx)?;
             Ok(apply_arith(*op, left_val, right_val)?)
         }
-        Expr::CompiledMath(ops) => evaluate_compiled_math(ops, cx),
-        Expr::UnsignedIntBoundary(n) => Err(args_diag::eval_unstaged_int_boundary(*n)),
-        Expr::Compare { op, left, right } => {
+        BoundExpr::CompiledMath(ops) => evaluate_compiled_math(ops, cx),
+        BoundExpr::UnsignedIntBoundary(n) => Err(args_diag::eval_unstaged_int_boundary(*n)),
+        BoundExpr::Compare { op, left, right } => {
             let lv = evaluate_expr(left, cx)?;
             let rv = evaluate_expr(right, cx)?;
             Ok(apply_compare(*op, &lv, &rv)?)
         }
-        Expr::Logical { op, left, right } => {
+        BoundExpr::Logical { op, left, right } => {
             let left_val = evaluate_expr(left, cx)?;
             let left_truthy = is_truthy(&left_val)?;
             match op {
@@ -723,7 +724,7 @@ pub(crate) fn evaluate_expr<P: ProcessManager>(
                 }
             }
         }
-        Expr::Not(inner) => Ok(Value::bool(!is_truthy(&evaluate_expr(inner, cx)?)?)),
+        BoundExpr::Not(inner) => Ok(Value::bool(!is_truthy(&evaluate_expr(inner, cx)?)?)),
     }
 }
 
@@ -1451,7 +1452,7 @@ fn evaluate_compiled_math<P: ProcessManager>(
             }
             MathOp::LoadEnv(key) => match cx.state.get_env(key) {
                 Some(v) => stack.push(Value::string(v.to_string())),
-                // Same declared-absent rule as `Expr::Env` above.
+                // Same declared-absent rule as `BoundExpr::Env` above.
                 None => stack.push(Value::string(String::new())),
             },
             MathOp::LoadKeyPath { base, keys } => {
@@ -1841,13 +1842,13 @@ pub(crate) struct ExpandBoundTemplate<'a, P: ProcessManager> {
 /// re-classification). Literal parts arrive already unescaped from
 /// `lower_inline_template`; environment reads arrive pre-split with
 /// their trimmed key; expression bodies arrive pre-bound through
-/// `lower_placeholder`, so the reader matches `BoundExpr` directly.
+/// `lower_placeholder`, so the reader matches `BoundTemplateExpr` directly.
 /// Diagnostics and keys are byte-identical to the legacy string loop
 /// by construction.
 pub(crate) fn expand_bound_template<P: ProcessManager>(
     input: ExpandBoundTemplate<'_, P>,
 ) -> DiagnosticResult<String> {
-    use super::type_binder::{BoundExpr, BoundTemplatePart};
+    use super::type_binder::{BoundTemplateExpr, BoundTemplatePart};
     let template = input.template;
     let env = input.env;
     let state = input.state;
@@ -1899,15 +1900,15 @@ pub(crate) fn expand_bound_template<P: ProcessManager>(
                 }
             }
             BoundTemplatePart::Expr { expr } => match expr {
-                BoundExpr::Empty => {
+                BoundTemplateExpr::Empty => {
                     return Err(args_diag::eval_template_empty_placeholder());
                 }
-                BoundExpr::DollarQualified { alias, name, keys } => {
+                BoundTemplateExpr::DollarQualified { alias, name, keys } => {
                     let base = super::import::resolve_const_ref(state, alias, name)?;
                     let value = descend_value(base, keys)?;
                     output.push_str(&format_value_for_string(&value)?);
                 }
-                BoundExpr::Dollar { base, keys } => {
+                BoundTemplateExpr::Dollar { base, keys } => {
                     // {{ $var }} or {{ $var.path.0 }} : same hard
                     // resolution as expression-position key paths, so
                     // templates and code agree on every error. Bare
@@ -1918,18 +1919,18 @@ pub(crate) fn expand_bound_template<P: ProcessManager>(
                     let value = descend_value(base_value, keys)?;
                     output.push_str(&format_value_for_string(&value)?);
                 }
-                BoundExpr::Invalid { rest } => {
+                BoundTemplateExpr::Invalid { rest } => {
                     return Err(args_diag::eval_template_invalid_key(rest));
                 }
                 // Bare-sigil spellings never resolve (use the `$`
                 // form): one wording owner for every shape.
-                BoundExpr::BareSigil { key } => {
+                BoundTemplateExpr::BareSigil { key } => {
                     return Err(args_diag::eval_template_bare_sigil(key));
                 }
-                BoundExpr::Bare { key } => {
+                BoundTemplateExpr::Bare { key } => {
                     return Err(missing_key(key));
                 }
-                BoundExpr::Call {
+                BoundTemplateExpr::Call {
                     module,
                     name,
                     args: arg_srcs,

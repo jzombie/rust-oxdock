@@ -747,3 +747,47 @@ Moved to `oxdock-types` so far, all verbatim plus path updates:
   -p oxdock-types -p oxdock-parser --all-targets --all-features
   -D warnings` clean, `cargo doc -p oxdock-types -p oxdock-parser`
   under `-D warnings` clean.
+
+### 8.2 Cut 2 execution record (done)
+
+Lowered `Expr` to `BoundExpr`, so bound expressions carry zero raw
+steps:
+
+- Renamed the placeholder `BoundExpr` (template `{{ ... }}` keys)
+  to `BoundTemplateExpr` across `type_binder.rs`, `args.rs`,
+  `native.rs`, and `tests.rs`, freeing the `BoundExpr` name for the
+  full value mirror.
+- Added `BoundExpr` in `type_binder.rs` mirroring every
+  `oxdock_parser::Expr` variant verbatim, except `Block` which
+  carries `Vec<BoundStep>` lowered through `lower_bound_steps`.
+  Added the total owner `lower_bound_expr` (one `Expr` in, one
+  `BoundExpr` out).
+- `BoundArg::Expr`, `BoundArgPart::Expr`, `BoundStepKind::Set`,
+  `Bind`, `Return`, `While`, `If`, `For`, `Switch`, `Call`,
+  `BoundElseIf`, and `BoundSwitchCase` now hold `BoundExpr`.
+  `lower_bound_arg` and `lower_bound_kind` route every position
+  through `lower_bound_expr`.
+- `evaluate_expr`, `push_exec_expr`, `call_func_value`,
+  `handle_return`, `while_with`, and the `IF`/`SWITCH`/`FOR`
+  selection owners now take `&BoundExpr` or `&[BoundExpr]`.
+  `BoundExpr::Block` dispatches through `block_value` with the
+  inline bound body.
+- `block_value` keeps serving the retained bound body (all four
+  tamper and miss pins pass untouched): the site comes from the
+  inline bound body's first step, the bound body from the existing
+  retention, and the raw mirror from a new `raw` field on
+  `SitedBoundBlock` populated by the existing collector. The raw
+  mirror serves only the raw-dependent driver bits (spans, needles,
+  keeper expiry, compound-arm raw bodies) until Cut 3 stamps spans
+  onto `BoundStep`. `IfBound` and `SwitchBound` raw mirrors stay on
+  parser `Expr` by construction.
+- `mcp.rs` builds `Vec<BoundExpr::Literal>` for tool calls.
+  `resolve_arg_at` (raw remote decl path, Cut 4 scope) lowers
+  inline through `lower_bound_expr`, behavior identical.
+- Verified: `cargo check --workspace` clean, `cargo test
+  -p oxdock-core --lib` (831 ok), full `cargo test --workspace
+  --tests --no-fail-fast` green (one flaky net-plugin sandbox
+  test failed in the full run but passes in isolation and on
+  re-run of its suite), `cargo fmt --check` clean, `cargo clippy
+  -p oxdock-core --all-targets --all-features` under `-D warnings`
+  clean, `cargo doc -p oxdock-core` under `-D warnings` clean.

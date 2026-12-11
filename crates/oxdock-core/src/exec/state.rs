@@ -701,6 +701,26 @@ impl RetainedClosure {
             .map(|entry| std::sync::Arc::clone(&entry.body))
     }
 
+    /// Retained raw mirror for one expression-inline block by exact
+    /// first-step site: the single owner for the bound-to-raw block
+    /// projection, sharing one lookup with `bound_block`. Serves the
+    /// raw-dependent driver bits (spans, needles, keeper expiry,
+    /// compound-arm raw bodies) for inline blocks whose bound
+    /// expression carries zero raw steps, until Cut 3 stamps spans
+    /// onto `BoundStep` and drops raw from the driver. Misses return
+    /// `None` and the caller fails closed, never synthetic.
+    pub(super) fn value_block_raw(
+        &self,
+        unit: &str,
+        site: super::type_binder::DefSite,
+    ) -> Option<std::sync::Arc<[oxdock_parser::Step]>> {
+        self.bound_blocks
+            .get(unit)?
+            .iter()
+            .find(|entry| entry.site == site)
+            .map(|entry| std::sync::Arc::clone(&entry.raw))
+    }
+
     /// Retained defining file key for one bare-harvested func
     /// among the executed sites: block-local edges shadow unit-top
     /// edges, last wins within the same level. Single owner for the
