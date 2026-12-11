@@ -9041,13 +9041,17 @@ fn bound_copy_to_host_records_manifest() {
         from: oxdock_parser::Arg::String("guest-log.txt".to_string(), false),
         to: oxdock_parser::Arg::String("host-log.txt".to_string(), false),
     };
-    let mut lowered = super::type_binder::lower_bound_steps(&[Step {
-        guard: None,
-        kind: raw,
-        scope: oxdock_parser::ScopeMarkers::NONE,
-        line: 0,
-        col: 0,
-    }]);
+    let mut lowered = super::type_binder::lower_bound_steps(
+        &[Step {
+            guard: None,
+            kind: raw,
+            scope: oxdock_parser::ScopeMarkers::NONE,
+            line: 0,
+            col: 0,
+        }],
+        &[],
+        false,
+    );
     let (from_host, to_host) = match &lowered[0].kind {
         super::type_binder::BoundStepKind::Copy {
             from_host, to_host, ..
@@ -9882,13 +9886,14 @@ fn bound_bind_serves_expr() {
         .iter()
         .filter_map(|step| {
             if let super::type_binder::BoundStepKind::Bind {
-                var,
-                decl_type,
-                is_const,
-                ..
+                var, tag, is_const, ..
             } = &step.kind
             {
-                Some((var.clone(), decl_type.clone(), *is_const))
+                Some((
+                    var.clone(),
+                    oxdock_parser::render_structural(tag),
+                    *is_const,
+                ))
             } else {
                 None
             }
@@ -9955,24 +9960,29 @@ fn bound_bind_await_joins_task() {
         .get(super::import::ENTRY_UNIT)
         .expect("entry steps retained")
         .clone();
-    let (var, decl_type, is_const, task_var) = bound
+    let (var, tag, is_const, task_var) = bound
         .iter()
         .find_map(|step| {
             if let super::type_binder::BoundStepKind::BindAwait {
                 var,
-                decl_type,
+                tag,
+                deps: _,
                 is_const,
                 task_var,
             } = &step.kind
             {
-                Some((var.clone(), decl_type.clone(), *is_const, task_var.clone()))
+                Some((var.clone(), tag.clone(), *is_const, task_var.clone()))
             } else {
                 None
             }
         })
         .expect("bind-await lowers to BoundStepKind::BindAwait");
     assert_eq!(var, "got", "bind-await out var copies verbatim");
-    assert_eq!(decl_type, "STRING", "bind-await type copies verbatim");
+    assert_eq!(
+        oxdock_parser::render_structural(&tag),
+        "STRING",
+        "bind-await type prebinds to the resolved tag"
+    );
     assert!(!is_const, "let bind-await stays non-const");
     assert_eq!(task_var, "t", "bind-await task var copies verbatim");
     assert!(
@@ -10028,19 +10038,24 @@ fn bound_bind_capture_serves_sink_embed() {
         .find_map(|step| {
             if let super::type_binder::BoundStepKind::BindCapture {
                 var,
-                decl_type,
+                tag,
+                deps: _,
                 is_const,
                 cmd,
             } = &mut step.kind
             {
-                Some((var, decl_type, is_const, cmd.as_mut()))
+                Some((var, tag, is_const, cmd.as_mut()))
             } else {
                 None
             }
         })
         .expect("capture lowers to BoundStepKind::BindCapture");
     assert_eq!(capture.0.as_str(), "got", "capture var copies verbatim");
-    assert_eq!(capture.1.as_str(), "STRING", "capture type copies verbatim");
+    assert_eq!(
+        oxdock_parser::render_structural(capture.1),
+        "STRING",
+        "capture type prebinds to the resolved tag"
+    );
     assert!(!*capture.2, "let capture stays non-const");
     let super::type_binder::BoundStepKind::Echo(arg) = capture.3 else {
         panic!("capture inner lowers to bound Echo, got {:?}", capture.3);
@@ -10184,12 +10199,13 @@ fn bound_bind_async_serves_return_value() {
         .find_map(|step| {
             if let super::type_binder::BoundStepKind::BindAsync {
                 var,
-                decl_type,
+                tag,
+                deps: _,
                 is_const,
                 body,
             } = &mut step.kind
             {
-                Some((var, decl_type, is_const, body))
+                Some((var, tag, is_const, body))
             } else {
                 None
             }
@@ -10197,9 +10213,9 @@ fn bound_bind_async_serves_return_value() {
         .expect("async lowers to BoundStepKind::BindAsync");
     assert_eq!(task.0.as_str(), "t", "async var copies verbatim");
     assert_eq!(
-        task.1.as_str(),
+        oxdock_parser::render_structural(task.1),
         "HANDLE<STRING>",
-        "async type copies verbatim"
+        "async type prebinds to the resolved tag"
     );
     assert!(!*task.2, "let async stays non-const");
     assert_eq!(task.3.len(), 1, "async body keeps its length");
@@ -11142,7 +11158,7 @@ fn bound_body_returns_value_sees_block_scoped_return() {
     // guarded block silently yielded the void-task zero instead of
     // failing loudly on fallthrough.
     let steps = crate::parse_script("[env:A] { RETURN \"ok\" }\n").expect("parse ok");
-    let bound = super::type_binder::lower_bound_steps(&steps);
+    let bound = super::type_binder::lower_bound_steps(&steps, &[], false);
     assert!(super::type_binder::bound_body_returns_value(&bound));
     let fell_off = crate::parse_script(indoc! {r#"
         INHERIT_ENV [OXDOCK_UNSET_GUARD_XYZ]
@@ -11525,7 +11541,7 @@ fn bound_break_propagates_flow() {
         StepKind::While { body, .. } => body.clone(),
         other => panic!("expected WHILE, got {other:?}"),
     };
-    let lowered = super::type_binder::lower_bound_steps(&body);
+    let lowered = super::type_binder::lower_bound_steps(&body, &[], false);
     assert!(
         matches!(lowered[0].kind, super::type_binder::BoundStepKind::Break),
         "break lowers to BoundStepKind::Break",
@@ -11558,7 +11574,7 @@ fn bound_continue_propagates_flow() {
         StepKind::While { body, .. } => body.clone(),
         other => panic!("expected WHILE, got {other:?}"),
     };
-    let lowered = super::type_binder::lower_bound_steps(&body);
+    let lowered = super::type_binder::lower_bound_steps(&body, &[], false);
     assert!(
         matches!(lowered[0].kind, super::type_binder::BoundStepKind::Continue),
         "continue lowers to BoundStepKind::Continue",
@@ -11595,7 +11611,7 @@ fn bound_return_serves_expr() {
         StepKind::FuncDef { body, .. } => body.clone(),
         other => panic!("expected FUNC, got {other:?}"),
     };
-    let lowered = super::type_binder::lower_bound_steps(&body);
+    let lowered = super::type_binder::lower_bound_steps(&body, &[], false);
     assert!(
         matches!(
             lowered[0].kind,
@@ -11610,7 +11626,8 @@ fn bound_return_serves_expr() {
     let flow = run_handbuilt_bound(vec![
         super::type_binder::BoundStepKind::Bind {
             var: "who".to_string(),
-            decl_type: "STRING".to_string(),
+            tag: oxdock_parser::TypeTag::String,
+            deps: Vec::new(),
             is_const: false,
             expr: super::type_binder::BoundExpr::Literal(oxdock_parser::Value::string(
                 "world".to_string(),
@@ -14332,7 +14349,7 @@ fn bound_with_io_block_serves_unexpanded_error() {
         line: 0,
         col: 0,
     }];
-    let bound = super::type_binder::lower_bound_steps(&raw);
+    let bound = super::type_binder::lower_bound_steps(&raw, &[], false);
     let lowered = bound
         .iter()
         .find_map(|step| {
@@ -14517,7 +14534,7 @@ fn bound_isolated_inherit_env_serves_snapshot() {
         line: 0,
         col: 0,
     }];
-    let bound = super::type_binder::lower_bound_steps(&raw);
+    let bound = super::type_binder::lower_bound_steps(&raw, &[], false);
     let keys = bound.iter().find_map(|step| {
         if let super::type_binder::BoundStepKind::IsolatedInheritEnv { keys } = &step.kind {
             Some(keys.clone())
@@ -18648,10 +18665,12 @@ fn unit_top_alias_tag_skips_non_unit_top_rows() {
 
 #[test]
 fn sited_type_harvest_skipped_guard_fails_closed() {
-    // Skipped `[env:SKIP]` bare type harvest with the file loaded
-    // under an alias: execution fails closed as unknown type, while
-    // the retained sited edge exists but resolves through no
-    // executed site.
+    // Prebound gate pin for skipped bare harvests: the unit-top
+    // `LET` statically binds the skipped harvest's tag, but its deps
+    // name the unexecuted site, so dispatch fails closed with the
+    // gate key instead of binding under the skipped shape. The
+    // retained sited edge still exists (second half below) but
+    // resolves through no executed site.
     let fs = MockFs::new();
     seed_lib(
         &fs,
@@ -18669,9 +18688,10 @@ fn sited_type_harvest_skipped_guard_fails_closed() {
         LET $v: T = "x"
     "#});
     let err = run_expect_err(Box::new(fs.clone()), &steps, MockProcessManager::default());
+    let rendered = format!("{err:#}");
     assert!(
-        format!("{err:#}").contains("unknown type"),
-        "skipped type harvest must fail closed, got: {err:#}"
+        rendered.contains("did not execute"),
+        "skipped type harvest must fail closed at the prebound gate: {rendered}"
     );
     let mut state = create_exec_state(fs);
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
@@ -19612,8 +19632,8 @@ fn retained_closure_skipped_import_let_fails_closed() {
     let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
     let rendered = format!("{err:#}");
     assert!(
-        rendered.contains("unknown type"),
-        "skipped import must fail closed: {rendered}"
+        rendered.contains("did not execute"),
+        "skipped import must fail closed at the prebound gate: {rendered}"
     );
 }
 
@@ -19718,11 +19738,12 @@ fn retained_closure_skipped_import_func_fails_closed() {
 
 #[test]
 fn block_let_skipped_import_fails_closed_after_env_flip() {
-    // Non-unit-top declarations never serve the unit-top cache gate:
-    // every unit-top import here is unconditional and executed (gate
-    // true), the block `IMPORT` is skipped, `ENV` flips the guard, and
-    // the block `LET` referencing the never-imported type fails closed
-    // at runtime instead of stamping the stale compile-time tag.
+    // Prebound gate pin: the block `LET` carries the bind-time tag
+    // plus the skipped frame import as a dep, so dispatch fails
+    // closed with the gate key instead of binding under a type the
+    // skipped import never established. The unit-top imports are all
+    // unconditional and executed, but the tag observed the skipped
+    // block harvest, and only executed deps pass the gate.
     let fs = MockFs::new();
     seed_lib(
         &fs,
@@ -19751,7 +19772,7 @@ fn block_let_skipped_import_fails_closed_after_env_flip() {
         Ok(_) => panic!("unimported block type must fail"),
         Err(err) => err,
     };
-    assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
+    assert_eq!(err.key(), diagnostics::KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT);
 }
 
 #[test]
@@ -19791,14 +19812,479 @@ fn block_for_skipped_import_fails_closed_after_env_flip() {
 }
 
 #[test]
+fn isolated_single_line_binds_distinct_tags() {
+    // Distinct-site pin for single-line compounds: two isolated
+    // blocks on different lines carry distinct sites and bind
+    // distinct tags. Hand-built `(0, 0)` siblings are covered by
+    // the synthetic cursor pin below.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        ISOLATED { LET $x: INT = 1 }
+        ISOLATED { LET $x: STRING = "hello" }
+        LET $done: STRING = "ok"
+    "#});
+    run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("distinct isolated single-line binds must not collide");
+}
+
+#[test]
+fn synthetic_zero_zero_sibling_blocks_bind_distinct_tags() {
+    // Hand-built `(0, 0)` pin: sibling scopes sharing synthetic
+    // coordinates still consume distinct bind rows in walk order
+    // via the per-key cursor, so the second block binds STRING.
+    let mk_bind = |ty: &str, val: Expr| Step {
+        guard: None,
+        kind: StepKind::Bind {
+            var: "$x".to_string(),
+            decl_type: ty.to_string(),
+            is_const: false,
+            rhs: oxdock_parser::BindRhs::Expr(val),
+        },
+        scope: oxdock_parser::ScopeMarkers::NONE,
+        line: 0,
+        col: 0,
+    };
+    let steps = vec![
+        Step {
+            guard: None,
+            kind: StepKind::Isolated {
+                body: vec![mk_bind("INT", Expr::Literal(oxdock_types::Value::int(1)))],
+            },
+            scope: oxdock_parser::ScopeMarkers::NONE,
+            line: 0,
+            col: 0,
+        },
+        Step {
+            guard: None,
+            kind: StepKind::Isolated {
+                body: vec![mk_bind(
+                    "STRING",
+                    Expr::Literal(oxdock_types::Value::string("hello".to_string())),
+                )],
+            },
+            scope: oxdock_parser::ScopeMarkers::NONE,
+            line: 0,
+            col: 0,
+        },
+    ];
+    run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("synthetic zero-zero sibling binds must not collide");
+}
+
+#[test]
+fn transitive_local_alias_skipped_import_fails_closed() {
+    // Transitive alias pin: `LOCAL = EXT` consults the skipped
+    // `EXT` harvest through expansion, so the gate names the
+    // unexecuted import instead of trusting the static shape.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE EXT = STRING
+            EXPORT [TYPE EXT]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        ENV LOAD_LIB = ""
+        [env:LOAD_LIB] IMPORT [TYPE EXT FROM "lib.oxfile"]
+        TYPE LOCAL = EXT
+        LET $v: LOCAL = "hello"
+    "#});
+    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("did not execute"),
+        "transitive alias must fail closed at the gate: {rendered}"
+    );
+}
+
+#[test]
+fn disjoint_dynamic_guarded_imports_succeed_either_branch() {
+    // Disjunction pin: mutually exclusive dynamic imports with the
+    // same shape form one `ImportAny` clause, so either branch
+    // executes cleanly instead of demanding both.
+    for (prod, val) in [("", "dev"), ("1", "prod")] {
+        let fs = MockFs::new();
+        seed_lib(
+            &fs,
+            "dev.oxfile",
+            indoc! {r#"
+                TYPE T = STRING
+                EXPORT [TYPE T]
+            "#},
+        );
+        seed_lib(
+            &fs,
+            "prod.oxfile",
+            indoc! {r#"
+                TYPE T = STRING
+                EXPORT [TYPE T]
+            "#},
+        );
+        let src = format!(
+            "IMPORT [STD]\nENV PROD = \"{prod}\"\n[not(env:PROD)] IMPORT [TYPE T FROM \"dev.oxfile\"]\n[env:PROD] IMPORT [TYPE T FROM \"prod.oxfile\"]\nLET $x: T = \"hello\"\nLET $v: STRING = \"{val}\"\n"
+        );
+        let steps = parse_entry(&src);
+        run_steps_with_manager(
+            Box::new(fs),
+            &steps,
+            MockProcessManager::default(),
+            ExecIo::new(),
+        )
+        .unwrap_or_else(|err| panic!("disjoint branch prod={prod:?} must pass: {err:#}"));
+    }
+}
+
+#[test]
+fn nested_shape_filtered_shadow_fails_closed_when_guard_off() {
+    // Shape filter pin: the inner `STRING` shadow wins over the
+    // outer `INT`, so with the guard off the gate fails closed
+    // instead of silently falling back to the outer shape.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxfile",
+        indoc! {r#"
+            TYPE T = INT
+            EXPORT [TYPE T]
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "b.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        ENV FLIP = ""
+        IMPORT [TYPE T FROM "a.oxfile"]
+        LET $go: BOOL = true
+        IF $go {
+            [env:FLIP] IMPORT [TYPE T FROM "b.oxfile"]
+            LET $x: T = "hello"
+        }
+    "#});
+    // Guard off: the inner STRING import never executes, but the
+    // unguarded LET observes its shadow. The gate fails closed
+    // instead of falling back to the outer INT shape.
+    let err = match run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("shadowed unguarded LET must fail closed"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        err.key(),
+        diagnostics::KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT,
+        "shadowed unguarded LET must fail closed: {err:?}"
+    );
+}
+
+#[test]
+fn multi_import_conjunctive_gate_fails_closed_when_one_skipped() {
+    // CNF pin: `MAP<a: A, b: B>` consults two imports. Both clauses
+    // must hold; skipping `B` fails closed instead of passing via `A`.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "a.oxfile",
+        indoc! {r#"
+            TYPE A = STRING
+            EXPORT [TYPE A]
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "b.oxfile",
+        indoc! {r#"
+            TYPE B = INT
+            EXPORT [TYPE B]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        ENV SKIP = ""
+        IMPORT [TYPE A FROM "a.oxfile"]
+        [env:SKIP] IMPORT [TYPE B FROM "b.oxfile"]
+        LET $v: MAP<a: A, b: B> = {a: "hi", b: 1}
+    "#});
+    let err = match run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("skipped B must fail closed"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        err.key(),
+        diagnostics::KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT,
+        "conjunctive multi-import must fail closed: {err:?}"
+    );
+}
+
+#[test]
+fn same_scope_overwrite_fails_closed_not_leaked() {
+    // Same-scope overwrite pin: two unit-top harvests for `T` with
+    // different shapes fail closed at bind (collision) instead of
+    // leaking either shape. Any error proves no silent bind.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "int.oxfile",
+        indoc! {r#"
+            TYPE T = INT
+            EXPORT [TYPE T]
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "str.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        ENV FLIP = ""
+        IMPORT [TYPE T FROM "int.oxfile"]
+        [env:FLIP] IMPORT [TYPE T FROM "str.oxfile"]
+        LET $x: T = "hello"
+    "#});
+    let result = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    );
+    assert!(
+        result.is_err(),
+        "same-scope overwrite must fail closed, never bind"
+    );
+}
+
+#[test]
+fn alias_shape_mismatch_fails_closed_not_leaked() {
+    // Alias shape pin: `LIB::T` with conflicting INT vs STRING
+    // providers fails closed at bind (ambiguous) instead of leaking
+    // the executed INT shape for a STRING value.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "int.oxfile",
+        indoc! {r#"
+            TYPE T = INT
+            EXPORT [TYPE T]
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "str.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    // Duplicate alias `LIB` fails closed at parse time (no silent
+    // overwrite), proving the conflicting shapes never reach binding.
+    let parsed = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        ENV FLIP = ""
+        IMPORT ["int.oxfile" AS LIB]
+        [env:FLIP] IMPORT ["str.oxfile" AS LIB]
+        LET $x: LIB::T = "hello"
+    "#});
+    assert!(
+        parsed.is_err(),
+        "duplicate alias must fail closed at parse, never bind"
+    );
+}
+
+#[test]
+fn unit_top_alias_shadowed_by_block_import_fails_closed() {
+    // Frame shadows local pin: unit-top `TYPE T = INT` shadowed by a
+    // block `STRING` harvest. The unguarded LET observes the frame
+    // region, so with the guard off it fails closed (static
+    // exact_mismatch when the local wins, gate when the frame wins)
+    // instead of binding the wrong shape.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "str.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        ENV FLIP = ""
+        TYPE T = INT
+        LET $go: BOOL = true
+        IF $go {
+            [env:FLIP] IMPORT [TYPE T FROM "str.oxfile"]
+            LET $x: T = "hello"
+        }
+    "#});
+    let result = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    );
+    assert!(
+        result.is_err(),
+        "shadowed local must fail closed, never bind"
+    );
+}
+
+#[test]
+fn block_guarded_type_alias_fails_closed_when_guard_off() {
+    // Block-guarded TYPE pin: a `TYPE` inside any braced body is
+    // rejected at parse time (`must appear at top level`), so a
+    // guarded alias never reaches binding to leak.
+    let parsed = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        ENV DEFINE_A = ""
+        [env:DEFINE_A] {
+            TYPE A = INT
+        }
+        LET $v: A = 1
+    "#});
+    assert!(
+        parsed.is_err(),
+        "TYPE inside a block must fail closed at parse, never bind"
+    );
+}
+
+#[test]
+fn if_branches_same_named_lets_bind_distinctly() {
+    // If branch cursor pin: same-named LETs in `then` and `else`
+    // bodies consume distinct rows in walk order via the per-key
+    // cursor, proving body order alignment without cond
+    // interference.
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        LET $go: BOOL = true
+        IF $go {
+            LET $x: INT = 1
+        } ELSE {
+            LET $x: STRING = "hello"
+        }
+        LET $done: STRING = "ok"
+    "#});
+    run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("if branches with same-named lets must bind distinctly");
+}
+
+#[test]
+fn remote_dead_copy_with_let_lowes_without_panic() {
+    // Dead transfer pin: a statically dead `[bool:false]` COPY
+    // inside REMOTE never lowers its inner LET, so compilation
+    // reaches runtime (failing on the missing session, never
+    // panicking in the transfer collector).
+    let fs = MockFs::new();
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        REMOTE target [] {
+            [bool:false] COPY --from-host ({ LET $x: INT = 1; RETURN "a" }) "b"
+            ECHO "ok"
+        }
+    "#});
+    let err = match run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("remote without session must fail"),
+        Err(err) => err,
+    };
+    assert!(
+        format!("{err:#}").contains("no registered session"),
+        "dead transfer must lower without panic, failing only on session: {err:#}"
+    );
+}
+
+#[test]
+fn with_io_wrapped_bind_with_inner_let_binds() {
+    // WithIo descent pin via hand-built steps (parser rejects
+    // `WITH_IO LET`): a wrapped bind whose async body declares an
+    // inner LET binds both rows, proving the scope and bind walks
+    // peel `WithIo` identically instead of missing the inner row
+    // and panicking in `bind_tag_for_site`.
+    let inner = Step {
+        guard: None,
+        kind: StepKind::Bind {
+            var: "$inner".to_string(),
+            decl_type: "INT".to_string(),
+            is_const: false,
+            rhs: oxdock_parser::BindRhs::Expr(Expr::Literal(oxdock_types::Value::int(1))),
+        },
+        scope: oxdock_parser::ScopeMarkers::NONE,
+        line: 0,
+        col: 0,
+    };
+    let outer_bind = StepKind::Bind {
+        var: "$t".to_string(),
+        decl_type: "HANDLE<VOID>".to_string(),
+        is_const: false,
+        rhs: oxdock_parser::BindRhs::Async(vec![inner]),
+    };
+    let steps = vec![Step {
+        guard: None,
+        kind: StepKind::WithIo {
+            bindings: Vec::new(),
+            cmd: Box::new(outer_bind),
+        },
+        scope: oxdock_parser::ScopeMarkers::NONE,
+        line: 0,
+        col: 0,
+    }];
+    run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("with-io wrapped bind with inner let must bind");
+}
+
+#[test]
 fn block_let_disjoint_harvest_flip_fails_closed() {
-    // Shadowing harvest across levels with an `ENV` flip between import
-    // and use: the unit-top `T = INT` executes unconditionally (gate
-    // true), the block `T = STRING` import is skipped, and the block
-    // `LET` statically binds the skipped shadow. The block declaration
-    // misses the unit-top cache gate, the spelling resolves to `INT`,
-    // and the `"hello"` value fails closed instead of binding the
-    // skipped harvest's compile-time tag.
+    // Prebound gate pin for shadowing harvests across levels: the
+    // block `LET` statically binds the skipped `STRING` shadow, but
+    // its deps name the skipped frame import, so dispatch fails
+    // closed with the gate key instead of binding `"hello"` under
+    // the shadow or silently falling back to the unit-top `INT`.
+    // Either silent outcome would hide the skipped import.
     let fs = MockFs::new();
     seed_lib(
         &fs,
@@ -19836,7 +20322,7 @@ fn block_let_disjoint_harvest_flip_fails_closed() {
         Ok(_) => panic!("flipped harvest must fail closed"),
         Err(err) => err,
     };
-    assert_eq!(err.key(), diagnostics::KEY_DSL_COERCE_TYPE_MISMATCH);
+    assert_eq!(err.key(), diagnostics::KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT);
 }
 
 #[test]
@@ -27200,6 +27686,8 @@ fn capture_bind_serves_bound_tag_without_spelling() {
             is_unit_top: true,
             is_const: false,
             site: super::type_binder::DefSite::new(LINE, COL),
+            is_bind: true,
+            deps: Vec::new(),
         }],
     );
     let mut state = create_exec_state(MockFs::new());
@@ -27210,10 +27698,32 @@ fn capture_bind_serves_bound_tag_without_spelling() {
         is_const: false,
         rhs: BindRhs::Capture(Box::new(StepKind::Echo("hi".into()))),
     };
-    // Mismatched coordinates miss the retained bind and fall back
-    // to the spelling, which fails closed on the unknown name.
+    // Prebound tag pin: lowering resolves the tag from the bind walk
+    // row at these exact coordinates, ignoring the unresolvable
+    // spelling entirely. Dispatch then serves the tag with no
+    // spelling resolution and no coordinate lookup: even a
+    // mismatched step site binds successfully, proving the tag rides
+    // the kind, not the coordinates.
+    let binds = [BoundBind {
+        slot: SlotId(0),
+        name: "s".to_string(),
+        tag: oxdock_parser::TypeTag::String,
+        scope: ScopeId(0),
+        is_unit_top: true,
+        is_const: false,
+        site: super::type_binder::DefSite::new(LINE, COL),
+        is_bind: true,
+        deps: Vec::new(),
+    }];
+    let bound_kind = super::type_binder::lower_bound_kind(
+        &kind,
+        super::type_binder::DefSite::new(LINE, COL),
+        &binds,
+        &mut std::collections::HashMap::new(),
+        false,
+    );
     let mut proc = MockProcessManager::default();
-    let err = super::steps::dispatch_bound_kind(
+    let flow = super::steps::dispatch_bound_kind(
         super::steps::StepCtx {
             state: &mut state,
             process: &mut proc,
@@ -27227,36 +27737,12 @@ fn capture_bind_serves_bound_tag_without_spelling() {
             site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
         },
         super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(&kind),
+            kind: &bound_kind,
             idx: 0,
             generation: 0,
         },
     )
-    .expect_err("mismatched coordinates must fall back to spelling");
-    assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
-    // Exact coordinates serve the retained `STRING` tag with no
-    // spelling resolution, binding the captured stdout.
-    let mut proc = MockProcessManager::default();
-    let flow = super::steps::dispatch_bound_kind(
-        super::steps::StepCtx {
-            state: &mut state,
-            process: &mut proc,
-            stdin: CommandStdin::Null,
-            expose_stdin: false,
-            out: None,
-            err: None,
-            out_pipe: None,
-            stdin_pipe: None,
-            tty: None,
-            site: super::type_binder::DefSite::new(LINE, COL),
-        },
-        super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(&kind),
-            idx: 0,
-            generation: 0,
-        },
-    )
-    .expect("bound tag serves the capture without spelling");
+    .expect("prebound tag serves the capture without spelling or coordinates");
     assert!(matches!(flow, super::steps::Flow::Done));
     let (tag, value) = state.get_var_typed("s").expect("capture binds $s");
     assert!(
@@ -27316,6 +27802,8 @@ fn async_bind_serves_bound_tag_without_spelling() {
             is_unit_top: true,
             is_const: false,
             site: super::type_binder::DefSite::new(LINE, COL),
+            is_bind: true,
+            deps: Vec::new(),
         }],
     );
     let mut state = create_exec_state(MockFs::new());
@@ -27326,10 +27814,30 @@ fn async_bind_serves_bound_tag_without_spelling() {
         is_const: false,
         rhs: BindRhs::Async(Vec::new()),
     };
-    // Mismatched coordinates miss the retained bind and fall back
-    // to the spelling, which fails closed on the unknown name.
+    // Prebound tag pin: lowering resolves the handle tag from the
+    // bind walk row, ignoring the unresolvable spelling. Dispatch
+    // serves it with no spelling resolution and no coordinate
+    // lookup, so even a mismatched step site binds the handle.
+    let binds = [BoundBind {
+        slot: SlotId(0),
+        name: "t".to_string(),
+        tag: oxdock_parser::TypeTag::HandleOf(Arc::new(oxdock_parser::TypeTag::Void)),
+        scope: ScopeId(0),
+        is_unit_top: true,
+        is_const: false,
+        site: super::type_binder::DefSite::new(LINE, COL),
+        is_bind: true,
+        deps: Vec::new(),
+    }];
+    let bound_kind = super::type_binder::lower_bound_kind(
+        &kind,
+        super::type_binder::DefSite::new(LINE, COL),
+        &binds,
+        &mut std::collections::HashMap::new(),
+        false,
+    );
     let mut proc = MockProcessManager::default();
-    let err = super::steps::dispatch_bound_kind(
+    let flow = super::steps::dispatch_bound_kind(
         super::steps::StepCtx {
             state: &mut state,
             process: &mut proc,
@@ -27343,36 +27851,12 @@ fn async_bind_serves_bound_tag_without_spelling() {
             site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
         },
         super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(&kind),
+            kind: &bound_kind,
             idx: 0,
             generation: 0,
         },
     )
-    .expect_err("mismatched coordinates must fall back to spelling");
-    assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
-    // Exact coordinates serve the retained handle tag with no
-    // spelling resolution, binding the spawned task handle.
-    let mut proc = MockProcessManager::default();
-    let flow = super::steps::dispatch_bound_kind(
-        super::steps::StepCtx {
-            state: &mut state,
-            process: &mut proc,
-            stdin: CommandStdin::Null,
-            expose_stdin: false,
-            out: None,
-            err: None,
-            out_pipe: None,
-            stdin_pipe: None,
-            tty: None,
-            site: super::type_binder::DefSite::new(LINE, COL),
-        },
-        super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(&kind),
-            idx: 0,
-            generation: 0,
-        },
-    )
-    .expect("bound tag serves the async spawn without spelling");
+    .expect("prebound tag serves the async spawn without spelling or coordinates");
     assert!(matches!(flow, super::steps::Flow::Done));
     let (tag, value) = state.get_var_typed("t").expect("async binds $t");
     assert!(
@@ -27436,6 +27920,8 @@ fn await_bind_serves_bound_tag_without_spelling() {
                 is_unit_top: true,
                 is_const: false,
                 site: super::type_binder::DefSite::new(T_LINE, T_COL),
+                is_bind: true,
+                deps: Vec::new(),
             },
             BoundBind {
                 slot: SlotId(1),
@@ -27445,6 +27931,8 @@ fn await_bind_serves_bound_tag_without_spelling() {
                 is_unit_top: true,
                 is_const: false,
                 site: super::type_binder::DefSite::new(O_LINE, O_COL),
+                is_bind: true,
+                deps: Vec::new(),
             },
         ],
     );
@@ -27463,13 +27951,47 @@ fn await_bind_serves_bound_tag_without_spelling() {
             task_var: "t".to_string(),
         },
     };
-    // Each join attempt consumes its task, so the miss and hit run
-    // on fresh spawns; otherwise the miss would reap the task and
-    // the hit would fail with task-not-found instead of the tag.
+    // Prebound tag pin: both headers lower from the bind walk
+    // rows, ignoring the unresolvable spellings. Dispatch serves the
+    // tags with no spelling resolution and no coordinate lookup: even
+    // a mismatched join site binds the zero value, proving the tags
+    // ride the kinds, not the coordinates. An empty async body never
+    // returns, so the join takes the zero-value branch.
+    let binds = [
+        BoundBind {
+            slot: SlotId(0),
+            name: "t".to_string(),
+            tag: oxdock_parser::TypeTag::HandleOf(Arc::new(oxdock_parser::TypeTag::Void)),
+            scope: ScopeId(0),
+            is_unit_top: true,
+            is_const: false,
+            site: super::type_binder::DefSite::new(T_LINE, T_COL),
+            is_bind: true,
+            deps: Vec::new(),
+        },
+        BoundBind {
+            slot: SlotId(1),
+            name: "o".to_string(),
+            tag: oxdock_parser::TypeTag::Int,
+            scope: ScopeId(0),
+            is_unit_top: true,
+            is_const: false,
+            site: super::type_binder::DefSite::new(O_LINE, O_COL),
+            is_bind: true,
+            deps: Vec::new(),
+        },
+    ];
     let run_join = |site: super::type_binder::DefSite, idx: usize| {
         let mut state = create_exec_state(MockFs::new());
         state.closure = std::sync::Arc::clone(&retained);
         let mut proc = MockProcessManager::default();
+        let spawn_kind = super::type_binder::lower_bound_kind(
+            &spawn,
+            super::type_binder::DefSite::new(T_LINE, T_COL),
+            &binds,
+            &mut std::collections::HashMap::new(),
+            false,
+        );
         let flow = super::steps::dispatch_bound_kind(
             super::steps::StepCtx {
                 state: &mut state,
@@ -27484,13 +28006,20 @@ fn await_bind_serves_bound_tag_without_spelling() {
                 site: super::type_binder::DefSite::new(T_LINE, T_COL),
             },
             super::steps::BoundDispatch {
-                kind: &super::type_binder::lower_bound_kind(&spawn),
+                kind: &spawn_kind,
                 idx: 0,
                 generation: 0,
             },
         )
-        .expect("async spawn binds through the bound tag");
+        .expect("async spawn binds through the prebound tag");
         assert!(matches!(flow, super::steps::Flow::Done));
+        let join_kind = super::type_binder::lower_bound_kind(
+            &join,
+            super::type_binder::DefSite::new(O_LINE, O_COL),
+            &binds,
+            &mut std::collections::HashMap::new(),
+            false,
+        );
         let mut proc = MockProcessManager::default();
         match super::steps::dispatch_bound_kind(
             super::steps::StepCtx {
@@ -27506,7 +28035,7 @@ fn await_bind_serves_bound_tag_without_spelling() {
                 site,
             },
             super::steps::BoundDispatch {
-                kind: &super::type_binder::lower_bound_kind(&join),
+                kind: &join_kind,
                 idx,
                 generation: 0,
             },
@@ -27518,21 +28047,13 @@ fn await_bind_serves_bound_tag_without_spelling() {
             Err(err) => Err(err),
         }
     };
-    // Mismatched coordinates miss the retained bind and fall back
-    // to the spelling, which fails closed on the unknown name.
-    let err = match run_join(
+    // A mismatched join site still binds: the tag rides the kind.
+    let state = match run_join(
         super::type_binder::DefSite::new(O_LINE + 100, O_COL + 100),
         1,
     ) {
-        Ok(_) => panic!("mismatched coordinates must fall back to spelling"),
-        Err(err) => err,
-    };
-    assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
-    // Exact coordinates serve the retained `INT` tag with no
-    // spelling resolution, binding the join zero value.
-    let state = match run_join(super::type_binder::DefSite::new(O_LINE, O_COL), 2) {
         Ok(state) => state,
-        Err(err) => panic!("bound tag serves the await join: {err:?}"),
+        Err(err) => panic!("prebound tag serves the await join without coordinates: {err:?}"),
     };
     let (tag, value) = state.get_var_typed("o").expect("await binds $o");
     assert!(
@@ -27600,6 +28121,8 @@ fn for_loop_serves_bound_tags_without_spelling() {
                 is_unit_top: true,
                 is_const: false,
                 site: super::type_binder::DefSite::new(LINE, COL),
+                is_bind: true,
+                deps: Vec::new(),
             },
             BoundBind {
                 slot: SlotId(1),
@@ -27609,6 +28132,8 @@ fn for_loop_serves_bound_tags_without_spelling() {
                 is_unit_top: true,
                 is_const: false,
                 site: super::type_binder::DefSite::new(LINE, COL),
+                is_bind: true,
+                deps: Vec::new(),
             },
             BoundBind {
                 slot: SlotId(2),
@@ -27618,6 +28143,8 @@ fn for_loop_serves_bound_tags_without_spelling() {
                 is_unit_top: true,
                 is_const: false,
                 site: super::type_binder::DefSite::new(LINE, COL),
+                is_bind: true,
+                deps: Vec::new(),
             },
             BoundBind {
                 slot: SlotId(3),
@@ -27627,6 +28154,8 @@ fn for_loop_serves_bound_tags_without_spelling() {
                 is_unit_top: true,
                 is_const: false,
                 site: super::type_binder::DefSite::new(LINE, COL),
+                is_bind: true,
+                deps: Vec::new(),
             },
         ],
     );
@@ -27657,7 +28186,13 @@ fn for_loop_serves_bound_tags_without_spelling() {
             site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
         },
         super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(&kind),
+            kind: &super::type_binder::lower_bound_kind(
+                &kind,
+                super::type_binder::DefSite::unknown(),
+                &[],
+                &mut std::collections::HashMap::new(),
+                false,
+            ),
             idx: 0,
             generation: 0,
         },
@@ -27681,7 +28216,13 @@ fn for_loop_serves_bound_tags_without_spelling() {
             site: super::type_binder::DefSite::new(LINE, COL),
         },
         super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(&kind),
+            kind: &super::type_binder::lower_bound_kind(
+                &kind,
+                super::type_binder::DefSite::unknown(),
+                &[],
+                &mut std::collections::HashMap::new(),
+                false,
+            ),
             idx: 0,
             generation: 0,
         },
@@ -27717,7 +28258,13 @@ fn for_loop_serves_bound_tags_without_spelling() {
             site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
         },
         super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(&map_kind),
+            kind: &super::type_binder::lower_bound_kind(
+                &map_kind,
+                super::type_binder::DefSite::unknown(),
+                &[],
+                &mut std::collections::HashMap::new(),
+                false,
+            ),
             idx: 1,
             generation: 0,
         },
@@ -27739,7 +28286,13 @@ fn for_loop_serves_bound_tags_without_spelling() {
             site: super::type_binder::DefSite::new(LINE, COL),
         },
         super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(&map_kind),
+            kind: &super::type_binder::lower_bound_kind(
+                &map_kind,
+                super::type_binder::DefSite::unknown(),
+                &[],
+                &mut std::collections::HashMap::new(),
+                false,
+            ),
             idx: 2,
             generation: 0,
         },
@@ -27819,7 +28372,13 @@ fn define_func_serves_bound_sig_without_spelling() {
             site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
         },
         super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(&kind),
+            kind: &super::type_binder::lower_bound_kind(
+                &kind,
+                super::type_binder::DefSite::unknown(),
+                &[],
+                &mut std::collections::HashMap::new(),
+                false,
+            ),
             idx: 0,
             generation: 0,
         },
@@ -27843,7 +28402,13 @@ fn define_func_serves_bound_sig_without_spelling() {
             site: super::type_binder::DefSite::new(LINE, COL),
         },
         super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(&kind),
+            kind: &super::type_binder::lower_bound_kind(
+                &kind,
+                super::type_binder::DefSite::unknown(),
+                &[],
+                &mut std::collections::HashMap::new(),
+                false,
+            ),
             idx: 1,
             generation: 0,
         },
@@ -27946,7 +28511,13 @@ fn define_nested_func_serves_bound_sig_without_spelling() {
             site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
         },
         super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(&kind),
+            kind: &super::type_binder::lower_bound_kind(
+                &kind,
+                super::type_binder::DefSite::unknown(),
+                &[],
+                &mut std::collections::HashMap::new(),
+                false,
+            ),
             idx: 0,
             generation: 0,
         },
@@ -27970,7 +28541,13 @@ fn define_nested_func_serves_bound_sig_without_spelling() {
             site: super::type_binder::DefSite::new(LINE, COL),
         },
         super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(&kind),
+            kind: &super::type_binder::lower_bound_kind(
+                &kind,
+                super::type_binder::DefSite::unknown(),
+                &[],
+                &mut std::collections::HashMap::new(),
+                false,
+            ),
             idx: 1,
             generation: 0,
         },
@@ -28063,7 +28640,13 @@ fn retention_sources_script_describe_over_registry() {
             site: super::type_binder::DefSite::new(LINE, COL),
         },
         super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(&kind),
+            kind: &super::type_binder::lower_bound_kind(
+                &kind,
+                super::type_binder::DefSite::unknown(),
+                &[],
+                &mut std::collections::HashMap::new(),
+                false,
+            ),
             idx: 0,
             generation: 0,
         },
@@ -28231,7 +28814,7 @@ fn seeded_cross_unit_frame(seed: CrossUnitFrameSeed<'_>) -> ExecState<MockProces
                 params: Vec::new(),
                 return_type: String::new(),
                 is_async: false,
-                body: super::type_binder::lower_bound_steps(&seed.body),
+                body: super::type_binder::lower_bound_steps(&seed.body, &[], false),
             },
         }],
     );
@@ -28379,6 +28962,20 @@ fn frame_walk_serves_bound_sig_without_spelling() {
                 args: vec![arg],
             }),
         };
+        // Prebound test header: the harness Bind carries its resolved
+        // tag from this row (site matches the lowering site below),
+        // so dispatch never re-resolves the spelling.
+        let out_binds = [super::type_binder::BoundBind {
+            slot: super::type_binder::SlotId(0),
+            name: "out".to_string(),
+            tag: oxdock_parser::TypeTag::String,
+            scope: super::type_binder::ScopeId(0),
+            is_unit_top: false,
+            is_const: false,
+            site: super::type_binder::DefSite::new(1, 0),
+            is_bind: true,
+            deps: Vec::new(),
+        }];
         let mut proc = MockProcessManager::default();
         super::steps::dispatch_bound_kind(
             super::steps::StepCtx {
@@ -28394,7 +28991,13 @@ fn frame_walk_serves_bound_sig_without_spelling() {
                 site: super::type_binder::DefSite::new(1, 0),
             },
             super::steps::BoundDispatch {
-                kind: &super::type_binder::lower_bound_kind(&kind),
+                kind: &super::type_binder::lower_bound_kind(
+                    &kind,
+                    super::type_binder::DefSite::new(1, 0),
+                    &out_binds,
+                    &mut std::collections::HashMap::new(),
+                    false,
+                ),
                 idx: 0,
                 generation: 0,
             },
@@ -28478,6 +29081,20 @@ fn frame_walk_falls_back_to_defining_unit_namespace() {
                 args: vec![Expr::Literal(Value::int(42))],
             }),
         };
+        // Prebound test header: the harness Bind carries its resolved
+        // tag from this row (site matches the lowering site below),
+        // so dispatch never re-resolves the spelling.
+        let out_binds = [super::type_binder::BoundBind {
+            slot: super::type_binder::SlotId(0),
+            name: "out".to_string(),
+            tag: oxdock_parser::TypeTag::String,
+            scope: super::type_binder::ScopeId(0),
+            is_unit_top: false,
+            is_const: false,
+            site: super::type_binder::DefSite::new(1, 0),
+            is_bind: true,
+            deps: Vec::new(),
+        }];
         let mut proc = MockProcessManager::default();
         super::steps::dispatch_bound_kind(
             super::steps::StepCtx {
@@ -28493,7 +29110,13 @@ fn frame_walk_falls_back_to_defining_unit_namespace() {
                 site: super::type_binder::DefSite::new(1, 0),
             },
             super::steps::BoundDispatch {
-                kind: &super::type_binder::lower_bound_kind(&kind),
+                kind: &super::type_binder::lower_bound_kind(
+                    &kind,
+                    super::type_binder::DefSite::new(1, 0),
+                    &out_binds,
+                    &mut std::collections::HashMap::new(),
+                    false,
+                ),
                 idx: 0,
                 generation: 0,
             },
@@ -28639,7 +29262,7 @@ fn import_funcs_serves_bound_sig_without_spelling() {
         let lib_steps = crate::parse_script(LIB_SRC).expect("lib parses");
         retained.steps.insert(
             key.to_string(),
-            super::type_binder::lower_bound_steps(&lib_steps),
+            super::type_binder::lower_bound_steps(&lib_steps, &[], false),
         );
         let mut state = create_exec_state(fs);
         state.closure = std::sync::Arc::new(retained);
@@ -28667,7 +29290,13 @@ fn import_funcs_serves_bound_sig_without_spelling() {
                 site: super::type_binder::DefSite::new(1, 0),
             },
             super::steps::BoundDispatch {
-                kind: &super::type_binder::lower_bound_kind(&kind),
+                kind: &super::type_binder::lower_bound_kind(
+                    &kind,
+                    super::type_binder::DefSite::unknown(),
+                    &[],
+                    &mut std::collections::HashMap::new(),
+                    false,
+                ),
                 idx: 0,
                 generation: 0,
             },
@@ -28769,7 +29398,13 @@ fn import_file_serves_bound_sig_without_spelling() {
                 site: super::type_binder::DefSite::new(1, 0),
             },
             super::steps::BoundDispatch {
-                kind: &super::type_binder::lower_bound_kind(&kind),
+                kind: &super::type_binder::lower_bound_kind(
+                    &kind,
+                    super::type_binder::DefSite::unknown(),
+                    &[],
+                    &mut std::collections::HashMap::new(),
+                    false,
+                ),
                 idx: 0,
                 generation: 0,
             },
@@ -28830,7 +29465,7 @@ fn import_file_serves_bound_sig_without_spelling() {
         let lib_steps = crate::parse_script(LIB_SRC).expect("lib parses");
         retained.steps.insert(
             key.to_string(),
-            super::type_binder::lower_bound_steps(&lib_steps),
+            super::type_binder::lower_bound_steps(&lib_steps, &[], false),
         );
         let mut state = create_exec_state(fs);
         state.closure = std::sync::Arc::new(retained);
@@ -28856,7 +29491,13 @@ fn import_file_serves_bound_sig_without_spelling() {
                 site: super::type_binder::DefSite::new(1, 0),
             },
             super::steps::BoundDispatch {
-                kind: &super::type_binder::lower_bound_kind(&kind),
+                kind: &super::type_binder::lower_bound_kind(
+                    &kind,
+                    super::type_binder::DefSite::unknown(),
+                    &[],
+                    &mut std::collections::HashMap::new(),
+                    false,
+                ),
                 idx: 0,
                 generation: 0,
             },

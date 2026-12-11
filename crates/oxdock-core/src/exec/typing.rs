@@ -1726,6 +1726,46 @@ impl<P: ProcessManager> ExecState<P> {
             .map_or_else(|| self.resolve_tag_for_unit(&unit, decl_type), Ok)
     }
 
+    /// Prebound tag gate in CNF: every clause must hold. Each
+    /// `ImportAny` clause passes when at least one named site
+    /// executed on this path (disjoint dynamic alternatives share
+    /// one clause); each `LocalAlias` clause passes when that alias
+    /// is live in the executing unit. A skipped import or dead alias
+    /// fails closed with the gate key instead of leaking its static
+    /// shape, while unrelated skipped imports elsewhere never fail
+    /// an independent bind. Single owner for the prebound trust
+    /// rule, so expression, capture, async, and await binds can never
+    /// disagree on when a tag is live.
+    pub(crate) fn check_prebound_tag_gate(
+        &self,
+        clean_var: &str,
+        deps: &[super::type_binder::PreboundTagDep],
+    ) -> DiagnosticResult<()> {
+        if deps.is_empty() {
+            return Ok(());
+        }
+        let unit = super::import::active_unit_key(self);
+        let executed = super::import::executed_import_sites_for_unit(self, &unit);
+        for dep in deps {
+            match dep {
+                super::type_binder::PreboundTagDep::ImportAny(sites) => {
+                    if sites.is_empty() {
+                        return Err(super::diagnostics::eval_bind_unexecuted_import(clean_var));
+                    }
+                    if !sites.iter().any(|site| executed.contains(site)) {
+                        return Err(super::diagnostics::eval_bind_unexecuted_import(clean_var));
+                    }
+                }
+                super::type_binder::PreboundTagDep::LocalAlias(name) => {
+                    if !self.is_live_local_alias(&unit, name) {
+                        return Err(super::diagnostics::eval_bind_unexecuted_import(clean_var));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Type exports per file key from live modules.
     pub(crate) fn module_type_exports(state: &ExecState<P>) -> HashMap<String, Vec<String>> {
         module_type_exports_map(state)

@@ -8013,7 +8013,11 @@ mod tests {
 
     fn test_script_body() -> Arc<[super::super::type_binder::BoundStep]> {
         let raw = crate::parse_script("RETURN 1").expect("test body parses");
-        Arc::from(super::super::type_binder::lower_bound_steps(&raw))
+        Arc::from(super::super::type_binder::lower_bound_steps(
+            &raw,
+            &[],
+            false,
+        ))
     }
 
     fn test_shared_def(bound_body: Arc<[super::super::type_binder::BoundStep]>) -> SharedFuncDef {

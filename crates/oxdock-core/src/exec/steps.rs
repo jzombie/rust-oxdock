@@ -1501,68 +1501,73 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
         }
         BoundStepKind::Bind {
             var,
-            decl_type,
+            tag,
+            deps,
             is_const,
             expr,
         } => {
-            let site = cx.site;
-            handlers::assign(&mut cx, var, decl_type.clone(), expr, *is_const, site)?;
+            let clean = oxdock_parser::strip_sigil(var).to_string();
+            cx.state.check_prebound_tag_gate(&clean, deps)?;
+            handlers::assign(&mut cx, var, tag.clone(), expr, *is_const)?;
             Ok(Flow::Done)
         }
         BoundStepKind::BindAwait {
             var,
-            decl_type,
+            tag,
+            deps,
             is_const,
             task_var,
         } => {
-            let site = cx.site;
+            let clean = oxdock_parser::strip_sigil(var).to_string();
+            cx.state.check_prebound_tag_gate(&clean, deps)?;
             handlers::dispatch_await_capture(
                 &mut cx,
                 handlers::AwaitBind {
                     out_var: var,
-                    out_type: decl_type,
+                    out_type: tag,
                     task_var,
                     is_const: *is_const,
-                    site,
                 },
             )?;
             Ok(Flow::Done)
         }
         BoundStepKind::BindCapture {
             var,
-            decl_type,
+            tag,
+            deps,
             is_const,
             cmd,
         } => {
-            let site = cx.site;
+            let clean = oxdock_parser::strip_sigil(var).to_string();
+            cx.state.check_prebound_tag_gate(&clean, deps)?;
             handlers::assign_capture_bound(
                 &mut cx,
                 handlers::AssignCaptureBound {
                     generation,
                     idx,
                     var,
-                    decl_type,
+                    tag,
                     cmd,
                     is_const: *is_const,
-                    site,
                 },
             )
         }
         BoundStepKind::BindAsync {
             var,
-            decl_type,
+            tag,
+            deps,
             is_const,
             body,
         } => {
-            let site = cx.site;
+            let clean = oxdock_parser::strip_sigil(var).to_string();
+            cx.state.check_prebound_tag_gate(&clean, deps)?;
             handlers::assign_async_bound(
                 &mut cx,
                 handlers::AssignAsyncBound {
                     var,
-                    decl_type,
+                    tag,
                     body,
                     is_const: *is_const,
-                    site,
                 },
             )?;
             Ok(Flow::Done)

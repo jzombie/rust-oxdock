@@ -3456,19 +3456,18 @@ fn resolve_for_key_tag<P: ProcessManager>(
         .transpose()
 }
 
+/// Bound `LET`/`CONST` assignment: the tag rides the bound kind
+/// (resolved once at bind time from the bind walk row), so dispatch
+/// declares directly with no spelling re-resolution.
 pub(crate) fn assign<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     var: &str,
-    decl_type: String,
+    tag: TypeTag,
     expr: &BoundExpr,
     is_const: bool,
-    site: DefSite,
 ) -> DiagnosticResult<()> {
     let value = super::args::evaluate_expr(expr, cx)?;
     let clean_var = strip_sigil(var).to_string();
-    let tag = cx
-        .state
-        .bound_bind_tag_or_resolve(&clean_var, &decl_type, site)?;
     cx.state.declare_binding(clean_var, tag, value, is_const)?;
     Ok(())
 }
@@ -3491,14 +3490,13 @@ pub(crate) fn set_var_value<P: ProcessManager>(
 }
 
 /// Capture declaration header shared by the capture driver and its peel:
-/// the declared name plus type, const flag, and definition
-/// site for the bound-tag lookup. One struct parameter so the fast
-/// paths plus the sink tail never restate the header per executor.
+/// the declared name plus prebound tag and const flag. One struct
+/// parameter so the fast paths plus the sink tail never restate the
+/// header per executor.
 struct CaptureHeader<'a> {
     var: &'a str,
-    decl_type: &'a str,
+    tag: TypeTag,
     is_const: bool,
-    site: DefSite,
 }
 
 /// Single owner for the capture lifecycle: the `RETURN`-payload
@@ -3523,12 +3521,7 @@ where
 {
     use std::sync::Arc;
 
-    let CaptureHeader {
-        var,
-        decl_type,
-        is_const,
-        site,
-    } = header;
+    let CaptureHeader { var, tag, is_const } = header;
     let kw = if is_const { KEYWORD_CONST } else { KEYWORD_LET };
     match peeled {
         PeeledCapture::Import {
@@ -3577,10 +3570,8 @@ where
             };
             let value = disarm_deadline(cx, guard, deadline, result)?;
             let clean_var = strip_sigil(var).to_string();
-            let tag = cx
-                .state
-                .bound_bind_tag_or_resolve(&clean_var, decl_type, site)?;
-            cx.state.declare_binding(clean_var, tag, value, is_const)?;
+            cx.state
+                .declare_binding(clean_var, tag.clone(), value, is_const)?;
             return Ok(Flow::Done);
         }
         PeeledCapture::Call {
@@ -3630,10 +3621,8 @@ where
             };
             let value = disarm_deadline(cx, guard, deadline, result)?;
             let clean_var = strip_sigil(var).to_string();
-            let tag = cx
-                .state
-                .bound_bind_tag_or_resolve(&clean_var, decl_type, site)?;
-            cx.state.declare_binding(clean_var, tag, value, is_const)?;
+            cx.state
+                .declare_binding(clean_var, tag.clone(), value, is_const)?;
             return Ok(Flow::Done);
         }
         PeeledCapture::Sink => {}
@@ -3678,9 +3667,6 @@ where
         .drain_string_strict()
         .map_err(|err| diag::eval_capture_not_utf8(kw, var, err))?;
     let clean_var = strip_sigil(var).to_string();
-    let tag = cx
-        .state
-        .bound_bind_tag_or_resolve(&clean_var, decl_type, site)?;
     cx.state
         .declare_binding(clean_var, tag, Value::string(text), is_const)?;
     Ok(Flow::Done)
@@ -3694,10 +3680,9 @@ pub(crate) struct AssignCaptureBound<'a> {
     pub(crate) generation: usize,
     pub(crate) idx: usize,
     pub(crate) var: &'a str,
-    pub(crate) decl_type: &'a str,
+    pub(crate) tag: &'a TypeTag,
     pub(crate) cmd: &'a BoundStepKind,
     pub(crate) is_const: bool,
-    pub(crate) site: DefSite,
 }
 
 /// Bound capture runner: the same `RETURN`-payload
@@ -3715,19 +3700,17 @@ pub(crate) fn assign_capture_bound<P: ProcessManager>(
         generation,
         idx,
         var,
-        decl_type,
+        tag,
         cmd,
         is_const,
-        site,
     } = args;
     let peeled = peel_capture_bound(cx, cmd)?;
     assign_capture_with(
         cx,
         CaptureHeader {
             var,
-            decl_type,
+            tag: tag.clone(),
             is_const,
-            site,
         },
         peeled,
         cmd,
@@ -4764,15 +4747,13 @@ pub(crate) fn run_import<P: ProcessManager>(
 // ── AWAIT / AssignAsync handlers ─────────────────────────────────────────
 
 /// Async-bind declaration header shared by the task owners:
-/// the declared name plus type, const flag, and definition
-/// site for the bound-tag lookup. One struct parameter so the spawn
-/// prologue plus the handle declaration never restate the header per
-/// executor.
+/// the declared name plus prebound tag and const flag. One struct
+/// parameter so the spawn prologue plus the handle declaration never
+/// restate the header per executor.
 struct AsyncHeader<'a> {
     var: &'a str,
-    decl_type: &'a str,
+    tag: TypeTag,
     is_const: bool,
-    site: DefSite,
 }
 
 /// Owned worker inputs for a spawned worker thread: the forked state
@@ -4818,12 +4799,7 @@ where
         + Send
         + 'static,
 {
-    let AsyncHeader {
-        var,
-        decl_type,
-        is_const,
-        site,
-    } = header;
+    let AsyncHeader { var, tag, is_const } = header;
     // Generate a unique task ID. Allocation refuses past the live-task
     // cap, so a spawn storm fails the step loudly instead of wedging
     // the host.
@@ -4961,9 +4937,6 @@ where
 
     // Store the task handle in the variable scope
     let clean_var = strip_sigil(var).to_string();
-    let tag = cx
-        .state
-        .bound_bind_tag_or_resolve(&clean_var, decl_type, site)?;
     cx.state
         .declare_binding(clean_var, tag, Value::handle(task_id), is_const)?;
     Ok(())
@@ -4976,10 +4949,9 @@ where
 /// positional soup.
 pub(crate) struct AssignAsyncBound<'a> {
     pub(crate) var: &'a str,
-    pub(crate) decl_type: &'a str,
+    pub(crate) tag: &'a TypeTag,
     pub(crate) body: &'a [BoundStep],
     pub(crate) is_const: bool,
-    pub(crate) site: DefSite,
 }
 
 /// Bound assign-async runner: the same spawn lifecycle over the bound
@@ -4993,18 +4965,16 @@ pub(crate) fn assign_async_bound<P: ProcessManager>(
 ) -> oxdock_diagnostics::DiagnosticResult<()> {
     let AssignAsyncBound {
         var,
-        decl_type,
+        tag,
         body,
         is_const,
-        site,
     } = args;
     assign_async_with(
         cx,
         AsyncHeader {
             var,
-            decl_type,
+            tag: tag.clone(),
             is_const,
-            site,
         },
         body.to_vec(),
         move |worker, bound| {
@@ -5253,14 +5223,13 @@ pub(crate) fn dispatch_await<P: ProcessManager>(
 /// silently bind zero. Failed tasks bail above, so a bound value always
 /// means success. Task stdout streams live and is never sniffed.
 /// Await-bind inputs bundled so flow and pipeline sites share one
-/// signature: coordinates ride alongside the declaration for the
-/// bound-tag lookup, never as positional extras.
+/// signature: the prebound tag rides alongside the declaration, never
+/// as positional extras.
 pub(crate) struct AwaitBind<'a> {
     pub(crate) out_var: &'a str,
-    pub(crate) out_type: &'a str,
+    pub(crate) out_type: &'a TypeTag,
     pub(crate) task_var: &'a str,
     pub(crate) is_const: bool,
-    pub(crate) site: DefSite,
 }
 
 pub(crate) fn dispatch_await_capture<P: ProcessManager>(
@@ -5272,7 +5241,6 @@ pub(crate) fn dispatch_await_capture<P: ProcessManager>(
         out_type,
         task_var,
         is_const,
-        site,
     } = args;
     let kw = if is_const { KEYWORD_CONST } else { KEYWORD_LET };
     let entry = resolve_task_entry(task_var, cx)?;
@@ -5291,10 +5259,8 @@ pub(crate) fn dispatch_await_capture<P: ProcessManager>(
         None => Value::int(0),
     };
     let clean_out = strip_sigil(out_var).to_string();
-    let tag = cx
-        .state
-        .bound_bind_tag_or_resolve(&clean_out, out_type, site)?;
-    cx.state.declare_binding(clean_out, tag, value, is_const)?;
+    cx.state
+        .declare_binding(clean_out, out_type.clone(), value, is_const)?;
     Ok(())
 }
 

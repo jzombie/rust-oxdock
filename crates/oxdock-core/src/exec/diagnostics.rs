@@ -3314,8 +3314,26 @@ pub fn eval_await_fell_off(kw: &str, out_var: &str, task_var: &str) -> Diagnosti
     )
 }
 
-pub const KEY_DSL_EVAL_CANCEL_GONE: &str = "dsl.eval.cancel_gone";
+pub const KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT: &str = "dsl.eval.bind_unexecuted_import";
 
+/// Bound `LET`/`CONST` whose prebound tag observed a frame import
+/// that did not execute on this path. Takes the stripped variable
+/// name. The static tag may name a skipped harvest's shape, so
+/// trusting it would bind under the wrong type; failing closed keeps
+/// the skipped import invisible exactly like the spelling fallback
+/// did. No source rides along.
+pub fn eval_bind_unexecuted_import(var: &str) -> Diagnostic {
+    let message = format!(
+        "LET ${var} depends on an import that did not execute: the prebound type names a skipped import, so the declaration fails closed instead of binding under the wrong type"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VAR, var)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_CANCEL_GONE: &str = "dsl.eval.cancel_gone";
 /// `CANCEL` on a reaped or unknown task. Takes the bare variable
 /// name. One key covers the missing-entry and already-completed arms:
 /// both render the same sentence. No source rides along.
@@ -8384,6 +8402,7 @@ mod tests {
             eval_await_timeout("t").key(),
             eval_await_exit_status("t", &exit_status_sample()).key(),
             eval_await_fell_off("LET", "o", "t").key(),
+            eval_bind_unexecuted_import("v").key(),
             eval_cancel_gone("t").key(),
             eval_cancel_already("t").key(),
             eval_timeout_deadline("1s").key(),
@@ -9144,6 +9163,10 @@ mod tests {
         assert_eq!(
             eval_await_fell_off("LET", "o", "t").message(),
             "LET $o = AWAIT $t fell off the end without RETURN: the task body can return a value on some path but this run produced none"
+        );
+        assert_eq!(
+            eval_bind_unexecuted_import("v").message(),
+            "LET $v depends on an import that did not execute: the prebound type names a skipped import, so the declaration fails closed instead of binding under the wrong type"
         );
         assert_eq!(
             eval_cancel_gone("t").message(),

@@ -486,6 +486,68 @@ pub fn guard_satisfiable(expr: &GuardExpr) -> bool {
     !conjunction_dead(&conjuncts(expr))
 }
 
+/// True when a guard can never fire on this host for platform
+/// reasons: resolving `os`/`arch` predicates against the host
+/// target leaves a statically unsatisfiable remainder, and the
+/// original mentions a platform namespace. Platform alternatives
+/// for other hosts are invisible to runtime resolution, so bind
+/// deps exclude them and disjoint same-shape platform imports keep
+/// working on every host. Dynamic (`env`) guards stay included
+/// (they may fire with different envs), and plain statically-dead
+/// guards (`[bool:false]`, contradictions) stay included: trusting
+/// their shapes would leak fiction types that the spelling fallback
+/// failed closed on. Single owner for the platform-dead rule, so
+/// bind deps and any future pruner agree.
+pub fn guard_platform_dead(expr: &GuardExpr) -> bool {
+    let mut mentions_platform = false;
+    visit_guard_attrs(expr, &mut |pred| {
+        if matches!(
+            pred,
+            Guard::Attr {
+                ns: Ns::Os | Ns::Arch,
+                ..
+            }
+        ) {
+            mentions_platform = true;
+        }
+    });
+    if !mentions_platform {
+        return false;
+    }
+    !guard_satisfiable(&guard_host_simplified(expr))
+}
+
+/// Guard with every `os`/`arch` predicate replaced by its host
+/// truth value (`[os:macos]` is `bool:true` on macOS, `bool:false`
+/// elsewhere); `env` and `bool` predicates ride verbatim.
+/// Lets structural satisfiability decide platform questions on the
+/// executing host without disturbing dynamic guards. Single owner
+/// for host simplification, so `guard_platform_dead` is the only
+/// consumer that needs it spelled out.
+fn guard_host_simplified(expr: &GuardExpr) -> GuardExpr {
+    let empty: HashMap<String, String> = HashMap::new();
+    match expr {
+        GuardExpr::Predicate(guard) => match guard {
+            Guard::Attr {
+                ns: Ns::Os | Ns::Arch,
+                ..
+            } => GuardExpr::Predicate(Guard::Attr {
+                ns: Ns::Bool,
+                key: None,
+                val: Some(guard_allows(guard, &empty).to_string()),
+            }),
+            _ => GuardExpr::Predicate(guard.clone()),
+        },
+        GuardExpr::All(children) => {
+            GuardExpr::All(children.iter().map(guard_host_simplified).collect())
+        }
+        GuardExpr::Or(children) => {
+            GuardExpr::Or(children.iter().map(guard_host_simplified).collect())
+        }
+        GuardExpr::Not(inner) => GuardExpr::Not(Box::new(guard_host_simplified(inner))),
+    }
+}
+
 /// True when a guard fires unconditionally: a lone `true`, an
 /// all-valid conjunction, or the negation of a dead conjunction.
 pub fn guard_valid(expr: &GuardExpr) -> bool {
@@ -844,6 +906,51 @@ mod guard_analysis_tests {
         // Bare presence overlaps any value on the same key.
         let bare = attr(Ns::Env, Some("MODE"), None);
         assert!(guards_overlap(Some(&bare), Some(&fast)));
+    }
+
+    /// Platform-dead detection is host-aware: a guard mentioning
+    /// `os`/`arch` that cannot fire on this host reports dead, while
+    /// dynamic guards stay live and plain constant dead guards stay
+    /// non-platform (they fail closed downstream by design).
+    #[test]
+    fn platform_dead_distinguishes_host_from_fiction() {
+        let here = std::env::consts::OS;
+        // The host os fires here, its negation cannot.
+        assert!(!guard_platform_dead(&os(here)));
+        assert!(
+            guard_platform_dead(&not(os(here))),
+            "negated host os never fires here"
+        );
+        // Contradictory platforms are dead everywhere.
+        let clash = GuardExpr::All(vec![os("macos"), os("linux")]);
+        assert!(guard_platform_dead(&clash));
+        // Constant and dynamic guards are never platform-dead.
+        let dead_const = attr(Ns::Bool, None, Some("false"));
+        assert!(!guard_satisfiable(&dead_const));
+        assert!(!guard_platform_dead(&dead_const));
+        assert!(!guard_platform_dead(&env_eq("MODE", "dev")));
+    }
+
+    /// Bare env presence checks emptiness, not truth: empty and
+    /// unset fail, every non-empty string passes, even `false`
+    /// and `0`. Valued equality stays exact.
+    #[test]
+    fn env_presence_checks_emptiness_not_truth() {
+        let bare = attr(Ns::Env, Some("FLIP"), None);
+        let empty: HashMap<String, String> = HashMap::new();
+        assert!(!guard_expr_allows(&bare, &empty));
+        let mut env = HashMap::new();
+        env.insert("FLIP".to_string(), String::new());
+        assert!(!guard_expr_allows(&bare, &env));
+        env.insert("FLIP".to_string(), "false".to_string());
+        assert!(guard_expr_allows(&bare, &env));
+        env.insert("FLIP".to_string(), "0".to_string());
+        assert!(guard_expr_allows(&bare, &env));
+        env.insert("FLIP".to_string(), "yes".to_string());
+        assert!(guard_expr_allows(&bare, &env));
+        let valued = env_eq("FLIP", "true");
+        env.insert("FLIP".to_string(), "false".to_string());
+        assert!(!guard_expr_allows(&valued, &env));
     }
 }
 

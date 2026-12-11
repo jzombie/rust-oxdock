@@ -3990,8 +3990,8 @@ fn parse_timeout_single(
                 guard: None,
                 kind: cmd,
                 scope: ScopeMarkers::NONE,
-                line: 0,
-                col: 0,
+                line: toks.get(pos).map(|t| t.line).unwrap_or(0),
+                col: toks.get(pos).map(|t| t.col).unwrap_or(0),
             }],
             used,
         )
@@ -4049,8 +4049,8 @@ fn parse_isolated_single(
                 guard: None,
                 kind: cmd,
                 scope: ScopeMarkers::NONE,
-                line: 0,
-                col: 0,
+                line: toks.get(pos).map(|t| t.line).unwrap_or(0),
+                col: toks.get(pos).map(|t| t.col).unwrap_or(0),
             }],
             used,
         )
@@ -4241,8 +4241,8 @@ fn parse_async_single(
         guard: None,
         kind: cmd,
         scope: ScopeMarkers::NONE,
-        line: 0,
-        col: 0,
+        line: toks.get(pos).map(|t| t.line).unwrap_or(0),
+        col: toks.get(pos).map(|t| t.col).unwrap_or(0),
     }];
     let span = lowering_ctx(stmt);
     crate::commands::reject_with_io_in_async(&span, &body).map_err(|e| lower_err(stmt, e))?;
@@ -8121,8 +8121,8 @@ fn parse_let_async_rhs(
             guard: None,
             kind: cmd,
             scope: ScopeMarkers::NONE,
-            line: 0,
-            col: 0,
+            line: rest.first().map(|t| t.line).unwrap_or(0),
+            col: rest.first().map(|t| t.col).unwrap_or(0),
         }]),
     };
     let span = lowering_ctx(stmt);
@@ -9060,8 +9060,8 @@ fn parse_with_io_element(
                 guard: first_guard,
                 kind,
                 scope: ScopeMarkers::NONE,
-                line: 0,
-                col: 0,
+                line: toks.get(pos).map(|t| t.line).unwrap_or(0),
+                col: toks.get(pos).map(|t| t.col).unwrap_or(0),
             }],
             used,
         ));
@@ -9080,8 +9080,8 @@ fn parse_with_io_element(
                     guard: first_guard,
                     kind,
                     scope: ScopeMarkers::NONE,
-                    line: 0,
-                    col: 0,
+                    line: toks.get(pos).map(|t| t.line).unwrap_or(0),
+                    col: toks.get(pos).map(|t| t.col).unwrap_or(0),
                 }],
                 used,
             ));
@@ -9157,8 +9157,8 @@ fn parse_with_io_element(
                 guard: first_guard,
                 kind: StepKind::WithIoBlock { bindings },
                 scope: ScopeMarkers::NONE,
-                line: 0,
-                col: 0,
+                line: toks.get(pos).map(|t| t.line).unwrap_or(0),
+                col: toks.get(pos).map(|t| t.col).unwrap_or(0),
             }],
             2,
         ));
@@ -9199,8 +9199,8 @@ fn parse_with_io_element(
             guard: first_guard,
             kind,
             scope: ScopeMarkers::NONE,
-            line: 0,
-            col: 0,
+            line: toks.get(pos).map(|t| t.line).unwrap_or(0),
+            col: toks.get(pos).map(|t| t.col).unwrap_or(0),
         }],
         2 + used,
     ))

@@ -934,3 +934,139 @@ confirmed zero SEV-1 and SEV-2 defects:
   `cargo test --workspace --tests --no-fail-fast` green (71
   suites), `cargo doc --workspace --no-deps` under `-D warnings`
   clean.
+
+### 8.6 Cut 6a execution record (done, uncommitted)
+
+Prebound the `Bind` family declaration tags and gated runtime
+trust on consulted import execution:
+
+- Replaced `decl_type: String` with `tag: TypeTag` plus
+  `deps: Vec<ImportSiteId>` on `BoundStepKind::Bind`,
+  `BindAwait`, `BindCapture`, and `BindAsync`. Runtime trusts
+  tags only via `check_prebound_tag_gate` (deps subset of
+  executed), else `dsl.eval.bind_unexecuted_import` fail closed.
+- Threaded `binds` plus `dead` through all lowering
+  (`lower_bound_steps`, `lower_bound_kind`, `lower_bound_expr`,
+  `lower_bound_arg`, `lower_bound_assert_target`,
+  `collect_bound_transfer_decls`). Added `bind_tag_for_site`
+  with fail closed panic for live misses. Dead leaves lower to
+  `TypeTag::Any` with empty deps and never dispatch (driver
+  checks guards first).
+- Added `ImportFrame.sites` recording for non unit top imports
+  in walk order. Added per word consulted provider snapshots
+  (`spelling_words`, `directive_provides_word`,
+  `word_provider_sites`, `bind_dep_sites`) with frame shadowing
+  unit top per word. Platform dead imports are excluded via
+  `guard_platform_dead` in `oxdock-types`; lone dead type
+  imports still fail closed.
+- Fixed `step_decl_binding` to peel single command `WithIo`
+  wrappers so scope slots and bind rows stay aligned for
+  wrapped binds.
+- Rewrote capture, async, and await fallback tests as site
+  independence pins (mismatched step site still binds through
+  the prebound tag). Repointed the 4 skipped import tests to
+  the gate key. Added `guard_platform_dead` host aware unit
+  coverage in `oxdock-types` plus key and message coverage for
+  `eval_bind_unexecuted_import`.
+- Verified: `cargo test -p oxdock-core --lib` (823 ok),
+  `oxdock-core --test integration` (683 ok),
+  `architectural_fitness` (21 ok), `cargo test -p oxdock-types`
+  (22 ok), `cargo fmt --check` clean, `cargo clippy --workspace
+  --all-targets --all-features -D warnings` clean, `cargo doc
+  --workspace --no-deps -D warnings` clean.
+
+### 8.7 Cut 6a audit remediation (done, uncommitted)
+
+Addressed the Cut 6a review (collision, transitive alias,
+disjunction, dead transfer, WithIo descent):
+
+- Fixed `(DefSite, name)` collision with a per unit cursor in
+  lowering (`HashMap<(DefSite, String), usize>` threaded through
+  `lower_bound_expr`, `lower_bound_arg`,
+  `lower_bound_assert_target`, `lower_bound_kind`,
+  `lower_bound_from_lowered`, plus `lower_bound_steps_with_cursor`
+  sharing across depths). `bind_tag_for_site` consumes the next
+  unconsumed `is_bind` row in walk order (inner bodies before the
+  outer header, matching the walk), so repeated `(0, 0)` binds
+  resolve distinctly. Added `is_bind` to `BoundBind` to keep `For`
+  headers and untyped reads out of the Bind lookup. Stamped
+  enclosing statement coordinates onto inner steps in
+  `parse_timeout_single`, `parse_isolated_single`,
+  `parse_async_single`, `parse_let_async_rhs`, and
+  `parse_with_io_element`.
+- Replaced flat `Vec<ImportSiteId>` deps with CNF
+  `Vec<PreboundTagDep>` (`ImportAny(Vec<ImportSiteId>)` plus
+  `LocalAlias(String)`). `bind_dep_sites` parses the spelling and
+  collects clauses recursively: bare names expand local aliases
+  transitively with cycle protection, qualified `ALIAS::BASE`
+  gates the alias namespace only, generics and unions recurse.
+  Bare providers are shape filtered against the resolved word
+  tag (unknown shapes kept); alias providers form OR groups
+  across frames else unit top, with platform dead exclusion and
+  dead fallback for fail closed. `check_prebound_tag_gate`
+  requires every clause (any site per `ImportAny`, liveness per
+  `LocalAlias` via `live_local_aliases`).
+- Fixed `collect_bound_transfer_decls` to return early on
+  `dead || !step_live(step)`, so statically dead `[bool:false]`
+  steps inside `REMOTE` never lower and never hit the fail closed
+  lookup.
+- Verified `WithIo` peeling: `step_decl_binding` plus
+  `child_bodies` delegation already peel `WithIo` in both scope
+  and bind walks, and `collect_kind_refs` peels explicitly, so
+  wrapped binds declare outer plus inner rows. Added hand-built
+  coverage proving it.
+- Added regression tests: distinct isolated blocks, synthetic
+  `(0, 0)` sibling blocks, transitive `LOCAL = EXT` skipped
+  import fail closed, disjoint `[not(env:PROD)]` plus
+  `[env:PROD]` same shape success under both branches, nested
+  shape filtered shadow skip, dead remote transfer lowering
+  without panic, hand-built `WithIo` wrapped async bind with
+  inner let. Parser rejects guarded `TYPE`, so the guarded alias
+  case is covered by parse rejection rather than the gate.
+- Verified: `cargo test -p oxdock-core --lib` (830 ok),
+  `oxdock-core --test integration` (683 ok),
+  `architectural_fitness` (21 ok), `cargo test -p oxdock-types`
+  (22 ok), `cargo test --workspace --tests --no-fail-fast`
+  green, `cargo fmt --check` clean, `cargo clippy --workspace
+  --all-targets --all-features -D warnings` clean, `cargo doc
+  --workspace --no-deps -D warnings` clean.
+
+### 8.8 Cut 6a second audit remediation (done, uncommitted)
+
+Closed the conjunction collapse, per-site shape, shadowing,
+cursor, and fail-open gaps:
+
+- Preserved CNF conjunction in `push_import_any`: removed the
+  trailing merge, deduping only identical clauses, so
+  `MAP<a: A, b: B>` and `A | B` keep separate `ImportAny`
+  requirements. Added a conjunctive multi-import gate test.
+- Recorded per-site directive outputs in
+  `BindState::site_frames` (unit-top precomputed, walked imports
+  recorded). `shape_for_site` and alias resolution read the
+  site's own entry, never the overwritten scope map. `bare` and
+  alias providers use innermost frame shadowing (rev walk, stop
+  at first provider), with per-site shape filtering for both
+  bare and `ALIAS::BASE` (base membership checked, qualified
+  shape resolved per site). `collect_spelling_deps` checks frame
+  harvests before unit-top locals, so block imports shadow
+  same-named `TYPE` aliases. Added same-scope, alias, and
+  shadowed-local fail-closed pins plus `IF` branch cursor pin.
+- Rewrote transfers from the lowered bound body
+  (`collect_bound_transfer_decls_from_bound` cloning `from`/`to`,
+  skipping unsatisfiable guards and literal-false `IF`
+  branches), eliminating the raw re-lowering pass and cursor
+  reset. `RemoteBlock` lowers once and collects from the bound
+  body.
+- Closed the fail-open `LocalAlias` branch by reusing the
+  existing `is_live_local_alias` (which fails closed on missing
+  retention). Fixed the shadow test to use an unguarded LET
+  asserting the gate key; block-guarded `TYPE` and duplicate
+  alias cases are pinned at parse rejection (fail-closed before
+  binding).
+- Verified: `cargo test -p oxdock-core --lib` (836 ok),
+  `oxdock-core --test integration` (683 ok),
+  `architectural_fitness` (21 ok), `cargo test -p oxdock-types`
+  (22 ok), `cargo test --workspace --tests --no-fail-fast`
+  green, `cargo fmt --check` clean, `cargo clippy --workspace
+  --all-targets --all-features -D warnings` clean, `cargo doc
+  --workspace --no-deps -D warnings` clean.
