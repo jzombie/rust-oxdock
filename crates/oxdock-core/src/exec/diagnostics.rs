@@ -8492,6 +8492,10 @@ mod tests {
             eval_prompt_bind_failed("v", eval_remove_missing("x")).key(),
             eval_list_append_failed("v", eval_remove_missing("x")).key(),
             eval_async_exit_status(None, &exit_status_sample()).key(),
+            eval_bound_arg_expr_needs_step_ctx(&super::super::type_binder::BoundExpr::Env(
+                "X".to_string(),
+            ))
+            .key(),
             eval_arg_expand_failed(eval_template_placeholder_miss("x")).key(),
             coerce_type_mismatch(
                 "coercion",
@@ -9577,6 +9581,13 @@ mod tests {
             eval_async_exit_status(Some(7), &exit_status_sample())
                 .message()
                 .starts_with("named ASYNC task 7 exited with status ")
+        );
+        assert_eq!(
+            eval_bound_arg_expr_needs_step_ctx(&super::super::type_binder::BoundExpr::Env(
+                "X".to_string(),
+            ))
+            .message(),
+            "Arg::Expr cannot be resolved without StepCtx: Env(\"X\")"
         );
         assert_eq!(
             eval_arg_expand_failed(eval_template_placeholder_miss("undefined variable `$x`"))

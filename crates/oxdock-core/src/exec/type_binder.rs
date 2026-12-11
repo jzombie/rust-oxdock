@@ -331,7 +331,6 @@ pub struct SitedTemplate {
     pub template: BoundTemplate,
 }
 
-/// One pre-lowered expression-inline block body: the bound mirror of
 /// One pre-lowered command argument: mirrors `oxdock_parser::Arg`
 /// with zero speculative fields, so the next `Arg`-bearing leaf
 /// (`Env`, `Set`, `Run`, ...) reuses this carrier without churning
@@ -928,11 +927,11 @@ pub(crate) fn bound_bare_module_marker(kind: &BoundStepKind) -> Option<&str> {
 /// never count, mirroring `visible_step_number`. Single owner so
 /// runtime and static checks agree without naming raw slices.
 pub(crate) fn bound_visible_step_number(bound: &[BoundStep], idx: usize) -> usize {
-    if idx >= bound_len_flat(bound) {
+    if idx >= bound_leaf_count(bound) {
         return idx + 1;
     }
     let mut count = 0usize;
-    for (flat, step) in bound_flat_iter(bound).enumerate() {
+    for (flat, step) in bound_flat_steps(bound).enumerate() {
         if flat > idx {
             break;
         }
@@ -941,13 +940,6 @@ pub(crate) fn bound_visible_step_number(bound: &[BoundStep], idx: usize) -> usiz
         }
     }
     count.max(1)
-}
-
-/// Flat length of the bound tree ignoring `Block` frames: the bound
-/// counterpart of `steps.len()` for the divergence tripwire. Blocks
-/// recurse, leaves count one.
-fn bound_len_flat(bound: &[BoundStep]) -> usize {
-    bound_leaf_count(bound)
 }
 
 /// Flat leaf iterator over the bound tree in driver order.
@@ -960,10 +952,6 @@ pub(crate) fn bound_flat_steps(bound: &[BoundStep]) -> impl Iterator<Item = &Bou
 /// Depth-first leaf iterator over the bound tree in driver order:
 /// `Block` frames recurse, leaves yield in raw order. Single owner
 /// so visible numbers and driver order cannot disagree.
-fn bound_flat_iter(bound: &[BoundStep]) -> impl Iterator<Item = &BoundStep> {
-    BoundFlatIter::new(bound)
-}
-
 struct BoundFlatIter<'a> {
     stack: Vec<std::slice::Iter<'a, BoundStep>>,
 }

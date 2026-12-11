@@ -910,3 +910,27 @@ proving each fail-closed with a temporary violation where noted:
   suites), `cargo fmt --check` clean, `cargo clippy --workspace
   --all-targets --all-features` under `-D warnings` clean,
   `cargo doc --workspace --no-deps` under `-D warnings` clean.
+
+### 8.5 Audit hygiene remediation (done, verdict PASS)
+
+Addressed the three non-blocking SEV-3 items from the
+`0740710a` / `67f640dc` / `2cee62b5` / `f4bc576f` audit, which
+confirmed zero SEV-1 and SEV-2 defects:
+
+- Deleted the orphaned `/// One pre-lowered expression-inline
+  block body: the bound mirror of` doc line above `BoundArg`
+  left behind when `SitedBoundBlock` was removed.
+- Folded the redundant one-line aliases `bound_len_flat` and
+  `bound_flat_iter` onto `bound_leaf_count` and
+  `bound_flat_steps`: `bound_visible_step_number` now calls the
+  canonical owners directly, and the two wrappers are deleted.
+- Restored diagnostics unit coverage for
+  `KEY_DSL_EVAL_ARG_EXPR_NEEDS_STEP_CTX`: re-added the key and
+  message assertions for `eval_bound_arg_expr_needs_step_ctx`
+  over `BoundExpr::Env`, so the shared bound key stays covered
+  after the raw owner deletion.
+- Verified: `cargo fmt --check` clean, `cargo clippy --workspace
+  --all-targets --all-features` under `-D warnings` clean,
+  `cargo test --workspace --tests --no-fail-fast` green (71
+  suites), `cargo doc --workspace --no-deps` under `-D warnings`
+  clean.
