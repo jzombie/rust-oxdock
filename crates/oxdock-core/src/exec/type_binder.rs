@@ -95,7 +95,7 @@ pub enum BoundTemplateExpr {
 /// `Expr` in, one `BoundExpr` out.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundExpr {
-    Literal(oxdock_parser::Value),
+    Literal(oxdock_types::Value),
     Var {
         name: String,
     },
@@ -120,21 +120,21 @@ pub enum BoundExpr {
         name: String,
     },
     Compare {
-        op: oxdock_parser::CompareOp,
+        op: oxdock_types::CompareOp,
         left: Box<BoundExpr>,
         right: Box<BoundExpr>,
     },
     Arithmetic {
-        op: oxdock_parser::ArithOp,
+        op: oxdock_types::ArithOp,
         left: Box<BoundExpr>,
         right: Box<BoundExpr>,
     },
-    CompiledMath(Vec<oxdock_parser::MathOp>),
+    CompiledMath(Vec<oxdock_types::MathOp>),
     FreshPipe,
     UnsignedIntBoundary(u64),
     Not(Box<BoundExpr>),
     Logical {
-        op: oxdock_parser::LogicalOp,
+        op: oxdock_types::LogicalOp,
         left: Box<BoundExpr>,
         right: Box<BoundExpr>,
     },

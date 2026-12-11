@@ -791,3 +791,12 @@ steps:
   re-run of its suite), `cargo fmt --check` clean, `cargo clippy
   -p oxdock-core --all-targets --all-features` under `-D warnings`
   clean, `cargo doc -p oxdock-core` under `-D warnings` clean.
+- Review follow-up (applied): `BoundExpr` field types now spell
+  `oxdock_types::{Value, CompareOp, ArithOp, MathOp, LogicalOp}`
+  directly instead of the `oxdock_parser` re-export shim, so no
+  shim path leaks into the binder-to-exec contract.
+- Cut 3 must eliminate the transitional debt: delete
+  `SitedBoundBlock.raw` plus `RetainedClosure::value_block_raw`
+  once `steps: &[Step]` leaves the driver, and collapse the dual
+  block lowering (inline `BoundExpr::Block` body plus retained
+  `SitedBoundBlock.body`) into a single owner.
