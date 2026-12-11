@@ -1054,7 +1054,6 @@ fn with_io_pipe_routes_stdout_to_run_stdin() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -1378,7 +1377,6 @@ fn run_with_mock_fs(steps: &[Step]) -> (GuardedPath, HashMap<String, Vec<u8>>) {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -1548,7 +1546,6 @@ fn for_int_key_binds_list_indices() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -1614,7 +1611,6 @@ fn declared_bool_vs_string_treatment_differs() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -2138,7 +2134,6 @@ fn mock_fs_rejects_absolute_windows_paths() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink.clone())),
@@ -2507,7 +2502,6 @@ fn with_io_rejects_duplicate_stdout_binding() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -2575,7 +2569,6 @@ fn with_io_rejects_duplicate_stdin_and_stderr_bindings() {
             state: &mut state,
             process: &mut proc,
             bound: &bound,
-            steps: &steps,
             stdin: CommandStdin::Null,
             expose_stdin: false,
             out: None,
@@ -2644,7 +2637,6 @@ fn with_io_async_outer_pipe_stays_script() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -2708,7 +2700,6 @@ fn with_io_async_guarded_and_exec_form_outer_pipe_stays_script() {
             state: &mut state,
             process: &mut proc,
             bound: &bound,
-            steps: &steps,
             stdin: CommandStdin::Null,
             expose_stdin: false,
             out: None,
@@ -2780,7 +2771,6 @@ fn with_io_async_dsl_body_stays_script_pipe() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -2826,7 +2816,6 @@ fn with_io_block_form_bails_unexpanded() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -2859,7 +2848,6 @@ fn write_without_contents_or_stdin_bails() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -2893,7 +2881,6 @@ fn stderr_stream_handle_reaches_manager() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -2938,7 +2925,6 @@ fn inherit_stdout_override_forces_inherit_modes() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(out_sink)),
@@ -4265,7 +4251,6 @@ fn cancelled_end_poll_reaps_and_bails() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -4307,7 +4292,7 @@ fn timeout_preserves_preexisting_cancellation() {
         tty: None,
         site: super::type_binder::DefSite::unknown(),
     };
-    super::handlers::timeout_bound(&mut cx, &std::time::Duration::from_secs(30), &[], &[])
+    super::handlers::timeout_bound(&mut cx, &std::time::Duration::from_secs(30), &[])
         .expect("empty body must succeed");
     assert!(
         cx.state
@@ -4856,7 +4841,6 @@ fn aliased_file_imports_share_top_funcs_body_arc() {
             state: &mut state,
             process: &mut proc,
             bound: &bound,
-            steps: &steps,
             stdin: CommandStdin::Null,
             expose_stdin: false,
             out: None,
@@ -4892,7 +4876,6 @@ fn aliased_file_imports_share_top_funcs_body_arc() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -4908,11 +4891,6 @@ fn aliased_file_imports_share_top_funcs_body_arc() {
         .find(|k| k.as_str() != super::import::ENTRY_UNIT)
         .cloned()
         .expect("lib module recorded");
-    let raw = state.modules[&lib_key]
-        .top_funcs
-        .get("DOUBLE")
-        .and_then(|defs| defs.first())
-        .expect("top funcs recorded");
     let canonical = super::native::file_func_key(&lib_key, "DOUBLE");
     let entry = state
         .functions
@@ -4921,10 +4899,6 @@ fn aliased_file_imports_share_top_funcs_body_arc() {
     let super::native::FuncBody::Script(def) = &entry.body else {
         panic!("script body expected");
     };
-    assert!(
-        Arc::ptr_eq(&raw.body, &def.body),
-        "canonical entry must share the top_funcs body Arc"
-    );
     let again = state.functions.get(&canonical).expect("registered");
     let super::native::FuncBody::Script(again_def) = &again.body else {
         panic!("script body expected");
@@ -4994,7 +4968,6 @@ fn cached_imports_share_module_steps_arc() {
             state: &mut state,
             process: &mut proc,
             bound: &bound,
-            steps: &steps,
             stdin: CommandStdin::Null,
             expose_stdin: false,
             out: None,
@@ -5048,7 +5021,6 @@ fn run_mock_steps(
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -5458,7 +5430,6 @@ fn host_round_trip_through_adapters() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -5592,7 +5563,6 @@ fn expand_placeholder_calls_pure_host_function() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -6803,7 +6773,6 @@ fn qualified_file_targets_prefer_retention_over_registry_tables() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -6991,7 +6960,6 @@ fn script_params_prefer_retention_over_registry_tables() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -7103,7 +7071,6 @@ fn resolve_tag_for_unit_prefers_verified_retention_over_tables() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -7228,7 +7195,6 @@ fn diagnostics_prefer_retention_over_registry_tables() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -7387,7 +7353,6 @@ fn bound_expr_serves_retention_over_reclassification() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -7401,103 +7366,6 @@ fn bound_expr_serves_retention_over_reclassification() {
         err.key(),
         super::diagnostics::KEY_DSL_EVAL_TEMPLATE_MISSING_KEY,
         "reader serves the retained BoundExpr: {err:?}"
-    );
-}
-
-#[test]
-fn resolve_static_template_prefers_retention_over_relowering() {
-    // Retention-preference pin for the live static-template reader:
-    // the entry unit lowers `WRITE` templates once at bind. Tampering
-    // the retained literal and calling `resolve_static_template`
-    // directly proves runtime expansion serves retention rather than
-    // re-lowering the source text.
-    let steps = crate::parse_script(indoc! {r#"
-        IMPORT [STD]
-        WRITE out.txt "hi world"
-    "#})
-    .expect("parse ok");
-    let fs = MockFs::new();
-    let mut state = create_exec_state(fs.clone());
-    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
-    let site = super::type_binder::def_site_from_step(&steps[1]);
-    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
-    let entries = retained
-        .templates
-        .get_mut(super::import::ENTRY_UNIT)
-        .expect("entry templates retained");
-    let entry = entries
-        .iter_mut()
-        .find(|entry| entry.source == "hi world")
-        .expect("write template retained");
-    let super::type_binder::BoundTemplatePart::Lit { text } = &mut entry.template.parts[0] else {
-        panic!("literal template lowers to one literal part");
-    };
-    *text = "tampered world".to_string();
-    let rendered = super::args::resolve_static_template(super::args::ResolveStaticTemplate {
-        text: "hi world",
-        site,
-        env: &state.envs,
-        state: &state,
-    })
-    .expect("retained template expands");
-    assert_eq!(
-        rendered, "tampered world",
-        "reader serves the retained template, never re-lowers the source"
-    );
-}
-
-#[test]
-fn resolve_static_template_compiled_unit_miss_fails_closed() {
-    // Fail-closed pin for the live static-template reader: a compiled
-    // unit whose site has no retained entry fails with the unbound key
-    // instead of silently re-lowering the source.
-    let steps = crate::parse_script(indoc! {r#"
-        IMPORT [STD]
-        WRITE out.txt "hi world"
-    "#})
-    .expect("parse ok");
-    let fs = MockFs::new();
-    let mut state = create_exec_state(fs.clone());
-    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
-    let site = super::type_binder::def_site_from_step(&steps[1]);
-    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
-    retained
-        .templates
-        .get_mut(super::import::ENTRY_UNIT)
-        .expect("entry templates retained")
-        .clear();
-    let err = super::args::resolve_static_template(super::args::ResolveStaticTemplate {
-        text: "hi world",
-        site,
-        env: &state.envs,
-        state: &state,
-    })
-    .expect_err("missing retention must fail closed");
-    assert_eq!(
-        err.key(),
-        super::diagnostics::KEY_DSL_EVAL_TEMPLATE_UNBOUND_SITE,
-        "compiled-unit miss never silently re-lowers: {err:?}"
-    );
-}
-
-#[test]
-fn resolve_static_template_unknown_site_falls_back_dynamically() {
-    // Unknown sites (synthetic steps with no static identity) keep the
-    // dynamic fallback with byte-identical diagnostics: the static
-    // template reader re-lowers the source instead of failing closed.
-    let fs = MockFs::new();
-    let state = create_exec_state(fs.clone());
-    let fallback = super::args::resolve_static_template(super::args::ResolveStaticTemplate {
-        text: "{{ }}",
-        site: super::type_binder::DefSite::unknown(),
-        env: &state.envs,
-        state: &state,
-    })
-    .expect_err("unknown site re-lowers, and empty placeholders still fail");
-    assert_eq!(
-        fallback.key(),
-        super::diagnostics::KEY_DSL_EVAL_TEMPLATE_EMPTY_PLACEHOLDER,
-        "dynamic fallback rides expand_string byte-for-byte"
     );
 }
 
@@ -7553,7 +7421,6 @@ fn bound_echo_serves_embedded_template() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -7641,7 +7508,6 @@ fn bound_env_serves_embedded_template() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -7705,7 +7571,6 @@ fn bound_run_serves_embedded_template() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -7779,7 +7644,6 @@ fn bound_workdir_serves_embedded_template() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -7847,7 +7711,6 @@ fn bound_mkdir_serves_embedded_template() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -7915,7 +7778,6 @@ fn bound_exit_serves_embedded_template() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -7992,7 +7854,6 @@ fn bound_sleep_serves_embedded_template() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -8072,7 +7933,6 @@ fn bound_write_serves_embedded_template() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -8165,7 +8025,6 @@ fn bound_append_serves_embedded_template() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -8252,7 +8111,6 @@ fn bound_set_executable_serves_embedded_template() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -8343,7 +8201,6 @@ fn bound_append_line_serves_embedded_template() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -8428,7 +8285,6 @@ fn bound_remove_serves_embedded_template() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -8515,7 +8371,6 @@ fn bound_install_serves_embedded_templates() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -8602,7 +8457,6 @@ fn bound_symlink_serves_embedded_templates() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -8687,7 +8541,6 @@ fn bound_ls_serves_embedded_template() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -8773,7 +8626,6 @@ fn bound_read_serves_embedded_template() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -8845,7 +8697,6 @@ fn bound_archive_serves_embedded_templates() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -8948,7 +8799,6 @@ fn bound_unarchive_serves_embedded_templates() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -9042,7 +8892,6 @@ fn bound_copy_git_serves_embedded_templates() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -9146,7 +8995,6 @@ fn bound_copy_serves_embedded_templates() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -9242,7 +9090,6 @@ fn bound_copy_to_host_records_manifest() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -9293,7 +9140,6 @@ fn bound_copy_to_host_records_manifest() {
         state: &mut outer,
         process: &mut proc,
         bound: &outside,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -9329,7 +9175,6 @@ fn bound_copy_to_host_records_manifest() {
         state: &mut guest,
         process: &mut proc,
         bound: &from_host_only,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -9419,7 +9264,6 @@ fn bound_run_exec_serves_embedded_templates() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -9527,7 +9371,6 @@ fn bound_list_append_serves_embedded_template() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -9612,7 +9455,6 @@ fn bound_assert_eq_serves_embedded_template() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -9666,7 +9508,6 @@ fn bound_assert_eq_serves_embedded_template() {
         state: &mut served,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -9718,7 +9559,6 @@ fn bound_assert_ne_serves_embedded_template() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -9764,7 +9604,6 @@ fn bound_assert_ne_serves_embedded_template() {
         state: &mut diverged,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -9809,7 +9648,6 @@ fn bound_assert_ne_serves_embedded_template() {
         state: &mut converged,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -9861,7 +9699,6 @@ fn bound_assert_contains_serves_embedded_needle() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -9911,7 +9748,6 @@ fn bound_assert_contains_serves_embedded_needle() {
         state: &mut served,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -9996,7 +9832,6 @@ fn bound_expand_serves_embedded_templates() {
         state: &mut served,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -10076,7 +9911,6 @@ fn bound_bind_serves_expr() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -10150,7 +9984,6 @@ fn bound_bind_await_joins_task() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -10228,7 +10061,6 @@ fn bound_bind_capture_serves_sink_embed() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -10305,7 +10137,6 @@ fn bound_bind_capture_serves_call_return() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -10393,7 +10224,6 @@ fn bound_bind_async_serves_return_value() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -10460,7 +10290,6 @@ fn bound_bind_async_serves_body_leaf() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -10474,75 +10303,6 @@ fn bound_bind_async_serves_body_leaf() {
         file_content(&fs.snapshot(), "inner.txt"),
         b"tampered-inner",
         "bound dispatch serves the bound async leaf in the worker"
-    );
-}
-
-#[test]
-fn bound_bind_async_diverged_mirror_fails_closed() {
-    // Length-gate pin: `assign_async_bound` checks bound/raw body
-    // lengths before any spawn side effect (task-id allocation,
-    // keeper pinning, state fork, thread creation). A hand-diverged
-    // mirror (two raw steps, one bound step) fails synchronously with
-    // the scope-divergence key instead of spawning a worker that would
-    // surface the binder bug asynchronously, or never if the handle
-    // is cancelled or unawaited.
-    let steps = crate::parse_script(indoc! {r#"
-        LET $t: HANDLE<VOID> = ASYNC {
-            ECHO "one"
-            ECHO "two"
-        }
-        AWAIT $t
-    "#})
-    .expect("parse ok");
-    let fs = MockFs::new();
-    let mut state = create_exec_state(fs.clone());
-    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
-    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
-    let bound = retained
-        .steps
-        .get_mut(super::import::ENTRY_UNIT)
-        .expect("entry steps retained");
-    let body = bound
-        .iter_mut()
-        .find_map(|step| {
-            if let super::type_binder::BoundStepKind::BindAsync { body, .. } = &mut step.kind {
-                Some(body)
-            } else {
-                None
-            }
-        })
-        .expect("async lowers to BoundStepKind::BindAsync");
-    assert_eq!(body.len(), 2, "async body keeps both steps");
-    body.truncate(1);
-    let bound = state
-        .closure
-        .steps
-        .get(super::import::ENTRY_UNIT)
-        .expect("entry steps retained")
-        .clone();
-    let mut proc = MockProcessManager::default();
-    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
-        state: &mut state,
-        process: &mut proc,
-        bound: &bound,
-        steps: &steps,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        wait_at_end: true,
-    })
-    .expect_err("diverged async mirror must fail closed before spawn");
-    assert_eq!(
-        err.key(),
-        super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
-        "diverged mirror fails on the scope-divergence key: {err:?}"
-    );
-    assert!(
-        state.get_var("t").is_none(),
-        "diverged mirror fails before declaring the handle: no spawn side effect"
     );
 }
 
@@ -10600,7 +10360,6 @@ fn bound_async_block_serves_body_leaf() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -10614,78 +10373,6 @@ fn bound_async_block_serves_body_leaf() {
         file_content(&fs.snapshot(), "inner.txt"),
         b"tampered-inner",
         "bound dispatch serves the bound async-block leaf in the worker"
-    );
-}
-
-#[test]
-fn bound_async_block_diverged_mirror_fails_closed() {
-    // Length-gate pin: `async_block_bound` checks bound/raw body
-    // lengths before any spawn side effect (task-id allocation,
-    // keeper pinning, state fork, thread creation). A hand-diverged
-    // mirror (two raw steps, one bound step) fails synchronously with
-    // the scope-divergence key instead of spawning a worker that
-    // would surface the binder bug only when the background join
-    // reaps it, after later steps already ran. The trailing `WRITE`
-    // observes synchronicity: the gate keeps it from running, while
-    // a neutered gate lets it through before the reap surfaces the
-    // same key.
-    let steps = crate::parse_script(indoc! {r#"
-        ASYNC {
-            ECHO "one"
-            ECHO "two"
-        }
-        WRITE marker.txt "reached"
-    "#})
-    .expect("parse ok");
-    let fs = MockFs::new();
-    let mut state = create_exec_state(fs.clone());
-    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
-    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
-    let bound = retained
-        .steps
-        .get_mut(super::import::ENTRY_UNIT)
-        .expect("entry steps retained");
-    let body = bound
-        .iter_mut()
-        .find_map(|step| {
-            if let super::type_binder::BoundStepKind::AsyncBlock { body, .. } = &mut step.kind {
-                Some(body)
-            } else {
-                None
-            }
-        })
-        .expect("async block lowers to BoundStepKind::AsyncBlock");
-    assert_eq!(body.len(), 2, "async block keeps both steps");
-    body.truncate(1);
-    let bound = state
-        .closure
-        .steps
-        .get(super::import::ENTRY_UNIT)
-        .expect("entry steps retained")
-        .clone();
-    let mut proc = MockProcessManager::default();
-    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
-        state: &mut state,
-        process: &mut proc,
-        bound: &bound,
-        steps: &steps,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        wait_at_end: true,
-    })
-    .expect_err("diverged async-block mirror must fail closed before spawn");
-    assert_eq!(
-        err.key(),
-        super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
-        "diverged mirror fails on the scope-divergence key: {err:?}"
-    );
-    assert!(
-        !fs.snapshot().contains_key("marker.txt"),
-        "diverged mirror fails before later steps run: no spawn side effect"
     );
 }
 
@@ -10725,6 +10412,7 @@ fn bound_remote_block_serves_body_leaf() {
                 vars,
                 env,
                 body,
+                ..
             } = &mut step.kind
             {
                 Some((target, vars, env, body))
@@ -10758,7 +10446,6 @@ fn bound_remote_block_serves_body_leaf() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -10772,70 +10459,6 @@ fn bound_remote_block_serves_body_leaf() {
         file_content(&fs.snapshot(), "inner.txt"),
         b"tampered-inner",
         "bound dispatch serves the bound remote body in guest mode"
-    );
-}
-
-#[test]
-fn bound_remote_block_diverged_mirror_fails_closed() {
-    // Length-gate pin: `remote_bound` checks bound/raw body lengths
-    // before any remote side effect (session lookup, header
-    // resolution, transfer staging, transport). A hand-diverged
-    // mirror (two raw steps, one bound step) fails synchronously in
-    // host mode with the scope-divergence key instead of reaching
-    // the missing-session bail. A length-gate neuter falls through
-    // to the session lookup and fails on the remote key instead.
-    let steps = crate::parse_script(indoc! {r#"
-        REMOTE prod {
-            ECHO "one"
-            ECHO "two"
-        }
-    "#})
-    .expect("parse ok");
-    let fs = MockFs::new();
-    let mut state = create_exec_state(fs.clone());
-    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
-    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
-    let bound = retained
-        .steps
-        .get_mut(super::import::ENTRY_UNIT)
-        .expect("entry steps retained");
-    let body = bound
-        .iter_mut()
-        .find_map(|step| {
-            if let super::type_binder::BoundStepKind::RemoteBlock { body, .. } = &mut step.kind {
-                Some(body)
-            } else {
-                None
-            }
-        })
-        .expect("remote lowers to BoundStepKind::RemoteBlock");
-    assert_eq!(body.len(), 2, "remote body keeps both steps");
-    body.truncate(1);
-    let bound = state
-        .closure
-        .steps
-        .get(super::import::ENTRY_UNIT)
-        .expect("entry steps retained")
-        .clone();
-    let mut proc = MockProcessManager::default();
-    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
-        state: &mut state,
-        process: &mut proc,
-        bound: &bound,
-        steps: &steps,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        wait_at_end: true,
-    })
-    .expect_err("diverged remote mirror must fail closed before transport");
-    assert_eq!(
-        err.key(),
-        super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
-        "diverged mirror fails on the scope-divergence key: {err:?}"
     );
 }
 
@@ -10911,7 +10534,6 @@ fn bound_func_def_serves_body_leaf() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -10925,75 +10547,6 @@ fn bound_func_def_serves_body_leaf() {
         file_content(&fs.snapshot(), "inner.txt"),
         b"tampered-inner",
         "bound dispatch serves the bound func body at call time"
-    );
-}
-
-#[test]
-fn bound_func_def_diverged_mirror_fails_closed() {
-    // Length-gate pin: `func_def_bound` checks bound/raw body lengths
-    // before any registry side effect (signature resolution, jail
-    // sealing, entry insert). A hand-diverged mirror (two raw steps,
-    // one bound step) fails synchronously with the scope-divergence
-    // key instead of registering raw text the bound body no longer
-    // matches. A length-gate neuter registers and the trailing marker
-    // proves the side effect ran.
-    let steps = crate::parse_script(indoc! {r#"
-        FUNC GREET(): VOID {
-            ECHO "one"
-            ECHO "two"
-        }
-        WRITE marker.txt "reached"
-    "#})
-    .expect("parse ok");
-    let fs = MockFs::new();
-    let mut state = create_exec_state(fs.clone());
-    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
-    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
-    let bound = retained
-        .steps
-        .get_mut(super::import::ENTRY_UNIT)
-        .expect("entry steps retained");
-    let body = bound
-        .iter_mut()
-        .find_map(|step| {
-            if let super::type_binder::BoundStepKind::FuncDef { body, .. } = &mut step.kind {
-                Some(body)
-            } else {
-                None
-            }
-        })
-        .expect("funcdef lowers to BoundStepKind::FuncDef");
-    assert_eq!(body.len(), 2, "func body keeps both steps");
-    body.truncate(1);
-    let bound = state
-        .closure
-        .steps
-        .get(super::import::ENTRY_UNIT)
-        .expect("entry steps retained")
-        .clone();
-    let mut proc = MockProcessManager::default();
-    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
-        state: &mut state,
-        process: &mut proc,
-        bound: &bound,
-        steps: &steps,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        wait_at_end: true,
-    })
-    .expect_err("diverged funcdef mirror must fail closed before registration");
-    assert_eq!(
-        err.key(),
-        super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
-        "diverged mirror fails on the scope-divergence key: {err:?}"
-    );
-    assert!(
-        !fs.snapshot().contains_key("marker.txt"),
-        "diverged mirror fails before later steps run: no registration side effect"
     );
 }
 
@@ -11070,7 +10623,6 @@ fn bound_imported_func_serves_retained_bound_body() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -11160,7 +10712,6 @@ fn frame_walk_qualified_lookup_serves_retained_bound_body() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -11224,7 +10775,6 @@ fn frame_walk_qualified_lookup_miss_fails_closed() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -11311,7 +10861,6 @@ fn import_funcs_harvest_serves_retained_bound_body() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -11372,7 +10921,6 @@ fn import_funcs_missing_retained_body_fails_closed() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -11394,13 +10942,11 @@ fn import_funcs_missing_retained_body_fails_closed() {
 }
 
 #[test]
-fn bound_block_value_serves_retained_body() {
-    // `block_value` pin: inline value-blocks dispatch the retained
-    // bound body, so tampering the retained bound `RETURN` embed
-    // (raw still renders "original") and evaluating through the
-    // block asserts the tampered value. A retention-miss neuter
-    // fails closed on the closure-missing key instead of running
-    // raw; a skip neuter (empty output) fails the assert below.
+fn bound_block_value_serves_inline_body() {
+    // Cut 3 pin: inline value-blocks dispatch their own bound body,
+    // so tampering the inline bound RETURN embed and evaluating
+    // through the block asserts the tampered value. No retention
+    // lookup, no raw mirror: the embed is the single source.
     let fs = MockFs::new();
     let steps = crate::parse_script(indoc! {r#"
         LET $v: STRING = {
@@ -11412,19 +10958,27 @@ fn bound_block_value_serves_retained_body() {
     let mut state = create_exec_state(fs.clone());
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
     let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
-    let blocks = retained
-        .bound_blocks
+    let bound = retained
+        .steps
         .get_mut(super::import::ENTRY_UNIT)
-        .expect("entry blocks retained");
-    assert_eq!(blocks.len(), 1, "one inline block retained");
-    let body = Arc::get_mut(&mut blocks[0].body).expect("retained body uniquely owned");
-    assert_eq!(body.len(), 1, "block body keeps its length");
-    let super::type_binder::BoundStepKind::Return { expr } = &mut body[0].kind else {
-        panic!("block body lowers its return, got {:?}", body[0].kind);
-    };
-    *expr = super::type_binder::BoundExpr::Literal(oxdock_parser::Value::string(
-        "tampered".to_string(),
-    ));
+        .expect("entry steps retained");
+    let mut found = false;
+    for step in bound.iter_mut() {
+        if let super::type_binder::BoundStepKind::Bind { expr, .. } = &mut step.kind
+            && let super::type_binder::BoundExpr::Block(body) = expr
+        {
+            assert_eq!(body.len(), 1, "block body keeps its length");
+            let super::type_binder::BoundStepKind::Return { expr: inner } = &mut body[0].kind
+            else {
+                panic!("block body lowers its return, got {:?}", body[0].kind);
+            };
+            *inner = super::type_binder::BoundExpr::Literal(oxdock_parser::Value::string(
+                "tampered".to_string(),
+            ));
+            found = true;
+        }
+    }
+    assert!(found, "inline block found in bound steps");
     let bound = state
         .closure
         .steps
@@ -11438,7 +10992,6 @@ fn bound_block_value_serves_retained_body() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -11450,42 +11003,64 @@ fn bound_block_value_serves_retained_body() {
     .expect("bound run succeeds");
     let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
     assert_eq!(
-        rendered, "tampered\n",
-        "bound dispatch serves the retained bound block body"
+        rendered,
+        "tampered
+",
+        "bound dispatch serves the inline bound block body"
     );
 }
 
 #[test]
-fn bound_block_value_missing_fails_closed() {
-    // `bound_block` miss pin: retention without the block entry
-    // (simulating a run that bypassed closure compilation) fails
-    // closed on the closure-missing key instead of silently running
-    // raw. Clearing the table is the neuter: the serve pin above
-    // passes only because the entry is present.
-    let fs = MockFs::new();
+fn async_block_keeper_expires_for_producer_inside_brace_block() {
+    // Root-slice pin for the `DriveBoundSlice` aliasing fix: keeper
+    // expiry is keyed on the root bound slice, so a step inside a
+    // `{ ... }` block must discharge against root, not against the
+    // inner `body` slice. Before the fix the driver passed `body`,
+    // pointer-mismatched the map, and leaked the guard. Surface
+    // syntax never nests `Block` frames inside task bodies (nested
+    // bodies parse unmarked), so this pins the driver directly: a
+    // keeper pinned for the block-inner leaf must drain by end of
+    // run against the root slice it was keyed on.
+    use oxdock_parser::Value;
     let steps = crate::parse_script(indoc! {r#"
-        LET $v: STRING = {
-            RETURN "original"
+        LET $p: PIPE
+        [bool:true] {
+            ENV X="1"
         }
-        ECHO "{{ $v }}"
+        ENV Y="2"
     "#})
     .expect("parse ok");
-    let mut state = create_exec_state(fs.clone());
+    let fs = MockFs::new();
+    let mut state = create_exec_state(fs);
     super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
-    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
-    retained.bound_blocks.remove(super::import::ENTRY_UNIT);
     let bound = state
         .closure
         .steps
         .get(super::import::ENTRY_UNIT)
         .expect("entry steps retained")
         .clone();
+    // Flat order: `LET $p` (0), block-inner `ENV X` (1), `ENV Y` (2).
+    let handle = Value::pipe_fresh()
+        .as_pipe_handle()
+        .expect("fresh pipe handle");
+    state
+        .io
+        .ensure_handle(&handle, false)
+        .expect("materialize script backend");
+    let guard = state
+        .io
+        .pin_keeper(&handle)
+        .expect("pin keeper")
+        .expect("script backend pins");
+    state.keeper_expiry = Some(super::state::KeeperExpiry::new(
+        &bound,
+        HashMap::from([(1usize, vec![guard])]),
+    ));
     let mut proc = MockProcessManager::default();
-    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -11494,171 +11069,99 @@ fn bound_block_value_missing_fails_closed() {
         stdin_pipe: None,
         wait_at_end: true,
     })
-    .expect_err("missing bound block must fail closed");
-    assert_eq!(
-        err.key(),
-        super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
-        "unretained block never silently runs raw: {err:?}"
+    .expect("bound run succeeds");
+    assert!(
+        state.keeper_expiry.is_none(),
+        "keeper pinned for the block-inner step must drain against the root slice"
     );
 }
 
 #[test]
-fn bound_block_value_diverged_mirror_fails_closed() {
-    // Length-gate pin: truncating the retained bound block body
-    // fails closed on the scope-divergence key before any block step
-    // runs (no marker side effect). Without the gate the truncated
-    // bound body would silently drop the trailing `RETURN`.
-    let fs = MockFs::new();
+fn env_mutation_inside_brace_block_syncs_outer_needles() {
+    // Root-slice pin for the `DriveBoundSlice` aliasing fix: an `ENV`
+    // mutation inside a `{ ... }` block must re-expand assertion
+    // needles registered outside the block. Before the fix the sync
+    // re-enumerated the inner `body` slice from index zero, missing
+    // the outer assertion window and leaving its stale needle in
+    // place, so the assert below failed on the pre-mutation value.
+    // `PIN` arrives from the host (pre-registration seeds the stale
+    // needle before any step runs); the block overwrites it mid-run.
+    let _host = TestEnvGuard::set("OXDOCK_NEEDLE_PIN", "WRONG");
     let steps = crate::parse_script(indoc! {r#"
-        LET $v: STRING = {
-            WRITE "marker.txt" "x"
-            RETURN "y"
+        INHERIT_ENV [OXDOCK_NEEDLE_PIN]
+        ENV RUN="1"
+        [env:RUN] {
+            ENV OXDOCK_NEEDLE_PIN="RIGHT"
         }
-        ECHO "{{ $v }}"
+        ECHO "needle-RIGHT"
+        ASSERT_CONTAINS stdout "needle-{{ env:OXDOCK_NEEDLE_PIN }}"
     "#})
     .expect("parse ok");
-    let mut state = create_exec_state(fs.clone());
-    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
-    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
-    let blocks = retained
-        .bound_blocks
-        .get_mut(super::import::ENTRY_UNIT)
-        .expect("entry blocks retained");
-    assert_eq!(blocks.len(), 1, "one inline block retained");
-    assert_eq!(blocks[0].body.len(), 2, "block body keeps both steps");
-    let head = blocks[0].body[..1].to_vec();
-    blocks[0].body = Arc::from(head);
-    let bound = state
-        .closure
-        .steps
-        .get(super::import::ENTRY_UNIT)
-        .expect("entry steps retained")
-        .clone();
-    let mut proc = MockProcessManager::default();
-    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
-        state: &mut state,
-        process: &mut proc,
-        bound: &bound,
-        steps: &steps,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: None,
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        wait_at_end: true,
-    })
-    .expect_err("diverged block mirror must fail closed");
-    assert_eq!(
-        err.key(),
-        super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
-        "diverged mirror fails on the scope-divergence key: {err:?}"
+    run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("needle synced from inside the block matches the emission");
+}
+
+#[test]
+fn error_inside_brace_block_reports_root_step_number() {
+    // Root-slice pin for the `DriveBoundSlice` aliasing fix: an error
+    // inside a `{ ... }` block must name its root visible step number,
+    // counting the bare `IMPORT [STD]` marker as invisible. Before the
+    // fix the wrap indexed the inner `body` slice with the root cursor
+    // and fell back to `idx + 1`, reporting step 3 instead of step 2.
+    let steps = crate::parse_script(indoc! {r#"
+        IMPORT [STD]
+        ECHO "one"
+        [bool:true] {
+            FAIL "boom"
+        }
+    "#})
+    .expect("parse ok");
+    let err = run_expect_err(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
     );
     assert!(
-        !fs.snapshot().contains_key("marker.txt"),
-        "diverged mirror fails before later steps run: no block side effect"
+        format!("{err:#}").starts_with("step 2, line 4"),
+        "unexpected error rendering: {err:#}"
     );
 }
 
 #[test]
-fn bound_block_value_serves_nested_lib_body() {
-    // Nested plus cross-unit pin: the collector sees `FUNC` bodies
-    // (via `walk_child_steps`) and nested blocks (via the
-    // parser-owned `Expr::walk` descent into `Block` interiors), so a
-    // doubly nested inline block inside an imported library `FUNC`
-    // retains under the *library* unit.
-    // Tampering the inner bound `RETURN` embed (raw still renders
-    // "original") and calling through the alias asserts the tampered
-    // value, proving the runtime looked the block up under the
-    // callee's module unit (`active_unit_key`), not the entry unit.
-    // A collection neuter that skips `Block` exprs fails this pin
-    // with the closure-missing key; a unit-mismatch neuter (entry-unit
-    // lookup) misses the same way, proving the runtime looked the
-    // block up under the callee's module key.
-    let fs = MockFs::new();
-    seed_lib(
-        &fs,
-        "lib.oxfile",
-        indoc! {r#"
-            FUNC GREET(): STRING {
-                LET $v: STRING = {
-                    LET $w: STRING = {
-                        RETURN "original"
-                    }
-                    RETURN $w
-                }
-                RETURN $v
+fn bound_body_returns_value_sees_block_scoped_return() {
+    // Exhaustiveness pin for `bound_step_returns_value`: a `RETURN`
+    // nested inside a `{ ... }` block counts, mirroring the retired
+    // flat `&[Step]` walk where the same `RETURN` appeared directly.
+    // Before the fix the `Block` arm was missing and fell through to
+    // `false`, so an `ASYNC` task whose only `RETURN` sat inside a
+    // guarded block silently yielded the void-task zero instead of
+    // failing loudly on fallthrough.
+    let steps = crate::parse_script("[env:A] { RETURN \"ok\" }\n").expect("parse ok");
+    let bound = super::type_binder::lower_bound_steps(&steps);
+    assert!(super::type_binder::bound_body_returns_value(&bound));
+    let fell_off = crate::parse_script(indoc! {r#"
+        INHERIT_ENV [OXDOCK_UNSET_GUARD_XYZ]
+        LET $t: HANDLE<STRING> = ASYNC {
+            [env:OXDOCK_UNSET_GUARD_XYZ] {
+                RETURN "unreachable"
             }
-            EXPORT [FUNC GREET]
-        "#},
-    );
-    let steps = crate::parse_script(indoc! {r#"
-        IMPORT ["lib.oxfile" AS L]
-        LET $got: STRING = L::GREET()
-        ECHO "{{ $got }}"
+        }
+        LET $o: STRING = AWAIT $t
     "#})
     .expect("parse ok");
-    let mut state = create_exec_state(fs.clone());
-    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
-    let lib_key = state
-        .modules
-        .keys()
-        .find(|k| k.as_str() != super::import::ENTRY_UNIT)
-        .cloned()
-        .expect("lib module recorded");
-    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
-    let blocks = retained
-        .bound_blocks
-        .get_mut(lib_key.as_str())
-        .expect("lib blocks retained under the module key");
-    assert_eq!(blocks.len(), 2, "outer plus inner blocks retained");
-    let inner = blocks
-        .iter_mut()
-        .find(|entry| {
-            matches!(
-                entry.body.first(),
-                Some(step)
-                    if matches!(
-                        &step.kind,
-                        super::type_binder::BoundStepKind::Return { .. }
-                    )
-            )
-        })
-        .expect("inner block retained with its return");
-    let body = Arc::get_mut(&mut inner.body).expect("retained body uniquely owned");
-    let super::type_binder::BoundStepKind::Return { expr } = &mut body[0].kind else {
-        panic!("inner block lowers its return, got {:?}", body[0].kind);
-    };
-    *expr = super::type_binder::BoundExpr::Literal(oxdock_parser::Value::string(
-        "tampered".to_string(),
-    ));
-    let bound = state
-        .closure
-        .steps
-        .get(super::import::ENTRY_UNIT)
-        .expect("entry steps retained")
-        .clone();
-    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
-    let mut proc = MockProcessManager::default();
-    super::steps::execute_bound_program(super::steps::BoundProgramArgs {
-        state: &mut state,
-        process: &mut proc,
-        bound: &bound,
-        steps: &steps,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: Some(StreamHandle::Stream(sink)),
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        wait_at_end: true,
-    })
-    .expect("bound run succeeds");
-    let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
-    assert_eq!(
-        rendered, "tampered\n",
-        "bound dispatch serves the nested lib-unit block under the callee module key"
+    let err = run_expect_err(
+        Box::new(MockFs::new()),
+        &fell_off,
+        MockProcessManager::default(),
+    );
+    assert!(
+        format!("{err:#}").contains("fell off the end"),
+        "guarded-block task must fail loudly on fallthrough, got: {err:#}"
     );
 }
 
@@ -11727,7 +11230,6 @@ fn bound_module_init_serves_retained_body() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -11789,7 +11291,6 @@ fn bound_module_init_missing_fails_closed() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -11803,79 +11304,6 @@ fn bound_module_init_missing_fails_closed() {
         err.key(),
         super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
         "unretained init unit never silently runs raw: {err:?}"
-    );
-}
-
-#[test]
-fn bound_module_init_diverged_mirror_fails_closed() {
-    // Length-gate pin: popping one retained lib top-level step fails
-    // closed on the scope-divergence key before any init step runs
-    // (no init side effect, and the entry trailer never renders
-    // because the import fails first). Without the gate the
-    // truncated bound body would silently drop the trailing steps.
-    let fs = MockFs::new();
-    seed_lib(
-        &fs,
-        "lib.oxfile",
-        indoc! {r#"
-            ECHO "original"
-            FUNC GREET(): STRING {
-                RETURN "hi"
-            }
-            EXPORT [FUNC GREET]
-        "#},
-    );
-    let steps = crate::parse_script(indoc! {r#"
-        IMPORT ["lib.oxfile" AS L]
-        ECHO "entry-done"
-    "#})
-    .expect("parse ok");
-    let mut state = create_exec_state(fs.clone());
-    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
-    let lib_key = state
-        .modules
-        .keys()
-        .find(|k| k.as_str() != super::import::ENTRY_UNIT)
-        .cloned()
-        .expect("lib module recorded");
-    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
-    let lib_steps = retained
-        .steps
-        .get_mut(lib_key.as_str())
-        .expect("lib steps retained");
-    assert!(lib_steps.len() >= 2, "lib keeps its top-level steps");
-    lib_steps.pop();
-    let bound = state
-        .closure
-        .steps
-        .get(super::import::ENTRY_UNIT)
-        .expect("entry steps retained")
-        .clone();
-    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
-    let mut proc = MockProcessManager::default();
-    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
-        state: &mut state,
-        process: &mut proc,
-        bound: &bound,
-        steps: &steps,
-        stdin: CommandStdin::Null,
-        expose_stdin: false,
-        out: Some(StreamHandle::Stream(sink)),
-        err: None,
-        out_pipe: None,
-        stdin_pipe: None,
-        wait_at_end: true,
-    })
-    .expect_err("diverged init mirror must fail closed");
-    assert_eq!(
-        err.key(),
-        super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
-        "diverged mirror fails on the scope-divergence key: {err:?}"
-    );
-    assert!(
-        bytes.lock().expect("sink locks").is_empty(),
-        "diverged mirror fails before any step runs: no init or entry output"
     );
 }
 
@@ -11947,7 +11375,6 @@ fn bound_module_init_serves_wrapped_capture_body() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -12004,10 +11431,8 @@ fn bound_mcp_entry_serves_retained_body() {
         }],
     });
     let mut proc = MockProcessManager::default();
-    super::mcp::McpSession::<MockProcessManager>::run_entry_top_level(
-        &mut state, &mut proc, &parsed,
-    )
-    .expect("bound run succeeds");
+    super::mcp::McpSession::<MockProcessManager>::run_entry_top_level(&mut state, &mut proc)
+        .expect("bound run succeeds");
     let rendered = String::from_utf8(bytes.lock().expect("sink locks").clone()).expect("utf8");
     assert_eq!(
         rendered, "tampered\n",
@@ -12033,55 +11458,13 @@ fn bound_mcp_entry_missing_fails_closed() {
     let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
     retained.steps.remove(super::import::ENTRY_UNIT);
     let mut proc = MockProcessManager::default();
-    let err = super::mcp::McpSession::<MockProcessManager>::run_entry_top_level(
-        &mut state, &mut proc, &parsed,
-    )
-    .expect_err("missing entry unit must fail closed");
+    let err =
+        super::mcp::McpSession::<MockProcessManager>::run_entry_top_level(&mut state, &mut proc)
+            .expect_err("missing entry unit must fail closed");
     assert_eq!(
         err.key(),
         super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
         "unretained entry never silently runs raw: {err:?}"
-    );
-}
-
-#[test]
-fn bound_mcp_entry_diverged_mirror_fails_closed() {
-    // Length-gate pin: popping the retained entry step fails closed
-    // on the scope-divergence key before any top-level step runs (no
-    // output). Without the gate the truncated bound body would
-    // silently drop the trailing `ECHO`.
-    let fs = MockFs::new();
-    let parsed = crate::parse_script_with_modules_and_exports(
-        "ECHO \"original\"\nECHO \"trailer\"\n",
-        super::native::std_module_table(),
-    )
-    .expect("parse ok");
-    let bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let sink: SharedOutput = Arc::new(Mutex::new(VecSink(bytes.clone())));
-    let mut io = super::io::ExecIo::new();
-    io.set_stdout(Some(sink));
-    let mut state = super::new_state(Box::new(fs.clone()), io).expect("state builds");
-    super::validate_closure_for_run(&mut state, &parsed.steps).expect("closure compiles");
-    let retained = Arc::get_mut(&mut state.closure).expect("fresh retention is owned");
-    let bound = retained
-        .steps
-        .get_mut(super::import::ENTRY_UNIT)
-        .expect("entry steps retained");
-    assert_eq!(bound.len(), 2, "entry keeps both steps");
-    bound.pop();
-    let mut proc = MockProcessManager::default();
-    let err = super::mcp::McpSession::<MockProcessManager>::run_entry_top_level(
-        &mut state, &mut proc, &parsed,
-    )
-    .expect_err("diverged entry mirror must fail closed");
-    assert_eq!(
-        err.key(),
-        super::diagnostics::KEY_EVAL_CLOSURE_MISSING,
-        "diverged mirror fails on the scope-divergence key: {err:?}"
-    );
-    assert!(
-        bytes.lock().expect("sink locks").is_empty(),
-        "diverged mirror fails before any step runs: no entry output"
     );
 }
 
@@ -12111,7 +11494,6 @@ fn run_handbuilt_bound(kinds: Vec<super::type_binder::BoundStepKind>) -> super::
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -12322,7 +11704,6 @@ fn bound_isolated_serves_inner_embed() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -12391,7 +11772,6 @@ fn bound_isolated_propagates_flow() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -12483,7 +11863,6 @@ fn bound_while_serves_inner_embed() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -12543,7 +11922,6 @@ fn bound_while_consumes_break() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -12613,7 +11991,6 @@ fn bound_while_propagates_return() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -12717,7 +12094,6 @@ fn bound_if_serves_winning_branch_embed() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -12803,7 +12179,6 @@ fn bound_if_serves_else_fallback() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -12848,7 +12223,6 @@ fn bound_if_no_branch_fires_done() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -12941,7 +12315,6 @@ fn bound_for_serves_inner_embed() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -12993,7 +12366,6 @@ fn bound_for_binds_loop_var() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -13040,7 +12412,6 @@ fn bound_for_iterates_map() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -13096,7 +12467,6 @@ fn bound_for_consumes_break() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -13166,7 +12536,6 @@ fn bound_for_propagates_return() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -13240,7 +12609,6 @@ fn bound_timeout_serves_inner_embed() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -13300,7 +12668,6 @@ fn bound_timeout_serves_inner_embed() {
         state: &mut served,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -13368,7 +12735,6 @@ fn bound_timeout_propagates_flow() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -13414,7 +12780,6 @@ fn bound_timeout_body_error_passes_through() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -13508,7 +12873,6 @@ fn bound_fail_serves_inner_embed() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -13568,7 +12932,6 @@ fn bound_fail_serves_code_embed() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -13616,7 +12979,6 @@ fn bound_fail_serves_code_embed() {
         state: &mut served,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -13680,7 +13042,6 @@ fn bound_fail_serves_message_embed() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -13754,7 +13115,6 @@ fn bound_fail_propagates_flow() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -13808,7 +13168,6 @@ fn bound_fail_body_mutation_reaches_code() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -13904,7 +13263,6 @@ fn bound_switch_serves_winning_arm_embed() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -13985,7 +13343,6 @@ fn bound_switch_serves_bare_conditions() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -14069,7 +13426,6 @@ fn bound_switch_serves_default_fallback() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -14116,7 +13472,6 @@ fn bound_switch_no_arm_fires_done() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -14184,7 +13539,6 @@ fn bound_switch_consumes_break() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -14256,7 +13610,6 @@ fn bound_switch_propagates_return() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -14347,7 +13700,6 @@ fn bound_with_io_serves_inner_embed() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -14403,7 +13755,6 @@ fn bound_with_io_threads_stdin_to_assert() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -14482,7 +13833,6 @@ fn bound_with_io_compound_inner_dispatches_bound() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -14542,7 +13892,6 @@ fn bound_with_io_bound_call_inner_rides_bound() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -14612,7 +13961,6 @@ fn bound_with_io_propagates_return() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -14704,7 +14052,6 @@ fn bound_call_serves_bound_args() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -14759,7 +14106,6 @@ fn bound_call_zero_arg_dispatches() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -14841,7 +14187,6 @@ fn bound_import_file_serves_bound_path() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -14946,7 +14291,6 @@ fn bound_import_funcs_serves_bound_path() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: Some(StreamHandle::Stream(sink)),
@@ -15008,7 +14352,6 @@ fn bound_with_io_block_serves_unexpanded_error() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &raw,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -15073,7 +14416,6 @@ fn bound_workspace_serves_static_target() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -15139,7 +14481,6 @@ fn bound_inherit_env_serves_io_override() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -15204,7 +14545,6 @@ fn bound_isolated_inherit_env_serves_snapshot() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &raw,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -15269,7 +14609,6 @@ fn bound_read_line_serves_stdin() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Stream(input),
         expose_stdin: false,
         out: None,
@@ -15359,7 +14698,6 @@ fn bound_prompt_serves_embedded_default() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -15427,7 +14765,6 @@ fn bound_prompt_message_names_served_path() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -15494,7 +14831,6 @@ fn bound_set_serves_var() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -15562,7 +14898,6 @@ fn bound_await_joins_task() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -15627,7 +14962,6 @@ fn bound_cancel_cancels_task() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -15680,7 +15014,6 @@ fn bound_type_alias_is_static_noop() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -16353,7 +15686,6 @@ fn host_take_twice_on_os_bails() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -16399,7 +15731,6 @@ fn bare_let_pipe_mints_distinct_unspellable_names() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -17663,7 +16994,6 @@ fn file_import_isolates_bindings_and_env() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -18173,7 +17503,6 @@ fn file_import_reverts_workdir() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -18305,7 +17634,6 @@ fn file_import_pipe_names_do_not_cross_talk() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -18935,7 +18263,6 @@ fn block_dispatch_balances_scope_and_propagates_flow() {
             state: &mut state,
             process: &mut proc,
             bound: &bound,
-            steps: &steps,
             stdin: CommandStdin::Null,
             expose_stdin: false,
             out: None,
@@ -20817,7 +20144,6 @@ fn file_import_from_leaves_no_stack_or_frame_behind() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -22642,7 +21968,6 @@ fn module_init_envs_share_arc_across_calls() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -27903,7 +27228,6 @@ fn capture_bind_serves_bound_tag_without_spelling() {
         },
         super::steps::BoundDispatch {
             kind: &super::type_binder::lower_bound_kind(&kind),
-            raw: &kind,
             idx: 0,
             generation: 0,
         },
@@ -27928,7 +27252,6 @@ fn capture_bind_serves_bound_tag_without_spelling() {
         },
         super::steps::BoundDispatch {
             kind: &super::type_binder::lower_bound_kind(&kind),
-            raw: &kind,
             idx: 0,
             generation: 0,
         },
@@ -28021,7 +27344,6 @@ fn async_bind_serves_bound_tag_without_spelling() {
         },
         super::steps::BoundDispatch {
             kind: &super::type_binder::lower_bound_kind(&kind),
-            raw: &kind,
             idx: 0,
             generation: 0,
         },
@@ -28046,7 +27368,6 @@ fn async_bind_serves_bound_tag_without_spelling() {
         },
         super::steps::BoundDispatch {
             kind: &super::type_binder::lower_bound_kind(&kind),
-            raw: &kind,
             idx: 0,
             generation: 0,
         },
@@ -28164,7 +27485,6 @@ fn await_bind_serves_bound_tag_without_spelling() {
             },
             super::steps::BoundDispatch {
                 kind: &super::type_binder::lower_bound_kind(&spawn),
-                raw: &spawn,
                 idx: 0,
                 generation: 0,
             },
@@ -28187,7 +27507,6 @@ fn await_bind_serves_bound_tag_without_spelling() {
             },
             super::steps::BoundDispatch {
                 kind: &super::type_binder::lower_bound_kind(&join),
-                raw: &join,
                 idx,
                 generation: 0,
             },
@@ -28339,7 +27658,6 @@ fn for_loop_serves_bound_tags_without_spelling() {
         },
         super::steps::BoundDispatch {
             kind: &super::type_binder::lower_bound_kind(&kind),
-            raw: &kind,
             idx: 0,
             generation: 0,
         },
@@ -28364,7 +27682,6 @@ fn for_loop_serves_bound_tags_without_spelling() {
         },
         super::steps::BoundDispatch {
             kind: &super::type_binder::lower_bound_kind(&kind),
-            raw: &kind,
             idx: 0,
             generation: 0,
         },
@@ -28401,7 +27718,6 @@ fn for_loop_serves_bound_tags_without_spelling() {
         },
         super::steps::BoundDispatch {
             kind: &super::type_binder::lower_bound_kind(&map_kind),
-            raw: &map_kind,
             idx: 1,
             generation: 0,
         },
@@ -28424,7 +27740,6 @@ fn for_loop_serves_bound_tags_without_spelling() {
         },
         super::steps::BoundDispatch {
             kind: &super::type_binder::lower_bound_kind(&map_kind),
-            raw: &map_kind,
             idx: 2,
             generation: 0,
         },
@@ -28505,7 +27820,6 @@ fn define_func_serves_bound_sig_without_spelling() {
         },
         super::steps::BoundDispatch {
             kind: &super::type_binder::lower_bound_kind(&kind),
-            raw: &kind,
             idx: 0,
             generation: 0,
         },
@@ -28530,7 +27844,6 @@ fn define_func_serves_bound_sig_without_spelling() {
         },
         super::steps::BoundDispatch {
             kind: &super::type_binder::lower_bound_kind(&kind),
-            raw: &kind,
             idx: 1,
             generation: 0,
         },
@@ -28634,7 +27947,6 @@ fn define_nested_func_serves_bound_sig_without_spelling() {
         },
         super::steps::BoundDispatch {
             kind: &super::type_binder::lower_bound_kind(&kind),
-            raw: &kind,
             idx: 0,
             generation: 0,
         },
@@ -28659,7 +27971,6 @@ fn define_nested_func_serves_bound_sig_without_spelling() {
         },
         super::steps::BoundDispatch {
             kind: &super::type_binder::lower_bound_kind(&kind),
-            raw: &kind,
             idx: 1,
             generation: 0,
         },
@@ -28753,7 +28064,6 @@ fn retention_sources_script_describe_over_registry() {
         },
         super::steps::BoundDispatch {
             kind: &super::type_binder::lower_bound_kind(&kind),
-            raw: &kind,
             idx: 0,
             generation: 0,
         },
@@ -29008,7 +28318,6 @@ fn seeded_cross_unit_frame(seed: CrossUnitFrameSeed<'_>) -> ExecState<MockProces
         }],
         return_spelling: seed.raw_return.to_string(),
         is_async: false,
-        body: seed.body,
         guard: None,
         jail: None,
         site: seed.def_site,
@@ -29086,7 +28395,6 @@ fn frame_walk_serves_bound_sig_without_spelling() {
             },
             super::steps::BoundDispatch {
                 kind: &super::type_binder::lower_bound_kind(&kind),
-                raw: &kind,
                 idx: 0,
                 generation: 0,
             },
@@ -29186,7 +28494,6 @@ fn frame_walk_falls_back_to_defining_unit_namespace() {
             },
             super::steps::BoundDispatch {
                 kind: &super::type_binder::lower_bound_kind(&kind),
-                raw: &kind,
                 idx: 0,
                 generation: 0,
             },
@@ -29270,7 +28577,6 @@ fn import_funcs_serves_bound_sig_without_spelling() {
             state: &mut probe,
             process: &mut proc,
             bound: &bound,
-            steps: std::slice::from_ref(&step),
             stdin: CommandStdin::Null,
             expose_stdin: false,
             out: None,
@@ -29362,7 +28668,6 @@ fn import_funcs_serves_bound_sig_without_spelling() {
             },
             super::steps::BoundDispatch {
                 kind: &super::type_binder::lower_bound_kind(&kind),
-                raw: &kind,
                 idx: 0,
                 generation: 0,
             },
@@ -29465,7 +28770,6 @@ fn import_file_serves_bound_sig_without_spelling() {
             },
             super::steps::BoundDispatch {
                 kind: &super::type_binder::lower_bound_kind(&kind),
-                raw: &kind,
                 idx: 0,
                 generation: 0,
             },
@@ -29553,7 +28857,6 @@ fn import_file_serves_bound_sig_without_spelling() {
             },
             super::steps::BoundDispatch {
                 kind: &super::type_binder::lower_bound_kind(&kind),
-                raw: &kind,
                 idx: 0,
                 generation: 0,
             },
@@ -29768,7 +29071,6 @@ fn aliased_harvest_subset_introspection_gates_unharvested() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -29941,7 +29243,6 @@ fn active_scopes_mark_taken_guarded_blocks() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -30031,11 +29332,16 @@ fn active_scopes_mark_call_arm_and_clear_on_return() {
         .expect("F frame recorded");
     let func_scope =
         super::type_binder::func_scope_id(graph, "F", raw.site).expect("F body scope bound");
-    // Arm opens at its first step (the binder's arm rule).
-    let arm_first = match &raw.body.first().map(|step| &step.kind) {
-        Some(StepKind::If { then_body, .. }) => then_body
+    // Arm opens at its first step (the binder's arm rule), read from
+    // the retained bound body (raw bodies no longer ride retention).
+    let bound_body = state
+        .closure
+        .bound_func_body(entry, "F", raw.site)
+        .expect("F bound body retained");
+    let arm_first = match bound_body.first().map(|step| &step.kind) {
+        Some(super::type_binder::BoundStepKind::If { then_body, .. }) => then_body
             .first()
-            .map(super::type_binder::def_site_from_step)
+            .map(|step| step.site)
             .expect("arm nonempty"),
         other => panic!("F body must open with IF, got {other:?}"),
     };
@@ -30053,7 +29359,6 @@ fn active_scopes_mark_call_arm_and_clear_on_return() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -30145,7 +29450,6 @@ fn active_scopes_leave_dark_subtree_unmarked() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -30227,7 +29531,6 @@ fn active_scopes_mark_live_block_with_guarded_first_step() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -30298,10 +29601,14 @@ fn active_scopes_keep_outer_call_marked_across_recursion() {
         .expect("F frame recorded");
     let func_scope =
         super::type_binder::func_scope_id(graph, "F", raw.site).expect("F body scope bound");
-    let arm_first = match &raw.body.first().map(|step| &step.kind) {
-        Some(StepKind::If { then_body, .. }) => then_body
+    let bound_body = state
+        .closure
+        .bound_func_body(entry, "F", raw.site)
+        .expect("F bound body retained");
+    let arm_first = match bound_body.first().map(|step| &step.kind) {
+        Some(super::type_binder::BoundStepKind::If { then_body, .. }) => then_body
             .first()
-            .map(super::type_binder::def_site_from_step)
+            .map(|step| step.site)
             .expect("arm nonempty"),
         other => panic!("F body must open with IF, got {other:?}"),
     };
@@ -30319,7 +29626,6 @@ fn active_scopes_keep_outer_call_marked_across_recursion() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -30441,7 +29747,6 @@ fn active_scopes_track_cross_unit_markers() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -30592,7 +29897,6 @@ fn introspection_exact_parity_for_lists_and_describes() {
         state: &mut state,
         process: &mut proc,
         bound: &bound,
-        steps: &steps,
         stdin: CommandStdin::Null,
         expose_stdin: false,
         out: None,
@@ -30622,7 +29926,6 @@ fn introspection_exact_parity_for_lists_and_describes() {
             state: &mut state,
             process: &mut proc,
             bound: &bound,
-            steps: &steps,
             stdin: CommandStdin::Null,
             expose_stdin: false,
             out: None,

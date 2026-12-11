@@ -113,7 +113,7 @@ impl<P: ProcessManager> McpSession<P> {
         }
 
         let mut process = process;
-        Self::run_entry_top_level(&mut state, &mut process, parsed)?;
+        Self::run_entry_top_level(&mut state, &mut process)?;
 
         state.functions.exported_metas(
             &parsed.exports.funcs,
@@ -133,18 +133,16 @@ impl<P: ProcessManager> McpSession<P> {
     }
 
     /// Run the entry top-level once for an MCP session: the compiled
-    /// entry-unit steps drive execution through the shared bound driver
-    /// (length and needle bookkeeping ride the raw slice), then stray
-    /// flow signals map to MCP boundary errors. A compiled unit with no
-    /// retained steps fails closed (the run bypassed step binding);
-    /// length divergence fails the same way. No silent fallback to the
-    /// raw loop on this path. The `Arc` clone keeps the bound slice
-    /// alive while the state borrows mutably below. Single owner for
-    /// the MCP linear run, so `init` and pin harnesses share one path.
+    /// entry-unit steps drive execution through the shared bound driver,
+    /// then stray flow signals map to MCP boundary errors. A compiled
+    /// unit with no retained steps fails closed (the run bypassed step
+    /// binding). No silent fallback to the raw loop on this path. The `Arc`
+    /// clone keeps the bound slice alive while the state borrows mutably
+    /// below. Single owner for the MCP linear run, so `init` and pin
+    /// harnesses share one path.
     pub(super) fn run_entry_top_level(
         state: &mut ExecState<P>,
         process: &mut P,
-        parsed: &ParsedScript,
     ) -> DiagnosticResult<()> {
         let assert_windows = Arc::clone(&state.assert_windows);
         let assert_windows_stderr = Arc::clone(&state.assert_windows_stderr);
@@ -165,14 +163,10 @@ impl<P: ProcessManager> McpSession<P> {
             .steps
             .get(super::import::ENTRY_UNIT)
             .ok_or_else(|| super::diagnostics::eval_closure_missing(super::import::ENTRY_UNIT))?;
-        if super::type_binder::bound_leaf_count(bound) != parsed.steps.len() {
-            return Err(super::diagnostics::eval_closure_missing_scope_diverged());
-        }
         let flow = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
             state,
             process,
             bound,
-            steps: &parsed.steps,
             stdin,
             expose_stdin: false,
             out: stdout,

@@ -332,25 +332,6 @@ pub struct SitedTemplate {
 }
 
 /// One pre-lowered expression-inline block body: the bound mirror of
-/// an `Expr::Block(Vec<Step>)` payload. Site-addressed by the
-/// block's first inner step (positions are unique per unit, so two
-/// distinct blocks never share a key); empty blocks never retain
-/// (the runtime short-circuits them without executing anything).
-/// The body shares by `Arc`: built once at bind time, cloned per
-/// evaluation, so block reads never re-lower or deep-clone. The
-/// reader matches the executing block body's first-step site, so
-/// inline value-blocks dispatch bound without re-lowering. The raw
-/// mirror rides alongside for the raw-dependent driver bits (spans,
-/// needles, keeper expiry, compound-arm raw bodies) until Cut 3
-/// stamps spans onto `BoundStep` and drops raw from the driver; the
-/// bound expression itself carries zero raw steps.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SitedBoundBlock {
-    pub site: DefSite,
-    pub body: std::sync::Arc<[BoundStep]>,
-    pub raw: std::sync::Arc<[oxdock_parser::Step]>,
-}
-
 /// One pre-lowered command argument: mirrors `oxdock_parser::Arg`
 /// with zero speculative fields, so the next `Arg`-bearing leaf
 /// (`Env`, `Set`, `Run`, ...) reuses this carrier without churning
@@ -715,16 +696,16 @@ pub enum BoundStepKind {
     },
     /// Sealed remote body: `REMOTE` binds its header (target plus
     /// declared vars plus env names) once by clone and its body
-    /// recursively, so the inner dispatches bound in guest mode through
-    /// `dispatch_bound_kind` with the carried raw body. Host-mode shipping
-    /// (script render plus transfer declarations plus transport)
-    /// reads the raw mirror verbatim through the shared remote
-    /// owner, byte-identical to raw.
+    /// recursively, so the inner dispatches bound in guest mode. Host-mode
+    /// shipping renders the prerendered guest text plus the pre-lowered
+    /// transfer declarations, never raw steps.
     RemoteBlock {
         target: String,
         vars: Vec<String>,
         env: Vec<String>,
         body: Vec<BoundStep>,
+        wrapped_text: String,
+        transfers: Vec<BoundTransferDecl>,
     },
     /// Function definition: `FUNC` binds its header (name plus param
     /// spellings plus return spelling plus async flag) once by clone
@@ -750,6 +731,21 @@ pub enum BoundStepKind {
     Block {
         body: Vec<BoundStep>,
     },
+}
+
+/// One pre-lowered remote transfer declaration: the bound mirror of
+/// `remote::TransferDecl` with `from`/`to` pre-lowered once. Host-mode
+/// shipping resolves them under their declaring site, so dead-branch
+/// best-effort and unconditional fail-fast agree with the raw walk
+/// without naming `Arg`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundTransferDecl {
+    pub from_host: bool,
+    pub unconditional: bool,
+    pub from: BoundArg,
+    pub to: BoundArg,
+    pub from_workspace: Option<oxdock_types::WorkspaceTarget>,
+    pub site: DefSite,
 }
 
 impl BoundStep {
@@ -909,6 +905,283 @@ pub(crate) fn bound_leaf_count(bound: &[BoundStep]) -> usize {
             _ => 1,
         })
         .sum()
+}
+
+/// Bare module marker over the bound tree: the same sentinel the
+/// parser owns, projected without naming `StepKind`. Single owner
+/// so bound visible numbers cannot drift from raw.
+pub(crate) fn bound_bare_module_marker(kind: &BoundStepKind) -> Option<&str> {
+    match kind {
+        BoundStepKind::ImportFuncs {
+            path,
+            alias,
+            func_names,
+            type_names,
+        } if alias.is_none() && func_names.is_empty() && type_names.is_empty() => {
+            Some(path.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// User-visible step number over a bound slice: bare module markers
+/// never count, mirroring `visible_step_number`. Single owner so
+/// runtime and static checks agree without naming raw slices.
+pub(crate) fn bound_visible_step_number(bound: &[BoundStep], idx: usize) -> usize {
+    if idx >= bound_len_flat(bound) {
+        return idx + 1;
+    }
+    let mut count = 0usize;
+    for (flat, step) in bound_flat_iter(bound).enumerate() {
+        if flat > idx {
+            break;
+        }
+        if bound_bare_module_marker(&step.kind).is_none() {
+            count += 1;
+        }
+    }
+    count.max(1)
+}
+
+/// Flat length of the bound tree ignoring `Block` frames: the bound
+/// counterpart of `steps.len()` for the divergence tripwire. Blocks
+/// recurse, leaves count one.
+fn bound_len_flat(bound: &[BoundStep]) -> usize {
+    bound_leaf_count(bound)
+}
+
+/// Flat leaf iterator over the bound tree in driver order.
+/// Public owner so pre-registration, needle sync, and visible
+/// numbers share one traversal without naming `Block` frames.
+pub(crate) fn bound_flat_steps(bound: &[BoundStep]) -> impl Iterator<Item = &BoundStep> {
+    BoundFlatIter::new(bound)
+}
+
+/// Depth-first leaf iterator over the bound tree in driver order:
+/// `Block` frames recurse, leaves yield in raw order. Single owner
+/// so visible numbers and driver order cannot disagree.
+fn bound_flat_iter(bound: &[BoundStep]) -> impl Iterator<Item = &BoundStep> {
+    BoundFlatIter::new(bound)
+}
+
+struct BoundFlatIter<'a> {
+    stack: Vec<std::slice::Iter<'a, BoundStep>>,
+}
+
+impl<'a> BoundFlatIter<'a> {
+    fn new(root: &'a [BoundStep]) -> Self {
+        Self {
+            stack: vec![root.iter()],
+        }
+    }
+}
+
+impl<'a> Iterator for BoundFlatIter<'a> {
+    type Item = &'a BoundStep;
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let top = self.stack.last_mut()?;
+            match top.next() {
+                None => {
+                    self.stack.pop();
+                }
+                Some(step) => {
+                    if let BoundStepKind::Block { body } = &step.kind {
+                        self.stack.push(body.iter());
+                        continue;
+                    }
+                    return Some(step);
+                }
+            }
+        }
+    }
+}
+
+/// Whether a bound body can publish a value: true when any step in
+/// its own scope is a `RETURN`. Mirrors `body_returns_value`
+/// without naming `Step`. Nested `FUNC` and nested `ASYNC` never
+/// count, bare `Call` and bare `IMPORT` discard.
+pub(crate) fn bound_body_returns_value(bound: &[BoundStep]) -> bool {
+    bound
+        .iter()
+        .any(|step| bound_step_returns_value(&step.kind))
+}
+
+fn bound_step_returns_value(kind: &BoundStepKind) -> bool {
+    match kind {
+        BoundStepKind::Return { .. } => true,
+        BoundStepKind::WithIo { cmd, .. } => bound_step_returns_value(cmd),
+        BoundStepKind::Block { body }
+        | BoundStepKind::For { body, .. }
+        | BoundStepKind::While { body, .. }
+        | BoundStepKind::Timeout { body, .. }
+        | BoundStepKind::Isolated { body } => bound_body_returns_value(body),
+        BoundStepKind::If {
+            then_body,
+            else_ifs,
+            else_body,
+            ..
+        } => {
+            bound_body_returns_value(then_body)
+                || else_ifs
+                    .iter()
+                    .any(|branch| bound_body_returns_value(&branch.body))
+                || else_body
+                    .as_ref()
+                    .is_some_and(|body| bound_body_returns_value(body))
+        }
+        BoundStepKind::Switch {
+            cases,
+            default_body,
+            ..
+        } => {
+            cases
+                .iter()
+                .any(|case| bound_body_returns_value(&case.body))
+                || default_body
+                    .as_ref()
+                    .is_some_and(|body| bound_body_returns_value(body))
+        }
+        BoundStepKind::Echo(_)
+        | BoundStepKind::Env { .. }
+        | BoundStepKind::Run(_)
+        | BoundStepKind::Workdir(_)
+        | BoundStepKind::Mkdir(_)
+        | BoundStepKind::Exit(_)
+        | BoundStepKind::Sleep { .. }
+        | BoundStepKind::Write { .. }
+        | BoundStepKind::Append { .. }
+        | BoundStepKind::SetExecutable(_)
+        | BoundStepKind::AppendLine { .. }
+        | BoundStepKind::Remove { .. }
+        | BoundStepKind::Install { .. }
+        | BoundStepKind::Symlink { .. }
+        | BoundStepKind::Ls(_)
+        | BoundStepKind::Read(_)
+        | BoundStepKind::Archive { .. }
+        | BoundStepKind::Unarchive { .. }
+        | BoundStepKind::CopyGit { .. }
+        | BoundStepKind::Workspace(_)
+        | BoundStepKind::InheritEnv { .. }
+        | BoundStepKind::IsolatedInheritEnv { .. }
+        | BoundStepKind::ReadLine { .. }
+        | BoundStepKind::Prompt { .. }
+        | BoundStepKind::Set { .. }
+        | BoundStepKind::Await { .. }
+        | BoundStepKind::Cancel { .. }
+        | BoundStepKind::TypeAlias
+        | BoundStepKind::Copy { .. }
+        | BoundStepKind::RunExec { .. }
+        | BoundStepKind::Fail { .. }
+        | BoundStepKind::ListAppend { .. }
+        | BoundStepKind::AssertEq { .. }
+        | BoundStepKind::AssertNe { .. }
+        | BoundStepKind::AssertContains { .. }
+        | BoundStepKind::Expand { .. }
+        | BoundStepKind::Bind { .. }
+        | BoundStepKind::BindAwait { .. }
+        | BoundStepKind::BindCapture { .. }
+        | BoundStepKind::BindAsync { .. }
+        | BoundStepKind::Break
+        | BoundStepKind::Continue
+        | BoundStepKind::Call { .. }
+        | BoundStepKind::ImportFile { .. }
+        | BoundStepKind::ImportFuncs { .. }
+        | BoundStepKind::WithIoBlock { .. }
+        | BoundStepKind::AsyncBlock { .. }
+        | BoundStepKind::RemoteBlock { .. }
+        | BoundStepKind::FuncDef { .. } => false,
+    }
+}
+
+/// Collect pre-lowered remote transfer declarations from a raw body:
+/// bound mirror of `remote::collect_transfer_decls` with `from`/`to`
+/// pre-lowered once. Runs at bind time, so host-mode shipping never
+/// walks raw steps at runtime.
+fn collect_bound_transfer_decls(body: &[oxdock_parser::Step]) -> Vec<BoundTransferDecl> {
+    fn visit(
+        kind: &StepKind,
+        site: DefSite,
+        guarded: bool,
+        dead: bool,
+        out: &mut Vec<BoundTransferDecl>,
+    ) {
+        if dead {
+            return;
+        }
+        if let StepKind::Copy {
+            from_workspace,
+            from_host,
+            to_host,
+            from,
+            to,
+        } = kind
+            && (*from_host || *to_host)
+        {
+            out.push(BoundTransferDecl {
+                from_host: *from_host,
+                unconditional: !guarded,
+                from: lower_bound_arg(from),
+                to: lower_bound_arg(to),
+                from_workspace: from_workspace.clone(),
+                site,
+            });
+        }
+        match kind {
+            StepKind::If {
+                cond,
+                then_body,
+                else_ifs,
+                else_body,
+                ..
+            } => {
+                let cond_dead = matches!(
+                    cond.as_ref(),
+                    oxdock_parser::Expr::Literal(value) if value.as_bool() == Some(false)
+                );
+                for step in then_body {
+                    visit_step(step, true, dead || cond_dead, out);
+                }
+                for (cond, body) in else_ifs {
+                    let branch_dead = matches!(
+                        cond.as_ref(),
+                        oxdock_parser::Expr::Literal(value) if value.as_bool() == Some(false)
+                    );
+                    for step in body {
+                        visit_step(step, true, dead || branch_dead, out);
+                    }
+                }
+                if let Some(body) = else_body {
+                    for step in body {
+                        visit_step(step, true, dead, out);
+                    }
+                }
+            }
+            _ => {
+                kind.walk_boxed_kinds(&mut |boxed| visit(boxed, site, true, dead, out));
+                kind.walk_child_steps(&mut |step| visit_step(step, true, dead, out));
+            }
+        }
+    }
+    fn visit_step(
+        step: &oxdock_parser::Step,
+        guarded: bool,
+        dead: bool,
+        out: &mut Vec<BoundTransferDecl>,
+    ) {
+        visit(
+            &step.kind,
+            def_site_from_step(step),
+            guarded || step.guard.is_some(),
+            dead,
+            out,
+        );
+    }
+    let mut out = Vec::new();
+    for step in body {
+        visit_step(step, false, false, &mut out);
+    }
+    out
 }
 
 /// Single kind-structure owner for the lowering walk: one `StepKind`
@@ -1255,22 +1528,32 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
             body: lower_bound_steps(body),
         },
         // Fourteenth sealed body: the header clones verbatim (target
-        // plus declared names are runtime lookups against live
-        // state, never lowered) and the body lowers through the same
-        // owner, so bound and raw stay 1:1 at every depth. Host-mode
-        // shipping renders from the raw mirror; guest mode dispatches
-        // the bound body.
+        // plus declared names are runtime lookups against live state,
+        // never lowered) and the body lowers through the same owner.
+        // Host-mode shipping renders the prerendered guest text plus
+        // the pre-lowered transfer declarations, never raw steps.
         StepKind::RemoteBlock {
             target,
             vars,
             env,
             body,
-        } => BoundStepKind::RemoteBlock {
-            target: target.clone(),
-            vars: vars.clone(),
-            env: env.clone(),
-            body: lower_bound_steps(body),
-        },
+        } => {
+            let wrapped_text = StepKind::RemoteBlock {
+                target: target.clone(),
+                vars: vars.clone(),
+                env: env.clone(),
+                body: body.clone(),
+            }
+            .to_string();
+            BoundStepKind::RemoteBlock {
+                target: target.clone(),
+                vars: vars.clone(),
+                env: env.clone(),
+                body: lower_bound_steps(body),
+                wrapped_text,
+                transfers: collect_bound_transfer_decls(body),
+            }
+        }
         // Fifteenth and final definition leaf: the header clones
         // verbatim (name plus param spellings plus return spelling
         // plus async flag resolve at definition time through the
@@ -2769,7 +3052,6 @@ pub struct BoundProgramData {
     pub refs: Vec<BoundVarRef>,
     pub templates: Vec<SitedTemplate>,
     pub steps: Vec<BoundStep>,
-    pub blocks: Vec<SitedBoundBlock>,
 }
 
 struct BindState<'a> {
@@ -3149,16 +3431,11 @@ pub fn bind_program(input: BindProgramInput<'_>) -> DiagnosticResult<BoundProgra
     // tree stays the scope walk's input alone; step lowering never
     // re-derives scope counts from block depth.
     let steps = lower_bound_steps(top_steps);
-    // Expression-inline block bodies lower from the same raw slice
-    // through the shared block collector, so value-blocks dispatch
-    // bound without re-lowering at runtime.
-    let blocks = collect_bound_blocks(top_steps);
     Ok(BoundProgramData {
         binds: state.binds,
         refs: state.refs,
         templates,
         steps,
-        blocks,
     })
 }
 
@@ -3272,60 +3549,6 @@ fn collect_unit_templates(lowered: &[LoweredStep], out: &mut Vec<SitedTemplate>)
 /// nesting shape lands in exactly one place.
 fn collect_step_templates(step: &oxdock_parser::Step, out: &mut Vec<SitedTemplate>) {
     collect_kind_templates(&step.kind, def_site_from_step(step), out);
-}
-
-/// Collect every expression-inline block body in one unit plus its
-/// bound lowering: boxed payloads through `walk_boxed_kinds`, child
-/// steps through `walk_child_steps`, inline blocks through
-/// `walk_step_exprs` (whose parser-owned `Expr::walk` descent already
-/// reaches nested and compound-expression blocks). Same parser-owned
-/// enumeration the template collector uses, so block coverage agrees
-/// with template coverage by construction. Empty bodies never retain: the runtime
-/// short-circuits them before lookup. Entries dedupe by first-step
-/// site (positions are unique per unit), so repeats within one step
-/// keep a single entry.
-pub(crate) fn collect_bound_blocks(steps: &[oxdock_parser::Step]) -> Vec<SitedBoundBlock> {
-    let mut out = Vec::new();
-    collect_steps_bound_blocks(steps, &mut out);
-    out
-}
-
-fn collect_steps_bound_blocks(steps: &[oxdock_parser::Step], out: &mut Vec<SitedBoundBlock>) {
-    for step in steps {
-        collect_step_bound_blocks(step, out);
-    }
-}
-
-fn collect_step_bound_blocks(step: &oxdock_parser::Step, out: &mut Vec<SitedBoundBlock>) {
-    collect_kind_bound_blocks(&step.kind, out);
-}
-
-fn collect_kind_bound_blocks(kind: &StepKind, out: &mut Vec<SitedBoundBlock>) {
-    kind.walk_boxed_kinds(&mut |boxed| {
-        collect_kind_bound_blocks(boxed, out);
-    });
-    kind.walk_child_steps(&mut |child| {
-        collect_step_bound_blocks(child, out);
-    });
-    kind.walk_step_exprs(&mut |expr| {
-        let oxdock_parser::Expr::Block(body) = expr else {
-            return;
-        };
-        if let Some(first) = body.first() {
-            let site = def_site_from_step(first);
-            if !out.iter().any(|entry| entry.site == site) {
-                out.push(SitedBoundBlock {
-                    site,
-                    body: std::sync::Arc::from(lower_bound_steps(body)),
-                    raw: std::sync::Arc::from(body.as_slice()),
-                });
-            }
-        }
-        // No explicit recursion into nested blocks: the parser-owned
-        // `Expr::walk` already descends into `Block` interiors, so
-        // every nested block reaches this arm through the walker;
-        // entries dedupe by first-step site.
-    });
 }
 
 /// Collect one kind's templates: immediates through the shared

@@ -589,7 +589,6 @@ fn finish_run<P: ProcessManager>(
         state: &mut state,
         process: &mut proc_mgr,
         bound,
-        steps,
         stdin,
         expose_stdin: false,
         out: stdout,

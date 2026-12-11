@@ -800,3 +800,113 @@ steps:
   once `steps: &[Step]` leaves the driver, and collapse the dual
   block lowering (inline `BoundExpr::Block` body plus retained
   `SitedBoundBlock.body`) into a single owner.
+
+### 8.3 Cut 3 execution record (done)
+
+Stamped spans and needles onto `BoundStep` and drove the
+executor bound-only, deleting every raw slice from the driver:
+
+- Added bound owners in `type_binder.rs`: `bound_bare_module_marker`,
+  `bound_visible_step_number` (flat leaf order, bare markers
+  filtered), `bound_flat_steps` plus `BoundFlatIter`,
+  `bound_body_returns_value`, and `BoundTransferDecl` with
+  `collect_bound_transfer_decls` (raw walk at bind time, `BoundArg`
+  lowered once). `BoundStepKind::RemoteBlock` now carries
+  `wrapped_text` plus `transfers`; `SitedBoundBlock`,
+  `collect_bound_blocks`, and `BoundProgramData.blocks` are deleted.
+  Inline `BoundExpr::Block` bodies execute directly: `block_value`
+  dispatches its own payload with no retention lookup, no raw
+  mirror, and no length tripwire.
+- Added `resolve_bound_arg_state` plus `resolve_bound_arg_at`
+  (site-override for transfers) and
+  `eval_bound_arg_expr_needs_step_ctx` in `args.rs`/`diagnostics.rs`;
+  deleted the raw `ResolveStaticTemplate`, `resolve_static_template`,
+  `resolve_arg_state`, and `resolve_arg_at` owners plus their three
+  retention tests. Deleted `bound_template` in `typing.rs` (retention
+  now write-only for templates; the embedded `BoundTemplate` is the
+  single source).
+- Re-keyed `KeeperExpiry` to bound slices, rewrote
+  `pre_register_assertions` plus `sync_iteration_assert_needles` over
+  flat bound leaves via `resolve_bound_arg_state`, and rewrote
+  `step_error` over `DefSite` plus `bound_visible_step_number`.
+  Deleted `StepView.steps`, `DriveBoundSlice.steps`,
+  `BoundProgramArgs.steps`, `BoundInnerArgs.steps`, and
+  `BoundDispatch.raw`; `drive_bound_slice` walks the folded tree with
+  a bound cursor (no tripwire, no overflow guard: the cursor is
+  derived from the bound tree itself).
+- Rewrote `resolve_io_streams`, `tty_request`, `is_single_run`,
+  `collect_body_bindings`, and `pin_async_keepers` over
+  `BoundStepKind` plus flat bound leaves; `async_block_with` plus
+  `assign_async_with` pin and discharge over the owned bound body.
+  Rewrote `remote.rs` to ship `wrapped_text` plus bound transfers
+  resolved via `resolve_bound_arg_at` (deleted the raw
+  `TransferDecl` collector). Converted the function registry
+  (`FuncDefData`, `define_script`, `define_file_func`, `DefineFunc`,
+  `build_script_entry`, call path, `import.rs` harvests,
+  `RawFuncDef`, `collect_top_funcs`) to bound-only; deleted the raw
+  `body_returns_value` walk.
+- Deleted `RetainedClosure::bound_blocks` plus `bound_block` and
+  `value_block_raw` readers and their closure retention; extended
+  `bound_func_body` search through inline `BoundExpr::Block` bodies
+  so nested value-block `FUNC`s resolve without a separate table.
+  Rewrote the four `bound_block_*` tests into one inline-body pin;
+  deleted the six length-divergence pins (no mirror left to
+  diverge), the three `resolve_static_template` pins, and the raw
+  body-sharing asserts.
+- Verified: `cargo test -p oxdock-core --lib` (819 ok),
+  `architectural_fitness` (21 ok), full `cargo test --workspace
+  --tests --no-fail-fast` green, `cargo fmt --check` clean,
+  `cargo clippy --workspace --all-targets --all-features` under
+  `-D warnings` clean, `cargo doc -p oxdock-core` under
+  `-D warnings` clean.
+
+### 8.4 Cut 3 review remediation (done, verdict FAIL -> PASS)
+
+Addressed every finding in the Cut 3 review (`ee2c3172` audit),
+proving each fail-closed with a temporary violation where noted:
+
+- SEV-1 slice aliasing (`steps.rs`): `DriveBoundSlice` now threads
+  `root: &'b [BoundStep]` alongside the per-frame `bound` slice,
+  initialized to `bound` in `execute_bound_inner` and forwarded
+  unchanged across every `Block` recursion. `StepView.bound` and
+  the `step_error` wrap both take `root`, so keeper discharge,
+  needle sync, and visible numbers key by root position exactly
+  like the retired raw slice did. While verifying, found and
+  fixed a latent cursor bug of the same family: the recursive
+  walker compared the global cursor against the local slice
+  length, which misfires on any nested block; the check is
+  deleted (the cursor is derived from the bound tree itself, so no
+  tripwire can disagree with it).
+- SEV-1 `Block` returns (`type_binder.rs`): `bound_step_returns_value`
+  recurses into `BoundStepKind::Block { body }` and the trailing
+  `_ => false` became an exhaustive 49-variant deny list, so the
+  next body-carrying variant fails compile until classified.
+- SEV-2 `find_in_kind` reachability (`state.rs`): every compound
+  arm now chains `find_in_kind_exprs` as an `.or_else` fallback
+  after its child-body search (never only in `_ =>`), and both
+  wildcards are gone. `find_in_expr` enumerates all 17 `BoundExpr`
+  variants; `find_in_kind_exprs` enumerates all 58 `BoundStepKind`
+  variants including `Prompt`, `Remove`, `Install`, `Symlink`,
+  `Archive`, `Unarchive`, `CopyGit`, `RunExec`,
+  `Timeout.duration`, and `Fail.{code, message}`.
+- Directive 4 cleanup: `resolve_bound_arg_state` lost its unused
+  `site` parameter (two `steps.rs` call sites updated);
+  `McpSession::run_entry_top_level` lost its unused `parsed`
+  parameter (one `mcp.rs` plus two `tests.rs` call sites updated);
+  the uncalled raw `eval_arg_expr_needs_step_ctx` and its two
+  diagnostics assertions are deleted; `BoundTransferDecl.from_workspace`
+  now spells `oxdock_types::WorkspaceTarget`.
+- New regression pins in `exec/tests.rs` (each fails pre-fix,
+  passes post-fix): keeper discharge for a leaf inside a brace
+  block against a root-keyed map; `ENV` mutation inside a brace
+  block updating an outer `ASSERT_CONTAINS stdout` window;
+  error text inside a brace block preceded by `IMPORT [STD]`
+  reporting the exact root visible step number; `Block`-nested
+  `RETURN` counting in `bound_body_returns_value` plus the
+  loud-fallthrough `AWAIT` consequence.
+- Verified: `cargo test -p oxdock-core --lib` (823 ok: 819 plus
+  the 4 new pins), `architectural_fitness` (21 ok), full
+  `cargo test --workspace --tests --no-fail-fast` green (70
+  suites), `cargo fmt --check` clean, `cargo clippy --workspace
+  --all-targets --all-features` under `-D warnings` clean,
+  `cargo doc --workspace --no-deps` under `-D warnings` clean.

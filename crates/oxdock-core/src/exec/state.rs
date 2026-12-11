@@ -354,16 +354,9 @@ pub(super) struct RetainedClosure {
     pub(super) templates: HashMap<String, Vec<super::type_binder::SitedTemplate>>,
     /// Retained bound top-level steps per unit key, cloned from the
     /// bound program so the executor dispatches pre-lowered `Echo`
-    /// payloads without re-lowering. One entry per raw top-level
+    /// payloads without re-lowering. One entry per bound top-level
     /// step in order (see [`super::type_binder::BoundStep`]).
     pub(super) steps: HashMap<String, Vec<super::type_binder::BoundStep>>,
-    /// Retained bound expression-inline block bodies per unit key,
-    /// cloned from the bound program so value-blocks dispatch
-    /// pre-lowered bodies without re-lowering at runtime.
-    /// Site-addressed by the block's first inner step (see
-    /// [`super::type_binder::SitedBoundBlock`]); the reader matches
-    /// the executing block body's first-step site.
-    pub(super) bound_blocks: HashMap<String, Vec<super::type_binder::SitedBoundBlock>>,
     /// Retained bare type-harvest edges per importer unit in source
     /// site order. Runtime filters by executed sites, mirroring
     /// `func_harvests`, so skipped guards never resolve.
@@ -511,13 +504,6 @@ impl RetainedClosure {
         {
             return Some(std::sync::Arc::from(body));
         }
-        if let Some(blocks) = self.bound_blocks.get(unit) {
-            for entry in blocks {
-                if let Some(body) = Self::find_func_body(&entry.body, name, site) {
-                    return Some(std::sync::Arc::from(body));
-                }
-            }
-        }
         None
     }
 
@@ -574,10 +560,15 @@ impl RetainedClosure {
     /// structured body carrier, and nested `FuncDef` bodies recurse;
     /// single-command wrappers (`WithIo`, `BindCapture`) recurse into
     /// the wrapped kind (which carries no site, so it only
-    /// contributes deeper bodies). Inline `Expr::Block` value bodies
-    /// never appear here (they lower into `BoundProgramData.blocks`,
-    /// searched separately in `bound_func_body`); every other shape
-    /// the binder walks is covered.
+    /// contributes deeper bodies). Every arm chains the embedded
+    /// expression search as an `.or_else` fallback, so a `FUNC`
+    /// nested inside an inline value block in a condition, iterable,
+    /// duration, or message is found exactly where the binder walks
+    /// it. The kind match is exhaustive (no wildcard) so a new
+    /// body-carrying variant fails compile instead of silently
+    /// skipping retention lookup. Borrows the matched body (no clone):
+    /// the single allocation happens once in `bound_func_body` when
+    /// it shares the slice through a new `Arc`.
     fn find_in_kind<'a>(
         kind: &'a super::type_binder::BoundStepKind,
         name: &str,
@@ -594,7 +585,8 @@ impl RetainedClosure {
             | BoundStepKind::Timeout { body, .. }
             | BoundStepKind::Fail { body, .. }
             | BoundStepKind::AsyncBlock { body, .. }
-            | BoundStepKind::RemoteBlock { body, .. } => Self::find_func_body(body, name, site),
+            | BoundStepKind::RemoteBlock { body, .. } => Self::find_func_body(body, name, site)
+                .or_else(|| Self::find_in_kind_exprs(kind, name, site)),
             BoundStepKind::If {
                 then_body,
                 else_ifs,
@@ -609,10 +601,12 @@ impl RetainedClosure {
                         return Some(found);
                     }
                 }
-                if let Some(arm) = else_body {
-                    return Self::find_func_body(arm, name, site);
+                if let Some(arm) = else_body
+                    && let Some(found) = Self::find_func_body(arm, name, site)
+                {
+                    return Some(found);
                 }
-                None
+                Self::find_in_kind_exprs(kind, name, site)
             }
             BoundStepKind::Switch {
                 cases,
@@ -624,13 +618,16 @@ impl RetainedClosure {
                         return Some(found);
                     }
                 }
-                if let Some(arm) = default_body {
-                    return Self::find_func_body(arm, name, site);
+                if let Some(arm) = default_body
+                    && let Some(found) = Self::find_func_body(arm, name, site)
+                {
+                    return Some(found);
                 }
-                None
+                Self::find_in_kind_exprs(kind, name, site)
             }
             BoundStepKind::WithIo { cmd, .. } | BoundStepKind::BindCapture { cmd, .. } => {
                 Self::find_in_kind(cmd, name, site)
+                    .or_else(|| Self::find_in_kind_exprs(kind, name, site))
             }
             BoundStepKind::Echo(_)
             | BoundStepKind::Env { .. }
@@ -675,50 +672,274 @@ impl RetainedClosure {
             | BoundStepKind::Call { .. }
             | BoundStepKind::ImportFile { .. }
             | BoundStepKind::ImportFuncs { .. }
-            | BoundStepKind::WithIoBlock { .. } => None,
+            | BoundStepKind::WithIoBlock { .. } => Self::find_in_kind_exprs(kind, name, site),
         }
     }
 
-    /// Retained bound body for one expression-inline block by exact
-    /// first-step site: the single owner for the raw-to-bound block
-    /// projection, so every `block_value` call shares one lookup and
-    /// can never disagree. Shares the bind-time `Arc` by clone
-    /// (O(1), zero AST cloning per evaluation, mirroring
-    /// `bound_func_body`) so the bound slice borrows from the
-    /// caller's local, never from retention while the executor
-    /// mutably borrows state. Misses (never-bound paths,
-    /// synthetic steps without retention) return `None` and the
-    /// caller fails closed, never raw.
-    pub(super) fn bound_block(
-        &self,
-        unit: &str,
+    /// Search embedded value expressions for a nested `FUNC` body:
+    /// inline `Expr::Block` value bodies can declare `FUNC`s (the
+    /// binder walks them for sigs), so retention search descends
+    /// through every `BoundExpr`/`BoundArg` payload, not just child
+    /// step bodies. Returns the first hit depth-first, mirroring the
+    /// binder's walk order.
+    fn find_in_kind_exprs<'a>(
+        kind: &'a super::type_binder::BoundStepKind,
+        name: &str,
         site: super::type_binder::DefSite,
-    ) -> Option<std::sync::Arc<[super::type_binder::BoundStep]>> {
-        self.bound_blocks
-            .get(unit)?
-            .iter()
-            .find(|entry| entry.site == site)
-            .map(|entry| std::sync::Arc::clone(&entry.body))
-    }
-
-    /// Retained raw mirror for one expression-inline block by exact
-    /// first-step site: the single owner for the bound-to-raw block
-    /// projection, sharing one lookup with `bound_block`. Serves the
-    /// raw-dependent driver bits (spans, needles, keeper expiry,
-    /// compound-arm raw bodies) for inline blocks whose bound
-    /// expression carries zero raw steps, until Cut 3 stamps spans
-    /// onto `BoundStep` and drops raw from the driver. Misses return
-    /// `None` and the caller fails closed, never synthetic.
-    pub(super) fn value_block_raw(
-        &self,
-        unit: &str,
-        site: super::type_binder::DefSite,
-    ) -> Option<std::sync::Arc<[oxdock_parser::Step]>> {
-        self.bound_blocks
-            .get(unit)?
-            .iter()
-            .find(|entry| entry.site == site)
-            .map(|entry| std::sync::Arc::clone(&entry.raw))
+    ) -> Option<&'a [super::type_binder::BoundStep]> {
+        use super::type_binder::{BoundArg, BoundAssertTarget, BoundExpr, BoundStepKind};
+        fn find_in_expr<'a>(
+            expr: &'a BoundExpr,
+            name: &str,
+            site: super::type_binder::DefSite,
+        ) -> Option<&'a [super::type_binder::BoundStep]> {
+            match expr {
+                BoundExpr::Block(body) => {
+                    if let Some(found) = RetainedClosure::find_func_body(body, name, site) {
+                        return Some(found);
+                    }
+                    for step in body {
+                        if let Some(found) = RetainedClosure::find_in_step(step, name, site) {
+                            return Some(found);
+                        }
+                    }
+                    None
+                }
+                BoundExpr::List(items) => {
+                    for item in items {
+                        if let Some(found) = find_in_expr(item, name, site) {
+                            return Some(found);
+                        }
+                    }
+                    None
+                }
+                BoundExpr::Map(entries) => {
+                    for (_, value) in entries {
+                        if let Some(found) = find_in_expr(value, name, site) {
+                            return Some(found);
+                        }
+                    }
+                    None
+                }
+                BoundExpr::Call { args, .. } => {
+                    for arg in args {
+                        if let Some(found) = find_in_expr(arg, name, site) {
+                            return Some(found);
+                        }
+                    }
+                    None
+                }
+                BoundExpr::Compare { left, right, .. }
+                | BoundExpr::Arithmetic { left, right, .. }
+                | BoundExpr::Logical { left, right, .. } => {
+                    find_in_expr(left, name, site).or_else(|| find_in_expr(right, name, site))
+                }
+                BoundExpr::Not(inner) => find_in_expr(inner, name, site),
+                BoundExpr::Literal(_)
+                | BoundExpr::Var { .. }
+                | BoundExpr::ConstRef { .. }
+                | BoundExpr::Env(_)
+                | BoundExpr::KeyPath { .. }
+                | BoundExpr::Inspect { .. }
+                | BoundExpr::CompiledMath(_)
+                | BoundExpr::FreshPipe
+                | BoundExpr::UnsignedIntBoundary(_) => None,
+            }
+        }
+        fn find_in_arg<'a>(
+            arg: &'a BoundArg,
+            name: &str,
+            site: super::type_binder::DefSite,
+        ) -> Option<&'a [super::type_binder::BoundStep]> {
+            match arg {
+                BoundArg::Template(_) => None,
+                BoundArg::Expr(expr) => find_in_expr(expr, name, site),
+                BoundArg::Parts(parts) => {
+                    for part in parts {
+                        if let super::type_binder::BoundArgPart::Expr(expr) = part
+                            && let Some(found) = find_in_expr(expr, name, site)
+                        {
+                            return Some(found);
+                        }
+                    }
+                    None
+                }
+            }
+        }
+        fn find_in_target<'a>(
+            target: &'a BoundAssertTarget,
+            name: &str,
+            site: super::type_binder::DefSite,
+        ) -> Option<&'a [super::type_binder::BoundStep]> {
+            match target {
+                BoundAssertTarget::Value(arg) => find_in_arg(arg, name, site),
+                _ => None,
+            }
+        }
+        match kind {
+            BoundStepKind::Echo(arg)
+            | BoundStepKind::Run(arg)
+            | BoundStepKind::Workdir(arg)
+            | BoundStepKind::Mkdir(arg)
+            | BoundStepKind::Exit(arg)
+            | BoundStepKind::SetExecutable(arg) => find_in_arg(arg, name, site),
+            BoundStepKind::Ls(arg) | BoundStepKind::Read(arg) => arg
+                .as_ref()
+                .and_then(|inner| find_in_arg(inner, name, site)),
+            BoundStepKind::Env { value, .. } | BoundStepKind::Sleep { duration: value } => {
+                find_in_arg(value, name, site)
+            }
+            BoundStepKind::Write { path, contents } | BoundStepKind::Append { path, contents } => {
+                find_in_arg(path, name, site)
+                    .or_else(|| contents.as_ref().and_then(|c| find_in_arg(c, name, site)))
+            }
+            BoundStepKind::AppendLine { path, contents } => {
+                find_in_arg(path, name, site).or_else(|| find_in_arg(contents, name, site))
+            }
+            BoundStepKind::Remove { path, .. } => find_in_arg(path, name, site),
+            BoundStepKind::Install { from, to } => {
+                find_in_arg(from, name, site).or_else(|| find_in_arg(to, name, site))
+            }
+            BoundStepKind::Symlink { from, to, .. } => {
+                find_in_arg(from, name, site).or_else(|| find_in_arg(to, name, site))
+            }
+            BoundStepKind::Archive { src, dst, .. } => {
+                find_in_arg(src, name, site).or_else(|| find_in_arg(dst, name, site))
+            }
+            BoundStepKind::Unarchive {
+                src,
+                dst,
+                max_bytes,
+                ..
+            } => find_in_arg(src, name, site)
+                .or_else(|| find_in_arg(dst, name, site))
+                .or_else(|| {
+                    max_bytes
+                        .as_ref()
+                        .and_then(|cap| find_in_arg(cap, name, site))
+                }),
+            BoundStepKind::CopyGit { rev, from, to, .. } => find_in_arg(rev, name, site)
+                .or_else(|| find_in_arg(from, name, site))
+                .or_else(|| find_in_arg(to, name, site)),
+            BoundStepKind::Copy { from, to, .. } => {
+                find_in_arg(from, name, site).or_else(|| find_in_arg(to, name, site))
+            }
+            BoundStepKind::RunExec { argv } => {
+                for arg in argv {
+                    if let Some(found) = find_in_arg(arg, name, site) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            BoundStepKind::Prompt {
+                message, default, ..
+            } => find_in_arg(message, name, site).or_else(|| {
+                default
+                    .as_ref()
+                    .and_then(|fallback| find_in_arg(fallback, name, site))
+            }),
+            BoundStepKind::Set { expr, .. } => find_in_expr(expr, name, site),
+            BoundStepKind::Bind { expr, .. } => find_in_expr(expr, name, site),
+            BoundStepKind::Return { expr } => find_in_expr(expr, name, site),
+            BoundStepKind::While { cond, .. } => find_in_expr(cond, name, site),
+            BoundStepKind::If { cond, else_ifs, .. } => {
+                if let Some(found) = find_in_expr(cond, name, site) {
+                    return Some(found);
+                }
+                for branch in else_ifs {
+                    if let Some(found) = find_in_expr(&branch.cond, name, site) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            BoundStepKind::For { in_expr, .. } => find_in_expr(in_expr, name, site),
+            BoundStepKind::Timeout { duration, .. } => find_in_arg(duration, name, site),
+            BoundStepKind::Fail { code, message, .. } => code
+                .as_ref()
+                .and_then(|c| find_in_arg(c, name, site))
+                .or_else(|| message.as_ref().and_then(|m| find_in_arg(m, name, site))),
+            BoundStepKind::Switch {
+                discriminant,
+                cases,
+                ..
+            } => {
+                if let Some(disc) = discriminant
+                    && let Some(found) = find_in_expr(disc, name, site)
+                {
+                    return Some(found);
+                }
+                for case in cases {
+                    for value in &case.values {
+                        if let Some(found) = find_in_expr(value, name, site) {
+                            return Some(found);
+                        }
+                    }
+                }
+                None
+            }
+            BoundStepKind::Call { args, .. } => {
+                for arg in args {
+                    if let Some(found) = find_in_expr(arg, name, site) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            BoundStepKind::AssertEq {
+                actual, expected, ..
+            }
+            | BoundStepKind::AssertNe {
+                actual, expected, ..
+            } => {
+                if let Some(found) = find_in_target(actual, name, site) {
+                    return Some(found);
+                }
+                if let Some(expected) = expected {
+                    return find_in_arg(expected, name, site);
+                }
+                None
+            }
+            BoundStepKind::AssertContains { haystack, needle } => {
+                find_in_target(haystack, name, site).or_else(|| find_in_arg(needle, name, site))
+            }
+            BoundStepKind::ListAppend { item, .. } => find_in_arg(item, name, site),
+            BoundStepKind::Expand { path, overrides } => {
+                if let Some(path) = path
+                    && let Some(found) = find_in_arg(path, name, site)
+                {
+                    return Some(found);
+                }
+                for (_, value) in overrides {
+                    if let Some(found) = find_in_arg(value, name, site) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            BoundStepKind::Block { .. }
+            | BoundStepKind::FuncDef { .. }
+            | BoundStepKind::BindAsync { .. }
+            | BoundStepKind::Isolated { .. }
+            | BoundStepKind::AsyncBlock { .. }
+            | BoundStepKind::RemoteBlock { .. }
+            | BoundStepKind::WithIo { .. }
+            | BoundStepKind::BindCapture { .. }
+            | BoundStepKind::BindAwait { .. }
+            | BoundStepKind::Workspace(_)
+            | BoundStepKind::InheritEnv { .. }
+            | BoundStepKind::IsolatedInheritEnv { .. }
+            | BoundStepKind::ReadLine { .. }
+            | BoundStepKind::Await { .. }
+            | BoundStepKind::Cancel { .. }
+            | BoundStepKind::TypeAlias
+            | BoundStepKind::Break
+            | BoundStepKind::Continue
+            | BoundStepKind::ImportFile { .. }
+            | BoundStepKind::ImportFuncs { .. }
+            | BoundStepKind::WithIoBlock { .. } => None,
+        }
     }
 
     /// Retained defining file key for one bare-harvested func
@@ -1544,10 +1765,6 @@ pub(super) struct RawFuncDef {
     pub(super) params: Vec<oxdock_parser::SpelledParam>,
     pub(super) return_spelling: String,
     pub(super) is_async: bool,
-    /// Shared body: allocated once in `collect_top_funcs`, then shared
-    /// by `Arc` into registry entries and call-time materialization
-    /// instead of cloning `Vec<Step>` per lookup.
-    pub(super) body: Arc<[Step]>,
     pub(super) guard: Option<GuardExpr>,
     pub(super) jail: Option<(WorkspaceSelection, GuardedPath)>,
     pub(super) site: super::type_binder::DefSite,
@@ -1899,22 +2116,29 @@ pub(super) struct KeeperExpiry {
 }
 
 impl KeeperExpiry {
-    pub(super) fn new(steps: &[Step], map: HashMap<usize, Vec<KeeperGuard>>) -> Self {
+    pub(super) fn new(
+        bound: &[super::type_binder::BoundStep],
+        map: HashMap<usize, Vec<KeeperGuard>>,
+    ) -> Self {
         Self {
-            body_addr: steps.as_ptr() as usize,
-            body_len: steps.len(),
+            body_addr: bound.as_ptr() as usize,
+            body_len: bound.len(),
             map,
         }
     }
 
-    pub(super) fn matches(&self, steps: &[Step]) -> bool {
-        self.body_addr == steps.as_ptr() as usize && self.body_len == steps.len()
+    pub(super) fn matches(&self, bound: &[super::type_binder::BoundStep]) -> bool {
+        self.body_addr == bound.as_ptr() as usize && self.body_len == bound.len()
     }
 
     /// Drop the guards expiring at top-level step `idx`. Returns true when
     /// the map is drained and the expiry itself can be cleared.
-    pub(super) fn expire_step(&mut self, steps: &[Step], idx: usize) -> bool {
-        if self.matches(steps) {
+    pub(super) fn expire_step(
+        &mut self,
+        bound: &[super::type_binder::BoundStep],
+        idx: usize,
+    ) -> bool {
+        if self.matches(bound) {
             drop(self.map.remove(&idx));
         }
         self.map.is_empty()

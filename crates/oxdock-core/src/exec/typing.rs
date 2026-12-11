@@ -1782,27 +1782,6 @@ impl<P: ProcessManager> ExecState<P> {
             .harvest_bindings_for_executed(&self.type_env, unit, &executed)
     }
 
-    /// Retained pre-lowered template for one static arg text: single
-    /// owner for every retention read, so bind-time collection and
-    /// runtime expansion can never disagree on identity. Matches the
-    /// scope view's site plus the verbatim source text within the
-    /// view's unit table; same site plus same text means the same
-    /// static scope. `None` when the unit was never compiled (dynamic
-    /// and test paths re-lower) or the site holds no such source (the
-    /// caller fails closed, never silently re-scans).
-    pub(crate) fn bound_template(
-        &self,
-        scope: &super::type_binder::ScopeViewId,
-        source: &str,
-    ) -> Option<&super::type_binder::BoundTemplate> {
-        self.closure
-            .templates
-            .get(&scope.unit)?
-            .iter()
-            .find(|entry| entry.site == scope.site && entry.source == source)
-            .map(|entry| &entry.template)
-    }
-
     pub fn alias_target_for_unit(&self, unit: &str, name: &str) -> Option<String> {
         // Single owner for every `TYPE_DESCRIBE` spelling: qualified
         // `ALIAS::TYPE` reads resolve through the retained harvest

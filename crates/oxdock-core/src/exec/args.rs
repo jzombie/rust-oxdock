@@ -2,9 +2,7 @@ use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::EntryKind;
 use oxdock_fs::env as oxdock_env;
 use oxdock_fs::to_forward_slashes;
-use oxdock_parser::{
-    Arg, ArgPart, ArithOp, CompareOp, LogicalOp, MathOp, TypeTag, VAR_SIGIL_CHAR, Value,
-};
+use oxdock_parser::{ArithOp, CompareOp, LogicalOp, MathOp, TypeTag, VAR_SIGIL_CHAR, Value};
 use oxdock_pipe::{SharedInput, SharedOutput, SpillBuffer};
 use oxdock_process::{ProcessManager, format_value_for_string};
 use std::collections::BTreeMap;
@@ -362,90 +360,38 @@ fn coerce_scalar(value: &Value, expected: &TypeTag) -> DiagnosticResult<Value> {
     }
 }
 
-/// Bundled static-template resolution input: the verbatim source
-/// text plus the executing step's site, the script env snapshot,
-/// and the executing state. Threaded as one struct (never
-/// positional) so a future scope parameter cannot transpose the
-/// group.
-pub(crate) struct ResolveStaticTemplate<'a, P: ProcessManager> {
-    pub text: &'a str,
-    pub site: super::type_binder::DefSite,
-    pub env: &'a std::collections::HashMap<String, String>,
-    pub state: &'a ExecState<P>,
-}
-
-/// Resolve one static template text through retention when the unit
-/// compiled, else through the dynamic lower-then-expand path.
-/// Single owner for the retention-or-fallback policy, so every
-/// static arg evaluation agrees: unknown sites (synthetic steps with
-/// no static identity) and uncompiled units re-lower via
-/// `expand_string`; compiled units read the retained `BoundTemplate`
-/// and fail closed on a miss instead of silently re-scanning.
-pub(crate) fn resolve_static_template<P: ProcessManager>(
-    input: ResolveStaticTemplate<'_, P>,
-) -> DiagnosticResult<String> {
-    let site = input.site;
-    if site == super::type_binder::DefSite::unknown() {
-        return expand_string(input.text, input.env, input.state);
-    }
-    let state = input.state;
-    let scope = super::type_binder::ScopeViewId {
-        unit: super::import::active_unit_key(state),
-        site,
-    };
-    if !state.closure.templates.contains_key(&scope.unit) {
-        return expand_string(input.text, input.env, state);
-    }
-    let Some(bound) = state.bound_template(&scope, input.text) else {
-        // Compiled unit with no entry for this site plus text: the
-        // bind walk never saw this template, so the run bypassed
-        // template binding. Fail closed, never silently re-lower.
-        return Err(args_diag::eval_template_unbound_site(&scope));
-    };
-    expand_bound_template(ExpandBoundTemplate {
-        template: bound,
-        env: input.env,
-        state,
-    })
-}
-
-/// Resolve an [`Arg`] using an [`ExecState`] directly (no [`StepCtx`] needed).
-/// Handles `Arg::String` and all-`Text` `Arg::Parts` : `Arg::Expr` requires a
-/// `StepCtx` and must go through `resolve_arg`. Filesystem-free by design
-/// (issue #131): assertion-needle pre-registration runs before step dispatch
-/// while the snapshot is still pending, so this must never touch the snapshot
-/// choke point (`command_ctx` / `resolve_write` would materialize it).
-pub(crate) fn resolve_arg_state<P: ProcessManager>(
-    arg: &Arg,
+/// Resolve a pre-lowered [`super::type_binder::BoundArg`] using an
+/// [`ExecState`] directly (no [`StepCtx`] needed). `Template` and
+/// all-`Text` `Parts` resolve through the embedded template,
+/// `Expr` fragments need a `StepCtx`. Single owner for the
+/// state-only bound path, so pre-registration and needle sync never
+/// restate the match.
+pub(crate) fn resolve_bound_arg_state<P: ProcessManager>(
+    arg: &super::type_binder::BoundArg,
     state: &ExecState<P>,
-    site: super::type_binder::DefSite,
 ) -> DiagnosticResult<String> {
+    use super::type_binder::BoundArg;
+    use super::type_binder::BoundArgPart;
     match arg {
-        Arg::String(s, _) => Ok(resolve_static_template(ResolveStaticTemplate {
-            text: s,
-            site,
+        BoundArg::Template(template) => expand_bound_template(ExpandBoundTemplate {
+            template,
             env: &state.envs,
             state,
-        })
-        .map_err(args_diag::eval_arg_expand_failed)?),
-        Arg::Expr(e) => Err(args_diag::eval_arg_expr_needs_step_ctx(e)),
-        Arg::Parts(parts) => {
+        }),
+        BoundArg::Expr(expr) => Err(super::diagnostics::eval_bound_arg_expr_needs_step_ctx(expr)),
+        BoundArg::Parts(parts) => {
             let mut out = String::new();
             for part in parts {
                 match part {
-                    ArgPart::Text(s, _) => {
-                        out.push_str(
-                            &resolve_static_template(ResolveStaticTemplate {
-                                text: s,
-                                site,
-                                env: &state.envs,
-                                state,
-                            })
-                            .map_err(args_diag::eval_arg_expand_failed)?,
-                        );
+                    BoundArgPart::Text(template) => {
+                        out.push_str(&expand_bound_template(ExpandBoundTemplate {
+                            template,
+                            env: &state.envs,
+                            state,
+                        })?);
                     }
-                    ArgPart::Expr(e) => {
-                        return Err(args_diag::eval_arg_expr_needs_step_ctx(e));
+                    BoundArgPart::Expr(expr) => {
+                        return Err(super::diagnostics::eval_bound_arg_expr_needs_step_ctx(expr));
                     }
                 }
             }
@@ -454,48 +400,24 @@ pub(crate) fn resolve_arg_state<P: ProcessManager>(
     }
 }
 
-/// Resolve an [`Arg`] as if executing at `site`: single owner for
-/// site-override resolution. Remote transfer
-/// declarations evaluate body-step args under their declaring
-/// step's site while the dispatch site names the `REMOTE` wrapper;
-/// every other caller resolves under its own dispatch site.
-pub(crate) fn resolve_arg_at<P: ProcessManager>(
-    arg: &Arg,
+/// Resolve a pre-lowered [`super::type_binder::BoundArg`] as if
+/// executing at `site`: single owner for site-override resolution.
+/// Remote transfer declarations evaluate body-step args under their
+/// declaring step's site while the dispatch site names the `REMOTE`
+/// wrapper; every other caller resolves under its own dispatch site.
+/// Bound templates embed directly (no retention lookup), so the
+/// override threads through the step context site for expression
+/// evaluation parity with the raw owner.
+pub(crate) fn resolve_bound_arg_at<P: ProcessManager>(
+    arg: &super::type_binder::BoundArg,
     site: super::type_binder::DefSite,
     cx: &mut StepCtx<'_, P>,
 ) -> DiagnosticResult<String> {
-    match arg {
-        Arg::String(s, _) => resolve_static_template(ResolveStaticTemplate {
-            text: s,
-            site,
-            env: &cx.state.envs,
-            state: cx.state,
-        }),
-        Arg::Expr(e) => {
-            let val = evaluate_expr(&super::type_binder::lower_bound_expr(e), cx)?;
-            Ok(format_value_for_string(&val)?)
-        }
-        Arg::Parts(parts) => {
-            let mut out = String::new();
-            for part in parts {
-                match part {
-                    ArgPart::Text(s, _) => {
-                        out.push_str(&resolve_static_template(ResolveStaticTemplate {
-                            text: s,
-                            site,
-                            env: &cx.state.envs,
-                            state: cx.state,
-                        })?);
-                    }
-                    ArgPart::Expr(e) => {
-                        let val = evaluate_expr(&super::type_binder::lower_bound_expr(e), cx)?;
-                        out.push_str(&format_value_for_string(&val)?);
-                    }
-                }
-            }
-            Ok(out)
-        }
-    }
+    let saved = cx.site;
+    cx.site = site;
+    let result = resolve_bound_arg(arg, cx);
+    cx.site = saved;
+    result
 }
 
 /// Resolve a pre-lowered [`super::type_binder::BoundArg`]: the bound
@@ -505,7 +427,7 @@ pub(crate) fn resolve_arg_at<P: ProcessManager>(
 /// (no retention lookup, no re-lowering fallback: the embed is the
 /// single source); `BoundExpr` fragments evaluate through the existing
 /// `evaluate_expr` plus `format_value_for_string` owners. Diagnostics
-/// and formatting stay byte-identical to `resolve_arg_at` by
+/// and formatting stay byte-identical by
 /// construction: same expanding reader, same expression evaluator,
 /// same stringifier.
 pub(crate) fn resolve_bound_arg<P: ProcessManager>(

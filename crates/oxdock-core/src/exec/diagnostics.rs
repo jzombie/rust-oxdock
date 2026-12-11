@@ -9,7 +9,7 @@
 use oxdock_diagnostics::Diagnostic;
 use oxdock_parser::template::bare_sigil_error;
 use oxdock_parser::{
-    ANY_TYPE_NAME, BOOL_TYPE_NAME, Expr, FLOAT_TYPE_NAME, Field, HANDLE_TYPE_NAME, INT_TYPE_NAME,
+    ANY_TYPE_NAME, BOOL_TYPE_NAME, FLOAT_TYPE_NAME, Field, HANDLE_TYPE_NAME, INT_TYPE_NAME,
     KEYWORD_APPEND, KEYWORD_APPEND_LINE, KEYWORD_ARCHIVE, KEYWORD_ASSERT_CONTAINS, KEYWORD_ASYNC,
     KEYWORD_AWAIT, KEYWORD_BREAK, KEYWORD_CANCEL, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_COPY,
     KEYWORD_COPY_GIT, KEYWORD_ENV, KEYWORD_EXIT, KEYWORD_EXPAND, KEYWORD_EXPORT, KEYWORD_FOR,
@@ -4964,9 +4964,9 @@ pub fn eval_int_arg_resolve(reason: &Diagnostic) -> Diagnostic {
 
 pub const KEY_DSL_EVAL_ARG_EXPR_NEEDS_STEP_CTX: &str = "dsl.eval.arg_expr_needs_step_ctx";
 
-/// `Arg::Expr` resolved without a `StepCtx`. Takes the expression;
-/// `Debug` rendering lives here.
-pub fn eval_arg_expr_needs_step_ctx(expr: &Expr) -> Diagnostic {
+/// `BoundArg::Expr` resolved without a `StepCtx`. Same key as the
+/// retired raw owner, so state-only bound resolution fails identically.
+pub fn eval_bound_arg_expr_needs_step_ctx(expr: &super::type_binder::BoundExpr) -> Diagnostic {
     let rendered = format!("{expr:?}");
     let message = format!("Arg::Expr cannot be resolved without StepCtx: {rendered}");
     Diagnostic::new(
@@ -8492,7 +8492,6 @@ mod tests {
             eval_prompt_bind_failed("v", eval_remove_missing("x")).key(),
             eval_list_append_failed("v", eval_remove_missing("x")).key(),
             eval_async_exit_status(None, &exit_status_sample()).key(),
-            eval_arg_expr_needs_step_ctx(&Expr::Env("X".to_string())).key(),
             eval_arg_expand_failed(eval_template_placeholder_miss("x")).key(),
             coerce_type_mismatch(
                 "coercion",
@@ -9578,10 +9577,6 @@ mod tests {
             eval_async_exit_status(Some(7), &exit_status_sample())
                 .message()
                 .starts_with("named ASYNC task 7 exited with status ")
-        );
-        assert_eq!(
-            eval_arg_expr_needs_step_ctx(&Expr::Env("X".to_string())).message(),
-            "Arg::Expr cannot be resolved without StepCtx: Env(\"X\")"
         );
         assert_eq!(
             eval_arg_expand_failed(eval_template_placeholder_miss("undefined variable `$x`"))

@@ -1096,15 +1096,12 @@ pub(super) struct FuncDefData {
     pub(super) return_type: TypeTag,
     pub(super) return_spelling: String,
     pub(super) is_async: bool,
-    /// Shared body: one allocation per registration, cloned by `Arc`
-    /// on dispatch, fork, and frame-walk materialization.
-    pub(super) body: Arc<[Step]>,
-    /// Shared bound body: the 1:1 bound mirror of `body`, allocated
-    /// once at definition and cloned by `Arc` on dispatch. Always
-    /// present: every definition path (executed, file, harvest, and
-    /// frame-walk materializations) resolves through the retained
+    /// Shared bound body: one allocation per registration, cloned by
+    /// `Arc` on dispatch, fork, and frame-walk materialization. Always
+    /// present: every definition path resolves through the retained
     /// bound steps and fails closed on a miss, so no call ever runs
-    /// raw.
+    /// raw. The geometric lock holds because `oxdock-exec` never names
+    /// `Step`.
     pub(super) bound_body: Arc<[super::type_binder::BoundStep]>,
     /// Definition site in the defining unit: the `FUNC` step's site.
     /// Runtime resolves the bound `FuncBody` scope through the exact
@@ -2199,7 +2196,6 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         return_type: TypeTag,
         return_spelling: &str,
         is_async: bool,
-        body: Arc<[Step]>,
         bound_body: Arc<[super::type_binder::BoundStep]>,
         module: Option<&str>,
         def_jail: Option<(WorkspaceSelection, GuardedPath)>,
@@ -2248,7 +2244,6 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                     return_type,
                     return_spelling: return_spelling.to_string(),
                     is_async,
-                    body,
                     bound_body,
                     site,
                     module: module.map(|m| m.to_string()),
@@ -2278,7 +2273,6 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         return_type: TypeTag,
         return_spelling: &str,
         is_async: bool,
-        body: Arc<[Step]>,
         bound_body: Arc<[super::type_binder::BoundStep]>,
         defining: &str,
         site: DefSite,
@@ -2332,7 +2326,6 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                     return_type,
                     return_spelling: return_spelling.to_string(),
                     is_async,
-                    body,
                     bound_body,
                     site,
                     module: Some(defining.to_string()),
@@ -8018,18 +8011,17 @@ mod tests {
         }
     }
 
-    fn test_script_body() -> Arc<[Step]> {
-        Arc::from(crate::parse_script("RETURN 1").expect("test body parses"))
+    fn test_script_body() -> Arc<[super::super::type_binder::BoundStep]> {
+        let raw = crate::parse_script("RETURN 1").expect("test body parses");
+        Arc::from(super::super::type_binder::lower_bound_steps(&raw))
     }
 
-    fn test_shared_def(body: Arc<[Step]>) -> SharedFuncDef {
-        let bound_body = Arc::from(super::super::type_binder::lower_bound_steps(&body));
+    fn test_shared_def(bound_body: Arc<[super::super::type_binder::BoundStep]>) -> SharedFuncDef {
         SharedFuncDef::new(FuncDefData {
             params: Vec::new(),
             return_type: TypeTag::Void,
             return_spelling: "VOID".to_string(),
             is_async: false,
-            body,
             bound_body,
             site: DefSite::unknown(),
             module: None,
@@ -8050,7 +8042,6 @@ mod tests {
             "VOID",
             false,
             Arc::clone(&body),
-            Arc::from(super::super::type_binder::lower_bound_steps(&body)),
             None,
             None,
             DefSite::unknown(),
@@ -8063,7 +8054,7 @@ mod tests {
         };
         assert!(a.ptr_eq(b), "get() must share the FuncDefData Arc");
         assert!(
-            Arc::ptr_eq(&a.body, &body),
+            Arc::ptr_eq(&a.bound_body, &body),
             "registry must keep the registered body Arc"
         );
         assert!(
@@ -8107,7 +8098,6 @@ mod tests {
             "VOID",
             false,
             Arc::clone(&body),
-            Arc::from(super::super::type_binder::lower_bound_steps(&body)),
             None,
             None,
             DefSite::unknown(),
@@ -8120,7 +8110,6 @@ mod tests {
             "VOID",
             false,
             Arc::clone(&body),
-            Arc::from(super::super::type_binder::lower_bound_steps(&body)),
             None,
             Some((
                 WorkspaceSelection::Snapshot,
@@ -8150,7 +8139,7 @@ mod tests {
             reg.shares_entries_with(&forked),
             "already-sealed entry must not detach the shared map"
         );
-        let bound_b = Arc::from(super::super::type_binder::lower_bound_steps(&body));
+        let bound_b = Arc::clone(&body);
         forked
             .define_script(
                 "B",
@@ -8158,7 +8147,6 @@ mod tests {
                 TypeTag::Void,
                 "VOID",
                 false,
-                body,
                 bound_b,
                 None,
                 None,
@@ -8198,7 +8186,7 @@ mod tests {
         assert!(def.def_jail.is_some(), "sealed handle gains the jail");
         assert!(!def.ptr_eq(&snapshot), "seal must detach the payload");
         assert!(
-            Arc::ptr_eq(&def.body, &snapshot.body),
+            Arc::ptr_eq(&def.bound_body, &snapshot.bound_body),
             "body steps stay shared across the copy"
         );
     }
