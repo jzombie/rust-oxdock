@@ -1150,9 +1150,9 @@ fn lexer_keeps_lifetimes_out_of_char_scanning() {
             _ => None,
         })
         .collect();
-    assert!(idents.contains(&"Foo".to_string()), "struct name kept");
-    assert!(idents.contains(&"str".to_string()), "no swallow to 'b");
-    assert!(idents.contains(&"u8".to_string()), "tail intact");
+    assert!(idents.iter().any(|i| i == "Foo"), "struct name kept");
+    assert!(idents.iter().any(|i| i == "str"), "no swallow to 'b");
+    assert!(idents.iter().any(|i| i == "u8"), "tail intact");
     assert!(
         !idents.iter().any(|s| s == "a" || s == "b"),
         "lifetimes dropped, not identifiers"
