@@ -726,15 +726,20 @@ Moved to `oxdock-types` so far, all verbatim plus path updates:
   `workspace.dependencies`; `oxdock-parser` and `oxdock-core` depend
   on it. Template tree, rendered README, and `CRATE_FENCE_DOCUMENTS`
   wiring in `docs_conformance.rs` done; the fence executes green.
-- Deferred to the exec cut: the one `::oxdock_parser::value::HandleValue`
-  path emitted by `oxdock-func-macro` (line 883). It resolves today
-  through the parser shim; it moves to a `::oxdock_core::` shim path
-  when `oxdock-exec` gains `extern crate self as oxdock_core`.
+- Landed in Cut 1 (no longer deferred): the one
+  `::oxdock_parser::value::HandleValue` path emitted by
+  `oxdock-func-macro` (line 883) now emits
+  `::oxdock_core::HandleValue`, backed by `pub use
+  oxdock_types::HandleValue;` in `crates/oxdock-core/src/lib.rs`.
+  This severs `oxdock-func-macro` from `::oxdock_parser` now; the
+  exec cut no longer needs to move it.
 - `const_mutation_error` stays in exec with the eval diagnostics and
   is re-exported at the exec root per the shim surface; it is not
   moving to types despite its Cut 1 list mention.
 - Verified: `cargo check --workspace`, `cargo test -p oxdock-types`
-  (10 ok), `cargo test -p oxdock-parser` (lib 262 ok), parser
+  (21 ok, including `guard_analysis_tests` and
+  `guard_algebra_tests` moved from `oxdock-parser/src/ast.rs`),
+  `cargo test -p oxdock-parser` (lib 251 ok), parser
   integration (303 ok), `cargo test
   -p oxdock-logic-tests --test docs_conformance crate_readme` ok,
   full `cargo test --workspace --tests --no-fail-fast` green (every
