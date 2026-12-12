@@ -1779,16 +1779,62 @@ impl<P: ProcessManager> ExecState<P> {
         Ok(())
     }
 
+    /// Unit-scoped bound `FUNC` param gate for cross-unit
+    /// registration: same rule as the active-unit gate but checked
+    /// against the defining `unit`, never the caller's ambient.
+    /// Harvest and file-full registration gate `F`'s own clauses
+    /// here, so unrelated skipped imports elsewhere never fail it.
+    pub(crate) fn check_prebound_func_param_gate_for_unit(
+        &self,
+        unit: &str,
+        func: &str,
+        param: &str,
+        deps: &[super::type_binder::PreboundTagDep],
+    ) -> DiagnosticResult<()> {
+        if self.prebound_gate_violated_for_unit(unit, deps) {
+            return Err(super::diagnostics::eval_bind_unexecuted_func_param(
+                func, param,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Unit-scoped bound `FUNC` return gate for cross-unit
+    /// registration: mirrors the param gate for `return_deps`.
+    pub(crate) fn check_prebound_func_return_gate_for_unit(
+        &self,
+        unit: &str,
+        func: &str,
+        deps: &[super::type_binder::PreboundTagDep],
+    ) -> DiagnosticResult<()> {
+        if self.prebound_gate_violated_for_unit(unit, deps) {
+            return Err(super::diagnostics::eval_bind_unexecuted_func_return(func));
+        }
+        Ok(())
+    }
+
     /// Single owner for the prebound live-import rule: true when a
     /// consulted clause names a skipped import or dead alias.
     /// All gate subjects share this predicate and differ only in
     /// the diagnostic they emit.
     fn prebound_gate_violated(&self, deps: &[super::type_binder::PreboundTagDep]) -> bool {
+        let unit = super::import::active_unit_key(self);
+        self.prebound_gate_violated_for_unit(&unit, deps)
+    }
+
+    /// Unit-scoped prebound live-import rule: true when a consulted
+    /// clause names an import site unexecuted in `unit` or a dead
+    /// alias there. Active-unit gates delegate here; cross-unit
+    /// registration passes the defining unit directly.
+    fn prebound_gate_violated_for_unit(
+        &self,
+        unit: &str,
+        deps: &[super::type_binder::PreboundTagDep],
+    ) -> bool {
         if deps.is_empty() {
             return false;
         }
-        let unit = super::import::active_unit_key(self);
-        let executed = super::import::executed_import_sites_for_unit(self, &unit);
+        let executed = super::import::executed_import_sites_for_unit(self, unit);
         for dep in deps {
             match dep {
                 super::type_binder::PreboundTagDep::ImportAny(sites) => {
@@ -1800,7 +1846,7 @@ impl<P: ProcessManager> ExecState<P> {
                     }
                 }
                 super::type_binder::PreboundTagDep::LocalAlias(name) => {
-                    if !self.is_live_local_alias(&unit, name) {
+                    if !self.is_live_local_alias(unit, name) {
                         return true;
                     }
                 }

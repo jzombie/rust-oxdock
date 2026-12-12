@@ -728,6 +728,7 @@ fn resolution_allowlist(symbol: &str) -> &'static [&'static str] {
     match symbol {
         "parse_spelling" => &["typing.rs", "type_binder.rs"],
         "canonicalize_spelling" => &["typing.rs"],
+        "parse_script_with_modules_and_exports" => &["type_binder.rs"],
         "resolve_tag" => &[],
         "resolve_tag_with_targets" => &["typing.rs", "type_binder.rs"],
         "resolve_tag_with_targets_visible" => &[
@@ -753,6 +754,7 @@ fn audit_resolution(rel: &str, tokens: &[CTok]) -> Vec<String> {
     let symbols = [
         "parse_spelling",
         "canonicalize_spelling",
+        "parse_script_with_modules_and_exports",
         "resolve_tag",
         "resolve_tag_with_targets",
         "resolve_tag_with_targets_visible",

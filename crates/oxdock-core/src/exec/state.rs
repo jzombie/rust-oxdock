@@ -508,6 +508,190 @@ impl RetainedClosure {
         None
     }
 
+    /// Prebound `FUNC` header for bound-only registration: the
+    /// parameter clauses plus return tag plus return clauses plus
+    /// async flag at the exact `(name, site)` in the retained bound
+    /// steps. Single owner for the header read, so harvest and
+    /// file-full gating can never disagree with dispatch on which
+    /// clauses a definition consulted. Top-level plus structured-body
+    /// descent mirrors the retention body search over child step
+    /// bodies; expression-interior `FUNC`s are never harvested
+    /// (`collect_top_funcs` only scans top-level steps), so they
+    /// need no header here and keep the frame-walk fallback.
+    /// Returns `None` when no bound header exists; callers fail
+    /// closed, never falling back to spellings.
+    pub(super) fn bound_func_header(
+        &self,
+        unit: &str,
+        name: &str,
+        site: super::type_binder::DefSite,
+    ) -> Option<(
+        &[super::type_binder::BoundFuncParam],
+        &TypeTag,
+        &[super::type_binder::PreboundTagDep],
+        bool,
+    )> {
+        Self::find_func_header(self.steps.get(unit)?.as_slice(), name, site)
+    }
+
+    /// One slice's `FuncDef` header search: exact `(name, site)`
+    /// match on the step site, else descent through child step
+    /// bodies. Mirrors the body search's structured-body arms
+    /// without expression interiors, which harvest never needs.
+    fn find_func_header<'a>(
+        steps: &'a [super::type_binder::BoundStep],
+        name: &str,
+        site: super::type_binder::DefSite,
+    ) -> Option<(
+        &'a [super::type_binder::BoundFuncParam],
+        &'a TypeTag,
+        &'a [super::type_binder::PreboundTagDep],
+        bool,
+    )> {
+        use super::type_binder::BoundStepKind;
+        for step in steps {
+            if let BoundStepKind::FuncDef {
+                name: bound_name,
+                params,
+                return_tag,
+                return_deps,
+                is_async,
+                ..
+            } = &step.kind
+                && *bound_name == name
+                && step.site == site
+            {
+                return Some((
+                    params.as_slice(),
+                    return_tag,
+                    return_deps.as_slice(),
+                    *is_async,
+                ));
+            }
+            if let Some(found) = Self::find_header_in_kind(&step.kind, name, site) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// One bound kind's child-body header descent: `Block`, every
+    /// structured body carrier, and nested `FuncDef` bodies recurse;
+    /// single-command wrappers recurse into the wrapped kind. No
+    /// expression interiors: harvested definitions are never
+    /// expression-nested. Exhaustive without wildcard so a new
+    /// body-carrying variant fails compile instead of silently
+    /// skipping the header lookup.
+    fn find_header_in_kind<'a>(
+        kind: &'a super::type_binder::BoundStepKind,
+        name: &str,
+        site: super::type_binder::DefSite,
+    ) -> Option<(
+        &'a [super::type_binder::BoundFuncParam],
+        &'a TypeTag,
+        &'a [super::type_binder::PreboundTagDep],
+        bool,
+    )> {
+        use super::type_binder::BoundStepKind;
+        match kind {
+            BoundStepKind::Block { body }
+            | BoundStepKind::FuncDef { body, .. }
+            | BoundStepKind::BindAsync { body, .. }
+            | BoundStepKind::Isolated { body, .. }
+            | BoundStepKind::While { body, .. }
+            | BoundStepKind::For { body, .. }
+            | BoundStepKind::Timeout { body, .. }
+            | BoundStepKind::Fail { body, .. }
+            | BoundStepKind::AsyncBlock { body, .. }
+            | BoundStepKind::RemoteBlock { body, .. } => Self::find_func_header(body, name, site),
+            BoundStepKind::If {
+                then_body,
+                else_ifs,
+                else_body,
+                ..
+            } => {
+                if let Some(found) = Self::find_func_header(then_body, name, site) {
+                    return Some(found);
+                }
+                for arm in else_ifs {
+                    if let Some(found) = Self::find_func_header(&arm.body, name, site) {
+                        return Some(found);
+                    }
+                }
+                if let Some(arm) = else_body
+                    && let Some(found) = Self::find_func_header(arm, name, site)
+                {
+                    return Some(found);
+                }
+                None
+            }
+            BoundStepKind::Switch {
+                cases,
+                default_body,
+                ..
+            } => {
+                for case in cases {
+                    if let Some(found) = Self::find_func_header(&case.body, name, site) {
+                        return Some(found);
+                    }
+                }
+                if let Some(arm) = default_body
+                    && let Some(found) = Self::find_func_header(arm, name, site)
+                {
+                    return Some(found);
+                }
+                None
+            }
+            BoundStepKind::WithIo { cmd, .. } | BoundStepKind::BindCapture { cmd, .. } => {
+                Self::find_header_in_kind(cmd, name, site)
+            }
+            BoundStepKind::Echo(_)
+            | BoundStepKind::Env { .. }
+            | BoundStepKind::Run(_)
+            | BoundStepKind::Workdir(_)
+            | BoundStepKind::Mkdir(_)
+            | BoundStepKind::Exit(_)
+            | BoundStepKind::Sleep { .. }
+            | BoundStepKind::Write { .. }
+            | BoundStepKind::Append { .. }
+            | BoundStepKind::SetExecutable(_)
+            | BoundStepKind::AppendLine { .. }
+            | BoundStepKind::Remove { .. }
+            | BoundStepKind::Install { .. }
+            | BoundStepKind::Symlink { .. }
+            | BoundStepKind::Ls(_)
+            | BoundStepKind::Read(_)
+            | BoundStepKind::Archive { .. }
+            | BoundStepKind::Unarchive { .. }
+            | BoundStepKind::CopyGit { .. }
+            | BoundStepKind::Workspace(_)
+            | BoundStepKind::InheritEnv { .. }
+            | BoundStepKind::IsolatedInheritEnv { .. }
+            | BoundStepKind::ReadLine { .. }
+            | BoundStepKind::Prompt { .. }
+            | BoundStepKind::Set { .. }
+            | BoundStepKind::Await { .. }
+            | BoundStepKind::Cancel { .. }
+            | BoundStepKind::TypeAlias
+            | BoundStepKind::Copy { .. }
+            | BoundStepKind::RunExec { .. }
+            | BoundStepKind::ListAppend { .. }
+            | BoundStepKind::AssertEq { .. }
+            | BoundStepKind::AssertNe { .. }
+            | BoundStepKind::AssertContains { .. }
+            | BoundStepKind::Expand { .. }
+            | BoundStepKind::Bind { .. }
+            | BoundStepKind::BindAwait { .. }
+            | BoundStepKind::Break
+            | BoundStepKind::Continue
+            | BoundStepKind::Return { .. }
+            | BoundStepKind::Call { .. }
+            | BoundStepKind::ImportFile { .. }
+            | BoundStepKind::ImportFuncs { .. }
+            | BoundStepKind::WithIoBlock { .. } => None,
+        }
+    }
+
     /// Single owner for `FuncDef` lookup through folded `Block`
     /// frames, structured kind bodies, value-block bodies, and nested
     /// `FuncDef` bodies: depth-first search, so definitions nested

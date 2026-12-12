@@ -19,6 +19,25 @@ pub fn def_site_from_step(step: &oxdock_parser::Step) -> DefSite {
     DefSite::new(step.line, step.col)
 }
 
+/// Binder-owned module parse entry (Cut 5b seam): file imports parse
+/// through the binder, never by calling the parser directly from the
+/// executor. Thin wrapper over
+/// `parse_script_with_modules_and_exports` with the production
+/// `lower_command`; error lifting stays with the caller so import
+/// diagnostics keep their single owner in `import.rs`.
+pub(crate) fn parse_import_module(
+    text: &str,
+    reserved: std::collections::HashSet<String>,
+    table: oxdock_parser::ModuleTable,
+) -> Result<oxdock_parser::ParsedScript, oxdock_parser::ParseError> {
+    oxdock_parser::parse_script_with_modules_and_exports(
+        text,
+        oxdock_parser::lower_command,
+        reserved,
+        table,
+    )
+}
+
 /// One pre-segmented inline template: literal spans already
 /// unescaped, environment reads pre-split, expression bodies
 /// pre-classified into owned `BoundTemplateExpr` once. The binder owns

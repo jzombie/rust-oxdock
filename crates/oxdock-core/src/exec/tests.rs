@@ -30405,8 +30405,8 @@ fn import_funcs_serves_bound_sig_without_spelling() {
     };
     // Seed the lib, probe the production loader for the unit key
     // and definition coordinates, then drive the harvest against a
-    // signature at the wrong coordinates: the miss falls back to
-    // the spelled `INT` tags.
+    // signature at the wrong coordinates: the miss fails closed with
+    // no spelling fallback (Cut 5b bound-only registration).
     let fs = MockFs::new();
     seed_lib(&fs, "lib.oxfile", LIB_SRC);
     let (fs, key, def_site) = probe_lib(fs);
@@ -30415,22 +30415,11 @@ fn import_funcs_serves_bound_sig_without_spelling() {
         &key,
         super::type_binder::DefSite::new(def_site.line + 100, def_site.col + 100),
     );
-    let flow = run_import(&mut state).expect("fallback resolves the spelled tags");
-    assert!(matches!(flow, super::steps::Flow::Done));
-    let entry = state
-        .functions
-        .get(&oxdock_parser::qualify(
-            oxdock_parser::SCRIPT_MODULE_NAME,
-            "F",
-        ))
-        .expect("harvest binds F");
-    assert!(
-        entry
-            .meta
-            .returns
-            .as_ref()
-            .is_some_and(|tag| super::typing::tags_equal(tag, &oxdock_parser::TypeTag::Int)),
-        "fallback return tag is INT"
+    let err = run_import(&mut state).expect_err("wrong coordinates must fail closed bound-only");
+    assert_eq!(
+        err.key(),
+        diagnostics::KEY_EVAL_CLOSURE_MISSING,
+        "harvest miss fails closed without spelling fallback: {err:?}"
     );
     // Same lib with the signature at the loader coordinates: the
     // harvest registers the bound `STRING` tags, proving the bound
@@ -30636,8 +30625,8 @@ fn import_file_serves_bound_sig_without_spelling() {
             },
         )
     };
-    // Wrong-coordinates signature: the miss falls back to the
-    // spellings, which fail closed on the unknown name.
+    // Wrong-coordinates signature: the miss fails closed bound-only
+    // with no spelling fallback (Cut 5b).
     let fs = MockFs::new();
     seed_lib(&fs, "lib.oxfile", LIB_SRC);
     let (fs, key, def_site) = probe_lib(fs);
@@ -30646,8 +30635,8 @@ fn import_file_serves_bound_sig_without_spelling() {
         &key,
         super::type_binder::DefSite::new(def_site.line + 100, def_site.col + 100),
     );
-    let err = run_import(&mut state).expect_err("mismatched sig must fall back to spelling");
-    assert_eq!(err.key(), diagnostics::KEY_DSL_FUNC_PARAM_TYPE);
+    let err = run_import(&mut state).expect_err("mismatched sig must fail closed bound-only");
+    assert_eq!(err.key(), diagnostics::KEY_EVAL_CLOSURE_MISSING);
     // Loader coordinates: the full import registers the bound `INT`
     // param and `STRING` return with no spelling resolution.
     let mut state = seeded_state(fs, &key, def_site);
@@ -30673,6 +30662,476 @@ fn import_file_serves_bound_sig_without_spelling() {
                 .is_some_and(|tag| super::typing::tags_equal(tag, &oxdock_parser::TypeTag::Int))
             && !p.optional),
         "imported param tag is INT {param:?}"
+    );
+}
+
+#[test]
+fn bound_registration_ignores_unrelated_skipped_import() {
+    // Per-dep gate pin: an unrelated skipped guarded unit-top import
+    // in `lib.oxfile` never fails a `FUNC` that consults nothing.
+    // Both whole-file and selective harvest registration succeed
+    // through the unit-scoped per-param gate, never the unit-wide
+    // cache gate that would fail the whole unit closed.
+    let lib_src = indoc! {r#"
+        ENV EXTRA = ""
+        [env:EXTRA] IMPORT [TYPE UNUSED FROM "extra.oxfile"]
+        FUNC F($x: INT): STRING { RETURN "ok" }
+        EXPORT [FUNC F]
+    "#};
+    let extra_src = indoc! {r#"
+        TYPE UNUSED = STRING
+        EXPORT [TYPE UNUSED]
+    "#};
+    for harvest in [false, true] {
+        let fs = MockFs::new();
+        seed_lib(&fs, "lib.oxfile", lib_src);
+        seed_lib(&fs, "extra.oxfile", extra_src);
+        let entry_src = if harvest {
+            indoc! {r#"
+                IMPORT [FUNC F FROM "lib.oxfile"]
+                LET $out: STRING = F(1)
+            "#}
+        } else {
+            indoc! {r#"
+                IMPORT ["lib.oxfile" AS L]
+                LET $out: STRING = L::F(1)
+            "#}
+        };
+        let steps = parse_entry(entry_src);
+        let (_, _, bindings) = run_steps_with_manager(
+            Box::new(fs),
+            &steps,
+            MockProcessManager::default(),
+            ExecIo::new(),
+        )
+        .expect("unrelated skipped import never fails registration");
+        assert_eq!(
+            bindings.get("out").and_then(|v| v.as_str()),
+            Some("ok"),
+            "harvest={harvest}: call binds through the per-dep gate"
+        );
+    }
+}
+
+#[test]
+fn bound_registration_survives_disjoint_guarded_imports() {
+    // Disjoint dynamic alternatives pin: mutually exclusive
+    // `[not(env:PROD)]` / `[env:PROD]` imports of the same `STRING`
+    // shape never fail the unit gate together, and the per-dep
+    // `ImportAny` clause passes through whichever site executed.
+    // Both `PROD` values succeed end to end through whole-file
+    // registration.
+    let dev_src = indoc! {r#"
+        TYPE T = STRING
+        EXPORT [TYPE T]
+    "#};
+    let prod_src = indoc! {r#"
+        TYPE T = STRING
+        EXPORT [TYPE T]
+    "#};
+    for prod in ["", "1"] {
+        let fs = MockFs::new();
+        seed_lib(&fs, "dev.oxfile", dev_src);
+        seed_lib(&fs, "prod.oxfile", prod_src);
+        seed_lib(
+            &fs,
+            "lib.oxfile",
+            &format!(
+                "ENV PROD = \"{prod}\"\n[not(env:PROD)] IMPORT [TYPE T FROM \"dev.oxfile\"]\n[env:PROD] IMPORT [TYPE T FROM \"prod.oxfile\"]\nFUNC F($x: T): T {{ RETURN $x }}\nEXPORT [FUNC F]\n"
+            ),
+        );
+        let steps = parse_entry(indoc! {r#"
+            IMPORT ["lib.oxfile" AS L]
+            LET $out: STRING = L::F("hi")
+        "#});
+        let (_, _, bindings) = run_steps_with_manager(
+            Box::new(fs),
+            &steps,
+            MockProcessManager::default(),
+            ExecIo::new(),
+        )
+        .unwrap_or_else(|err| {
+            panic!("PROD={prod:?} must register through the live branch: {err:?}")
+        });
+        assert_eq!(
+            bindings.get("out").and_then(|v| v.as_str()),
+            Some("hi"),
+            "PROD={prod:?}: disjoint alternatives serve the call"
+        );
+    }
+}
+
+#[test]
+fn harvest_records_defining_unit_type_harvest() {
+    // Defining-unit attribution pin: `lib.oxfile` harvests `T` from
+    // `types.oxfile` unconditionally, and `F($x: T)` registers
+    // through the defining unit's executed site recorded by the
+    // harvest pre-pass. Proves the bound-only path resolves the
+    // transitive dependency instead of failing closed.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "types.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            IMPORT [TYPE T FROM "types.oxfile"]
+            FUNC F($x: T): STRING { RETURN "ok" }
+            EXPORT [FUNC F]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [FUNC F FROM "lib.oxfile"]
+        LET $out: STRING = F("hi")
+    "#});
+    let (_, _, bindings) = run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("unconditional defining-unit harvest records its site");
+    assert_eq!(bindings.get("out").and_then(|v| v.as_str()), Some("ok"));
+}
+
+#[test]
+fn harvest_skipped_defining_import_fails_param_gate() {
+    // Skipped-consulted pin: `lib.oxfile` guards its `T` harvest on
+    // `[env:SKIP]` with `SKIP` unset, and `F($x: T)` consults it.
+    // Registration fails with the func-param gate key naming `F`,
+    // never the internal closure-missing key.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "t.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            INHERIT_ENV [SKIP]
+            [env:SKIP] IMPORT [TYPE T FROM "t.oxfile"]
+            FUNC F($x: T): STRING { RETURN "ok" }
+            EXPORT [FUNC F]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [FUNC F FROM "lib.oxfile"]
+        LET $out: STRING = F("hi")
+    "#});
+    let err = match run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("skipped defining import must fail the param gate"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        err.key(),
+        diagnostics::KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_PARAM,
+        "param gate names F, never closure-missing: {err:?}"
+    );
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("FUNC F parameter $x depends"),
+        "param gate names the header: {rendered}"
+    );
+}
+
+#[test]
+fn harvest_skipped_defining_import_fails_return_gate() {
+    // Return-only variant: only the return spelling consults the
+    // skipped `T` harvest, so the return gate fires while the param
+    // gate stays silent. Same fail-closed contract as the param
+    // pin above.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "t.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            INHERIT_ENV [SKIP]
+            [env:SKIP] IMPORT [TYPE T FROM "t.oxfile"]
+            FUNC G($x: INT): T { RETURN "ok" }
+            EXPORT [FUNC G]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [FUNC G FROM "lib.oxfile"]
+        LET $out: STRING = G(1)
+    "#});
+    let err = match run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("skipped defining import must fail the return gate"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        err.key(),
+        diagnostics::KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_RETURN,
+        "return gate names G, never closure-missing: {err:?}"
+    );
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("FUNC G return type depends"),
+        "return gate names the header: {rendered}"
+    );
+}
+
+#[test]
+fn harvest_serves_local_type_alias_signature_and_body() {
+    // Defining-unit root pin: `lib.oxfile` declares a unit-top
+    // `TYPE LOCAL` consulted by `F`'s params, return, and body
+    // `LET`. Selective harvest never runs `ensure_module_init`, so
+    // the pre-pass must seed the defining unit's root for the
+    // `LocalAlias` clauses to report live. Both harvest and
+    // whole-file registration serve the call.
+    let lib_src = indoc! {r#"
+        TYPE LOCAL = STRING
+        FUNC F($x: LOCAL): LOCAL { LET $y: LOCAL = $x; RETURN $y }
+        EXPORT [FUNC F]
+    "#};
+    for harvest in [false, true] {
+        let fs = MockFs::new();
+        seed_lib(&fs, "lib.oxfile", lib_src);
+        let entry_src = if harvest {
+            indoc! {r#"
+                IMPORT [FUNC F FROM "lib.oxfile"]
+                LET $out: STRING = F("hi")
+            "#}
+        } else {
+            indoc! {r#"
+                IMPORT ["lib.oxfile" AS L]
+                LET $out: STRING = L::F("hi")
+            "#}
+        };
+        let steps = parse_entry(entry_src);
+        let (_, _, bindings) = run_steps_with_manager(
+            Box::new(fs),
+            &steps,
+            MockProcessManager::default(),
+            ExecIo::new(),
+        )
+        .expect("local alias stays live across the harvest boundary");
+        assert_eq!(
+            bindings.get("out").and_then(|v| v.as_str()),
+            Some("hi"),
+            "harvest={harvest}: local alias resolves in sig and body"
+        );
+    }
+}
+
+#[test]
+fn failed_multi_harvest_leaves_no_partial_gate_registration() {
+    // Atomicity pin (gate failure): `OK` validates but `BAD`
+    // consults a skipped import. Phase 1 must fail the whole
+    // directive at `BAD`'s param gate before Phase 3 commits
+    // anything, so neither the canonical `L::OK` entry nor a bare
+    // `OK` entry survives the failed `IMPORT`.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "t.oxfile",
+        indoc! {r#"
+            TYPE T = STRING
+            EXPORT [TYPE T]
+        "#},
+    );
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            INHERIT_ENV [SKIP]
+            [env:SKIP] IMPORT [TYPE T FROM "t.oxfile"]
+            FUNC OK($x: INT): STRING { RETURN "ok" }
+            FUNC BAD($x: T): STRING { RETURN "ok" }
+            EXPORT [FUNC OK, FUNC BAD]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [FUNC OK, FUNC BAD FROM "lib.oxfile" AS L]
+    "#});
+    let mut state = create_exec_state(fs.clone());
+    super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let bound = state
+        .closure
+        .steps
+        .get(super::import::ENTRY_UNIT)
+        .expect("entry steps retained")
+        .clone();
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+        state: &mut state,
+        process: &mut proc,
+        bound: &bound,
+        stdin: CommandStdin::Null,
+        expose_stdin: false,
+        out: None,
+        err: None,
+        out_pipe: None,
+        stdin_pipe: None,
+        wait_at_end: true,
+    })
+    .expect_err("BAD must fail the param gate");
+    assert_eq!(
+        err.key(),
+        diagnostics::KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_PARAM,
+        "gate names BAD, never closure-missing: {err:?}"
+    );
+    let lib_key = state
+        .modules
+        .keys()
+        .find(|k| k.as_str() != super::import::ENTRY_UNIT)
+        .cloned()
+        .expect("lib module recorded");
+    assert!(
+        state
+            .functions
+            .get(&super::native::file_func_key(&lib_key, "OK"))
+            .is_none(),
+        "failed harvest commits no canonical OK entry"
+    );
+    assert!(
+        state.functions.get("OK").is_none(),
+        "failed harvest commits no bare OK entry"
+    );
+    assert!(
+        state
+            .functions
+            .get(&super::native::file_func_key(&lib_key, "BAD"))
+            .is_none(),
+        "failed harvest commits no canonical BAD entry"
+    );
+}
+
+#[test]
+fn failed_multi_harvest_leaves_no_partial_stateful_registration() {
+    // Atomicity pin (statefulness failure): both names pass the
+    // bound gate, then the single Phase 2 probe rejects stateful
+    // `BAD`. The earlier-validated `OK` must not remain committed
+    // from the failed directive.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            LET $n: INT = 0
+            FUNC OK($x: INT): INT { RETURN $x }
+            FUNC BAD(): INT { $n = $n + 1 RETURN $n }
+            EXPORT [FUNC OK, FUNC BAD]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [FUNC OK, FUNC BAD FROM "lib.oxfile"]
+    "#});
+    let mut state = create_exec_state(fs.clone());
+    // Static validation currently preempts stateful harvests at
+    // compile time; if a future change defers the probe to runtime,
+    // the same key must surface from execution instead. Either
+    // layer rejects the whole directive before anything commits.
+    match super::closure::compile_closure(&mut state, &steps) {
+        Err(err) => {
+            assert_eq!(
+                err.key(),
+                diagnostics::KEY_DSL_IMPORT_STATEFUL_HARVEST,
+                "probe names BAD: {err:?}"
+            );
+        }
+        Ok(_) => {
+            let bound = state
+                .closure
+                .steps
+                .get(super::import::ENTRY_UNIT)
+                .expect("entry steps retained")
+                .clone();
+            let mut proc = MockProcessManager::default();
+            let err = super::steps::execute_bound_program(super::steps::BoundProgramArgs {
+                state: &mut state,
+                process: &mut proc,
+                bound: &bound,
+                stdin: CommandStdin::Null,
+                expose_stdin: false,
+                out: None,
+                err: None,
+                out_pipe: None,
+                stdin_pipe: None,
+                wait_at_end: true,
+            })
+            .expect_err("BAD must fail the statefulness probe");
+            assert_eq!(
+                err.key(),
+                diagnostics::KEY_DSL_IMPORT_STATEFUL_HARVEST,
+                "probe names BAD: {err:?}"
+            );
+        }
+    }
+    assert!(
+        state.functions.get("OK").is_none(),
+        "failed harvest commits no OK entry"
+    );
+    assert!(
+        state.functions.get("BAD").is_none(),
+        "failed harvest commits no BAD entry"
+    );
+}
+
+#[test]
+fn live_top_func_selects_live_overload() {
+    // Live-overload selection pin: same-scope duplicate `FUNC`s are
+    // rejected by the parser (`duplicate function in same scope`), so
+    // multi-def overload rows are only reachable through the shared
+    // `live_top_func` owner directly. A dead-first row (guard false
+    // against the harvest envs) never shadows the live overload, and
+    // an all-dead row selects nothing so callers fall back to the
+    // fail-closed path instead of binding the dead definition.
+    use super::import::live_top_func;
+    use super::state::RawFuncDef;
+    let guarded = |val: &str, line: usize| RawFuncDef {
+        params: Vec::new(),
+        return_spelling: "STRING".to_string(),
+        is_async: false,
+        guard: Some(GuardExpr::Predicate(Guard::Attr {
+            ns: oxdock_parser::Ns::Env,
+            key: Some("MODE".to_string()),
+            val: Some(val.to_string()),
+        })),
+        jail: None,
+        site: super::type_binder::DefSite::new(line, 1),
+    };
+    let defs = vec![guarded("dead", 1), guarded("live", 2)];
+    let envs = HashMap::from([("MODE".to_string(), "live".to_string())]);
+    let picked = live_top_func(&defs, &envs).expect("one overload is live");
+    assert_eq!(
+        picked.site,
+        super::type_binder::DefSite::new(2, 1),
+        "last live overload wins, dead-first never shadows"
+    );
+    let all_dead = vec![guarded("dead", 1), guarded("gone", 2)];
+    assert!(
+        live_top_func(&all_dead, &envs).is_none(),
+        "all-dead rows select nothing and fall back fail-closed"
     );
 }
 

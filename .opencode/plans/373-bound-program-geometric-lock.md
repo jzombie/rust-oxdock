@@ -1342,3 +1342,131 @@ for iteration declarations:
   -D warnings` clean, `cargo fmt --check` clean,
   `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
   clean.
+
+### 8.17 Cut 5b harvest plus file-full bound-only registration (done, uncommitted)
+
+- Added `native::bound_func_sig_for_unit` (bound-only, no
+  `SpelledParam`): exact `(unit, name, site)` proof-checked
+  retained signature plus the prebound header's per-parameter and
+  per-return CNF clauses from `bound_func_header`, gated
+  unit-scoped against the defining unit. Missing signature, proof,
+  or header fails closed with `dsl.eval.closure_missing`; a
+  consulted-but-unexecuted clause fails closed with the
+  func-param or func-return gate key. No spelling fallback and no
+  unit-wide `unit_top_cache_ready` gate, so unrelated skipped
+  imports and disjoint dynamic alternatives never fail a `FUNC`
+  that consults nothing. Frame-walk keeps
+  `bound_func_sig_or_resolve_for_unit` because block-nested
+  definitions with skipped non-unit-top imports intentionally have
+  no bound row and resolve against live runtime imports.
+- Added unit-scoped gate helpers in `typing.rs`
+  (`prebound_gate_violated_for_unit`,
+  `check_prebound_func_param_gate_for_unit`,
+  `check_prebound_func_return_gate_for_unit`); the active-unit
+  gates delegate with the active unit key while cross-unit
+  registration passes the defining unit directly. Added
+  `RetainedClosure::bound_func_header` (plus `find_func_header`
+  and `find_header_in_kind` mirroring the body search over child
+  step bodies) projecting header clauses from retained bound
+  steps.
+- Harvest (`import_funcs`) pre-pass now runs before statefulness
+  validation and per-func validation runs after the bound gate:
+  the defining file's own `TYPE` harvests persist under its
+  defining key before the probe resolves them, and a
+  skipped-consulted import fails at the gate (correct key) before
+  validation can preempt it with a probe-resolution failure.
+- Harvest (`import_funcs`) and file-full (`import_file`) no longer
+  pass raw spellings to resolution: the site comes from the parsed
+  step or `top_funcs`, tags come from the bound signature, and the
+  canonical return spelling renders from the bound tag via
+  `render_structural`. Shrunk `HarvestedFuncView` to `is_async`
+  plus `site`, deleting its `SpelledParam` borrow.
+- Added binder-owned `type_binder::parse_import_module` wrapping
+  `parse_script_with_modules_and_exports` with production
+  `lower_command`; `load_module_file` routes through it. Locked
+  with `parse_script_with_modules_and_exports` in the
+  `architectural_fitness` allowlist (binder file only). Removed
+  the stray `;` in `import.rs`.
+- Retargeted `import_funcs_serves_bound_sig_without_spelling` and
+  `import_file_serves_bound_sig_without_spelling` wrong-coordinate
+  arms from spelling fallback to bound-only fail-closed
+  (`dsl.eval.closure_missing`).
+- Added five regression pins: unrelated skipped import in lib
+  (full plus harvest succeed), disjoint guarded imports (both
+  `PROD` values succeed), unconditional defining-unit `TYPE`
+  harvest (harvest succeeds), skipped defining import consulted
+  by param (param gate, never closure-missing), return-only
+  variant (return gate, never closure-missing).
+- Verified: `cargo test -p oxdock-core --lib` 851 ok,
+  `architectural_fitness` 21 ok,
+  `cargo test --workspace --tests --no-fail-fast` green 0 failed,
+  `cargo clippy --workspace --all-targets --all-features
+  -D warnings` clean, `cargo fmt --check` clean,
+  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.
+
+### 8.18 Cut 5b remediation: defining-unit root seeding plus live-overload selection (done, uncommitted)
+
+- `import_funcs` seeds the defining unit's root
+  (`cx.state.seed_unit_root(&key)`) right after admitting the
+  harvest, so unit-top `TYPE` aliases report live under
+  `is_live_local_alias(&key, ...)` during `bound_func_sig_for_unit`
+  and later calls into harvested bodies. Whole-file imports
+  already seed via `ensure_module_init`; selective harvests never
+  init, so the pre-pass seeds idempotently here.
+- Live-overload selection in both registration paths, sharing the
+  single `live_top_func` owner with dispatch: `import_funcs`
+  picks the last `top_funcs` overload whose guard passes against
+  the defining file's isolated seed envs (same seed the pre-pass
+  evaluates nested-import guards against, so selection can never
+  disagree with the recorded sites); `import_file` prefers the
+  executed definition (sealed `raw.jail` from `ensure_module_init`)
+  and otherwise picks the last guard-passing overload against the
+  module's initialized envs. Step-scan fallbacks mirror the same
+  last-live rule; an all-dead row falls back to the first def so
+  the gate still fails closed instead of silently dropping.
+  The canonical jail copy now prefers the selected overload's own
+  jail. Same-scope duplicate `FUNC`s are rejected by the parser,
+  so multi-def rows are hardening only; behavior is unchanged
+  when exactly one def exists.
+- Added two regression pins: `harvest_serves_local_type_alias_signature_and_body`
+  (`TYPE LOCAL` consulted by param, return, and body `LET`;
+  harvest plus file-full serve `F("hi")` as `"hi"`) and
+  `live_top_func_selects_live_overload` (dead-first rows never
+  shadow the live overload; all-dead rows select nothing).
+- Verified: `cargo test -p oxdock-core --lib` 853 ok,
+  `architectural_fitness` 21 ok, `cargo fmt --check` clean,
+  `cargo clippy -p oxdock-core --all-targets --all-features
+  -D warnings` clean, superseded by the §8.19 workspace gate run
+  below (3175 passed, 0 failed).
+
+### 8.19 Cut 5b remediation: atomic multi-function harvest registration (done, uncommitted)
+
+- Split `import_funcs` into three phases: Phase 1 validates every
+  requested name (export gate, live-overload selection, bound
+  gate, bound body) into a `StagedHarvest` vec with zero
+  `functions` mutation; Phase 2 runs one single-pass
+  `harvest_touches_module` over the full `func_names` slice;
+  Phase 3 commits the staged vec to `define_file_func` /
+  `define_script`. Phase 1 already gates every name, so
+  skipped-import gate keys still precede probe errors without
+  per-function AST re-walks. A later name failing leaves no
+  partial registration behind (all-or-nothing).
+- Added two atomicity pins: `failed_multi_harvest_leaves_no_partial_gate_registration`
+  (aliased `OK` plus param-gate-failing `BAD`: gate key fires,
+  no canonical or bare `OK`/`BAD` entries survive) and
+  `failed_multi_harvest_leaves_no_partial_stateful_registration`
+  (static validation currently preempts stateful harvests at
+  compile time; the pin accepts the same key from either layer
+  and asserts no `OK`/`BAD` entries survive).
+- Verified: `cargo test -p oxdock-core --lib` 855 ok,
+  `architectural_fitness` 21 ok, `cargo fmt --check` clean,
+  `cargo clippy -p oxdock-core --all-targets --all-features
+  -D warnings` clean, `cargo test --workspace --tests
+  --no-fail-fast` green 3175 passed 0 failed (the two
+  `--invalid-oxdock-flag-xyz` stderr lines are expected CLI
+  negative-test output, not failures),
+  `cargo clippy --workspace --all-targets --all-features
+  -D warnings` clean, `cargo fmt --check` clean,
+  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.

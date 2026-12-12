@@ -1296,7 +1296,9 @@ pub fn bound_func_sig_or_resolve_for_unit<P: ProcessManager>(
     // the unit-top gate (same executed-set gate plus proof, any
     // level: `(unit, name, site)` is unique per declaration), so one
     // call serves unit-top and proven nested rows. Skipped rows (no
-    // bound row) miss here and fall back to spelling below.
+    // bound row) miss here and fall back to spelling below. Frame-walk
+    // only: harvest and file-full registration use the bound-only
+    // `bound_func_sig_for_unit` below and fail closed on a miss.
     if let Some(sig) = state.closure.verified_any_func_sig(
         input.unit,
         &state.executed_import_sites,
@@ -1312,6 +1314,47 @@ pub fn bound_func_sig_or_resolve_for_unit<P: ProcessManager>(
     let return_tag = state.resolve_tag_for_unit(input.unit, input.return_spelling)?;
     state.check_return_tag(&format!("function `{}` returns", input.name), &return_tag)?;
     Ok(ResolvedFuncSig { params, return_tag })
+}
+
+/// Bound-only `FUNC` signature for unit-top import registration:
+/// the proof-checked retained signature plus the prebound header's
+/// per-parameter and per-return CNF clauses, gated unit-scoped
+/// against the defining `unit`. Exact `(unit, name, site)` identity;
+/// a missing signature, proof, or header fails closed with the
+/// closure-missing key (binder bug), and a consulted-but-unexecuted
+/// clause fails closed with the func-param or func-return gate key.
+/// No spelling fallback and no unit-wide cache gate: unrelated
+/// skipped imports and disjoint dynamic alternatives never fail a
+/// `FUNC` that consults nothing. Frame-walk materialization keeps
+/// the fallback above because block-nested definitions with skipped
+/// non-unit-top imports intentionally have no bound row.
+pub fn bound_func_sig_for_unit<P: ProcessManager>(
+    state: &ExecState<P>,
+    unit: &str,
+    name: &str,
+    site: DefSite,
+) -> DiagnosticResult<ResolvedFuncSig> {
+    let Some(sig) = state.closure.func_sig_any(unit, name, site) else {
+        return Err(super::diagnostics::eval_closure_missing(unit));
+    };
+    if !state.closure.has_return_proof(unit, sig.sym) {
+        return Err(super::diagnostics::eval_closure_missing(unit));
+    }
+    let Some((header_params, _header_return, header_return_deps, _)) =
+        state.closure.bound_func_header(unit, name, site)
+    else {
+        return Err(super::diagnostics::eval_closure_missing(unit));
+    };
+    for param in header_params {
+        state.check_prebound_func_param_gate_for_unit(unit, name, &param.name, &param.deps)?;
+    }
+    state.check_prebound_func_return_gate_for_unit(unit, name, header_return_deps)?;
+    let resolved: Vec<(String, TypeTag, bool)> = sig.params.clone();
+    check_script_param_tags(name, &resolved)?;
+    Ok(ResolvedFuncSig {
+        params: resolved,
+        return_tag: sig.return_tag.clone(),
+    })
 }
 
 /// Validate already-resolved script param tags: the zero-value gate
