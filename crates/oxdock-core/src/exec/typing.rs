@@ -1718,8 +1718,49 @@ impl<P: ProcessManager> ExecState<P> {
         clean_var: &str,
         deps: &[super::type_binder::PreboundTagDep],
     ) -> DiagnosticResult<()> {
+        if self.prebound_gate_violated(deps) {
+            return Err(super::diagnostics::eval_bind_unexecuted_import(clean_var));
+        }
+        Ok(())
+    }
+
+    /// Bound `FUNC` param gate: same live-import rule as
+    /// [`check_prebound_tag_gate`](Self::check_prebound_tag_gate),
+    /// but the failure names the function plus parameter.
+    pub(crate) fn check_prebound_func_param_gate(
+        &self,
+        func: &str,
+        param: &str,
+        deps: &[super::type_binder::PreboundTagDep],
+    ) -> DiagnosticResult<()> {
+        if self.prebound_gate_violated(deps) {
+            return Err(super::diagnostics::eval_bind_unexecuted_func_param(
+                func, param,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bound `FUNC` return gate: same live-import rule, failure
+    /// names the function return type.
+    pub(crate) fn check_prebound_func_return_gate(
+        &self,
+        func: &str,
+        deps: &[super::type_binder::PreboundTagDep],
+    ) -> DiagnosticResult<()> {
+        if self.prebound_gate_violated(deps) {
+            return Err(super::diagnostics::eval_bind_unexecuted_func_return(func));
+        }
+        Ok(())
+    }
+
+    /// Single owner for the prebound live-import rule: true when a
+    /// consulted clause names a skipped import or dead alias.
+    /// All gate subjects share this predicate and differ only in
+    /// the diagnostic they emit.
+    fn prebound_gate_violated(&self, deps: &[super::type_binder::PreboundTagDep]) -> bool {
         if deps.is_empty() {
-            return Ok(());
+            return false;
         }
         let unit = super::import::active_unit_key(self);
         let executed = super::import::executed_import_sites_for_unit(self, &unit);
@@ -1727,20 +1768,20 @@ impl<P: ProcessManager> ExecState<P> {
             match dep {
                 super::type_binder::PreboundTagDep::ImportAny(sites) => {
                     if sites.is_empty() {
-                        return Err(super::diagnostics::eval_bind_unexecuted_import(clean_var));
+                        return true;
                     }
                     if !sites.iter().any(|site| executed.contains(site)) {
-                        return Err(super::diagnostics::eval_bind_unexecuted_import(clean_var));
+                        return true;
                     }
                 }
                 super::type_binder::PreboundTagDep::LocalAlias(name) => {
                     if !self.is_live_local_alias(&unit, name) {
-                        return Err(super::diagnostics::eval_bind_unexecuted_import(clean_var));
+                        return true;
                     }
                 }
             }
         }
-        Ok(())
+        false
     }
 
     /// Type exports per file key from live modules.

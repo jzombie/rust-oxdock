@@ -150,7 +150,7 @@ pub enum BoundExpr {
 pub(crate) fn lower_bound_expr(
     expr: &oxdock_parser::Expr,
     binds: &[BoundBind],
-    cursor: &mut HashMap<(DefSite, String, bool), usize>,
+    cursor: &mut HashMap<(DefSite, String, u8), usize>,
     dead: bool,
 ) -> BoundExpr {
     use oxdock_parser::Expr as Raw;
@@ -755,17 +755,17 @@ pub enum BoundStepKind {
         wrapped_text: String,
         transfers: Vec<BoundTransferDecl>,
     },
-    /// Function definition: `FUNC` binds its header (name plus param
-    /// spellings plus return spelling plus async flag) once by clone
-    /// and its body recursively, so the inner dispatches bound at call
-    /// time. Definition stores both the raw body (spans,
-    /// keeper walks, needle bookkeeping ride raw) and the bound body
-    /// (dispatch rides bound) through the shared define owner,
-    /// byte-identical to raw. Docs ride parser-only and never lower.
+    /// Function definition: `FUNC` binds its header (name plus
+    /// prebound param tags plus prebound return tag plus async flag)
+    /// once and its body recursively, so the inner dispatches bound
+    /// at call time. Definition stores the bound body for dispatch;
+    /// runtime trusts the prebound tags only via the gate, never
+    /// re-resolving spellings. Docs ride parser-only and never lower.
     FuncDef {
         name: String,
-        params: Vec<oxdock_parser::SpelledParam>,
-        return_type: String,
+        params: Vec<BoundFuncParam>,
+        return_tag: TypeTag,
+        return_deps: Vec<PreboundTagDep>,
         is_async: bool,
         body: Vec<BoundStep>,
     },
@@ -779,6 +779,17 @@ pub enum BoundStepKind {
     Block {
         body: Vec<BoundStep>,
     },
+}
+
+/// One prebound function parameter: source name plus resolved tag
+/// plus consulted clauses plus optional flag. Runtime trusts the tag
+/// only when every clause holds, else fails closed.
+#[derive(Debug, Clone)]
+pub struct BoundFuncParam {
+    pub name: String,
+    pub tag: TypeTag,
+    pub deps: Vec<PreboundTagDep>,
+    pub optional: bool,
 }
 
 /// One pre-lowered remote transfer declaration: the bound mirror of
@@ -872,7 +883,7 @@ impl BoundStep {
 pub(crate) fn lower_bound_arg(
     arg: &Arg,
     binds: &[BoundBind],
-    cursor: &mut HashMap<(DefSite, String, bool), usize>,
+    cursor: &mut HashMap<(DefSite, String, u8), usize>,
     dead: bool,
 ) -> BoundArg {
     match arg {
@@ -908,7 +919,7 @@ pub enum BoundAssertTarget {
 pub(crate) fn lower_bound_assert_target(
     target: &oxdock_parser::AssertTarget,
     binds: &[BoundBind],
-    cursor: &mut HashMap<(DefSite, String, bool), usize>,
+    cursor: &mut HashMap<(DefSite, String, u8), usize>,
     dead: bool,
 ) -> BoundAssertTarget {
     match target {
@@ -932,7 +943,7 @@ pub(crate) fn lower_bound_steps(
     binds: &[BoundBind],
     dead: bool,
 ) -> Vec<BoundStep> {
-    let mut cursor: HashMap<(DefSite, String, bool), usize> = HashMap::new();
+    let mut cursor: HashMap<(DefSite, String, u8), usize> = HashMap::new();
     lower_bound_steps_with_cursor(steps, binds, &mut cursor, dead)
 }
 
@@ -942,7 +953,7 @@ pub(crate) fn lower_bound_steps(
 pub(crate) fn lower_bound_steps_with_cursor(
     steps: &[oxdock_parser::Step],
     binds: &[BoundBind],
-    cursor: &mut HashMap<(DefSite, String, bool), usize>,
+    cursor: &mut HashMap<(DefSite, String, u8), usize>,
     dead: bool,
 ) -> Vec<BoundStep> {
     lower_bound_from_lowered(&super::closure::lower_blocks(steps), binds, cursor, dead)
@@ -963,7 +974,7 @@ pub(crate) fn lower_bound_steps_with_cursor(
 fn lower_bound_from_lowered(
     lowered: &[LoweredStep],
     binds: &[BoundBind],
-    cursor: &mut HashMap<(DefSite, String, bool), usize>,
+    cursor: &mut HashMap<(DefSite, String, u8), usize>,
     dead: bool,
 ) -> Vec<BoundStep> {
     lowered
@@ -1350,14 +1361,14 @@ fn bind_tag_for_site(
     binds: &[BoundBind],
     site: DefSite,
     var: &str,
-    cursor: &mut HashMap<(DefSite, String, bool), usize>,
+    cursor: &mut HashMap<(DefSite, String, u8), usize>,
     dead: bool,
 ) -> (TypeTag, Vec<PreboundTagDep>) {
     if dead {
         return (TypeTag::Any, Vec::new());
     }
     let stripped = oxdock_parser::strip_sigil(var);
-    let key = (site, stripped.to_string(), false);
+    let key = (site, stripped.to_string(), 0u8);
     let seen = cursor.get(&key).copied().unwrap_or(0);
     let mut skipped = 0usize;
     for row in binds.iter().filter(|b| b.is_bind) {
@@ -1378,22 +1389,23 @@ fn bind_tag_for_site(
 /// `BoundBind` row with `is_for` at this exact definition site
 /// names the resolved tag plus consulted clauses, so
 /// `BoundStepKind::For` carries no spelling string for runtime
-/// to re-resolve. Cursor key carries `true` for the `is_for`
-/// flag, so `Bind` and `For` rows with the same `(site, name)`
-/// consume independently. Panics like `bind_tag_for_site` when
-/// no row covers a live typed site.
+/// to re-resolve. Cursor key carries `1` for the `is_for`
+/// family, so `Bind` (`0`), `For` (`1`), and `Func` (`2`, `3`)
+/// rows with the same `(site, name)` consume independently.
+/// Panics like `bind_tag_for_site` when no row covers a live
+/// typed site.
 fn for_tag_for_site(
     binds: &[BoundBind],
     site: DefSite,
     var: &str,
-    cursor: &mut HashMap<(DefSite, String, bool), usize>,
+    cursor: &mut HashMap<(DefSite, String, u8), usize>,
     dead: bool,
 ) -> (TypeTag, Vec<PreboundTagDep>) {
     if dead {
         return (TypeTag::Any, Vec::new());
     }
     let stripped = oxdock_parser::strip_sigil(var);
-    let key = (site, stripped.to_string(), true);
+    let key = (site, stripped.to_string(), 1u8);
     let seen = cursor.get(&key).copied().unwrap_or(0);
     let mut skipped = 0usize;
     for row in binds.iter().filter(|b| b.is_for) {
@@ -1410,6 +1422,77 @@ fn for_tag_for_site(
     )
 }
 
+/// Single tag owner for `FUNC` param lowering: the bind-time
+/// `BoundBind` row with `is_func` at this exact definition site
+/// names the resolved param tag plus consulted clauses, so
+/// `BoundStepKind::FuncDef` carries no spelling string for runtime
+/// to re-resolve. Cursor key carries `2`, so `Bind` (`0`),
+/// `For` (`1`), and return (`3`) rows consume independently.
+fn func_param_tag_for_site(
+    binds: &[BoundBind],
+    site: DefSite,
+    var: &str,
+    cursor: &mut HashMap<(DefSite, String, u8), usize>,
+    dead: bool,
+) -> (TypeTag, Vec<PreboundTagDep>) {
+    if dead {
+        return (TypeTag::Any, Vec::new());
+    }
+    let stripped = oxdock_parser::strip_sigil(var);
+    let key = (site, stripped.to_string(), 2u8);
+    let seen = cursor.get(&key).copied().unwrap_or(0);
+    let mut skipped = 0usize;
+    for row in binds.iter().filter(|b| b.is_func) {
+        if row.site == key.0 && row.name == key.1 {
+            if skipped == seen {
+                cursor.insert(key, seen.saturating_add(1));
+                return (row.tag.clone(), row.deps.clone());
+            }
+            skipped = skipped.saturating_add(1);
+        }
+    }
+    panic!(
+        "bound lowering missing func param for `{stripped}` at {site:?}: lower through bind_program so binds cover every declaration site"
+    )
+}
+
+/// Single tag owner for `FUNC` return lowering: the bind-time
+/// `BoundBind` row with `is_func` at this exact definition site
+/// and synthetic return name carries the resolved return tag plus
+/// consulted clauses. Cursor key carries `3`.
+fn func_return_tag_for_site(
+    binds: &[BoundBind],
+    site: DefSite,
+    func_name: &str,
+    cursor: &mut HashMap<(DefSite, String, u8), usize>,
+    dead: bool,
+) -> (TypeTag, Vec<PreboundTagDep>) {
+    if dead {
+        return (TypeTag::Any, Vec::new());
+    }
+    let key = (site, func_return_row_name(func_name), 3u8);
+    let seen = cursor.get(&key).copied().unwrap_or(0);
+    let mut skipped = 0usize;
+    for row in binds.iter().filter(|b| b.is_func) {
+        if row.site == key.0 && row.name == key.1 {
+            if skipped == seen {
+                cursor.insert(key, seen.saturating_add(1));
+                return (row.tag.clone(), row.deps.clone());
+            }
+            skipped = skipped.saturating_add(1);
+        }
+    }
+    panic!(
+        "bound lowering missing func return for `{func_name}` at {site:?}: lower through bind_program so binds cover every declaration site"
+    )
+}
+
+/// Synthetic bind-row name for a `FUNC` return: namespaced so it can
+/// never collide with a param or variable bind row at the same site.
+pub(crate) fn func_return_row_name(func_name: &str) -> String {
+    format!("{func_name}::\0return")
+}
+
 /// Single kind-structure owner for the lowering walk: one `StepKind`
 /// in, one `BoundStepKind` out. Top-level steps ride it per step;
 /// single-command wrappers (`WITH_IO`) ride it for the wrapped
@@ -1421,7 +1504,7 @@ pub(crate) fn lower_bound_kind(
     kind: &StepKind,
     site: DefSite,
     binds: &[BoundBind],
-    cursor: &mut HashMap<(DefSite, String, bool), usize>,
+    cursor: &mut HashMap<(DefSite, String, u8), usize>,
     dead: bool,
 ) -> BoundStepKind {
     match kind {
@@ -1918,6 +2001,10 @@ pub(crate) fn lower_bound_kind(
         // depth. Docs ride parser-only and never lower. Definition
         // stores both mirrors; calls dispatch the bound body with
         // the raw mirror carrying spans and needles.
+        // Prebound `FUNC` header: params plus return lower from the
+        // `is_func` bind rows pushed in walk order (params in order,
+        // then the synthetic return row), so no spelling re-resolves
+        // at lowering or runtime. Dead leaves lower as `Any`.
         StepKind::FuncDef {
             name,
             params,
@@ -1925,13 +2012,33 @@ pub(crate) fn lower_bound_kind(
             is_async,
             body,
             ..
-        } => BoundStepKind::FuncDef {
-            name: name.clone(),
-            params: params.clone(),
-            return_type: return_type.clone(),
-            is_async: *is_async,
-            body: lower_bound_steps_with_cursor(body, binds, cursor, dead),
-        },
+        } => {
+            let mut bound_params = Vec::with_capacity(params.len());
+            for param in params {
+                let stripped = oxdock_parser::strip_sigil(&param.name);
+                let (tag, deps) = func_param_tag_for_site(binds, site, &param.name, cursor, dead);
+                bound_params.push(BoundFuncParam {
+                    name: stripped.to_string(),
+                    tag,
+                    deps,
+                    optional: param.optional,
+                });
+            }
+            let (return_tag, return_deps) =
+                func_return_tag_for_site(binds, site, name, cursor, dead);
+            // `return_type` spelling is consumed for documentation only:
+            // the tag rides the bound kind, so an unexecuted import
+            // fails closed via the gate instead of leaking a shape.
+            let _ = return_type;
+            BoundStepKind::FuncDef {
+                name: name.clone(),
+                params: bound_params,
+                return_tag,
+                return_deps,
+                is_async: *is_async,
+                body: lower_bound_steps_with_cursor(body, binds, cursor, dead),
+            }
+        }
     }
 }
 
@@ -2666,9 +2773,16 @@ pub struct BoundBind {
     /// `READ_LINE`/`PROMPT` rows share the same `(site, name)`
     /// space, so the lowering lookup filters to these rows and
     /// never collides with a bind or untyped read. The cursor key
-    /// carries this flag, so `Bind` and `For` rows with the same
+    /// carries `1` for this family, so `Bind` (`0`), `For` (`1`),
+    /// and `Func` (`2` params, `3` return) rows with the same
     /// `(site, name)` consume independently.
     pub is_for: bool,
+    /// True for `FUNC` header declarations (the only rows
+    /// `func_param_tag_for_site` and `func_return_tag_for_site`
+    /// serve). `Bind` and `For` rows share the same `(site, name)`
+    /// space on hand-built `(0, 0)` steps, so the lowering lookup
+    /// filters to these rows and never collides.
+    pub is_func: bool,
     /// Consulted clauses for this declaration: conjunction of
     /// per-word `ImportAny` groups plus transitive `LocalAlias`
     /// requirements. Runtime trusts the prebound tag only when every
@@ -4095,15 +4209,71 @@ fn walk_program_leaf(
     }
     let root = state.scopes.root;
     if let StepKind::FuncDef {
-        name, params, body, ..
+        name,
+        params,
+        return_type,
+        body,
+        ..
     } = &step.kind
     {
+        // Header tags resolve in the enclosing `current` scope before
+        // the function child scope exists, matching `Bind` headers.
+        // Each param and the return push an `is_func` row so lowering
+        // consumes them in walk order via the func cursor families.
+        let site = def_site_from_step(step);
+        let is_unit_top = current == root;
         let func_scope = state.consume(root)?;
         let mut param_frame: Vec<(String, SlotId)> = Vec::with_capacity(params.len());
         for param in params {
             let stripped = oxdock_parser::strip_sigil(&param.name);
             let slot = state.link(func_scope, stripped)?;
             param_frame.push((stripped.to_string(), slot));
+        }
+        // Second pass over params now that slots exist: resolve tags
+        // against the outer merged views (still intact: the func seed
+        // below has not replaced them yet) and push `is_func` rows.
+        // Zip with the linked frame so slot order matches param order
+        // by construction, and validate the resolved header up front.
+        let mut resolved_params: Vec<(String, TypeTag, bool)> = Vec::with_capacity(params.len());
+        for (param, (_, slot)) in params.iter().zip(param_frame.iter()) {
+            let stripped = oxdock_parser::strip_sigil(&param.name);
+            let tag = resolve_func_param_tag(state, name, param)?;
+            let deps = bind_dep_sites(state, Some(param.type_spelling.as_str()));
+            resolved_params.push((stripped.to_string(), tag.clone(), param.optional));
+            state.binds.push(BoundBind {
+                slot: *slot,
+                name: stripped.to_string(),
+                tag,
+                scope: func_scope,
+                is_unit_top,
+                is_const: false,
+                site,
+                is_bind: false,
+                is_for: false,
+                is_func: true,
+                deps,
+            });
+        }
+        super::native::check_script_param_tags(name, &resolved_params)?;
+        {
+            let tag = resolve_func_return_tag(state, name, return_type)?;
+            let deps = bind_dep_sites(state, Some(return_type.as_str()));
+            // Return row carries a dummy slot: returns declare no
+            // variable, so no scope slot exists. The slot never serves
+            // reads; lowering consumes only tag plus deps.
+            state.binds.push(BoundBind {
+                slot: SlotId(u32::MAX),
+                name: func_return_row_name(name),
+                tag,
+                scope: func_scope,
+                is_unit_top,
+                is_const: false,
+                site,
+                is_bind: false,
+                is_for: false,
+                is_func: true,
+                deps,
+            });
         }
         let override_root: Vec<(String, SlotId)> = if let Some(&at) = state.calls.earliest.get(name)
         {
@@ -4210,6 +4380,7 @@ fn walk_program_leaf(
                 site: def_site_from_step(step),
                 is_bind: false,
                 is_for: true,
+                is_func: false,
                 deps: bind_dep_sites(state, key_type.as_deref()),
             });
         }
@@ -4229,6 +4400,7 @@ fn walk_program_leaf(
             site: def_site_from_step(step),
             is_bind: false,
             is_for: true,
+            is_func: false,
             deps: bind_dep_sites(state, Some(var_type)),
         });
         if !body.is_empty() {
@@ -4265,6 +4437,7 @@ fn walk_program_leaf(
                 site: def_site_from_step(step),
                 is_bind: outer_spelling.is_some(),
                 is_for: false,
+                is_func: false,
                 deps: bind_dep_sites(state, outer_spelling),
             });
         }
@@ -4299,6 +4472,7 @@ fn walk_program_leaf(
             site: def_site_from_step(step),
             is_bind: spelling.is_some(),
             is_for: false,
+            is_func: false,
             deps: bind_dep_sites(state, spelling),
         });
         return Ok(());
@@ -4347,6 +4521,72 @@ fn resolve_nested(state: &BindState<'_>, var: &str, spelling: &str) -> Diagnosti
                 .map_err(|err| super::diagnostics::check_var_tag(var, err))?;
             Ok(tag)
         })
+}
+
+/// Param-position tag resolve for `FUNC` headers: same merged views
+/// as `resolve_nested`, but errors name the function param and
+/// optional params additionally prove a zero value exists.
+fn resolve_func_param_tag(
+    state: &BindState<'_>,
+    func_name: &str,
+    param: &oxdock_parser::SpelledParam,
+) -> DiagnosticResult<TypeTag> {
+    let clean = oxdock_parser::strip_sigil(&param.name);
+    let ctx = state.ctx;
+    let tag = ctx
+        .snapshot
+        .resolve_tag_with_targets_visible(
+            ctx.unit_key,
+            &state.merged_targets,
+            ctx.type_exports,
+            &param.type_spelling,
+            super::typing::ResolveVisibility {
+                harvest_visible: None,
+                harvest_entries: Some(&state.merged_entries),
+                local_aliases: None,
+                defining_aliases: None,
+            },
+        )
+        .map_err(|err| super::diagnostics::func_param_type(func_name, err))?;
+    ctx.snapshot
+        .check_declaration_tag(&format!("function `{func_name}` param `${clean}`"), &tag)
+        .map_err(|err| super::diagnostics::func_param_type(func_name, err))?;
+    if param.optional {
+        super::native::optional_zero_value(&tag)
+            .map(|_| ())
+            .map_err(|err| super::diagnostics::func_optional_param(func_name, clean, err))?;
+    }
+    Ok(tag)
+}
+
+/// Return-position tag resolve for `FUNC` headers: `VOID` is legal
+/// here (and only here besides handles), so the return gate runs
+/// instead of the declaration gate.
+fn resolve_func_return_tag(
+    state: &BindState<'_>,
+    func_name: &str,
+    spelling: &str,
+) -> DiagnosticResult<TypeTag> {
+    let ctx = state.ctx;
+    let tag = ctx
+        .snapshot
+        .resolve_tag_with_targets_visible(
+            ctx.unit_key,
+            &state.merged_targets,
+            ctx.type_exports,
+            spelling,
+            super::typing::ResolveVisibility {
+                harvest_visible: None,
+                harvest_entries: Some(&state.merged_entries),
+                local_aliases: None,
+                defining_aliases: None,
+            },
+        )
+        .map_err(|err| super::diagnostics::check_func_tag(func_name, err))?;
+    ctx.snapshot
+        .check_return_tag(&format!("function `{func_name}` returns"), &tag)
+        .map_err(|err| super::diagnostics::check_func_tag(func_name, err))?;
+    Ok(tag)
 }
 
 /// Whether one import directive contributes a bare-harvest entry
@@ -8081,7 +8321,7 @@ mod tests {
         ];
         let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
         let program = bind_program_stub(&lowered, &scopes).expect("binds hold");
-        assert_eq!(program.binds.len(), 3);
+        assert_eq!(program.binds.len(), 5);
         assert!(
             program
                 .binds

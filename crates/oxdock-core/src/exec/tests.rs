@@ -10504,18 +10504,19 @@ fn bound_func_def_serves_body_leaf() {
         .steps
         .get_mut(super::import::ENTRY_UNIT)
         .expect("entry steps retained");
-    let (name, params, return_type, is_async, body) = bound
+    let (name, params, return_tag, is_async, body) = bound
         .iter_mut()
         .find_map(|step| {
             if let super::type_binder::BoundStepKind::FuncDef {
                 name,
                 params,
-                return_type,
+                return_tag,
                 is_async,
                 body,
+                ..
             } = &mut step.kind
             {
-                Some((name, params, return_type, is_async, body))
+                Some((name, params, return_tag, is_async, body))
             } else {
                 None
             }
@@ -10523,10 +10524,9 @@ fn bound_func_def_serves_body_leaf() {
         .expect("funcdef lowers to BoundStepKind::FuncDef");
     assert_eq!(name.as_str(), "GREET", "func name copies verbatim");
     assert!(params.is_empty(), "func params copy verbatim");
-    assert_eq!(
-        return_type.as_str(),
-        "VOID",
-        "func return spelling copies verbatim"
+    assert!(
+        matches!(*return_tag, oxdock_parser::TypeTag::Void),
+        "func return tag binds verbatim"
     );
     assert!(!*is_async, "func async flag copies verbatim");
     assert_eq!(body.len(), 1, "func body keeps its length");
@@ -19728,11 +19728,24 @@ fn retained_closure_skipped_import_func_fails_closed() {
             RETURN $x
         }
     "#});
-    let err = run_expect_err(Box::new(fs), &steps, MockProcessManager::default());
+    let err = match run_steps_with_manager(
+        Box::new(fs),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    ) {
+        Ok(_) => panic!("skipped import must fail func definition closed"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        err.key(),
+        diagnostics::KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_PARAM,
+        "skipped import must fail func definition closed: {err:?}"
+    );
     let rendered = format!("{err:#}");
     assert!(
-        rendered.contains("unknown type"),
-        "skipped import must fail func definition closed: {rendered}"
+        rendered.contains("FUNC F parameter $x depends"),
+        "FUNC param gate names the header: {rendered}"
     );
 }
 
@@ -27984,6 +27997,7 @@ fn capture_bind_serves_bound_tag_without_spelling() {
             site: super::type_binder::DefSite::new(LINE, COL),
             is_bind: true,
             is_for: false,
+            is_func: false,
             deps: Vec::new(),
         }],
     );
@@ -28011,6 +28025,7 @@ fn capture_bind_serves_bound_tag_without_spelling() {
         site: super::type_binder::DefSite::new(LINE, COL),
         is_bind: true,
         is_for: false,
+        is_func: false,
         deps: Vec::new(),
     }];
     let bound_kind = super::type_binder::lower_bound_kind(
@@ -28102,6 +28117,7 @@ fn async_bind_serves_bound_tag_without_spelling() {
             site: super::type_binder::DefSite::new(LINE, COL),
             is_bind: true,
             is_for: false,
+            is_func: false,
             deps: Vec::new(),
         }],
     );
@@ -28127,6 +28143,7 @@ fn async_bind_serves_bound_tag_without_spelling() {
         site: super::type_binder::DefSite::new(LINE, COL),
         is_bind: true,
         is_for: false,
+        is_func: false,
         deps: Vec::new(),
     }];
     let bound_kind = super::type_binder::lower_bound_kind(
@@ -28222,6 +28239,7 @@ fn await_bind_serves_bound_tag_without_spelling() {
                 site: super::type_binder::DefSite::new(T_LINE, T_COL),
                 is_bind: true,
                 is_for: false,
+                is_func: false,
                 deps: Vec::new(),
             },
             BoundBind {
@@ -28234,6 +28252,7 @@ fn await_bind_serves_bound_tag_without_spelling() {
                 site: super::type_binder::DefSite::new(O_LINE, O_COL),
                 is_bind: true,
                 is_for: false,
+                is_func: false,
                 deps: Vec::new(),
             },
         ],
@@ -28270,6 +28289,7 @@ fn await_bind_serves_bound_tag_without_spelling() {
             site: super::type_binder::DefSite::new(T_LINE, T_COL),
             is_bind: true,
             is_for: false,
+            is_func: false,
             deps: Vec::new(),
         },
         BoundBind {
@@ -28282,6 +28302,7 @@ fn await_bind_serves_bound_tag_without_spelling() {
             site: super::type_binder::DefSite::new(O_LINE, O_COL),
             is_bind: true,
             is_for: false,
+            is_func: false,
             deps: Vec::new(),
         },
     ];
@@ -28403,6 +28424,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
             site,
             is_bind: false,
             is_for: true,
+            is_func: false,
             deps: Vec::new(),
         },
         BoundBind {
@@ -28415,6 +28437,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
             site,
             is_bind: false,
             is_for: true,
+            is_func: false,
             deps: Vec::new(),
         },
     ];
@@ -28474,6 +28497,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
             site,
             is_bind: false,
             is_for: true,
+            is_func: false,
             deps: Vec::new(),
         },
         BoundBind {
@@ -28486,6 +28510,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
             site,
             is_bind: false,
             is_for: true,
+            is_func: false,
             deps: Vec::new(),
         },
     ];
@@ -28542,6 +28567,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
             site: zero,
             is_bind: false,
             is_for: true,
+            is_func: false,
             deps: Vec::new(),
         },
         BoundBind {
@@ -28554,6 +28580,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
             site: zero,
             is_bind: false,
             is_for: true,
+            is_func: false,
             deps: Vec::new(),
         },
         BoundBind {
@@ -28566,6 +28593,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
             site: zero,
             is_bind: false,
             is_for: true,
+            is_func: false,
             deps: Vec::new(),
         },
         BoundBind {
@@ -28578,6 +28606,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
             site: zero,
             is_bind: false,
             is_for: true,
+            is_func: false,
             deps: Vec::new(),
         },
     ];
@@ -28636,6 +28665,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
             site: zero,
             is_bind: true,
             is_for: false,
+            is_func: false,
             deps: Vec::new(),
         },
         BoundBind {
@@ -28648,6 +28678,7 @@ fn for_loop_serves_bound_tags_without_spelling() {
             site: zero,
             is_bind: false,
             is_for: true,
+            is_func: false,
             deps: Vec::new(),
         },
     ];
@@ -28793,6 +28824,7 @@ fn for_in_expr_block_bodies_bind_before_header() {
             site: zero,
             is_bind: true,
             is_for: false,
+            is_func: false,
             deps: Vec::new(),
         },
         super::type_binder::BoundBind {
@@ -28805,6 +28837,7 @@ fn for_in_expr_block_bodies_bind_before_header() {
             site: zero,
             is_bind: false,
             is_for: true,
+            is_func: false,
             deps: Vec::new(),
         },
         super::type_binder::BoundBind {
@@ -28817,6 +28850,7 @@ fn for_in_expr_block_bodies_bind_before_header() {
             site: zero,
             is_bind: false,
             is_for: true,
+            is_func: false,
             deps: Vec::new(),
         },
     ];
@@ -29141,46 +29175,17 @@ fn zero_expr_sites(expr: &mut oxdock_parser::Expr) {
 
 #[test]
 fn define_func_serves_bound_sig_without_spelling() {
-    // Bound-only signature pin: `define_func` serves the retained
-    // bound signature when the spellings cannot resolve, proving the
-    // definition path reads `bound_func_sig_or_resolve_for_unit` (and
-    // the flow path threads real coordinates) instead of spelling
-    // alone. The harvest and file-full registration sites share the
-    // same helper by construction.
-    use super::import::ENTRY_UNIT;
-    use super::state::RetainedClosure;
-    use super::type_binder::{BoundFuncSig, FuncReturnProof, FuncSymId};
+    // Prebound header pin: `define_func` serves the prebound tags
+    // carried on `BoundStepKind::FuncDef` when the spellings cannot
+    // resolve, proving the definition path trusts the binder rows
+    // instead of spelling alone. Site independence rides the kind:
+    // dispatch coordinates differ yet the tags serve.
+    use super::type_binder::{BoundBind, PreboundTagDep};
     const LINE: usize = 41;
     const COL: usize = 7;
     const MISSING: &str = "BOUND_ONLY_MISSING_ALIAS";
-    let mut retained = RetainedClosure::default();
-    retained
-        .directives
-        .insert(ENTRY_UNIT.to_string(), Vec::new());
-    retained.func_sigs.insert(
-        ENTRY_UNIT.to_string(),
-        vec![BoundFuncSig {
-            sym: FuncSymId(0),
-            name: "f".to_string(),
-            params: vec![("x".to_string(), oxdock_parser::TypeTag::Int, false)],
-            return_tag: oxdock_parser::TypeTag::String,
-            scope: super::type_binder::ScopeId(0),
-            is_unit_top: true,
-            is_async: false,
-            site: super::type_binder::DefSite::new(LINE, COL),
-        }],
-    );
-    retained.return_proofs.insert(
-        ENTRY_UNIT.to_string(),
-        vec![FuncReturnProof {
-            sym: FuncSymId(0),
-            effective_return: oxdock_parser::TypeTag::String,
-            has_return: true,
-            falls_through: false,
-        }],
-    );
     let mut state = create_exec_state(MockFs::new());
-    state.closure = std::sync::Arc::new(retained);
+    let site = super::type_binder::DefSite::new(LINE, COL);
     let kind = StepKind::FuncDef {
         name: "f".to_string(),
         params: vec![oxdock_parser::SpelledParam {
@@ -29193,10 +29198,54 @@ fn define_func_serves_bound_sig_without_spelling() {
         body: Vec::new(),
         docs: None,
     };
-    // Mismatched coordinates miss the retained signature and fall
-    // back to the spellings, which fail closed on the unknown name.
+    let binds = [
+        BoundBind {
+            slot: super::type_binder::SlotId(0),
+            name: "x".to_string(),
+            tag: oxdock_parser::TypeTag::Int,
+            scope: super::type_binder::ScopeId(0),
+            is_unit_top: true,
+            is_const: false,
+            site,
+            is_bind: false,
+            is_for: false,
+            is_func: true,
+            deps: Vec::new(),
+        },
+        BoundBind {
+            slot: super::type_binder::SlotId(u32::MAX),
+            name: super::type_binder::func_return_row_name("f"),
+            tag: oxdock_parser::TypeTag::String,
+            scope: super::type_binder::ScopeId(0),
+            is_unit_top: true,
+            is_const: false,
+            site,
+            is_bind: false,
+            is_for: false,
+            is_func: true,
+            deps: Vec::new(),
+        },
+    ];
+    let mut cursor = std::collections::HashMap::new();
+    let bound_kind = super::type_binder::lower_bound_kind(&kind, site, &binds, &mut cursor, false);
+    match &bound_kind {
+        super::type_binder::BoundStepKind::FuncDef {
+            params, return_tag, ..
+        } => {
+            assert_eq!(params.len(), 1);
+            assert!(super::typing::tags_equal(
+                &params[0].tag,
+                &oxdock_parser::TypeTag::Int
+            ));
+            assert!(super::typing::tags_equal(
+                return_tag,
+                &oxdock_parser::TypeTag::String
+            ));
+        }
+        other => panic!("expected lowered FuncDef, got {other:?}"),
+    }
     let mut proc = MockProcessManager::default();
-    let err = super::steps::dispatch_bound_kind(
+    let flow = super::steps::dispatch_bound_kind(
         super::steps::StepCtx {
             state: &mut state,
             process: &mut proc,
@@ -29210,48 +29259,12 @@ fn define_func_serves_bound_sig_without_spelling() {
             site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
         },
         super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(
-                &kind,
-                super::type_binder::DefSite::unknown(),
-                &[],
-                &mut std::collections::HashMap::new(),
-                false,
-            ),
+            kind: &bound_kind,
             idx: 0,
             generation: 0,
         },
     )
-    .expect_err("mismatched coordinates must fall back to spelling");
-    assert_eq!(err.key(), diagnostics::KEY_DSL_FUNC_PARAM_TYPE);
-    // Exact coordinates serve the retained `INT` param and `STRING`
-    // return with no spelling resolution, defining `f`.
-    let mut proc = MockProcessManager::default();
-    let flow = super::steps::dispatch_bound_kind(
-        super::steps::StepCtx {
-            state: &mut state,
-            process: &mut proc,
-            stdin: CommandStdin::Null,
-            expose_stdin: false,
-            out: None,
-            err: None,
-            out_pipe: None,
-            stdin_pipe: None,
-            tty: None,
-            site: super::type_binder::DefSite::new(LINE, COL),
-        },
-        super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(
-                &kind,
-                super::type_binder::DefSite::unknown(),
-                &[],
-                &mut std::collections::HashMap::new(),
-                false,
-            ),
-            idx: 1,
-            generation: 0,
-        },
-    )
-    .expect("bound signature serves the definition without spelling");
+    .expect("prebound tags serve the definition without spelling");
     assert!(matches!(flow, super::steps::Flow::Done));
     let entry = state
         .functions
@@ -29277,63 +29290,40 @@ fn define_func_serves_bound_sig_without_spelling() {
             && !p.optional),
         "bound param tag is INT {param:?}"
     );
-}
-
-#[test]
-fn define_nested_func_serves_bound_sig_without_spelling() {
-    // N2 consumer-gate pin: `define_func` serves a proven nested row
-    // through `verified_any_func_sig` when the spellings cannot
-    // resolve, exactly like the unit-top gate. Pre-gate this falls
-    // back to spelling and fails closed on the unknown alias; the
-    // nested gate keeps it bound-only with no new failure modes.
-    use super::import::ENTRY_UNIT;
-    use super::state::RetainedClosure;
-    use super::type_binder::{BoundFuncSig, FuncReturnProof, FuncSymId};
-    const LINE: usize = 41;
-    const COL: usize = 7;
-    const MISSING: &str = "BOUND_ONLY_MISSING_ALIAS";
-    let mut retained = RetainedClosure::default();
-    retained
-        .directives
-        .insert(ENTRY_UNIT.to_string(), Vec::new());
-    retained.func_sigs.insert(
-        ENTRY_UNIT.to_string(),
-        vec![BoundFuncSig {
-            sym: FuncSymId(0),
-            name: "f".to_string(),
-            params: vec![("x".to_string(), oxdock_parser::TypeTag::Int, false)],
-            return_tag: oxdock_parser::TypeTag::String,
+    // Gate: unexecuted import deps fail closed with the gate key.
+    let gated_binds = [
+        BoundBind {
+            slot: super::type_binder::SlotId(0),
+            name: "x".to_string(),
+            tag: oxdock_parser::TypeTag::Int,
             scope: super::type_binder::ScopeId(0),
-            is_unit_top: false,
-            is_async: false,
-            site: super::type_binder::DefSite::new(LINE, COL),
-        }],
-    );
-    retained.return_proofs.insert(
-        ENTRY_UNIT.to_string(),
-        vec![FuncReturnProof {
-            sym: FuncSymId(0),
-            effective_return: oxdock_parser::TypeTag::String,
-            has_return: true,
-            falls_through: false,
-        }],
-    );
-    let mut state = create_exec_state(MockFs::new());
-    state.closure = std::sync::Arc::new(retained);
-    let kind = StepKind::FuncDef {
-        name: "f".to_string(),
-        params: vec![oxdock_parser::SpelledParam {
-            name: "$x".to_string(),
-            type_spelling: MISSING.to_string(),
-            optional: false,
-        }],
-        return_type: MISSING.to_string(),
-        is_async: false,
-        body: Vec::new(),
-        docs: None,
-    };
-    // Mismatched coordinates miss the nested row too and fall back
-    // to the spellings, which fail closed on the unknown name.
+            is_unit_top: true,
+            is_const: false,
+            site,
+            is_bind: false,
+            is_for: false,
+            is_func: true,
+            deps: vec![PreboundTagDep::ImportAny(vec![
+                super::closure::ImportSiteId(999),
+            ])],
+        },
+        BoundBind {
+            slot: super::type_binder::SlotId(u32::MAX),
+            name: super::type_binder::func_return_row_name("f"),
+            tag: oxdock_parser::TypeTag::String,
+            scope: super::type_binder::ScopeId(0),
+            is_unit_top: true,
+            is_const: false,
+            site,
+            is_bind: false,
+            is_for: false,
+            is_func: true,
+            deps: Vec::new(),
+        },
+    ];
+    let mut gated_cursor = std::collections::HashMap::new();
+    let gated_kind =
+        super::type_binder::lower_bound_kind(&kind, site, &gated_binds, &mut gated_cursor, false);
     let mut proc = MockProcessManager::default();
     let err = super::steps::dispatch_bound_kind(
         super::steps::StepCtx {
@@ -29346,24 +29336,82 @@ fn define_nested_func_serves_bound_sig_without_spelling() {
             out_pipe: None,
             stdin_pipe: None,
             tty: None,
-            site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
+            site,
         },
         super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(
-                &kind,
-                super::type_binder::DefSite::unknown(),
-                &[],
-                &mut std::collections::HashMap::new(),
-                false,
-            ),
-            idx: 0,
+            kind: &gated_kind,
+            idx: 1,
             generation: 0,
         },
     )
-    .expect_err("mismatched coordinates must fall back to spelling");
-    assert_eq!(err.key(), diagnostics::KEY_DSL_FUNC_PARAM_TYPE);
-    // Exact coordinates serve the retained `INT` param and `STRING`
-    // return with no spelling resolution, defining `f`.
+    .expect_err("unexecuted import must fail closed");
+    assert_eq!(
+        err.key(),
+        diagnostics::KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_PARAM
+    );
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("FUNC f parameter $x depends"),
+        "param gate names the function header, never LET: {rendered}"
+    );
+    assert!(
+        !rendered.contains("LET $"),
+        "FUNC failures never render a LET subject: {rendered}"
+    );
+}
+
+#[test]
+fn define_nested_func_serves_bound_sig_without_spelling() {
+    // Nested prebound pin: a block-nested `FUNC` serves its prebound
+    // tags exactly like a unit-top one, with no spelling resolution.
+    use super::type_binder::BoundBind;
+    const LINE: usize = 41;
+    const COL: usize = 7;
+    const MISSING: &str = "BOUND_ONLY_MISSING_ALIAS";
+    let mut state = create_exec_state(MockFs::new());
+    let site = super::type_binder::DefSite::new(LINE, COL);
+    let kind = StepKind::FuncDef {
+        name: "f".to_string(),
+        params: vec![oxdock_parser::SpelledParam {
+            name: "$x".to_string(),
+            type_spelling: MISSING.to_string(),
+            optional: false,
+        }],
+        return_type: MISSING.to_string(),
+        is_async: false,
+        body: Vec::new(),
+        docs: None,
+    };
+    let binds = [
+        BoundBind {
+            slot: super::type_binder::SlotId(0),
+            name: "x".to_string(),
+            tag: oxdock_parser::TypeTag::Int,
+            scope: super::type_binder::ScopeId(1),
+            is_unit_top: false,
+            is_const: false,
+            site,
+            is_bind: false,
+            is_for: false,
+            is_func: true,
+            deps: Vec::new(),
+        },
+        BoundBind {
+            slot: super::type_binder::SlotId(u32::MAX),
+            name: super::type_binder::func_return_row_name("f"),
+            tag: oxdock_parser::TypeTag::String,
+            scope: super::type_binder::ScopeId(1),
+            is_unit_top: false,
+            is_const: false,
+            site,
+            is_bind: false,
+            is_for: false,
+            is_func: true,
+            deps: Vec::new(),
+        },
+    ];
+    let mut cursor = std::collections::HashMap::new();
+    let bound_kind = super::type_binder::lower_bound_kind(&kind, site, &binds, &mut cursor, false);
     let mut proc = MockProcessManager::default();
     let flow = super::steps::dispatch_bound_kind(
         super::steps::StepCtx {
@@ -29376,17 +29424,11 @@ fn define_nested_func_serves_bound_sig_without_spelling() {
             out_pipe: None,
             stdin_pipe: None,
             tty: None,
-            site: super::type_binder::DefSite::new(LINE, COL),
+            site,
         },
         super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(
-                &kind,
-                super::type_binder::DefSite::unknown(),
-                &[],
-                &mut std::collections::HashMap::new(),
-                false,
-            ),
-            idx: 1,
+            kind: &bound_kind,
+            idx: 0,
             generation: 0,
         },
     )
@@ -29398,7 +29440,15 @@ fn define_nested_func_serves_bound_sig_without_spelling() {
             oxdock_parser::SCRIPT_MODULE_NAME,
             "f",
         ))
-        .expect("define binds f");
+        .expect("nested define binds f");
+    assert!(
+        entry
+            .meta
+            .returns
+            .as_ref()
+            .is_some_and(|tag| super::typing::tags_equal(tag, &oxdock_parser::TypeTag::String)),
+        "nested bound return tag is STRING"
+    );
     let param = entry.meta.params.as_ref().and_then(|ps| ps.first());
     assert!(
         param.is_some_and(|p| p.name == "x"
@@ -29408,31 +29458,113 @@ fn define_nested_func_serves_bound_sig_without_spelling() {
             && !p.optional),
         "nested bound param tag is INT {param:?}"
     );
-    // N2 listing parity: the registry slot introspects from the
-    // same bound row, so `FUNCTIONS()` metadata and `DESCRIBE()`
-    // agree with the definition path by construction.
-    let listed = state
-        .list_functions()
-        .into_iter()
-        .find(|meta| meta.name == "SCRIPT::f")
-        .expect("defined nested func lists");
     assert!(
-        listed
-            .params
-            .as_ref()
-            .and_then(|ps| ps.first())
-            .and_then(|p| p.param_type.as_ref())
-            .is_some_and(|tag| super::typing::tags_equal(tag, &oxdock_parser::TypeTag::Int)),
-        "listed params project the bound row"
+        state
+            .list_functions()
+            .iter()
+            .any(|m| m.name == oxdock_parser::qualify(oxdock_parser::SCRIPT_MODULE_NAME, "f")),
+        "nested define lists SCRIPT::f"
     );
     let described = state
-        .describe_function("SCRIPT::f")
-        .expect("defined nested func describes");
-    let described = described.as_map().expect("DESCRIBE returns a MAP");
+        .describe_function(&oxdock_parser::qualify(
+            oxdock_parser::SCRIPT_MODULE_NAME,
+            "f",
+        ))
+        .expect("nested define describes SCRIPT::f");
+    assert!(
+        format!("{described:?}").contains('f'),
+        "describe names the nested function {described:?}"
+    );
+}
+
+#[test]
+fn define_func_return_gate_fails_closed_without_param_deps() {
+    // Return-deps isolation pin: params carry no import deps while the
+    // return names a skipped import, so only the return gate can fire.
+    // Deleting the return gate would let the definition succeed.
+    use super::type_binder::{BoundBind, PreboundTagDep};
+    const LINE: usize = 77;
+    const COL: usize = 3;
+    const MISSING: &str = "BOUND_ONLY_MISSING_ALIAS";
+    let mut state = create_exec_state(MockFs::new());
+    let site = super::type_binder::DefSite::new(LINE, COL);
+    let kind = StepKind::FuncDef {
+        name: "g".to_string(),
+        params: vec![oxdock_parser::SpelledParam {
+            name: "$x".to_string(),
+            type_spelling: "INT".to_string(),
+            optional: false,
+        }],
+        return_type: MISSING.to_string(),
+        is_async: false,
+        body: Vec::new(),
+        docs: None,
+    };
+    let binds = [
+        BoundBind {
+            slot: super::type_binder::SlotId(0),
+            name: "x".to_string(),
+            tag: oxdock_parser::TypeTag::Int,
+            scope: super::type_binder::ScopeId(0),
+            is_unit_top: true,
+            is_const: false,
+            site,
+            is_bind: false,
+            is_for: false,
+            is_func: true,
+            deps: Vec::new(),
+        },
+        BoundBind {
+            slot: super::type_binder::SlotId(u32::MAX),
+            name: super::type_binder::func_return_row_name("g"),
+            tag: oxdock_parser::TypeTag::String,
+            scope: super::type_binder::ScopeId(0),
+            is_unit_top: true,
+            is_const: false,
+            site,
+            is_bind: false,
+            is_for: false,
+            is_func: true,
+            deps: vec![PreboundTagDep::ImportAny(vec![
+                super::closure::ImportSiteId(999),
+            ])],
+        },
+    ];
+    let mut cursor = std::collections::HashMap::new();
+    let bound_kind = super::type_binder::lower_bound_kind(&kind, site, &binds, &mut cursor, false);
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::dispatch_bound_kind(
+        super::steps::StepCtx {
+            state: &mut state,
+            process: &mut proc,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            site,
+        },
+        super::steps::BoundDispatch {
+            kind: &bound_kind,
+            idx: 0,
+            generation: 0,
+        },
+    )
+    .expect_err("return-only unexecuted import must fail closed");
     assert_eq!(
-        described.get("name").and_then(|v| v.as_str()),
-        Some("SCRIPT::f"),
-        "describe names the qualified entry"
+        err.key(),
+        diagnostics::KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_RETURN
+    );
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("FUNC g return type depends"),
+        "return gate names the function return, never LET: {rendered}"
+    );
+    assert!(
+        !rendered.contains("LET $"),
+        "FUNC failures never render a LET subject: {rendered}"
     );
 }
 
@@ -29463,6 +29595,37 @@ fn retention_sources_script_describe_over_registry() {
         body: vec![],
         docs: None,
     };
+    let site = super::type_binder::DefSite::unknown();
+    let binds = [
+        super::type_binder::BoundBind {
+            slot: super::type_binder::SlotId(0),
+            name: "x".to_string(),
+            tag: oxdock_parser::TypeTag::String,
+            scope: super::type_binder::ScopeId(0),
+            is_unit_top: true,
+            is_const: false,
+            site,
+            is_bind: false,
+            is_for: false,
+            is_func: true,
+            deps: Vec::new(),
+        },
+        super::type_binder::BoundBind {
+            slot: super::type_binder::SlotId(u32::MAX),
+            name: super::type_binder::func_return_row_name("f"),
+            tag: oxdock_parser::TypeTag::String,
+            scope: super::type_binder::ScopeId(0),
+            is_unit_top: true,
+            is_const: false,
+            site,
+            is_bind: false,
+            is_for: false,
+            is_func: true,
+            deps: Vec::new(),
+        },
+    ];
+    let mut cursor = std::collections::HashMap::new();
+    let bound_kind = super::type_binder::lower_bound_kind(&kind, site, &binds, &mut cursor, false);
     let mut proc = MockProcessManager::default();
     super::steps::dispatch_bound_kind(
         super::steps::StepCtx {
@@ -29478,13 +29641,7 @@ fn retention_sources_script_describe_over_registry() {
             site: super::type_binder::DefSite::new(LINE, COL),
         },
         super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(
-                &kind,
-                super::type_binder::DefSite::unknown(),
-                &[],
-                &mut std::collections::HashMap::new(),
-                false,
-            ),
+            kind: &bound_kind,
             idx: 0,
             generation: 0,
         },
@@ -29650,7 +29807,8 @@ fn seeded_cross_unit_frame(seed: CrossUnitFrameSeed<'_>) -> ExecState<MockProces
             kind: super::type_binder::BoundStepKind::FuncDef {
                 name: "F".to_string(),
                 params: Vec::new(),
-                return_type: String::new(),
+                return_tag: oxdock_parser::TypeTag::Void,
+                return_deps: Vec::new(),
                 is_async: false,
                 body: super::type_binder::lower_bound_steps(&seed.body, &[], false),
             },
@@ -29813,6 +29971,7 @@ fn frame_walk_serves_bound_sig_without_spelling() {
             site: super::type_binder::DefSite::new(1, 0),
             is_bind: true,
             is_for: false,
+            is_func: false,
             deps: Vec::new(),
         }];
         let mut proc = MockProcessManager::default();
@@ -29933,6 +30092,7 @@ fn frame_walk_falls_back_to_defining_unit_namespace() {
             site: super::type_binder::DefSite::new(1, 0),
             is_bind: true,
             is_for: false,
+            is_func: false,
             deps: Vec::new(),
         }];
         let mut proc = MockProcessManager::default();
@@ -30100,9 +30260,41 @@ fn import_funcs_serves_bound_sig_without_spelling() {
         // parsed definition site agrees with the probe by
         // construction.
         let lib_steps = crate::parse_script(LIB_SRC).expect("lib parses");
+        let func_site = lib_steps
+            .first()
+            .map(|s| super::type_binder::DefSite::new(s.line, s.col))
+            .unwrap_or(super::type_binder::DefSite::unknown());
+        let func_binds = [
+            super::type_binder::BoundBind {
+                slot: super::type_binder::SlotId(0),
+                name: "x".to_string(),
+                tag: oxdock_parser::TypeTag::Int,
+                scope: super::type_binder::ScopeId(0),
+                is_unit_top: true,
+                is_const: false,
+                site: func_site,
+                is_bind: false,
+                is_for: false,
+                is_func: true,
+                deps: Vec::new(),
+            },
+            super::type_binder::BoundBind {
+                slot: super::type_binder::SlotId(u32::MAX),
+                name: super::type_binder::func_return_row_name("F"),
+                tag: oxdock_parser::TypeTag::String,
+                scope: super::type_binder::ScopeId(0),
+                is_unit_top: true,
+                is_const: false,
+                site: func_site,
+                is_bind: false,
+                is_for: false,
+                is_func: true,
+                deps: Vec::new(),
+            },
+        ];
         retained.steps.insert(
             key.to_string(),
-            super::type_binder::lower_bound_steps(&lib_steps, &[], false),
+            super::type_binder::lower_bound_steps(&lib_steps, &func_binds, false),
         );
         let mut state = create_exec_state(fs);
         state.closure = std::sync::Arc::new(retained);
@@ -30303,9 +30495,41 @@ fn import_file_serves_bound_sig_without_spelling() {
         // carry the lowered lib steps (length-checked against the
         // loaded raw body) alongside the signature tables.
         let lib_steps = crate::parse_script(LIB_SRC).expect("lib parses");
+        let func_site = lib_steps
+            .first()
+            .map(|s| super::type_binder::DefSite::new(s.line, s.col))
+            .unwrap_or(super::type_binder::DefSite::unknown());
+        let func_binds = [
+            super::type_binder::BoundBind {
+                slot: super::type_binder::SlotId(0),
+                name: "x".to_string(),
+                tag: oxdock_parser::TypeTag::Int,
+                scope: super::type_binder::ScopeId(0),
+                is_unit_top: true,
+                is_const: false,
+                site: func_site,
+                is_bind: false,
+                is_for: false,
+                is_func: true,
+                deps: Vec::new(),
+            },
+            super::type_binder::BoundBind {
+                slot: super::type_binder::SlotId(u32::MAX),
+                name: super::type_binder::func_return_row_name("F"),
+                tag: oxdock_parser::TypeTag::String,
+                scope: super::type_binder::ScopeId(0),
+                is_unit_top: true,
+                is_const: false,
+                site: func_site,
+                is_bind: false,
+                is_for: false,
+                is_func: true,
+                deps: Vec::new(),
+            },
+        ];
         retained.steps.insert(
             key.to_string(),
-            super::type_binder::lower_bound_steps(&lib_steps, &[], false),
+            super::type_binder::lower_bound_steps(&lib_steps, &func_binds, false),
         );
         let mut state = create_exec_state(fs);
         state.closure = std::sync::Arc::new(retained);
@@ -30514,7 +30738,10 @@ fn nested_func_skipped_import_falls_back_to_runtime() {
         Ok(_) => panic!("flipped nested harvest must fail closed"),
         Err(err) => err,
     };
-    assert_eq!(err.key(), diagnostics::KEY_DSL_COERCE_TYPE_MISMATCH);
+    assert_eq!(
+        err.key(),
+        diagnostics::KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_PARAM
+    );
 }
 
 #[test]

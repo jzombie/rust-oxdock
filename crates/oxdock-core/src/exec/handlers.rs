@@ -2762,8 +2762,9 @@ pub(crate) fn for_loop_bound<P: ProcessManager>(
 /// definitions on block exit.
 pub(crate) struct DefineFunc<'a> {
     pub(crate) name: &'a str,
-    pub(crate) params: &'a [oxdock_parser::SpelledParam],
-    pub(crate) return_type: &'a str,
+    pub(crate) params: &'a [super::type_binder::BoundFuncParam],
+    pub(crate) return_tag: &'a TypeTag,
+    pub(crate) return_deps: &'a [super::type_binder::PreboundTagDep],
     pub(crate) is_async: bool,
     pub(crate) bound_body: std::sync::Arc<[BoundStep]>,
     pub(crate) site: DefSite,
@@ -2776,29 +2777,27 @@ pub(crate) fn define_func<P: ProcessManager>(
     let DefineFunc {
         name,
         params,
-        return_type,
+        return_tag,
+        return_deps,
         is_async,
         bound_body,
         site,
     } = def;
-    // Resolution scopes to the defining file's unit (owner on the
-    // module stack), never the importer's active unit. Exact
-    // `site` coordinates select the bound signature; the
-    // unit-top cache gate enforces unconditional executed imports.
+    // Prebound header trust: every param plus the return gates on its
+    // consulted clauses, else fail closed. No spelling re-resolve.
+    for param in params {
+        cx.state
+            .check_prebound_func_param_gate(name, &param.name, &param.deps)?;
+    }
+    cx.state
+        .check_prebound_func_return_gate(name, return_deps)?;
+    let resolved: Vec<(String, TypeTag, bool)> = params
+        .iter()
+        .map(|p| (p.name.clone(), p.tag.clone(), p.optional))
+        .collect();
+    super::native::check_script_param_tags(name, &resolved)?;
+    let return_spelling = oxdock_types::render_structural(return_tag);
     let owner_unit = super::import::unit_key(cx.state.current_module().as_deref()).to_string();
-    let super::native::ResolvedFuncSig {
-        params: resolved,
-        return_tag,
-    } = super::native::bound_func_sig_or_resolve_for_unit(
-        cx.state,
-        &super::native::FuncSigResolve {
-            unit: &owner_unit,
-            name,
-            params,
-            return_spelling: return_type,
-            site,
-        },
-    )?;
     // Runtime counterpart of the parse-time scope validation; the single
     // registry owns the reserved, duplicate, and shadowing rules. The
     // owner is the innermost module on the stack (lexically enclosing
@@ -2825,8 +2824,8 @@ pub(crate) fn define_func<P: ProcessManager>(
     cx.state.functions.define_script(
         name,
         &resolved,
-        return_tag,
-        return_type,
+        return_tag.clone(),
+        return_spelling.as_str(),
         is_async,
         bound_body,
         owner.as_deref(),
@@ -4693,8 +4692,9 @@ where
 /// body. One struct parameter, never positional soup.
 pub(crate) struct FuncDefBound<'a> {
     pub(crate) name: &'a str,
-    pub(crate) params: &'a [oxdock_parser::SpelledParam],
-    pub(crate) return_type: &'a str,
+    pub(crate) params: &'a [super::type_binder::BoundFuncParam],
+    pub(crate) return_tag: &'a TypeTag,
+    pub(crate) return_deps: &'a [super::type_binder::PreboundTagDep],
     pub(crate) is_async: bool,
     pub(crate) body: &'a [BoundStep],
     pub(crate) site: DefSite,
@@ -4710,7 +4710,8 @@ pub(crate) fn func_def_bound<P: ProcessManager>(
     let FuncDefBound {
         name,
         params,
-        return_type,
+        return_tag,
+        return_deps,
         is_async,
         body,
         site,
@@ -4721,7 +4722,8 @@ pub(crate) fn func_def_bound<P: ProcessManager>(
         DefineFunc {
             name,
             params,
-            return_type,
+            return_tag,
+            return_deps,
             is_async,
             bound_body: bound_shared,
             site,

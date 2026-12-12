@@ -3333,6 +3333,40 @@ pub fn eval_bind_unexecuted_import(var: &str) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_PARAM: &str = "dsl.eval.bind_unexecuted_func_param";
+
+/// Bound `FUNC` param whose prebound tag observed a frame import
+/// that did not execute on this path. Distinct key from
+/// [`eval_bind_unexecuted_import`]: the distinct-key invariant
+/// requires one key per constructor, so the subject names the
+/// function plus parameter here instead of sharing the `LET` key.
+pub fn eval_bind_unexecuted_func_param(func: &str, param: &str) -> Diagnostic {
+    let message = format!(
+        "FUNC {func} parameter ${param} depends on an import that did not execute: the prebound type names a skipped import, so the definition fails closed instead of registering under the wrong type"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_PARAM,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, func), (FIELD_VAR, param)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_RETURN: &str = "dsl.eval.bind_unexecuted_func_return";
+
+/// Bound `FUNC` return whose prebound tag observed a frame import
+/// that did not execute on this path. Distinct key for the same
+/// distinct-key reason; subject names the function return type.
+pub fn eval_bind_unexecuted_func_return(func: &str) -> Diagnostic {
+    let message = format!(
+        "FUNC {func} return type depends on an import that did not execute: the prebound type names a skipped import, so the definition fails closed instead of registering under the wrong type"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_RETURN,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, func)]),
+    )
+}
+
 pub const KEY_DSL_EVAL_CANCEL_GONE: &str = "dsl.eval.cancel_gone";
 /// `CANCEL` on a reaped or unknown task. Takes the bare variable
 /// name. One key covers the missing-entry and already-completed arms:
@@ -8403,6 +8437,8 @@ mod tests {
             eval_await_exit_status("t", &exit_status_sample()).key(),
             eval_await_fell_off("LET", "o", "t").key(),
             eval_bind_unexecuted_import("v").key(),
+            eval_bind_unexecuted_func_param("f", "x").key(),
+            eval_bind_unexecuted_func_return("f").key(),
             eval_cancel_gone("t").key(),
             eval_cancel_already("t").key(),
             eval_timeout_deadline("1s").key(),
@@ -9167,6 +9203,14 @@ mod tests {
         assert_eq!(
             eval_bind_unexecuted_import("v").message(),
             "LET $v depends on an import that did not execute: the prebound type names a skipped import, so the declaration fails closed instead of binding under the wrong type"
+        );
+        assert_eq!(
+            eval_bind_unexecuted_func_param("f", "x").message(),
+            "FUNC f parameter $x depends on an import that did not execute: the prebound type names a skipped import, so the definition fails closed instead of registering under the wrong type"
+        );
+        assert_eq!(
+            eval_bind_unexecuted_func_return("f").message(),
+            "FUNC f return type depends on an import that did not execute: the prebound type names a skipped import, so the definition fails closed instead of registering under the wrong type"
         );
         assert_eq!(
             eval_cancel_gone("t").message(),

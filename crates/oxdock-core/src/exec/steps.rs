@@ -1723,7 +1723,8 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
         BoundStepKind::FuncDef {
             name,
             params,
-            return_type,
+            return_tag,
+            return_deps,
             is_async,
             body,
         } => {
@@ -1733,7 +1734,8 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
                 handlers::FuncDefBound {
                     name,
                     params,
-                    return_type,
+                    return_tag,
+                    return_deps,
                     is_async: *is_async,
                     body,
                     site,

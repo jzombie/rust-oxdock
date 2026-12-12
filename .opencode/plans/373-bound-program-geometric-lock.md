@@ -1248,3 +1248,59 @@ for iteration declarations:
   `cargo test --workspace --tests` 71 suites ok 0 failed,
   `cargo clippy --workspace --all-targets -D warnings` clean,
   `cargo fmt --check` clean.
+
+### 8.15 Cut 6 FuncDef prebinding (done, uncommitted)
+
+- Added `BoundFuncParam` (`name` plus `tag` plus `deps` plus
+  `optional`) and changed `BoundStepKind::FuncDef` to carry
+  `params: Vec<BoundFuncParam>` plus `return_tag: TypeTag` plus
+  `return_deps`, with no spelling strings for runtime to re-resolve.
+- Extended `BoundBind` with `is_func` and the lowering cursor to
+  `(DefSite, String, u8)` (`0` bind, `1` for, `2` func param,
+  `3` func return). Added `func_param_tag_for_site`,
+  `func_return_tag_for_site`, plus `func_return_row_name`
+  (`{func}::\\0return` synthetic, dummy `SlotId(u32::MAX)` since
+  returns declare no variable).
+- `walk_program_leaf` for `FuncDef` resolves each param via
+  `resolve_func_param_tag` (merged views plus declaration gate
+  plus optional zero-value proof) and the return via
+  `resolve_func_return_tag` (return gate allowing `VOID`), pushing
+  `is_func` rows in walk order. `lower_bound_kind` consumes them
+  in order, dead leaves lower as `Any`.
+- `handlers::define_func` gates every param plus the return via
+  `check_prebound_func_param_gate` plus
+  `check_prebound_func_return_gate` (distinct keys
+  `dsl.eval.bind_unexecuted_func_param` plus
+  `dsl.eval.bind_unexecuted_func_return`, messages name the
+  `FUNC` header, never `LET`), builds `resolved` from the prebound
+  tags, validates `check_script_param_tags`, and renders the
+  canonical return spelling from the tag for retention. The
+  `owner_unit` binding stays live (used by the jail-seal bucket
+  lookup). No `bound_func_sig_or_resolve_for_unit` fallback on the
+  direct definition path. Harvest and frame-walk paths keep the
+  retained sig fallback until Cut 5 moves import parsing into the
+  binder.
+- `walk_program_leaf` zips `params.iter()` with the linked
+  `param_frame` (slot order matches param order by construction),
+  collects `resolved_params`, and calls
+  `check_script_param_tags` at bind time.
+- Tests: rewrote `define_func_serves` plus `define_nested` to
+  prebound binds with `MISSING` spellings (site independence plus
+  `ImportAny(999)` gate fail-closed with `FUNC` subject pins),
+  restored `define_nested` registry plus `list_functions` plus
+  `describe_function` assertions, added
+  `define_func_return_gate_fails_closed_without_param_deps`
+  (params clean, return gated, proves the return gate alone fails
+  closed with no `LET $` in the message), fixed
+  `retention_sources` to lower with `STRING` binds, fixed lib
+  lowerings in `import_file` plus `import_funcs` seeded states
+  with `INT` plus `STRING` func binds, retargeted
+  `retained_closure_skipped_import_func` plus
+  `nested_func_skipped_import` to the func-param gate key with
+  `FUNC` subject pins, bumped
+  `all_binds_cover_nested_scopes_with_slots` from 3 to 5 rows.
+- Verified: `cargo test -p oxdock-core --lib` 845 ok,
+  `cargo test --workspace --tests --no-fail-fast` green 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings` clean,
+  `cargo fmt --check` clean, `RUSTDOCFLAGS="-D warnings"
+  cargo doc --workspace --no-deps` clean.
