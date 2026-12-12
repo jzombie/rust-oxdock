@@ -249,8 +249,7 @@ fn arb_flat_block_body() -> impl Strategy<Value = Vec<Step>> {
         arb_body_step_kind().prop_map(|kind| Step {
             guard: None,
             kind,
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         }),
@@ -976,8 +975,7 @@ fn arb_step_kind() -> impl Strategy<Value = StepKind> {
                 kind: StepKind::IsolatedInheritEnv {
                     keys: vec!["COVERAGE".to_string()],
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -990,8 +988,7 @@ fn arb_step_kind() -> impl Strategy<Value = StepKind> {
 /// the same text, so markers agree after normalization.
 fn zero_markers(steps: &mut [Step]) {
     for step in steps.iter_mut() {
-        step.scope_enter = 0;
-        step.scope_exit = 0;
+        step.clear_scope_markers();
         zero_kind_markers(&mut step.kind);
     }
 }
@@ -1055,8 +1052,7 @@ fn arb_command_body() -> impl Strategy<Value = Vec<Step>> {
             Step {
                 guard,
                 kind,
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }
@@ -1135,8 +1131,7 @@ fn arb_body_with_depth(depth: u32) -> BoxedStrategy<Vec<Step>> {
         (prop::option::of(arb_guard_expr()), step).prop_map(|(guard, kind)| Step {
             guard,
             kind,
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         }),
@@ -1215,8 +1210,7 @@ fn arb_step() -> impl Strategy<Value = Step> {
         .prop_map(|(guard, kind)| Step {
             guard,
             kind,
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         })
@@ -1249,16 +1243,7 @@ fn assert_target_eq(l: &AssertTarget, r: &AssertTarget, what: &str, msg: &str) {
 
 fn assert_steps_eq(left: &Step, right: &Step, msg: &str) {
     assert_eq!(left.guard, right.guard, "Guards mismatch: {}", msg);
-    assert_eq!(
-        left.scope_enter, right.scope_enter,
-        "Scope enter mismatch: {}",
-        msg
-    );
-    assert_eq!(
-        left.scope_exit, right.scope_exit,
-        "Scope exit mismatch: {}",
-        msg
-    );
+    assert_eq!(left.scope, right.scope, "Scope markers mismatch: {}", msg);
 
     match (&left.kind, &right.kind) {
         (StepKind::Run(l), StepKind::Run(r)) => {
@@ -1935,8 +1920,7 @@ fn shell_of_kind(kind: &StepKind) -> Step {
     Step {
         guard: None,
         kind: kind.clone(),
-        scope_enter: 0,
-        scope_exit: 0,
+        scope: oxdock_parser::ScopeMarkers::NONE,
         line: 0,
         col: 0,
     }
@@ -2201,8 +2185,7 @@ fn keyword_args_round_trip_through_both_pathways() {
             let step = Step {
                 guard: None,
                 kind,
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             };
@@ -2446,8 +2429,7 @@ fn sample_covered_kinds() -> Vec<StepKind> {
                     expr: Box::new(Expr::Literal(Value::string("covered".to_string()))),
                     is_bare: false,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }])),
@@ -2457,8 +2439,7 @@ fn sample_covered_kinds() -> Vec<StepKind> {
             then_body: vec![Step {
                 guard: None,
                 kind: StepKind::Echo("coverage echo".into()),
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -2470,8 +2451,7 @@ fn sample_covered_kinds() -> Vec<StepKind> {
             body: vec![Step {
                 guard: None,
                 kind: StepKind::Echo("coverage echo".into()),
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -2485,8 +2465,7 @@ fn sample_covered_kinds() -> Vec<StepKind> {
                 vec![Step {
                     guard: None,
                     kind: StepKind::Echo("coverage echo".into()),
-                    scope_enter: 0,
-                    scope_exit: 0,
+                    scope: oxdock_parser::ScopeMarkers::NONE,
                     line: 0,
                     col: 0,
                 }],
@@ -2505,8 +2484,7 @@ fn sample_covered_kinds() -> Vec<StepKind> {
             body: vec![Step {
                 guard: None,
                 kind: StepKind::Echo("coverage echo".into()),
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -2517,8 +2495,7 @@ fn sample_covered_kinds() -> Vec<StepKind> {
             body: vec![Step {
                 guard: None,
                 kind: StepKind::Echo("coverage echo".into()),
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -2529,8 +2506,7 @@ fn sample_covered_kinds() -> Vec<StepKind> {
             body: vec![Step {
                 guard: None,
                 kind: StepKind::Echo("coverage echo".into()),
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -2539,8 +2515,7 @@ fn sample_covered_kinds() -> Vec<StepKind> {
             body: vec![Step {
                 guard: None,
                 kind: StepKind::Echo("coverage echo".into()),
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -2549,8 +2524,7 @@ fn sample_covered_kinds() -> Vec<StepKind> {
             body: vec![Step {
                 guard: None,
                 kind: StepKind::Echo("coverage echo".into()),
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -2562,8 +2536,7 @@ fn sample_covered_kinds() -> Vec<StepKind> {
             rhs: oxdock_parser::BindRhs::Async(vec![Step {
                 guard: None,
                 kind: StepKind::Echo("coverage echo".into()),
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }]),
@@ -2575,8 +2548,7 @@ fn sample_covered_kinds() -> Vec<StepKind> {
             rhs: oxdock_parser::BindRhs::Async(vec![Step {
                 guard: None,
                 kind: StepKind::Echo("coverage echo".into()),
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }]),
@@ -2588,8 +2560,7 @@ fn sample_covered_kinds() -> Vec<StepKind> {
             body: vec![Step {
                 guard: None,
                 kind: StepKind::Echo("coverage echo".into()),
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -2631,8 +2602,7 @@ fn sample_covered_kinds() -> Vec<StepKind> {
             body: vec![Step {
                 guard: None,
                 kind: StepKind::Echo("coverage echo".into()),
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -2656,8 +2626,7 @@ fn sample_covered_kinds() -> Vec<StepKind> {
                 kind: StepKind::IsolatedInheritEnv {
                     keys: vec!["COVERAGE".to_string()],
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -2768,8 +2737,7 @@ fn fuzz_inventory_covers_claimed_kinds() {
         let step = Step {
             guard: None,
             kind: step_kind.clone(),
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         };
@@ -2895,8 +2863,7 @@ fn sample_covered_exprs() -> Vec<Expr> {
                 expr: Box::new(Expr::Literal(Value::string("covered".to_string()))),
                 is_bare: false,
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         }]),
@@ -3243,8 +3210,7 @@ fn fuzz_excluded_kinds_are_genuinely_unroundtrippable() {
         let step = Step {
             guard: None,
             kind: step_kind.clone(),
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         };

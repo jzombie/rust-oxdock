@@ -1,0 +1,1306 @@
+# Issue #373: Geometrically lock the bound program: type-level seams plus an architectural fitness test
+
+Source: https://github.com/jzombie/rust-oxdock/issues/373
+State: open
+Labels: enhancement
+Status: In progress (started)
+Scope amendment: Issue text says no new crate. That constraint is
+superseded. The adopted lock uses Cargo DAG isolation with three new
+crates (oxdock-types, oxdock-binder, oxdock-exec) plus the oxdock-core
+facade. See Section 8. Scanner Section 7 is deleted.
+Author: @jzombie
+Created: 2026-12-10T21:28:08Z
+Updated: 2026-12-11T00:04:20Z
+Comments: 1
+
+---
+
+## Issue body
+
+### Title
+Geometrically lock the bound program: type-level seams plus an architectural fitness test
+
+### Body (verbatim)
+
+## Background
+
+PR #368 completes the bound-program arc: execution runs entirely from the compile-once bound program. Raw `&[Step]` execution is deleted, resolution is unit-scoped, and the end state is defined by four structural audits over `crates/oxdock-core/src/exec/`. These four are normative. When this issue closes, none of them rests on reviewer knowledge:
+
+- no `execute_steps` / `execute_single_step` / `SingleStepArgs` / `define_pipeline!` / `execute_command` anywhere in `exec/`
+- every `.scope_enter` / `.scope_exit` read confined to `closure.rs`
+- no `resolve_tag` / `parse_spelling` in `handlers.rs`, `steps.rs`, `import.rs`, `args.rs`, `state.rs`, `diagnostics.rs`
+- `ExecState` free of `AliasTargets`, `HarvestEntry`, harvest frames, and `validated_modules`
+
+Nothing in `cargo test` enforces them today, so they start rotting the day the PR merges.
+
+## Problem
+
+The regression mode that matters is not deletion, it is parallel bypass. A future session leaves `ScopeGraph` and `BoundFuncSig` untouched (so all existing tests stay green) and adds a fresh raw `&[Step]` loop or a one-off `parse_spelling` call inside `handlers.rs` or `import.rs`, because that is faster than wiring through the binder. Reviewer knowledge does not catch that. Neither would an LSP built as a lock: an extra consumer only resists deletion or signature breakage, which is the wrong failure mode, and it costs wider `pub` visibility plus protocol-maintenance friction on every legitimate refactor.
+
+## Approach
+
+The geometry is locked inside the workspace with two mechanisms, no new crate. Both land in this issue; neither is a follow-up.
+
+**1. Make the wrong path unrepresentable.** Every audit above becomes a type boundary where one is expressible:
+
+- Fold markers: `scope_enter` / `scope_exit` become unreadable and unconstructible outside the fold owner. Parser constructors keep setting them (every `Step` literal must), but no code outside `closure.rs` can read them or do marker arithmetic. A re-invented flat counter fails to compile.
+- Resolution: the single-owner functions (`resolve_tag_for_unit`, `collect_proof_bodies_step`, `script_func_params`) remain the only `pub` paths to their facts, so the convenient thing and the correct thing are the same function. No second public spelling of the same lookup may be introduced.
+
+**2. Lock the remainder with an architectural fitness test.** Whatever the type system cannot express is asserted by a single test module in `oxdock-core` that reads its own source files and checks all four audits, every assertion carrying a comment naming the invariant it encodes. It runs on every `cargo test --workspace`, with zero protocol overhead and nothing to bit-rot when no geometry changes.
+
+## Acceptance criteria
+
+- [ ] Every audit in Background is enforced either by a type boundary or by the fitness test. None remains convention-only. Partial coverage does not close this issue.
+- [ ] The fitness test fails when a bypass is introduced (prove by adding a temporary violation, watching it fail, reverting).
+- [ ] Full gates green: `cargo test --workspace --tests --no-fail-fast`, clippy with `-D warnings`, `cargo fmt --check`, rustdoc with `-D warnings`.
+
+## Non-goals
+
+- No LSP in this issue. Build the LSP when there is an editor to serve; as an anti-regression lock it underperforms the fitness test on every axis (surface area, bypass detection, maintenance cost).
+- No behavior change. Scripts and the Host Rust API are unaffected; this issue only constrains where the existing behavior may live.
+
+---
+
+## Comments (verbatim, 1 total)
+
+### Comment 1 by @jzombie on 2026-12-10T21:30:57Z
+Link: https://github.com/jzombie/rust-oxdock/issues/373#issuecomment-7601131054
+
+## What this lock covers, and where its edge sits
+
+Locking the four audits converts silent drift into loud failure for every bypass shape seen so far. This note records what the mechanism guarantees, what it cannot, and how the implementation should narrow the remainder. Future readers: treat this as part of the issue's intent.
+
+## What is fully locked
+
+- **Bypass via old names and places.** A new raw `&[Step]` loop, a `parse_spelling` call inside `handlers.rs` or `import.rs`, a harvest frame on `ExecState` all fail visibly on the next `cargo test --workspace` run. This covers most practical risk, because bypasses reach for the familiar path (the old helper, the adjacent module), not an invented one.
+- **New variants without handling.** Exhaustive matches on `BoundStepKind` mean a new step kind or branch shape fails to compile until every consumer handles it. That half is genuine unrepresentability, not convention.
+
+## The gap the test cannot close by itself
+
+- **Duplication under novel names.** Nothing mechanical stops a session from adding a fresh-named function (for example, a new lookup helper in `handlers.rs`) that restates single-owner logic under identifiers the banned list has never seen. A source-scanning test bans names and places, never semantics. Detecting "this is the same rule restated" remains a reviewer judgment backed by the single-owner rule.
+- **New files.** If the test asserts over a fixed file list, a new module sidesteps every audit by not being on the list.
+
+## How the implementation narrows the gap
+
+- **Scan the directory, not a fixed file list.** The test enumerates every file in `crates/oxdock-core/src/exec/` and requires each one to either pass the audits or carry an explicit exemption with a reason. A new file containing a bypass is then covered by default instead of invisible by default.
+- **Treat the banned-name list as living.** When review catches a novel-name duplicate, its name joins the banned list in the same change that removes the duplicate. The test gets stronger with each catch instead of staying frozen at the four founding audits.
+- **Force cheats into the open.** Total mechanical prevention of duplication is not achievable. The goal is that any future bypass must invent novel names in novel files, which is exactly the shape that looks conspicuous in review.
+
+## What done means
+
+All four audits enforced by type boundary or fitness test, the test built as a directory scan with an allowlist, and the prove-it-fails-then-revert demonstration run against at least one audit from each list above.
+
+---
+
+## Design response to review (SEV-1 and SEV-2 fixes)
+
+This section turns the verbatim issue into an implementable plan. It records verified
+codebase facts, then specifies the type seams and the scanner so no audit stays
+convention-only. Prose in this file avoids em dashes and en dashes per AGENTS.md.
+
+### 0. Verified baseline (checked 2026-12-11)
+
+- `Step` is defined in `crates/oxdock-parser/src/ast.rs:780` with `pub scope_enter: usize`
+  and `pub scope_exit: usize` (verified: `ast.rs:564` is `impl PartialEq<str> for Arg`,
+  not `Step`). `closure.rs` is in `oxdock-core`. Rust has no cross-crate
+  `pub(in ...)` visibility, so a plain field getter cannot confine reads to `closure.rs`.
+- `crates/oxdock-macros/src/lib.rs:1721-1733` (`emit_step`) reads `step.scope_enter` and
+  `step.scope_exit` at macro expansion time and emits
+  `oxdock_parser::Step { scope_enter: ..., scope_exit: ..., .. }` literals into
+  downstream crates (`xtask`, `oxdock`, `oxdock-cli`, `oxdock-doc-tests`,
+  `oxdock-render`, snapshot fixtures) that depend on `oxdock-parser` with
+  default features. A constructor gated behind `proc-macro-api` would fail those
+  expansions, so only the compile-time getter may be gated.
+- Production `Step` literals with markers exist in `exec/steps.rs:457`,
+  `exec/static_check.rs:6255`, `oxdock-build/src/track.rs:535`, plus test fixtures in
+  `exec/closure.rs`, `exec/type_binder.rs`, and `fuzz_parity.rs:991,993,1253`.
+  Additional migration sites: `oxdock-parser/src/lib.rs:531-536,648-653` (unit tests
+  reading markers), `oxdock-parser/tests/integration/platform_display.rs:19,46`
+  (external integration crate constructing `Step` with markers), and
+  `oxdock-macros/src/lib.rs:2084,2155,2178` (macro unit tests).
+- `collect_proof_bodies_step` (`exec/type_binder.rs:3646`) and `script_func_params`
+  (`exec/native.rs:2179`) are currently private `fn` items. They must stay private.
+- Wide-open public bypasses exist now: `ExecState::resolve_tag_with_targets`
+  (`typing.rs:1906`), `ExecState::resolve_tag_with_targets_visible` (`typing.rs:1930`),
+  `TypeSnapshot::resolve_tag_with_targets` (`typing.rs:648`),
+  `TypeSnapshot::resolve_tag_with_targets_visible` (`typing.rs:670`),
+  `resolve_script_params_with_targets_visible` (`native.rs:1245`),
+  `TypeSnapshot::resolve_script_params_visible` (`native.rs:1172`).
+- `exec/mod.rs:47,55` publicly re-exports `AliasTargets` and `HarvestEntry` (plus
+  `HarvestBindings`, `TypeHarvestOrigin`, `TypeRegistry`, `TypeSnapshot`) to the crate
+  root via `oxdock-core/src/lib.rs:4` (`pub use exec::*`), with zero external users.
+- `ExecState<P>` lives in `exec/state.rs:71` with `pub type_env: TypeSnapshot` at
+  `state.rs:135`. The same file defines
+  `pub type HarvestBindings` (`state.rs:1337`), `pub struct HarvestEntry`
+  (`state.rs:1350`), and `TypeSnapshot` harvest methods (`state.rs:976-1201`).
+  A flat file scan of `state.rs` cannot distinguish struct fields from neighbors.
+  `ExecState { ... }` literals exist in `exec/mod.rs:401`,
+  `exec/conformance.rs:346` (test and `test-harness` builds), and
+  `exec/tests.rs:1303,24316`. The struct header carries generics
+  (`pub struct ExecState<P: ProcessManager>`), so the scanner must skip `<...>`
+  and `where` clauses before matching the body.
+- Public surface chain: `exec/mod.rs:61-68` re-exports `BuildUnitTablesInput`
+  (holding `pub targets: &HashMap<String, AliasTargets>` and
+  `pub harvests: &[HarvestRequest]`), `HarvestRequest`
+  (holding `pub origin: TypeHarvestOrigin`), `SpelledTypeAlias`,
+  `build_unit_tables`, `collect_spelled_type_aliases`, `collect_type_aliases`,
+  and `BoundTypeAlias`, none of which has callers outside `exec/`. Narrowing
+  `TypeSnapshot` or `AliasTargets` alone would trigger `private_interfaces`
+  and rustdoc `-D warnings` failures.
+- `canonicalize_spelling` call sites today are only `typing.rs` (import at line 23,
+  calls at 678 and 1385) and `native.rs:4594`. Do not pre-seed `type_binder.rs`,
+  `state.rs`, or `closure.rs` in the allowlist without a live call site.
+- `Cargo.toml:38` sets `edition = "2024"`, so the lexer must handle byte strings
+  (`b"..."`), raw byte strings (`br#"..."#`), C strings (`c"..."`), raw C strings
+  (`cr#"..."#`), and lifetime tokens (`'a`, `'static`) distinct from char literals.
+- `Checker::resolve_tag` lives in `static_check.rs:3464`. Doc comments containing
+  banned substrings exist in `static_check.rs:5121`, `type_binder.rs:771`,
+  `typing.rs:1887,1928`, `state.rs:1394`. Inline `#[cfg(test)]` modules exist in
+  `steps.rs`, `static_check.rs`, `type_binder.rs`, `closure.rs`, `native.rs`.
+- `BoundProgramArgs` (`exec/steps.rs:1185`) and `BoundInnerArgs` still carry
+  `steps: &[Step]` for positions, needles, and leaf-count bookkeeping.
+
+### 1. File inventory (22 files in `crates/oxdock-core/src/exec/`)
+
+`args.rs`, `capture.rs`, `closure.rs`, `conformance.rs`, `diagnostics.rs`, `engine.rs`,
+`exit.rs`, `fs_ops.rs`, `function_names.rs`, `handlers.rs`, `import.rs`, `io.rs`,
+`mcp.rs`, `mod.rs`, `native.rs`, `remote.rs`, `state.rs`, `static_check.rs`,
+`steps.rs`, `tests.rs`, `type_binder.rs`, `typing.rs`.
+
+The scanner must walk this directory recursively, not a fixed 6-file list, so
+`engine.rs`, `mcp.rs`, `remote.rs`, `mod.rs`, `io.rs`, `capture.rs`, and any future
+subdirectory cannot sidestep the audits.
+
+### 2. Parser seam: remove raw markers from the public AST surface
+
+Goal: `usize` scope counters are never exposed via any public getter to `oxdock-core`
+at all. `closure.rs` wraps a parser-owned fold entrypoint. Arithmetic on markers
+outside `oxdock-parser` fails to compile; calling `__from_macro` or the parser fold
+entrypoint outside `closure.rs` fails the fitness test.
+
+- In `crates/oxdock-parser/src/ast.rs`, define
+  `#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct ScopeMarkers`
+  with private `enter: usize` and `exit: usize` fields and
+  `pub const NONE: Self`. Replace the two `pub usize` fields on `Step` with a
+  `pub scope: ScopeMarkers` field. `Step::eq` must compare
+  `self.scope == other.scope` identically to today, preserving exact `PartialEq`
+  marker equality semantics with zero behavior change (required by the Non-goal).
+- Gate only the proc-macro inspection accessor behind the feature, for example
+  `#[cfg(feature = "proc-macro-api")] #[doc(hidden)] pub const fn __macro_counts(self) -> (usize, usize)`.
+  Expose the macro-emission constructor unconditionally with no feature gate, for
+  example `#[doc(hidden)] pub const fn __from_macro(enter: usize, exit: usize) -> Self`,
+  so `oxdock!` expansions compile in every downstream crate regardless of feature flags.
+- Expose clean unmarked constructors on `Step`, for example
+  `Step::unmarked(guard, kind)` and `Step::unmarked_at(guard, kind, line, col)`.
+  Migrate synthetic construction in `steps.rs:457`, `static_check.rs:6255`,
+  `oxdock-build/src/track.rs`, `oxdock-cli`, `oxdock-net-plugin`, core tests,
+  `fuzz_parity.rs`, `oxdock-parser/src/lib.rs:531-536,648-653`,
+  `oxdock-parser/tests/integration/platform_display.rs:19,46`, and
+  `oxdock-macros/src/lib.rs:2084,2155,2178`, plus the integration suites that
+  construct `Step` literals directly: 46 sites in
+  `crates/oxdock-core/tests/integration/commands.rs`, 3 sites in
+  `crates/oxdock-core/tests/integration/incremental.rs`, and 1 site in
+  `crates/oxdock-logic-tests/tests/oxdock_macro_corpus.rs` (around line 1242).
+  Add `Step::clear_scope_markers(&mut self)` for
+  `fuzz_parity.rs:991` parity mutation paths.
+- Move the raw flat-marker arithmetic kernel (`flat_top_level_steps` and the raw
+  scope-stack fold) into `oxdock-parser` so no `oxdock-core` module performs marker
+  arithmetic. `exec/closure.rs` (`flat_top_level_steps`, `lower_blocks`) calls the
+  parser fold entrypoint and builds `LoweredStep` with `DefSite`.
+- For `oxdock-macros/src/lib.rs:1721-1733`, read markers via the gated
+  `__macro_counts` accessor at expansion time and emit the unconditional
+  `ScopeMarkers::__from_macro(enter, exit)` or `Step::__from_macro(...)`
+  constructor into the caller token stream.
+  The fitness test bans `__from_macro` in both spans of every `exec/`
+  file except `closure.rs` test spans (the fold owner's own unit tests),
+  bans `__macro_counts` in both spans of every `exec/` file including
+  `closure.rs` (workspace feature unification compiles the gated
+  accessor in for workspace-wide runs, so an unchecked read would
+  build), and bans the raw parser fold entrypoint everywhere in
+  `oxdock-core` outside `closure.rs`.
+- Convert synthetic non-zero marker unit tests in `static_check.rs:7550` and
+  `type_binder.rs:4190,4222,4263,6487` to parse real DSL strings via
+  `oxdock_parser::parse_script` or to construct `LoweredStep::Block` directly.
+
+Result: parser constructors keep setting markers, but no code outside `closure.rs`
+  (via the parser fold wrapper) can read them or do marker arithmetic.
+
+### 3. Visibility lockdown in `oxdock-core`
+
+- Keep `collect_proof_bodies_step` private to `type_binder.rs` and `script_func_params`
+  private to `native.rs`. The fitness test asserts no parallel `FuncParam` synthesis
+  for `FuncKind::Script` and no duplicate proof-body step walker exists in `exec/`.
+- Remove `AliasTargets`, `HarvestEntry`, `HarvestBindings`, `TypeHarvestOrigin`,
+  `TypeRegistry`, `TypeSnapshot`, `RegisteredType`, `BuildUnitTablesInput`,
+  `HarvestRequest`, `SpelledTypeAlias`, `BoundTypeAlias`, `AliasTarget`,
+  `build_unit_tables`, `collect_spelled_type_aliases`, and `collect_type_aliases`
+  from `pub use` in `exec/mod.rs` (and therefore from the crate root). Narrow
+  their definitions alongside `AliasTargets` and `HarvestEntry` to `pub(crate)`
+  within `exec` (uniform `pub(crate)`, not `pub(super)`: `mod.rs:3,21` declares
+  `pub(crate) mod closure;` and `pub(crate) mod type_binder;`, and
+  `BindImportCtx` at `type_binder.rs:2367` is `pub` inside a `pub(crate)` module
+  holding `&AliasTargets` and `&TypeSnapshot`, so `pub(super)` types would trip
+  intra-crate `private_interfaces` against that `pub(crate)` reachability).
+  Narrow `ExecState::type_env`
+  (`state.rs:135`) from `pub` to `pub(crate)`. Change all sibling internal fields
+  on `ClosureGraph` (`closure.rs:838-850`: `files`, `exports`, `directives`,
+  `host_mods`, `blocks`, `scopes`, `calls`, `visible`, `func_sigs`, `binds`,
+  `type_aliases`, `bound_exprs`, `return_proofs`, none of which are read outside
+  `exec/`) from `pub` to `pub(crate)`, so narrowing `BoundTypeAlias` does not
+  trigger `private_interfaces` on the still-exported `ClosureGraph::type_aliases`
+  returned by `compile_graph_with_fs_modules_and_entry` (`mod.rs:480`).
+  Implementation note: only `type_aliases` is narrowed, and then removed
+  outright (see below). Narrowing all 13 fields exposes the write-only
+  production tables to dead-code analysis (they are read only by tests),
+  and `pub(crate)` fields cannot carry exemptions in `oxdock-core`. The
+  other twelve fields stay `pub`, so their types remain reachable from
+  the exported `ClosureGraph` and the existing test-inspection reads
+  keep compiling with no behavior change.
+  Remove `FunctionRegistry` from `pub use` in `mod.rs:47` and narrow both
+  `FunctionRegistry` (`native.rs:1729`) and
+  `FunctionRegistry::exported_metas` (`native.rs:2503`, called exclusively in
+  `exec/mcp.rs`) to `pub(crate)`, so narrowing `AliasTargets`
+  does not trigger `private_interfaces` on `exported_metas`. Verify with
+  `cargo doc --workspace --no-deps` under `RUSTDOCFLAGS="-D warnings"` that no
+  private or crate-internal type leaks into a `pub` signature.
+- Narrow `ExecState::resolve_tag_with_targets`,
+  `ExecState::resolve_tag_with_targets_visible`,
+  `TypeSnapshot::resolve_tag_with_targets`,
+  `TypeSnapshot::resolve_tag_with_targets_visible`,
+  `TypeSnapshot::resolve_script_params_visible`, and
+  `resolve_script_params_with_targets_visible` from `pub` to `pub(crate)` or
+  narrower. Leave `ExecState::resolve_tag_for_unit` and
+  `resolve_script_params_for_unit` as the sole runtime resolution entry points.
+  Implementation note: `ExecState::resolve_tag_with_targets` and its
+  `_visible` twin had zero callers (all production paths go through
+  `resolve_tag_for_unit` or `TypeSnapshot` directly), so both are deleted
+  rather than narrowed; the Audit 3 allowlist stays live through the
+  `TypeSnapshot` definitions. `TypeSnapshot::type_names_for_unit` was
+  likewise uncalled and is deleted (`ExecState::type_names_for_unit` stays
+  for diagnostics). `ScopeSet::len` and `iter` are test-only helpers and
+  move to a `#[cfg(test)]` impl. `ClosureGraph::type_aliases` was
+  write-only in production and read only by one test, so the field is
+  removed and that test asserts the retained copy in `state.closure`
+  instead; no other `ClosureGraph` tables change.
+- Audit `BoundProgramArgs` (`exec/mod.rs:568`, `exec/steps.rs:1185`): verify whether
+  raw `steps: &[Step]` can be eliminated, or confine it strictly to diagnostic span
+  lookup if still required, so handlers and `StepCtx` have zero access to raw
+  `&[Step]` for dispatch.
+- Rename `Checker::resolve_tag` in `static_check.rs:3464` to
+  `Checker::resolve_static_tag` so the bare identifier `resolve_tag` has zero
+  exemptions across the `exec/` production tree.
+
+### 4. Fitness test architecture (recursive, token-aware directory scanner)
+
+Location: the fitness test lives at
+  `crates/oxdock-core/tests/architectural_fitness.rs`, outside `src/exec/`, so
+  the walked directory keeps 22 files and the test needs no self-scan exemption.
+  It runs on every `cargo test --workspace --tests`.
+
+Compliance:
+
+- Zero `#[allow(...)]` attributes in `oxdock-core` per AGENTS.md. Resolve
+  `clippy.toml` `disallowed_methods` and `disallowed_types` by using `oxdock-fs`
+  abstractions (`GuardedPath`, `PathResolver`) for traversal, never raw `std::fs`.
+  Never call `DirEntry::path()`: it materializes a `std::path::PathBuf` and trips
+  `clippy::disallowed_types` under `-D warnings`.
+- Annotate filesystem-reading tests with
+  `#[cfg_attr(miri, ignore = "scans workspace source tree on host filesystem")]`
+  with that concrete reason, per the Miri isolation rule.
+- No em dashes or en dashes in added comments or docstrings.
+
+Discovery:
+
+- Anchor at `env!("CARGO_MANIFEST_DIR")` and recursively walk
+  `crates/oxdock-core/src/exec/` via `PathResolver::read_dir_entries`. For each
+  entry, extract the name with `entry.file_name().into_string()` (failing closed
+  on non-UTF-8 filenames), join onto the parent `GuardedPath` with
+  `parent.join(&name)`, and branch on
+  `resolver.entry_kind_no_follow(&child)`: recurse on `EntryKind::Dir`, scan
+  `.rs` files on `EntryKind::File`, and fail immediately on `EntryKind::Symlink`
+  or any non-`.rs` file, so an out-of-tree file cannot be linked in or skipped
+  silently. Fail immediately on any unregistered subdirectory or file that does
+  not pass all default audits.
+- Sort directory entries lexicographically by relative path before running the
+  four audits, so violation output order is deterministic across Linux, macOS,
+  and Windows filesystems.
+- Assert a minimum discovered `.rs` file count of 22
+  so an empty or misrouted path fails loudly.
+- Parse `#[cfg(test)] mod <ident>;` declarations in `exec/mod.rs` (and any
+  subdirectory `mod.rs`) so whole test files such as `exec/tests.rs`
+  (declared at `mod.rs:20` under `#[cfg(test)]`) are classified as test-scoped.
+  In-file `#[cfg(test)]` module boundaries are still tracked by brace depth,
+  so inline test code never forces a production-code exemption in the same file.
+
+Lexing (token-aware, not substring):
+
+- Implement a dedicated Rust lexical stripper over each file's bytes before
+  scanning: strip `//` line comments, nested `/* ... */` block comments, all
+  Edition 2024 string forms (`"..."`, `r#"..."#`, `b"..."`, `br#"..."#`,
+  `c"..."`, `cr#"..."#`) with escape handling, byte-char literals (`b'c'`),
+  and char literals versus lifetime tokens. Lifetimes (`'a`, `'b`, `'static`,
+  `'_`) must never trigger char-literal scanning, so generic signatures such as
+  `BoundProgramArgs<'a, 'b, P>` never swallow code. Preserve 1-based line numbers
+  for failure reports.
+- Add a dedicated lexer unit test feeding real generic signatures with multiple
+  lifetimes, raw C and byte strings containing `//` and `"`, and nested block
+  comments hiding `step.scope_enter`, proving zero token loss or false triggers.
+- Operate on tokenized Rust identifiers and punctuation sequences, ignoring
+  whitespace and newlines between `.`, `::`, and identifiers. When
+  disambiguating raw string literals (`r#"..."#`) from `r` prefixes during
+  lexing, normalize Rust raw identifiers by stripping the leading `r#`
+  (`r#parse_spelling` matches as `parse_spelling`,
+  `r#execute_steps` matches as `execute_steps`), so `oxdock_parser::r#parse_spelling`
+  cannot evade identifier matching. This catches
+  multi-line `step` newline `.` `scope_enter`, whitespace-padded
+  `parse_spelling (...)`, `canonicalize_spelling` and `resolve_tag_with_targets`
+  variants, while comments mentioning `scope_enter`, `resolve_tag`, or
+  `AliasTargets` pass cleanly.
+- Ban `pub use`, `pub(crate) use`, and `pub(super) use` re-exports of any
+  allowlisted symbol inside allowlisted files, and ban wildcard `use ...::*`
+  imports strictly in non-test production spans (which today contain zero
+  wildcard imports across all 21 production `exec/*.rs` files). Test-scoped
+  spans stay free to import `proptest::prelude::*` (`tests.rs:4624`),
+  `super::function_names::*` (`tests.rs:16053`), and table-explicit test helpers,
+  so banned functions cannot be pulled into production scope unnamed or
+  re-exported under a clean alias such as `parse_spelling as parse_sp`.
+
+Audits (each assertion carries a comment naming the invariant it encodes):
+
+- Audit 1 (zero legacy raw execution): across every `.rs` file in `exec/` in
+  both production and test spans, with zero exemptions permitted, ban identifiers
+  `execute_steps`, `execute_single_step`,
+  `SingleStepArgs`, `define_pipeline`, `execute_command`, and the `include!`
+  code-inclusion macro (an out-of-directory file would otherwise ride into
+  `exec/` unscanned). `include_str!` and `include_bytes!` load data, never
+  code: banned in production spans, permitted in test spans for fixture text
+  (as `tests.rs` does to audit handler sources). The `StepCtx` handler
+  context carries no `Step`, `StepKind`, or `steps` tokens in its struct
+  span, so handlers cannot regain raw dispatch access through the context;
+  raw slices stay confined to `steps.rs` plumbing (positions, needles, leaf
+  alignment, and the documented capture and async payload passthrough).
+- Audit 2 (fold-marker confinement): across every `.rs` file in `exec/` except
+  `closure.rs`, in both production and test spans with zero other exemptions,
+  ban tokens `scope_enter`,
+  `scope_exit`, `__from_macro`, and any raw fold helper imported from
+  `oxdock_parser`. Migrate all 83 `scope_enter` and `scope_exit` sites in
+  `exec/tests.rs` to `Step::unmarked` constructors as part of this issue.
+- Audit 3 (resolution and spelling confinement): invert the 6-file denylist into a
+  directory-wide ban across all of `exec/`, enforced strictly on non-test
+  production spans, on `parse_spelling`,
+  `canonicalize_spelling`, `resolve_tag`, `resolve_tag_with_targets`,
+  `resolve_tag_with_targets_visible`, `resolve_script_params_visible`, and
+  `resolve_script_params_with_targets_visible`, paired with an explicit
+  per-symbol `(rel_path, symbol, invariant_reason)` allowlist:
+  `parse_spelling` only in `typing.rs`, `type_binder.rs`, `native.rs` (DESCRIBE
+  introspection); `canonicalize_spelling` only in files with live call sites
+  today (`typing.rs`, `native.rs`; add `type_binder.rs`, `state.rs`, or
+  `closure.rs` only with a verified call site, otherwise fail);
+  `resolve_tag` has zero exemptions (the `Checker` method is renamed to
+  `resolve_static_tag`); `resolve_tag_with_targets` only in `typing.rs` and
+  `type_binder.rs` (verified live: `native.rs` and `static_check.rs` carry
+  zero production occurrences, so the liveness rule excludes them);
+  `resolve_tag_with_targets_visible` only in
+  `typing.rs`, `type_binder.rs`, `static_check.rs`, `native.rs`.
+  Every allowlist entry must be asserted live: if an allowlisted
+  `(file, symbol)` pair has zero actual occurrences in that file, fail the
+  fitness test so stale exemptions cannot linger as future backdoors.
+- Audit 4 (ExecState structural purity): parse the exact token span of
+  `pub struct ExecState` in `state.rs` by skipping generic parameter lists
+  (`<P: ProcessManager>`) and optional `where` clauses before matching the
+  struct body `{ ... }`, and scan every `ExecState { ... }` literal in `exec/`
+  in both production and test spans
+  (covering `mod.rs:401`, `conformance.rs:346`, and test literals at
+  `tests.rs:1303,24316`).
+  Assert neither block contains `AliasTargets`,
+  `HarvestEntry`, `HarvestBindings`, `TypeHarvestOrigin`, `validated_modules`, or
+  any field identifier containing `harvest` or `alias_target`. Require every field
+  name on `ExecState` to belong to an explicit documented field allowlist, so any
+  new mutable state addition justifies itself in review. This avoids the
+  self-exemption trap where exempting `state.rs` leaves `ExecState` unguarded.
+
+Negative proofs (permanent unit tests, not ad hoc):
+
+- Factor the scanner into pure functions such as
+  `audit_exec_file(rel_path, source)` and `audit_exec_state_struct(state_source)`.
+- Ship synthetic bypass inputs for all four audits: a novel unexempted file
+  `exec/bypass_helper.rs` calling `parse_spelling` or `execute_steps`; multi-line
+  `step` newline `.` `scope_enter` access in `handlers.rs`; `resolve_tag` or
+  `parse_spelling` in `import.rs` and `mcp.rs`; a
+  `harvest_frames: Vec<HarvestBindings>` field injected into
+  `pub struct ExecState<P>`; a raw-identifier bypass
+  `oxdock_parser::r#parse_spelling` that must fail Audit 3 identically to
+  `oxdock_parser::parse_spelling`; plus a positive control proving comments mentioning
+  `scope_enter`, `resolve_tag`, and `AliasTargets` pass cleanly.
+
+### 5. Acceptance proof
+
+- Every audit in Background is enforced either by a type boundary or by the
+  fitness test. None remains convention-only.
+- Prove the test fails when a bypass is introduced by adding a temporary
+  violation, watching it fail, and reverting. Cover at least one audit from the
+  type-boundary list and one from the scanner list.
+- Full gates green: `cargo test --workspace --tests --no-fail-fast`, clippy with
+  `-D warnings`, `cargo fmt --check`, rustdoc with `-D warnings`.
+
+### 6. Work items (implementation record)
+
+- [x] Parser seam: privatized markers behind `ScopeMarkers`, added `Step::unmarked`
+  constructors and `clear_scope_markers`, moved fold kernel to parser (`fold_scope`,
+  `flat_top_level_steps`, `ScopeFold`), split gated `__macro_counts` from
+  unconditional `__from_macro`. `emit_step` reads via `__macro_counts` and emits
+  `__from_macro`. Follow-up fix: `Step::unmarked` and `unmarked_at` had zero
+  callers and zero tests, so both were deleted; all sites use
+  `ScopeMarkers::NONE` or `clear_scope_markers` directly.
+- [x] Migrated macro codegen (`oxdock-macros`), production literals (`steps.rs`,
+  `static_check.rs`, `track.rs`), parser tests (`lib.rs`, `platform_display.rs`),
+  integration suites (`commands.rs`, `incremental.rs`, `oxdock_macro_corpus.rs`,
+  `oxdock-cli` script tests, net-plugin inventory, fuzz parity), and synthetic
+  tests to the new constructors, including all `scope_enter`
+  and `scope_exit` sites in `exec/tests.rs`. Non-zero marker tests now parse
+  real DSL or build pre-folded trees; `clear_scope_markers` covers parity mutation.
+- [x] Visibility lockdown: pruned `exec/mod.rs` re-exports, narrowed
+  `FunctionRegistry`, `exported_metas`, `ExecState::type_env`,
+  `ClosureGraph::type_aliases` (then removed as write-only), and `resolve_*`
+  methods to `pub(crate)`, renamed `Checker::resolve_tag`, audited
+  `BoundProgramArgs.steps`. Dead-code fallout from the narrowed reachability
+  resolved without `#[allow]`: deleted uncalled `ExecState::resolve_tag_with_targets*`
+  and `TypeSnapshot::type_names_for_unit`, moved test-only `ScopeSet::len` and
+  `iter` to `#[cfg(test)]`, removed the write-only `ClosureGraph::type_aliases`
+  field with its one test rewritten against the retained copy.
+- [x] Fitness test at `crates/oxdock-core/tests/architectural_fitness.rs`:
+  out-of-file `#[cfg(test)]` classification,
+  partitioned audit scope (Audits 1 (with the `include!` versus data-macro
+  split), 2, 4 both spans; Audit 3 and wildcard ban
+  production spans only), Edition 2024 lexer with raw-identifier normalization,
+  recursive walk with symlink rejection and deterministic order, live
+  allowlists, pure-function unit tests with negative proofs.
+- [x] Prove-it-fails-then-revert: temporary `resolve_tag` bypass in
+  `handlers.rs` failed Audit 3 as specified, then reverted. Audit 4 shape
+  violations break compilation first (struct and literal shape), with the
+  scanner logic covered by permanent negative proofs. Full gates green on
+  the final tree: `cargo test --workspace --tests --no-fail-fast`
+  (70 suites ok, 0 failures), `cargo clippy --workspace --all-targets
+  --all-features -- -D warnings`, `cargo fmt --check`, `cargo doc
+  --workspace --no-deps --document-private-items` under `RUSTDOCFLAGS="-D
+  warnings"`, plus `oxdock-core --all-features` tests green.
+- [x] Scanner hardening round: rewrote the fitness-test string lexer around
+  an explicit opener parser (`string_open` returning raw flag, hash count,
+  and quote position) so `r#`, `br#`, `cr#` forms close only on the exact
+  hash count and raw byte/C strings never honor backslash escapes; fixed
+  char and byte-char lexing for `\xNN` escapes (escape-aware scan, no
+  hardcoded width) and multibyte UTF-8 scalars via `plain_char_body_len`.
+  Tightened Audit 2 to ban `__macro_counts` in both spans of every `exec/`
+  file and to confine `__from_macro` to `closure.rs` test spans. Closed
+  the `literal_spans` turbofish gap (`ExecState::<P> { ... }`). Implemented
+  the Section 3 single-owner audit (`audit_single_owners`: `FuncParam`
+  construction confined to `native.rs` production, `collect_proof_bodies_step`
+  confined to `type_binder.rs`) and unified the `handlers.rs` frame-walk
+  materialization onto the single `script_func_params` owner (widened to
+  `pub(super)`), removing the fourth parallel synthesis. Added negative
+  proofs for each new rule and raw-string/char edge-case lexer tests. Full
+  gates re-verified: `oxdock-core` tests (831 + 19 + 683 + 12), `oxdock-parser`
+  tests (272 + 303), clippy `--all-targets --all-features -D warnings`,
+  `fmt --check`, rustdoc `--document-private-items -D warnings` all green.
+- [x] Multi-segment path hardening: `audit_fold_markers` no longer matches a
+  fixed 4-token `oxdock_parser :: helper` path (evadable via the public
+  `oxdock_parser::ast` module). Outside `closure.rs`, `fold_scope` is banned
+  outright by identifier and every `flat_top_level_steps` must read
+  `closure :: flat_top_level_steps` positionally, so `use` imports, aliased
+  modules, and `oxdock_parser::[ast::]flat_top_level_steps` all fail alike
+  while `super::closure::flat_top_level_steps` (`import.rs`) keeps passing.
+  Added `audit_rejects_multisegment_parser_path_bypass` (including the
+  leading-`::` and direct-path variants) plus the sanctioned-wrapper positive
+  control. Clamped the cooked-string `\\` advance to `bytes.len()` so a
+  trailing backslash at EOF ends the literal instead of panicking the slice,
+  with a regression test.
+
+### 8. Adopted direction: Cargo DAG isolation plus sealed constructors
+
+Finding: intra crate sealing is insufficient. Inside one crate every
+module can name `oxdock_parser` via the crate wide extern, so sealing
+by module privacy still needs a lint to forbid `use oxdock_parser` in
+runtime files. Verified survivors: `BoundProgramArgs.steps` plus
+`DriveBoundSlice.steps` in steps.rs, `BoundDispatch.raw: &StepKind`,
+`raw_body` threading for If Switch For While Timeout Fail WithIo
+BindCapture BindAsync AsyncBlock RemoteBlock FuncDef, `BoundStepKind`
+carrying `oxdock_parser::Expr` including `Expr::Block(Vec<Step>)`,
+`decl_type: String` plus `var_type: String` plus `Vec<SpelledParam>`
+into runtime, and `Value` plus `TypeTag` plus `GuardExpr` defined in
+oxdock-parser so any runtime Value use keeps Step in scope. As long as
+these values flow, a fresh name bypass compiles.
+
+Lock rule: rustc plus Cargo reject the bypass regardless of names.
+Omit `oxdock_parser` from the executor crate Cargo.toml and keep
+`BoundProgram` constructors private to the binder crate. Cargo passes
+extern flags only for direct deps, so oxdock-exec cannot name Step,
+parse_spelling, or fold helpers (E0433). No scanner needed after this.
+
+Layers (cycle free):
+
+1. oxdock-types: leaf types with zero parser and zero runtime deps.
+See Cut 1 for the closed list.
+2. oxdock-parser: Step, StepKind, ScopeMarkers with private fields,
+fold_scope, parse_script, parse_spelling. Depends on oxdock-types.
+Re-exports `pub use oxdock_types::*` so existing `oxdock!` expansions
+and downstream `oxdock_parser::*` imports keep compiling.
+3. oxdock-binder: closure, static_check, type_binder, typing core,
+plus compile halves of native (metadata), import (file loading), and
+diagnostics (check and import diags). Consumes Step slices, mints
+sealed BoundProgram and BoundUnit. Constructors are pub(crate) to
+binder. Read only views are public. Owns CompileEnv and BindInputs
+instead of ExecState. Has no dep on oxdock-process or oxdock-pty.
+4. oxdock-exec: ExecState, HostModule single sourced, steps, handlers,
+args, io, fs_ops, remote, exit, capture, runtime halves of native
+(dispatch), import (init), diagnostics (eval diags). Depends only on
+oxdock-types plus oxdock-binder plus fs and process. No oxdock-parser
+dep. Exposes states_of_type generic accessor, never PreRunCheck type.
+Exposes pub bound execution entrypoints
+(execute_bound_program, call_func_value, ExecState accessors) for core,
+omitted from core pub use surface. Pub is required across crates.
+Signatures demand binder sealed handles, so no bypass surface opens.
+5. oxdock-core: thin facade plus orchestration. Owns PreRunCheck type
+plus pub run_pre_run_checks helper plus McpSession and McpCallOutput
+plus Engine and EngineOutput plus conformance. Keeps McpSession init
+and Engine run_steps signatures verbatim with ParsedScript and Example
+types where the parser is linked, passing only sealed BoundClosure and
+Exports into exec entrypoints.
+
+Cycle breaks (binder never names exec state):
+
+1. Replace `&ExecState` and `&mut ExecState` in compile_closure,
+static_check Checker, module_lets_for_unit,
+merge_harvests_from_conservative, and typing impl blocks with
+CompileEnv and BindInputs owned by binder: mutable TypeSnapshot,
+seeded FuncSigCatalog of FuncMeta, ModuleTable, reserved names set,
+entry_file GuardedPath, seed envs, and WorkspaceFs for import
+discovery. Core constructs CompileEnv from exec metadata at the
+facade boundary, so binder never calls into exec.
+2. Split native.rs on the compile and runtime line. Binder gets pure
+types and rules: FuncKind, FuncMeta, FuncParam, ParamOption,
+RecordSchema, AliasTarget, AliasTargets, ModuleGraphView,
+chase_const_forward, classify_alias_call, missing_import_hint,
+check_options. Exec keeps HostModule, NativeFn, OxDockFn, HostRegistration,
+FunctionRegistry dispatch, stdlib impls, builtin_function_metas,
+builtin_function_names, and std_module_table single sourced from
+oxdock_func annotations, so metadata never duplicates. Core seeds
+CompileEnv FuncSigCatalog, ModuleTable, and reserved names from those
+exec getters (reserved set feeds load_module_file). Parser linked
+PreRunCheck stays in oxdock-core only: exec exposes generic
+states_of_type::<T> on HostModule by downcasting ModuleState, with zero
+knowledge of Step. Core defines pub run_pre_run_checks helper that
+iterates states_of_type::<PreRunCheck> at the two runner call sites
+(run_steps_with_manager_with_modules_and_entry and McpSession init)
+plus the five service_enforcement test call sites (lines 254, 304,
+315, 325, 336) migrated to oxdock_core run_pre_run_checks.
+Plugins keep calling with_state with Arc PreRunCheck unchanged.
+3. Split import.rs and diagnostics.rs the same way. Binder keeps
+compile time file loading, harvest gating, check and import diags.
+Exec keeps ensure_module_init, scope site projection, eval and std
+diags.
+4. Keep McpSession, Engine, and conformance together in oxdock-core
+where the parser is linked. McpSession init with parsed ParsedScript
+plus check_pre_run, Engine run_steps with Step slices, and conformance
+with Example types keep verbatim signatures. Exec exposes bound
+execution entrypoints consumed by core. No inherent impl in core for
+an exec defined struct, so no orphan violation.
+
+Six cuts to sever oxdock-exec from oxdock-parser:
+
+1. Extract oxdock-types from oxdock-parser. Closed list, all moved
+verbatim without parse_spelling: Value, TypeDescriptor, HandleValue,
+TypeTag, Field, check_value, check_value_at,
+const_mutation_error, render_structural, render_dsl_literal,
+render_quoted, GuardExpr, Guard, Ns, EnvLookup, guard_option_allows,
+guard_expr_allows, guard_valid, WorkspaceTarget, IoBinding, IoStream,
+PipeTarget, ArithOp, CompareOp, LogicalOp, MathOp, ModuleTable,
+ModuleFuncs, DefSite, Exports, ExportKind, Example, duration and byte
+count parsers and formatters, strip_digit_separators, qualify,
+split_qualified, base_name, MODULE_SEPARATOR, SCRIPT_MODULE_NAME,
+STD_MODULE_NAME, KEYWORD constants, TraverseError with Value
+traverse_key_path, and macro_rules union_tag with TypeTag paths rooted
+in oxdock-types. Example covers FuncMeta examples and oxdock_func
+example expansions. MathOp covers CompiledMath evaluation in args.
+ModuleTable and ModuleFuncs cover ExecState module_table,
+std_module_table, and Engine module_table. TraverseError covers args
+traverse matching. union_tag covers args and native tag dispatch.
+Update `oxdock-func-macro` to emit `#crate_path::HandleValue` and
+update `value.rs` oxdock_type attributes to
+`crate_path = "::oxdock_types"`. Keep
+`pub use oxdock_types::*` in oxdock-parser. Commit to `extern crate
+self as oxdock_core` in oxdock-exec lib root and re-export the
+complete macro root set at exec root: DiagnosticResult, Example,
+Field, FuncKind, FuncMeta, FuncParam, HandleValue, HostRegistration,
+NativeFn, OxDockFn, OxDockType, ParamOption, ProcessManager, PureFn,
+StepCtx, TypeTag, Value, check_value_at,
+const_mutation_error, plus check_options and ParamOption re-exported
+from binder. Expose `pub mod exec { pub mod diagnostics }`
+in exec re-exporting func_arg_arity_exact, func_arg_arity_range,
+func_arg_expects_custom, func_arg_must_be_bool,
+func_arg_must_be_bool_or_string, func_arg_must_be_finite,
+func_arg_must_be_handle, func_arg_must_be_one_of, func_arg_must_be_pipe,
+func_arg_must_be_semaphore, func_arg_must_be_string from the exec half
+of diagnostics. check_options stays in binder with ParamOption taking
+slice of ParamOption, so no split across crates. All 65
+stdlib oxdock_func items then compile in exec unmodified.
+2. Lower Expr to BoundExpr. Replace parser Expr inside BoundStepKind
+and BoundArg with BoundExpr. Turn Expr Block Vec Step into BoundExpr
+Block Vec BoundStep so bound expressions carry zero raw steps.
+3. Stamp spans and needles onto BoundStep. Precompute
+visible_step_number and error labels at bind time. Run
+pre_register_assertions and sync_iteration_assert_needles over bound
+slices. Delete steps from BoundProgramArgs and DriveBoundSlice and
+raw from BoundDispatch. Keep step_error over spans, not raw slices.
+4. Move IO plus Async keepers plus Remote off raw bodies, with
+transfer decls preserved. Rewrite resolve_io_streams, tty_request,
+is_single_run over BoundStepKind. Rewrite pin_async_keepers and
+body_returns_value over bound slices keyed by bound node id. For
+RemoteBlock, lower at bind time both the prerendered guest
+wrapped_body_text String and Vec BoundTransferDecl with from_host,
+unconditional, from BoundArg, to BoundArg, from_workspace, site.
+Runtime remote evaluates headers with oxdock_types render helpers
+and decl from and to with resolve_bound_arg_at. No Step or Arg types
+in exec remote.
+5. Move import parsing and Describe into binder. Keep
+load_module_file with parse_script_with_modules_and_exports in binder
+and store Arc of BoundStep on ModuleRecord. Route STD Describe
+dynamic lookup through BoundClosure describe_type_in_unit instead of
+native parse_spelling call.
+6. Prebind declaration tags. Replace decl_type String, var_type String,
+Vec SpelledParam on BoundStepKind with binder minted handles such as
+BoundBindId and BoundFuncId or sealed ResolvedTag looked up from
+BoundClosure.
+
+Crate and doc deliverables (per AGENTS.md):
+
+1. Register oxdock-types, oxdock-binder, oxdock-exec in root
+Cargo.toml workspace members plus workspace dependencies.
+2. Create `<crate>/.oxdock/template/` trees for all three crates:
+target.json, values.json, master README template, fragments overview
+with at least one runnable oxdock fence proving the primary use.
+Each target.json maps the shared group to
+`.oxdock/template/shared/header.md.tmpl` and
+`.oxdock/template/shared/footer.md.tmpl` and the master template uses
+`$files.shared.header` and `$files.shared.footer`. No per crate
+header or footer files.
+3. Run `cargo run -p oxdock-render` and commit regenerated READMEs.
+Wire each README and module into the standard std environment fence
+list in docs_conformance, verifying fences parse and execute cleanly.
+Do not wire into the HostModule plugin table (SSH, NET, MARKDOWN).
+
+Done state: oxdock-exec Cargo.toml lists no oxdock-parser. Delete
+architectural_fitness.rs in the same change, or keep a five line
+Cargo.toml assertion that exec never readds the parser dep. Prove with
+attempted raw loop and parse_spelling call in handlers, both rejected
+with E0433, plus sealed constructor fabrication rejected by privacy,
+plus full gates green: workspace tests, clippy all targets all
+features, miri cfg clippy, fmt check, rustdoc warnings deny.
+
+### 8.1 Cut 1 execution record (in progress)
+
+Moved to `oxdock-types` so far, all verbatim plus path updates:
+
+- `constants.rs` (whole file, doc link fixed), `value.rs` (whole file
+  plus tests, `crate_path` retargeted to `::oxdock_types`),
+  `literal.rs` (whole file plus tests), tag leaf (`TypeTag`, `Field`,
+  consts, `union_tag!`, `render_structural`, `render_default_value`,
+  `check_value`, `check_value_at`), command leaf (`Example`,
+  `parse_duration`, `format_duration`, `parse_byte_count`,
+  `format_byte_count`, `strip_digit_separators`, private
+  `join_single_space`), `diagnostics.rs` (12 numeric, render, and
+  shape-check constructors plus keys), `modules.rs` (`ModuleTable`,
+  `ModuleFuncs`, `ExportKind`, `Exports`), `guards.rs` (`Guard`, `Ns`,
+  `ARCH_VALUES`, `GuardExpr`, `WorkspaceTarget`, `EnvLookup`, all guard
+  evaluation and validation plus displays), `ops.rs` (`IoStream`,
+  `IoBinding`, `PipeTarget`, `CompareOp`, `ArithOp`, `MathOp`,
+  `LogicalOp`, displays, `format_compiled_math` now pub), `sites.rs`
+  (`DefSite` plus `new` and `unknown`).
+- `oxdock-parser` keeps spelling machinery (`Spelled`,
+  `parse_spelling`, `canonicalize_spelling`), `Step`, commands, and
+  all parse diagnostics; moved items are `pub use` shims so every
+  existing path keeps compiling.
+- `DefSite::from_step` became the free function
+  `type_binder::def_site_from_step` (inherent impl would violate the
+  orphan rule from the binder side); all call sites migrated.
+- `oxdock-types` registered in workspace members plus
+  `workspace.dependencies`; `oxdock-parser` and `oxdock-core` depend
+  on it. Template tree, rendered README, and `CRATE_FENCE_DOCUMENTS`
+  wiring in `docs_conformance.rs` done; the fence executes green.
+- Landed in Cut 1 (no longer deferred): the one
+  `::oxdock_parser::value::HandleValue` path emitted by
+  `oxdock-func-macro` (line 883) now emits
+  `::oxdock_core::HandleValue`, backed by `pub use
+  oxdock_types::HandleValue;` in `crates/oxdock-core/src/lib.rs`.
+  This severs `oxdock-func-macro` from `::oxdock_parser` now; the
+  exec cut no longer needs to move it.
+- `const_mutation_error` stays in exec with the eval diagnostics and
+  is re-exported at the exec root per the shim surface; it is not
+  moving to types despite its Cut 1 list mention.
+- Verified: `cargo check --workspace`, `cargo test -p oxdock-types`
+  (21 ok, including `guard_analysis_tests` and
+  `guard_algebra_tests` moved from `oxdock-parser/src/ast.rs`),
+  `cargo test -p oxdock-parser` (lib 251 ok), parser
+  integration (303 ok), `cargo test
+  -p oxdock-logic-tests --test docs_conformance crate_readme` ok,
+  full `cargo test --workspace --tests --no-fail-fast` green (every
+  suite 0 failed), `cargo fmt --check` clean, `cargo clippy
+  -p oxdock-types -p oxdock-parser --all-targets --all-features
+  -D warnings` clean, `cargo doc -p oxdock-types -p oxdock-parser`
+  under `-D warnings` clean.
+
+### 8.2 Cut 2 execution record (done)
+
+Lowered `Expr` to `BoundExpr`, so bound expressions carry zero raw
+steps:
+
+- Renamed the placeholder `BoundExpr` (template `{{ ... }}` keys)
+  to `BoundTemplateExpr` across `type_binder.rs`, `args.rs`,
+  `native.rs`, and `tests.rs`, freeing the `BoundExpr` name for the
+  full value mirror.
+- Added `BoundExpr` in `type_binder.rs` mirroring every
+  `oxdock_parser::Expr` variant verbatim, except `Block` which
+  carries `Vec<BoundStep>` lowered through `lower_bound_steps`.
+  Added the total owner `lower_bound_expr` (one `Expr` in, one
+  `BoundExpr` out).
+- `BoundArg::Expr`, `BoundArgPart::Expr`, `BoundStepKind::Set`,
+  `Bind`, `Return`, `While`, `If`, `For`, `Switch`, `Call`,
+  `BoundElseIf`, and `BoundSwitchCase` now hold `BoundExpr`.
+  `lower_bound_arg` and `lower_bound_kind` route every position
+  through `lower_bound_expr`.
+- `evaluate_expr`, `push_exec_expr`, `call_func_value`,
+  `handle_return`, `while_with`, and the `IF`/`SWITCH`/`FOR`
+  selection owners now take `&BoundExpr` or `&[BoundExpr]`.
+  `BoundExpr::Block` dispatches through `block_value` with the
+  inline bound body.
+- `block_value` keeps serving the retained bound body (all four
+  tamper and miss pins pass untouched): the site comes from the
+  inline bound body's first step, the bound body from the existing
+  retention, and the raw mirror from a new `raw` field on
+  `SitedBoundBlock` populated by the existing collector. The raw
+  mirror serves only the raw-dependent driver bits (spans, needles,
+  keeper expiry, compound-arm raw bodies) until Cut 3 stamps spans
+  onto `BoundStep`. `IfBound` and `SwitchBound` raw mirrors stay on
+  parser `Expr` by construction.
+- `mcp.rs` builds `Vec<BoundExpr::Literal>` for tool calls.
+  `resolve_arg_at` (raw remote decl path, Cut 4 scope) lowers
+  inline through `lower_bound_expr`, behavior identical.
+- Verified: `cargo check --workspace` clean, `cargo test
+  -p oxdock-core --lib` (831 ok), full `cargo test --workspace
+  --tests --no-fail-fast` green (one flaky net-plugin sandbox
+  test failed in the full run but passes in isolation and on
+  re-run of its suite), `cargo fmt --check` clean, `cargo clippy
+  -p oxdock-core --all-targets --all-features` under `-D warnings`
+  clean, `cargo doc -p oxdock-core` under `-D warnings` clean.
+- Review follow-up (applied): `BoundExpr` field types now spell
+  `oxdock_types::{Value, CompareOp, ArithOp, MathOp, LogicalOp}`
+  directly instead of the `oxdock_parser` re-export shim, so no
+  shim path leaks into the binder-to-exec contract.
+- Cut 3 must eliminate the transitional debt: delete
+  `SitedBoundBlock.raw` plus `RetainedClosure::value_block_raw`
+  once `steps: &[Step]` leaves the driver, and collapse the dual
+  block lowering (inline `BoundExpr::Block` body plus retained
+  `SitedBoundBlock.body`) into a single owner.
+
+### 8.3 Cut 3 execution record (done)
+
+Stamped spans and needles onto `BoundStep` and drove the
+executor bound-only, deleting every raw slice from the driver:
+
+- Added bound owners in `type_binder.rs`: `bound_bare_module_marker`,
+  `bound_visible_step_number` (flat leaf order, bare markers
+  filtered), `bound_flat_steps` plus `BoundFlatIter`,
+  `bound_body_returns_value`, and `BoundTransferDecl` with
+  `collect_bound_transfer_decls` (raw walk at bind time, `BoundArg`
+  lowered once). `BoundStepKind::RemoteBlock` now carries
+  `wrapped_text` plus `transfers`; `SitedBoundBlock`,
+  `collect_bound_blocks`, and `BoundProgramData.blocks` are deleted.
+  Inline `BoundExpr::Block` bodies execute directly: `block_value`
+  dispatches its own payload with no retention lookup, no raw
+  mirror, and no length tripwire.
+- Added `resolve_bound_arg_state` plus `resolve_bound_arg_at`
+  (site-override for transfers) and
+  `eval_bound_arg_expr_needs_step_ctx` in `args.rs`/`diagnostics.rs`;
+  deleted the raw `ResolveStaticTemplate`, `resolve_static_template`,
+  `resolve_arg_state`, and `resolve_arg_at` owners plus their three
+  retention tests. Deleted `bound_template` in `typing.rs` (retention
+  now write-only for templates; the embedded `BoundTemplate` is the
+  single source).
+- Re-keyed `KeeperExpiry` to bound slices, rewrote
+  `pre_register_assertions` plus `sync_iteration_assert_needles` over
+  flat bound leaves via `resolve_bound_arg_state`, and rewrote
+  `step_error` over `DefSite` plus `bound_visible_step_number`.
+  Deleted `StepView.steps`, `DriveBoundSlice.steps`,
+  `BoundProgramArgs.steps`, `BoundInnerArgs.steps`, and
+  `BoundDispatch.raw`; `drive_bound_slice` walks the folded tree with
+  a bound cursor (no tripwire, no overflow guard: the cursor is
+  derived from the bound tree itself).
+- Rewrote `resolve_io_streams`, `tty_request`, `is_single_run`,
+  `collect_body_bindings`, and `pin_async_keepers` over
+  `BoundStepKind` plus flat bound leaves; `async_block_with` plus
+  `assign_async_with` pin and discharge over the owned bound body.
+  Rewrote `remote.rs` to ship `wrapped_text` plus bound transfers
+  resolved via `resolve_bound_arg_at` (deleted the raw
+  `TransferDecl` collector). Converted the function registry
+  (`FuncDefData`, `define_script`, `define_file_func`, `DefineFunc`,
+  `build_script_entry`, call path, `import.rs` harvests,
+  `RawFuncDef`, `collect_top_funcs`) to bound-only; deleted the raw
+  `body_returns_value` walk.
+- Deleted `RetainedClosure::bound_blocks` plus `bound_block` and
+  `value_block_raw` readers and their closure retention; extended
+  `bound_func_body` search through inline `BoundExpr::Block` bodies
+  so nested value-block `FUNC`s resolve without a separate table.
+  Rewrote the four `bound_block_*` tests into one inline-body pin;
+  deleted the six length-divergence pins (no mirror left to
+  diverge), the three `resolve_static_template` pins, and the raw
+  body-sharing asserts.
+- Verified: `cargo test -p oxdock-core --lib` (819 ok),
+  `architectural_fitness` (21 ok), full `cargo test --workspace
+  --tests --no-fail-fast` green, `cargo fmt --check` clean,
+  `cargo clippy --workspace --all-targets --all-features` under
+  `-D warnings` clean, `cargo doc -p oxdock-core` under
+  `-D warnings` clean.
+
+### 8.4 Cut 3 review remediation (done, verdict FAIL -> PASS)
+
+Addressed every finding in the Cut 3 review (`ee2c3172` audit),
+proving each fail-closed with a temporary violation where noted:
+
+- SEV-1 slice aliasing (`steps.rs`): `DriveBoundSlice` now threads
+  `root: &'b [BoundStep]` alongside the per-frame `bound` slice,
+  initialized to `bound` in `execute_bound_inner` and forwarded
+  unchanged across every `Block` recursion. `StepView.bound` and
+  the `step_error` wrap both take `root`, so keeper discharge,
+  needle sync, and visible numbers key by root position exactly
+  like the retired raw slice did. While verifying, found and
+  fixed a latent cursor bug of the same family: the recursive
+  walker compared the global cursor against the local slice
+  length, which misfires on any nested block; the check is
+  deleted (the cursor is derived from the bound tree itself, so no
+  tripwire can disagree with it).
+- SEV-1 `Block` returns (`type_binder.rs`): `bound_step_returns_value`
+  recurses into `BoundStepKind::Block { body }` and the trailing
+  `_ => false` became an exhaustive 49-variant deny list, so the
+  next body-carrying variant fails compile until classified.
+- SEV-2 `find_in_kind` reachability (`state.rs`): every compound
+  arm now chains `find_in_kind_exprs` as an `.or_else` fallback
+  after its child-body search (never only in `_ =>`), and both
+  wildcards are gone. `find_in_expr` enumerates all 17 `BoundExpr`
+  variants; `find_in_kind_exprs` enumerates all 58 `BoundStepKind`
+  variants including `Prompt`, `Remove`, `Install`, `Symlink`,
+  `Archive`, `Unarchive`, `CopyGit`, `RunExec`,
+  `Timeout.duration`, and `Fail.{code, message}`.
+- Directive 4 cleanup: `resolve_bound_arg_state` lost its unused
+  `site` parameter (two `steps.rs` call sites updated);
+  `McpSession::run_entry_top_level` lost its unused `parsed`
+  parameter (one `mcp.rs` plus two `tests.rs` call sites updated);
+  the uncalled raw `eval_arg_expr_needs_step_ctx` and its two
+  diagnostics assertions are deleted; `BoundTransferDecl.from_workspace`
+  now spells `oxdock_types::WorkspaceTarget`.
+- New regression pins in `exec/tests.rs` (each fails pre-fix,
+  passes post-fix): keeper discharge for a leaf inside a brace
+  block against a root-keyed map; `ENV` mutation inside a brace
+  block updating an outer `ASSERT_CONTAINS stdout` window;
+  error text inside a brace block preceded by `IMPORT [STD]`
+  reporting the exact root visible step number; `Block`-nested
+  `RETURN` counting in `bound_body_returns_value` plus the
+  loud-fallthrough `AWAIT` consequence.
+- Verified: `cargo test -p oxdock-core --lib` (823 ok: 819 plus
+  the 4 new pins), `architectural_fitness` (21 ok), full
+  `cargo test --workspace --tests --no-fail-fast` green (70
+  suites), `cargo fmt --check` clean, `cargo clippy --workspace
+  --all-targets --all-features` under `-D warnings` clean,
+  `cargo doc --workspace --no-deps` under `-D warnings` clean.
+
+### 8.5 Audit hygiene remediation (done, verdict PASS)
+
+Addressed the three non-blocking SEV-3 items from the
+`0740710a` / `67f640dc` / `2cee62b5` / `f4bc576f` audit, which
+confirmed zero SEV-1 and SEV-2 defects:
+
+- Deleted the orphaned `/// One pre-lowered expression-inline
+  block body: the bound mirror of` doc line above `BoundArg`
+  left behind when `SitedBoundBlock` was removed.
+- Folded the redundant one-line aliases `bound_len_flat` and
+  `bound_flat_iter` onto `bound_leaf_count` and
+  `bound_flat_steps`: `bound_visible_step_number` now calls the
+  canonical owners directly, and the two wrappers are deleted.
+- Restored diagnostics unit coverage for
+  `KEY_DSL_EVAL_ARG_EXPR_NEEDS_STEP_CTX`: re-added the key and
+  message assertions for `eval_bound_arg_expr_needs_step_ctx`
+  over `BoundExpr::Env`, so the shared bound key stays covered
+  after the raw owner deletion.
+- Verified: `cargo fmt --check` clean, `cargo clippy --workspace
+  --all-targets --all-features` under `-D warnings` clean,
+  `cargo test --workspace --tests --no-fail-fast` green (71
+  suites), `cargo doc --workspace --no-deps` under `-D warnings`
+  clean.
+
+### 8.6 Cut 6a execution record (done, uncommitted)
+
+Prebound the `Bind` family declaration tags and gated runtime
+trust on consulted import execution:
+
+- Replaced `decl_type: String` with `tag: TypeTag` plus
+  `deps: Vec<ImportSiteId>` on `BoundStepKind::Bind`,
+  `BindAwait`, `BindCapture`, and `BindAsync`. Runtime trusts
+  tags only via `check_prebound_tag_gate` (deps subset of
+  executed), else `dsl.eval.bind_unexecuted_import` fail closed.
+- Threaded `binds` plus `dead` through all lowering
+  (`lower_bound_steps`, `lower_bound_kind`, `lower_bound_expr`,
+  `lower_bound_arg`, `lower_bound_assert_target`,
+  `collect_bound_transfer_decls`). Added `bind_tag_for_site`
+  with fail closed panic for live misses. Dead leaves lower to
+  `TypeTag::Any` with empty deps and never dispatch (driver
+  checks guards first).
+- Added `ImportFrame.sites` recording for non unit top imports
+  in walk order. Added per word consulted provider snapshots
+  (`spelling_words`, `directive_provides_word`,
+  `word_provider_sites`, `bind_dep_sites`) with frame shadowing
+  unit top per word. Platform dead imports are excluded via
+  `guard_platform_dead` in `oxdock-types`; lone dead type
+  imports still fail closed.
+- Fixed `step_decl_binding` to peel single command `WithIo`
+  wrappers so scope slots and bind rows stay aligned for
+  wrapped binds.
+- Rewrote capture, async, and await fallback tests as site
+  independence pins (mismatched step site still binds through
+  the prebound tag). Repointed the 4 skipped import tests to
+  the gate key. Added `guard_platform_dead` host aware unit
+  coverage in `oxdock-types` plus key and message coverage for
+  `eval_bind_unexecuted_import`.
+- Verified: `cargo test -p oxdock-core --lib` (823 ok),
+  `oxdock-core --test integration` (683 ok),
+  `architectural_fitness` (21 ok), `cargo test -p oxdock-types`
+  (22 ok), `cargo fmt --check` clean, `cargo clippy --workspace
+  --all-targets --all-features -D warnings` clean, `cargo doc
+  --workspace --no-deps -D warnings` clean.
+
+### 8.7 Cut 6a audit remediation (done, uncommitted)
+
+Addressed the Cut 6a review (collision, transitive alias,
+disjunction, dead transfer, WithIo descent):
+
+- Fixed `(DefSite, name)` collision with a per unit cursor in
+  lowering (`HashMap<(DefSite, String), usize>` threaded through
+  `lower_bound_expr`, `lower_bound_arg`,
+  `lower_bound_assert_target`, `lower_bound_kind`,
+  `lower_bound_from_lowered`, plus `lower_bound_steps_with_cursor`
+  sharing across depths). `bind_tag_for_site` consumes the next
+  unconsumed `is_bind` row in walk order (inner bodies before the
+  outer header, matching the walk), so repeated `(0, 0)` binds
+  resolve distinctly. Added `is_bind` to `BoundBind` to keep `For`
+  headers and untyped reads out of the Bind lookup. Stamped
+  enclosing statement coordinates onto inner steps in
+  `parse_timeout_single`, `parse_isolated_single`,
+  `parse_async_single`, `parse_let_async_rhs`, and
+  `parse_with_io_element`.
+- Replaced flat `Vec<ImportSiteId>` deps with CNF
+  `Vec<PreboundTagDep>` (`ImportAny(Vec<ImportSiteId>)` plus
+  `LocalAlias(String)`). `bind_dep_sites` parses the spelling and
+  collects clauses recursively: bare names expand local aliases
+  transitively with cycle protection, qualified `ALIAS::BASE`
+  gates the alias namespace only, generics and unions recurse.
+  Bare providers are shape filtered against the resolved word
+  tag (unknown shapes kept); alias providers form OR groups
+  across frames else unit top, with platform dead exclusion and
+  dead fallback for fail closed. `check_prebound_tag_gate`
+  requires every clause (any site per `ImportAny`, liveness per
+  `LocalAlias` via `live_local_aliases`).
+- Fixed `collect_bound_transfer_decls` to return early on
+  `dead || !step_live(step)`, so statically dead `[bool:false]`
+  steps inside `REMOTE` never lower and never hit the fail closed
+  lookup.
+- Verified `WithIo` peeling: `step_decl_binding` plus
+  `child_bodies` delegation already peel `WithIo` in both scope
+  and bind walks, and `collect_kind_refs` peels explicitly, so
+  wrapped binds declare outer plus inner rows. Added hand-built
+  coverage proving it.
+- Added regression tests: distinct isolated blocks, synthetic
+  `(0, 0)` sibling blocks, transitive `LOCAL = EXT` skipped
+  import fail closed, disjoint `[not(env:PROD)]` plus
+  `[env:PROD]` same shape success under both branches, nested
+  shape filtered shadow skip, dead remote transfer lowering
+  without panic, hand-built `WithIo` wrapped async bind with
+  inner let. Parser rejects guarded `TYPE`, so the guarded alias
+  case is covered by parse rejection rather than the gate.
+- Verified: `cargo test -p oxdock-core --lib` (830 ok),
+  `oxdock-core --test integration` (683 ok),
+  `architectural_fitness` (21 ok), `cargo test -p oxdock-types`
+  (22 ok), `cargo test --workspace --tests --no-fail-fast`
+  green, `cargo fmt --check` clean, `cargo clippy --workspace
+  --all-targets --all-features -D warnings` clean, `cargo doc
+  --workspace --no-deps -D warnings` clean.
+
+### 8.8 Cut 6a second audit remediation (done, uncommitted)
+
+Closed the conjunction collapse, per-site shape, shadowing,
+cursor, and fail-open gaps:
+
+- Preserved CNF conjunction in `push_import_any`: removed the
+  trailing merge, deduping only identical clauses, so
+  `MAP<a: A, b: B>` and `A | B` keep separate `ImportAny`
+  requirements. Added a conjunctive multi-import gate test.
+- Recorded per-site directive outputs in
+  `BindState::site_frames` (unit-top precomputed, walked imports
+  recorded). `shape_for_site` and alias resolution read the
+  site's own entry, never the overwritten scope map. `bare` and
+  alias providers use innermost frame shadowing (rev walk, stop
+  at first provider), with per-site shape filtering for both
+  bare and `ALIAS::BASE` (base membership checked, qualified
+  shape resolved per site). `collect_spelling_deps` checks frame
+  harvests before unit-top locals, so block imports shadow
+  same-named `TYPE` aliases. Added same-scope, alias, and
+  shadowed-local fail-closed pins plus `IF` branch cursor pin.
+- Rewrote transfers from the lowered bound body
+  (`collect_bound_transfer_decls_from_bound` cloning `from`/`to`,
+  skipping unsatisfiable guards and literal-false `IF`
+  branches), eliminating the raw re-lowering pass and cursor
+  reset. `RemoteBlock` lowers once and collects from the bound
+  body.
+- Closed the fail-open `LocalAlias` branch by reusing the
+  existing `is_live_local_alias` (which fails closed on missing
+  retention). Fixed the shadow test to use an unguarded LET
+  asserting the gate key; block-guarded `TYPE` and duplicate
+  alias cases are pinned at parse rejection (fail-closed before
+  binding).
+- Verified: `cargo test -p oxdock-core --lib` (836 ok),
+  `oxdock-core --test integration` (683 ok),
+  `architectural_fitness` (21 ok), `cargo test -p oxdock-types`
+  (22 ok), `cargo test --workspace --tests --no-fail-fast`
+  green, `cargo fmt --check` clean, `cargo clippy --workspace
+  --all-targets --all-features -D warnings` clean, `cargo doc
+  --workspace --no-deps -D warnings` clean.
+
+### 8.9 Cut 6a third audit remediation (done, uncommitted)
+
+Closed the cursor-order, transfer-guard, shape-isolation, and
+namespace-shadow gaps plus the missing regression pins:
+
+- Ordered `(0, 0)` cursor consumption to match the walk:
+  `If` lowers its head cond plus every `ELSE IF` cond before any
+  arm body, and `Switch` lowers its discriminant plus every case
+  value list before any arm body. `child_bodies` lists
+  expression-inline block bodies (top-level only, in immediate
+  expression order) before arm bodies, so the scope walk and the
+  bind walk visit cond and case-value blocks before arms exactly
+  like the lowering consumes them. `Bind` value-block and `ASYNC`
+  bodies were already inner-first on both sides and stay so.
+- Forwarded `guarded` through `BoundStepKind::Block` in the
+  transfer collector: an unguarded brace block wrapping
+  `--from-host` `COPY` records `unconditional == true`
+  (fail-fast), a guarded one records `false` (best-effort skip).
+  Every other nesting shape still forces conditional.
+- Isolated `shape_for_site` from the importing unit's locals by
+  resolving through the site's own targets under an empty unit
+  key, and dropped the dead builtin fallback. A same-named
+  unit-top `TYPE` alias can never shadow the site's own harvest
+  shape.
+- Shadowed alias providers by namespace alone: the winning frame
+  is the innermost frame providing the alias regardless of base,
+  with base and shape filtering applied only within the winning
+  level. Unit-top mirrors the same namespace rule.
+- Added five regression pins in `exec::tests`: disjoint
+  conflicting same-scope harvests fail closed (static ambiguous
+  preempts the gate, never leaking a shape); skipped host
+  harvest `TYPE DEMO_TYPE FROM "DEMO"` fails at the gate key;
+  platform-dead inner harvest shadowing a unit-top local fails at
+  the gate key with an `INT` value (static passes, gate fails);
+  `(0, 0)` same-name binds for value blocks, `ASYNC` bodies, and
+  `IF` cond blocks plus arm bodies bind distinctly with exact
+  values; guarded versus unguarded brace-block transfers record
+  the correct `unconditional` flag.
+- Verified: `cargo test -p oxdock-core --lib` 841 ok (836 prior
+  plus 5 new), `cargo test --workspace --tests` 71 suites ok 0
+  failed, `cargo clippy --workspace --all-targets -D warnings`
+  clean, `cargo fmt --check` clean. Rustdoc `-D warnings` clean,
+  `docs_conformance` 10 passed (9 prior plus the new
+  `example_fence_meta_contains_no_backticks` pin).
+
+### 8.10 Fence-info backtick corruption fix (done, uncommitted)
+
+Corrected the §8.9 rustdoc diagnosis: the
+`invalid_rust_codeblocks` failure was not pre-existing. It was
+introduced with the `undeclared env guard fails` example whose
+`fence_meta` embedded backticks around the env name, which is
+illegal in a CommonMark backtick-fence info string. The broken
+opener parsed as paragraph text, its closer opened an unlabeled
+Rust block swallowing `**Expected error:**` through the
+`INHERIT_ENV` example, failing rustdoc and blinding
+`extract_fenced_blocks` for both examples.
+
+- `commands.rs`: `undeclared env guard fails` `fence_meta` is now
+  `expect_error:"env:OXDOCK_DOC_NO_SUCH_GUARD"`, matching the
+  backtick-free convention of the `ECHO` and `ISOLATED`
+  env-diagnostic examples. Regenerated
+  `generated/command-body.md.tmpl`, `README.md`,
+  `command_reference.md`, and `crate_docs.md`; zero backticks
+  remain in any `oxdock` fence info string.
+- `docs_conformance.rs`: new `example_fence_meta_contains_no_backticks`
+  test asserts over `all_metadata()`, `all_structural_metadata()`
+  (via `all_metadata`), and `builtin_function_metas()` that no
+  `Example.fence_meta` contains a backtick, so no future example
+  can rebreak the fence.
+- Minor hygiene: dropped the dead `base: &str` parameter from
+  `frame_has_alias_provider` and `unit_top_has_alias_provider`
+  (namespace-only shadowing), and tied
+  `StepKind::walk_exprs<'a>(&'a self, ... FnMut(&'a Expr))` so
+  `child_bodies` collects expression blocks directly with no
+  `unsafe` pointer vector.
+- Verified: `RUSTDOCFLAGS="-D warnings" cargo doc --workspace
+  --no-deps` clean, `cargo test -p oxdock-logic-tests --test
+  docs_conformance` 10 passed, `cargo test --workspace --tests`
+  71 suites ok 0 failed, `cargo clippy --workspace --all-targets
+  -D warnings` clean, `cargo fmt --check` clean.
+
+### 8.11 Cut 6 For-header prebinding (done, uncommitted)
+
+Prebound `FOR` loop headers, completing the `Bind` family pattern
+for iteration declarations:
+
+- `BoundStepKind::For` now carries `key_tag: Option<TypeTag>`
+  plus `key_deps`, `var_tag: TypeTag` plus `var_deps` instead
+  of `key_type: Option<String>` and `var_type: String`. Runtime
+  trusts the tags via `check_prebound_tag_gate` with no spelling
+  re-resolve. Untyped keys lower as `None` with empty deps and
+  iterate positionally (`INT` for lists, `STRING` for maps).
+- `BoundBind` gains `is_for: bool` (true for loop headers,
+  false otherwise). The lowering cursor key becomes
+  `(DefSite, String, bool)` where the flag separates `Bind`
+  and `For` rows, so same `(site, name)` declarations consume
+  independently. `bind_tag_for_site` uses `false`,
+  new `for_tag_for_site` uses `true` with the same walk-order
+  consumption rule. Untyped keys still consume their walk row
+  to keep the cursor aligned.
+- `ForDrive` and `ForLoopBound` carry tag references plus deps
+  instead of spelling strings. `for_with` checks both gates
+  before declaring iteration vars. Deleted the now-unused
+  `resolve_for_key_tag` owner plus `bound_bind_tag_or_resolve`
+  and `verified_unit_top_bind_tag`; narrowed
+  `unit_top_bind_tag` to `#[cfg(test)]` as a retention oracle.
+- Tests: rewrote `for_loop_serves_bound_tags_without_spelling`
+  to construct `BoundStepKind::For` directly with prebound tags
+  (mismatched site still binds since the tag rides the kind,
+  like `Bind`; unexecuted `ImportAny` fails with
+  `dsl.eval.bind_unexecuted_import`). Retargeted
+  `block_for_skipped_import_fails_closed_after_env_flip` from
+  `dsl.typing.unknown` to the gate key.
+- Verified: `cargo test -p oxdock-core --lib` 841 ok,
+  `cargo test --workspace --tests` green (0 failed),
+  `cargo clippy --workspace --all-targets -D warnings` clean,
+  `cargo fmt --check` clean, `RUSTDOCFLAGS="-D warnings"
+  cargo doc --workspace --no-deps` clean.
+
+### 8.12 Cut 6 audit remediation (done, uncommitted)
+
+- Exposed `collect_top_block_bodies` as `pub(crate)` in
+  `import.rs` and walked `For.in_expr` inline blocks first in
+  both `walk_leaf` and `walk_program_leaf`, in `current` scope
+  before the header child scope and rows. `lower_bound_kind`
+  for `For` now lowers `in_expr` before `for_tag_for_site`
+  and body after, so walk and lowering share
+  `in_expr` then header then body order.
+- Gated list `key_deps` once upfront in `for_with` alongside
+  `val_deps`, resolving the list key tag once before the loop
+  and the map key tag once before the map loop. Empty lists
+  now fail closed with `dsl.eval.bind_unexecuted_import`.
+- Routed `for_loop_serves_bound_tags_without_spelling`
+  through `lower_bound_kind` with `MISSING` spellings, covering
+  typed list and map headers, untyped-key cursor alignment,
+  and same `(0, 0)` `LET` plus `FOR` cursor independence.
+  Added `for_in_expr_block_bodies_bind_before_header`
+  covering parsed plus zeroed `(0, 0)` nested `FOR` in
+  `in_expr` with `in_expr` before header consumption.
+- Verified: `cargo test -p oxdock-core --lib` 842 ok,
+  `cargo test --workspace --tests` green (0 failed),
+  `cargo clippy --workspace --all-targets -D warnings` clean,
+  `cargo fmt --check` clean, `RUSTDOCFLAGS="-D warnings"
+  cargo doc --workspace --no-deps` clean.
+
+### 8.13 Cut 6 wrapped `FOR` remediation (done, uncommitted)
+
+- Added `peeled_for_kind` plus `PeeledFor` alias in
+  `type_binder.rs` stripping outer `WithIo` and
+  `Bind(Capture)` layers. `walk_leaf` and
+  `walk_program_leaf` match the peeled header, read
+  `in_expr` blocks directly from the peeled `in_expr`,
+  push the loop child scope and `is_for` rows, then bind
+  the outer capture handle after the loop rows without
+  re-walking bodies, matching `lower_bound_kind`
+  (`WithIo` recursion plus `Capture` before outer tag).
+- Added `wrapped_for_with_io_and_capture_bind` (hand-built
+  `WithIo(For)` simple plus `WithIo(For(Block))` via
+  parsed wrap, plus `Bind(Capture(For))` capturing
+  `hi` twice) and `zeroed_for_in_expr_runs_end_to_end`
+  (parsed then zeroed sites end to end).
+- Verified: `cargo test -p oxdock-core --lib` 844 ok,
+  `cargo test --workspace --tests` green (0 failed),
+  `cargo clippy --workspace --all-targets -D warnings` clean,
+  `cargo fmt --check` clean, `RUSTDOCFLAGS="-D warnings"
+  cargo doc --workspace --no-deps` clean.
+
+### 8.14 Site-zeroing helper dedup (done, uncommitted)
+
+- Deleted nested `zero_sites` plus `zero_kind` plus `zero_expr`
+  inside `zero_zero_nested_and_branched_binds_consume_in_walk_order`
+  and reused module-level `zero_step_sites` (plus `zero_kind_sites`
+  plus `zero_expr_sites`) for all three call sites.
+- Verified: `cargo test -p oxdock-core --lib` 844 ok,
+  `cargo test --workspace --tests` 71 suites ok 0 failed,
+  `cargo clippy --workspace --all-targets -D warnings` clean,
+  `cargo fmt --check` clean.
+
+### 8.15 Cut 6 FuncDef prebinding (done, uncommitted)
+
+- Added `BoundFuncParam` (`name` plus `tag` plus `deps` plus
+  `optional`) and changed `BoundStepKind::FuncDef` to carry
+  `params: Vec<BoundFuncParam>` plus `return_tag: TypeTag` plus
+  `return_deps`, with no spelling strings for runtime to re-resolve.
+- Extended `BoundBind` with `is_func` and the lowering cursor to
+  `(DefSite, String, u8)` (`0` bind, `1` for, `2` func param,
+  `3` func return). Added `func_param_tag_for_site`,
+  `func_return_tag_for_site`, plus `func_return_row_name`
+  (`{func}::\\0return` synthetic, dummy `SlotId(u32::MAX)` since
+  returns declare no variable).
+- `walk_program_leaf` for `FuncDef` resolves each param via
+  `resolve_func_param_tag` (merged views plus declaration gate
+  plus optional zero-value proof) and the return via
+  `resolve_func_return_tag` (return gate allowing `VOID`), pushing
+  `is_func` rows in walk order. `lower_bound_kind` consumes them
+  in order, dead leaves lower as `Any`.
+- `handlers::define_func` gates every param plus the return via
+  `check_prebound_func_param_gate` plus
+  `check_prebound_func_return_gate` (distinct keys
+  `dsl.eval.bind_unexecuted_func_param` plus
+  `dsl.eval.bind_unexecuted_func_return`, messages name the
+  `FUNC` header, never `LET`), builds `resolved` from the prebound
+  tags, validates `check_script_param_tags`, and renders the
+  canonical return spelling from the tag for retention. The
+  `owner_unit` binding stays live (used by the jail-seal bucket
+  lookup). No `bound_func_sig_or_resolve_for_unit` fallback on the
+  direct definition path. Harvest and frame-walk paths keep the
+  retained sig fallback until Cut 5 moves import parsing into the
+  binder.
+- `walk_program_leaf` zips `params.iter()` with the linked
+  `param_frame` (slot order matches param order by construction),
+  collects `resolved_params`, and calls
+  `check_script_param_tags` at bind time.
+- Tests: rewrote `define_func_serves` plus `define_nested` to
+  prebound binds with `MISSING` spellings (site independence plus
+  `ImportAny(999)` gate fail-closed with `FUNC` subject pins),
+  restored `define_nested` registry plus `list_functions` plus
+  `describe_function` assertions, added
+  `define_func_return_gate_fails_closed_without_param_deps`
+  (params clean, return gated, proves the return gate alone fails
+  closed with no `LET $` in the message), fixed
+  `retention_sources` to lower with `STRING` binds, fixed lib
+  lowerings in `import_file` plus `import_funcs` seeded states
+  with `INT` plus `STRING` func binds, retargeted
+  `retained_closure_skipped_import_func` plus
+  `nested_func_skipped_import` to the func-param gate key with
+  `FUNC` subject pins, bumped
+  `all_binds_cover_nested_scopes_with_slots` from 3 to 5 rows.
+- Verified: `cargo test -p oxdock-core --lib` 845 ok,
+  `cargo test --workspace --tests --no-fail-fast` green 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings` clean,
+  `cargo fmt --check` clean, `RUSTDOCFLAGS="-D warnings"
+  cargo doc --workspace --no-deps` clean.

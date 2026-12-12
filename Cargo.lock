@@ -1448,6 +1448,7 @@ dependencies = [
  "oxdock-process",
  "oxdock-pty",
  "oxdock-sys-test-utils",
+ "oxdock-types",
  "oxdock-utils",
  "proptest",
  "rand",
@@ -1647,8 +1648,7 @@ dependencies = [
  "indoc",
  "line-ending",
  "oxdock-diagnostics",
- "oxdock-func-macro",
- "oxdock-pipe",
+ "oxdock-types",
  "proc-macro2",
  "pulldown-cmark",
  "quote",
@@ -1753,6 +1753,15 @@ dependencies = [
 [[package]]
 name = "oxdock-sys-test-utils"
 version = "0.51.0-alpha"
+
+[[package]]
+name = "oxdock-types"
+version = "0.51.0-alpha"
+dependencies = [
+ "oxdock-diagnostics",
+ "oxdock-func-macro",
+ "oxdock-pipe",
+]
 
 [[package]]
 name = "oxdock-utils"

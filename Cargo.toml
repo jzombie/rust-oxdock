@@ -15,6 +15,7 @@ members = [
     "crates/oxdock-parser",
     "crates/oxdock-pty",
     "crates/oxdock-remote-proto",
+    "crates/oxdock-types",
     "crates/oxdock-utils",
     "crates/plugins/oxdock-markdown-plugin",
     "crates/plugins/oxdock-net-plugin",
@@ -91,6 +92,7 @@ oxdock-pty = { path = "crates/oxdock-pty", version = "0.51.0-alpha" }
 oxdock-remote-proto = { path = "crates/oxdock-remote-proto", version = "0.51.0-alpha" }
 oxdock-ssh-plugin = { path = "crates/plugins/oxdock-ssh-plugin", version = "0.51.0-alpha" }
 oxdock-sys-test-utils = { path = "crates/sys/oxdock-sys-test-utils", version = "0.51.0-alpha" }
+oxdock-types = { path = "crates/oxdock-types", version = "0.51.0-alpha" }
 oxdock-utils = { path = "crates/oxdock-utils", version = "0.51.0-alpha" }
 portable-pty = "0.9"
 proc-macro2 = "1.0.107"

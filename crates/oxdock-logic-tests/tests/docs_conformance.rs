@@ -15,6 +15,13 @@ const CRATE_DOCS_NAME: &str = "oxdock/docs/crate_docs.md";
 /// command reference, the `oxdock` README mirrors the shared sections
 /// without bundling it, and the crate docs feed rustdoc.
 const FENCE_DOCUMENTS: &[&str] = &[README_NAME, OXDOCK_README_NAME];
+/// Leaf-crate READMEs under conformance: generated crate references
+/// whose oxdock fences execute end to end with the standard module
+/// set. Kept separate from FENCE_DOCUMENTS (workspace command
+/// reference) and from the plugin table (HostModule fences need their
+/// modules and network): these crates document leaf vocabulary, so
+/// plain execution proves their fences.
+const CRATE_FENCE_DOCUMENTS: &[&str] = &["crates/oxdock-types/README.md"];
 const ANCHOR_DOCUMENTS: &[&str] = &[README_NAME, OXDOCK_README_NAME, CRATE_DOCS_NAME];
 
 fn repo_root() -> Result<String> {
@@ -290,6 +297,42 @@ fn readme_snippets_parse_and_cover_every_command() -> Result<()> {
             bodies.contains(marker),
             "{README_NAME}: DSL reference must document structural feature '{marker}'"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn example_fence_meta_contains_no_backticks() -> Result<()> {
+    // CommonMark §4.5: info strings on backtick code fences cannot
+    // contain backticks. A backtick inside `fence_meta` inverts the
+    // fence (the intended closer opens an unlabeled Rust block),
+    // corrupting rendered docs and blinding `extract_fenced_blocks`.
+    // Every command, structural statement, and builtin function
+    // example rides this one owner so no future example can rebreak
+    // the fence.
+    for meta in oxdock_parser::all_metadata() {
+        for example in meta.examples {
+            if let Some(fence) = example.fence_meta {
+                assert!(
+                    !fence.contains('`'),
+                    "command '{}' example '{}' fence_meta must not contain backticks: {fence:?}",
+                    meta.name,
+                    example.name
+                );
+            }
+        }
+    }
+    for meta in oxdock_core::builtin_function_metas() {
+        for example in meta.examples {
+            if let Some(fence) = example.fence_meta {
+                assert!(
+                    !fence.contains('`'),
+                    "function '{}' example '{}' fence_meta must not contain backticks: {fence:?}",
+                    meta.name,
+                    example.name
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -579,6 +622,26 @@ fn readme_anchors_resolve() -> Result<()> {
 fn readme_snippets_execute_as_documented() -> Result<()> {
     pin_doc_cache_dir()?;
     for name in FENCE_DOCUMENTS {
+        for block in load_blocks(name)? {
+            execute_block(&block, name).with_context(|| {
+                format!(
+                    "{name}: while executing example opened at line {}",
+                    block.line_no
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "examples execute real processes (RUN/ASYNC RUN/git) against host tempdirs"
+)]
+fn crate_readme_snippets_execute_as_documented() -> Result<()> {
+    pin_doc_cache_dir()?;
+    for name in CRATE_FENCE_DOCUMENTS {
         for block in load_blocks(name)? {
             execute_block(&block, name).with_context(|| {
                 format!(

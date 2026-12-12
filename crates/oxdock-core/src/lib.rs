@@ -8,6 +8,7 @@ pub use oxdock_parser::{
     all_metadata, all_structural_metadata, lower_command,
 };
 pub use oxdock_process::ProcessManager;
+pub use oxdock_types::HandleValue;
 
 /// Parse a script using the production `lower_command` dispatcher.
 /// The typed `ParseError` lifts into a `Diagnostic` at this boundary

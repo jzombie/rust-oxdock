@@ -10,34 +10,18 @@ use super::closure::{LoweredStep, SitedDirective, UnitId};
 /// scope-key, and retention call sites cannot transpose the pair.
 /// Copy for cheap key threading; no `Default` so synthetic `(0, 0)`
 /// origins stay explicit via `unknown()` at each call site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct DefSite {
-    pub line: usize,
-    pub col: usize,
-}
+pub use oxdock_types::sites::DefSite;
 
-impl DefSite {
-    pub fn new(line: usize, col: usize) -> Self {
-        Self { line, col }
-    }
-
-    /// Synthetic origin for unit roots and unbalanced drains:
-    /// hand-built steps with no coordinates land here too.
-    pub fn unknown() -> Self {
-        Self { line: 0, col: 0 }
-    }
-
-    pub fn from_step(step: &oxdock_parser::Step) -> Self {
-        Self {
-            line: step.line,
-            col: step.col,
-        }
-    }
+/// Definition site of one parsed step. Free function (not a method):
+/// `DefSite` lives in `oxdock-types`, which never sees a parser
+/// `Step`, so the projection stays at the crate that links both.
+pub fn def_site_from_step(step: &oxdock_parser::Step) -> DefSite {
+    DefSite::new(step.line, step.col)
 }
 
 /// One pre-segmented inline template: literal spans already
 /// unescaped, environment reads pre-split, expression bodies
-/// pre-classified into owned `BoundExpr` once. The binder owns
+/// pre-classified into owned `BoundTemplateExpr` once. The binder owns
 /// segmentation plus the DSL `push_unescaped_template_text` flavor
 /// once, so the runtime never re-scans the source string;
 /// `expand_bound_template` iterates these parts snapshot-pure.
@@ -54,7 +38,7 @@ pub struct BoundTemplate {
 pub enum BoundTemplatePart {
     Lit { text: String },
     Env { key: String, script_only: bool },
-    Expr { expr: BoundExpr },
+    Expr { expr: BoundTemplateExpr },
 }
 
 /// One pre-bound inline expression: the owned classification of a
@@ -70,7 +54,7 @@ pub enum BoundTemplatePart {
 /// reader matches this enum directly and never re-classifies, so
 /// bind-time and run-time shapes agree by construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BoundExpr {
+pub enum BoundTemplateExpr {
     Empty,
     Dollar {
         base: String,
@@ -103,6 +87,131 @@ pub enum BoundExpr {
     },
 }
 
+/// One pre-bound value expression: the owned mirror of
+/// `oxdock_parser::Expr` with zero raw steps. Every variant clones
+/// verbatim except `Block`, which lowers recursively through
+/// `lower_bound_steps`, so bound expressions never name
+/// `oxdock_parser::Step`. Lowering is infallible and total: one
+/// `Expr` in, one `BoundExpr` out.
+#[derive(Debug, Clone)]
+pub enum BoundExpr {
+    Literal(oxdock_types::Value),
+    Var {
+        name: String,
+    },
+    ConstRef {
+        alias: String,
+        name: String,
+        keys: Vec<String>,
+    },
+    Env(String),
+    KeyPath {
+        base: String,
+        keys: Vec<String>,
+    },
+    List(Vec<BoundExpr>),
+    Map(Vec<(String, BoundExpr)>),
+    Block(Vec<BoundStep>),
+    Call {
+        name: String,
+        args: Vec<BoundExpr>,
+    },
+    Inspect {
+        name: String,
+    },
+    Compare {
+        op: oxdock_types::CompareOp,
+        left: Box<BoundExpr>,
+        right: Box<BoundExpr>,
+    },
+    Arithmetic {
+        op: oxdock_types::ArithOp,
+        left: Box<BoundExpr>,
+        right: Box<BoundExpr>,
+    },
+    CompiledMath(Vec<oxdock_types::MathOp>),
+    FreshPipe,
+    UnsignedIntBoundary(u64),
+    Not(Box<BoundExpr>),
+    Logical {
+        op: oxdock_types::LogicalOp,
+        left: Box<BoundExpr>,
+        right: Box<BoundExpr>,
+    },
+}
+
+/// Single lowering owner for one value expression: verbatim for
+/// every leaf, recursive for `List`, `Map`, `Call` args, unary and
+/// binary operands, and `Block` bodies (which lower through
+/// `lower_bound_steps`). One `Expr` in, one `BoundExpr` out.
+/// `cursor` tracks per `(site, name)` consumption for the `Bind`
+/// family, so repeated `(0, 0)` declarations bind in walk order
+/// instead of colliding on the first row.
+pub(crate) fn lower_bound_expr(
+    expr: &oxdock_parser::Expr,
+    binds: &[BoundBind],
+    cursor: &mut HashMap<(DefSite, String, u8), usize>,
+    dead: bool,
+) -> BoundExpr {
+    use oxdock_parser::Expr as Raw;
+    match expr {
+        Raw::Literal(v) => BoundExpr::Literal(v.clone()),
+        Raw::Var { name } => BoundExpr::Var { name: name.clone() },
+        Raw::ConstRef { alias, name, keys } => BoundExpr::ConstRef {
+            alias: alias.clone(),
+            name: name.clone(),
+            keys: keys.clone(),
+        },
+        Raw::Env(key) => BoundExpr::Env(key.clone()),
+        Raw::KeyPath { base, keys } => BoundExpr::KeyPath {
+            base: base.clone(),
+            keys: keys.clone(),
+        },
+        Raw::List(items) => BoundExpr::List(
+            items
+                .iter()
+                .map(|e| lower_bound_expr(e, binds, cursor, dead))
+                .collect(),
+        ),
+        Raw::Map(entries) => BoundExpr::Map(
+            entries
+                .iter()
+                .map(|(key, value)| (key.clone(), lower_bound_expr(value, binds, cursor, dead)))
+                .collect(),
+        ),
+        Raw::Block(body) => {
+            BoundExpr::Block(lower_bound_steps_with_cursor(body, binds, cursor, dead))
+        }
+        Raw::Call { name, args } => BoundExpr::Call {
+            name: name.clone(),
+            args: args
+                .iter()
+                .map(|e| lower_bound_expr(e, binds, cursor, dead))
+                .collect(),
+        },
+        Raw::Inspect { name } => BoundExpr::Inspect { name: name.clone() },
+        Raw::Compare { op, left, right } => BoundExpr::Compare {
+            op: *op,
+            left: Box::new(lower_bound_expr(left, binds, cursor, dead)),
+            right: Box::new(lower_bound_expr(right, binds, cursor, dead)),
+        },
+        Raw::Arithmetic { op, left, right } => BoundExpr::Arithmetic {
+            op: *op,
+            left: Box::new(lower_bound_expr(left, binds, cursor, dead)),
+            right: Box::new(lower_bound_expr(right, binds, cursor, dead)),
+        },
+        Raw::CompiledMath(ops) => BoundExpr::CompiledMath(ops.clone()),
+        Raw::FreshPipe => BoundExpr::FreshPipe,
+        Raw::UnsignedIntBoundary(n) => BoundExpr::UnsignedIntBoundary(*n),
+        Raw::Not(inner) => BoundExpr::Not(Box::new(lower_bound_expr(inner, binds, cursor, dead))),
+        Raw::Logical { op, left, right } => BoundExpr::Logical {
+            op: *op,
+            left: Box::new(lower_bound_expr(left, binds, cursor, dead)),
+            right: Box::new(lower_bound_expr(right, binds, cursor, dead)),
+        },
+    }
+}
+
 /// Call-site scope view for one static template read: the
 /// executing unit plus the dispatch site. Bundled (never a bare
 /// pair) so unit and site cannot transpose at the retention
@@ -120,7 +229,7 @@ pub struct ScopeViewId {
 /// through the shared parser owner and maps `Env` / `ScriptEnv`
 /// directly to `BoundTemplatePart::Env` (trimmed key plus the
 /// script-only flag) and every remaining shape to
-/// `BoundTemplatePart::Expr` with its owned `BoundExpr`. Module-less
+/// `BoundTemplatePart::Expr` with its owned `BoundTemplateExpr`. Module-less
 /// `FUNC(...)` heads land as `Bare` without an arg split (they
 /// share the missing-key diagnostic); malformed `$` paths land as
 /// `Invalid`, never as `Dollar`. Lowering is infallible and
@@ -137,65 +246,65 @@ pub(crate) fn lower_placeholder(key: &str) -> BoundTemplatePart {
             script_only: true,
         },
         PlaceholderKey::Empty => BoundTemplatePart::Expr {
-            expr: BoundExpr::Empty,
+            expr: BoundTemplateExpr::Empty,
         },
         PlaceholderKey::Dollar(rest) => match oxdock_parser::template::parse_var_path(rest) {
             Some(path) => {
                 let mut segments = path.into_iter();
                 match segments.next() {
                     Some(base) => BoundTemplatePart::Expr {
-                        expr: BoundExpr::Dollar {
+                        expr: BoundTemplateExpr::Dollar {
                             base,
                             keys: segments.collect(),
                         },
                     },
                     None => BoundTemplatePart::Expr {
-                        expr: BoundExpr::Invalid {
+                        expr: BoundTemplateExpr::Invalid {
                             rest: rest.to_string(),
                         },
                     },
                 }
             }
             None => BoundTemplatePart::Expr {
-                expr: BoundExpr::Invalid {
+                expr: BoundTemplateExpr::Invalid {
                     rest: rest.to_string(),
                 },
             },
         },
         PlaceholderKey::DollarQualified { alias, name, keys } => BoundTemplatePart::Expr {
-            expr: BoundExpr::DollarQualified {
+            expr: BoundTemplateExpr::DollarQualified {
                 alias: alias.to_string(),
                 name: name.to_string(),
                 keys,
             },
         },
         PlaceholderKey::Invalid(rest) => BoundTemplatePart::Expr {
-            expr: BoundExpr::Invalid {
+            expr: BoundTemplateExpr::Invalid {
                 rest: rest.to_string(),
             },
         },
         PlaceholderKey::ConstRef { .. }
         | PlaceholderKey::KeyPath { .. }
         | PlaceholderKey::Var(_) => BoundTemplatePart::Expr {
-            expr: BoundExpr::BareSigil {
+            expr: BoundTemplateExpr::BareSigil {
                 key: key.trim().to_string(),
             },
         },
         PlaceholderKey::Bare(bare) => BoundTemplatePart::Expr {
-            expr: BoundExpr::Bare {
+            expr: BoundTemplateExpr::Bare {
                 key: bare.to_string(),
             },
         },
         PlaceholderKey::Call(call) => match call.module {
             Some(module) => BoundTemplatePart::Expr {
-                expr: BoundExpr::Call {
+                expr: BoundTemplateExpr::Call {
                     module: module.to_string(),
                     name: call.name.to_string(),
                     args: oxdock_parser::template::split_placeholder_args(call.args_raw),
                 },
             },
             None => BoundTemplatePart::Expr {
-                expr: BoundExpr::Bare {
+                expr: BoundTemplateExpr::Bare {
                     key: key.to_string(),
                 },
             },
@@ -240,43 +349,27 @@ pub struct SitedTemplate {
     pub template: BoundTemplate,
 }
 
-/// One pre-lowered expression-inline block body: the bound mirror of
-/// an `Expr::Block(Vec<Step>)` payload. Site-addressed by the
-/// block's first inner step (positions are unique per unit, so two
-/// distinct blocks never share a key); empty blocks never retain
-/// (the runtime short-circuits them without executing anything).
-/// The body shares by `Arc`: built once at bind time, cloned per
-/// evaluation, so block reads never re-lower or deep-clone. The
-/// reader matches the executing block body's first-step site, so
-/// inline value-blocks dispatch bound without re-lowering.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SitedBoundBlock {
-    pub site: DefSite,
-    pub body: std::sync::Arc<[BoundStep]>,
-}
-
 /// One pre-lowered command argument: mirrors `oxdock_parser::Arg`
 /// with zero speculative fields, so the next `Arg`-bearing leaf
 /// (`Env`, `Set`, `Run`, ...) reuses this carrier without churning
 /// the binder. `String` fragments lower once through the shared
-/// `lower_inline_template` owner; raw `Expr` fragments ride
-/// unparsed and evaluate at runtime through the existing
-/// `evaluate_expr` plus `format_value_for_string` owners. Full
-/// expression binding is a named later slice, never smuggled in.
-#[derive(Debug, Clone, PartialEq)]
+/// `lower_inline_template` owner; `Expr` fragments lower once
+/// through `lower_bound_expr` and evaluate at runtime through
+/// `evaluate_expr` plus `format_value_for_string`.
+#[derive(Debug, Clone)]
 pub enum BoundArg {
     Template(BoundTemplate),
     Parts(Vec<BoundArgPart>),
-    Expr(oxdock_parser::Expr),
+    Expr(BoundExpr),
 }
 
 /// One pre-lowered fragment of a mixed `BoundArg::Parts` value:
 /// mirrors `oxdock_parser::ArgPart` with the same lowering rule as
-/// `BoundArg` (text pre-lowers, expressions ride through).
-#[derive(Debug, Clone, PartialEq)]
+/// `BoundArg` (text pre-lowers, expressions lower once).
+#[derive(Debug, Clone)]
 pub enum BoundArgPart {
     Text(BoundTemplate),
-    Expr(oxdock_parser::Expr),
+    Expr(BoundExpr),
 }
 
 /// One bound top-level step: the dispatch site, guard, plus the
@@ -284,7 +377,7 @@ pub enum BoundArgPart {
 /// counts, so a new leaf adds only its payload arm. Every field is
 /// read by the bound driver or dispatch; nothing speculative rides
 /// along.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct BoundStep {
     pub site: DefSite,
     pub guard: Option<GuardExpr>,
@@ -294,18 +387,18 @@ pub struct BoundStep {
 /// One bound `ELSE IF` branch: the guard condition plus its body.
 /// Named (never a bare tuple) so guards and bodies cannot transpose
 /// at the lowering or dispatch boundary.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct BoundElseIf {
-    pub cond: oxdock_parser::Expr,
+    pub cond: BoundExpr,
     pub body: Vec<BoundStep>,
 }
 
 /// One bound `SWITCH` arm: the `CASE` value list plus its body.
 /// Named (never a bare tuple) so values and bodies cannot transpose
 /// at the lowering or dispatch boundary.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct BoundSwitchCase {
-    pub values: Vec<oxdock_parser::Expr>,
+    pub values: Vec<BoundExpr>,
     pub body: Vec<BoundStep>,
 }
 
@@ -316,7 +409,22 @@ pub struct BoundSwitchCase {
 /// through `resolve_bound_arg` plus the
 /// existing `expand_dsl_vars` post-pass, byte-identical to raw
 /// dispatch.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// One prebound tag dependency clause: conjunction across clauses,
+/// disjunction within `ImportAny`. `ImportAny` names the consulted
+/// providers for one spelling word (frame shadowing unit-top per
+/// word, platform-dead excluded, shape-filtered): runtime trusts
+/// the tag when at least one named site executed. `LocalAlias`
+/// names a consulted unit-local `TYPE` alias: runtime trusts the
+/// tag only when that alias is live. Empty overall means builtins
+/// and untyped defaults, which consult nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreboundTagDep {
+    ImportAny(Vec<super::closure::ImportSiteId>),
+    LocalAlias(String),
+}
+
+#[derive(Debug, Clone)]
 pub enum BoundStepKind {
     Echo(BoundArg),
     Env {
@@ -391,7 +499,7 @@ pub enum BoundStepKind {
     },
     Set {
         var: String,
-        expr: oxdock_parser::Expr,
+        expr: BoundExpr,
     },
     Await {
         var: String,
@@ -438,13 +546,21 @@ pub enum BoundStepKind {
     },
     Bind {
         var: String,
-        decl_type: String,
+        tag: TypeTag,
+        /// Consulted clauses the tag depends on (bind-time snapshot):
+        /// runtime trusts the prebound tag only when every clause
+        /// holds (at least one site per `ImportAny`, liveness per
+        /// `LocalAlias`). Empty for builtins and untyped defaults.
+        deps: Vec<PreboundTagDep>,
         is_const: bool,
-        expr: oxdock_parser::Expr,
+        expr: BoundExpr,
     },
     BindAwait {
         var: String,
-        decl_type: String,
+        tag: TypeTag,
+        /// Consulted clauses the tag depends on: runtime trusts the
+        /// prebound tag only when every clause holds.
+        deps: Vec<PreboundTagDep>,
         is_const: bool,
         task_var: String,
     },
@@ -454,7 +570,10 @@ pub enum BoundStepKind {
     /// Evaluation stays in the shared capture owner, byte-identical to raw.
     BindCapture {
         var: String,
-        decl_type: String,
+        tag: TypeTag,
+        /// Consulted clauses the tag depends on: runtime trusts the
+        /// prebound tag only when every clause holds.
+        deps: Vec<PreboundTagDep>,
         is_const: bool,
         cmd: Box<BoundStepKind>,
     },
@@ -465,14 +584,17 @@ pub enum BoundStepKind {
     /// owner, byte-identical to raw.
     BindAsync {
         var: String,
-        decl_type: String,
+        tag: TypeTag,
+        /// Consulted clauses the tag depends on: runtime trusts the
+        /// prebound tag only when every clause holds.
+        deps: Vec<PreboundTagDep>,
         is_const: bool,
         body: Vec<BoundStep>,
     },
     Break,
     Continue,
     Return {
-        expr: oxdock_parser::Expr,
+        expr: BoundExpr,
     },
     /// Scoped body carrier: `ISOLATED` binds its body recursively, so
     /// inner leaves dispatch bound through `dispatch_bound_kind` with
@@ -488,7 +610,7 @@ pub enum BoundStepKind {
     /// per-iteration scope frame rides the shared scoped runners, never
     /// a duplicated arm rule.
     While {
-        cond: oxdock_parser::Expr,
+        cond: BoundExpr,
         body: Vec<BoundStep>,
     },
     /// Branch carrier: `IF` binds its head condition once and every
@@ -498,7 +620,7 @@ pub enum BoundStepKind {
     /// raw; each winning body runs through the shared scoped runners,
     /// never a duplicated frame rule.
     If {
-        cond: oxdock_parser::Expr,
+        cond: BoundExpr,
         then_body: Vec<BoundStep>,
         else_ifs: Vec<BoundElseIf>,
         else_body: Option<Vec<BoundStep>>,
@@ -513,10 +635,12 @@ pub enum BoundStepKind {
     /// same enter-plus-restore rule as raw, never a duplicated arm.
     For {
         key_var: Option<String>,
-        key_type: Option<String>,
+        key_tag: Option<TypeTag>,
+        key_deps: Vec<PreboundTagDep>,
         var: String,
-        var_type: String,
-        in_expr: oxdock_parser::Expr,
+        var_tag: TypeTag,
+        var_deps: Vec<PreboundTagDep>,
+        in_expr: BoundExpr,
         body: Vec<BoundStep>,
     },
     /// Deadline carrier: `TIMEOUT` pre-lowers its duration once
@@ -554,7 +678,7 @@ pub enum BoundStepKind {
     /// enclosing loop never sees it; `CONTINUE` and `RETURN`
     /// propagate unexamined, exactly like raw.
     Switch {
-        discriminant: Option<oxdock_parser::Expr>,
+        discriminant: Option<BoundExpr>,
         cases: Vec<BoundSwitchCase>,
         default_body: Option<Vec<BoundStep>>,
     },
@@ -580,7 +704,7 @@ pub enum BoundStepKind {
     /// statement form discards the return value, exactly like raw.
     Call {
         name: String,
-        args: Vec<oxdock_parser::Expr>,
+        args: Vec<BoundExpr>,
     },
     /// Whole-file import: `IMPORT ["path" AS ALIAS]` binds its path
     /// plus alias once by clone (resolution plus loading stay in the
@@ -620,28 +744,28 @@ pub enum BoundStepKind {
     },
     /// Sealed remote body: `REMOTE` binds its header (target plus
     /// declared vars plus env names) once by clone and its body
-    /// recursively, so the inner dispatches bound in guest mode through
-    /// `dispatch_bound_kind` with the carried raw body. Host-mode shipping
-    /// (script render plus transfer declarations plus transport)
-    /// reads the raw mirror verbatim through the shared remote
-    /// owner, byte-identical to raw.
+    /// recursively, so the inner dispatches bound in guest mode. Host-mode
+    /// shipping renders the prerendered guest text plus the pre-lowered
+    /// transfer declarations, never raw steps.
     RemoteBlock {
         target: String,
         vars: Vec<String>,
         env: Vec<String>,
         body: Vec<BoundStep>,
+        wrapped_text: String,
+        transfers: Vec<BoundTransferDecl>,
     },
-    /// Function definition: `FUNC` binds its header (name plus param
-    /// spellings plus return spelling plus async flag) once by clone
-    /// and its body recursively, so the inner dispatches bound at call
-    /// time. Definition stores both the raw body (spans,
-    /// keeper walks, needle bookkeeping ride raw) and the bound body
-    /// (dispatch rides bound) through the shared define owner,
-    /// byte-identical to raw. Docs ride parser-only and never lower.
+    /// Function definition: `FUNC` binds its header (name plus
+    /// prebound param tags plus prebound return tag plus async flag)
+    /// once and its body recursively, so the inner dispatches bound
+    /// at call time. Definition stores the bound body for dispatch;
+    /// runtime trusts the prebound tags only via the gate, never
+    /// re-resolving spellings. Docs ride parser-only and never lower.
     FuncDef {
         name: String,
-        params: Vec<oxdock_parser::SpelledParam>,
-        return_type: String,
+        params: Vec<BoundFuncParam>,
+        return_tag: TypeTag,
+        return_deps: Vec<PreboundTagDep>,
         is_async: bool,
         body: Vec<BoundStep>,
     },
@@ -655,6 +779,32 @@ pub enum BoundStepKind {
     Block {
         body: Vec<BoundStep>,
     },
+}
+
+/// One prebound function parameter: source name plus resolved tag
+/// plus consulted clauses plus optional flag. Runtime trusts the tag
+/// only when every clause holds, else fails closed.
+#[derive(Debug, Clone)]
+pub struct BoundFuncParam {
+    pub name: String,
+    pub tag: TypeTag,
+    pub deps: Vec<PreboundTagDep>,
+    pub optional: bool,
+}
+
+/// One pre-lowered remote transfer declaration: the bound mirror of
+/// `remote::TransferDecl` with `from`/`to` pre-lowered once. Host-mode
+/// shipping resolves them under their declaring site, so dead-branch
+/// best-effort and unconditional fail-fast agree with the raw walk
+/// without naming `Arg`.
+#[derive(Debug, Clone)]
+pub struct BoundTransferDecl {
+    pub from_host: bool,
+    pub unconditional: bool,
+    pub from: BoundArg,
+    pub to: BoundArg,
+    pub from_workspace: Option<oxdock_types::WorkspaceTarget>,
+    pub site: DefSite,
 }
 
 impl BoundStep {
@@ -728,9 +878,14 @@ impl BoundStep {
 
 /// Single lowering owner for one command argument: `String`
 /// fragments pre-lower once, `Parts` lower per fragment, `Expr`
-/// rides through verbatim. Infallible: lowering never fails, so the
-/// binder gains no new fail-closed paths here.
-pub(crate) fn lower_bound_arg(arg: &Arg) -> BoundArg {
+/// lowers once through `lower_bound_expr`. Infallible: lowering
+/// never fails, so the binder gains no new fail-closed paths here.
+pub(crate) fn lower_bound_arg(
+    arg: &Arg,
+    binds: &[BoundBind],
+    cursor: &mut HashMap<(DefSite, String, u8), usize>,
+    dead: bool,
+) -> BoundArg {
     match arg {
         Arg::String(text, _) => BoundArg::Template(lower_inline_template(text)),
         Arg::Parts(parts) => BoundArg::Parts(
@@ -738,11 +893,13 @@ pub(crate) fn lower_bound_arg(arg: &Arg) -> BoundArg {
                 .iter()
                 .map(|part| match part {
                     ArgPart::Text(text, _) => BoundArgPart::Text(lower_inline_template(text)),
-                    ArgPart::Expr(expr) => BoundArgPart::Expr(expr.clone()),
+                    ArgPart::Expr(expr) => {
+                        BoundArgPart::Expr(lower_bound_expr(expr, binds, cursor, dead))
+                    }
                 })
                 .collect(),
         ),
-        Arg::Expr(expr) => BoundArg::Expr(expr.clone()),
+        Arg::Expr(expr) => BoundArg::Expr(lower_bound_expr(expr, binds, cursor, dead)),
     }
 }
 
@@ -750,7 +907,7 @@ pub(crate) fn lower_bound_arg(arg: &Arg) -> BoundArg {
 /// `oxdock_parser::AssertTarget`. `Value` carries the pre-bound
 /// operand (a `$var` holding a `PIPE` still peeks its backend bytes
 /// at runtime, exactly like raw); stream markers ride verbatim.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum BoundAssertTarget {
     Value(BoundArg),
     Stdout,
@@ -759,9 +916,16 @@ pub enum BoundAssertTarget {
 
 /// Single lowering owner for one assertion target: values pre-lower
 /// via `lower_bound_arg`, stream markers ride verbatim.
-pub(crate) fn lower_bound_assert_target(target: &oxdock_parser::AssertTarget) -> BoundAssertTarget {
+pub(crate) fn lower_bound_assert_target(
+    target: &oxdock_parser::AssertTarget,
+    binds: &[BoundBind],
+    cursor: &mut HashMap<(DefSite, String, u8), usize>,
+    dead: bool,
+) -> BoundAssertTarget {
     match target {
-        oxdock_parser::AssertTarget::Value(arg) => BoundAssertTarget::Value(lower_bound_arg(arg)),
+        oxdock_parser::AssertTarget::Value(arg) => {
+            BoundAssertTarget::Value(lower_bound_arg(arg, binds, cursor, dead))
+        }
         oxdock_parser::AssertTarget::Stdout => BoundAssertTarget::Stdout,
         oxdock_parser::AssertTarget::Stderr => BoundAssertTarget::Stderr,
     }
@@ -772,8 +936,27 @@ pub(crate) fn lower_bound_assert_target(target: &oxdock_parser::AssertTarget) ->
 /// reader), then map the folded tree below. Depth-first leaf order
 /// matches raw order by construction, so the driver maps keeper,
 /// needles, and error spans by raw cursor with no stored index.
-pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep> {
-    lower_bound_from_lowered(&super::closure::lower_blocks(steps))
+/// Creates a fresh per-unit `(site, name)` cursor so repeated
+/// `(0, 0)` declarations consume bind rows in walk order.
+pub(crate) fn lower_bound_steps(
+    steps: &[oxdock_parser::Step],
+    binds: &[BoundBind],
+    dead: bool,
+) -> Vec<BoundStep> {
+    let mut cursor: HashMap<(DefSite, String, u8), usize> = HashMap::new();
+    lower_bound_steps_with_cursor(steps, binds, &mut cursor, dead)
+}
+
+/// Cursor-sharing half of `lower_bound_steps`: nested bodies reuse
+/// the caller's cursor so sibling `(0, 0)` declarations across
+/// depths consume distinct rows in walk order.
+pub(crate) fn lower_bound_steps_with_cursor(
+    steps: &[oxdock_parser::Step],
+    binds: &[BoundBind],
+    cursor: &mut HashMap<(DefSite, String, u8), usize>,
+    dead: bool,
+) -> Vec<BoundStep> {
+    lower_bound_from_lowered(&super::closure::lower_blocks(steps), binds, cursor, dead)
 }
 
 /// Folded-tree map behind `lower_bound_steps`: one leaf per
@@ -781,23 +964,44 @@ pub(crate) fn lower_bound_steps(steps: &[oxdock_parser::Step]) -> Vec<BoundStep>
 /// frame per `LoweredStep::Block` (folded site plus folded guard,
 /// body recursed). Carries the folded guard verbatim
 /// (`lower_blocks` never emits guarded blocks today; synthetic
-/// trees may).
-fn lower_bound_from_lowered(lowered: &[LoweredStep]) -> Vec<BoundStep> {
+/// trees may). `dead` mirrors the bind walk's skip rule
+/// (`step_live` for leaves, unsatisfiable block guards for
+/// frames): binds under dead frames have no rows, so they lower
+/// with the unreachable `Any` tag instead of failing the row
+/// lookup. Dead steps never dispatch (the driver checks guards
+/// first), so the placeholder never binds. `cursor` shares the
+/// per-unit `(site, name)` consumption across depths.
+fn lower_bound_from_lowered(
+    lowered: &[LoweredStep],
+    binds: &[BoundBind],
+    cursor: &mut HashMap<(DefSite, String, u8), usize>,
+    dead: bool,
+) -> Vec<BoundStep> {
     lowered
         .iter()
         .map(|node| match node {
-            LoweredStep::Leaf(step) => BoundStep {
-                site: DefSite::from_step(step),
-                guard: step.guard.clone(),
-                kind: lower_bound_kind(&step.kind),
-            },
-            LoweredStep::Block { guard, body, site } => BoundStep {
-                site: *site,
-                guard: guard.clone(),
-                kind: BoundStepKind::Block {
-                    body: lower_bound_from_lowered(body),
-                },
-            },
+            LoweredStep::Leaf(step) => {
+                let site = def_site_from_step(step);
+                let leaf_dead = dead || !step_live(step);
+                BoundStep {
+                    site,
+                    guard: step.guard.clone(),
+                    kind: lower_bound_kind(&step.kind, site, binds, cursor, leaf_dead),
+                }
+            }
+            LoweredStep::Block { guard, body, site } => {
+                let frame_dead = dead
+                    || guard
+                        .as_ref()
+                        .is_some_and(|g| !oxdock_parser::guard_satisfiable(g));
+                BoundStep {
+                    site: *site,
+                    guard: guard.clone(),
+                    kind: BoundStepKind::Block {
+                        body: lower_bound_from_lowered(body, binds, cursor, frame_dead),
+                    },
+                }
+            }
         })
         .collect()
 }
@@ -816,6 +1020,479 @@ pub(crate) fn bound_leaf_count(bound: &[BoundStep]) -> usize {
         .sum()
 }
 
+/// Bare module marker over the bound tree: the same sentinel the
+/// parser owns, projected without naming `StepKind`. Single owner
+/// so bound visible numbers cannot drift from raw.
+pub(crate) fn bound_bare_module_marker(kind: &BoundStepKind) -> Option<&str> {
+    match kind {
+        BoundStepKind::ImportFuncs {
+            path,
+            alias,
+            func_names,
+            type_names,
+        } if alias.is_none() && func_names.is_empty() && type_names.is_empty() => {
+            Some(path.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// User-visible step number over a bound slice: bare module markers
+/// never count, mirroring `visible_step_number`. Single owner so
+/// runtime and static checks agree without naming raw slices.
+pub(crate) fn bound_visible_step_number(bound: &[BoundStep], idx: usize) -> usize {
+    if idx >= bound_leaf_count(bound) {
+        return idx + 1;
+    }
+    let mut count = 0usize;
+    for (flat, step) in bound_flat_steps(bound).enumerate() {
+        if flat > idx {
+            break;
+        }
+        if bound_bare_module_marker(&step.kind).is_none() {
+            count += 1;
+        }
+    }
+    count.max(1)
+}
+
+/// Flat leaf iterator over the bound tree in driver order.
+/// Public owner so pre-registration, needle sync, and visible
+/// numbers share one traversal without naming `Block` frames.
+pub(crate) fn bound_flat_steps(bound: &[BoundStep]) -> impl Iterator<Item = &BoundStep> {
+    BoundFlatIter::new(bound)
+}
+
+/// Depth-first leaf iterator over the bound tree in driver order:
+/// `Block` frames recurse, leaves yield in raw order. Single owner
+/// so visible numbers and driver order cannot disagree.
+struct BoundFlatIter<'a> {
+    stack: Vec<std::slice::Iter<'a, BoundStep>>,
+}
+
+impl<'a> BoundFlatIter<'a> {
+    fn new(root: &'a [BoundStep]) -> Self {
+        Self {
+            stack: vec![root.iter()],
+        }
+    }
+}
+
+impl<'a> Iterator for BoundFlatIter<'a> {
+    type Item = &'a BoundStep;
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let top = self.stack.last_mut()?;
+            match top.next() {
+                None => {
+                    self.stack.pop();
+                }
+                Some(step) => {
+                    if let BoundStepKind::Block { body } = &step.kind {
+                        self.stack.push(body.iter());
+                        continue;
+                    }
+                    return Some(step);
+                }
+            }
+        }
+    }
+}
+
+/// Whether a bound body can publish a value: true when any step in
+/// its own scope is a `RETURN`. Mirrors `body_returns_value`
+/// without naming `Step`. Nested `FUNC` and nested `ASYNC` never
+/// count, bare `Call` and bare `IMPORT` discard.
+pub(crate) fn bound_body_returns_value(bound: &[BoundStep]) -> bool {
+    bound
+        .iter()
+        .any(|step| bound_step_returns_value(&step.kind))
+}
+
+fn bound_step_returns_value(kind: &BoundStepKind) -> bool {
+    match kind {
+        BoundStepKind::Return { .. } => true,
+        BoundStepKind::WithIo { cmd, .. } => bound_step_returns_value(cmd),
+        BoundStepKind::Block { body }
+        | BoundStepKind::For { body, .. }
+        | BoundStepKind::While { body, .. }
+        | BoundStepKind::Timeout { body, .. }
+        | BoundStepKind::Isolated { body } => bound_body_returns_value(body),
+        BoundStepKind::If {
+            then_body,
+            else_ifs,
+            else_body,
+            ..
+        } => {
+            bound_body_returns_value(then_body)
+                || else_ifs
+                    .iter()
+                    .any(|branch| bound_body_returns_value(&branch.body))
+                || else_body
+                    .as_ref()
+                    .is_some_and(|body| bound_body_returns_value(body))
+        }
+        BoundStepKind::Switch {
+            cases,
+            default_body,
+            ..
+        } => {
+            cases
+                .iter()
+                .any(|case| bound_body_returns_value(&case.body))
+                || default_body
+                    .as_ref()
+                    .is_some_and(|body| bound_body_returns_value(body))
+        }
+        BoundStepKind::Echo(_)
+        | BoundStepKind::Env { .. }
+        | BoundStepKind::Run(_)
+        | BoundStepKind::Workdir(_)
+        | BoundStepKind::Mkdir(_)
+        | BoundStepKind::Exit(_)
+        | BoundStepKind::Sleep { .. }
+        | BoundStepKind::Write { .. }
+        | BoundStepKind::Append { .. }
+        | BoundStepKind::SetExecutable(_)
+        | BoundStepKind::AppendLine { .. }
+        | BoundStepKind::Remove { .. }
+        | BoundStepKind::Install { .. }
+        | BoundStepKind::Symlink { .. }
+        | BoundStepKind::Ls(_)
+        | BoundStepKind::Read(_)
+        | BoundStepKind::Archive { .. }
+        | BoundStepKind::Unarchive { .. }
+        | BoundStepKind::CopyGit { .. }
+        | BoundStepKind::Workspace(_)
+        | BoundStepKind::InheritEnv { .. }
+        | BoundStepKind::IsolatedInheritEnv { .. }
+        | BoundStepKind::ReadLine { .. }
+        | BoundStepKind::Prompt { .. }
+        | BoundStepKind::Set { .. }
+        | BoundStepKind::Await { .. }
+        | BoundStepKind::Cancel { .. }
+        | BoundStepKind::TypeAlias
+        | BoundStepKind::Copy { .. }
+        | BoundStepKind::RunExec { .. }
+        | BoundStepKind::Fail { .. }
+        | BoundStepKind::ListAppend { .. }
+        | BoundStepKind::AssertEq { .. }
+        | BoundStepKind::AssertNe { .. }
+        | BoundStepKind::AssertContains { .. }
+        | BoundStepKind::Expand { .. }
+        | BoundStepKind::Bind { .. }
+        | BoundStepKind::BindAwait { .. }
+        | BoundStepKind::BindCapture { .. }
+        | BoundStepKind::BindAsync { .. }
+        | BoundStepKind::Break
+        | BoundStepKind::Continue
+        | BoundStepKind::Call { .. }
+        | BoundStepKind::ImportFile { .. }
+        | BoundStepKind::ImportFuncs { .. }
+        | BoundStepKind::WithIoBlock { .. }
+        | BoundStepKind::AsyncBlock { .. }
+        | BoundStepKind::RemoteBlock { .. }
+        | BoundStepKind::FuncDef { .. } => false,
+    }
+}
+
+/// Collect remote transfer declarations from an already lowered
+/// bound body: clones `from`/`to` `BoundArg`s directly instead of
+/// re-walking raw steps, so no second lowering pass and no cursor
+/// desync. Skips statically dead guards and literal-false `IF`
+/// branches, mirroring the walk skip, so dead transfers emit no
+/// rows. `guarded` tracks whether any ancestor carries a guard:
+/// nested bodies are always conditional (`unconditional = false`).
+pub(crate) fn collect_bound_transfer_decls_from_bound(
+    body: &[BoundStep],
+) -> Vec<BoundTransferDecl> {
+    fn visit_kind(
+        kind: &BoundStepKind,
+        site: DefSite,
+        guarded: bool,
+        out: &mut Vec<BoundTransferDecl>,
+    ) {
+        if let BoundStepKind::Copy {
+            from_workspace,
+            from_host,
+            to_host,
+            from,
+            to,
+        } = kind
+            && (*from_host || *to_host)
+        {
+            out.push(BoundTransferDecl {
+                from_host: *from_host,
+                unconditional: !guarded,
+                from: from.clone(),
+                to: to.clone(),
+                from_workspace: from_workspace.clone(),
+                site,
+            });
+        }
+        match kind {
+            BoundStepKind::If {
+                cond,
+                then_body,
+                else_ifs,
+                else_body,
+            } => {
+                let cond_dead = matches!(
+                    cond,
+                    BoundExpr::Literal(value) if value.as_bool() == Some(false)
+                );
+                if !cond_dead {
+                    for step in then_body {
+                        visit_step(step, true, out);
+                    }
+                }
+                for branch in else_ifs {
+                    let branch_dead = matches!(
+                        &branch.cond,
+                        BoundExpr::Literal(value) if value.as_bool() == Some(false)
+                    );
+                    if !branch_dead {
+                        for step in &branch.body {
+                            visit_step(step, true, out);
+                        }
+                    }
+                }
+                if let Some(body) = else_body {
+                    for step in body {
+                        visit_step(step, true, out);
+                    }
+                }
+            }
+            BoundStepKind::Switch {
+                cases,
+                default_body,
+                ..
+            } => {
+                for case in cases {
+                    for step in &case.body {
+                        visit_step(step, true, out);
+                    }
+                }
+                if let Some(body) = default_body {
+                    for step in body {
+                        visit_step(step, true, out);
+                    }
+                }
+            }
+            BoundStepKind::For { body, .. }
+            | BoundStepKind::While { body, .. }
+            | BoundStepKind::Timeout { body, .. }
+            | BoundStepKind::Fail { body, .. }
+            | BoundStepKind::Isolated { body }
+            | BoundStepKind::AsyncBlock { body }
+            | BoundStepKind::RemoteBlock { body, .. }
+            | BoundStepKind::FuncDef { body, .. } => {
+                for step in body {
+                    visit_step(step, true, out);
+                }
+            }
+            BoundStepKind::Block { body } => {
+                for step in body {
+                    visit_step(step, guarded, out);
+                }
+            }
+            BoundStepKind::WithIo { cmd, .. } => visit_kind(cmd, site, true, out),
+            BoundStepKind::BindCapture { cmd, .. } => visit_kind(cmd, site, true, out),
+            BoundStepKind::BindAsync { body, .. } => {
+                for step in body {
+                    visit_step(step, true, out);
+                }
+            }
+            BoundStepKind::Bind {
+                expr: BoundExpr::Block(block_body),
+                ..
+            } => {
+                for step in block_body {
+                    visit_step(step, true, out);
+                }
+            }
+            BoundStepKind::Bind { .. } | BoundStepKind::BindAwait { .. } => {}
+            _ => {}
+        }
+    }
+    fn visit_step(step: &BoundStep, parent_guarded: bool, out: &mut Vec<BoundTransferDecl>) {
+        if step
+            .guard
+            .as_ref()
+            .is_some_and(|g| !oxdock_parser::guard_satisfiable(g))
+        {
+            return;
+        }
+        visit_kind(
+            &step.kind,
+            step.site,
+            parent_guarded || step.guard.is_some(),
+            out,
+        );
+    }
+    let mut out = Vec::new();
+    for step in body {
+        visit_step(step, false, &mut out);
+    }
+    out
+}
+
+/// Single tag owner for bound declaration lowering: the bind-time
+/// `BoundBind` row at this exact definition site names the resolved
+/// tag plus the consulted clauses, so `BoundStepKind::Bind` and its
+/// siblings carry no spelling string for runtime to re-resolve.
+/// `(site, name)` rows repeat on synthetic `(0, 0)` steps, so the
+/// per-unit `cursor` consumes the next unconsumed row for the key
+/// in walk order: the walk pushes in the same depth-first order
+/// the lowering consumes (inner bodies before the outer header),
+/// so repeats resolve to distinct rows instead of colliding on the
+/// first. Only `is_bind` rows serve this lookup (`For` headers and
+/// untyped reads share the same key space). Panics when no row
+/// covers a live site: production always lowers through
+/// `bind_program` (whose walk binds every live declaration,
+/// including direct value-block bodies), so a miss means a caller
+/// lowered past the binder, which must fail loudly, never as `Any`.
+/// Dead sites (statically unsatisfiable guards, which the walk
+/// skips) lower with the unreachable `Any` tag and no deps: the
+/// driver checks guards before dispatch, so dead tags never bind.
+/// `dead` must mirror the walk's `step_live` skip rule at the call
+/// site, or live and dead tags disagree.
+fn bind_tag_for_site(
+    binds: &[BoundBind],
+    site: DefSite,
+    var: &str,
+    cursor: &mut HashMap<(DefSite, String, u8), usize>,
+    dead: bool,
+) -> (TypeTag, Vec<PreboundTagDep>) {
+    if dead {
+        return (TypeTag::Any, Vec::new());
+    }
+    let stripped = oxdock_parser::strip_sigil(var);
+    let key = (site, stripped.to_string(), 0u8);
+    let seen = cursor.get(&key).copied().unwrap_or(0);
+    let mut skipped = 0usize;
+    for row in binds.iter().filter(|b| b.is_bind) {
+        if row.site == key.0 && row.name == key.1 {
+            if skipped == seen {
+                cursor.insert(key, seen.saturating_add(1));
+                return (row.tag.clone(), row.deps.clone());
+            }
+            skipped = skipped.saturating_add(1);
+        }
+    }
+    panic!(
+        "bound lowering missing bind for `{stripped}` at {site:?}: lower through bind_program so binds cover every declaration site"
+    )
+}
+
+/// Single tag owner for `FOR` header lowering: the bind-time
+/// `BoundBind` row with `is_for` at this exact definition site
+/// names the resolved tag plus consulted clauses, so
+/// `BoundStepKind::For` carries no spelling string for runtime
+/// to re-resolve. Cursor key carries `1` for the `is_for`
+/// family, so `Bind` (`0`), `For` (`1`), and `Func` (`2`, `3`)
+/// rows with the same `(site, name)` consume independently.
+/// Panics like `bind_tag_for_site` when no row covers a live
+/// typed site.
+fn for_tag_for_site(
+    binds: &[BoundBind],
+    site: DefSite,
+    var: &str,
+    cursor: &mut HashMap<(DefSite, String, u8), usize>,
+    dead: bool,
+) -> (TypeTag, Vec<PreboundTagDep>) {
+    if dead {
+        return (TypeTag::Any, Vec::new());
+    }
+    let stripped = oxdock_parser::strip_sigil(var);
+    let key = (site, stripped.to_string(), 1u8);
+    let seen = cursor.get(&key).copied().unwrap_or(0);
+    let mut skipped = 0usize;
+    for row in binds.iter().filter(|b| b.is_for) {
+        if row.site == key.0 && row.name == key.1 {
+            if skipped == seen {
+                cursor.insert(key, seen.saturating_add(1));
+                return (row.tag.clone(), row.deps.clone());
+            }
+            skipped = skipped.saturating_add(1);
+        }
+    }
+    panic!(
+        "bound lowering missing for header for `{stripped}` at {site:?}: lower through bind_program so binds cover every declaration site"
+    )
+}
+
+/// Single tag owner for `FUNC` param lowering: the bind-time
+/// `BoundBind` row with `is_func` at this exact definition site
+/// names the resolved param tag plus consulted clauses, so
+/// `BoundStepKind::FuncDef` carries no spelling string for runtime
+/// to re-resolve. Cursor key carries `2`, so `Bind` (`0`),
+/// `For` (`1`), and return (`3`) rows consume independently.
+fn func_param_tag_for_site(
+    binds: &[BoundBind],
+    site: DefSite,
+    var: &str,
+    cursor: &mut HashMap<(DefSite, String, u8), usize>,
+    dead: bool,
+) -> (TypeTag, Vec<PreboundTagDep>) {
+    if dead {
+        return (TypeTag::Any, Vec::new());
+    }
+    let stripped = oxdock_parser::strip_sigil(var);
+    let key = (site, stripped.to_string(), 2u8);
+    let seen = cursor.get(&key).copied().unwrap_or(0);
+    let mut skipped = 0usize;
+    for row in binds.iter().filter(|b| b.is_func) {
+        if row.site == key.0 && row.name == key.1 {
+            if skipped == seen {
+                cursor.insert(key, seen.saturating_add(1));
+                return (row.tag.clone(), row.deps.clone());
+            }
+            skipped = skipped.saturating_add(1);
+        }
+    }
+    panic!(
+        "bound lowering missing func param for `{stripped}` at {site:?}: lower through bind_program so binds cover every declaration site"
+    )
+}
+
+/// Single tag owner for `FUNC` return lowering: the bind-time
+/// `BoundBind` row with `is_func` at this exact definition site
+/// and synthetic return name carries the resolved return tag plus
+/// consulted clauses. Cursor key carries `3`.
+fn func_return_tag_for_site(
+    binds: &[BoundBind],
+    site: DefSite,
+    func_name: &str,
+    cursor: &mut HashMap<(DefSite, String, u8), usize>,
+    dead: bool,
+) -> (TypeTag, Vec<PreboundTagDep>) {
+    if dead {
+        return (TypeTag::Any, Vec::new());
+    }
+    let key = (site, func_return_row_name(func_name), 3u8);
+    let seen = cursor.get(&key).copied().unwrap_or(0);
+    let mut skipped = 0usize;
+    for row in binds.iter().filter(|b| b.is_func) {
+        if row.site == key.0 && row.name == key.1 {
+            if skipped == seen {
+                cursor.insert(key, seen.saturating_add(1));
+                return (row.tag.clone(), row.deps.clone());
+            }
+            skipped = skipped.saturating_add(1);
+        }
+    }
+    panic!(
+        "bound lowering missing func return for `{func_name}` at {site:?}: lower through bind_program so binds cover every declaration site"
+    )
+}
+
+/// Synthetic bind-row name for a `FUNC` return: namespaced so it can
+/// never collide with a param or variable bind row at the same site.
+pub(crate) fn func_return_row_name(func_name: &str) -> String {
+    format!("{func_name}::\0return")
+}
+
 /// Single kind-structure owner for the lowering walk: one `StepKind`
 /// in, one `BoundStepKind` out. Top-level steps ride it per step;
 /// single-command wrappers (`WITH_IO`) ride it for the wrapped
@@ -823,40 +1500,52 @@ pub(crate) fn bound_leaf_count(bound: &[BoundStep]) -> usize {
 /// and bound stays 1:1 with raw at every depth with no second walk.
 /// Test-only single-step pins ride it directly to lower one hand-built
 /// kind for `dispatch_bound_kind`.
-pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
+pub(crate) fn lower_bound_kind(
+    kind: &StepKind,
+    site: DefSite,
+    binds: &[BoundBind],
+    cursor: &mut HashMap<(DefSite, String, u8), usize>,
+    dead: bool,
+) -> BoundStepKind {
     match kind {
-        StepKind::Echo(arg) => BoundStepKind::Echo(lower_bound_arg(arg)),
+        StepKind::Echo(arg) => BoundStepKind::Echo(lower_bound_arg(arg, binds, cursor, dead)),
         StepKind::Env { key, value } => BoundStepKind::Env {
             key: key.clone(),
-            value: lower_bound_arg(value),
+            value: lower_bound_arg(value, binds, cursor, dead),
         },
-        StepKind::Run(arg) => BoundStepKind::Run(lower_bound_arg(arg)),
-        StepKind::Workdir(arg) => BoundStepKind::Workdir(lower_bound_arg(arg)),
-        StepKind::Mkdir(arg) => BoundStepKind::Mkdir(lower_bound_arg(arg)),
-        StepKind::Exit(arg) => BoundStepKind::Exit(lower_bound_arg(arg)),
+        StepKind::Run(arg) => BoundStepKind::Run(lower_bound_arg(arg, binds, cursor, dead)),
+        StepKind::Workdir(arg) => BoundStepKind::Workdir(lower_bound_arg(arg, binds, cursor, dead)),
+        StepKind::Mkdir(arg) => BoundStepKind::Mkdir(lower_bound_arg(arg, binds, cursor, dead)),
+        StepKind::Exit(arg) => BoundStepKind::Exit(lower_bound_arg(arg, binds, cursor, dead)),
         StepKind::Sleep { duration } => BoundStepKind::Sleep {
-            duration: lower_bound_arg(duration),
+            duration: lower_bound_arg(duration, binds, cursor, dead),
         },
         StepKind::Write { path, contents } => BoundStepKind::Write {
-            path: lower_bound_arg(path),
-            contents: contents.as_ref().map(lower_bound_arg),
+            path: lower_bound_arg(path, binds, cursor, dead),
+            contents: contents
+                .as_ref()
+                .map(|a| lower_bound_arg(a, binds, cursor, dead)),
         },
         StepKind::Append { path, contents } => BoundStepKind::Append {
-            path: lower_bound_arg(path),
-            contents: contents.as_ref().map(lower_bound_arg),
+            path: lower_bound_arg(path, binds, cursor, dead),
+            contents: contents
+                .as_ref()
+                .map(|a| lower_bound_arg(a, binds, cursor, dead)),
         },
-        StepKind::SetExecutable { path } => BoundStepKind::SetExecutable(lower_bound_arg(path)),
+        StepKind::SetExecutable { path } => {
+            BoundStepKind::SetExecutable(lower_bound_arg(path, binds, cursor, dead))
+        }
         StepKind::AppendLine { path, contents } => BoundStepKind::AppendLine {
-            path: lower_bound_arg(path),
-            contents: lower_bound_arg(contents),
+            path: lower_bound_arg(path, binds, cursor, dead),
+            contents: lower_bound_arg(contents, binds, cursor, dead),
         },
         StepKind::Remove { path, recursive } => BoundStepKind::Remove {
-            path: lower_bound_arg(path),
+            path: lower_bound_arg(path, binds, cursor, dead),
             recursive: *recursive,
         },
         StepKind::Install { from, to } => BoundStepKind::Install {
-            from: lower_bound_arg(from),
-            to: lower_bound_arg(to),
+            from: lower_bound_arg(from, binds, cursor, dead),
+            to: lower_bound_arg(to, binds, cursor, dead),
         },
         StepKind::Symlink {
             from_workspace,
@@ -864,14 +1553,20 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
             to,
         } => BoundStepKind::Symlink {
             from_workspace: from_workspace.clone(),
-            from: lower_bound_arg(from),
-            to: lower_bound_arg(to),
+            from: lower_bound_arg(from, binds, cursor, dead),
+            to: lower_bound_arg(to, binds, cursor, dead),
         },
-        StepKind::Ls(arg) => BoundStepKind::Ls(arg.as_ref().map(lower_bound_arg)),
-        StepKind::Read(arg) => BoundStepKind::Read(arg.as_ref().map(lower_bound_arg)),
+        StepKind::Ls(arg) => BoundStepKind::Ls(
+            arg.as_ref()
+                .map(|a| lower_bound_arg(a, binds, cursor, dead)),
+        ),
+        StepKind::Read(arg) => BoundStepKind::Read(
+            arg.as_ref()
+                .map(|a| lower_bound_arg(a, binds, cursor, dead)),
+        ),
         StepKind::Archive { src, dst, raw } => BoundStepKind::Archive {
-            src: lower_bound_arg(src),
-            dst: lower_bound_arg(dst),
+            src: lower_bound_arg(src, binds, cursor, dead),
+            dst: lower_bound_arg(dst, binds, cursor, dead),
             raw: *raw,
         },
         StepKind::Unarchive {
@@ -879,9 +1574,11 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
             dst,
             max_bytes,
         } => BoundStepKind::Unarchive {
-            src: lower_bound_arg(src),
-            dst: lower_bound_arg(dst),
-            max_bytes: max_bytes.as_ref().map(lower_bound_arg),
+            src: lower_bound_arg(src, binds, cursor, dead),
+            dst: lower_bound_arg(dst, binds, cursor, dead),
+            max_bytes: max_bytes
+                .as_ref()
+                .map(|a| lower_bound_arg(a, binds, cursor, dead)),
         },
         StepKind::CopyGit {
             rev,
@@ -889,9 +1586,9 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
             to,
             include_dirty,
         } => BoundStepKind::CopyGit {
-            rev: lower_bound_arg(rev),
-            from: lower_bound_arg(from),
-            to: lower_bound_arg(to),
+            rev: lower_bound_arg(rev, binds, cursor, dead),
+            from: lower_bound_arg(from, binds, cursor, dead),
+            to: lower_bound_arg(to, binds, cursor, dead),
             include_dirty: *include_dirty,
         },
         StepKind::Workspace(target) => BoundStepKind::Workspace(target.clone()),
@@ -906,12 +1603,14 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
             default,
         } => BoundStepKind::Prompt {
             var: var.clone(),
-            message: lower_bound_arg(message),
-            default: default.as_ref().map(lower_bound_arg),
+            message: lower_bound_arg(message, binds, cursor, dead),
+            default: default
+                .as_ref()
+                .map(|a| lower_bound_arg(a, binds, cursor, dead)),
         },
         StepKind::Set { var, expr } => BoundStepKind::Set {
             var: var.clone(),
-            expr: expr.clone(),
+            expr: lower_bound_expr(expr, binds, cursor, dead),
         },
         StepKind::Await { var } => BoundStepKind::Await { var: var.clone() },
         StepKind::Cancel { var } => BoundStepKind::Cancel { var: var.clone() },
@@ -926,15 +1625,18 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
             from_workspace: from_workspace.clone(),
             from_host: *from_host,
             to_host: *to_host,
-            from: lower_bound_arg(from),
-            to: lower_bound_arg(to),
+            from: lower_bound_arg(from, binds, cursor, dead),
+            to: lower_bound_arg(to, binds, cursor, dead),
         },
         StepKind::RunExec { argv } => BoundStepKind::RunExec {
-            argv: argv.iter().map(lower_bound_arg).collect(),
+            argv: argv
+                .iter()
+                .map(|a| lower_bound_arg(a, binds, cursor, dead))
+                .collect(),
         },
         StepKind::ListAppend { list, item } => BoundStepKind::ListAppend {
             list: list.clone(),
-            item: lower_bound_arg(item),
+            item: lower_bound_arg(item, binds, cursor, dead),
         },
         StepKind::AssertEq {
             hash,
@@ -942,8 +1644,10 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
             expected,
         } => BoundStepKind::AssertEq {
             hash: hash.clone(),
-            actual: lower_bound_assert_target(actual),
-            expected: expected.as_ref().map(lower_bound_arg),
+            actual: lower_bound_assert_target(actual, binds, cursor, dead),
+            expected: expected
+                .as_ref()
+                .map(|a| lower_bound_arg(a, binds, cursor, dead)),
         },
         StepKind::AssertNe {
             hash,
@@ -951,56 +1655,84 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
             expected,
         } => BoundStepKind::AssertNe {
             hash: hash.clone(),
-            actual: lower_bound_assert_target(actual),
-            expected: expected.as_ref().map(lower_bound_arg),
+            actual: lower_bound_assert_target(actual, binds, cursor, dead),
+            expected: expected
+                .as_ref()
+                .map(|a| lower_bound_arg(a, binds, cursor, dead)),
         },
         StepKind::AssertContains { haystack, needle } => BoundStepKind::AssertContains {
-            haystack: lower_bound_assert_target(haystack),
-            needle: lower_bound_arg(needle),
+            haystack: lower_bound_assert_target(haystack, binds, cursor, dead),
+            needle: lower_bound_arg(needle, binds, cursor, dead),
         },
         StepKind::Expand { path, overrides } => BoundStepKind::Expand {
-            path: path.as_ref().map(lower_bound_arg),
+            path: path
+                .as_ref()
+                .map(|a| lower_bound_arg(a, binds, cursor, dead)),
             overrides: overrides
                 .iter()
-                .map(|(key, value)| (key.clone(), lower_bound_arg(value)))
+                .map(|(key, value)| (key.clone(), lower_bound_arg(value, binds, cursor, dead)))
                 .collect(),
         },
         StepKind::Bind {
             var,
-            decl_type,
+            decl_type: _,
             is_const,
             rhs,
-        } => match rhs {
-            oxdock_parser::BindRhs::Expr(expr) => BoundStepKind::Bind {
-                var: var.clone(),
-                decl_type: decl_type.clone(),
-                is_const: *is_const,
-                expr: expr.clone(),
-            },
-            oxdock_parser::BindRhs::Await { task_var } => BoundStepKind::BindAwait {
-                var: var.clone(),
-                decl_type: decl_type.clone(),
-                is_const: *is_const,
-                task_var: task_var.clone(),
-            },
-            oxdock_parser::BindRhs::Capture(cmd) => BoundStepKind::BindCapture {
-                var: var.clone(),
-                decl_type: decl_type.clone(),
-                is_const: *is_const,
-                cmd: Box::new(lower_bound_kind(cmd)),
-            },
-            // `Async` bodies lower recursively through the same
-            // owner, so bound and raw stay 1:1 at every depth; the
-            // worker thread dispatches the bound body while keeper
-            // expiry, the returns-value walk, spans, and needles ride
-            // the carried raw mirror.
-            oxdock_parser::BindRhs::Async(body) => BoundStepKind::BindAsync {
-                var: var.clone(),
-                decl_type: decl_type.clone(),
-                is_const: *is_const,
-                body: lower_bound_steps(body),
-            },
-        },
+        } => {
+            match rhs {
+                oxdock_parser::BindRhs::Expr(expr) => {
+                    // Inner first: the walk binds child bodies before
+                    // the outer header, so the cursor consumes inner
+                    // rows before the outer row in the same order.
+                    let lowered = lower_bound_expr(expr, binds, cursor, dead);
+                    let (tag, deps) = bind_tag_for_site(binds, site, var, cursor, dead);
+                    BoundStepKind::Bind {
+                        var: var.clone(),
+                        tag,
+                        deps,
+                        is_const: *is_const,
+                        expr: lowered,
+                    }
+                }
+                oxdock_parser::BindRhs::Await { task_var } => {
+                    let (tag, deps) = bind_tag_for_site(binds, site, var, cursor, dead);
+                    BoundStepKind::BindAwait {
+                        var: var.clone(),
+                        tag,
+                        deps,
+                        is_const: *is_const,
+                        task_var: task_var.clone(),
+                    }
+                }
+                oxdock_parser::BindRhs::Capture(cmd) => {
+                    let lowered_cmd = lower_bound_kind(cmd, site, binds, cursor, dead);
+                    let (tag, deps) = bind_tag_for_site(binds, site, var, cursor, dead);
+                    BoundStepKind::BindCapture {
+                        var: var.clone(),
+                        tag,
+                        deps,
+                        is_const: *is_const,
+                        cmd: Box::new(lowered_cmd),
+                    }
+                }
+                // `Async` bodies lower recursively through the same
+                // owner, so bound and raw stay 1:1 at every depth; the
+                // worker thread dispatches the bound body while keeper
+                // expiry, the returns-value walk, spans, and needles ride
+                // the carried raw mirror. Inner first for cursor order.
+                oxdock_parser::BindRhs::Async(body) => {
+                    let lowered_body = lower_bound_steps_with_cursor(body, binds, cursor, dead);
+                    let (tag, deps) = bind_tag_for_site(binds, site, var, cursor, dead);
+                    BoundStepKind::BindAsync {
+                        var: var.clone(),
+                        tag,
+                        deps,
+                        is_const: *is_const,
+                        body: lowered_body,
+                    }
+                }
+            }
+        }
         StepKind::Break => BoundStepKind::Break,
         StepKind::Continue => BoundStepKind::Continue,
         // `is_bare` is display-only (bare `RETURN` synthesizes
@@ -1008,13 +1740,13 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
         // ignores it too, so the bound shape carries only the
         // evaluated payload, never a dead flag.
         StepKind::Return { expr, .. } => BoundStepKind::Return {
-            expr: expr.as_ref().clone(),
+            expr: lower_bound_expr(expr, binds, cursor, dead),
         },
         // First recursive body: the inner slice lowers through
         // the same owner, so bound and raw stay 1:1 at every
         // depth and inner dispatch needs no second walk.
         StepKind::Isolated { body } => BoundStepKind::Isolated {
-            body: lower_bound_steps(body),
+            body: lower_bound_steps_with_cursor(body, binds, cursor, dead),
         },
         // Second recursive body: the loop condition clones once
         // (evaluation stays in the shared arg reader,
@@ -1022,30 +1754,47 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
         // through the same owner, so bound and raw stay 1:1 at
         // every depth.
         StepKind::While { cond, body } => BoundStepKind::While {
-            cond: cond.as_ref().clone(),
-            body: lower_bound_steps(body),
+            cond: lower_bound_expr(cond, binds, cursor, dead),
+            body: lower_bound_steps_with_cursor(body, binds, cursor, dead),
         },
         // Third recursive body: the head guard clones once and
         // every branch (each `ELSE IF` guard plus body, the
         // `ELSE` body) lowers through the same owner, so bound
-        // and raw stay 1:1 at every depth.
+        // and raw stay 1:1 at every depth. All step-level
+        // expressions lower before any branch body, matching the
+        // walk's all-exprs-then-queued-bodies order, so the
+        // `(site, name)` cursor consumes `(0, 0)` repeats in walk
+        // order.
         StepKind::If {
             cond,
             then_body,
             else_ifs,
             else_body,
-        } => BoundStepKind::If {
-            cond: cond.as_ref().clone(),
-            then_body: lower_bound_steps(then_body),
-            else_ifs: else_ifs
+        } => {
+            let lowered_cond = lower_bound_expr(cond, binds, cursor, dead);
+            let lowered_else_conds: Vec<BoundExpr> = else_ifs
                 .iter()
-                .map(|(guard, body)| BoundElseIf {
-                    cond: guard.as_ref().clone(),
-                    body: lower_bound_steps(body),
+                .map(|(guard, _)| lower_bound_expr(guard, binds, cursor, dead))
+                .collect();
+            let lowered_then = lower_bound_steps_with_cursor(then_body, binds, cursor, dead);
+            let lowered_branches: Vec<BoundElseIf> = else_ifs
+                .iter()
+                .zip(lowered_else_conds)
+                .map(|((_, body), lowered_guard)| BoundElseIf {
+                    cond: lowered_guard,
+                    body: lower_bound_steps_with_cursor(body, binds, cursor, dead),
                 })
-                .collect(),
-            else_body: else_body.as_ref().map(|body| lower_bound_steps(body)),
-        },
+                .collect();
+            let lowered_else = else_body
+                .as_ref()
+                .map(|body| lower_bound_steps_with_cursor(body, binds, cursor, dead));
+            BoundStepKind::If {
+                cond: lowered_cond,
+                then_body: lowered_then,
+                else_ifs: lowered_branches,
+                else_body: lowered_else,
+            }
+        }
         // Fourth recursive body: the head expression clones once
         // (evaluation stays in the shared arg reader,
         // byte-identical to raw), the loop-variable spellings
@@ -1055,24 +1804,52 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
             key_var,
             key_type,
             var,
-            var_type,
+            var_type: _,
             in_expr,
             body,
-        } => BoundStepKind::For {
-            key_var: key_var.clone(),
-            key_type: key_type.clone(),
-            var: var.clone(),
-            var_type: var_type.clone(),
-            in_expr: in_expr.clone(),
-            body: lower_bound_steps(body),
-        },
+        } => {
+            // Prebound header tags: the walk resolved each spelling
+            // once plus consulted clauses, so runtime trusts the tag
+            // via the gate with no spelling re-resolve. Untyped keys
+            // still consume their walk row to keep the cursor aligned,
+            // but lower as `None` so runtime iterates positionally.
+            // `in_expr` lowers before the header tags: it evaluates
+            // in the enclosing scope before the header declares, so
+            // `(0, 0)` nested headers inside `in_expr` consume before
+            // the outer header, matching the walk order.
+            let lowered_in = lower_bound_expr(in_expr, binds, cursor, dead);
+            let (key_tag, key_deps) = match (key_var, key_type) {
+                (Some(kv), Some(_)) => {
+                    let (tag, deps) = for_tag_for_site(binds, site, kv, cursor, dead);
+                    (Some(tag), deps)
+                }
+                (Some(kv), None) => {
+                    if !dead {
+                        let _ = for_tag_for_site(binds, site, kv, cursor, dead);
+                    }
+                    (None, Vec::new())
+                }
+                (None, _) => (None, Vec::new()),
+            };
+            let (var_tag, var_deps) = for_tag_for_site(binds, site, var, cursor, dead);
+            BoundStepKind::For {
+                key_var: key_var.clone(),
+                key_tag,
+                key_deps,
+                var: var.clone(),
+                var_tag,
+                var_deps,
+                in_expr: lowered_in,
+                body: lower_bound_steps_with_cursor(body, binds, cursor, dead),
+            }
+        }
         // Fifth recursive body: the duration pre-lowers once
         // (resolution stays in the shared arg reader,
         // byte-identical to raw) and the body lowers through
         // the same owner, so bound and raw stay 1:1.
         StepKind::Timeout { duration, body } => BoundStepKind::Timeout {
-            duration: lower_bound_arg(duration),
-            body: lower_bound_steps(body),
+            duration: lower_bound_arg(duration, binds, cursor, dead),
+            body: lower_bound_steps_with_cursor(body, binds, cursor, dead),
         },
         // Sixth recursive body: the optional code plus message
         // pre-lower once (resolution stays in the shared arg
@@ -1083,30 +1860,55 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
             message,
             body,
         } => BoundStepKind::Fail {
-            code: code.as_ref().map(lower_bound_arg),
-            message: message.as_ref().map(lower_bound_arg),
-            body: lower_bound_steps(body),
+            code: code
+                .as_ref()
+                .map(|a| lower_bound_arg(a, binds, cursor, dead)),
+            message: message
+                .as_ref()
+                .map(|a| lower_bound_arg(a, binds, cursor, dead)),
+            body: lower_bound_steps_with_cursor(body, binds, cursor, dead),
         },
         // Seventh recursive body: the discriminant (when
         // present) clones once and every arm (each `CASE`
         // value list plus body, the `DEFAULT` body) lowers
         // through the same owner, so bound and raw stay 1:1
-        // at every depth.
+        // at every depth. Discriminant plus all case values
+        // lower before any arm body, matching the walk's
+        // all-exprs-then-queued-bodies order.
         StepKind::Switch {
             discriminant,
             cases,
             default_body,
-        } => BoundStepKind::Switch {
-            discriminant: discriminant.as_deref().cloned(),
-            cases: cases
+        } => {
+            let lowered_disc = discriminant
+                .as_deref()
+                .map(|e| lower_bound_expr(e, binds, cursor, dead));
+            let lowered_case_values: Vec<Vec<BoundExpr>> = cases
                 .iter()
-                .map(|(values, body)| BoundSwitchCase {
-                    values: values.clone(),
-                    body: lower_bound_steps(body),
+                .map(|(values, _)| {
+                    values
+                        .iter()
+                        .map(|e| lower_bound_expr(e, binds, cursor, dead))
+                        .collect()
                 })
-                .collect(),
-            default_body: default_body.as_ref().map(|body| lower_bound_steps(body)),
-        },
+                .collect();
+            let lowered_cases: Vec<BoundSwitchCase> = cases
+                .iter()
+                .zip(lowered_case_values)
+                .map(|((_, body), values)| BoundSwitchCase {
+                    values,
+                    body: lower_bound_steps_with_cursor(body, binds, cursor, dead),
+                })
+                .collect();
+            let lowered_default = default_body
+                .as_ref()
+                .map(|body| lower_bound_steps_with_cursor(body, binds, cursor, dead));
+            BoundStepKind::Switch {
+                discriminant: lowered_disc,
+                cases: lowered_cases,
+                default_body: lowered_default,
+            }
+        }
         // Eighth single-command wrapper: the bindings clone
         // verbatim (pipe endpoints resolve against live state
         // at dispatch, never lowered) and the wrapped command
@@ -1114,7 +1916,7 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
         // stay 1:1 with no second walk.
         StepKind::WithIo { bindings, cmd } => BoundStepKind::WithIo {
             bindings: bindings.clone(),
-            cmd: Box::new(lower_bound_kind(cmd)),
+            cmd: Box::new(lower_bound_kind(cmd, site, binds, cursor, dead)),
         },
         // Ninth statement leaf: the name plus argument expressions
         // clone once (evaluation stays in the shared call owner,
@@ -1122,7 +1924,10 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
         // when the definition stored one.
         StepKind::Call { name, args } => BoundStepKind::Call {
             name: name.clone(),
-            args: args.clone(),
+            args: args
+                .iter()
+                .map(|e| lower_bound_expr(e, binds, cursor, dead))
+                .collect(),
         },
         // Tenth import leaf: the path plus alias clone once
         // (resolution plus loading stay in the shared import
@@ -1157,25 +1962,37 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
         // the worker thread dispatches the bound body while keeper
         // expiry, spans, and needles ride the carried raw mirror.
         StepKind::AsyncBlock { body } => BoundStepKind::AsyncBlock {
-            body: lower_bound_steps(body),
+            body: lower_bound_steps_with_cursor(body, binds, cursor, dead),
         },
         // Fourteenth sealed body: the header clones verbatim (target
-        // plus declared names are runtime lookups against live
-        // state, never lowered) and the body lowers through the same
-        // owner, so bound and raw stay 1:1 at every depth. Host-mode
-        // shipping renders from the raw mirror; guest mode dispatches
-        // the bound body.
+        // plus declared names are runtime lookups against live state,
+        // never lowered) and the body lowers through the same owner.
+        // Host-mode shipping renders the prerendered guest text plus
+        // the pre-lowered transfer declarations, never raw steps.
         StepKind::RemoteBlock {
             target,
             vars,
             env,
             body,
-        } => BoundStepKind::RemoteBlock {
-            target: target.clone(),
-            vars: vars.clone(),
-            env: env.clone(),
-            body: lower_bound_steps(body),
-        },
+        } => {
+            let wrapped_text = StepKind::RemoteBlock {
+                target: target.clone(),
+                vars: vars.clone(),
+                env: env.clone(),
+                body: body.clone(),
+            }
+            .to_string();
+            let bound_body = lower_bound_steps_with_cursor(body, binds, cursor, dead);
+            let transfers = collect_bound_transfer_decls_from_bound(&bound_body);
+            BoundStepKind::RemoteBlock {
+                target: target.clone(),
+                vars: vars.clone(),
+                env: env.clone(),
+                body: bound_body,
+                wrapped_text,
+                transfers,
+            }
+        }
         // Fifteenth and final definition leaf: the header clones
         // verbatim (name plus param spellings plus return spelling
         // plus async flag resolve at definition time through the
@@ -1184,6 +2001,10 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
         // depth. Docs ride parser-only and never lower. Definition
         // stores both mirrors; calls dispatch the bound body with
         // the raw mirror carrying spans and needles.
+        // Prebound `FUNC` header: params plus return lower from the
+        // `is_func` bind rows pushed in walk order (params in order,
+        // then the synthetic return row), so no spelling re-resolves
+        // at lowering or runtime. Dead leaves lower as `Any`.
         StepKind::FuncDef {
             name,
             params,
@@ -1191,13 +2012,33 @@ pub(crate) fn lower_bound_kind(kind: &StepKind) -> BoundStepKind {
             is_async,
             body,
             ..
-        } => BoundStepKind::FuncDef {
-            name: name.clone(),
-            params: params.clone(),
-            return_type: return_type.clone(),
-            is_async: *is_async,
-            body: lower_bound_steps(body),
-        },
+        } => {
+            let mut bound_params = Vec::with_capacity(params.len());
+            for param in params {
+                let stripped = oxdock_parser::strip_sigil(&param.name);
+                let (tag, deps) = func_param_tag_for_site(binds, site, &param.name, cursor, dead);
+                bound_params.push(BoundFuncParam {
+                    name: stripped.to_string(),
+                    tag,
+                    deps,
+                    optional: param.optional,
+                });
+            }
+            let (return_tag, return_deps) =
+                func_return_tag_for_site(binds, site, name, cursor, dead);
+            // `return_type` spelling is consumed for documentation only:
+            // the tag rides the bound kind, so an unexecuted import
+            // fails closed via the gate instead of leaking a shape.
+            let _ = return_type;
+            BoundStepKind::FuncDef {
+                name: name.clone(),
+                params: bound_params,
+                return_tag,
+                return_deps,
+                is_async: *is_async,
+                body: lower_bound_steps_with_cursor(body, binds, cursor, dead),
+            }
+        }
     }
 }
 
@@ -1303,12 +2144,15 @@ impl ScopeSet {
             .is_some_and(|w| (w & (1u64 << (idx % 64))) != 0)
     }
 
-    pub fn len(&self) -> usize {
-        self.bits.iter().map(|w| w.count_ones() as usize).sum()
-    }
-
     pub fn is_empty(&self) -> bool {
         self.bits.is_empty()
+    }
+}
+
+#[cfg(test)]
+impl ScopeSet {
+    pub fn len(&self) -> usize {
+        self.bits.iter().map(|w| w.count_ones() as usize).sum()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = ScopeId> + '_ {
@@ -1424,7 +2268,7 @@ fn walk_lowered(graph: &mut ScopeGraph, root: ScopeId, lowered: &[LoweredStep], 
 /// Arm bodies are never empty (the lowering filters them).
 fn lowered_open_coords(lowered_body: &[LoweredStep]) -> Option<DefSite> {
     match lowered_body.first() {
-        Some(LoweredStep::Leaf(step)) => Some(DefSite::from_step(step)),
+        Some(LoweredStep::Leaf(step)) => Some(def_site_from_step(step)),
         Some(LoweredStep::Block { site, .. }) => Some(*site),
         None => None,
     }
@@ -1443,13 +2287,13 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
     if matches!(step.kind, StepKind::TypeAlias { .. }) {
         graph
             .type_decl_scopes
-            .insert(DefSite::from_step(step), current);
+            .insert(def_site_from_step(step), current);
     }
     if let StepKind::FuncDef {
         name, params, body, ..
     } = &step.kind
     {
-        let site = DefSite::from_step(step);
+        let site = def_site_from_step(step);
         let func_scope = push_scope(
             graph,
             graph.unit,
@@ -1468,10 +2312,35 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
         walk_lowered(graph, root, &lowered_body, func_scope);
         return;
     }
-    if let StepKind::For {
-        key_var, var, body, ..
-    } = &step.kind
-    {
+    if let Some((key_var, _, var, _, in_expr, body)) = peeled_for_kind(&step.kind) {
+        // `in_expr` inline blocks execute in the enclosing `current`
+        // scope before the loop header declares: walk them first so
+        // their slots and scopes exist, matching the bind walk and
+        // the lowering order below. Read directly from the peeled
+        // `in_expr`: `walk_exprs` on the outer wrapper stops at
+        // `WithIo` and `Capture`, never reaching the loop iterable.
+        {
+            let mut expr_blocks: Vec<&[oxdock_parser::Step]> = Vec::new();
+            super::import::collect_top_block_bodies(in_expr, &mut expr_blocks);
+            for block_body in expr_blocks {
+                if block_body.is_empty() {
+                    continue;
+                }
+                let lowered_body = super::closure::lower_blocks(block_body);
+                let Some(open_site) = lowered_open_coords(&lowered_body) else {
+                    continue;
+                };
+                let expr_child = push_scope(
+                    graph,
+                    graph.unit,
+                    Some(current),
+                    ScopeKind::Block,
+                    open_site,
+                    None,
+                );
+                walk_lowered(graph, root, &lowered_body, expr_child);
+            }
+        }
         // Loop headers always declare their variables, even with an
         // empty body: the scope and slots exist independently of
         // whether the body uses them.
@@ -1480,16 +2349,24 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
             graph.unit,
             Some(current),
             ScopeKind::Block,
-            DefSite::from_step(step),
+            def_site_from_step(step),
             None,
         );
         if let Some(key) = key_var {
             declare(graph, child, key.clone(), false);
         }
-        declare(graph, child, var.clone(), false);
+        declare(graph, child, var.to_string(), false);
         if !body.is_empty() {
             let lowered_body = super::closure::lower_blocks(body);
             walk_lowered(graph, root, &lowered_body, child);
+        }
+        // A capture-bind wrapping the loop declares its outer handle
+        // in `current` scope like a bare bind, so scope slots stay
+        // aligned with the bind rows below. Bare loops have no outer
+        // binding (`step_decl_binding` is `None`), so this only fires
+        // for wrapped capture-binds.
+        if let Some((outer_var, _, outer_is_const)) = step_decl_binding(&step.kind) {
+            declare(graph, current, outer_var.to_string(), outer_is_const);
         }
         return;
     }
@@ -1518,18 +2395,71 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
 /// bind pass (tag resolution), so the two can never disagree on
 /// which step kinds declare. Returns the raw parser variable name,
 /// the declared type spelling when one exists, and constness.
+/// Single-command `WITH_IO` wrappers peel to the wrapped command:
+/// a wrapped `LET` declares in the wrapper's own scope exactly like
+/// a bare one, so scope slots and bind rows stay aligned without a
+/// second wrapper rule at any call site.
 fn step_decl_binding(kind: &StepKind) -> Option<(&str, Option<&str>, bool)> {
-    match kind {
-        StepKind::Bind {
-            var,
-            decl_type,
-            is_const,
-            ..
-        } => Some((var.as_str(), Some(decl_type.as_str()), *is_const)),
-        StepKind::ReadLine { var } | StepKind::Prompt { var, .. } => {
-            Some((var.as_str(), None, false))
+    let mut current = kind;
+    loop {
+        match current {
+            StepKind::Bind {
+                var,
+                decl_type,
+                is_const,
+                ..
+            } => return Some((var.as_str(), Some(decl_type.as_str()), *is_const)),
+            StepKind::ReadLine { var } | StepKind::Prompt { var, .. } => {
+                return Some((var.as_str(), None, false));
+            }
+            StepKind::WithIo { cmd, .. } => current = cmd,
+            _ => return None,
         }
-        _ => None,
+    }
+}
+
+/// Peeled `For` behind `WithIo` and `Bind(Capture)` wrappers: strips
+/// any outer `WithIo { cmd }` and `Bind { rhs: Capture(cmd) }`
+/// layers to find a wrapped loop header. Single owner for the
+/// wrapper rule so `walk_leaf`, `walk_program_leaf`, and
+/// `lower_bound_kind` (which recurses through the same wrappers)
+/// can never disagree on what counts as a loop.
+type PeeledFor<'a> = (
+    &'a Option<String>,
+    &'a Option<String>,
+    &'a str,
+    &'a str,
+    &'a oxdock_parser::Expr,
+    &'a [oxdock_parser::Step],
+);
+fn peeled_for_kind(kind: &StepKind) -> Option<PeeledFor<'_>> {
+    let mut current = kind;
+    loop {
+        match current {
+            StepKind::For {
+                key_var,
+                key_type,
+                var,
+                var_type,
+                in_expr,
+                body,
+            } => {
+                return Some((
+                    key_var,
+                    key_type,
+                    var.as_str(),
+                    var_type.as_str(),
+                    in_expr,
+                    body.as_slice(),
+                ));
+            }
+            StepKind::WithIo { cmd, .. } => current = cmd,
+            StepKind::Bind {
+                rhs: oxdock_parser::BindRhs::Capture(cmd),
+                ..
+            } => current = cmd,
+            _ => return None,
+        }
     }
 }
 
@@ -1771,7 +2701,7 @@ fn collect_sigs(
                         }
                     };
                     if let Some((resolved, return_tag)) = pair {
-                        let Some(scope) = func_scope_id(scopes, name, DefSite::from_step(step))
+                        let Some(scope) = func_scope_id(scopes, name, def_site_from_step(step))
                         else {
                             return Err(super::diagnostics::eval_closure_missing_func_scope(name));
                         };
@@ -1783,7 +2713,7 @@ fn collect_sigs(
                             scope,
                             is_unit_top,
                             is_async: *is_async,
-                            site: DefSite::from_step(step),
+                            site: def_site_from_step(step),
                         });
                     }
                     // `FUNC`-in-`FUNC`: the inner body lowers once here
@@ -1832,6 +2762,36 @@ pub struct BoundBind {
     pub is_unit_top: bool,
     pub is_const: bool,
     pub site: DefSite,
+    /// True for `Bind` family declarations (the only rows
+    /// `bind_tag_for_site` serves): `For` headers and untyped
+    /// `READ_LINE`/`PROMPT` rows share the same `(site, name)` space
+    /// on hand-built `(0, 0)` steps, so the lowering lookup filters
+    /// to these rows and never collides with a header.
+    pub is_bind: bool,
+    /// True for `FOR` header declarations (the only rows
+    /// `for_tag_for_site` serves). `Bind` rows and untyped
+    /// `READ_LINE`/`PROMPT` rows share the same `(site, name)`
+    /// space, so the lowering lookup filters to these rows and
+    /// never collides with a bind or untyped read. The cursor key
+    /// carries `1` for this family, so `Bind` (`0`), `For` (`1`),
+    /// and `Func` (`2` params, `3` return) rows with the same
+    /// `(site, name)` consume independently.
+    pub is_for: bool,
+    /// True for `FUNC` header declarations (the only rows
+    /// `func_param_tag_for_site` and `func_return_tag_for_site`
+    /// serve). `Bind` and `For` rows share the same `(site, name)`
+    /// space on hand-built `(0, 0)` steps, so the lowering lookup
+    /// filters to these rows and never collides.
+    pub is_func: bool,
+    /// Consulted clauses for this declaration: conjunction of
+    /// per-word `ImportAny` groups plus transitive `LocalAlias`
+    /// requirements. Runtime trusts the prebound tag only when every
+    /// clause holds; a skipped import or dead alias fails closed
+    /// instead of leaking its static shape. Empty for builtins and
+    /// untyped defaults, which consult no import. Single snapshot at
+    /// declaration, so lowering and dispatch agree on relevance
+    /// without re-resolving.
+    pub deps: Vec<PreboundTagDep>,
 }
 
 /// One bound `TYPE` alias: name plus its resolved tag, canonical
@@ -1847,7 +2807,7 @@ pub struct BoundBind {
 /// hand-built) and never lists as live. `is_unit_top` mirrors
 /// `BoundBind`.
 #[derive(Debug, Clone)]
-pub struct BoundTypeAlias {
+pub(crate) struct BoundTypeAlias {
     pub name: String,
     pub tag: TypeTag,
     pub target: String,
@@ -2356,6 +3316,11 @@ pub(super) fn bind_type_aliases(
 struct ImportFrame {
     targets: super::native::AliasTargets,
     entries: super::state::HarvestBindings,
+    /// Non-unit-top directive sites recorded into this frame in walk
+    /// order: the imports whose names this scope chain observes. Binds
+    /// snapshot the active chain at declaration, so runtime can demand
+    /// execution of exactly the imports the tag saw.
+    sites: Vec<super::closure::ImportSiteId>,
 }
 
 /// Compile-time import context for the binder: everything needed to
@@ -2671,7 +3636,6 @@ pub struct BoundProgramData {
     pub refs: Vec<BoundVarRef>,
     pub templates: Vec<SitedTemplate>,
     pub steps: Vec<BoundStep>,
-    pub blocks: Vec<SitedBoundBlock>,
 }
 
 struct BindState<'a> {
@@ -2683,6 +3647,14 @@ struct BindState<'a> {
     order_next: usize,
     env: Vec<(ScopeId, Vec<(String, SlotId)>)>,
     imports: Vec<ImportFrame>,
+    /// Per-site directive outputs keyed by `ImportSiteId`: each
+    /// site's own `AliasTargets` plus bare `HarvestBindings`,
+    /// populated once via `frame_entry_for_directive` for unit-top
+    /// at init and for walked non-unit-top imports. `shape_for_site`
+    /// and alias resolution inspect the site's own entry, never the
+    /// overwritten scope-wide map, so same-scope overwrites keep
+    /// distinct per-site shapes.
+    site_frames: HashMap<super::closure::ImportSiteId, ImportFrame>,
     /// Merged import views borrowed by every bind: the unit base
     /// (`ctx.unit_targets` + `unit_top_entries`) plus all live
     /// frames, rebuilt only on scope push/pop (never per lookup).
@@ -3007,6 +3979,18 @@ pub fn bind_program(input: BindProgramInput<'_>) -> DiagnosticResult<BoundProgra
             .unwrap_or_default();
         root_full.push((name, *slot, *seq));
     }
+    // Per-site outputs for unit-top directives: each site's own
+    // targets plus bare entries, so later shape reads never see the
+    // overwritten merged map.
+    let mut site_frames: HashMap<super::closure::ImportSiteId, ImportFrame> = HashMap::new();
+    for sited in directives.iter().filter(|s| s.is_unit_top) {
+        // Unit-top lowering is infallible here (bind-time): an
+        // unresolvable path binds an empty frame, matching
+        // `frame_entry_for_directive` exactly.
+        if let Ok(frame) = frame_entry_for_directive(sited, ctx) {
+            site_frames.insert(sited.site, frame);
+        }
+    }
     let mut state = BindState {
         scopes,
         calls,
@@ -3016,6 +4000,7 @@ pub fn bind_program(input: BindProgramInput<'_>) -> DiagnosticResult<BoundProgra
         order_next: 1,
         env: vec![(scopes.root, Vec::new())],
         imports: vec![ImportFrame::default()],
+        site_frames,
         // Single precompute of the unit base: borrowed below, never
         // rebuilt per bind. Scope pushes/pops and `IMPORT` records
         // maintain it incrementally.
@@ -3049,18 +4034,15 @@ pub fn bind_program(input: BindProgramInput<'_>) -> DiagnosticResult<BoundProgra
     // blocks: one entry per step in order, so the bound sequence is
     // 1:1 with the slice the engine executes. The folded `Block`
     // tree stays the scope walk's input alone; step lowering never
-    // re-derives scope counts from block depth.
-    let steps = lower_bound_steps(top_steps);
-    // Expression-inline block bodies lower from the same raw slice
-    // through the shared block collector, so value-blocks dispatch
-    // bound without re-lowering at runtime.
-    let blocks = collect_bound_blocks(top_steps);
+    // re-derives scope counts from block depth. Declaration tags ride
+    // the bind walk's rows (same site identity), so no spelling
+    // re-resolves here.
+    let steps = lower_bound_steps(top_steps, &state.binds, false);
     Ok(BoundProgramData {
         binds: state.binds,
         refs: state.refs,
         templates,
         steps,
-        blocks,
     })
 }
 
@@ -3173,60 +4155,7 @@ fn collect_unit_templates(lowered: &[LoweredStep], out: &mut Vec<SitedTemplate>)
 /// payloads, child steps, and expression-inline blocks, so a future
 /// nesting shape lands in exactly one place.
 fn collect_step_templates(step: &oxdock_parser::Step, out: &mut Vec<SitedTemplate>) {
-    collect_kind_templates(&step.kind, DefSite::from_step(step), out);
-}
-
-/// Collect every expression-inline block body in one unit plus its
-/// bound lowering: boxed payloads through `walk_boxed_kinds`, child
-/// steps through `walk_child_steps`, inline blocks through
-/// `walk_step_exprs` (whose parser-owned `Expr::walk` descent already
-/// reaches nested and compound-expression blocks). Same parser-owned
-/// enumeration the template collector uses, so block coverage agrees
-/// with template coverage by construction. Empty bodies never retain: the runtime
-/// short-circuits them before lookup. Entries dedupe by first-step
-/// site (positions are unique per unit), so repeats within one step
-/// keep a single entry.
-pub(crate) fn collect_bound_blocks(steps: &[oxdock_parser::Step]) -> Vec<SitedBoundBlock> {
-    let mut out = Vec::new();
-    collect_steps_bound_blocks(steps, &mut out);
-    out
-}
-
-fn collect_steps_bound_blocks(steps: &[oxdock_parser::Step], out: &mut Vec<SitedBoundBlock>) {
-    for step in steps {
-        collect_step_bound_blocks(step, out);
-    }
-}
-
-fn collect_step_bound_blocks(step: &oxdock_parser::Step, out: &mut Vec<SitedBoundBlock>) {
-    collect_kind_bound_blocks(&step.kind, out);
-}
-
-fn collect_kind_bound_blocks(kind: &StepKind, out: &mut Vec<SitedBoundBlock>) {
-    kind.walk_boxed_kinds(&mut |boxed| {
-        collect_kind_bound_blocks(boxed, out);
-    });
-    kind.walk_child_steps(&mut |child| {
-        collect_step_bound_blocks(child, out);
-    });
-    kind.walk_step_exprs(&mut |expr| {
-        let oxdock_parser::Expr::Block(body) = expr else {
-            return;
-        };
-        if let Some(first) = body.first() {
-            let site = DefSite::from_step(first);
-            if !out.iter().any(|entry| entry.site == site) {
-                out.push(SitedBoundBlock {
-                    site,
-                    body: std::sync::Arc::from(lower_bound_steps(body)),
-                });
-            }
-        }
-        // No explicit recursion into nested blocks: the parser-owned
-        // `Expr::walk` already descends into `Block` interiors, so
-        // every nested block reaches this arm through the walker;
-        // entries dedupe by first-step site.
-    });
+    collect_kind_templates(&step.kind, def_site_from_step(step), out);
 }
 
 /// Collect one kind's templates: immediates through the shared
@@ -3280,15 +4209,71 @@ fn walk_program_leaf(
     }
     let root = state.scopes.root;
     if let StepKind::FuncDef {
-        name, params, body, ..
+        name,
+        params,
+        return_type,
+        body,
+        ..
     } = &step.kind
     {
+        // Header tags resolve in the enclosing `current` scope before
+        // the function child scope exists, matching `Bind` headers.
+        // Each param and the return push an `is_func` row so lowering
+        // consumes them in walk order via the func cursor families.
+        let site = def_site_from_step(step);
+        let is_unit_top = current == root;
         let func_scope = state.consume(root)?;
         let mut param_frame: Vec<(String, SlotId)> = Vec::with_capacity(params.len());
         for param in params {
             let stripped = oxdock_parser::strip_sigil(&param.name);
             let slot = state.link(func_scope, stripped)?;
             param_frame.push((stripped.to_string(), slot));
+        }
+        // Second pass over params now that slots exist: resolve tags
+        // against the outer merged views (still intact: the func seed
+        // below has not replaced them yet) and push `is_func` rows.
+        // Zip with the linked frame so slot order matches param order
+        // by construction, and validate the resolved header up front.
+        let mut resolved_params: Vec<(String, TypeTag, bool)> = Vec::with_capacity(params.len());
+        for (param, (_, slot)) in params.iter().zip(param_frame.iter()) {
+            let stripped = oxdock_parser::strip_sigil(&param.name);
+            let tag = resolve_func_param_tag(state, name, param)?;
+            let deps = bind_dep_sites(state, Some(param.type_spelling.as_str()));
+            resolved_params.push((stripped.to_string(), tag.clone(), param.optional));
+            state.binds.push(BoundBind {
+                slot: *slot,
+                name: stripped.to_string(),
+                tag,
+                scope: func_scope,
+                is_unit_top,
+                is_const: false,
+                site,
+                is_bind: false,
+                is_for: false,
+                is_func: true,
+                deps,
+            });
+        }
+        super::native::check_script_param_tags(name, &resolved_params)?;
+        {
+            let tag = resolve_func_return_tag(state, name, return_type)?;
+            let deps = bind_dep_sites(state, Some(return_type.as_str()));
+            // Return row carries a dummy slot: returns declare no
+            // variable, so no scope slot exists. The slot never serves
+            // reads; lowering consumes only tag plus deps.
+            state.binds.push(BoundBind {
+                slot: SlotId(u32::MAX),
+                name: func_return_row_name(name),
+                tag,
+                scope: func_scope,
+                is_unit_top,
+                is_const: false,
+                site,
+                is_bind: false,
+                is_for: false,
+                is_func: true,
+                deps,
+            });
         }
         let override_root: Vec<(String, SlotId)> = if let Some(&at) = state.calls.earliest.get(name)
         {
@@ -3350,15 +4335,26 @@ fn walk_program_leaf(
     // loop conditions before loop vars, `ASYNC` bodies before the
     // LHS inserts, siblings never leak.
     state.bind_step_refs(&step.kind, current);
-    if let StepKind::For {
-        key_var,
-        key_type,
-        var,
-        var_type,
-        body,
-        ..
-    } = &step.kind
-    {
+    if let Some((key_var, key_type, var, var_type, in_expr, body)) = peeled_for_kind(&step.kind) {
+        // `in_expr` inline blocks evaluate in the enclosing `current`
+        // scope before the header declares: bind them first so their
+        // rows precede the header rows, matching the lowering order
+        // (`in_expr` then header then body). Read directly from the
+        // peeled `in_expr`, never `walk_exprs` on the outer wrapper.
+        {
+            let mut expr_blocks: Vec<&[oxdock_parser::Step]> = Vec::new();
+            super::import::collect_top_block_bodies(in_expr, &mut expr_blocks);
+            for block_body in expr_blocks {
+                if block_body.is_empty() {
+                    continue;
+                }
+                let lowered_body = super::closure::lower_blocks(block_body);
+                let expr_child = state.consume(current)?;
+                state.push_paired(expr_child, Vec::new());
+                walk_program_lowered(&lowered_body, state, expr_child)?;
+                state.pop_paired();
+            }
+        }
         // Loop headers always bind, even with an empty body: the
         // child scope, slots, and key/value tags exist regardless.
         let child = state.consume(current)?;
@@ -3381,7 +4377,11 @@ fn walk_program_leaf(
                 // child loop scope: a unit-top header stays gated.
                 is_unit_top: current == root,
                 is_const: false,
-                site: DefSite::from_step(step),
+                site: def_site_from_step(step),
+                is_bind: false,
+                is_for: true,
+                is_func: false,
+                deps: bind_dep_sites(state, key_type.as_deref()),
             });
         }
         let stripped = oxdock_parser::strip_sigil(var);
@@ -3397,13 +4397,49 @@ fn walk_program_leaf(
             // child loop scope: a unit-top header stays gated.
             is_unit_top: current == root,
             is_const: false,
-            site: DefSite::from_step(step),
+            site: def_site_from_step(step),
+            is_bind: false,
+            is_for: true,
+            is_func: false,
+            deps: bind_dep_sites(state, Some(var_type)),
         });
         if !body.is_empty() {
             state.push_paired(child, frame);
             let lowered_body = super::closure::lower_blocks(body);
             walk_program_lowered(&lowered_body, state, child)?;
             state.pop_paired();
+        }
+        // A capture-bind wrapping the loop binds its outer handle in
+        // `current` scope after the loop rows, matching
+        // `lower_bound_kind` on `BindRhs::Capture` (which lowers `cmd`
+        // before `bind_tag_for_site` for the outer var), without
+        // re-walking `child_bodies`.
+        if let Some((outer_var, outer_spelling, outer_is_const)) = step_decl_binding(&step.kind) {
+            let stripped = oxdock_parser::strip_sigil(outer_var);
+            let outer_tag = match outer_spelling {
+                Some(spelling) => resolve_nested(state, stripped, spelling)?,
+                None => TypeTag::String,
+            };
+            let outer_slot = state.link(current, stripped)?;
+            match state.env.last_mut() {
+                Some(frame) if frame.0 == current => {
+                    frame.1.push((stripped.to_string(), outer_slot));
+                }
+                _ => return Err(super::diagnostics::eval_closure_missing_slot(stripped)),
+            }
+            state.binds.push(BoundBind {
+                slot: outer_slot,
+                name: stripped.to_string(),
+                tag: outer_tag,
+                scope: current,
+                is_unit_top: current == root,
+                is_const: outer_is_const,
+                site: def_site_from_step(step),
+                is_bind: outer_spelling.is_some(),
+                is_for: false,
+                is_func: false,
+                deps: bind_dep_sites(state, outer_spelling),
+            });
         }
         return Ok(());
     }
@@ -3433,7 +4469,11 @@ fn walk_program_leaf(
             scope: current,
             is_unit_top: current == root,
             is_const,
-            site: DefSite::from_step(step),
+            site: def_site_from_step(step),
+            is_bind: spelling.is_some(),
+            is_for: false,
+            is_func: false,
+            deps: bind_dep_sites(state, spelling),
         });
         return Ok(());
     }
@@ -3481,6 +4521,666 @@ fn resolve_nested(state: &BindState<'_>, var: &str, spelling: &str) -> Diagnosti
                 .map_err(|err| super::diagnostics::check_var_tag(var, err))?;
             Ok(tag)
         })
+}
+
+/// Param-position tag resolve for `FUNC` headers: same merged views
+/// as `resolve_nested`, but errors name the function param and
+/// optional params additionally prove a zero value exists.
+fn resolve_func_param_tag(
+    state: &BindState<'_>,
+    func_name: &str,
+    param: &oxdock_parser::SpelledParam,
+) -> DiagnosticResult<TypeTag> {
+    let clean = oxdock_parser::strip_sigil(&param.name);
+    let ctx = state.ctx;
+    let tag = ctx
+        .snapshot
+        .resolve_tag_with_targets_visible(
+            ctx.unit_key,
+            &state.merged_targets,
+            ctx.type_exports,
+            &param.type_spelling,
+            super::typing::ResolveVisibility {
+                harvest_visible: None,
+                harvest_entries: Some(&state.merged_entries),
+                local_aliases: None,
+                defining_aliases: None,
+            },
+        )
+        .map_err(|err| super::diagnostics::func_param_type(func_name, err))?;
+    ctx.snapshot
+        .check_declaration_tag(&format!("function `{func_name}` param `${clean}`"), &tag)
+        .map_err(|err| super::diagnostics::func_param_type(func_name, err))?;
+    if param.optional {
+        super::native::optional_zero_value(&tag)
+            .map(|_| ())
+            .map_err(|err| super::diagnostics::func_optional_param(func_name, clean, err))?;
+    }
+    Ok(tag)
+}
+
+/// Return-position tag resolve for `FUNC` headers: `VOID` is legal
+/// here (and only here besides handles), so the return gate runs
+/// instead of the declaration gate.
+fn resolve_func_return_tag(
+    state: &BindState<'_>,
+    func_name: &str,
+    spelling: &str,
+) -> DiagnosticResult<TypeTag> {
+    let ctx = state.ctx;
+    let tag = ctx
+        .snapshot
+        .resolve_tag_with_targets_visible(
+            ctx.unit_key,
+            &state.merged_targets,
+            ctx.type_exports,
+            spelling,
+            super::typing::ResolveVisibility {
+                harvest_visible: None,
+                harvest_entries: Some(&state.merged_entries),
+                local_aliases: None,
+                defining_aliases: None,
+            },
+        )
+        .map_err(|err| super::diagnostics::check_func_tag(func_name, err))?;
+    ctx.snapshot
+        .check_return_tag(&format!("function `{func_name}` returns"), &tag)
+        .map_err(|err| super::diagnostics::check_func_tag(func_name, err))?;
+    Ok(tag)
+}
+
+/// Whether one import directive contributes a bare-harvest entry
+/// for `word`: alias-free `HostTypes` or `FileHarvest` naming it, or
+/// a `HostModule` owning `word`. Aliased harvests and file-full
+/// imports provide no bare name, so a bare spelling never depends on
+/// them. Single owner for the bare provider check, so frame and
+/// unit-top searches agree.
+fn directive_provides_bare(
+    state: &BindState,
+    directive: &super::closure::ImportDirective,
+    word: &str,
+) -> bool {
+    match directive {
+        super::closure::ImportDirective::HostModule { host, .. } => state
+            .ctx
+            .snapshot
+            .host_modules
+            .get(host)
+            .is_some_and(|owned| owned.types.contains_key(word)),
+        super::closure::ImportDirective::HostTypes { alias, types, .. } => {
+            alias.is_none() && types.iter().any(|t| t == word)
+        }
+        super::closure::ImportDirective::FileHarvest { alias, types, .. } => {
+            alias.is_none() && types.iter().any(|t| t == word)
+        }
+        super::closure::ImportDirective::FileFull { .. } => false,
+    }
+}
+
+/// Whether one import directive contributes the alias namespace
+/// `word` (host name, file-full alias, or aliased harvest alias).
+/// Bare harvests provide no alias. Single owner for the alias
+/// provider check, so frame and unit-top searches agree.
+fn directive_provides_alias(directive: &super::closure::ImportDirective, word: &str) -> bool {
+    match directive {
+        super::closure::ImportDirective::HostModule { host, .. } => host == word,
+        super::closure::ImportDirective::HostTypes { alias, .. } => {
+            alias.as_deref().is_some_and(|a| a == word)
+        }
+        super::closure::ImportDirective::FileFull { alias, .. } => alias == word,
+        super::closure::ImportDirective::FileHarvest { alias, .. } => {
+            alias.as_deref().is_some_and(|a| a == word)
+        }
+    }
+}
+
+/// Live alias-provider sites for one `ALIAS::BASE` with per-site
+/// shape filtering: innermost frame providing the alias wins
+/// (shadowing outer frames exactly like resolution), else unit-top.
+/// The winning level is selected ignoring `guard_platform_dead` so a
+/// platform-dead inner shadow never falls through to an outer or
+/// unit-top alias. Within the winning level platform-dead sites are
+/// excluded and the survivors filter by shape with no fallback:
+/// `None` means no provider at any level, `Some(vec)` means the
+/// winning level had a provider (`vec` may be empty, which fails
+/// closed through the empty `ImportAny` gate).
+fn alias_provider_sites(
+    state: &BindState,
+    alias: &str,
+    base: &str,
+    expected: Option<&TypeTag>,
+) -> Option<Vec<super::closure::ImportSiteId>> {
+    for frame_state in state.imports.iter().rev() {
+        if !frame_has_alias_provider(state, frame_state, alias) {
+            continue;
+        }
+        let mut sites = Vec::new();
+        for site in frame_state.sites.iter() {
+            let Some(sited) = state.directives.iter().find(|s| s.site == *site) else {
+                continue;
+            };
+            if sited
+                .guard
+                .as_ref()
+                .is_some_and(oxdock_parser::guard_platform_dead)
+            {
+                continue;
+            }
+            if !directive_provides_alias(&sited.directive, alias) {
+                continue;
+            }
+            if !site_provides_base(state, site, alias, base) {
+                continue;
+            }
+            sites.push(*site);
+        }
+        return Some(filter_alias_sites_by_shape(
+            state, alias, base, sites, expected,
+        ));
+    }
+    if unit_top_has_alias_provider(state, alias) {
+        let mut base_sites = Vec::new();
+        for sited in state.directives.iter().filter(|s| s.is_unit_top) {
+            if sited
+                .guard
+                .as_ref()
+                .is_some_and(oxdock_parser::guard_platform_dead)
+            {
+                continue;
+            }
+            if !directive_provides_alias(&sited.directive, alias) {
+                continue;
+            }
+            if !site_provides_base(state, &sited.site, alias, base) {
+                continue;
+            }
+            base_sites.push(sited.site);
+        }
+        return Some(filter_alias_sites_by_shape(
+            state, alias, base, base_sites, expected,
+        ));
+    }
+    None
+}
+
+/// Whether one walked frame contains any alias provider for
+/// `alias`, ignoring `guard_platform_dead`. The winning level
+/// shadows by alias namespace alone (an inner frame rebinding
+/// `AS LIB` shadows the outer one even when the inner module does
+/// not export the base); the surviving level then filters by base
+/// and shape with no fallthrough. Single owner for the
+/// winning-level check so shadowing never falls through a dead
+/// inner shadow.
+fn frame_has_alias_provider(state: &BindState, frame_state: &ImportFrame, alias: &str) -> bool {
+    for site in frame_state.sites.iter() {
+        let Some(sited) = state.directives.iter().find(|s| s.site == *site) else {
+            continue;
+        };
+        if directive_provides_alias(&sited.directive, alias) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether any unit-top directive provides `alias`, ignoring guards.
+/// Namespace-only, mirroring the frame check above.
+fn unit_top_has_alias_provider(state: &BindState, alias: &str) -> bool {
+    for sited in state.directives.iter().filter(|s| s.is_unit_top) {
+        if directive_provides_alias(&sited.directive, alias) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether one site's directive provides `BASE` under `ALIAS`:
+/// the harvested subset must name it, file-full and host modules
+/// must own it. Single owner so alias groups never count a
+/// namespace that cannot serve the base.
+fn site_provides_base(
+    state: &BindState,
+    site: &super::closure::ImportSiteId,
+    alias: &str,
+    base: &str,
+) -> bool {
+    let Some(sited) = state.directives.iter().find(|s| s.site == *site) else {
+        return false;
+    };
+    match &sited.directive {
+        super::closure::ImportDirective::HostModule { host, .. } => {
+            if host != alias {
+                return false;
+            }
+            state
+                .ctx
+                .snapshot
+                .host_modules
+                .get(host)
+                .is_some_and(|owned| owned.types.contains_key(base))
+        }
+        super::closure::ImportDirective::HostTypes {
+            alias: got, types, ..
+        } => {
+            if got.as_deref() != Some(alias) {
+                return false;
+            }
+            types.iter().any(|t| t == base)
+        }
+        super::closure::ImportDirective::FileFull { alias: got, .. } => {
+            if got != alias {
+                return false;
+            }
+            let Some(key) = sited.defining.as_deref() else {
+                return false;
+            };
+            state
+                .ctx
+                .type_exports
+                .get(key)
+                .is_some_and(|v| v.iter().any(|e| e == base))
+        }
+        super::closure::ImportDirective::FileHarvest {
+            alias: got, types, ..
+        } => {
+            if got.as_deref() != Some(alias) {
+                return false;
+            }
+            types.iter().any(|t| t == base)
+        }
+    }
+}
+
+/// Per-site shape filter for `ALIAS::BASE`: keep sites whose own
+/// targets resolve the qualified name to the expected tag, plus
+/// unknown resolutions. When `expected` is `None`, keep all. No
+/// fallback: a winning level with zero shape-matching survivors
+/// returns empty so the gate fails closed.
+fn filter_alias_sites_by_shape(
+    state: &BindState,
+    alias: &str,
+    base: &str,
+    sites: Vec<super::closure::ImportSiteId>,
+    expected: Option<&TypeTag>,
+) -> Vec<super::closure::ImportSiteId> {
+    let Some(want) = expected else {
+        return sites;
+    };
+    let mut kept = Vec::new();
+    for site in &sites {
+        match qualified_shape_for_site(state, site, alias, base) {
+            None => kept.push(*site),
+            Some(got) => {
+                if super::typing::tags_equal(&got, want) {
+                    kept.push(*site);
+                }
+            }
+        }
+    }
+    kept
+}
+
+/// Qualified shape from one site's own targets: resolve
+/// `ALIAS::BASE` through the site's recorded `AliasTargets` alone.
+/// `None` means unresolvable through this site (conservative keep
+/// at the filter, exclusion at the provider check already ran).
+fn qualified_shape_for_site(
+    state: &BindState,
+    site: &super::closure::ImportSiteId,
+    alias: &str,
+    base: &str,
+) -> Option<TypeTag> {
+    let frame = state.site_frames.get(site)?;
+    let spelling = format!("{}{}{}", alias, oxdock_types::MODULE_SEPARATOR, base);
+    state
+        .ctx
+        .snapshot
+        .resolve_tag_with_targets(
+            state.ctx.unit_key,
+            &frame.targets,
+            state.ctx.type_exports,
+            &spelling,
+        )
+        .ok()
+}
+
+/// Live bare-provider sites for one word with shape filtering:
+/// innermost frame providing the word wins (shadowing outer frames
+/// exactly like resolution), else unit-top. The winning level is
+/// selected ignoring `guard_platform_dead` so a platform-dead inner
+/// shadow never falls through to an outer or unit-top alias. Within
+/// the winning level platform-dead sites are excluded and survivors
+/// filter by shape with no fallback. `None` means no provider at any
+/// level; `Some(vec)` means the winning level had a provider (`vec`
+/// may be empty, which fails closed through the empty gate).
+fn bare_provider_sites_filtered(
+    state: &BindState,
+    word: &str,
+    expected: Option<&TypeTag>,
+) -> Option<Vec<super::closure::ImportSiteId>> {
+    for frame_state in state.imports.iter().rev() {
+        if !frame_has_bare_provider(state, frame_state, word) {
+            continue;
+        }
+        let mut sites = Vec::new();
+        for site in frame_state.sites.iter() {
+            let Some(sited) = state.directives.iter().find(|s| s.site == *site) else {
+                continue;
+            };
+            if sited
+                .guard
+                .as_ref()
+                .is_some_and(oxdock_parser::guard_platform_dead)
+            {
+                continue;
+            }
+            if directive_provides_bare(state, &sited.directive, word) && !sites.contains(site) {
+                sites.push(*site);
+            }
+        }
+        return Some(filter_sites_by_shape(state, word, sites, expected));
+    }
+    if unit_top_has_bare_provider(state, word) {
+        let mut base_sites = Vec::new();
+        for sited in state.directives.iter().filter(|s| s.is_unit_top) {
+            if sited
+                .guard
+                .as_ref()
+                .is_some_and(oxdock_parser::guard_platform_dead)
+            {
+                continue;
+            }
+            if directive_provides_bare(state, &sited.directive, word) {
+                base_sites.push(sited.site);
+            }
+        }
+        return Some(filter_sites_by_shape(state, word, base_sites, expected));
+    }
+    None
+}
+
+/// Whether one walked frame contains any bare provider for `word`,
+/// ignoring `guard_platform_dead`. Single owner for the winning-level
+/// check so shadowing never falls through a dead inner shadow.
+fn frame_has_bare_provider(state: &BindState, frame_state: &ImportFrame, word: &str) -> bool {
+    for site in frame_state.sites.iter() {
+        let Some(sited) = state.directives.iter().find(|s| s.site == *site) else {
+            continue;
+        };
+        if directive_provides_bare(state, &sited.directive, word) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether any unit-top directive provides `word` bare, ignoring
+/// guards. Single owner for the unit-top winning-level check.
+fn unit_top_has_bare_provider(state: &BindState, word: &str) -> bool {
+    for sited in state.directives.iter().filter(|s| s.is_unit_top) {
+        if directive_provides_bare(state, &sited.directive, word) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Shape filter for bare candidates: keep sites whose own shape
+/// equals the resolved word shape, plus unknown shapes. When
+/// `expected` is `None`, keep all. No fallback: a winning level with
+/// zero survivors returns empty so the gate fails closed. Single
+/// owner so frame and unit-top paths filter identically.
+fn filter_sites_by_shape(
+    state: &BindState,
+    word: &str,
+    sites: Vec<super::closure::ImportSiteId>,
+    expected: Option<&TypeTag>,
+) -> Vec<super::closure::ImportSiteId> {
+    let Some(want) = expected else {
+        return sites;
+    };
+    let mut kept = Vec::new();
+    for site in &sites {
+        let shape = shape_for_site(state, word, site);
+        match shape {
+            None => kept.push(*site),
+            Some(got) => {
+                if super::typing::tags_equal(&got, want) {
+                    kept.push(*site);
+                }
+            }
+        }
+    }
+    kept
+}
+
+/// Concrete shape for one bare site from its own directive output,
+/// never the overwritten scope-wide map. Host modules and host
+/// harvests read the owned host tag; file harvests resolve through
+/// the site's own targets (falling back to the recorded entry shape).
+/// The importing unit's locals stay isolated (empty unit key), so a
+/// same-named unit-top `TYPE` alias can never shadow the site's own harvest
+/// shape. `None` means unknown (conservative keep).
+fn shape_for_site(
+    state: &BindState,
+    word: &str,
+    site: &super::closure::ImportSiteId,
+) -> Option<TypeTag> {
+    let sited = state.directives.iter().find(|s| s.site == *site)?;
+    match &sited.directive {
+        super::closure::ImportDirective::HostModule { host, .. } => {
+            state.ctx.snapshot.host_owned_tag_free(host, word)
+        }
+        super::closure::ImportDirective::HostTypes { host, .. } => {
+            state.ctx.snapshot.host_owned_tag_free(host, word)
+        }
+        super::closure::ImportDirective::FileHarvest { .. } => {
+            let frame = state.site_frames.get(site)?;
+            if let Ok(tag) = state.ctx.snapshot.resolve_tag_with_targets_visible(
+                "",
+                &frame.targets,
+                state.ctx.type_exports,
+                word,
+                super::typing::ResolveVisibility {
+                    harvest_visible: None,
+                    harvest_entries: Some(&frame.entries),
+                    local_aliases: None,
+                    defining_aliases: None,
+                },
+            ) {
+                return Some(tag);
+            }
+            frame
+                .entries
+                .get(word)
+                .and_then(|entry| entry.shape.clone())
+        }
+        super::closure::ImportDirective::FileFull { .. } => None,
+    }
+}
+
+/// Consulted clauses for one declaration spelling in CNF:
+/// conjunction across words, disjunction within each `ImportAny`
+/// group, plus transitive `LocalAlias` requirements. `None`
+/// (untyped bindings) consults nothing. Local aliases expand
+/// transitively with cycle protection; guarded aliases add a
+/// liveness clause so a skipped definition fails closed. Bare words
+/// consult bare harvests (shape-filtered); qualified `ALIAS::BASE`
+/// consults the alias namespace only. Single owner for bind
+/// snapshots, so all push sites agree.
+fn bind_dep_sites(state: &BindState, spelling: Option<&str>) -> Vec<PreboundTagDep> {
+    let Some(spelling) = spelling else {
+        return Vec::new();
+    };
+    let Ok(parsed) = oxdock_parser::parse_spelling(spelling) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    collect_spelling_deps(state, &parsed, &mut visited, &mut out);
+    out
+}
+
+/// Recursive clause collector over one parsed spelling: bare names
+/// prefer active frame harvests over unit-top locals (shadowing),
+/// expand locals transitively, qualified names gate the alias with
+/// per-site shape filtering, generics recurse into name plus args,
+/// unions recurse into members. Container and builtin names add no
+/// clause.
+fn collect_spelling_deps(
+    state: &BindState,
+    spelled: &oxdock_parser::Spelled,
+    visited: &mut HashSet<String>,
+    out: &mut Vec<PreboundTagDep>,
+) {
+    match spelled {
+        oxdock_parser::Spelled::Named(name) => {
+            if let Some((alias, base)) = name.split_once(oxdock_types::MODULE_SEPARATOR) {
+                let expected = resolve_nested(
+                    state,
+                    "dep",
+                    &format!("{alias}{}{base}", oxdock_types::MODULE_SEPARATOR),
+                )
+                .ok();
+                if let Some(sites) = alias_provider_sites(state, alias, base, expected.as_ref()) {
+                    push_import_any(out, sites);
+                }
+                return;
+            }
+            if TypeTag::builtin(name).is_some() {
+                return;
+            }
+            if frame_provides_bare(state, name) {
+                let expected = resolve_nested(state, "dep", name).ok();
+                if let Some(sites) = bare_provider_sites_filtered(state, name, expected.as_ref()) {
+                    push_import_any(out, sites);
+                }
+                return;
+            }
+            if is_local_alias(state, name) {
+                if !visited.insert(name.clone()) {
+                    return;
+                }
+                push_local_alias(out, name.clone());
+                if let Some(target) = local_alias_target(state, name)
+                    && let Ok(inner) = oxdock_parser::parse_spelling(&target)
+                {
+                    collect_spelling_deps(state, &inner, visited, out);
+                }
+                return;
+            }
+            let expected = resolve_nested(state, "dep", name).ok();
+            if let Some(sites) = bare_provider_sites_filtered(state, name, expected.as_ref()) {
+                push_import_any(out, sites);
+            }
+        }
+        oxdock_parser::Spelled::Generic { name, args } => {
+            if let Some((alias, base)) = name.split_once(oxdock_types::MODULE_SEPARATOR) {
+                let expected = resolve_nested(
+                    state,
+                    "dep",
+                    &format!("{alias}{}{base}", oxdock_types::MODULE_SEPARATOR),
+                )
+                .ok();
+                if let Some(sites) = alias_provider_sites(state, alias, base, expected.as_ref()) {
+                    push_import_any(out, sites);
+                }
+            } else if TypeTag::builtin(name).is_none() {
+                if frame_provides_bare(state, name) {
+                    let expected = resolve_nested(state, "dep", name).ok();
+                    if let Some(sites) =
+                        bare_provider_sites_filtered(state, name, expected.as_ref())
+                    {
+                        push_import_any(out, sites);
+                    }
+                } else if is_local_alias(state, name) && visited.insert(name.clone()) {
+                    push_local_alias(out, name.clone());
+                    if let Some(target) = local_alias_target(state, name)
+                        && let Ok(inner) = oxdock_parser::parse_spelling(&target)
+                    {
+                        collect_spelling_deps(state, &inner, visited, out);
+                    }
+                } else if !is_local_alias(state, name) {
+                    let expected = resolve_nested(state, "dep", name).ok();
+                    if let Some(sites) =
+                        bare_provider_sites_filtered(state, name, expected.as_ref())
+                    {
+                        push_import_any(out, sites);
+                    }
+                }
+            }
+            for field in args {
+                collect_spelling_deps(state, &field.ty, visited, out);
+            }
+        }
+        oxdock_parser::Spelled::Union(members) => {
+            for member in members {
+                collect_spelling_deps(state, member, visited, out);
+            }
+        }
+    }
+}
+
+/// Whether `word` names a unit-local `TYPE` alias in this unit.
+fn is_local_alias(state: &BindState, word: &str) -> bool {
+    state
+        .ctx
+        .snapshot
+        .raw_aliases
+        .get(state.ctx.unit_key)
+        .is_some_and(|map| map.contains_key(word))
+}
+
+/// Whether any active frame provides a bare harvest for `word`,
+/// ignoring `guard_platform_dead` so a platform-dead inner shadow
+/// still wins over unit-top locals. Checked before unit-top locals
+/// so a block-local import shadows a same-named `TYPE` alias exactly
+/// like resolution does.
+fn frame_provides_bare(state: &BindState, word: &str) -> bool {
+    for frame_state in state.imports.iter() {
+        if frame_has_bare_provider(state, frame_state, word) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Canonical target spelling of one unit-local alias.
+fn local_alias_target(state: &BindState, word: &str) -> Option<String> {
+    state
+        .ctx
+        .snapshot
+        .raw_aliases
+        .get(state.ctx.unit_key)
+        .and_then(|map| map.get(word))
+        .cloned()
+}
+
+/// Push one `ImportAny` clause, preserving CNF conjunction:
+/// distinct consulted atoms stay separate conjuncts, never merged
+/// into one disjunction. Identical clauses dedup to keep snapshots
+/// minimal. Empty clauses are pushed: a winning level with zero live
+/// shape-matching survivors fails closed through the gate's empty
+/// check.
+fn push_import_any(out: &mut Vec<PreboundTagDep>, sites: Vec<super::closure::ImportSiteId>) {
+    let mut sites = sites;
+    sites.sort_by_key(|s| s.0);
+    sites.dedup_by_key(|s| s.0);
+    let clause = PreboundTagDep::ImportAny(sites);
+    if !out.contains(&clause) {
+        out.push(clause);
+    }
+}
+
+/// Push one `LocalAlias` clause, deduped by name.
+fn push_local_alias(out: &mut Vec<PreboundTagDep>, name: String) {
+    if out
+        .iter()
+        .any(|dep| matches!(dep, PreboundTagDep::LocalAlias(existing) if existing == &name))
+    {
+        return;
+    }
+    out.push(PreboundTagDep::LocalAlias(name));
 }
 
 /// Record one live `IMPORT` step into the active scope frame.
@@ -3551,6 +5251,17 @@ fn record_walk_import(
     let ctx = state.ctx;
     let frame = frame_entry_for_directive(sited, ctx)?;
     state.dir_cursor = cursor + 1;
+    // Per-site output for later shape reads: the site's own
+    // targets plus bare entries, never the overwritten merged map.
+    state.site_frames.insert(sited.site, frame.clone());
+    // Record the directive site in the live frame (walk order), so a
+    // bind declared under this scope snapshots exactly the imports
+    // its tag resolution observed. Unit-top imports skip this path
+    // (they live in the unit base, gated separately), so the root
+    // frame stays empty and unit-top binds snapshot no deps.
+    if let Some(live) = state.imports.last_mut() {
+        live.sites.push(sited.site);
+    }
     // Single owner for frame + merged updates: the helper applies
     // the entry to the live frame (collision-checked) and shadows it
     // into the merged views, so binds borrowing the cache never see
@@ -3652,7 +5363,7 @@ fn collect_proof_bodies_step<'a>(
         return;
     }
     if let StepKind::FuncDef { name, body, .. } = &step.kind {
-        if let Some(scope) = func_scope_id(scopes, name, DefSite::from_step(step)) {
+        if let Some(scope) = func_scope_id(scopes, name, def_site_from_step(step)) {
             out.insert(scope, body.as_slice());
         }
         collect_proof_bodies_raw(body, scopes, out);
@@ -4168,8 +5879,7 @@ mod tests {
         LoweredStep::Leaf(Box::new(oxdock_parser::Step {
             guard: None,
             kind,
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         }))
@@ -4184,21 +5894,23 @@ mod tests {
         // three leaves in raw order. Nested openers fold to nested
         // `Block`s carrying their own opener sites, so a `meta`
         // push/pop swap would mis-key the scope graph lookup.
-        let step = |enter: usize, exit: usize| oxdock_parser::Step {
-            guard: None,
-            kind: StepKind::Break,
-            scope_enter: enter,
-            scope_exit: exit,
-            line: 0,
-            col: 0,
-        };
-        let single = lower_bound_steps(&[step(1, 1)]);
+        // Marked steps come from the parser (the only marker owner),
+        // never from synthetic literals.
+        let single = lower_bound_steps(
+            &crate::parse_script("[env:A] {\nBREAK\n}").expect("single block parses"),
+            &[],
+            false,
+        );
         assert_eq!(single.len(), 1);
         assert!(matches!(
             &single[0].kind,
             BoundStepKind::Block { body } if body.len() == 1
         ));
-        let multi = lower_bound_steps(&[step(1, 0), step(0, 0), step(0, 1)]);
+        let multi = lower_bound_steps(
+            &crate::parse_script("[env:A] {\nBREAK\nBREAK\nBREAK\n}").expect("multi block parses"),
+            &[],
+            false,
+        );
         assert_eq!(multi.len(), 1);
         match &multi[0].kind {
             BoundStepKind::Block { body } => {
@@ -4212,41 +5924,33 @@ mod tests {
         }
         assert_eq!(bound_leaf_count(&single), 1);
         assert_eq!(bound_leaf_count(&multi), 3);
-        // Nested run: outer opener at line 1, inner opener at line 2.
-        // Expect outer `Block` (site line 1) holding the outer-open
-        // leaf, one inner `Block` (site line 2), and the outer-close
+        // Nested run: outer opener at line 2, inner opener at line 4.
+        // Expect outer `Block` (site line 2) holding the outer-open
+        // leaf, one inner `Block` (site line 4), and the outer-close
         // leaf; the inner `Block` holds its two leaves in raw order.
-        let sited = |enter: usize, exit: usize, line: usize| oxdock_parser::Step {
-            guard: None,
-            kind: StepKind::Break,
-            scope_enter: enter,
-            scope_exit: exit,
-            line,
-            col: 1,
-        };
-        let nested = lower_bound_steps(&[
-            sited(1, 0, 1),
-            sited(1, 0, 2),
-            sited(0, 1, 3),
-            sited(0, 1, 4),
-        ]);
+        let nested = lower_bound_steps(
+            &crate::parse_script("[env:A] {\nBREAK\n[env:B] {\nBREAK\nBREAK\n}\nBREAK\n}")
+                .expect("nested blocks parse"),
+            &[],
+            false,
+        );
         assert_eq!(nested.len(), 1, "nested run folds to one outer Block");
         let outer_body = match &nested[0].kind {
             BoundStepKind::Block { body } => body,
             other => panic!("nested run must fold to Block, got {other:?}"),
         };
-        assert_eq!(nested[0].site, DefSite::new(1, 1));
+        assert_eq!(nested[0].site, DefSite::new(2, 1));
         assert_eq!(outer_body.len(), 3);
         let inner_body = match &outer_body[1].kind {
             BoundStepKind::Block { body } => body,
             other => panic!("middle element must be the inner Block, got {other:?}"),
         };
-        assert_eq!(outer_body[1].site, DefSite::new(2, 1));
+        assert_eq!(outer_body[1].site, DefSite::new(4, 1));
         assert_eq!(inner_body.len(), 2);
-        assert_eq!(inner_body[0].site, DefSite::new(2, 1));
-        assert_eq!(inner_body[1].site, DefSite::new(3, 1));
-        assert_eq!(outer_body[0].site, DefSite::new(1, 1));
-        assert_eq!(outer_body[2].site, DefSite::new(4, 1));
+        assert_eq!(inner_body[0].site, DefSite::new(4, 1));
+        assert_eq!(inner_body[1].site, DefSite::new(5, 1));
+        assert_eq!(outer_body[0].site, DefSite::new(2, 1));
+        assert_eq!(outer_body[2].site, DefSite::new(7, 1));
         assert_eq!(bound_leaf_count(&nested), 4);
     }
 
@@ -4256,24 +5960,21 @@ mod tests {
         // `closure::lower_blocks` owner, so a double opener on one
         // step nests two `Block` frames carrying the opener site. A
         // flat map ignoring markers would emit bare leaves and fail
-        // the `Block` asserts.
-        let step = |enter: usize, exit: usize| oxdock_parser::Step {
-            guard: None,
-            kind: StepKind::Break,
-            scope_enter: enter,
-            scope_exit: exit,
-            line: 1,
-            col: 1,
-        };
-        let bound = lower_bound_steps(&[step(2, 0), step(0, 2)]);
+        // the `Block` asserts. Marked steps come from the parser.
+        let bound = lower_bound_steps(
+            &crate::parse_script("[env:A] {\n[env:B] {\nBREAK\nBREAK\n}\n}")
+                .expect("double block parses"),
+            &[],
+            false,
+        );
         assert_eq!(bound.len(), 1, "double opener folds to one outer Block");
-        assert_eq!(bound[0].site, DefSite::new(1, 1));
+        assert_eq!(bound[0].site, DefSite::new(3, 1));
         let outer_body = match &bound[0].kind {
             BoundStepKind::Block { body } => body,
             other => panic!("double opener must fold to Block, got {other:?}"),
         };
         assert_eq!(outer_body.len(), 1);
-        assert_eq!(outer_body[0].site, DefSite::new(1, 1));
+        assert_eq!(outer_body[0].site, DefSite::new(3, 1));
         let inner_body = match &outer_body[0].kind {
             BoundStepKind::Block { body } => body,
             other => panic!("second level must fold to Block, got {other:?}"),
@@ -4286,8 +5987,7 @@ mod tests {
         LoweredStep::Leaf(Box::new(oxdock_parser::Step {
             guard: Some(guard),
             kind,
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         }))
@@ -4374,8 +6074,7 @@ mod tests {
                             name: "$p".to_string(),
                         }),
                     },
-                    scope_enter: 0,
-                    scope_exit: 0,
+                    scope: oxdock_parser::ScopeMarkers::NONE,
                     line: 0,
                     col: 0,
                 }],
@@ -4392,8 +6091,7 @@ mod tests {
                 body: vec![oxdock_parser::Step {
                     guard: None,
                     kind: StepKind::Break,
-                    scope_enter: 0,
-                    scope_exit: 0,
+                    scope: oxdock_parser::ScopeMarkers::NONE,
                     line: 0,
                     col: 0,
                 }],
@@ -4451,8 +6149,7 @@ mod tests {
                     name: "H".to_string(),
                     args: Vec::new(),
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -4480,8 +6177,7 @@ mod tests {
                     name: "HELPER".to_string(),
                     args: Vec::new(),
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -4563,8 +6259,7 @@ mod tests {
                     name: "WIN_HELPER".to_string(),
                     args: Vec::new(),
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -4668,8 +6363,7 @@ mod tests {
                     body: Vec::new(),
                     docs: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             })),
@@ -4687,8 +6381,7 @@ mod tests {
                         body: Vec::new(),
                         docs: None,
                     },
-                    scope_enter: 0,
-                    scope_exit: 0,
+                    scope: oxdock_parser::ScopeMarkers::NONE,
                     line: 0,
                     col: 0,
                 }],
@@ -4750,8 +6443,7 @@ mod tests {
                     body,
                     docs: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line,
                 col,
             }))
@@ -4771,8 +6463,7 @@ mod tests {
                     body,
                     docs: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line,
                 col,
             }
@@ -4786,8 +6477,7 @@ mod tests {
                     }),
                     is_bare: false,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }
@@ -4872,8 +6562,7 @@ mod tests {
                     body,
                     docs: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line,
                 col: 1,
             }
@@ -4887,8 +6576,7 @@ mod tests {
                     }),
                     is_bare: false,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }
@@ -4947,8 +6635,7 @@ mod tests {
                     name: "$other".to_string(),
                 }),
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         };
@@ -4966,8 +6653,7 @@ mod tests {
                 body: vec![inner],
                 docs: None,
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         }))];
@@ -4989,8 +6675,7 @@ mod tests {
                     body: Vec::new(),
                     docs: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line,
                 col,
             }))
@@ -5028,8 +6713,7 @@ mod tests {
                     body,
                     docs: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 2,
                 col: 1,
             }))
@@ -5045,8 +6729,7 @@ mod tests {
                     body: Vec::new(),
                     docs: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line,
                 col,
             }
@@ -5124,8 +6807,7 @@ mod tests {
                     body: Vec::new(),
                     docs: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line,
                 col: 1,
             }))
@@ -6247,8 +7929,7 @@ mod tests {
         oxdock_parser::Step {
             guard: None,
             kind,
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         }
@@ -6288,8 +7969,7 @@ mod tests {
                 body,
                 docs: None,
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         }))
@@ -6479,30 +8159,13 @@ mod tests {
         assert!(proofs[0].has_return);
         assert!(!proofs[0].falls_through);
 
-        let marker = oxdock_parser::Step {
-            guard: None,
-            kind: StepKind::WithIoBlock {
-                bindings: Vec::new(),
-            },
-            scope_enter: 1,
-            scope_exit: 0,
-            line: 0,
-            col: 0,
-        };
-        let tail = oxdock_parser::Step {
-            guard: None,
-            kind: StepKind::Return {
-                expr: Box::new(oxdock_parser::Expr::Literal(oxdock_parser::Value::string(
-                    "ok".to_string(),
-                ))),
-                is_bare: false,
-            },
-            scope_enter: 0,
-            scope_exit: 1,
-            line: 0,
-            col: 0,
-        };
-        let block = vec![func_leaf("BLOCKED", "STRING", false, vec![marker, tail])];
+        let mut inner = crate::parse_script("[env:A] {\nRETURN \"ok\"\n}").expect("block parses");
+        // Guards cleared: the pin is return visibility through the
+        // folded block, not guard-conditional fallthrough.
+        for s in &mut inner {
+            s.guard = None;
+        }
+        let block = vec![func_leaf("BLOCKED", "STRING", false, inner)];
         let scopes = build_scope_graph(UnitId::ENTRY, &block);
         let sigs = sigs_for(&block, &scopes);
         let proofs = prove_unit_func_returns(&block, &sigs, &scopes).expect("block holds");
@@ -6625,8 +8288,7 @@ mod tests {
                     name: "$top".to_string(),
                 }),
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 0,
             col: 0,
         };
@@ -6659,7 +8321,7 @@ mod tests {
         ];
         let scopes = build_scope_graph(UnitId::ENTRY, &lowered);
         let program = bind_program_stub(&lowered, &scopes).expect("binds hold");
-        assert_eq!(program.binds.len(), 3);
+        assert_eq!(program.binds.len(), 5);
         assert!(
             program
                 .binds
@@ -6876,8 +8538,7 @@ mod tests {
                 name: name.to_string(),
                 target: "STRING".to_string(),
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line,
             col,
         }
@@ -6922,8 +8583,7 @@ mod tests {
             oxdock_parser::Step {
                 guard: None,
                 kind: StepKind::Break,
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             },
@@ -6984,7 +8644,7 @@ mod tests {
         // arrive unescaped, `env:` shapes pre-split with their trimmed
         // key plus the script-only flag, escaped openers and unclosed
         // spans stay text, and every remaining shape binds once into
-        // an owned `BoundExpr` (`$x` to `Dollar`, `{{ }}` to `Empty`).
+        // an owned `BoundTemplateExpr` (`$x` to `Dollar`, `{{ }}` to `Empty`).
         let bound = super::lower_inline_template(
             "a\\n{{ env:GREETING }}b{{ script_env: ONLY }}c{{ $x }}d{{ }}e\\{{f{{ unclosed",
         );
@@ -7024,7 +8684,7 @@ mod tests {
         assert_eq!(
             bound.parts[5],
             super::BoundTemplatePart::Expr {
-                expr: super::BoundExpr::Dollar {
+                expr: super::BoundTemplateExpr::Dollar {
                     base: "x".to_string(),
                     keys: Vec::new(),
                 },
@@ -7039,7 +8699,7 @@ mod tests {
         assert_eq!(
             bound.parts[7],
             super::BoundTemplatePart::Expr {
-                expr: super::BoundExpr::Empty,
+                expr: super::BoundTemplateExpr::Empty,
             }
         );
         assert_eq!(
@@ -7075,7 +8735,7 @@ mod tests {
         assert_eq!(
             super::lower_placeholder("$x.y"),
             super::BoundTemplatePart::Expr {
-                expr: super::BoundExpr::Dollar {
+                expr: super::BoundTemplateExpr::Dollar {
                     base: "x".to_string(),
                     keys: vec!["y".to_string()],
                 },
@@ -7084,7 +8744,7 @@ mod tests {
         assert_eq!(
             super::lower_placeholder("$LIB::NAME.k"),
             super::BoundTemplatePart::Expr {
-                expr: super::BoundExpr::DollarQualified {
+                expr: super::BoundTemplateExpr::DollarQualified {
                     alias: "LIB".to_string(),
                     name: "NAME".to_string(),
                     keys: vec!["k".to_string()],
@@ -7094,7 +8754,7 @@ mod tests {
         assert_eq!(
             super::lower_placeholder("$LIB::LIMITS."),
             super::BoundTemplatePart::Expr {
-                expr: super::BoundExpr::Invalid {
+                expr: super::BoundTemplateExpr::Invalid {
                     rest: "LIB::LIMITS.".to_string(),
                 },
             }
@@ -7102,14 +8762,14 @@ mod tests {
         assert_eq!(
             super::lower_placeholder(""),
             super::BoundTemplatePart::Expr {
-                expr: super::BoundExpr::Empty,
+                expr: super::BoundTemplateExpr::Empty,
             }
         );
         for sigil in ["NAME", "a.b", "LIB::X"] {
             assert_eq!(
                 super::lower_placeholder(sigil),
                 super::BoundTemplatePart::Expr {
-                    expr: super::BoundExpr::BareSigil {
+                    expr: super::BoundTemplateExpr::BareSigil {
                         key: sigil.to_string(),
                     },
                 },
@@ -7119,7 +8779,7 @@ mod tests {
         assert_eq!(
             super::lower_placeholder("has-dash"),
             super::BoundTemplatePart::Expr {
-                expr: super::BoundExpr::Bare {
+                expr: super::BoundTemplateExpr::Bare {
                     key: "has-dash".to_string(),
                 },
             }
@@ -7129,7 +8789,7 @@ mod tests {
         assert_eq!(
             super::lower_placeholder("STD::PING($x, \"hi\")"),
             super::BoundTemplatePart::Expr {
-                expr: super::BoundExpr::Call {
+                expr: super::BoundTemplateExpr::Call {
                     module: "STD".to_string(),
                     name: "PING".to_string(),
                     args: vec!["$x".to_string(), "\"hi\"".to_string()],
@@ -7141,7 +8801,7 @@ mod tests {
         assert_eq!(
             super::lower_placeholder("MISSING()"),
             super::BoundTemplatePart::Expr {
-                expr: super::BoundExpr::Bare {
+                expr: super::BoundTemplateExpr::Bare {
                     key: "MISSING()".to_string(),
                 },
             }
@@ -7158,8 +8818,7 @@ mod tests {
                 path: oxdock_parser::Arg::String("{{ $x }}".to_string(), false),
                 contents: Some(oxdock_parser::Arg::String("{{ $x }}".to_string(), false)),
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 3,
             col: 1,
         };
@@ -7187,8 +8846,7 @@ mod tests {
                     false,
                 )),
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 5,
             col: 9,
         };
@@ -7201,8 +8859,7 @@ mod tests {
                     body: vec![inner],
                 }),
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 2,
             col: 1,
         };

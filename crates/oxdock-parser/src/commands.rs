@@ -863,9 +863,9 @@ macro_rules! define_expr_walkers {
         /// or use [`walk_step_exprs`](Self::walk_step_exprs) for the full
         /// tree. Exhaustive: a new variant fails compilation here, so AST
         /// passes built on this visitor can never silently miss a command.
-        pub fn walk_exprs(&self, $f: &mut impl FnMut(&Expr)) {
+        pub fn walk_exprs<'a>(&'a self, $f: &mut impl FnMut(&'a Expr)) {
             // One `Arg`: the typed expressions inside; literal text is skipped.
-            fn $wa(arg: &Arg, $f: &mut impl FnMut(&Expr)) {
+            fn $wa<'a>(arg: &'a Arg, $f: &mut impl FnMut(&'a Expr)) {
                 match arg {
                     Arg::Expr(expr) => $f(expr),
                     Arg::Parts(parts) => {
@@ -879,13 +879,13 @@ macro_rules! define_expr_walkers {
                 }
             }
             // An optional `Arg`, when present.
-            fn $wo(arg: &Option<Arg>, $f: &mut impl FnMut(&Expr)) {
+            fn $wo<'a>(arg: &'a Option<Arg>, $f: &mut impl FnMut(&'a Expr)) {
                 if let Some(arg) = arg {
                     $wa(arg, $f);
                 }
             }
             // An assertion target holding a value.
-            fn $wt(target: &AssertTarget, $f: &mut impl FnMut(&Expr)) {
+            fn $wt<'a>(target: &'a AssertTarget, $f: &mut impl FnMut(&'a Expr)) {
                 if let AssertTarget::Value(arg) = target {
                     $wa(arg, $f);
                 }
@@ -1908,6 +1908,32 @@ declare_commands! {
                 [family:windows] LET $o: STRING = RUN echo serving on %PROXY_PORT%
 
                 ASSERT_CONTAINS $o "23791"
+            "#} },
+            Example { name: "env guard presence", fence_meta: None, code: indoc! {r#"
+                # Bare guards test presence, not truth: empty fails,
+                # every non-empty string passes, even `false` and `0`.
+                ENV EMPTY_VALUE = ""
+                ENV FALSE_WORD = "false"
+                ENV ZERO_WORD = "0"
+
+                # Empty is absent, so this write is skipped.
+                [env:EMPTY_VALUE] ECHO should-not-appear
+
+                # Non-empty words run, even when they look boolean or numeric.
+                [env:FALSE_WORD] ECHO falsy-passes
+                [env:ZERO_WORD] ECHO zero-passes
+
+                # Negation inverts presence, so the empty case runs here.
+                [not(env:EMPTY_VALUE)] ECHO negated-passes
+
+                # Exact stdout proves the skipped guard never emitted.
+                ASSERT_EQ stdout "falsy-passes\nzero-passes\nnegated-passes\n"
+            "#} },
+            Example { name: "undeclared env guard fails", fence_meta: Some("expect_error:\"env:OXDOCK_DOC_NO_SUCH_GUARD\""), code: indoc! {r#"
+                # Guard names need the same declaration as reads: no
+                # ENV or INHERIT_ENV declares this name, so the static
+                # gate fails closed before anything runs.
+                [env:OXDOCK_DOC_NO_SUCH_GUARD] ECHO never-runs
             "#} },
         ],
         lower: |_flags, args| lower_env_assignment(args),
@@ -4009,6 +4035,14 @@ pub fn all_structural_metadata() -> Vec<CommandMeta> {
                 ASSERT_EQ $t true
                 LET $f: BOOL = "no"
                 ASSERT_EQ $f false
+
+                # The words guards pass on still coerce to false here:
+                # presence and parsing are separate layers.
+                LET $word_false: BOOL = "false"
+                ASSERT_EQ $word_false false
+
+                LET $word_zero: BOOL = "0"
+                ASSERT_EQ $word_zero false
             "#},
                 },
                 Example {

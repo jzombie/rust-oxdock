@@ -645,7 +645,7 @@ impl TypeSnapshot {
     /// Bare file harvests stay unrestricted here (build phase, LSP,
     /// import-time validation); order-sensitive paths run through
     /// [`TypeSnapshot::resolve_tag_with_targets_visible`] instead.
-    pub fn resolve_tag_with_targets(
+    pub(crate) fn resolve_tag_with_targets(
         &self,
         unit: &str,
         alias_targets: &AliasTargets,
@@ -667,7 +667,7 @@ impl TypeSnapshot {
     /// the live unit-local alias tags. The visibility rule itself
     /// lives in `resolve_bare_frozen`, so both layers share one
     /// owner; this entry point only threads the position.
-    pub fn resolve_tag_with_targets_visible(
+    pub(crate) fn resolve_tag_with_targets_visible(
         &self,
         unit: &str,
         alias_targets: &AliasTargets,
@@ -1254,7 +1254,7 @@ pub fn type_alias_spellings(steps: &[Step]) -> impl Iterator<Item = TypeAliasSpe
         StepKind::TypeAlias { name, target } => Some(TypeAliasSpelling {
             name: name.as_str(),
             target: target.as_str(),
-            site: super::type_binder::DefSite::from_step(step),
+            site: super::type_binder::def_site_from_step(step),
         }),
         _ => None,
     })
@@ -1265,7 +1265,7 @@ pub fn type_alias_spellings(steps: &[Step]) -> impl Iterator<Item = TypeAliasSpe
 /// domain, so raw maps and bound vectors share one owner instead of
 /// parallel `target` / site maps that can skew.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpelledTypeAlias {
+pub(crate) struct SpelledTypeAlias {
     pub target: String,
     pub site: super::type_binder::DefSite,
 }
@@ -1280,7 +1280,7 @@ pub struct SpelledTypeAlias {
 /// Takes only the snapshot so LSP builds aliases without an
 /// `ExecState`. Single enumeration over `type_alias_spellings`,
 /// so coverage can never drift between targets and coordinates.
-pub fn collect_spelled_type_aliases(
+pub(crate) fn collect_spelled_type_aliases(
     steps: &[Step],
     type_env: &TypeSnapshot,
 ) -> DiagnosticResult<HashMap<String, SpelledTypeAlias>> {
@@ -1342,7 +1342,7 @@ fn walk_defined_lowered<'a>(
                     spellings.push(TypeAliasSpelling {
                         name: name.as_str(),
                         target: target.as_str(),
-                        site: super::type_binder::DefSite::from_step(step),
+                        site: super::type_binder::def_site_from_step(step),
                     });
                 }
                 _ => {}
@@ -1395,7 +1395,7 @@ fn check_spelled_aliases<'a>(
 /// projection over `collect_spelled_type_aliases` for callers that
 /// need target text only (harvest gating, raw introspection);
 /// validation and enumeration live in the spelled owner.
-pub fn collect_type_aliases(
+pub(crate) fn collect_type_aliases(
     steps: &[Step],
     type_env: &TypeSnapshot,
 ) -> DiagnosticResult<HashMap<String, String>> {
@@ -1415,7 +1415,7 @@ pub fn collect_type_aliases(
 /// these, so one function's local harvest never leaks into a sibling
 /// body, mirroring the per-function import overlays.
 #[derive(Debug, Clone)]
-pub struct HarvestRequest {
+pub(crate) struct HarvestRequest {
     pub importer: String,
     pub origin: super::state::TypeHarvestOrigin,
     pub name: String,
@@ -1430,7 +1430,7 @@ pub struct HarvestRequest {
 /// the import graph they resolve against. One struct so future
 /// call sites (directives) never grow positional args.
 #[derive(Debug, Clone, Copy)]
-pub struct BuildUnitTablesInput<'a> {
+pub(crate) struct BuildUnitTablesInput<'a> {
     pub raw_bare: &'a HashMap<String, HashMap<String, SpelledTypeAlias>>,
     pub targets: &'a HashMap<String, super::native::AliasTargets>,
     pub exports: &'a HashMap<String, Vec<String>>,
@@ -1443,7 +1443,7 @@ pub struct BuildUnitTablesInput<'a> {
 /// (`bind_type_aliases` backing `bind_program`) so tables and bound
 /// vectors never drift. Returns the bound vectors per unit key for
 /// `ClosureGraph` retention without a second table lookup.
-pub fn build_unit_tables(
+pub(crate) fn build_unit_tables(
     type_env: &mut TypeSnapshot,
     input: &BuildUnitTablesInput<'_>,
 ) -> DiagnosticResult<HashMap<String, Vec<super::type_binder::BoundTypeAlias>>> {
@@ -1585,16 +1585,6 @@ impl TypeSnapshot {
         }
     }
 
-    /// Every registered type name: startup descriptors plus script
-    /// aliases. Module-owned types never list here. Scoped listings
-    /// (`TYPES()`) show bare for imports.
-    /// Unit-scoped type names for error listings: startup descriptors
-    /// plus only that unit's aliases. Prevents cross-file leakage in
-    /// `unknown type` diagnostics.
-    pub fn type_names_for_unit(&self, unit: &str) -> Vec<String> {
-        type_names_from_aliases(&self.alias_names_for_unit(unit))
-    }
-
     /// Direct qualified host tag for `MODULE::NAME` from the unified
     /// per-module table. Single owner for the direct qualified read.
     pub(crate) fn qualified_host_tag(&self, qualified: &str) -> Option<TypeTag> {
@@ -1713,27 +1703,85 @@ impl<P: ProcessManager> ExecState<P> {
             .is_some_and(|(x, y)| tags_equal(&x, &y))
     }
 
-    /// Bound unit-top `LET`/`CONST`/`FOR`-header tag or spelling fallback:
-    /// exact `site` selects the bound tag through the
-    /// unit-top cache gate; misses fall back to spelling resolve and fail
-    /// closed there. Single owner for every unit-top declaration
-    /// (`Bind` right-hand sides, `FOR` headers with unit-top statements)
-    /// so the forms can never disagree. Block, branch, loop-body, and
-    /// `FUNC` declarations always miss (their binds carry
-    /// `is_unit_top: false`) and resolve spellings at runtime.
-    /// The fallback reads the active unit's live namespace, so bare
-    /// harvests gate on execution position exactly like before.
-    pub(crate) fn bound_bind_tag_or_resolve(
+    /// Prebound tag gate in CNF: every clause must hold. Each
+    /// `ImportAny` clause passes when at least one named site
+    /// executed on this path (disjoint dynamic alternatives share
+    /// one clause); each `LocalAlias` clause passes when that alias
+    /// is live in the executing unit. A skipped import or dead alias
+    /// fails closed with the gate key instead of leaking its static
+    /// shape, while unrelated skipped imports elsewhere never fail
+    /// an independent bind. Single owner for the prebound trust
+    /// rule, so expression, capture, async, and await binds can never
+    /// disagree on when a tag is live.
+    pub(crate) fn check_prebound_tag_gate(
         &self,
         clean_var: &str,
-        decl_type: &str,
-        site: super::type_binder::DefSite,
-    ) -> DiagnosticResult<TypeTag> {
+        deps: &[super::type_binder::PreboundTagDep],
+    ) -> DiagnosticResult<()> {
+        if self.prebound_gate_violated(deps) {
+            return Err(super::diagnostics::eval_bind_unexecuted_import(clean_var));
+        }
+        Ok(())
+    }
+
+    /// Bound `FUNC` param gate: same live-import rule as
+    /// [`check_prebound_tag_gate`](Self::check_prebound_tag_gate),
+    /// but the failure names the function plus parameter.
+    pub(crate) fn check_prebound_func_param_gate(
+        &self,
+        func: &str,
+        param: &str,
+        deps: &[super::type_binder::PreboundTagDep],
+    ) -> DiagnosticResult<()> {
+        if self.prebound_gate_violated(deps) {
+            return Err(super::diagnostics::eval_bind_unexecuted_func_param(
+                func, param,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bound `FUNC` return gate: same live-import rule, failure
+    /// names the function return type.
+    pub(crate) fn check_prebound_func_return_gate(
+        &self,
+        func: &str,
+        deps: &[super::type_binder::PreboundTagDep],
+    ) -> DiagnosticResult<()> {
+        if self.prebound_gate_violated(deps) {
+            return Err(super::diagnostics::eval_bind_unexecuted_func_return(func));
+        }
+        Ok(())
+    }
+
+    /// Single owner for the prebound live-import rule: true when a
+    /// consulted clause names a skipped import or dead alias.
+    /// All gate subjects share this predicate and differ only in
+    /// the diagnostic they emit.
+    fn prebound_gate_violated(&self, deps: &[super::type_binder::PreboundTagDep]) -> bool {
+        if deps.is_empty() {
+            return false;
+        }
         let unit = super::import::active_unit_key(self);
-        self.closure
-            .verified_unit_top_bind_tag(&unit, &self.executed_import_sites, clean_var, site)
-            .cloned()
-            .map_or_else(|| self.resolve_tag_for_unit(&unit, decl_type), Ok)
+        let executed = super::import::executed_import_sites_for_unit(self, &unit);
+        for dep in deps {
+            match dep {
+                super::type_binder::PreboundTagDep::ImportAny(sites) => {
+                    if sites.is_empty() {
+                        return true;
+                    }
+                    if !sites.iter().any(|site| executed.contains(site)) {
+                        return true;
+                    }
+                }
+                super::type_binder::PreboundTagDep::LocalAlias(name) => {
+                    if !self.is_live_local_alias(&unit, name) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Type exports per file key from live modules.
@@ -1790,27 +1838,6 @@ impl<P: ProcessManager> ExecState<P> {
         let executed = super::import::executed_import_sites_for_unit(self, unit);
         self.closure
             .harvest_bindings_for_executed(&self.type_env, unit, &executed)
-    }
-
-    /// Retained pre-lowered template for one static arg text: single
-    /// owner for every retention read, so bind-time collection and
-    /// runtime expansion can never disagree on identity. Matches the
-    /// scope view's site plus the verbatim source text within the
-    /// view's unit table; same site plus same text means the same
-    /// static scope. `None` when the unit was never compiled (dynamic
-    /// and test paths re-lower) or the site holds no such source (the
-    /// caller fails closed, never silently re-scans).
-    pub(crate) fn bound_template(
-        &self,
-        scope: &super::type_binder::ScopeViewId,
-        source: &str,
-    ) -> Option<&super::type_binder::BoundTemplate> {
-        self.closure
-            .templates
-            .get(&scope.unit)?
-            .iter()
-            .find(|entry| entry.site == scope.site && entry.source == source)
-            .map(|entry| &entry.template)
     }
 
     pub fn alias_target_for_unit(&self, unit: &str, name: &str) -> Option<String> {
@@ -1901,53 +1928,6 @@ impl<P: ProcessManager> ExecState<P> {
     pub fn is_host_harvest_for_unit(&self, unit: &str, name: &str) -> bool {
         self.harvest_entry_for_unit(unit, name)
             .is_some_and(|entry| entry.from_host)
-    }
-
-    pub fn resolve_tag_with_targets(
-        &self,
-        unit: &str,
-        alias_targets: &AliasTargets,
-        exports: &HashMap<String, Vec<String>>,
-        name: &str,
-    ) -> DiagnosticResult<TypeTag> {
-        // No retained projection: target-explicit callers serve
-        // bind/static/test-table phases; the legacy table read stays
-        // until those phases source retention.
-        self.type_env
-            .resolve_tag_with_targets(unit, alias_targets, exports, name)
-    }
-
-    /// Order-sensitive target-explicit resolution: `harvest_visible`
-    /// names the bare file-harvest names visible at this position
-    /// (`None` keeps every harvest visible), plus the live scoped
-    /// bindings for leaf-level shapes. The static top-level
-    /// walk passes its accumulated walk-order set; every other path
-    /// keeps the unrestricted query above. No retained projection:
-    /// target-explicit callers serve bind/static/test-table phases,
-    /// so both `resolve_tag_with_targets*` methods keep the legacy
-    /// table read; `resolve_tag` and `resolve_tag_for_unit` are the
-    /// authoritative runtime retention readers.
-    pub fn resolve_tag_with_targets_visible(
-        &self,
-        unit: &str,
-        alias_targets: &AliasTargets,
-        exports: &HashMap<String, Vec<String>>,
-        name: &str,
-        harvest_visible: Option<&HashSet<String>>,
-    ) -> DiagnosticResult<TypeTag> {
-        let entries = self.visible_harvest_entries_for_unit(unit);
-        self.type_env.resolve_tag_with_targets_visible(
-            unit,
-            alias_targets,
-            exports,
-            name,
-            ResolveVisibility {
-                harvest_visible,
-                harvest_entries: Some(&entries),
-                local_aliases: None,
-                defining_aliases: None,
-            },
-        )
     }
 
     pub(super) fn set_raw_aliases_for_unit(&mut self, unit: &str, next: HashMap<String, String>) {

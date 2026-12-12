@@ -26,7 +26,7 @@ use std::sync::atomic::AtomicBool;
 use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{EntryKind, GuardedPath};
 use oxdock_parser::{
-    KEYWORD_ENV, KEYWORD_LET, Step, render_dsl_literal, render_quoted, render_structural,
+    KEYWORD_ENV, KEYWORD_LET, render_dsl_literal, render_quoted, render_structural,
 };
 use oxdock_pipe::PipeInner;
 use oxdock_process::ProcessManager;
@@ -91,21 +91,6 @@ fn copy_transfer_with<P: ProcessManager>(
     }
     let _ = from_host;
     Ok(())
-}
-
-/// One collected transfer declaration: direction flags plus cloned paths.
-/// Resolution against live scope happens at interception, under the
-/// declaring body step's site (retention keys templates per static
-/// site, so resolving under the `REMOTE` wrapper's site would miss).
-struct TransferDecl {
-    from_host: bool,
-    /// False under guards or control flow: missing sources skip silently
-    /// (the guest fails loudly with the path if actually executed).
-    unconditional: bool,
-    from: oxdock_parser::Arg,
-    to: oxdock_parser::Arg,
-    from_workspace: Option<oxdock_parser::WorkspaceTarget>,
-    site: super::type_binder::DefSite,
 }
 
 /// Staging for one transfer tarball: memory below, spill file on disk
@@ -182,108 +167,6 @@ impl std::io::Write for TransferStage {
             Self::File(file) => file.flush(),
         }
     }
-}
-
-/// Collect `COPY --from-host` / `--to-host` declarations transitively from
-/// a `REMOTE` body. Args clone (declarations are few and parse-time): this
-/// keeps the walker borrow-simple, matching the `contains_*` passes.
-/// Each declaration records whether its position is unconditional
-/// (top-level, unguarded): unconditional fetches fail fast on missing
-/// sources, while conditional ones (guards, `IF`/`FOR`/`WHILE` bodies)
-/// resolve best-effort so dead branches with absent files never abort the
-/// block (the guest fails loudly with the path if actually executed).
-/// Statically dead positions (`[bool:false]`, `IF false`) contribute
-/// nothing at all.
-fn collect_transfer_decls(body: &[Step]) -> Vec<TransferDecl> {
-    let mut out = Vec::new();
-    fn visit(
-        kind: &oxdock_parser::StepKind,
-        site: super::type_binder::DefSite,
-        guarded: bool,
-        dead: bool,
-        out: &mut Vec<TransferDecl>,
-    ) {
-        if dead {
-            return;
-        }
-        if let oxdock_parser::StepKind::Copy {
-            from_workspace,
-            from_host,
-            to_host,
-            from,
-            to,
-        } = kind
-            && (*from_host || *to_host)
-        {
-            out.push(TransferDecl {
-                from_host: *from_host,
-                unconditional: !guarded,
-                from: from.clone(),
-                to: to.clone(),
-                from_workspace: from_workspace.clone(),
-                site,
-            });
-        }
-        // Control flow nests conditionally; a constant-false position
-        // prunes the whole subtree. Guards combine: an inner static-false
-        // under any outer guard stays dead.
-        match kind {
-            oxdock_parser::StepKind::If {
-                cond,
-                then_body,
-                else_ifs,
-                else_body,
-                ..
-            } => {
-                let cond_dead = matches!(
-                    cond.as_ref(),
-                    oxdock_parser::Expr::Literal(value) if value.as_bool() == Some(false)
-                );
-                for step in then_body {
-                    visit_step(step, true, dead || cond_dead, out);
-                }
-                for (cond, body) in else_ifs {
-                    let branch_dead = matches!(
-                        cond.as_ref(),
-                        oxdock_parser::Expr::Literal(value) if value.as_bool() == Some(false)
-                    );
-                    for step in body {
-                        visit_step(step, true, dead || branch_dead, out);
-                    }
-                }
-                if let Some(body) = else_body {
-                    for step in body {
-                        visit_step(step, true, dead, out);
-                    }
-                }
-            }
-            _ => {
-                // Boxed payloads inherit the enclosing site (they carry
-                // no coordinates of their own, exactly like runtime
-                // resolution under the dispatch site); sited child
-                // steps keep theirs, matching the binder's per-step
-                // recording. Single owners each, so a future block
-                // shape fails compilation instead of mis-stamping.
-                kind.walk_boxed_kinds(&mut |boxed| visit(boxed, site, true, dead, out));
-                kind.walk_child_steps(&mut |step| visit_step(step, true, dead, out));
-            }
-        }
-    }
-    fn visit_step(step: &Step, guarded: bool, dead: bool, out: &mut Vec<TransferDecl>) {
-        // Any present guard already marks the subtree conditional, so a
-        // separate static-false disjunct would be subsumed by `is_some`.
-        visit(
-            &step.kind,
-            super::type_binder::DefSite::from_step(step),
-            guarded || step.guard.is_some(),
-            dead,
-            out,
-        );
-    }
-    for step in body {
-        visit_step(step, false, false, &mut out);
-    }
-    out
 }
 
 /// What the host hands a [`RemoteRunner`]: rendered script text, declared
@@ -629,20 +512,23 @@ fn route_stdio<P: ProcessManager>(
     Ok(())
 }
 
-/// Execute one `REMOTE` block in host mode: resolve the header, render
-/// the script, resolve declared `--from-host` transfers, run the
-/// transport, route stdio, and apply declared `--to-host` pushes to
-/// the active root. Scope unwinds through the normal step machinery;
-/// this function pushes nothing and switches no selection. The guest
-/// starts empty: only declared entries cross in either direction.
-/// Guest mode never reaches this owner: `remote_with` routes guests
-/// through the bound scoped runner before this host-only path.
+/// Execute one `REMOTE` block in host mode: resolve the header, ship
+/// the prerendered guest text, resolve declared `--from-host`
+/// transfers, run the transport, route stdio, and apply declared
+/// `--to-host` pushes to the active root. Scope unwinds through the
+/// normal step machinery; this function pushes nothing and switches
+/// no selection. The guest starts empty: only declared entries cross
+/// in either direction. Guest mode never reaches this owner:
+/// `remote_with` routes guests through the bound scoped runner before
+/// this host-only path. Bound counterpart: script text plus transfer
+/// declarations ride bind time, never raw steps.
 pub(super) fn run_remote_block<P: ProcessManager>(
     cx: &mut StepCtx<'_, P>,
     target: &str,
     vars: &[String],
     env_names: &[String],
-    body: &[Step],
+    wrapped_text: &str,
+    transfers: &[super::type_binder::BoundTransferDecl],
 ) -> DiagnosticResult<()> {
     let runner = cx
         .state
@@ -656,21 +542,15 @@ pub(super) fn run_remote_block<P: ProcessManager>(
     // Ship the whole REMOTE step, wrapper included: the guest re-parses
     // flagged COPY declarations in place (placement validation passes) and
     // executes the body locally in guest mode. Shipping bare body steps
-    // would strand the declarations at guest top level.
-    let wrapped = oxdock_parser::StepKind::RemoteBlock {
-        target: target.to_string(),
-        vars: vars.to_vec(),
-        env: env_names.to_vec(),
-        body: body.to_vec(),
-    };
-    script_text.push_str(&wrapped.to_string());
+    // would strand the declarations at guest top level. The wrapper text
+    // rides bind time, so host shipping never renders raw steps.
+    script_text.push_str(wrapped_text);
     script_text.push('\n');
-    let raw_decls = collect_transfer_decls(body);
     let mut fetch_decls = Vec::new();
     let mut push_decls = Vec::new();
-    for decl in &raw_decls {
-        let from_resolved = super::args::resolve_arg_at(&decl.from, decl.site, cx)?;
-        let to_resolved = super::args::resolve_arg_at(&decl.to, decl.site, cx)?;
+    for decl in transfers {
+        let from_resolved = super::args::resolve_bound_arg_at(&decl.from, decl.site, cx)?;
+        let to_resolved = super::args::resolve_bound_arg_at(&decl.to, decl.site, cx)?;
         if decl.from_host {
             // `COPY --from-host <host-path> <guest-path>`.
             fetch_decls.push(ResolvedFetch {

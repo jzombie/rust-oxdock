@@ -210,16 +210,15 @@ pub(crate) fn gate_harvested_name(input: &HarvestGateInput<'_>) -> DiagnosticRes
 }
 
 /// One harvested `FUNC` definition as collected: borrowed spellings
-/// plus return spelling, async flag, and shared body. Single owner
+/// plus return spelling, async flag, and definition site. Single owner
 /// for the collected shape, so `import_funcs` never indexes tuple
 /// positions. Params/return borrow the defining frame (`top_funcs`)
-/// or the loaded steps; only the body `Arc` is cloned (fresh `Arc`
-/// in the steps-scan fallback), never the spelling strings.
+/// or the loaded steps. The bound body resolves through retention,
+/// never the raw body.
 struct HarvestedFuncView<'a> {
     params: &'a [oxdock_parser::SpelledParam],
     return_spelling: &'a str,
     is_async: bool,
-    body: Arc<[Step]>,
     /// Definition site: selects the bound signature
     /// through the unit-top cache gate, like every other `FUNC`
     /// definition path.
@@ -400,7 +399,6 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                     params: raw.params.as_slice(),
                     return_spelling: raw.return_spelling.as_str(),
                     is_async: raw.is_async,
-                    body: Arc::clone(&raw.body),
                     site: raw.site,
                 })
                 .or_else(|| {
@@ -410,14 +408,12 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                             params,
                             return_type,
                             is_async,
-                            body,
                             ..
                         } if def_name == name => Some(HarvestedFuncView {
                             params: params.as_slice(),
                             return_spelling: return_type.as_str(),
                             is_async: *is_async,
-                            body: Arc::from(body.as_slice()),
-                            site: super::type_binder::DefSite::from_step(step),
+                            site: super::type_binder::def_site_from_step(step),
                         }),
                         _ => None,
                     })
@@ -463,7 +459,6 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                             return_tag.clone(),
                             def.return_spelling,
                             def.is_async,
-                            Arc::clone(&def.body),
                             bound_body,
                             &key,
                             def.site,
@@ -478,9 +473,8 @@ pub(crate) fn import_funcs<P: ProcessManager>(
                             return_tag.clone(),
                             def.return_spelling,
                             def.is_async,
-                            Arc::clone(&def.body),
                             bound_body,
-                            Some(&key),
+                            Some(key.as_str()),
                             None,
                             def.site,
                         )?;
@@ -1028,14 +1022,10 @@ fn ensure_module_init<P: ProcessManager>(
                 .steps
                 .get(key)
                 .ok_or_else(|| super::diagnostics::eval_closure_missing(key))?;
-            if super::type_binder::bound_leaf_count(bound) != steps.len() {
-                return Err(super::diagnostics::eval_closure_missing_scope_diverged());
-            }
             super::steps::execute_bound_program(super::steps::BoundProgramArgs {
                 state: cx.state,
                 process: cx.process,
                 bound,
-                steps,
                 stdin: cx.stdin.clone(),
                 expose_stdin: false,
                 out: cx.out.clone(),
@@ -1228,7 +1218,6 @@ pub(crate) fn import_file<P: ProcessManager>(
                 params,
                 return_type,
                 is_async,
-                body,
                 ..
             } = &step.kind
                 && func_exported.contains(name.as_str())
@@ -1245,28 +1234,14 @@ pub(crate) fn import_file<P: ProcessManager>(
                             name,
                             params,
                             return_spelling: return_type,
-                            site: super::type_binder::DefSite::from_step(step),
+                            site: super::type_binder::def_site_from_step(step),
                         },
                     )?;
                     // Share the defining file's `top_funcs` body for this
-                    // exact definition site (allocated once at load),
-                    // instead of cloning the step vector per import. The
-                    // bound body resolves through the same retained
-                    // lookup the frame walk shares, so file calls
-                    // dispatch bound.
-                    let shared = cx
-                        .state
-                        .modules
-                        .get(&key)
-                        .and_then(|record| record.top_funcs.get(name))
-                        .and_then(|defs| {
-                            defs.iter().find(|raw| {
-                                raw.site == super::type_binder::DefSite::from_step(step)
-                            })
-                        })
-                        .map(|raw| Arc::clone(&raw.body))
-                        .unwrap_or_else(|| Arc::from(body.as_slice()));
-                    let site = super::type_binder::DefSite::from_step(step);
+                    // exact definition site. The bound body resolves
+                    // through the same retained lookup the frame walk
+                    // shares, so file calls dispatch bound.
+                    let site = super::type_binder::def_site_from_step(step);
                     let bound_body = cx
                         .state
                         .closure
@@ -1278,7 +1253,6 @@ pub(crate) fn import_file<P: ProcessManager>(
                         return_tag,
                         return_type,
                         *is_async,
-                        shared,
                         bound_body,
                         &key,
                         site,
@@ -1418,36 +1392,62 @@ pub(crate) fn child_bodies(kind: &StepKind) -> Vec<&[Step]> {
         }
         _ => Vec::new(),
     };
-    // Inline blocks run in the enclosing dynamic scope, so their
-    // contents belong to the enclosing walk, exactly like child
-    // bodies above. Only direct child expressions are inspected;
-    // blocks nested deeper inside collection literals never contain
-    // imports. (`Return` boxes its expression; the rest do not.)
-    match kind {
-        StepKind::Bind {
-            rhs: oxdock_parser::BindRhs::Expr(expr),
-            ..
+    // Expression-inline blocks lower as steps at runtime, so the walk
+    // binds them before arm bodies, matching the lowering's
+    // all-exprs-then-bodies order. Only top-level blocks are listed
+    // here (a block interior walks recursively when its body is
+    // visited); deeper nesting inside collection literals is collected
+    // through the same immediate-expression order the lowering
+    // consumes, so `(0, 0)` repeats resolve in walk order.
+    let mut expr_blocks: Vec<&[Step]> = Vec::new();
+    kind.walk_exprs(&mut |expr| collect_top_block_bodies(expr, &mut expr_blocks));
+    if !expr_blocks.is_empty() {
+        let mut full = std::mem::take(&mut expr_blocks);
+        full.extend(out);
+        out = full;
+    }
+    // Legacy direct shapes stay covered by the generic collector above
+    // (`Bind`/`Set`/`Return`/`Call` direct blocks ride `walk_exprs`),
+    // so no second push here: one owner for expression blocks.
+    out
+}
+
+/// Top-level inline block bodies inside one immediate expression:
+/// a direct `Block` names its body and stops (its interior walks
+/// recursively), while composite expressions recurse into their
+/// children in the same order the lowering consumes them.
+pub(crate) fn collect_top_block_bodies<'a>(
+    expr: &'a oxdock_parser::Expr,
+    out: &mut Vec<&'a [oxdock_parser::Step]>,
+) {
+    match expr {
+        oxdock_parser::Expr::Block(body) => {
+            out.push(body);
         }
-        | StepKind::Set { expr, .. } => {
-            if let oxdock_parser::Expr::Block(body) = expr {
-                out.push(body);
-            }
-        }
-        StepKind::Return { expr, .. } => {
-            if let oxdock_parser::Expr::Block(body) = expr.as_ref() {
-                out.push(body);
-            }
-        }
-        StepKind::Call { args, .. } => {
+        oxdock_parser::Expr::Call { args, .. } => {
             for arg in args {
-                if let oxdock_parser::Expr::Block(body) = arg {
-                    out.push(body);
-                }
+                collect_top_block_bodies(arg, out);
             }
         }
+        oxdock_parser::Expr::List(items) => {
+            for item in items {
+                collect_top_block_bodies(item, out);
+            }
+        }
+        oxdock_parser::Expr::Map(entries) => {
+            for (_, value) in entries {
+                collect_top_block_bodies(value, out);
+            }
+        }
+        oxdock_parser::Expr::Compare { left, right, .. }
+        | oxdock_parser::Expr::Arithmetic { left, right, .. }
+        | oxdock_parser::Expr::Logical { left, right, .. } => {
+            collect_top_block_bodies(left, out);
+            collect_top_block_bodies(right, out);
+        }
+        oxdock_parser::Expr::Not(inner) => collect_top_block_bodies(inner, out),
         _ => {}
     }
-    out
 }
 
 /// Record an import site, deduping identical sites (diamonds share one
@@ -1692,7 +1692,6 @@ pub(super) fn collect_top_funcs(steps: &[Step]) -> HashMap<String, Vec<RawFuncDe
             params,
             return_type,
             is_async,
-            body,
             ..
         } = &step.kind
         {
@@ -1700,10 +1699,9 @@ pub(super) fn collect_top_funcs(steps: &[Step]) -> HashMap<String, Vec<RawFuncDe
                 params: params.clone(),
                 return_spelling: return_type.clone(),
                 is_async: *is_async,
-                body: Arc::from(body.as_slice()),
                 guard: step.guard.clone(),
                 jail: None,
-                site: super::type_binder::DefSite::from_step(step),
+                site: super::type_binder::def_site_from_step(step),
             });
         }
     }

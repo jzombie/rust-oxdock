@@ -9,7 +9,7 @@
 use oxdock_diagnostics::Diagnostic;
 use oxdock_parser::template::bare_sigil_error;
 use oxdock_parser::{
-    ANY_TYPE_NAME, BOOL_TYPE_NAME, Expr, FLOAT_TYPE_NAME, Field, HANDLE_TYPE_NAME, INT_TYPE_NAME,
+    ANY_TYPE_NAME, BOOL_TYPE_NAME, FLOAT_TYPE_NAME, Field, HANDLE_TYPE_NAME, INT_TYPE_NAME,
     KEYWORD_APPEND, KEYWORD_APPEND_LINE, KEYWORD_ARCHIVE, KEYWORD_ASSERT_CONTAINS, KEYWORD_ASYNC,
     KEYWORD_AWAIT, KEYWORD_BREAK, KEYWORD_CANCEL, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_COPY,
     KEYWORD_COPY_GIT, KEYWORD_ENV, KEYWORD_EXIT, KEYWORD_EXPAND, KEYWORD_EXPORT, KEYWORD_FOR,
@@ -3314,8 +3314,60 @@ pub fn eval_await_fell_off(kw: &str, out_var: &str, task_var: &str) -> Diagnosti
     )
 }
 
-pub const KEY_DSL_EVAL_CANCEL_GONE: &str = "dsl.eval.cancel_gone";
+pub const KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT: &str = "dsl.eval.bind_unexecuted_import";
 
+/// Bound `LET`/`CONST` whose prebound tag observed a frame import
+/// that did not execute on this path. Takes the stripped variable
+/// name. The static tag may name a skipped harvest's shape, so
+/// trusting it would bind under the wrong type; failing closed keeps
+/// the skipped import invisible exactly like the spelling fallback
+/// did. No source rides along.
+pub fn eval_bind_unexecuted_import(var: &str) -> Diagnostic {
+    let message = format!(
+        "LET ${var} depends on an import that did not execute: the prebound type names a skipped import, so the declaration fails closed instead of binding under the wrong type"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VAR, var)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_PARAM: &str = "dsl.eval.bind_unexecuted_func_param";
+
+/// Bound `FUNC` param whose prebound tag observed a frame import
+/// that did not execute on this path. Distinct key from
+/// [`eval_bind_unexecuted_import`]: the distinct-key invariant
+/// requires one key per constructor, so the subject names the
+/// function plus parameter here instead of sharing the `LET` key.
+pub fn eval_bind_unexecuted_func_param(func: &str, param: &str) -> Diagnostic {
+    let message = format!(
+        "FUNC {func} parameter ${param} depends on an import that did not execute: the prebound type names a skipped import, so the definition fails closed instead of registering under the wrong type"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_PARAM,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, func), (FIELD_VAR, param)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_RETURN: &str = "dsl.eval.bind_unexecuted_func_return";
+
+/// Bound `FUNC` return whose prebound tag observed a frame import
+/// that did not execute on this path. Distinct key for the same
+/// distinct-key reason; subject names the function return type.
+pub fn eval_bind_unexecuted_func_return(func: &str) -> Diagnostic {
+    let message = format!(
+        "FUNC {func} return type depends on an import that did not execute: the prebound type names a skipped import, so the definition fails closed instead of registering under the wrong type"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_RETURN,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, func)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_CANCEL_GONE: &str = "dsl.eval.cancel_gone";
 /// `CANCEL` on a reaped or unknown task. Takes the bare variable
 /// name. One key covers the missing-entry and already-completed arms:
 /// both render the same sentence. No source rides along.
@@ -4964,9 +5016,9 @@ pub fn eval_int_arg_resolve(reason: &Diagnostic) -> Diagnostic {
 
 pub const KEY_DSL_EVAL_ARG_EXPR_NEEDS_STEP_CTX: &str = "dsl.eval.arg_expr_needs_step_ctx";
 
-/// `Arg::Expr` resolved without a `StepCtx`. Takes the expression;
-/// `Debug` rendering lives here.
-pub fn eval_arg_expr_needs_step_ctx(expr: &Expr) -> Diagnostic {
+/// `BoundArg::Expr` resolved without a `StepCtx`. Same key as the
+/// retired raw owner, so state-only bound resolution fails identically.
+pub fn eval_bound_arg_expr_needs_step_ctx(expr: &super::type_binder::BoundExpr) -> Diagnostic {
     let rendered = format!("{expr:?}");
     let message = format!("Arg::Expr cannot be resolved without StepCtx: {rendered}");
     Diagnostic::new(
@@ -8384,6 +8436,9 @@ mod tests {
             eval_await_timeout("t").key(),
             eval_await_exit_status("t", &exit_status_sample()).key(),
             eval_await_fell_off("LET", "o", "t").key(),
+            eval_bind_unexecuted_import("v").key(),
+            eval_bind_unexecuted_func_param("f", "x").key(),
+            eval_bind_unexecuted_func_return("f").key(),
             eval_cancel_gone("t").key(),
             eval_cancel_already("t").key(),
             eval_timeout_deadline("1s").key(),
@@ -8492,7 +8547,10 @@ mod tests {
             eval_prompt_bind_failed("v", eval_remove_missing("x")).key(),
             eval_list_append_failed("v", eval_remove_missing("x")).key(),
             eval_async_exit_status(None, &exit_status_sample()).key(),
-            eval_arg_expr_needs_step_ctx(&Expr::Env("X".to_string())).key(),
+            eval_bound_arg_expr_needs_step_ctx(&super::super::type_binder::BoundExpr::Env(
+                "X".to_string(),
+            ))
+            .key(),
             eval_arg_expand_failed(eval_template_placeholder_miss("x")).key(),
             coerce_type_mismatch(
                 "coercion",
@@ -9143,6 +9201,18 @@ mod tests {
             "LET $o = AWAIT $t fell off the end without RETURN: the task body can return a value on some path but this run produced none"
         );
         assert_eq!(
+            eval_bind_unexecuted_import("v").message(),
+            "LET $v depends on an import that did not execute: the prebound type names a skipped import, so the declaration fails closed instead of binding under the wrong type"
+        );
+        assert_eq!(
+            eval_bind_unexecuted_func_param("f", "x").message(),
+            "FUNC f parameter $x depends on an import that did not execute: the prebound type names a skipped import, so the definition fails closed instead of registering under the wrong type"
+        );
+        assert_eq!(
+            eval_bind_unexecuted_func_return("f").message(),
+            "FUNC f return type depends on an import that did not execute: the prebound type names a skipped import, so the definition fails closed instead of registering under the wrong type"
+        );
+        assert_eq!(
             eval_cancel_gone("t").message(),
             "CANCEL: task '$t' has already been awaited or does not exist"
         );
@@ -9580,7 +9650,10 @@ mod tests {
                 .starts_with("named ASYNC task 7 exited with status ")
         );
         assert_eq!(
-            eval_arg_expr_needs_step_ctx(&Expr::Env("X".to_string())).message(),
+            eval_bound_arg_expr_needs_step_ctx(&super::super::type_binder::BoundExpr::Env(
+                "X".to_string(),
+            ))
+            .message(),
             "Arg::Expr cannot be resolved without StepCtx: Env(\"X\")"
         );
         assert_eq!(

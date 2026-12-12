@@ -880,7 +880,7 @@ impl ParamKind {
                 {
                     let __oxdock_v = __oxdock_values.next().expect("arity checked above");
                     match __oxdock_v.as_handle() {
-                        Some(__oxdock_h) => ::oxdock_parser::value::HandleValue(__oxdock_h),
+                        Some(__oxdock_h) => ::oxdock_core::HandleValue(__oxdock_h),
                         None => return Err(
                             ::oxdock_core::exec::diagnostics::func_arg_must_be_handle(
                                 #dsl_name,

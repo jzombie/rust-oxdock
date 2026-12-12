@@ -1303,6 +1303,14 @@ LET $t: BOOL = "TRUE"
 ASSERT_EQ $t true
 LET $f: BOOL = "no"
 ASSERT_EQ $f false
+
+# The words guards pass on still coerce to false here:
+# presence and parsing are separate layers.
+LET $word_false: BOOL = "false"
+ASSERT_EQ $word_false false
+
+LET $word_zero: BOOL = "0"
+ASSERT_EQ $word_zero false
 ```
 
 **Example: bool coercion rejects empty**
@@ -3272,6 +3280,40 @@ ENV PROXY_PORT=23791
 
 ASSERT_CONTAINS $o "23791"
 ```
+
+**Example: env guard presence**
+
+```oxdock
+# Bare guards test presence, not truth: empty fails,
+# every non-empty string passes, even `false` and `0`.
+ENV EMPTY_VALUE = ""
+ENV FALSE_WORD = "false"
+ENV ZERO_WORD = "0"
+
+# Empty is absent, so this write is skipped.
+[env:EMPTY_VALUE] ECHO should-not-appear
+
+# Non-empty words run, even when they look boolean or numeric.
+[env:FALSE_WORD] ECHO falsy-passes
+[env:ZERO_WORD] ECHO zero-passes
+
+# Negation inverts presence, so the empty case runs here.
+[not(env:EMPTY_VALUE)] ECHO negated-passes
+
+# Exact stdout proves the skipped guard never emitted.
+ASSERT_EQ stdout "falsy-passes\nzero-passes\nnegated-passes\n"
+```
+
+**Example: undeclared env guard fails**
+
+```oxdock expect_error:"env:OXDOCK_DOC_NO_SUCH_GUARD"
+# Guard names need the same declaration as reads: no
+# ENV or INHERIT_ENV declares this name, so the static
+# gate fails closed before anything runs.
+[env:OXDOCK_DOC_NO_SUCH_GUARD] ECHO never-runs
+```
+
+**Expected error:** `env:OXDOCK_DOC_NO_SUCH_GUARD`
 
 
 ### INHERIT_ENV

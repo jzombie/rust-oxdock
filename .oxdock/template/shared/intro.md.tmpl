@@ -8,4 +8,4 @@ Platform gating selects OS-specific steps, and remote targets bind over any stdi
 
 The syntax is line-oriented with optional semicolon terminators and a static type system checking scripts before the first step runs. Plain Rust functions become script functions with one attribute: `#[oxdock_func]` exports them into namespaced modules scripts call as `DEMO::NAME(...)`. See [Extending OxDock from Rust](#extending-oxdock-from-rust).
 
-[Documentation](https://docs.rs/oxdock/{{ env:CRATE_VERSION }}/oxdock/)
+[Documentation]({{ $global.docs_rs_base }}/oxdock/{{ env:CRATE_VERSION }}/oxdock/)

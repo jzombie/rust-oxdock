@@ -7,8 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use oxdock_diagnostics::{Diagnostic, DiagnosticResult, Span};
 use oxdock_fs::GuardedPath;
 use oxdock_parser::{
-    Arg, AssertTarget, Command, KEYWORD_BREAK, KEYWORD_CONTINUE, KEYWORD_RETURN, Step, StepKind,
-    Value, guard_option_allows,
+    Command, KEYWORD_BREAK, KEYWORD_CONTINUE, KEYWORD_RETURN, Value, guard_option_allows,
 };
 use oxdock_process::{BackgroundHandle, CommandStdin, ProcessManager, SharedInput, SharedOutput};
 
@@ -252,38 +251,45 @@ pub(super) enum AssertStream {
     Stderr,
 }
 
-/// Extract the substring needle from a step asserting over a stream:
-/// `ASSERT_CONTAINS stdout|stderr`, handling both top-level and
-/// WITH_IO-wrapped variants. Returns the observed stream and the needle.
-fn extract_stream_needle(kind: &StepKind) -> Option<(AssertStream, &Arg)> {
+/// Extract the substring needle from a bound step asserting over a
+/// stream: `ASSERT_CONTAINS stdout|stderr`, handling both top-level
+/// and WITH_IO-wrapped variants. Returns the observed stream and the
+/// needle. Bound counterpart, so pre-registration never names raw
+/// kinds.
+fn extract_bound_stream_needle(
+    kind: &super::type_binder::BoundStepKind,
+) -> Option<(AssertStream, &super::type_binder::BoundArg)> {
+    use super::type_binder::BoundStepKind;
     let step = match kind {
-        StepKind::WithIo { cmd, .. } => cmd.as_ref(),
+        BoundStepKind::WithIo { cmd, .. } => cmd.as_ref(),
         other => other,
     };
     match step {
-        StepKind::AssertContains { haystack, needle } => match haystack {
-            AssertTarget::Stdout => Some((AssertStream::Stdout, needle)),
-            AssertTarget::Stderr => Some((AssertStream::Stderr, needle)),
+        BoundStepKind::AssertContains { haystack, needle } => match haystack {
+            super::type_binder::BoundAssertTarget::Stdout => Some((AssertStream::Stdout, needle)),
+            super::type_binder::BoundAssertTarget::Stderr => Some((AssertStream::Stderr, needle)),
             _ => None,
         },
         _ => None,
     }
 }
 
-/// Whether the step needs the exact-match stdout accumulator:
+/// Whether the bound step needs the exact-match stdout accumulator:
 /// `ASSERT_EQ`/`ASSERT_NE stdout`, top-level or WITH_IO-wrapped.
-fn needs_exact_stdout(kind: &StepKind) -> bool {
+/// Bound counterpart.
+fn bound_needs_exact_stdout(kind: &super::type_binder::BoundStepKind) -> bool {
+    use super::type_binder::BoundStepKind;
     let step = match kind {
-        StepKind::WithIo { cmd, .. } => cmd.as_ref(),
+        BoundStepKind::WithIo { cmd, .. } => cmd.as_ref(),
         other => other,
     };
     matches!(
         step,
-        StepKind::AssertEq {
-            actual: AssertTarget::Stdout,
+        BoundStepKind::AssertEq {
+            actual: super::type_binder::BoundAssertTarget::Stdout,
             ..
-        } | StepKind::AssertNe {
-            actual: AssertTarget::Stdout,
+        } | BoundStepKind::AssertNe {
+            actual: super::type_binder::BoundAssertTarget::Stdout,
             ..
         }
     )
@@ -340,12 +346,13 @@ pub(super) fn resolve_bound_assert_target<P: ProcessManager>(
 /// Pre-register stream assertion observers so tees feed them data before
 /// the steps execute. Substring needles (`ASSERT_CONTAINS stdout|stderr`)
 /// get per-step `SlidingWindow`s; `ASSERT_EQ`/`ASSERT_NE stdout` allocates the
-/// generation's exact accumulator. Uses `args::resolve_arg_state` for
-/// actual template expansion. Handles both top-level and WITH_IO-wrapped
-/// assertions via `extract_stream_needle` / `needs_exact_stdout`.
+/// generation's exact accumulator. Uses `args::resolve_bound_arg_state`
+/// for actual template expansion. Handles both top-level and
+/// WITH_IO-wrapped assertions via the bound extractors. Flat leaf
+/// order keys the windows, matching the bound driver cursor.
 pub(super) fn pre_register_assertions<P: ProcessManager>(
     state: &mut ExecState<P>,
-    steps: &[Step],
+    bound: &[super::type_binder::BoundStep],
     generation: usize,
 ) -> DiagnosticResult<()> {
     let mut windows = match state.assert_windows.lock() {
@@ -368,20 +375,16 @@ pub(super) fn pre_register_assertions<P: ProcessManager>(
         Ok(guard) => guard,
         Err(_) => return Err(super::diagnostics::std_assert_lock_poisoned("exact_stdout")),
     };
-    for (idx, step) in steps.iter().enumerate() {
-        if let Some((stream, arg)) = extract_stream_needle(&step.kind) {
-            let resolved = super::args::resolve_arg_state(
-                arg,
-                state,
-                super::type_binder::DefSite::from_step(step),
-            )?;
+    for (idx, bstep) in super::type_binder::bound_flat_steps(bound).enumerate() {
+        if let Some((stream, arg)) = extract_bound_stream_needle(&bstep.kind) {
+            let resolved = super::args::resolve_bound_arg_state(arg, state)?;
             let map = match stream {
                 AssertStream::Stdout => &mut windows,
                 AssertStream::Stderr => &mut stderr_windows,
             };
             map.insert((generation, idx), SlidingWindow::new(resolved.into_bytes()));
         }
-        if needs_exact_stdout(&step.kind) {
+        if bound_needs_exact_stdout(&bstep.kind) {
             exact.entry(generation).or_insert_with(ExactCapture::new);
         }
     }
@@ -392,11 +395,11 @@ pub(super) fn pre_register_assertions<P: ProcessManager>(
 /// substring assertion needles for the current generation to reflect new
 /// env values. Preserves ring buffer history via `update_needle`. Handles
 /// both top-level and WITH_IO-wrapped assertions. Exact accumulators hold
-/// no needle and need no sync.
+/// no needle and need no sync. Flat leaf order, matching pre-registration.
 #[allow(clippy::collapsible_if)]
 pub(super) fn sync_iteration_assert_needles<P: ProcessManager>(
     state: &ExecState<P>,
-    steps: &[Step],
+    bound: &[super::type_binder::BoundStep],
     generation: usize,
 ) -> DiagnosticResult<()> {
     let mut windows = match state.assert_windows.lock() {
@@ -415,52 +418,19 @@ pub(super) fn sync_iteration_assert_needles<P: ProcessManager>(
             ));
         }
     };
-    for (idx, step) in steps.iter().enumerate() {
-        if let Some((stream, arg)) = extract_stream_needle(&step.kind) {
+    for (idx, bstep) in super::type_binder::bound_flat_steps(bound).enumerate() {
+        if let Some((stream, arg)) = extract_bound_stream_needle(&bstep.kind) {
             let map = match stream {
                 AssertStream::Stdout => &mut windows,
                 AssertStream::Stderr => &mut stderr_windows,
             };
             if let Some(w) = map.get_mut(&(generation, idx)) {
-                let resolved = super::args::resolve_arg_state(
-                    arg,
-                    state,
-                    super::type_binder::DefSite::from_step(step),
-                )?;
+                let resolved = super::args::resolve_bound_arg_state(arg, state)?;
                 w.update_needle(resolved.into_bytes());
             }
         }
     }
     Ok(())
-}
-
-/// Single owner for the `InheritEnv` inner needle sync: the bound arm
-/// runs this after `handlers::inherit_env`. The
-/// synthetic single step carries the same keys the handler just
-/// consumed (today `extract_stream_needle` returns `None` for it, so
-/// the pass is a no-op besides the poisoned-lock error; the shared
-/// owner keeps both call sites byte-identical when that changes).
-/// The outer `drive_step` post-dispatch sync stays separate via
-/// `sync_env_needles`, exactly as raw does both.
-fn sync_inherit_env_inner_needles<P: ProcessManager>(
-    state: &ExecState<P>,
-    keys: &[String],
-    generation: usize,
-) -> DiagnosticResult<()> {
-    sync_iteration_assert_needles(
-        state,
-        &[Step {
-            guard: None,
-            kind: StepKind::InheritEnv {
-                keys: keys.to_vec(),
-            },
-            scope_enter: 0,
-            scope_exit: 0,
-            line: 0,
-            col: 0,
-        }],
-        generation,
-    )
 }
 
 /// Pseudo-terminal request carried from `WITH_IO [tty]` bindings to
@@ -825,25 +795,28 @@ fn teardown_tasks_on_error<P: ProcessManager>(state: &mut ExecState<P>) {
 /// `line L` / `col C` when the step carries coordinates (parsed
 /// scripts do; hand-built steps keep the historical bare rendering).
 /// Applied once per dispatch level, so nested bodies chain outer and
-/// inner positions like a call path. The text prefix stays
-/// byte-identical; when the step carries coordinates the position
-/// also attaches natively via `with_span` on the reclaimed
-/// diagnostic (innermost wins: span-less only, so outer dispatch
-/// levels never clobber the inner span).
-fn step_error(steps: &[Step], step: &Step, idx: usize, mut err: Diagnostic) -> Diagnostic {
-    let visible = oxdock_parser::visible_step_number(steps, idx);
+/// inner positions like a call path. Bound counterpart: the visible
+/// number is precomputed from the bound slice, the coordinates ride
+/// the bound site, never raw slices.
+fn step_error(
+    bound: &[super::type_binder::BoundStep],
+    bstep: &super::type_binder::BoundStep,
+    idx: usize,
+    mut err: Diagnostic,
+) -> Diagnostic {
+    let visible = super::type_binder::bound_visible_step_number(bound, idx);
     let mut loc = format!("step {visible}");
-    if step.line > 0 {
-        loc.push_str(&format!(", line {}", step.line));
-        if step.col > 0 {
-            loc.push_str(&format!(", col {}", step.col));
+    if bstep.site.line > 0 {
+        loc.push_str(&format!(", line {}", bstep.site.line));
+        if bstep.site.col > 0 {
+            loc.push_str(&format!(", col {}", bstep.site.col));
         }
     }
-    if step.line > 0 {
-        let span = if step.col > 0 {
-            Span::line_col(step.line, step.col)
+    if bstep.site.line > 0 {
+        let span = if bstep.site.col > 0 {
+            Span::line_col(bstep.site.line, bstep.site.col)
         } else {
-            Span::line_only(step.line)
+            Span::line_only(bstep.site.line)
         };
         // Innermost wins: outer dispatch levels never clobber the
         // inner span, so the position stays at the failure site.
@@ -856,19 +829,19 @@ fn step_error(steps: &[Step], step: &Step, idx: usize, mut err: Diagnostic) -> D
     err.with_contexts(vec![loc])
 }
 
-/// Positional identity of one leaf step, block agnostic: the
-/// site, guard, index, generation, env needle sync flag, and raw
-/// slice. Single owner so the driver and the bound walker cannot
-/// disagree on identity. The carried raw slice serves keeper expiry
-/// and needle sync by slice identity, and only the needle flag
-/// differs per step. Scopes ride `Block` nesting in the walker,
-/// never flat counts.
+/// Positional identity of one bound leaf step: the site, guard,
+/// index, generation, env needle sync flag, and bound slice. Single
+/// owner so the driver and the bound walker cannot disagree on
+/// identity. The carried bound slice serves keeper expiry and needle
+/// sync by slice identity, and only the needle flag differs per
+/// step. Scopes ride `Block` nesting in the walker, never flat
+/// counts.
 struct StepView<'a> {
     guard: Option<&'a oxdock_parser::GuardExpr>,
     idx: usize,
     generation: usize,
     sync_env_needles: bool,
-    steps: &'a [Step],
+    bound: &'a [super::type_binder::BoundStep],
 }
 
 /// Bundled per-step driver input: mutable engine handles plus the
@@ -910,7 +883,7 @@ where
         idx,
         generation,
         sync_env_needles,
-        steps,
+        bound,
     } = view;
     // Check for cancellation before each step
     if state.cancel_token.load(Ordering::SeqCst) {
@@ -927,7 +900,7 @@ where
         } else {
             let flow = dispatch(state, process)?;
             if sync_env_needles {
-                sync_iteration_assert_needles(state, steps, generation)?;
+                sync_iteration_assert_needles(state, bound, generation)?;
             }
             Ok(flow)
         }
@@ -939,7 +912,7 @@ where
     // EOF. Gated on slice identity, so nested bodies executing through
     // this same loop never discharge the worker's top-level map.
     let expiry_drained = if let Some(expiry) = state.keeper_expiry.as_mut() {
-        expiry.expire_step(steps, idx)
+        expiry.expire_step(bound, idx)
     } else {
         false
     };
@@ -1178,15 +1151,13 @@ fn reap_pipeline_end<P: ProcessManager>(
 }
 
 /// Bundled inputs for [`execute_bound_program`]: the retained
-/// entry-unit bound steps plus the raw top-level slice they stay
-/// leaf-aligned with. The raw slice serves positions, needles, and
-/// the leaf-count tripwire only; dispatch never reads raw args.
+/// entry-unit bound steps. Positions, needles, and spans ride the
+/// bound tree itself; no raw slice travels with the driver.
 /// One struct parameter so the entry point takes no positional soup.
 pub(super) struct BoundProgramArgs<'a, 'b, P: ProcessManager> {
     pub(super) state: &'a mut ExecState<P>,
     pub(super) process: &'a mut P,
     pub(super) bound: &'b [super::type_binder::BoundStep],
-    pub(super) steps: &'b [Step],
     pub(super) stdin: CommandStdin,
     pub(super) expose_stdin: bool,
     pub(super) out: Option<StreamHandle>,
@@ -1203,7 +1174,6 @@ struct BoundInnerArgs<'a, 'b, P: ProcessManager> {
     state: &'a mut ExecState<P>,
     process: &'a mut P,
     bound: &'b [super::type_binder::BoundStep],
-    steps: &'b [Step],
     generation: usize,
     stdin: CommandStdin,
     expose_stdin: bool,
@@ -1221,7 +1191,6 @@ pub(super) fn execute_bound_program<P: ProcessManager>(
         state,
         process,
         bound,
-        steps,
         stdin,
         expose_stdin,
         out,
@@ -1235,7 +1204,6 @@ pub(super) fn execute_bound_program<P: ProcessManager>(
         state,
         process,
         bound,
-        steps,
         generation,
         stdin,
         expose_stdin,
@@ -1262,13 +1230,12 @@ pub(super) fn execute_bound_program<P: ProcessManager>(
     Ok(flow)
 }
 
-/// Bundled bound dispatch input: the bound kind plus its 1:1 raw
-/// mirror, and the assertion generation plus step index. One struct parameter so
-/// the top-level loop and the `WITH_IO` single-command wrapper ride
-/// the same dispatch identity without positional soup.
+/// Bundled bound dispatch input: the bound kind plus the assertion
+/// generation plus step index. One struct parameter so the
+/// top-level loop and the `WITH_IO` single-command wrapper ride the
+/// same dispatch identity without positional soup.
 pub(super) struct BoundDispatch<'a> {
     pub kind: &'a super::type_binder::BoundStepKind,
-    pub raw: &'a StepKind,
     pub idx: usize,
     pub generation: usize,
 }
@@ -1286,7 +1253,6 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
     use super::type_binder::BoundStepKind;
     let BoundDispatch {
         kind,
-        raw,
         idx,
         generation,
     } = args;
@@ -1416,7 +1382,6 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
         }
         BoundStepKind::InheritEnv { keys } => {
             handlers::inherit_env(&mut cx, keys)?;
-            sync_inherit_env_inner_needles(cx.state, keys, generation)?;
             Ok(Flow::Done)
         }
         BoundStepKind::IsolatedInheritEnv { keys } => {
@@ -1536,280 +1501,159 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
         }
         BoundStepKind::Bind {
             var,
-            decl_type,
+            tag,
+            deps,
             is_const,
             expr,
         } => {
-            let site = cx.site;
-            handlers::assign(&mut cx, var, decl_type.clone(), expr, *is_const, site)?;
+            let clean = oxdock_parser::strip_sigil(var).to_string();
+            cx.state.check_prebound_tag_gate(&clean, deps)?;
+            handlers::assign(&mut cx, var, tag.clone(), expr, *is_const)?;
             Ok(Flow::Done)
         }
         BoundStepKind::BindAwait {
             var,
-            decl_type,
+            tag,
+            deps,
             is_const,
             task_var,
         } => {
-            let site = cx.site;
+            let clean = oxdock_parser::strip_sigil(var).to_string();
+            cx.state.check_prebound_tag_gate(&clean, deps)?;
             handlers::dispatch_await_capture(
                 &mut cx,
                 handlers::AwaitBind {
                     out_var: var,
-                    out_type: decl_type,
+                    out_type: tag,
                     task_var,
                     is_const: *is_const,
-                    site,
                 },
             )?;
             Ok(Flow::Done)
         }
         BoundStepKind::BindCapture {
             var,
-            decl_type,
+            tag,
+            deps,
             is_const,
             cmd,
         } => {
-            // Same 1:1 mirror contract as the single-command
-            // wrapper: the raw command carries spans plus the shape
-            // probe while the bound command dispatches. A non-`Bind`
-            // capture raw step here is a binder bug, failed closed on
-            // the scope divergence key.
-            let site = cx.site;
-            match raw {
-                StepKind::Bind {
-                    rhs: oxdock_parser::BindRhs::Capture(raw_cmd),
-                    ..
-                } => handlers::assign_capture_bound(
-                    &mut cx,
-                    handlers::AssignCaptureBound {
-                        generation,
-                        idx,
-                        var,
-                        decl_type,
-                        cmd,
-                        raw_cmd,
-                        is_const: *is_const,
-                        site,
-                    },
-                ),
-                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
-            }
+            let clean = oxdock_parser::strip_sigil(var).to_string();
+            cx.state.check_prebound_tag_gate(&clean, deps)?;
+            handlers::assign_capture_bound(
+                &mut cx,
+                handlers::AssignCaptureBound {
+                    generation,
+                    idx,
+                    var,
+                    tag,
+                    cmd,
+                    is_const: *is_const,
+                },
+            )
         }
         BoundStepKind::BindAsync {
             var,
-            decl_type,
+            tag,
+            deps,
             is_const,
             body,
         } => {
-            // Same 1:1 mirror contract as the other `Bind` shapes: the
-            // raw body carries keeper expiry, the returns-value walk,
-            // spans, and needles while the bound body dispatches in the
-            // worker thread. A non-`Async` raw step here is a binder
-            // bug, failed closed on the scope divergence key.
-            let site = cx.site;
-            match raw {
-                StepKind::Bind {
-                    rhs: oxdock_parser::BindRhs::Async(raw_body),
-                    ..
-                } => {
-                    handlers::assign_async_bound(
-                        &mut cx,
-                        handlers::AssignAsyncBound {
-                            var,
-                            decl_type,
-                            body,
-                            raw_body,
-                            is_const: *is_const,
-                            site,
-                        },
-                    )?;
-                    Ok(Flow::Done)
-                }
-                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
-            }
+            let clean = oxdock_parser::strip_sigil(var).to_string();
+            cx.state.check_prebound_tag_gate(&clean, deps)?;
+            handlers::assign_async_bound(
+                &mut cx,
+                handlers::AssignAsyncBound {
+                    var,
+                    tag,
+                    body,
+                    is_const: *is_const,
+                },
+            )?;
+            Ok(Flow::Done)
         }
         BoundStepKind::Break => Ok(Flow::Break { idx }),
         BoundStepKind::Continue => Ok(Flow::Continue { idx }),
         BoundStepKind::Return { expr } => handlers::handle_return(&mut cx, idx, expr),
-        BoundStepKind::Isolated { body } => {
-            // The carried raw slice is the binder's 1:1
-            // mirror: needle windows, keeper expiry, and
-            // error spans ride it while dispatch rides the
-            // bound body. A non-`Isolated` raw step here
-            // is a binder bug, failed closed on the scope
-            // divergence key.
-            let raw_body = match raw {
-                StepKind::Isolated { body } => body,
-                _ => return Err(step_diag::eval_closure_missing_scope_diverged()),
-            };
-            handlers::isolated_bound(&mut cx, body, raw_body)
-        }
-        BoundStepKind::While { cond, body } => {
-            // Same 1:1 mirror contract as `Isolated`: the
-            // raw body carries spans and needles while the
-            // bound body dispatches. A non-`While` raw step
-            // here is a binder bug, failed closed on the
-            // scope divergence key.
-            let raw_body = match raw {
-                StepKind::While { body, .. } => body,
-                _ => return Err(step_diag::eval_closure_missing_scope_diverged()),
-            };
-            handlers::while_loop_bound(&mut cx, cond, body, raw_body)
-        }
+        BoundStepKind::Isolated { body } => handlers::isolated_bound(&mut cx, body),
+        BoundStepKind::While { cond, body } => handlers::while_loop_bound(&mut cx, cond, body),
         BoundStepKind::If {
             cond,
             then_body,
             else_ifs,
             else_body,
-        } => {
-            // Same 1:1 mirror contract: every raw branch
-            // carries spans and needles while its bound twin
-            // dispatches. A non-`If` raw step here is a
-            // binder bug, failed closed on the scope
-            // divergence key; inner shape mismatches fail
-            // closed inside the handler owner.
-            match raw {
-                StepKind::If {
-                    then_body: then_raw,
-                    else_ifs: else_ifs_raw,
-                    else_body: else_raw,
-                    ..
-                } => handlers::if_then_bound(
-                    &mut cx,
-                    handlers::IfBound {
-                        cond,
-                        then_bound: then_body,
-                        else_ifs,
-                        else_bound: else_body,
-                        then_raw,
-                        else_ifs_raw,
-                        else_raw,
-                    },
-                ),
-                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
-            }
-        }
+        } => handlers::if_then_bound(
+            &mut cx,
+            handlers::IfBound {
+                cond,
+                then_bound: then_body,
+                else_ifs,
+                else_bound: else_body,
+            },
+        ),
         BoundStepKind::For {
             key_var,
-            key_type,
+            key_tag,
+            key_deps,
             var,
-            var_type,
+            var_tag,
+            var_deps,
             in_expr,
             body,
         } => {
-            // Same 1:1 mirror contract: the raw body carries
-            // spans and needles while the bound body
-            // dispatches per iteration. A non-`For` raw step
-            // here is a binder bug, failed closed on the
-            // scope divergence key.
             let site = cx.site;
-            match raw {
-                StepKind::For { body: raw_body, .. } => handlers::for_loop_bound(
-                    &mut cx,
-                    handlers::ForLoopBound {
-                        key_var: key_var.as_deref(),
-                        key_type: key_type.as_deref(),
-                        val_var: var,
-                        val_type: var_type,
-                        in_expr,
-                        bound: body,
-                        raw: raw_body,
-                        site,
-                    },
-                ),
-                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
-            }
+            handlers::for_loop_bound(
+                &mut cx,
+                handlers::ForLoopBound {
+                    key_var: key_var.as_deref(),
+                    key_tag: key_tag.as_ref(),
+                    key_deps,
+                    val_var: var,
+                    val_tag: var_tag,
+                    val_deps: var_deps,
+                    in_expr,
+                    bound: body,
+                    site,
+                },
+            )
         }
         BoundStepKind::Timeout { duration, body } => {
-            // Same 1:1 mirror contract: the duration
-            // resolves through the shared bound arg reader
-            // (byte-identical to raw) and the raw body
-            // carries spans and needles while the bound body
-            // dispatches. A non-`Timeout` raw step here is a
-            // binder bug, failed closed on the scope
-            // divergence key.
             let duration = super::args::resolve_bound_arg_as_duration(duration, &mut cx)?;
-            match raw {
-                StepKind::Timeout { body: raw_body, .. } => {
-                    handlers::timeout_bound(&mut cx, &duration, body, raw_body)
-                }
-                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
-            }
+            handlers::timeout_bound(&mut cx, &duration, body)
         }
         BoundStepKind::Fail {
             code,
             message,
             body,
-        } => {
-            // Same 1:1 mirror contract: the raw body carries
-            // spans and needles while the bound body
-            // dispatches; code plus message resolve through
-            // the shared bound readers after the body,
-            // inside the handler owner. A non-`Fail` raw
-            // step here is a binder bug, failed closed on
-            // the scope divergence key.
-            match raw {
-                StepKind::Fail { body: raw_body, .. } => handlers::fail_bound(
-                    &mut cx,
-                    handlers::FailBound {
-                        code,
-                        message,
-                        bound: body,
-                        raw: raw_body,
-                    },
-                ),
-                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
-            }
-        }
+        } => handlers::fail_bound(
+            &mut cx,
+            handlers::FailBound {
+                code,
+                message,
+                bound: body,
+            },
+        ),
         BoundStepKind::Switch {
             discriminant,
             cases,
             default_body,
-        } => {
-            // Same 1:1 mirror contract: every raw arm
-            // carries spans and needles while its bound twin
-            // dispatches. A non-`Switch` raw step here is a
-            // binder bug, failed closed on the scope
-            // divergence key; arm-count and `DEFAULT`-shape
-            // mismatches fail closed inside the handler
-            // owner before guard evaluation.
-            match raw {
-                StepKind::Switch {
-                    cases: cases_raw,
-                    default_body: default_raw,
-                    ..
-                } => handlers::switch_run_bound(
-                    &mut cx,
-                    handlers::SwitchBound {
-                        discriminant: discriminant.as_ref(),
-                        cases,
-                        default_bound: default_body,
-                        cases_raw,
-                        default_raw,
-                    },
-                ),
-                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
-            }
-        }
-        BoundStepKind::WithIo { bindings, cmd } => {
-            // Single-kind wrapper: the raw command carries spans
-            // and needles while its bound twin dispatches. A
-            // non-`WithIo` raw step here is a binder bug, failed
-            // closed on the scope divergence key.
-            match raw {
-                StepKind::WithIo { cmd: raw_cmd, .. } => handlers::with_io_bound(
-                    &mut cx,
-                    handlers::WithIoBound {
-                        bindings,
-                        cmd,
-                        raw_cmd,
-                        idx,
-                        generation,
-                    },
-                ),
-                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
-            }
-        }
+        } => handlers::switch_run_bound(
+            &mut cx,
+            handlers::SwitchBound {
+                discriminant: discriminant.as_ref(),
+                cases,
+                default_bound: default_body,
+            },
+        ),
+        BoundStepKind::WithIo { bindings, cmd } => handlers::with_io_bound(
+            &mut cx,
+            handlers::WithIoBound {
+                bindings,
+                cmd,
+                idx,
+                generation,
+            },
+        ),
         BoundStepKind::Call { name, args } => {
             // Statement call: arguments evaluate in the shared
             // call owner; the callee body
@@ -1852,88 +1696,52 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
             Ok(Flow::Done)
         }
         BoundStepKind::AsyncBlock { body } => {
-            // Fire-and-forget spawn: the raw body carries spans and
-            // keeper-expiry walks while the bound body dispatches in
-            // the worker thread. Length divergence fails closed
-            // synchronously inside the handler owner, before any
-            // spawn side effect. A non-`AsyncBlock` raw step here is
-            // a binder bug, failed closed on the scope divergence
-            // key.
-            match raw {
-                StepKind::AsyncBlock { body: raw_body } => {
-                    handlers::async_block_bound(
-                        &mut cx,
-                        handlers::AsyncBlockBound { body, raw_body },
-                    )?;
-                    Ok(Flow::Done)
-                }
-                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
-            }
+            handlers::async_block_bound(&mut cx, body)?;
+            Ok(Flow::Done)
         }
         BoundStepKind::RemoteBlock {
             target,
             vars,
             env,
             body,
+            wrapped_text,
+            transfers,
         } => {
-            // Sealed remote body: the header borrows straight into
-            // the shared owner; guest mode dispatches the bound body
-            // locally while host mode ships from the raw mirror,
-            // byte-identical to raw. Length divergence fails closed
-            // synchronously inside the handler owner, before any
-            // session or transport side effect. A non-`RemoteBlock`
-            // raw step here is a binder bug, failed closed on the
-            // scope divergence key.
-            match raw {
-                StepKind::RemoteBlock { body: raw_body, .. } => {
-                    handlers::remote_bound(
-                        &mut cx,
-                        handlers::RemoteBound {
-                            target,
-                            vars,
-                            env,
-                            body,
-                            raw_body,
-                        },
-                    )?;
-                    Ok(Flow::Done)
-                }
-                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
-            }
+            handlers::remote_bound(
+                &mut cx,
+                handlers::RemoteBound {
+                    target,
+                    vars,
+                    env,
+                    body,
+                    wrapped_text,
+                    transfers,
+                },
+            )?;
+            Ok(Flow::Done)
         }
         BoundStepKind::FuncDef {
             name,
             params,
-            return_type,
+            return_tag,
+            return_deps,
             is_async,
             body,
         } => {
-            // Function definition: the header borrows straight into
-            // the shared define owner; the bound body stores
-            // alongside the raw mirror so calls dispatch bound.
-            // Length divergence fails closed synchronously inside the
-            // handler owner, before any registry side effect. A
-            // non-`FuncDef` raw step here is a binder bug, failed
-            // closed on the scope divergence key.
             let site = cx.site;
-            match raw {
-                StepKind::FuncDef { body: raw_body, .. } => {
-                    handlers::func_def_bound(
-                        &mut cx,
-                        handlers::FuncDefBound {
-                            name,
-                            params,
-                            return_type,
-                            is_async: *is_async,
-                            body,
-                            raw_body,
-                            site,
-                        },
-                    )?;
-                    Ok(Flow::Done)
-                }
-                _ => Err(step_diag::eval_closure_missing_scope_diverged()),
-            }
+            handlers::func_def_bound(
+                &mut cx,
+                handlers::FuncDefBound {
+                    name,
+                    params,
+                    return_tag,
+                    return_deps,
+                    is_async: *is_async,
+                    body,
+                    site,
+                },
+            )?;
+            Ok(Flow::Done)
         }
         BoundStepKind::Block { .. } => {
             // Blocks never dispatch directly: the bound walker owns
@@ -1944,15 +1752,13 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
     }
 }
 
-/// Bound pipeline body: pre-registers needles from the raw slice,
-/// walks the folded bound tree with a raw cursor, then rides the
+/// Bound pipeline body: pre-registers needles from the bound slice,
+/// walks the folded bound tree with a bound cursor, then rides the
 /// shared reap tail. One `drive_step` call per leaf over one
 /// site-guard-built `StepView` and one `StepCtx`: bound leaves
-/// resolve their embedded payloads (the embed is the single
-/// source: no retention lookup, no re-lower). Leaf-count divergence
-/// between the folded tree and the raw slice fails closed before
-/// the first dispatch. New leaves add handler lines inside
-/// `dispatch_bound_kind` only; `Block` frames never dispatch.
+/// resolve their embedded payloads (the embed is the single source:
+/// no retention lookup, no re-lower). New leaves add handler lines
+/// inside `dispatch_bound_kind` only; `Block` frames never dispatch.
 fn execute_bound_inner<P: ProcessManager>(
     args: BoundInnerArgs<'_, '_, P>,
 ) -> DiagnosticResult<Flow> {
@@ -1960,7 +1766,6 @@ fn execute_bound_inner<P: ProcessManager>(
         state,
         process,
         bound,
-        steps,
         generation,
         stdin,
         expose_stdin,
@@ -1970,18 +1775,15 @@ fn execute_bound_inner<P: ProcessManager>(
         stdin_pipe,
         wait_at_end,
     } = args;
-    if super::type_binder::bound_leaf_count(bound) != steps.len() {
-        return Err(step_diag::eval_closure_missing_scope_diverged());
-    }
     // Pre-register assertion windows for this generation
-    pre_register_assertions(state, steps, generation)?;
+    pre_register_assertions(state, bound, generation)?;
 
     let mut cursor = 0usize;
     let flow = drive_bound_slice(DriveBoundSlice {
         state,
         process,
         bound,
-        steps,
+        root: bound,
         cursor: &mut cursor,
         generation,
         stdin: &stdin,
@@ -1998,14 +1800,17 @@ fn execute_bound_inner<P: ProcessManager>(
 }
 
 /// Bundled inputs for the recursive bound walker: the bound slice
-/// plus the raw slice they stay leaf-aligned with, the advancing
-/// raw cursor, and the shared IO handles. One struct parameter so
-/// recursion takes no positional soup.
+/// for this frame plus the root bound slice they stay leaf-aligned
+/// with, the advancing bound cursor, and the shared IO handles. One
+/// struct parameter so recursion takes no positional soup. `root`
+/// never changes across `Block` recursion: keeper expiry, needle
+/// sync, and error spans all key by root position, exactly like the
+/// retired raw slice did.
 struct DriveBoundSlice<'a, 'b, P: ProcessManager> {
     state: &'a mut ExecState<P>,
     process: &'a mut P,
     bound: &'b [super::type_binder::BoundStep],
-    steps: &'b [Step],
+    root: &'b [super::type_binder::BoundStep],
     cursor: &'a mut usize,
     generation: usize,
     stdin: &'a CommandStdin,
@@ -2018,12 +1823,11 @@ struct DriveBoundSlice<'a, 'b, P: ProcessManager> {
 
 /// Single owner for the folded-tree walk: `Block` frames push one
 /// mapped scope, recurse, and pop on all paths (including
-/// `Break` / `Continue` / `Return`); leaves drive through the
-/// shared `drive_step` with the raw cursor as index, so keeper
-/// expiry, needle sync, and error spans key by raw position.
-/// Depth-first leaf order matches raw order by lowering
-/// construction, so the cursor stays aligned without a stored
-/// index.
+/// `Break` / `Continue` / `Return`); leaves drive through the shared
+/// `drive_step` with the root cursor as index, so keeper expiry,
+/// needle sync, and error spans key by root position.
+/// Depth-first leaf order is the driver order, so the cursor stays
+/// aligned without a stored index.
 fn drive_bound_slice<P: ProcessManager>(
     args: DriveBoundSlice<'_, '_, P>,
 ) -> DiagnosticResult<Flow> {
@@ -2031,7 +1835,7 @@ fn drive_bound_slice<P: ProcessManager>(
         state,
         process,
         bound,
-        steps,
+        root,
         cursor,
         generation,
         stdin,
@@ -2051,7 +1855,7 @@ fn drive_bound_slice<P: ProcessManager>(
                     state: &mut *state,
                     process: &mut *process,
                     bound: body,
-                    steps,
+                    root,
                     cursor: &mut *cursor,
                     generation,
                     stdin,
@@ -2077,25 +1881,24 @@ fn drive_bound_slice<P: ProcessManager>(
                 }
             } else {
                 *cursor += super::type_binder::bound_leaf_count(body);
-                if *cursor > steps.len() {
-                    return Err(step_diag::eval_closure_missing_scope_diverged());
-                }
             }
             continue;
         }
-        let raw_idx = *cursor;
-        if raw_idx >= steps.len() {
-            return Err(step_diag::eval_closure_missing_scope_diverged());
-        }
+        let bound_idx = *cursor;
         *cursor += 1;
         let view = StepView {
             guard: bstep.guard.as_ref(),
-            idx: raw_idx,
+            idx: bound_idx,
             generation,
             sync_env_needles: bstep.sync_env_needles(),
-            steps,
+            bound: root,
         };
         let step_generation = view.generation;
+        // Clone the site and kind reference for the closure: `bstep`
+        // borrows `bound`, which the closure also needs for the
+        // error wrap, so copy the small `Copy` site out.
+        let site = bstep.site;
+        let kind = &bstep.kind;
         let flow = drive_step(DriveStep {
             state: &mut *state,
             process: &mut *process,
@@ -2111,19 +1914,18 @@ fn drive_bound_slice<P: ProcessManager>(
                     out_pipe: out_pipe.clone(),
                     stdin_pipe: stdin_pipe.clone(),
                     tty: None,
-                    site: bstep.site,
+                    site,
                 };
                 dispatch_bound_kind(
                     cx,
                     BoundDispatch {
-                        kind: &bstep.kind,
-                        raw: &steps[raw_idx].kind,
-                        idx: raw_idx,
+                        kind,
+                        idx: bound_idx,
                         generation: step_generation,
                     },
                 )
             },
-            wrap_err: |err| step_error(steps, &steps[raw_idx], raw_idx, err),
+            wrap_err: |err| step_error(root, bstep, bound_idx, err),
         })?;
         match flow {
             Flow::Done => {}
@@ -2154,12 +1956,10 @@ fn map_remote_body_flow(flow: Flow) -> DiagnosticResult<()> {
     }
 }
 
-/// Scoped bound remote runner: the same scoped
-/// machinery around the bound program over the carried raw slice
-/// (length and needle bookkeeping ride the raw steps, dispatch rides
-/// the bound ones), sharing the stray-flow mapping.
-/// Takes the existing [`BoundProgramArgs`] bundle, so no new
-/// positional soup and no new lint override.
+/// Scoped bound remote runner: the same scoped machinery around
+/// the bound program, sharing the stray-flow mapping. Takes the
+/// existing [`BoundProgramArgs`] bundle, so no new positional soup
+/// and no new lint override.
 pub(super) fn execute_bound_scoped_remote_body<P: ProcessManager>(
     args: BoundProgramArgs<'_, '_, P>,
 ) -> DiagnosticResult<()> {
@@ -2167,26 +1967,32 @@ pub(super) fn execute_bound_scoped_remote_body<P: ProcessManager>(
     map_remote_body_flow(flow)
 }
 
-/// Opening coordinates of a raw step body: its first step's
-/// position. Single owner for the arm-scope rule the binder walk
-/// uses (first lowered element), so scoped bodies, loop bodies, and
-/// the walk agree without sharing code. `None` for empty bodies,
-/// which own no compile-time scope.
-pub(super) fn first_step_coords(steps: &[Step]) -> Option<super::type_binder::DefSite> {
-    steps.first().map(super::type_binder::DefSite::from_step)
+/// Opening coordinates of a bound body: its first step's site.
+/// Single owner for the arm-scope rule the binder walk uses (first
+/// lowered element), so scoped bodies, loop bodies, and the walk
+/// agree without sharing code. `None` for empty bodies, which own
+/// no compile-time scope.
+pub(super) fn first_step_coords(
+    bound: &[super::type_binder::BoundStep],
+) -> Option<super::type_binder::DefSite> {
+    bound.first().map(|bstep| bstep.site)
 }
 
-/// Single owner for scoped-body framing: arm-open scope entry
-/// around a body run plus the restoring pop. The bound scoped
-/// body shares it, so the arm-open rule lives once.
-fn with_body_scope<P, F>(state: &mut ExecState<P>, steps: &[Step], run: F) -> DiagnosticResult<Flow>
+/// Single owner for scoped-body framing: arm-open scope entry around
+/// a body run plus the restoring pop. The bound scoped body shares
+/// it, so the arm-open rule lives once.
+fn with_body_scope<P, F>(
+    state: &mut ExecState<P>,
+    bound: &[super::type_binder::BoundStep],
+    run: F,
+) -> DiagnosticResult<Flow>
 where
     P: ProcessManager,
     F: FnOnce(&mut ExecState<P>) -> DiagnosticResult<Flow>,
 {
     // Arm scope marking rides the body's first step (the binder's
     // arm-open rule); empty bodies take a bare frame.
-    match first_step_coords(steps) {
+    match first_step_coords(bound) {
         Some(site) => {
             let unit = super::import::active_unit_key(state);
             state.enter_scope(&unit, site);
@@ -2204,11 +2010,9 @@ where
     }
 }
 
-/// Scoped bound runner: the same scope framing
-/// around the bound program over the carried raw slice (length and
-/// needle bookkeeping ride the raw steps, dispatch rides the bound
-/// ones). Takes the existing [`BoundProgramArgs`] bundle, so no new
-/// positional soup and no new lint override. `Flow` propagates
+/// Scoped bound runner: the same scope framing around the bound
+/// program. Takes the existing [`BoundProgramArgs`] bundle, so no
+/// new positional soup and no new lint override. `Flow` propagates
 /// unexamined.
 pub(super) fn execute_bound_scoped_steps<P: ProcessManager>(
     args: BoundProgramArgs<'_, '_, P>,
@@ -2217,7 +2021,6 @@ pub(super) fn execute_bound_scoped_steps<P: ProcessManager>(
         state,
         process,
         bound,
-        steps,
         stdin,
         expose_stdin,
         out,
@@ -2226,12 +2029,11 @@ pub(super) fn execute_bound_scoped_steps<P: ProcessManager>(
         stdin_pipe,
         wait_at_end,
     } = args;
-    with_body_scope(state, steps, |state| {
+    with_body_scope(state, bound, |state| {
         execute_bound_program(BoundProgramArgs {
             state,
             process,
             bound,
-            steps,
             stdin,
             expose_stdin,
             out,
@@ -2367,16 +2169,13 @@ mod thread_handle_tests {
 #[cfg(test)]
 mod step_error_tests {
     use super::*;
-    use oxdock_parser::StepKind;
+    use crate::exec::type_binder::{BoundStep, BoundStepKind, DefSite};
 
-    fn step_at(line: usize, col: usize) -> Step {
-        Step {
+    fn step_at(line: usize, col: usize) -> BoundStep {
+        BoundStep {
+            site: DefSite::new(line, col),
             guard: None,
-            kind: StepKind::Break,
-            scope_enter: 0,
-            scope_exit: 0,
-            line,
-            col,
+            kind: BoundStepKind::Break,
         }
     }
 
