@@ -1416,7 +1416,7 @@ pub(crate) fn child_bodies(kind: &StepKind) -> Vec<&[Step]> {
 /// a direct `Block` names its body and stops (its interior walks
 /// recursively), while composite expressions recurse into their
 /// children in the same order the lowering consumes them.
-fn collect_top_block_bodies<'a>(
+pub(crate) fn collect_top_block_bodies<'a>(
     expr: &'a oxdock_parser::Expr,
     out: &mut Vec<&'a [oxdock_parser::Step]>,
 ) {

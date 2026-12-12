@@ -1593,9 +1593,11 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
         ),
         BoundStepKind::For {
             key_var,
-            key_type,
+            key_tag,
+            key_deps,
             var,
-            var_type,
+            var_tag,
+            var_deps,
             in_expr,
             body,
         } => {
@@ -1604,9 +1606,11 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
                 &mut cx,
                 handlers::ForLoopBound {
                     key_var: key_var.as_deref(),
-                    key_type: key_type.as_deref(),
+                    key_tag: key_tag.as_ref(),
+                    key_deps,
                     val_var: var,
-                    val_type: var_type,
+                    val_tag: var_tag,
+                    val_deps: var_deps,
                     in_expr,
                     bound: body,
                     site,

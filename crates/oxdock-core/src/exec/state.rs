@@ -415,10 +415,11 @@ impl RetainedClosure {
     }
 
     /// Unit-top `LET`/`CONST`/`FOR`-header tag by exact definition
-    /// site. The `is_unit_top` flag must match too, so block,
-    /// branch, loop-body, and `FUNC` declarations never hit the
-    /// unit-top cache gate: their spellings can observe non-unit-top
-    /// imports the gate never checks.
+    /// site. Test-only oracle for retention (production `Bind` and
+    /// `For` dispatch trust prebound tags via the gate, never this
+    /// cache); `#[cfg(test)]` instead of a lint override, matching
+    /// the existing test helpers.
+    #[cfg(test)]
     pub(super) fn unit_top_bind_tag(
         &self,
         unit: &str,
@@ -1003,23 +1004,6 @@ impl RetainedClosure {
             return None;
         }
         Some(sig)
-    }
-
-    /// Verified unit-top `LET`/`CONST`/`FOR`-header tag in one lookup:
-    /// combines the unit-top cache gate with the exact-coordinate
-    /// bind scan. Single owner for the bind cache-hit rule. Returns
-    /// `None` on any miss; callers fall back to spelling resolve.
-    pub(super) fn verified_unit_top_bind_tag(
-        &self,
-        unit: &str,
-        executed_sites: &HashMap<String, super::closure::ImportSiteSet>,
-        name: &str,
-        site: super::type_binder::DefSite,
-    ) -> Option<&TypeTag> {
-        if !self.unit_top_cache_ready(unit, executed_sites) {
-            return None;
-        }
-        self.unit_top_bind_tag(unit, name, site)
     }
 
     /// Unit-top `TYPE` alias tag by bare name. Direct projection

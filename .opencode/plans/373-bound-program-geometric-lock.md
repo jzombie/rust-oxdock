@@ -1151,3 +1151,100 @@ Rust block swallowing `**Expected error:**` through the
   docs_conformance` 10 passed, `cargo test --workspace --tests`
   71 suites ok 0 failed, `cargo clippy --workspace --all-targets
   -D warnings` clean, `cargo fmt --check` clean.
+
+### 8.11 Cut 6 For-header prebinding (done, uncommitted)
+
+Prebound `FOR` loop headers, completing the `Bind` family pattern
+for iteration declarations:
+
+- `BoundStepKind::For` now carries `key_tag: Option<TypeTag>`
+  plus `key_deps`, `var_tag: TypeTag` plus `var_deps` instead
+  of `key_type: Option<String>` and `var_type: String`. Runtime
+  trusts the tags via `check_prebound_tag_gate` with no spelling
+  re-resolve. Untyped keys lower as `None` with empty deps and
+  iterate positionally (`INT` for lists, `STRING` for maps).
+- `BoundBind` gains `is_for: bool` (true for loop headers,
+  false otherwise). The lowering cursor key becomes
+  `(DefSite, String, bool)` where the flag separates `Bind`
+  and `For` rows, so same `(site, name)` declarations consume
+  independently. `bind_tag_for_site` uses `false`,
+  new `for_tag_for_site` uses `true` with the same walk-order
+  consumption rule. Untyped keys still consume their walk row
+  to keep the cursor aligned.
+- `ForDrive` and `ForLoopBound` carry tag references plus deps
+  instead of spelling strings. `for_with` checks both gates
+  before declaring iteration vars. Deleted the now-unused
+  `resolve_for_key_tag` owner plus `bound_bind_tag_or_resolve`
+  and `verified_unit_top_bind_tag`; narrowed
+  `unit_top_bind_tag` to `#[cfg(test)]` as a retention oracle.
+- Tests: rewrote `for_loop_serves_bound_tags_without_spelling`
+  to construct `BoundStepKind::For` directly with prebound tags
+  (mismatched site still binds since the tag rides the kind,
+  like `Bind`; unexecuted `ImportAny` fails with
+  `dsl.eval.bind_unexecuted_import`). Retargeted
+  `block_for_skipped_import_fails_closed_after_env_flip` from
+  `dsl.typing.unknown` to the gate key.
+- Verified: `cargo test -p oxdock-core --lib` 841 ok,
+  `cargo test --workspace --tests` green (0 failed),
+  `cargo clippy --workspace --all-targets -D warnings` clean,
+  `cargo fmt --check` clean, `RUSTDOCFLAGS="-D warnings"
+  cargo doc --workspace --no-deps` clean.
+
+### 8.12 Cut 6 audit remediation (done, uncommitted)
+
+- Exposed `collect_top_block_bodies` as `pub(crate)` in
+  `import.rs` and walked `For.in_expr` inline blocks first in
+  both `walk_leaf` and `walk_program_leaf`, in `current` scope
+  before the header child scope and rows. `lower_bound_kind`
+  for `For` now lowers `in_expr` before `for_tag_for_site`
+  and body after, so walk and lowering share
+  `in_expr` then header then body order.
+- Gated list `key_deps` once upfront in `for_with` alongside
+  `val_deps`, resolving the list key tag once before the loop
+  and the map key tag once before the map loop. Empty lists
+  now fail closed with `dsl.eval.bind_unexecuted_import`.
+- Routed `for_loop_serves_bound_tags_without_spelling`
+  through `lower_bound_kind` with `MISSING` spellings, covering
+  typed list and map headers, untyped-key cursor alignment,
+  and same `(0, 0)` `LET` plus `FOR` cursor independence.
+  Added `for_in_expr_block_bodies_bind_before_header`
+  covering parsed plus zeroed `(0, 0)` nested `FOR` in
+  `in_expr` with `in_expr` before header consumption.
+- Verified: `cargo test -p oxdock-core --lib` 842 ok,
+  `cargo test --workspace --tests` green (0 failed),
+  `cargo clippy --workspace --all-targets -D warnings` clean,
+  `cargo fmt --check` clean, `RUSTDOCFLAGS="-D warnings"
+  cargo doc --workspace --no-deps` clean.
+
+### 8.13 Cut 6 wrapped `FOR` remediation (done, uncommitted)
+
+- Added `peeled_for_kind` plus `PeeledFor` alias in
+  `type_binder.rs` stripping outer `WithIo` and
+  `Bind(Capture)` layers. `walk_leaf` and
+  `walk_program_leaf` match the peeled header, read
+  `in_expr` blocks directly from the peeled `in_expr`,
+  push the loop child scope and `is_for` rows, then bind
+  the outer capture handle after the loop rows without
+  re-walking bodies, matching `lower_bound_kind`
+  (`WithIo` recursion plus `Capture` before outer tag).
+- Added `wrapped_for_with_io_and_capture_bind` (hand-built
+  `WithIo(For)` simple plus `WithIo(For(Block))` via
+  parsed wrap, plus `Bind(Capture(For))` capturing
+  `hi` twice) and `zeroed_for_in_expr_runs_end_to_end`
+  (parsed then zeroed sites end to end).
+- Verified: `cargo test -p oxdock-core --lib` 844 ok,
+  `cargo test --workspace --tests` green (0 failed),
+  `cargo clippy --workspace --all-targets -D warnings` clean,
+  `cargo fmt --check` clean, `RUSTDOCFLAGS="-D warnings"
+  cargo doc --workspace --no-deps` clean.
+
+### 8.14 Site-zeroing helper dedup (done, uncommitted)
+
+- Deleted nested `zero_sites` plus `zero_kind` plus `zero_expr`
+  inside `zero_zero_nested_and_branched_binds_consume_in_walk_order`
+  and reused module-level `zero_step_sites` (plus `zero_kind_sites`
+  plus `zero_expr_sites`) for all three call sites.
+- Verified: `cargo test -p oxdock-core --lib` 844 ok,
+  `cargo test --workspace --tests` 71 suites ok 0 failed,
+  `cargo clippy --workspace --all-targets -D warnings` clean,
+  `cargo fmt --check` clean.

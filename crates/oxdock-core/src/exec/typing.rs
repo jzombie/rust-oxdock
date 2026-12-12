@@ -1703,29 +1703,6 @@ impl<P: ProcessManager> ExecState<P> {
             .is_some_and(|(x, y)| tags_equal(&x, &y))
     }
 
-    /// Bound unit-top `LET`/`CONST`/`FOR`-header tag or spelling fallback:
-    /// exact `site` selects the bound tag through the
-    /// unit-top cache gate; misses fall back to spelling resolve and fail
-    /// closed there. Single owner for every unit-top declaration
-    /// (`Bind` right-hand sides, `FOR` headers with unit-top statements)
-    /// so the forms can never disagree. Block, branch, loop-body, and
-    /// `FUNC` declarations always miss (their binds carry
-    /// `is_unit_top: false`) and resolve spellings at runtime.
-    /// The fallback reads the active unit's live namespace, so bare
-    /// harvests gate on execution position exactly like before.
-    pub(crate) fn bound_bind_tag_or_resolve(
-        &self,
-        clean_var: &str,
-        decl_type: &str,
-        site: super::type_binder::DefSite,
-    ) -> DiagnosticResult<TypeTag> {
-        let unit = super::import::active_unit_key(self);
-        self.closure
-            .verified_unit_top_bind_tag(&unit, &self.executed_import_sites, clean_var, site)
-            .cloned()
-            .map_or_else(|| self.resolve_tag_for_unit(&unit, decl_type), Ok)
-    }
-
     /// Prebound tag gate in CNF: every clause must hold. Each
     /// `ImportAny` clause passes when at least one named site
     /// executed on this path (disjoint dynamic alternatives share

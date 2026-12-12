@@ -19778,7 +19778,8 @@ fn block_let_skipped_import_fails_closed_after_env_flip() {
 #[test]
 fn block_for_skipped_import_fails_closed_after_env_flip() {
     // Same gate rule for loop headers: a block `FOR` referencing the
-    // never-imported type fails closed at runtime.
+    // never-imported type fails closed at runtime via the prebound
+    // gate (not spelling resolve, which no longer exists for `For`).
     let fs = MockFs::new();
     seed_lib(
         &fs,
@@ -19808,7 +19809,7 @@ fn block_for_skipped_import_fails_closed_after_env_flip() {
         Ok(_) => panic!("unimported block loop type must fail"),
         Err(err) => err,
     };
-    assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
+    assert_eq!(err.key(), diagnostics::KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT);
 }
 
 #[test]
@@ -20378,98 +20379,14 @@ fn zero_zero_nested_and_branched_binds_consume_in_walk_order() {
     // (value blocks and `ASYNC`), and `IF` conditions bind before arm
     // bodies. Success with the exact values proves each `(0, 0)`
     // repeat consumed the row the walk pushed, not its neighbor.
-    fn zero_sites(steps: &mut [oxdock_parser::Step]) {
-        for step in steps.iter_mut() {
-            step.line = 0;
-            step.col = 0;
-            zero_kind(&mut step.kind);
-        }
-    }
-    fn zero_kind(kind: &mut oxdock_parser::StepKind) {
-        kind.walk_exprs_mut(&mut |expr| zero_expr(expr));
-        use oxdock_parser::StepKind as SK;
-        match kind {
-            SK::WithIo { cmd, .. } => zero_kind(cmd),
-            SK::Bind {
-                rhs: oxdock_parser::BindRhs::Capture(cmd),
-                ..
-            } => zero_kind(cmd),
-            SK::Bind {
-                rhs: oxdock_parser::BindRhs::Async(body),
-                ..
-            }
-            | SK::For { body, .. }
-            | SK::While { body, .. }
-            | SK::FuncDef { body, .. }
-            | SK::Timeout { body, .. }
-            | SK::Fail { body, .. }
-            | SK::Isolated { body }
-            | SK::AsyncBlock { body }
-            | SK::RemoteBlock { body, .. } => zero_sites(body),
-            SK::If {
-                then_body,
-                else_ifs,
-                else_body,
-                ..
-            } => {
-                zero_sites(then_body);
-                for (_, body) in else_ifs.iter_mut() {
-                    zero_sites(body);
-                }
-                if let Some(body) = else_body.as_mut() {
-                    zero_sites(body);
-                }
-            }
-            SK::Switch {
-                cases,
-                default_body,
-                ..
-            } => {
-                for (_, body) in cases.iter_mut() {
-                    zero_sites(body);
-                }
-                if let Some(body) = default_body.as_mut() {
-                    zero_sites(body);
-                }
-            }
-            _ => {}
-        }
-    }
-    fn zero_expr(expr: &mut oxdock_parser::Expr) {
-        use oxdock_parser::Expr as E;
-        match expr {
-            E::Block(body) => zero_sites(body),
-            E::Call { args, .. } => {
-                for arg in args {
-                    zero_expr(arg);
-                }
-            }
-            E::List(items) => {
-                for item in items {
-                    zero_expr(item);
-                }
-            }
-            E::Map(entries) => {
-                for (_, value) in entries {
-                    zero_expr(value);
-                }
-            }
-            E::Compare { left, right, .. }
-            | E::Arithmetic { left, right, .. }
-            | E::Logical { left, right, .. } => {
-                zero_expr(left);
-                zero_expr(right);
-            }
-            E::Not(inner) => zero_expr(inner),
-            _ => {}
-        }
-    }
     // (a) value block: inner INT before outer STRING.
     let mut block_steps = parse_entry(indoc! {r#"
         IMPORT [STD]
         LET $x: STRING = { LET $x: INT = 1; RETURN "hello" }
     "#});
-    zero_sites(&mut block_steps);
+    for step in block_steps.iter_mut() {
+        zero_step_sites(step);
+    }
     let (_, _, bindings) = run_steps_with_manager(
         Box::new(MockFs::new()),
         &block_steps,
@@ -20487,7 +20404,9 @@ fn zero_zero_nested_and_branched_binds_consume_in_walk_order() {
         IMPORT [STD]
         LET $x: HANDLE<VOID> = ASYNC { LET $x: STRING = "hello" }
     "#});
-    zero_sites(&mut async_steps);
+    for step in async_steps.iter_mut() {
+        zero_step_sites(step);
+    }
     run_steps_with_manager(
         Box::new(MockFs::new()),
         &async_steps,
@@ -20505,7 +20424,9 @@ fn zero_zero_nested_and_branched_binds_consume_in_walk_order() {
         }
         LET $done: STRING = "ok"
     "#});
-    zero_sites(&mut if_steps);
+    for step in if_steps.iter_mut() {
+        zero_step_sites(step);
+    }
     run_steps_with_manager(
         Box::new(MockFs::new()),
         &if_steps,
@@ -28062,6 +27983,7 @@ fn capture_bind_serves_bound_tag_without_spelling() {
             is_const: false,
             site: super::type_binder::DefSite::new(LINE, COL),
             is_bind: true,
+            is_for: false,
             deps: Vec::new(),
         }],
     );
@@ -28088,6 +28010,7 @@ fn capture_bind_serves_bound_tag_without_spelling() {
         is_const: false,
         site: super::type_binder::DefSite::new(LINE, COL),
         is_bind: true,
+        is_for: false,
         deps: Vec::new(),
     }];
     let bound_kind = super::type_binder::lower_bound_kind(
@@ -28178,6 +28101,7 @@ fn async_bind_serves_bound_tag_without_spelling() {
             is_const: false,
             site: super::type_binder::DefSite::new(LINE, COL),
             is_bind: true,
+            is_for: false,
             deps: Vec::new(),
         }],
     );
@@ -28202,6 +28126,7 @@ fn async_bind_serves_bound_tag_without_spelling() {
         is_const: false,
         site: super::type_binder::DefSite::new(LINE, COL),
         is_bind: true,
+        is_for: false,
         deps: Vec::new(),
     }];
     let bound_kind = super::type_binder::lower_bound_kind(
@@ -28296,6 +28221,7 @@ fn await_bind_serves_bound_tag_without_spelling() {
                 is_const: false,
                 site: super::type_binder::DefSite::new(T_LINE, T_COL),
                 is_bind: true,
+                is_for: false,
                 deps: Vec::new(),
             },
             BoundBind {
@@ -28307,6 +28233,7 @@ fn await_bind_serves_bound_tag_without_spelling() {
                 is_const: false,
                 site: super::type_binder::DefSite::new(O_LINE, O_COL),
                 is_bind: true,
+                is_for: false,
                 deps: Vec::new(),
             },
         ],
@@ -28342,6 +28269,7 @@ fn await_bind_serves_bound_tag_without_spelling() {
             is_const: false,
             site: super::type_binder::DefSite::new(T_LINE, T_COL),
             is_bind: true,
+            is_for: false,
             deps: Vec::new(),
         },
         BoundBind {
@@ -28353,6 +28281,7 @@ fn await_bind_serves_bound_tag_without_spelling() {
             is_const: false,
             site: super::type_binder::DefSite::new(O_LINE, O_COL),
             is_bind: true,
+            is_for: false,
             deps: Vec::new(),
         },
     ];
@@ -28440,17 +28369,11 @@ fn await_bind_serves_bound_tag_without_spelling() {
 
 #[test]
 fn for_loop_serves_bound_tags_without_spelling() {
-    // Bound-only loop pin: the header serves the retained bound tags
-    // when the spellings cannot resolve, proving `for_loop` reads
-    // `bound_bind_tag_or_resolve` (and the flow path threads real
-    // coordinates) instead of spelling alone. List and map halves pin
-    // the shared `resolve_for_key_tag` owner on both arms; the loop
-    // bodies are empty so a successful header bind returns Done with
-    // no post-loop vars.
-    use super::closure::UnitId;
+    use super::closure::ImportSiteId;
     use super::import::ENTRY_UNIT;
     use super::state::RetainedClosure;
-    use super::type_binder::{BoundBind, ScopeGraph, ScopeId, ScopeKind, ScopeNode, SlotId};
+    use super::type_binder::{BoundBind, DefSite, PreboundTagDep, ScopeId, SlotId};
+    use oxdock_parser::BindRhs;
     const LINE: usize = 31;
     const COL: usize = 13;
     const MISSING: &str = "BOUND_ONLY_MISSING_ALIAS";
@@ -28458,85 +28381,10 @@ fn for_loop_serves_bound_tags_without_spelling() {
     retained
         .directives
         .insert(ENTRY_UNIT.to_string(), Vec::new());
-    retained.scopes.insert(
-        ENTRY_UNIT.to_string(),
-        ScopeGraph {
-            unit: UnitId::ENTRY,
-            scopes: vec![
-                ScopeNode {
-                    unit: UnitId::ENTRY,
-                    parent: None,
-                    kind: ScopeKind::UnitRoot,
-                    slots: Vec::new(),
-                    open_site: super::type_binder::DefSite::unknown(),
-                    guard: None,
-                },
-                ScopeNode {
-                    unit: UnitId::ENTRY,
-                    parent: Some(ScopeId(0)),
-                    kind: ScopeKind::Block,
-                    slots: Vec::new(),
-                    open_site: super::type_binder::DefSite::unknown(),
-                    guard: None,
-                },
-            ],
-            root: ScopeId(0),
-            slots: Default::default(),
-            type_decl_scopes: Default::default(),
-        },
-    );
-    retained.binds.insert(
-        ENTRY_UNIT.to_string(),
-        vec![
-            BoundBind {
-                slot: SlotId(0),
-                name: "i".to_string(),
-                tag: oxdock_parser::TypeTag::Int,
-                scope: ScopeId(1),
-                is_unit_top: true,
-                is_const: false,
-                site: super::type_binder::DefSite::new(LINE, COL),
-                is_bind: true,
-                deps: Vec::new(),
-            },
-            BoundBind {
-                slot: SlotId(1),
-                name: "v".to_string(),
-                tag: oxdock_parser::TypeTag::String,
-                scope: ScopeId(1),
-                is_unit_top: true,
-                is_const: false,
-                site: super::type_binder::DefSite::new(LINE, COL),
-                is_bind: true,
-                deps: Vec::new(),
-            },
-            BoundBind {
-                slot: SlotId(2),
-                name: "k".to_string(),
-                tag: oxdock_parser::TypeTag::String,
-                scope: ScopeId(1),
-                is_unit_top: true,
-                is_const: false,
-                site: super::type_binder::DefSite::new(LINE, COL),
-                is_bind: true,
-                deps: Vec::new(),
-            },
-            BoundBind {
-                slot: SlotId(3),
-                name: "w".to_string(),
-                tag: oxdock_parser::TypeTag::String,
-                scope: ScopeId(1),
-                is_unit_top: true,
-                is_const: false,
-                site: super::type_binder::DefSite::new(LINE, COL),
-                is_bind: true,
-                deps: Vec::new(),
-            },
-        ],
-    );
     let mut state = create_exec_state(MockFs::new());
     state.closure = std::sync::Arc::new(retained);
-    let kind = StepKind::For {
+    let site = DefSite::new(LINE, COL);
+    let list_raw = StepKind::For {
         key_var: Some("$i".to_string()),
         key_type: Some(MISSING.to_string()),
         var: "$v".to_string(),
@@ -28544,38 +28392,44 @@ fn for_loop_serves_bound_tags_without_spelling() {
         in_expr: Expr::List(vec![Expr::Literal(Value::string("a".to_string()))]),
         body: Vec::new(),
     };
-    // Mismatched coordinates miss the retained binds and fall back
-    // to the spellings, which fail closed on the unknown name.
-    let mut proc = MockProcessManager::default();
-    let err = super::steps::dispatch_bound_kind(
-        super::steps::StepCtx {
-            state: &mut state,
-            process: &mut proc,
-            stdin: CommandStdin::Null,
-            expose_stdin: false,
-            out: None,
-            err: None,
-            out_pipe: None,
-            stdin_pipe: None,
-            tty: None,
-            site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
+    let list_binds = [
+        BoundBind {
+            slot: SlotId(0),
+            name: "i".to_string(),
+            tag: oxdock_parser::TypeTag::Int,
+            scope: ScopeId(1),
+            is_unit_top: true,
+            is_const: false,
+            site,
+            is_bind: false,
+            is_for: true,
+            deps: Vec::new(),
         },
-        super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(
-                &kind,
-                super::type_binder::DefSite::unknown(),
-                &[],
-                &mut std::collections::HashMap::new(),
-                false,
-            ),
-            idx: 0,
-            generation: 0,
+        BoundBind {
+            slot: SlotId(1),
+            name: "v".to_string(),
+            tag: oxdock_parser::TypeTag::String,
+            scope: ScopeId(1),
+            is_unit_top: true,
+            is_const: false,
+            site,
+            is_bind: false,
+            is_for: true,
+            deps: Vec::new(),
         },
-    )
-    .expect_err("mismatched coordinates must fall back to spelling");
-    assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
-    // Exact coordinates serve the retained `INT`/`STRING` tags with
-    // no spelling resolution, running the loop to Done.
+    ];
+    let mut cursor = std::collections::HashMap::new();
+    let list_kind =
+        super::type_binder::lower_bound_kind(&list_raw, site, &list_binds, &mut cursor, false);
+    match &list_kind {
+        super::type_binder::BoundStepKind::For {
+            key_tag, var_tag, ..
+        } => {
+            assert!(matches!(key_tag, Some(oxdock_parser::TypeTag::Int)));
+            assert!(matches!(var_tag, oxdock_parser::TypeTag::String));
+        }
+        other => panic!("expected lowered For, got {other:?}"),
+    }
     let mut proc = MockProcessManager::default();
     let flow = super::steps::dispatch_bound_kind(
         super::steps::StepCtx {
@@ -28588,26 +28442,17 @@ fn for_loop_serves_bound_tags_without_spelling() {
             out_pipe: None,
             stdin_pipe: None,
             tty: None,
-            site: super::type_binder::DefSite::new(LINE, COL),
+            site: DefSite::new(LINE + 100, COL + 100),
         },
         super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(
-                &kind,
-                super::type_binder::DefSite::unknown(),
-                &[],
-                &mut std::collections::HashMap::new(),
-                false,
-            ),
+            kind: &list_kind,
             idx: 0,
             generation: 0,
         },
     )
-    .expect("bound tags serve the loop header without spelling");
+    .expect("prebound tag serves the loop header without coordinates");
     assert!(matches!(flow, super::steps::Flow::Done));
-    // Map half: the same shared key-tag owner serves the map arm, so
-    // reverting the map call site to the snapshot query fails here while
-    // the list half stays green.
-    let map_kind = StepKind::For {
+    let map_raw = StepKind::For {
         key_var: Some("$k".to_string()),
         key_type: Some(MISSING.to_string()),
         var: "$w".to_string(),
@@ -28618,34 +28463,35 @@ fn for_loop_serves_bound_tags_without_spelling() {
         )]),
         body: Vec::new(),
     };
-    let mut proc = MockProcessManager::default();
-    let err = super::steps::dispatch_bound_kind(
-        super::steps::StepCtx {
-            state: &mut state,
-            process: &mut proc,
-            stdin: CommandStdin::Null,
-            expose_stdin: false,
-            out: None,
-            err: None,
-            out_pipe: None,
-            stdin_pipe: None,
-            tty: None,
-            site: super::type_binder::DefSite::new(LINE + 100, COL + 100),
+    let map_binds = [
+        BoundBind {
+            slot: SlotId(2),
+            name: "k".to_string(),
+            tag: oxdock_parser::TypeTag::String,
+            scope: ScopeId(1),
+            is_unit_top: true,
+            is_const: false,
+            site,
+            is_bind: false,
+            is_for: true,
+            deps: Vec::new(),
         },
-        super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(
-                &map_kind,
-                super::type_binder::DefSite::unknown(),
-                &[],
-                &mut std::collections::HashMap::new(),
-                false,
-            ),
-            idx: 1,
-            generation: 0,
+        BoundBind {
+            slot: SlotId(3),
+            name: "w".to_string(),
+            tag: oxdock_parser::TypeTag::String,
+            scope: ScopeId(1),
+            is_unit_top: true,
+            is_const: false,
+            site,
+            is_bind: false,
+            is_for: true,
+            deps: Vec::new(),
         },
-    )
-    .expect_err("mismatched coordinates must fall back to spelling");
-    assert_eq!(err.key(), diagnostics::KEY_DSL_TYPING_UNKNOWN);
+    ];
+    let mut map_cursor = std::collections::HashMap::new();
+    let map_kind =
+        super::type_binder::lower_bound_kind(&map_raw, site, &map_binds, &mut map_cursor, false);
     let mut proc = MockProcessManager::default();
     let flow = super::steps::dispatch_bound_kind(
         super::steps::StepCtx {
@@ -28658,22 +28504,639 @@ fn for_loop_serves_bound_tags_without_spelling() {
             out_pipe: None,
             stdin_pipe: None,
             tty: None,
-            site: super::type_binder::DefSite::new(LINE, COL),
+            site: DefSite::new(LINE + 100, COL + 100),
         },
         super::steps::BoundDispatch {
-            kind: &super::type_binder::lower_bound_kind(
-                &map_kind,
-                super::type_binder::DefSite::unknown(),
-                &[],
-                &mut std::collections::HashMap::new(),
-                false,
-            ),
-            idx: 2,
+            kind: &map_kind,
+            idx: 1,
             generation: 0,
         },
     )
-    .expect("bound tags serve the map header without spelling");
+    .expect("prebound tag serves the map header without coordinates");
     assert!(matches!(flow, super::steps::Flow::Done));
+    let zero = DefSite::new(0, 0);
+    let untyped_raw = StepKind::For {
+        key_var: Some("$i".to_string()),
+        key_type: None,
+        var: "$v".to_string(),
+        var_type: MISSING.to_string(),
+        in_expr: Expr::List(vec![Expr::Literal(Value::string("a".to_string()))]),
+        body: Vec::new(),
+    };
+    let typed_raw = StepKind::For {
+        key_var: Some("$i".to_string()),
+        key_type: Some(MISSING.to_string()),
+        var: "$v".to_string(),
+        var_type: MISSING.to_string(),
+        in_expr: Expr::List(vec![Expr::Literal(Value::string("a".to_string()))]),
+        body: Vec::new(),
+    };
+    let cursor_binds = [
+        BoundBind {
+            slot: SlotId(10),
+            name: "i".to_string(),
+            tag: oxdock_parser::TypeTag::Any,
+            scope: ScopeId(1),
+            is_unit_top: false,
+            is_const: false,
+            site: zero,
+            is_bind: false,
+            is_for: true,
+            deps: Vec::new(),
+        },
+        BoundBind {
+            slot: SlotId(11),
+            name: "v".to_string(),
+            tag: oxdock_parser::TypeTag::String,
+            scope: ScopeId(1),
+            is_unit_top: false,
+            is_const: false,
+            site: zero,
+            is_bind: false,
+            is_for: true,
+            deps: Vec::new(),
+        },
+        BoundBind {
+            slot: SlotId(12),
+            name: "i".to_string(),
+            tag: oxdock_parser::TypeTag::Int,
+            scope: ScopeId(1),
+            is_unit_top: false,
+            is_const: false,
+            site: zero,
+            is_bind: false,
+            is_for: true,
+            deps: Vec::new(),
+        },
+        BoundBind {
+            slot: SlotId(13),
+            name: "v".to_string(),
+            tag: oxdock_parser::TypeTag::String,
+            scope: ScopeId(1),
+            is_unit_top: false,
+            is_const: false,
+            site: zero,
+            is_bind: false,
+            is_for: true,
+            deps: Vec::new(),
+        },
+    ];
+    let mut shared_cursor = std::collections::HashMap::new();
+    let untyped_kind = super::type_binder::lower_bound_kind(
+        &untyped_raw,
+        zero,
+        &cursor_binds,
+        &mut shared_cursor,
+        false,
+    );
+    let typed_kind = super::type_binder::lower_bound_kind(
+        &typed_raw,
+        zero,
+        &cursor_binds,
+        &mut shared_cursor,
+        false,
+    );
+    match &untyped_kind {
+        super::type_binder::BoundStepKind::For { key_tag, .. } => {
+            assert!(key_tag.is_none(), "untyped key lowers as None");
+        }
+        other => panic!("expected lowered For, got {other:?}"),
+    }
+    match &typed_kind {
+        super::type_binder::BoundStepKind::For { key_tag, .. } => {
+            assert!(
+                matches!(key_tag, Some(oxdock_parser::TypeTag::Int)),
+                "second header consumes the next row"
+            );
+        }
+        other => panic!("expected lowered For, got {other:?}"),
+    }
+    let bind_raw = StepKind::Bind {
+        var: "$x".to_string(),
+        decl_type: MISSING.to_string(),
+        is_const: false,
+        rhs: BindRhs::Expr(Expr::Literal(Value::string("a".to_string()))),
+    };
+    let for_x_raw = StepKind::For {
+        key_var: None,
+        key_type: None,
+        var: "$x".to_string(),
+        var_type: MISSING.to_string(),
+        in_expr: Expr::List(vec![Expr::Literal(Value::string("a".to_string()))]),
+        body: Vec::new(),
+    };
+    let mixed_binds = [
+        BoundBind {
+            slot: SlotId(20),
+            name: "x".to_string(),
+            tag: oxdock_parser::TypeTag::Int,
+            scope: ScopeId(0),
+            is_unit_top: false,
+            is_const: false,
+            site: zero,
+            is_bind: true,
+            is_for: false,
+            deps: Vec::new(),
+        },
+        BoundBind {
+            slot: SlotId(21),
+            name: "x".to_string(),
+            tag: oxdock_parser::TypeTag::String,
+            scope: ScopeId(1),
+            is_unit_top: false,
+            is_const: false,
+            site: zero,
+            is_bind: false,
+            is_for: true,
+            deps: Vec::new(),
+        },
+    ];
+    let mut mixed_cursor = std::collections::HashMap::new();
+    let bind_kind = super::type_binder::lower_bound_kind(
+        &bind_raw,
+        zero,
+        &mixed_binds,
+        &mut mixed_cursor,
+        false,
+    );
+    let for_x_kind = super::type_binder::lower_bound_kind(
+        &for_x_raw,
+        zero,
+        &mixed_binds,
+        &mut mixed_cursor,
+        false,
+    );
+    match &bind_kind {
+        super::type_binder::BoundStepKind::Bind { tag, .. } => {
+            assert!(matches!(tag, oxdock_parser::TypeTag::Int));
+        }
+        other => panic!("expected lowered Bind, got {other:?}"),
+    }
+    match &for_x_kind {
+        super::type_binder::BoundStepKind::For { var_tag, .. } => {
+            assert!(matches!(var_tag, oxdock_parser::TypeTag::String));
+        }
+        other => panic!("expected lowered For, got {other:?}"),
+    }
+    let gated_kind = super::type_binder::BoundStepKind::For {
+        key_var: Some("$i".to_string()),
+        key_tag: Some(oxdock_parser::TypeTag::Int),
+        key_deps: vec![PreboundTagDep::ImportAny(vec![ImportSiteId(999)])],
+        var: "$v".to_string(),
+        var_tag: oxdock_parser::TypeTag::String,
+        var_deps: Vec::new(),
+        in_expr: super::type_binder::BoundExpr::List(Vec::new()),
+        body: Vec::new(),
+    };
+    let mut proc = MockProcessManager::default();
+    let err = super::steps::dispatch_bound_kind(
+        super::steps::StepCtx {
+            state: &mut state,
+            process: &mut proc,
+            stdin: CommandStdin::Null,
+            expose_stdin: false,
+            out: None,
+            err: None,
+            out_pipe: None,
+            stdin_pipe: None,
+            tty: None,
+            site,
+        },
+        super::steps::BoundDispatch {
+            kind: &gated_kind,
+            idx: 3,
+            generation: 0,
+        },
+    )
+    .expect_err("unexecuted import must fail the for gate on empty lists");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT);
+}
+#[test]
+fn for_in_expr_block_bodies_bind_before_header() {
+    let steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        FOR $x: STRING IN ({
+            LET $items: LIST<STRING> = ["hello"]
+            FOR $y: INT IN [1] {
+                ECHO $y
+            }
+            RETURN $items
+        }) {
+            ECHO $x
+        }
+    "#});
+    run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("for in_expr block bodies bind");
+    let zero = super::type_binder::DefSite::new(0, 0);
+    let outer_raw = StepKind::For {
+        key_var: None,
+        key_type: None,
+        var: "$x".to_string(),
+        var_type: "STRING".to_string(),
+        in_expr: Expr::Block(vec![
+            Step {
+                guard: None,
+                kind: StepKind::Bind {
+                    var: "$items".to_string(),
+                    decl_type: "LIST<STRING>".to_string(),
+                    is_const: false,
+                    rhs: oxdock_parser::BindRhs::Expr(Expr::List(vec![Expr::Literal(
+                        Value::string("hello".to_string()),
+                    )])),
+                },
+                scope: oxdock_parser::ScopeMarkers::NONE,
+                line: 0,
+                col: 0,
+            },
+            Step {
+                guard: None,
+                kind: StepKind::For {
+                    key_var: None,
+                    key_type: None,
+                    var: "$x".to_string(),
+                    var_type: "INT".to_string(),
+                    in_expr: Expr::List(vec![Expr::Literal(Value::int(1))]),
+                    body: Vec::new(),
+                },
+                scope: oxdock_parser::ScopeMarkers::NONE,
+                line: 0,
+                col: 0,
+            },
+            Step {
+                guard: None,
+                kind: StepKind::Return {
+                    expr: Box::new(Expr::Var {
+                        name: "$items".to_string(),
+                    }),
+                    is_bare: false,
+                },
+                scope: oxdock_parser::ScopeMarkers::NONE,
+                line: 0,
+                col: 0,
+            },
+        ]),
+        body: Vec::new(),
+    };
+    let nested_binds = [
+        super::type_binder::BoundBind {
+            slot: super::type_binder::SlotId(30),
+            name: "items".to_string(),
+            tag: oxdock_parser::TypeTag::String,
+            scope: super::type_binder::ScopeId(1),
+            is_unit_top: false,
+            is_const: false,
+            site: zero,
+            is_bind: true,
+            is_for: false,
+            deps: Vec::new(),
+        },
+        super::type_binder::BoundBind {
+            slot: super::type_binder::SlotId(31),
+            name: "x".to_string(),
+            tag: oxdock_parser::TypeTag::Int,
+            scope: super::type_binder::ScopeId(1),
+            is_unit_top: false,
+            is_const: false,
+            site: zero,
+            is_bind: false,
+            is_for: true,
+            deps: Vec::new(),
+        },
+        super::type_binder::BoundBind {
+            slot: super::type_binder::SlotId(32),
+            name: "x".to_string(),
+            tag: oxdock_parser::TypeTag::String,
+            scope: super::type_binder::ScopeId(1),
+            is_unit_top: false,
+            is_const: false,
+            site: zero,
+            is_bind: false,
+            is_for: true,
+            deps: Vec::new(),
+        },
+    ];
+    let mut nested_cursor = std::collections::HashMap::new();
+    let outer_kind = super::type_binder::lower_bound_kind(
+        &outer_raw,
+        zero,
+        &nested_binds,
+        &mut nested_cursor,
+        false,
+    );
+    match &outer_kind {
+        super::type_binder::BoundStepKind::For { var_tag, .. } => {
+            assert!(
+                matches!(var_tag, oxdock_parser::TypeTag::String),
+                "in_expr headers consume before the outer header"
+            );
+        }
+        other => panic!("expected lowered For, got {other:?}"),
+    }
+}
+#[test]
+fn wrapped_for_with_io_and_capture_bind() {
+    use oxdock_parser::ScopeMarkers;
+    let mk_step = |kind: StepKind| Step {
+        guard: None,
+        kind,
+        scope: ScopeMarkers::NONE,
+        line: 0,
+        col: 0,
+    };
+    let for_body = vec![mk_step(StepKind::Echo("hi".into()))];
+    let list_expr = Expr::List(vec![Expr::Literal(Value::string("a".to_string()))]);
+    let wrapped_io = vec![
+        mk_step(StepKind::Bind {
+            var: "p".to_string(),
+            decl_type: "PIPE".to_string(),
+            is_const: false,
+            rhs: oxdock_parser::BindRhs::Expr(Expr::FreshPipe),
+        }),
+        mk_step(StepKind::WithIo {
+            bindings: vec![IoBinding {
+                stream: IoStream::Stdout,
+                pipe: Some(oxdock_parser::PipeTarget::Var {
+                    name: "p".to_string(),
+                }),
+            }],
+            cmd: Box::new(StepKind::For {
+                key_var: None,
+                key_type: None,
+                var: "$x".to_string(),
+                var_type: "STRING".to_string(),
+                in_expr: list_expr.clone(),
+                body: for_body.clone(),
+            }),
+        }),
+    ];
+    run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &wrapped_io,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("with_io wrapped for binds");
+    let mut block_for = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        FOR $x: STRING IN ({
+            LET $items: LIST<STRING> = ["a", "b"]
+            RETURN $items
+        }) {
+            ECHO $x
+        }
+    "#});
+    let for_kind = match block_for.pop() {
+        Some(step) => step.kind,
+        None => panic!("expected for step"),
+    };
+    let wrapped_block_io = vec![
+        mk_step(StepKind::Bind {
+            var: "p".to_string(),
+            decl_type: "PIPE".to_string(),
+            is_const: false,
+            rhs: oxdock_parser::BindRhs::Expr(Expr::FreshPipe),
+        }),
+        mk_step(StepKind::WithIo {
+            bindings: vec![IoBinding {
+                stream: IoStream::Stdout,
+                pipe: Some(oxdock_parser::PipeTarget::Var {
+                    name: "p".to_string(),
+                }),
+            }],
+            cmd: Box::new(for_kind),
+        }),
+    ];
+    run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &wrapped_block_io,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("with_io wrapped for with in_expr blocks binds");
+    let capture_for = vec![mk_step(StepKind::Bind {
+        var: "$out".to_string(),
+        decl_type: "STRING".to_string(),
+        is_const: false,
+        rhs: oxdock_parser::BindRhs::Capture(Box::new(StepKind::For {
+            key_var: None,
+            key_type: None,
+            var: "$x".to_string(),
+            var_type: "STRING".to_string(),
+            in_expr: Expr::List(vec![
+                Expr::Literal(Value::string("a".to_string())),
+                Expr::Literal(Value::string("b".to_string())),
+            ]),
+            body: for_body.clone(),
+        })),
+    })];
+    let (_cwd, _fs, vars) = run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &capture_for,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("capture wrapped for binds");
+    let out = vars.get("out").expect("capture binds $out");
+    assert_eq!(out.as_str(), Some("hi\nhi\n"));
+}
+
+#[test]
+fn zeroed_for_in_expr_runs_end_to_end() {
+    let mut steps = parse_entry(indoc! {r#"
+        IMPORT [STD]
+        FOR $x: STRING IN ({
+            LET $items: LIST<STRING> = ["hello"]
+            FOR $y: INT IN [1] {
+                ECHO $y
+            }
+            RETURN $items
+        }) {
+            ECHO $x
+        }
+    "#});
+    for step in steps.iter_mut() {
+        step.line = 0;
+        step.col = 0;
+        zero_step_sites(step);
+    }
+    run_steps_with_manager(
+        Box::new(MockFs::new()),
+        &steps,
+        MockProcessManager::default(),
+        ExecIo::new(),
+    )
+    .expect("zeroed for in_expr runs end to end");
+}
+
+fn zero_step_sites(step: &mut Step) {
+    use oxdock_parser::StepKind as SK;
+    step.line = 0;
+    step.col = 0;
+    step.kind.walk_exprs_mut(&mut |expr| zero_expr_sites(expr));
+    match &mut step.kind {
+        SK::WithIo { cmd, .. } => zero_kind_sites(cmd),
+        SK::Bind {
+            rhs: oxdock_parser::BindRhs::Capture(cmd),
+            ..
+        } => zero_kind_sites(cmd),
+        SK::Bind {
+            rhs: oxdock_parser::BindRhs::Async(body),
+            ..
+        }
+        | SK::For { body, .. }
+        | SK::While { body, .. }
+        | SK::FuncDef { body, .. }
+        | SK::Timeout { body, .. }
+        | SK::Fail { body, .. }
+        | SK::Isolated { body }
+        | SK::AsyncBlock { body }
+        | SK::RemoteBlock { body, .. } => {
+            for inner in body.iter_mut() {
+                zero_step_sites(inner);
+            }
+        }
+        SK::If {
+            then_body,
+            else_ifs,
+            else_body,
+            ..
+        } => {
+            for inner in then_body.iter_mut() {
+                zero_step_sites(inner);
+            }
+            for (_, body) in else_ifs.iter_mut() {
+                for inner in body.iter_mut() {
+                    zero_step_sites(inner);
+                }
+            }
+            if let Some(body) = else_body.as_mut() {
+                for inner in body.iter_mut() {
+                    zero_step_sites(inner);
+                }
+            }
+        }
+        SK::Switch {
+            cases,
+            default_body,
+            ..
+        } => {
+            for (_, body) in cases.iter_mut() {
+                for inner in body.iter_mut() {
+                    zero_step_sites(inner);
+                }
+            }
+            if let Some(body) = default_body.as_mut() {
+                for inner in body.iter_mut() {
+                    zero_step_sites(inner);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn zero_kind_sites(kind: &mut oxdock_parser::StepKind) {
+    use oxdock_parser::StepKind as SK;
+    kind.walk_exprs_mut(&mut |expr| zero_expr_sites(expr));
+    match kind {
+        SK::WithIo { cmd, .. } => zero_kind_sites(cmd),
+        SK::Bind {
+            rhs: oxdock_parser::BindRhs::Capture(cmd),
+            ..
+        } => zero_kind_sites(cmd),
+        SK::Bind {
+            rhs: oxdock_parser::BindRhs::Async(body),
+            ..
+        }
+        | SK::For { body, .. }
+        | SK::While { body, .. }
+        | SK::FuncDef { body, .. }
+        | SK::Timeout { body, .. }
+        | SK::Fail { body, .. }
+        | SK::Isolated { body }
+        | SK::AsyncBlock { body }
+        | SK::RemoteBlock { body, .. } => {
+            for inner in body.iter_mut() {
+                zero_step_sites(inner);
+            }
+        }
+        SK::If {
+            then_body,
+            else_ifs,
+            else_body,
+            ..
+        } => {
+            for inner in then_body.iter_mut() {
+                zero_step_sites(inner);
+            }
+            for (_, body) in else_ifs.iter_mut() {
+                for inner in body.iter_mut() {
+                    zero_step_sites(inner);
+                }
+            }
+            if let Some(body) = else_body.as_mut() {
+                for inner in body.iter_mut() {
+                    zero_step_sites(inner);
+                }
+            }
+        }
+        SK::Switch {
+            cases,
+            default_body,
+            ..
+        } => {
+            for (_, body) in cases.iter_mut() {
+                for inner in body.iter_mut() {
+                    zero_step_sites(inner);
+                }
+            }
+            if let Some(body) = default_body.as_mut() {
+                for inner in body.iter_mut() {
+                    zero_step_sites(inner);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn zero_expr_sites(expr: &mut oxdock_parser::Expr) {
+    use oxdock_parser::Expr as E;
+    match expr {
+        E::Block(body) => {
+            for inner in body.iter_mut() {
+                zero_step_sites(inner);
+            }
+        }
+        E::Call { args, .. } => {
+            for arg in args.iter_mut() {
+                zero_expr_sites(arg);
+            }
+        }
+        E::List(items) => {
+            for item in items.iter_mut() {
+                zero_expr_sites(item);
+            }
+        }
+        E::Map(entries) => {
+            for (_, value) in entries.iter_mut() {
+                zero_expr_sites(value);
+            }
+        }
+        E::Compare { left, right, .. }
+        | E::Arithmetic { left, right, .. }
+        | E::Logical { left, right, .. } => {
+            zero_expr_sites(left);
+            zero_expr_sites(right);
+        }
+        E::Not(inner) => zero_expr_sites(inner),
+        _ => {}
+    }
 }
 
 #[test]
@@ -29349,6 +29812,7 @@ fn frame_walk_serves_bound_sig_without_spelling() {
             is_const: false,
             site: super::type_binder::DefSite::new(1, 0),
             is_bind: true,
+            is_for: false,
             deps: Vec::new(),
         }];
         let mut proc = MockProcessManager::default();
@@ -29468,6 +29932,7 @@ fn frame_walk_falls_back_to_defining_unit_namespace() {
             is_const: false,
             site: super::type_binder::DefSite::new(1, 0),
             is_bind: true,
+            is_for: false,
             deps: Vec::new(),
         }];
         let mut proc = MockProcessManager::default();

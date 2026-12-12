@@ -150,7 +150,7 @@ pub enum BoundExpr {
 pub(crate) fn lower_bound_expr(
     expr: &oxdock_parser::Expr,
     binds: &[BoundBind],
-    cursor: &mut HashMap<(DefSite, String), usize>,
+    cursor: &mut HashMap<(DefSite, String, bool), usize>,
     dead: bool,
 ) -> BoundExpr {
     use oxdock_parser::Expr as Raw;
@@ -635,9 +635,11 @@ pub enum BoundStepKind {
     /// same enter-plus-restore rule as raw, never a duplicated arm.
     For {
         key_var: Option<String>,
-        key_type: Option<String>,
+        key_tag: Option<TypeTag>,
+        key_deps: Vec<PreboundTagDep>,
         var: String,
-        var_type: String,
+        var_tag: TypeTag,
+        var_deps: Vec<PreboundTagDep>,
         in_expr: BoundExpr,
         body: Vec<BoundStep>,
     },
@@ -870,7 +872,7 @@ impl BoundStep {
 pub(crate) fn lower_bound_arg(
     arg: &Arg,
     binds: &[BoundBind],
-    cursor: &mut HashMap<(DefSite, String), usize>,
+    cursor: &mut HashMap<(DefSite, String, bool), usize>,
     dead: bool,
 ) -> BoundArg {
     match arg {
@@ -906,7 +908,7 @@ pub enum BoundAssertTarget {
 pub(crate) fn lower_bound_assert_target(
     target: &oxdock_parser::AssertTarget,
     binds: &[BoundBind],
-    cursor: &mut HashMap<(DefSite, String), usize>,
+    cursor: &mut HashMap<(DefSite, String, bool), usize>,
     dead: bool,
 ) -> BoundAssertTarget {
     match target {
@@ -930,7 +932,7 @@ pub(crate) fn lower_bound_steps(
     binds: &[BoundBind],
     dead: bool,
 ) -> Vec<BoundStep> {
-    let mut cursor: HashMap<(DefSite, String), usize> = HashMap::new();
+    let mut cursor: HashMap<(DefSite, String, bool), usize> = HashMap::new();
     lower_bound_steps_with_cursor(steps, binds, &mut cursor, dead)
 }
 
@@ -940,7 +942,7 @@ pub(crate) fn lower_bound_steps(
 pub(crate) fn lower_bound_steps_with_cursor(
     steps: &[oxdock_parser::Step],
     binds: &[BoundBind],
-    cursor: &mut HashMap<(DefSite, String), usize>,
+    cursor: &mut HashMap<(DefSite, String, bool), usize>,
     dead: bool,
 ) -> Vec<BoundStep> {
     lower_bound_from_lowered(&super::closure::lower_blocks(steps), binds, cursor, dead)
@@ -961,7 +963,7 @@ pub(crate) fn lower_bound_steps_with_cursor(
 fn lower_bound_from_lowered(
     lowered: &[LoweredStep],
     binds: &[BoundBind],
-    cursor: &mut HashMap<(DefSite, String), usize>,
+    cursor: &mut HashMap<(DefSite, String, bool), usize>,
     dead: bool,
 ) -> Vec<BoundStep> {
     lowered
@@ -1348,14 +1350,14 @@ fn bind_tag_for_site(
     binds: &[BoundBind],
     site: DefSite,
     var: &str,
-    cursor: &mut HashMap<(DefSite, String), usize>,
+    cursor: &mut HashMap<(DefSite, String, bool), usize>,
     dead: bool,
 ) -> (TypeTag, Vec<PreboundTagDep>) {
     if dead {
         return (TypeTag::Any, Vec::new());
     }
     let stripped = oxdock_parser::strip_sigil(var);
-    let key = (site, stripped.to_string());
+    let key = (site, stripped.to_string(), false);
     let seen = cursor.get(&key).copied().unwrap_or(0);
     let mut skipped = 0usize;
     for row in binds.iter().filter(|b| b.is_bind) {
@@ -1372,6 +1374,42 @@ fn bind_tag_for_site(
     )
 }
 
+/// Single tag owner for `FOR` header lowering: the bind-time
+/// `BoundBind` row with `is_for` at this exact definition site
+/// names the resolved tag plus consulted clauses, so
+/// `BoundStepKind::For` carries no spelling string for runtime
+/// to re-resolve. Cursor key carries `true` for the `is_for`
+/// flag, so `Bind` and `For` rows with the same `(site, name)`
+/// consume independently. Panics like `bind_tag_for_site` when
+/// no row covers a live typed site.
+fn for_tag_for_site(
+    binds: &[BoundBind],
+    site: DefSite,
+    var: &str,
+    cursor: &mut HashMap<(DefSite, String, bool), usize>,
+    dead: bool,
+) -> (TypeTag, Vec<PreboundTagDep>) {
+    if dead {
+        return (TypeTag::Any, Vec::new());
+    }
+    let stripped = oxdock_parser::strip_sigil(var);
+    let key = (site, stripped.to_string(), true);
+    let seen = cursor.get(&key).copied().unwrap_or(0);
+    let mut skipped = 0usize;
+    for row in binds.iter().filter(|b| b.is_for) {
+        if row.site == key.0 && row.name == key.1 {
+            if skipped == seen {
+                cursor.insert(key, seen.saturating_add(1));
+                return (row.tag.clone(), row.deps.clone());
+            }
+            skipped = skipped.saturating_add(1);
+        }
+    }
+    panic!(
+        "bound lowering missing for header for `{stripped}` at {site:?}: lower through bind_program so binds cover every declaration site"
+    )
+}
+
 /// Single kind-structure owner for the lowering walk: one `StepKind`
 /// in, one `BoundStepKind` out. Top-level steps ride it per step;
 /// single-command wrappers (`WITH_IO`) ride it for the wrapped
@@ -1383,7 +1421,7 @@ pub(crate) fn lower_bound_kind(
     kind: &StepKind,
     site: DefSite,
     binds: &[BoundBind],
-    cursor: &mut HashMap<(DefSite, String), usize>,
+    cursor: &mut HashMap<(DefSite, String, bool), usize>,
     dead: bool,
 ) -> BoundStepKind {
     match kind {
@@ -1683,17 +1721,45 @@ pub(crate) fn lower_bound_kind(
             key_var,
             key_type,
             var,
-            var_type,
+            var_type: _,
             in_expr,
             body,
-        } => BoundStepKind::For {
-            key_var: key_var.clone(),
-            key_type: key_type.clone(),
-            var: var.clone(),
-            var_type: var_type.clone(),
-            in_expr: lower_bound_expr(in_expr, binds, cursor, dead),
-            body: lower_bound_steps_with_cursor(body, binds, cursor, dead),
-        },
+        } => {
+            // Prebound header tags: the walk resolved each spelling
+            // once plus consulted clauses, so runtime trusts the tag
+            // via the gate with no spelling re-resolve. Untyped keys
+            // still consume their walk row to keep the cursor aligned,
+            // but lower as `None` so runtime iterates positionally.
+            // `in_expr` lowers before the header tags: it evaluates
+            // in the enclosing scope before the header declares, so
+            // `(0, 0)` nested headers inside `in_expr` consume before
+            // the outer header, matching the walk order.
+            let lowered_in = lower_bound_expr(in_expr, binds, cursor, dead);
+            let (key_tag, key_deps) = match (key_var, key_type) {
+                (Some(kv), Some(_)) => {
+                    let (tag, deps) = for_tag_for_site(binds, site, kv, cursor, dead);
+                    (Some(tag), deps)
+                }
+                (Some(kv), None) => {
+                    if !dead {
+                        let _ = for_tag_for_site(binds, site, kv, cursor, dead);
+                    }
+                    (None, Vec::new())
+                }
+                (None, _) => (None, Vec::new()),
+            };
+            let (var_tag, var_deps) = for_tag_for_site(binds, site, var, cursor, dead);
+            BoundStepKind::For {
+                key_var: key_var.clone(),
+                key_tag,
+                key_deps,
+                var: var.clone(),
+                var_tag,
+                var_deps,
+                in_expr: lowered_in,
+                body: lower_bound_steps_with_cursor(body, binds, cursor, dead),
+            }
+        }
         // Fifth recursive body: the duration pre-lowers once
         // (resolution stays in the shared arg reader,
         // byte-identical to raw) and the body lowers through
@@ -2139,10 +2205,35 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
         walk_lowered(graph, root, &lowered_body, func_scope);
         return;
     }
-    if let StepKind::For {
-        key_var, var, body, ..
-    } = &step.kind
-    {
+    if let Some((key_var, _, var, _, in_expr, body)) = peeled_for_kind(&step.kind) {
+        // `in_expr` inline blocks execute in the enclosing `current`
+        // scope before the loop header declares: walk them first so
+        // their slots and scopes exist, matching the bind walk and
+        // the lowering order below. Read directly from the peeled
+        // `in_expr`: `walk_exprs` on the outer wrapper stops at
+        // `WithIo` and `Capture`, never reaching the loop iterable.
+        {
+            let mut expr_blocks: Vec<&[oxdock_parser::Step]> = Vec::new();
+            super::import::collect_top_block_bodies(in_expr, &mut expr_blocks);
+            for block_body in expr_blocks {
+                if block_body.is_empty() {
+                    continue;
+                }
+                let lowered_body = super::closure::lower_blocks(block_body);
+                let Some(open_site) = lowered_open_coords(&lowered_body) else {
+                    continue;
+                };
+                let expr_child = push_scope(
+                    graph,
+                    graph.unit,
+                    Some(current),
+                    ScopeKind::Block,
+                    open_site,
+                    None,
+                );
+                walk_lowered(graph, root, &lowered_body, expr_child);
+            }
+        }
         // Loop headers always declare their variables, even with an
         // empty body: the scope and slots exist independently of
         // whether the body uses them.
@@ -2157,10 +2248,18 @@ fn walk_leaf(graph: &mut ScopeGraph, root: ScopeId, step: &oxdock_parser::Step, 
         if let Some(key) = key_var {
             declare(graph, child, key.clone(), false);
         }
-        declare(graph, child, var.clone(), false);
+        declare(graph, child, var.to_string(), false);
         if !body.is_empty() {
             let lowered_body = super::closure::lower_blocks(body);
             walk_lowered(graph, root, &lowered_body, child);
+        }
+        // A capture-bind wrapping the loop declares its outer handle
+        // in `current` scope like a bare bind, so scope slots stay
+        // aligned with the bind rows below. Bare loops have no outer
+        // binding (`step_decl_binding` is `None`), so this only fires
+        // for wrapped capture-binds.
+        if let Some((outer_var, _, outer_is_const)) = step_decl_binding(&step.kind) {
+            declare(graph, current, outer_var.to_string(), outer_is_const);
         }
         return;
     }
@@ -2207,6 +2306,51 @@ fn step_decl_binding(kind: &StepKind) -> Option<(&str, Option<&str>, bool)> {
                 return Some((var.as_str(), None, false));
             }
             StepKind::WithIo { cmd, .. } => current = cmd,
+            _ => return None,
+        }
+    }
+}
+
+/// Peeled `For` behind `WithIo` and `Bind(Capture)` wrappers: strips
+/// any outer `WithIo { cmd }` and `Bind { rhs: Capture(cmd) }`
+/// layers to find a wrapped loop header. Single owner for the
+/// wrapper rule so `walk_leaf`, `walk_program_leaf`, and
+/// `lower_bound_kind` (which recurses through the same wrappers)
+/// can never disagree on what counts as a loop.
+type PeeledFor<'a> = (
+    &'a Option<String>,
+    &'a Option<String>,
+    &'a str,
+    &'a str,
+    &'a oxdock_parser::Expr,
+    &'a [oxdock_parser::Step],
+);
+fn peeled_for_kind(kind: &StepKind) -> Option<PeeledFor<'_>> {
+    let mut current = kind;
+    loop {
+        match current {
+            StepKind::For {
+                key_var,
+                key_type,
+                var,
+                var_type,
+                in_expr,
+                body,
+            } => {
+                return Some((
+                    key_var,
+                    key_type,
+                    var.as_str(),
+                    var_type.as_str(),
+                    in_expr,
+                    body.as_slice(),
+                ));
+            }
+            StepKind::WithIo { cmd, .. } => current = cmd,
+            StepKind::Bind {
+                rhs: oxdock_parser::BindRhs::Capture(cmd),
+                ..
+            } => current = cmd,
             _ => return None,
         }
     }
@@ -2517,6 +2661,14 @@ pub struct BoundBind {
     /// on hand-built `(0, 0)` steps, so the lowering lookup filters
     /// to these rows and never collides with a header.
     pub is_bind: bool,
+    /// True for `FOR` header declarations (the only rows
+    /// `for_tag_for_site` serves). `Bind` rows and untyped
+    /// `READ_LINE`/`PROMPT` rows share the same `(site, name)`
+    /// space, so the lowering lookup filters to these rows and
+    /// never collides with a bind or untyped read. The cursor key
+    /// carries this flag, so `Bind` and `For` rows with the same
+    /// `(site, name)` consume independently.
+    pub is_for: bool,
     /// Consulted clauses for this declaration: conjunction of
     /// per-word `ImportAny` groups plus transitive `LocalAlias`
     /// requirements. Runtime trusts the prebound tag only when every
@@ -4013,15 +4165,26 @@ fn walk_program_leaf(
     // loop conditions before loop vars, `ASYNC` bodies before the
     // LHS inserts, siblings never leak.
     state.bind_step_refs(&step.kind, current);
-    if let StepKind::For {
-        key_var,
-        key_type,
-        var,
-        var_type,
-        body,
-        ..
-    } = &step.kind
-    {
+    if let Some((key_var, key_type, var, var_type, in_expr, body)) = peeled_for_kind(&step.kind) {
+        // `in_expr` inline blocks evaluate in the enclosing `current`
+        // scope before the header declares: bind them first so their
+        // rows precede the header rows, matching the lowering order
+        // (`in_expr` then header then body). Read directly from the
+        // peeled `in_expr`, never `walk_exprs` on the outer wrapper.
+        {
+            let mut expr_blocks: Vec<&[oxdock_parser::Step]> = Vec::new();
+            super::import::collect_top_block_bodies(in_expr, &mut expr_blocks);
+            for block_body in expr_blocks {
+                if block_body.is_empty() {
+                    continue;
+                }
+                let lowered_body = super::closure::lower_blocks(block_body);
+                let expr_child = state.consume(current)?;
+                state.push_paired(expr_child, Vec::new());
+                walk_program_lowered(&lowered_body, state, expr_child)?;
+                state.pop_paired();
+            }
+        }
         // Loop headers always bind, even with an empty body: the
         // child scope, slots, and key/value tags exist regardless.
         let child = state.consume(current)?;
@@ -4046,6 +4209,7 @@ fn walk_program_leaf(
                 is_const: false,
                 site: def_site_from_step(step),
                 is_bind: false,
+                is_for: true,
                 deps: bind_dep_sites(state, key_type.as_deref()),
             });
         }
@@ -4064,13 +4228,45 @@ fn walk_program_leaf(
             is_const: false,
             site: def_site_from_step(step),
             is_bind: false,
-            deps: bind_dep_sites(state, Some(var_type.as_str())),
+            is_for: true,
+            deps: bind_dep_sites(state, Some(var_type)),
         });
         if !body.is_empty() {
             state.push_paired(child, frame);
             let lowered_body = super::closure::lower_blocks(body);
             walk_program_lowered(&lowered_body, state, child)?;
             state.pop_paired();
+        }
+        // A capture-bind wrapping the loop binds its outer handle in
+        // `current` scope after the loop rows, matching
+        // `lower_bound_kind` on `BindRhs::Capture` (which lowers `cmd`
+        // before `bind_tag_for_site` for the outer var), without
+        // re-walking `child_bodies`.
+        if let Some((outer_var, outer_spelling, outer_is_const)) = step_decl_binding(&step.kind) {
+            let stripped = oxdock_parser::strip_sigil(outer_var);
+            let outer_tag = match outer_spelling {
+                Some(spelling) => resolve_nested(state, stripped, spelling)?,
+                None => TypeTag::String,
+            };
+            let outer_slot = state.link(current, stripped)?;
+            match state.env.last_mut() {
+                Some(frame) if frame.0 == current => {
+                    frame.1.push((stripped.to_string(), outer_slot));
+                }
+                _ => return Err(super::diagnostics::eval_closure_missing_slot(stripped)),
+            }
+            state.binds.push(BoundBind {
+                slot: outer_slot,
+                name: stripped.to_string(),
+                tag: outer_tag,
+                scope: current,
+                is_unit_top: current == root,
+                is_const: outer_is_const,
+                site: def_site_from_step(step),
+                is_bind: outer_spelling.is_some(),
+                is_for: false,
+                deps: bind_dep_sites(state, outer_spelling),
+            });
         }
         return Ok(());
     }
@@ -4102,6 +4298,7 @@ fn walk_program_leaf(
             is_const,
             site: def_site_from_step(step),
             is_bind: spelling.is_some(),
+            is_for: false,
             deps: bind_dep_sites(state, spelling),
         });
         return Ok(());

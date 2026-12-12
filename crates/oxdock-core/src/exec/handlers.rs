@@ -2539,16 +2539,20 @@ pub(super) fn exit<P: ProcessManager>(
     Err(diag::eval_exit_requested(code))
 }
 
-/// Shared `FOR` enumeration inputs: loop-variable spellings, the
-/// head expression, and the step site. Bound projection fills it
-/// once, so enumeration, declaration, and flow-mapping rules live in
-/// one `for_with` owner instead of twinning per executor.
+/// Shared `FOR` enumeration inputs: prebound loop-variable tags
+/// plus consulted clauses, the head expression, and the step site.
+/// Bound projection fills it once, so enumeration, declaration,
+/// and flow-mapping rules live in one `for_with` owner instead of
+/// twinning per executor. Runtime trusts the prebound tags via
+/// the gate with no spelling re-resolve.
 #[derive(Clone, Copy)]
 struct ForDrive<'a> {
     key_var: Option<&'a str>,
-    key_type: Option<&'a str>,
+    key_tag: Option<&'a TypeTag>,
+    key_deps: &'a [super::type_binder::PreboundTagDep],
     val_var: &'a str,
-    val_type: &'a str,
+    val_tag: &'a TypeTag,
+    val_deps: &'a [super::type_binder::PreboundTagDep],
     in_expr: &'a BoundExpr,
     site: DefSite,
 }
@@ -2600,19 +2604,30 @@ where
 {
     let ForDrive {
         key_var,
-        key_type,
+        key_tag,
+        key_deps,
         val_var,
-        val_type,
+        val_tag,
+        val_deps,
         in_expr,
         site,
     } = *drive;
     let iterable = super::args::evaluate_expr(in_expr, cx)?;
     let clean_val_var = strip_sigil(val_var).to_string();
-    let val_tag = cx
-        .state
-        .bound_bind_tag_or_resolve(&clean_val_var, val_type, site)?;
+    cx.state.check_prebound_tag_gate(&clean_val_var, val_deps)?;
+    // Header key gate runs once upfront (not per element): an empty
+    // list must still fail closed when the consulted import did not
+    // execute, and a non-empty list must not rebuild the executed
+    // set per element for an invariant header gate.
+    if let (Some(key_name), Some(_)) = (key_var, key_tag) {
+        let clean_key = strip_sigil(key_name).to_string();
+        cx.state.check_prebound_tag_gate(&clean_key, key_deps)?;
+    }
+    let val_tag = val_tag.clone();
+    let key_tag = key_tag.cloned();
 
     if let Some(items) = iterable.as_list() {
+        let list_key_tag = key_tag.clone().unwrap_or(TypeTag::Int);
         for (i, item) in items.iter().enumerate() {
             // Each iteration is a scope (same rule as every other
             // block): loop vars live inside it, and ENV/WORKDIR/
@@ -2624,12 +2639,10 @@ where
             cx.state.enter_scope(&unit, site);
             if let Some(idx_name) = key_var {
                 let clean_idx = strip_sigil(idx_name).to_string();
-                let kt = resolve_for_key_tag(cx.state, &clean_idx, key_type, site)?
-                    .unwrap_or(TypeTag::Int);
                 cx.state.declare_var(
                     clean_idx,
-                    kt.clone(),
-                    super::args::coerce_value(Value::int(i as i64), &kt)?,
+                    list_key_tag.clone(),
+                    super::args::coerce_value(Value::int(i as i64), &list_key_tag)?,
                 )?;
             }
             cx.state.declare_var(
@@ -2651,8 +2664,9 @@ where
         keys.sort();
 
         // Map keys are strings: only a STRING key binding is valid here.
-        let kt = resolve_for_key_tag(cx.state, &clean_key_var, key_type, site)?
-            .unwrap_or(TypeTag::String);
+        // Prebound key tag already gated upfront; untyped keys
+        // default to STRING positionally.
+        let kt = key_tag.clone().unwrap_or(TypeTag::String);
         if !matches!(kt, TypeTag::String) {
             return Err(diag::eval_for_map_key_type(kt.name()));
         }
@@ -2683,13 +2697,15 @@ where
 }
 
 /// Bound `FOR` inputs: the bound head expression plus body with the
-/// loop-variable spellings borrowed from the bound payload. One
+/// prebound loop-variable tags borrowed from the bound payload. One
 /// struct parameter so the loop shape never becomes positional soup.
 pub(crate) struct ForLoopBound<'a> {
     pub(crate) key_var: Option<&'a str>,
-    pub(crate) key_type: Option<&'a str>,
+    pub(crate) key_tag: Option<&'a TypeTag>,
+    pub(crate) key_deps: &'a [super::type_binder::PreboundTagDep],
     pub(crate) val_var: &'a str,
-    pub(crate) val_type: &'a str,
+    pub(crate) val_tag: &'a TypeTag,
+    pub(crate) val_deps: &'a [super::type_binder::PreboundTagDep],
     pub(crate) in_expr: &'a BoundExpr,
     pub(crate) bound: &'a [BoundStep],
     pub(crate) site: DefSite,
@@ -2705,18 +2721,22 @@ pub(crate) fn for_loop_bound<P: ProcessManager>(
 ) -> oxdock_diagnostics::DiagnosticResult<Flow> {
     let ForLoopBound {
         key_var,
-        key_type,
+        key_tag,
+        key_deps,
         val_var,
-        val_type,
+        val_tag,
+        val_deps,
         in_expr,
         bound,
         site,
     } = args;
     let drive = ForDrive {
         key_var,
-        key_type,
+        key_tag,
+        key_deps,
         val_var,
-        val_type,
+        val_tag,
+        val_deps,
         in_expr,
         site,
     };
@@ -3439,21 +3459,6 @@ pub(crate) fn while_loop_bound<P: ProcessManager>(
             wait_at_end: false,
         })
     })
-}
-
-/// Single owner for `FOR` key tags: typed keys serve the bound tag
-/// through the unit-top gate, untyped keys iterate positionally and
-/// never resolve. Both the list and map arms share it, so the two
-/// spellings can never disagree on the tag rule.
-fn resolve_for_key_tag<P: ProcessManager>(
-    state: &ExecState<P>,
-    clean_key: &str,
-    key_type: Option<&str>,
-    site: DefSite,
-) -> DiagnosticResult<Option<TypeTag>> {
-    key_type
-        .map(|spelling| state.bound_bind_tag_or_resolve(clean_key, spelling, site))
-        .transpose()
 }
 
 /// Bound `LET`/`CONST` assignment: the tag rides the bound kind
