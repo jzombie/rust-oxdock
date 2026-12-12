@@ -23122,6 +23122,7 @@ fn file_dead_block_records_harvest_first_without_home_index() {
         path: "lib.oxdock".to_string(),
         dir: GuardedPath::new_root_from_str(".").unwrap(),
         steps: Arc::from(Vec::new()),
+        bound_steps: Arc::from([]),
         exports: oxdock_parser::Exports::default(),
         sites: Vec::new(),
     };
@@ -29569,6 +29570,73 @@ fn define_func_return_gate_fails_closed_without_param_deps() {
 }
 
 #[test]
+fn module_records_carry_bound_steps_after_compile() {
+    // Cut 5 seam pin: `compile_closure` backfills the bound mirror
+    // onto the module registry and the file table, so future
+    // callers read `bound_steps` instead of re-lowering `steps`.
+    // Shared allocation: registry and file table point at one `Arc`.
+    let fs = MockFs::new();
+    seed_lib(
+        &fs,
+        "lib.oxfile",
+        indoc! {r#"
+            TYPE T = INT
+            FUNC F($x: INT): STRING { RETURN "hi" }
+            EXPORT F
+            EXPORT [TYPE T]
+        "#},
+    );
+    let steps = parse_entry(indoc! {r#"
+        IMPORT ["lib.oxfile" AS L]
+        LET $out: STRING = L::F(1)
+    "#});
+    let mut state = create_exec_state(fs);
+    let graph = super::closure::compile_closure(&mut state, &steps).expect("closure compiles");
+    let lib_key = graph
+        .files
+        .iter()
+        .map(|f| f.key.clone())
+        .next()
+        .expect("lib file recorded");
+    let record = state
+        .modules
+        .get(&lib_key)
+        .expect("lib module record exists");
+    assert!(
+        !record.bound_steps.is_empty(),
+        "module record carries the bound mirror"
+    );
+    let file = graph
+        .files
+        .iter()
+        .find(|f| f.key == lib_key)
+        .expect("lib file entry exists");
+    assert!(
+        !file.bound_steps.is_empty(),
+        "file table carries the bound mirror"
+    );
+    assert!(
+        std::sync::Arc::ptr_eq(&record.bound_steps, &file.bound_steps),
+        "registry and file table share one bound allocation"
+    );
+    // Binder-owned Describe preamble: a builtin resolves without
+    // naming a spelling type at the call site.
+    let tag = state
+        .describe_type_in_unit(super::import::ENTRY_UNIT, "STRING")
+        .expect("builtin describes through the binder owner");
+    assert!(
+        tag.is_some_and(|tag| super::typing::tags_equal(&tag, &oxdock_parser::TypeTag::String)),
+        "binder owner resolves the builtin tag"
+    );
+    // An import-gated name with no executed sites fails closed
+    // through the same owner instead of leaking the file shape.
+    let err = state
+        .describe_type_in_unit(super::import::ENTRY_UNIT, "L::T")
+        .expect_err("unexecuted import must fail Describe closed");
+    assert_eq!(err.key(), diagnostics::KEY_DSL_STD_UNKNOWN_TYPE);
+}
+
+#[test]
 fn retention_sources_script_describe_over_registry() {
     // Sourcing-direction pin: script introspection projects the
     // bound retention table, not the registry copy. Define through
@@ -29905,6 +29973,7 @@ fn seeded_cross_unit_frame(seed: CrossUnitFrameSeed<'_>) -> ExecState<MockProces
         LIB.to_string(),
         ModuleRecord {
             steps: std::sync::Arc::from([]),
+            bound_steps: std::sync::Arc::from([]),
             exports: oxdock_parser::Exports {
                 funcs: vec!["F".to_string()],
                 types: Vec::new(),

@@ -1314,6 +1314,9 @@ pub struct ClosureFile {
     pub path: String,
     pub dir: GuardedPath,
     pub steps: Arc<[Step]>,
+    /// Bound mirror of `steps`, backfilled by `compile_closure` once
+    /// every file unit binds. Empty during expansion.
+    pub bound_steps: Arc<[super::type_binder::BoundStep]>,
     pub exports: Exports,
     pub sites: Vec<ClosureSite>,
 }
@@ -1475,6 +1478,7 @@ pub(crate) fn record_site(
             path,
             dir: target.nested.clone(),
             steps: Arc::clone(&target.body),
+            bound_steps: Arc::from([]),
             exports: target.exports.clone(),
             sites: vec![site],
         }),
@@ -1613,6 +1617,7 @@ fn load_file<P: ProcessManager>(
         key,
         super::state::ModuleRecord {
             steps: Arc::clone(&shared),
+            bound_steps: Arc::from([]),
             exports: parsed.exports.clone(),
             init: None,
             top_funcs,

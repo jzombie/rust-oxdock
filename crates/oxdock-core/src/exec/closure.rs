@@ -1171,7 +1171,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         state,
     )?;
     let BuiltClosure {
-        files,
+        mut files,
         blocks,
         directives,
         ..
@@ -1493,6 +1493,25 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         // installs and never clears (see `pop_scope`), so straight-line
         // runs project unit-top declarations from a live root.
         state.seed_unit_root(super::import::ENTRY_UNIT);
+        // Cut 5 seam: backfill the bound mirrors onto the module
+        // registry and the file table, so future callers read
+        // `bound_steps` instead of re-lowering `steps`.
+        for (idx, file) in files.iter_mut().enumerate() {
+            let unit = UnitId((idx as u32).saturating_add(1));
+            if let Some(bound) = bound_steps.remove(&unit) {
+                let shared: std::sync::Arc<[super::type_binder::BoundStep]> =
+                    std::sync::Arc::from(bound);
+                file.bound_steps = std::sync::Arc::clone(&shared);
+                if let Some(record) = state.modules.get_mut(&file.key) {
+                    record.bound_steps = shared;
+                }
+            }
+        }
+        if let Some(entry_bound) = bound_steps.remove(&UnitId::ENTRY)
+            && let Some(record) = state.modules.get_mut(super::import::ENTRY_UNIT)
+        {
+            record.bound_steps = std::sync::Arc::from(entry_bound);
+        }
     }
     Ok(ClosureGraph {
         files,
@@ -2530,6 +2549,7 @@ mod tests {
             path: "lib.oxfile".to_string(),
             dir,
             steps: std::sync::Arc::from(steps),
+            bound_steps: std::sync::Arc::from([]),
             exports: oxdock_parser::Exports {
                 funcs: Vec::new(),
                 types: Vec::new(),
@@ -2774,6 +2794,7 @@ mod tests {
                 path: key.to_string(),
                 dir: GuardedPath::new_root_from_str(".").expect("root"),
                 steps: std::sync::Arc::from(Vec::<Step>::new()),
+                bound_steps: std::sync::Arc::from([]),
                 exports: oxdock_parser::Exports {
                     funcs: Vec::new(),
                     types: Vec::new(),
@@ -2971,6 +2992,7 @@ mod tests {
                 path: key.to_string(),
                 dir: GuardedPath::new_root_from_str(".").expect("root"),
                 steps: std::sync::Arc::from(Vec::<Step>::new()),
+                bound_steps: std::sync::Arc::from([]),
                 exports: oxdock_parser::Exports {
                     funcs: Vec::new(),
                     types: Vec::new(),
@@ -3042,6 +3064,7 @@ mod tests {
                 path: key.to_string(),
                 dir: GuardedPath::new_root_from_str(".").expect("root"),
                 steps: std::sync::Arc::from(Vec::<Step>::new()),
+                bound_steps: std::sync::Arc::from([]),
                 exports: oxdock_parser::Exports {
                     funcs: Vec::new(),
                     types: Vec::new(),

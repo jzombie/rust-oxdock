@@ -1304,3 +1304,41 @@ for iteration declarations:
   `cargo clippy --workspace --all-targets --all-features -D warnings` clean,
   `cargo fmt --check` clean, `RUSTDOCFLAGS="-D warnings"
   cargo doc --workspace --no-deps` clean.
+
+### 8.16 Cut 5a import Describe plus module bound mirrors (done, uncommitted)
+
+- Added `bound_steps: Arc<[BoundStep]>` to `ModuleRecord`
+  (`state.rs`) plus `ClosureFile` (`import.rs`), empty at load.
+  `compile_closure` backfills both from the per-unit bound program
+  after retention installs (file units by `UnitId` index, entry unit
+  under the entry sentinel) by moving owned vectors out of the
+  `bound_steps` map (`remove`, zero re-clone), and the registry and
+  file table share one `Arc` (`ptr_eq`-pinned). `LoadedFile` stays
+  raw-only since binding happens after load.
+- Moved the full `TYPE_DESCRIBE` spelling preamble into the binder
+  seam: `ExecState::describe_type_in_unit` in `typing.rs` does
+  canonicalize, `parse_spelling`, `SCRIPT`-aware resolve-target
+  rendering, the executed-site spelling gate, and resolution,
+  returning `DiagnosticResult<Option<TypeTag>>` with zero
+  `oxdock_parser` spelling types in signature or return.
+  `SpelledGate`, `check_spelled_visible`,
+  `render_resolve_target`, `alias_executed_through_sites`, and
+  `bare_harvest_executed_through_sites` moved from `native.rs` to
+  `typing.rs` (native callers and tests re-pathed). `native.rs`
+  keeps only string and tag logic and has zero `Spelled`,
+  `parse_spelling`, or `canonicalize_spelling` references
+  (`SpelledParam` harvest signatures excepted as recorded debt).
+  Deleted the interim `RetainedClosure::describe_spelling_for_unit`.
+- `architectural_fitness.rs` allowlist shrunk to binder files:
+  `parse_spelling` in `typing.rs` plus `type_binder.rs`,
+  `canonicalize_spelling` in `typing.rs` only.
+- `module_records_carry_bound_steps_after_compile` pins the shared
+  `Arc`, a builtin resolve through the binder owner, and an
+  unexecuted `L::T` failing closed with `dsl.std.unknown_type`.
+- Verified: `cargo test -p oxdock-core --lib` 846 ok,
+  `architectural_fitness` 21 ok,
+  `cargo test --workspace --tests --no-fail-fast` green 0 failed,
+  `cargo clippy --workspace --all-targets --all-features
+  -D warnings` clean, `cargo fmt --check` clean,
+  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.

@@ -726,8 +726,8 @@ fn audit_fold_markers(rel: &str, tokens: &[CTok]) -> Vec<String> {
 /// as future backdoors.
 fn resolution_allowlist(symbol: &str) -> &'static [&'static str] {
     match symbol {
-        "parse_spelling" => &["typing.rs", "type_binder.rs", "native.rs"],
-        "canonicalize_spelling" => &["typing.rs", "native.rs"],
+        "parse_spelling" => &["typing.rs", "type_binder.rs"],
+        "canonicalize_spelling" => &["typing.rs"],
         "resolve_tag" => &[],
         "resolve_tag_with_targets" => &["typing.rs", "type_binder.rs"],
         "resolve_tag_with_targets_visible" => &[

@@ -1683,6 +1683,11 @@ pub(super) struct ModuleRecord {
     /// import. Per-func bodies in `top_funcs` are separate smaller
     /// Arcs cut from these steps at load.
     pub(super) steps: Arc<[Step]>,
+    /// Bound mirror of `steps`, backfilled once `compile_closure`
+    /// binds every file unit. Empty until the closure installs, so
+    /// loaders never observe a half-bound record. Cut 5 seam: callers
+    /// migrate from `steps` to this without re-lowering.
+    pub(super) bound_steps: Arc<[super::type_binder::BoundStep]>,
     /// Single-file `EXPORT` metadata: `EXPORT` func names, `EXPORT TYPE`
     /// names, and `EXPORT CONST` names, each in source order. One struct
     /// (never three parallel lists) so the MCP server never confuses a
@@ -1727,6 +1732,7 @@ impl ModuleRecord {
     pub(super) fn entry_record(envs: HashMap<String, String>, cwd: GuardedPath) -> Self {
         Self {
             steps: Arc::from([]),
+            bound_steps: Arc::from([]),
             exports: oxdock_parser::Exports::default(),
             init: Some(ModuleInit::entry_seed(envs, cwd)),
             top_funcs: HashMap::new(),

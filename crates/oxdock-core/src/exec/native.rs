@@ -4290,241 +4290,6 @@ fn script_alias_docs(name: &str, target: &str) -> String {
     )
 }
 
-/// Whether a qualified `(alias, base)` has an executed import site
-/// for the unit: the same `ScopeGraph` view `TYPES()` filters
-/// through, so `TYPE_DESCRIBE("ALIAS::T")` never resolves through an
-/// unexecuted import. Harvest directives expose only their listed
-/// `types`; bare harvests expose no qualifier.
-fn alias_executed_through_sites(
-    directives: &[super::closure::SitedDirective],
-    executed: &super::closure::ImportSiteSet,
-    alias: &str,
-    base: &str,
-) -> bool {
-    use super::closure::ImportDirective;
-    for sited in directives {
-        if !executed.contains(&sited.site) {
-            continue;
-        }
-        let provides = match &sited.directive {
-            ImportDirective::HostModule { host, .. } => host == alias,
-            ImportDirective::FileFull { alias: bind, .. } => bind == alias,
-            ImportDirective::FileHarvest { .. } | ImportDirective::HostTypes { .. } => {
-                // Single any-types owner like the bare gate below:
-                // the alias plus non-empty-`types` shape lives once
-                // in `type_harvest`, so this gate cannot disagree
-                // with the merge scans. Bare harvests expose no
-                // qualifier; empty harvests expose no name.
-                matches!(sited.directive.type_harvest(), Some(site)
-                    if site.alias() == Some(alias)
-                        && site.types().iter().any(|t| t == base))
-            }
-        };
-        if provides {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether a bare harvested name has an executed site: aliased
-/// harvests expose no bare name.
-fn bare_harvest_executed_through_sites(
-    directives: &[super::closure::SitedDirective],
-    executed: &super::closure::ImportSiteSet,
-    base: &str,
-) -> bool {
-    for sited in directives {
-        if !executed.contains(&sited.site) {
-            continue;
-        }
-        // Single bare-type owner like retention and binder
-        // visibility: the bare shape (`alias: None` plus
-        // non-empty `types`) lives once in `bare_type_harvest`,
-        // so this gate cannot disagree with either scan.
-        // Aliased harvests expose no bare name.
-        if let Some(site) = sited.directive.bare_type_harvest()
-            && site.types().iter().any(|t| t == base)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// One-pass visibility check over a spelling: every qualified
-/// and bare leaf gates against executed sites, so compounds and
-/// unions fail closed when any leaf was skipped.
-struct SpelledGate<'a, P: ProcessManager> {
-    state: &'a ExecState<P>,
-    unit: &'a str,
-    directives: &'a [super::closure::SitedDirective],
-    executed: &'a super::closure::ImportSiteSet,
-    cached: Option<Vec<String>>,
-    name: &'a str,
-}
-
-impl<P: ProcessManager> SpelledGate<'_, P> {
-    fn visible(&mut self) -> &[String] {
-        self.cached
-            .get_or_insert_with(|| {
-                super::type_binder::visible_host_types_through_sites(
-                    self.directives,
-                    self.executed,
-                    &self.state.type_env,
-                )
-            })
-            .as_slice()
-    }
-
-    fn check_qualified(&self, alias: &str, base: &str) -> DiagnosticResult<()> {
-        if alias == SCRIPT_MODULE_NAME {
-            if !self.state.is_live_local_alias(self.unit, base) {
-                return Err(std_diag::std_unknown_type(self.name));
-            }
-            return Ok(());
-        }
-        if !alias_executed_through_sites(self.directives, self.executed, alias, base) {
-            return Err(std_diag::std_unknown_type(self.name));
-        }
-        Ok(())
-    }
-
-    fn check_bare(&mut self, base: &str) -> DiagnosticResult<()> {
-        if oxdock_parser::TypeTag::builtin(base).is_some() {
-            return Ok(());
-        }
-        if oxdock_parser::startup_descriptors()
-            .iter()
-            .any(|(known, _)| *known == base)
-        {
-            return Ok(());
-        }
-        if self.state.is_live_local_alias(self.unit, base) {
-            return Ok(());
-        }
-        if self.visible().iter().any(|known| known == base) {
-            return Ok(());
-        }
-        if bare_harvest_executed_through_sites(self.directives, self.executed, base) {
-            return Ok(());
-        }
-        Err(std_diag::std_unknown_type(self.name))
-    }
-
-    fn walk(&mut self, spelled: &oxdock_parser::Spelled) -> DiagnosticResult<()> {
-        use oxdock_parser::Spelled;
-        match spelled {
-            Spelled::Named(leaf) => {
-                if let Some((alias, base)) = split_qualified(leaf) {
-                    self.check_qualified(alias, base)
-                } else {
-                    self.check_bare(leaf)
-                }
-            }
-            Spelled::Generic { name: head, args } => {
-                if let Some((alias, base)) = split_qualified(head) {
-                    self.check_qualified(alias, base)?;
-                } else if head != oxdock_parser::LIST_TYPE_NAME
-                    && head != oxdock_parser::MAP_TYPE_NAME
-                    && head != oxdock_parser::HANDLE_TYPE_NAME
-                {
-                    self.check_bare(head)?;
-                }
-                for arg in args {
-                    self.walk(&arg.ty)?;
-                }
-                Ok(())
-            }
-            Spelled::Union(members) => {
-                for member in members {
-                    self.walk(member)?;
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
-fn check_spelled_visible<P: ProcessManager>(
-    state: &ExecState<P>,
-    unit: &str,
-    directives: &[super::closure::SitedDirective],
-    executed: &super::closure::ImportSiteSet,
-    spelled: &oxdock_parser::Spelled,
-    name: &str,
-) -> DiagnosticResult<()> {
-    SpelledGate {
-        state,
-        unit,
-        directives,
-        executed,
-        cached: None,
-        name,
-    }
-    .walk(spelled)
-}
-
-/// Resolve spelling with `SCRIPT::BASE` qualifiers stripped on
-/// the parsed tree: only a qualifier that splits to exactly
-/// `SCRIPT` and names a unit-local alias is removed, so
-/// `MYSCRIPT::T` never corrupts and `SCRIPT::STRING` never leaks.
-fn render_resolve_target<P: ProcessManager>(
-    state: &ExecState<P>,
-    unit: &str,
-    spelled: &oxdock_parser::Spelled,
-) -> String {
-    use oxdock_parser::Spelled;
-    match spelled {
-        Spelled::Named(leaf) => match split_qualified(leaf) {
-            Some((alias, base))
-                if alias == SCRIPT_MODULE_NAME && state.is_live_local_alias(unit, base) =>
-            {
-                base.to_string()
-            }
-            _ => leaf.clone(),
-        },
-        Spelled::Generic { name: head, args } => {
-            let head = match split_qualified(head) {
-                Some((alias, base))
-                    if alias == SCRIPT_MODULE_NAME && state.is_live_local_alias(unit, base) =>
-                {
-                    base.to_string()
-                }
-                _ => head.clone(),
-            };
-            let rendered: Vec<String> = args
-                .iter()
-                .map(|field| match &field.name {
-                    Some(field_name) => format!(
-                        "{}{}: {}{}{}",
-                        field_name,
-                        if field.optional { "?" } else { "" },
-                        render_resolve_target(state, unit, &field.ty),
-                        field
-                            .alias
-                            .as_ref()
-                            .map(|a| format!(" {} {a}", oxdock_parser::tag::ALIAS_KEYWORD))
-                            .unwrap_or_default(),
-                        field
-                            .default
-                            .as_ref()
-                            .map(|d| format!(" = {}", d.render()))
-                            .unwrap_or_default(),
-                    ),
-                    None => render_resolve_target(state, unit, &field.ty),
-                })
-                .collect();
-            format!("{head}<{}>", rendered.join(", "))
-        }
-        Spelled::Union(members) => members
-            .iter()
-            .map(|m| render_resolve_target(state, unit, m))
-            .collect::<Vec<_>>()
-            .join("|"),
-    }
-}
-
 /// Describe one type by name.
 ///
 /// Returns a MAP with name, summary, and docs. Errors on unknown type.
@@ -4585,15 +4350,12 @@ fn type_describe<P: ProcessManager>(
         }
         _ => trimmed,
     };
-    let canonical = oxdock_parser::canonicalize_spelling(&name);
-    let spelled =
-        oxdock_parser::parse_spelling(&canonical).map_err(|_| std_diag::std_unknown_type(&name))?;
-    let resolve_target = render_resolve_target(cx.state, &unit, &spelled);
-    if let Some(directives) = cx.state.closure.directives.get(&unit) {
-        let executed = super::import::executed_import_sites_for_unit(cx.state, &unit);
-        check_spelled_visible(cx.state, &unit, directives, &executed, &spelled, &name)?;
-    }
-    if let Ok(tag) = cx.state.resolve_tag_for_unit(&unit, &resolve_target) {
+    // Cut 5 seam: the spelling preamble (canonicalize, parse,
+    // resolve-target render, executed-site gate, resolve) runs in
+    // the binder-owned `describe_type_in_unit`, so dispatch never
+    // names a spelling type.
+    let tag = cx.state.describe_type_in_unit(&unit, &name)?;
+    if let Some(tag) = tag {
         // Record schemas have no static descriptor: describe from the
         // resolved shape so every name TYPES() lists also describes.
         // Only identifier spellings (`NAME` or `ALIAS::NAME`) qualify:
@@ -7393,18 +7155,30 @@ mod tests {
         let mut executed = ImportSiteSet::new();
         executed.insert(ImportSiteId(0));
         assert!(
-            bare_harvest_executed_through_sites(&directives, &executed, "TAG"),
+            super::super::typing::bare_harvest_executed_through_sites(
+                &directives,
+                &executed,
+                "TAG"
+            ),
             "executed bare file harvest opens its bare name"
         );
         assert!(
-            !bare_harvest_executed_through_sites(&directives, &executed, "HTAG"),
+            !super::super::typing::bare_harvest_executed_through_sites(
+                &directives,
+                &executed,
+                "HTAG"
+            ),
             "unexecuted bare host harvest opens no bare name"
         );
         // The host variant opens its own name when executed.
         let mut executed = ImportSiteSet::new();
         executed.insert(ImportSiteId(1));
         assert!(
-            bare_harvest_executed_through_sites(&directives, &executed, "HTAG"),
+            super::super::typing::bare_harvest_executed_through_sites(
+                &directives,
+                &executed,
+                "HTAG"
+            ),
             "executed bare host harvest opens its bare name"
         );
         // An executed aliased harvest opens no bare name: this pins
@@ -7413,11 +7187,19 @@ mod tests {
         let mut executed = ImportSiteSet::new();
         executed.insert(ImportSiteId(2));
         assert!(
-            !bare_harvest_executed_through_sites(&directives, &executed, "TAG"),
+            !super::super::typing::bare_harvest_executed_through_sites(
+                &directives,
+                &executed,
+                "TAG"
+            ),
             "executed aliased harvest opens no bare name"
         );
         assert!(
-            !bare_harvest_executed_through_sites(&directives, &ImportSiteSet::new(), "TAG"),
+            !super::super::typing::bare_harvest_executed_through_sites(
+                &directives,
+                &ImportSiteSet::new(),
+                "TAG"
+            ),
             "unexecuted harvest opens no bare name"
         );
     }
@@ -7480,22 +7262,32 @@ mod tests {
         let mut executed = ImportSiteSet::new();
         executed.insert(ImportSiteId(0));
         assert!(
-            alias_executed_through_sites(&directives, &executed, "A", "TAG"),
+            super::super::typing::alias_executed_through_sites(&directives, &executed, "A", "TAG"),
             "executed aliased file harvest opens its qualified name"
         );
         assert!(
-            !alias_executed_through_sites(&directives, &executed, "H", "HTAG"),
+            !super::super::typing::alias_executed_through_sites(
+                &directives,
+                &executed,
+                "H",
+                "HTAG"
+            ),
             "unexecuted aliased host harvest opens no qualified name"
         );
         // The host variant opens its own qualified name when executed.
         let mut executed = ImportSiteSet::new();
         executed.insert(ImportSiteId(1));
         assert!(
-            alias_executed_through_sites(&directives, &executed, "H", "HTAG"),
+            super::super::typing::alias_executed_through_sites(&directives, &executed, "H", "HTAG"),
             "executed aliased host harvest opens its qualified name"
         );
         assert!(
-            !alias_executed_through_sites(&directives, &executed, "H", "MISSING"),
+            !super::super::typing::alias_executed_through_sites(
+                &directives,
+                &executed,
+                "H",
+                "MISSING"
+            ),
             "unlisted type opens no qualified name"
         );
         // An executed bare harvest opens no qualified name: it binds
@@ -7504,7 +7296,7 @@ mod tests {
         let mut executed = ImportSiteSet::new();
         executed.insert(ImportSiteId(2));
         assert!(
-            !alias_executed_through_sites(&directives, &executed, "A", "TAG"),
+            !super::super::typing::alias_executed_through_sites(&directives, &executed, "A", "TAG"),
             "executed bare harvest opens no qualified name"
         );
     }
