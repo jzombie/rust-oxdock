@@ -1,0 +1,1 @@
+{"name": "oxdock-exec", "description": "Bound-only executor for OxDock: runs sealed binder programs with zero parser dep."}

@@ -1,11 +1,13 @@
 [workspace]
 members = [
+    "crates/oxdock-binder",
     "crates/oxdock-build",
     "crates/oxdock-cli",
     "crates/oxdock-core",
     "crates/oxdock-diagnostics",
     "crates/oxdock-doc-tests",
     "crates/oxdock-embed",
+    "crates/oxdock-exec",
     "crates/oxdock-fixture",
     "crates/oxdock-func-macro",
     "crates/oxdock-logic-tests",
@@ -72,11 +74,13 @@ muxio-rpc-service-endpoint = "0.17.0-alpha"
 muxio-sync-rpc-client = "0.17.0-alpha"
 muxio-sync-rpc-server = "0.17.0-alpha"
 oxdock = { path = "oxdock", version = "0.51.0-alpha" }
+oxdock-binder = { path = "crates/oxdock-binder", version = "0.51.0-alpha" }
 oxdock-build = { path = "crates/oxdock-build", version = "0.51.0-alpha" }
 oxdock-cli = { path = "crates/oxdock-cli", version = "0.51.0-alpha", default-features = false }
 oxdock-core = { path = "crates/oxdock-core", version = "0.51.0-alpha" }
 oxdock-diagnostics = { path = "crates/oxdock-diagnostics", version = "0.51.0-alpha" }
 oxdock-embed = { path = "crates/oxdock-embed", version = "0.51.0-alpha" }
+oxdock-exec = { path = "crates/oxdock-exec", version = "0.51.0-alpha" }
 oxdock-fixture = { path = "crates/oxdock-fixture", version = "0.51.0-alpha" }
 oxdock-fs = { path = "crates/sys/oxdock-fs", version = "0.51.0-alpha" }
 oxdock-func-macro = { path = "crates/oxdock-func-macro", version = "0.51.0-alpha" }

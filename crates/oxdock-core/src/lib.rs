@@ -58,6 +58,18 @@ mod tests {
     };
     use std::time::Instant;
 
+    #[test]
+    fn binder_sealed_program_executes_through_exec() {
+        // Full DAG linkage: parse with the production core parser,
+        // mint sealed through the binder, borrow a view, execute
+        // through exec. Fabrication without the binder fails:
+        // construction stays `pub(crate)` to `oxdock-binder`.
+        let steps = crate::parse_script("WRITE a.txt hi").expect("parse");
+        let program = oxdock_binder::bind_steps(&steps);
+        let view = program.view();
+        assert_eq!(oxdock_exec::execute_bound_view(view), 1);
+    }
+
     fn guard_root(temp: &GuardedTempDir) -> GuardedPath {
         temp.as_guarded_path().clone()
     }

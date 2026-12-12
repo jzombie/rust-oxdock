@@ -1470,3 +1470,59 @@ for iteration declarations:
   -D warnings` clean, `cargo fmt --check` clean,
   `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
   clean.
+
+### 8.20 Binder plus exec crate scaffold (done, uncommitted)
+
+- Registered `oxdock-binder` and `oxdock-exec` in workspace
+  members plus workspace dependencies. Binder depends on
+  `oxdock-diagnostics`, `oxdock-fs`, `oxdock-parser`, and
+  `oxdock-types`; exec depends on `oxdock-binder`,
+  `oxdock-diagnostics`, `oxdock-fs`, `oxdock-process`, and
+  `oxdock-types` with no parser dep, so the DAG direction is
+  locked at the manifest level.
+- Binder exposes a sealed `BoundProgram` (private fields,
+  `pub(crate)` construction via `from_step_count`, no `Copy`)
+  plus a read-only `BoundProgramView<'a>` borrowing the program
+  and a `bind_steps(&[Step])` sole public constructor recording
+  step presence, proving binder sees the parser. Exec exposes
+  `execute_bound_view(BoundProgramView<'_>)` plus a
+  `ProcessManager` bound placeholder, proving exec links process
+  without naming the parser. Core links all three in a
+  `#[cfg(test)]` end-to-end pin with zero placeholder symbols in
+  its public root API.
+- Created `.oxdock/template` trees for both crates (target,
+  values, master template, overview fragment with runnable
+  `oxdock` fences using `#` comments, blank lines, and
+  assertions that fail without the featured behavior). Ran
+  `cargo run -p oxdock-render` and committed regenerated
+  READMEs. Wired both READMEs into `CRATE_FENCE_DOCUMENTS` in
+  `docs_conformance.rs`, so fences execute under the standard
+  set. No code moved yet; the full binder and exec migration
+  follows in later cuts.
+- Locked the DAG in `architectural_fitness.rs`: new `cargo_dag_locked`
+  test asserts exec has no `oxdock-parser` direct dep and binder has
+  no `oxdock-process`, `oxdock-pty`, `oxdock-exec`, or
+  `oxdock-core` direct dep across all tables, plus a `Cargo.lock`
+  transitive walk (exec forbids parser paths outside the
+  sanctioned `binder` and pre-existing `process` hops; binder
+  forbids all paths to runtime and sibling crates).
+  `bound_program_geometry_locked` now collects
+  `crates/oxdock-core/src`, `crates/oxdock-binder/src`, and
+  `crates/oxdock-exec/src` into one shared walk so every
+  source-hygiene, resolution, and fold-marker audit covers
+  migrated files (basename allowlist matching keeps exemptions
+  consistent across moves), and keeps a crate-ident DAG check
+  (exec bans `oxdock_parser`, binder bans runtime and sibling
+  crates). `repo_resolver` strips `oxdock-core` then `crates`
+  trimming both separators, so Windows and Unix manifests
+  resolve alike. Sorted root `Cargo.toml` so `oxdock-binder`
+  precedes `oxdock-build` in members and dependencies.
+- Verified: `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test -p oxdock-core --test architectural_fitness`
+  22 passed, `cargo test --workspace --tests --no-fail-fast` green
+  3179 passed 0 failed (the two `--invalid-oxdock-flag-xyz` stderr
+  lines are expected CLI negative-test output, not failures),
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `cargo fmt --check` clean,
+  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.

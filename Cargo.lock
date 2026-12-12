@@ -1383,6 +1383,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxdock-binder"
+version = "0.51.0-alpha"
+dependencies = [
+ "oxdock-diagnostics",
+ "oxdock-fs",
+ "oxdock-parser",
+ "oxdock-types",
+]
+
+[[package]]
 name = "oxdock-build"
 version = "0.51.0-alpha"
 dependencies = [
@@ -1440,7 +1450,9 @@ dependencies = [
  "indoc",
  "lexopt",
  "line-ending",
+ "oxdock-binder",
  "oxdock-diagnostics",
+ "oxdock-exec",
  "oxdock-fs",
  "oxdock-func-macro",
  "oxdock-parser",
@@ -1492,6 +1504,17 @@ dependencies = [
  "quote",
  "sha2",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "oxdock-exec"
+version = "0.51.0-alpha"
+dependencies = [
+ "oxdock-binder",
+ "oxdock-diagnostics",
+ "oxdock-fs",
+ "oxdock-process",
+ "oxdock-types",
 ]
 
 [[package]]

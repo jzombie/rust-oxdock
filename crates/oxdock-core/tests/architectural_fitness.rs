@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use oxdock_fs::EntryKind;
+use oxdock_fs::GuardedPath;
 use oxdock_fs::PathResolver;
 
 // ---------------------------------------------------------------------------
@@ -475,6 +476,14 @@ fn any_ident_uses(tokens: &[CTok], name: &str) -> Vec<usize> {
         .collect()
 }
 
+/// Basename of a collected rel path (`binder/typing.rs` trims to
+/// `typing.rs`), so per-file allowlists stay consistent when modules
+/// move from `oxdock-core/src` into `oxdock-binder/src` or
+/// `oxdock-exec/src`. Violation messages keep the full rel.
+fn base_name(rel: &str) -> &str {
+    rel.rsplit('/').next().unwrap_or(rel)
+}
+
 /// Capture the `{ ... }` body tokens of `struct NAME`, skipping
 /// generic parameter lists and `where` clauses before the body.
 fn struct_body<'a>(tokens: &'a [CTok], name: &str) -> Option<Vec<&'a CTok>> {
@@ -683,7 +692,9 @@ fn audit_fold_markers(rel: &str, tokens: &[CTok]) -> Vec<String> {
         }
     }
     for (line, test, tok) in tokens {
-        if matches!(tok, Tok::Ident(s) if s == "__from_macro") && !(rel == "closure.rs" && *test) {
+        if matches!(tok, Tok::Ident(s) if s == "__from_macro")
+            && !(base_name(rel) == "closure.rs" && *test)
+        {
             out.push(format!("Audit 2: banned `__from_macro` at line {line}"));
         }
     }
@@ -693,7 +704,7 @@ fn audit_fold_markers(rel: &str, tokens: &[CTok]) -> Vec<String> {
     // wrapper call (positional check, so `use` imports, aliased
     // modules, and multi-segment paths like
     // `oxdock_parser::ast::flat_top_level_steps` all fail alike).
-    if rel != "closure.rs" {
+    if base_name(rel) != "closure.rs" {
         for line in any_ident_uses(tokens, "fold_scope") {
             out.push(format!("Audit 2: banned `fold_scope` at line {line}"));
         }
@@ -763,7 +774,7 @@ fn audit_resolution(rel: &str, tokens: &[CTok]) -> Vec<String> {
     ];
     for symbol in symbols {
         let uses = prod_ident_uses(tokens, symbol);
-        let allowed = resolution_allowlist(symbol).contains(&rel);
+        let allowed = resolution_allowlist(symbol).contains(&base_name(rel));
         if allowed && uses.is_empty() {
             out.push(format!(
                 "Audit 3: stale allowlist entry `{symbol}` in {rel} with zero occurrences"
@@ -834,14 +845,14 @@ fn audit_resolution(rel: &str, tokens: &[CTok]) -> Vec<String> {
 /// for assertions; production spans may not.
 fn audit_single_owners(rel: &str, tokens: &[CTok]) -> Vec<String> {
     let mut out = Vec::new();
-    if rel != "type_binder.rs" {
+    if base_name(rel) != "type_binder.rs" {
         for line in any_ident_uses(tokens, "collect_proof_bodies_step") {
             out.push(format!(
                 "single-owner: banned `collect_proof_bodies_step` at line {line}"
             ));
         }
     }
-    if rel != "native.rs" {
+    if base_name(rel) != "native.rs" {
         let mut i = 0;
         while i < tokens.len() {
             if let (line, false, Tok::Ident(s)) = &tokens[i]
@@ -938,7 +949,7 @@ fn exec_state_allowlist() -> BTreeSet<&'static str> {
 /// unguarded.
 fn audit_exec_state(rel: &str, tokens: &[CTok]) -> Vec<String> {
     let mut out = Vec::new();
-    if rel == "state.rs" {
+    if base_name(rel) == "state.rs" {
         match struct_body(tokens, "ExecState") {
             None => out.push("Audit 4: `pub struct ExecState` definition not found".to_string()),
             Some(body) => {
@@ -991,7 +1002,7 @@ fn audit_exec_state(rel: &str, tokens: &[CTok]) -> Vec<String> {
 /// capture and async payload passthrough).
 fn audit_step_ctx(rel: &str, tokens: &[CTok]) -> Vec<String> {
     let mut out = Vec::new();
-    if rel != "steps.rs" {
+    if base_name(rel) != "steps.rs" {
         return out;
     }
     match struct_body(tokens, "StepCtx") {
@@ -1105,6 +1116,32 @@ fn bound_program_geometry_locked() {
         "expected at least 22 exec files, found {}",
         files.len()
     );
+    // Shared enrollment: binder and exec sources join the same
+    // collection, so every source-hygiene, resolution, and
+    // fold-marker audit walks all three roots together. Basename
+    // allowlist matching keeps per-file exemptions consistent
+    // when modules move across crates. Prefixed rels keep
+    // violation messages unambiguous across same-named files.
+    {
+        let repo = repo_resolver();
+        for (dir_rel, prefix) in [
+            ("crates/oxdock-binder/src", "binder"),
+            ("crates/oxdock-exec/src", "exec"),
+        ] {
+            let dir = repo
+                .root()
+                .join(dir_rel)
+                .expect("new crate dir joins under repo root");
+            let mut extra = BTreeMap::new();
+            collect_rs_files(&repo, &dir, prefix, &mut extra)
+                .expect("new crate tree walks cleanly");
+            assert!(
+                !extra.is_empty(),
+                "expected at least 1 file under {dir_rel}, found 0"
+            );
+            files.extend(extra);
+        }
+    }
     // Out-of-file test modules: `#[cfg(test)] mod NAME;` in any
     // `mod.rs` marks the whole `NAME.rs` file test-scoped.
     let mut test_files = BTreeSet::new();
@@ -1133,6 +1170,239 @@ fn bound_program_geometry_locked() {
         "geometry lock violations:\n{}",
         violations.join("\n")
     );
+    // New-crate enrollment: binder and exec sources stay audited
+    // after migration, so moved files cannot bypass the geometry
+    // lock by changing directories. Exec files must never name the
+    // parser crate; binder files must never name runtime crates or
+    // sibling executors. The manifest DAG test below locks the
+    // `Cargo.toml` side of the same invariant.
+    audit_new_crate_sources();
+}
+
+// ---------------------------------------------------------------------------
+// Cargo DAG lock plus new-crate source enrollment.
+// ---------------------------------------------------------------------------
+
+/// Resolver rooted at the workspace root, derived from
+/// `CARGO_MANIFEST_DIR` (`crates/oxdock-core` in this test).
+/// New crates live beside core, outside the core guard, so the
+/// core-rooted resolver cannot reach them without escaping.
+fn repo_resolver() -> PathResolver {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR missing");
+    // Separator-agnostic: strip trailing `oxdock-core`, then `crates`,
+    // trimming both `/` and `\`, so Windows (`\`) and Unix (`/`)
+    // `CARGO_MANIFEST_DIR` values resolve alike with no `std::path`.
+    let after_core = manifest
+        .strip_suffix("oxdock-core")
+        .expect("test must live under crates/oxdock-core");
+    let after_core = after_core.trim_end_matches(['/', '\\']);
+    let after_crates = after_core
+        .strip_suffix("crates")
+        .expect("test must live under crates/oxdock-core");
+    let repo = after_crates.trim_end_matches(['/', '\\']).to_string();
+    let root = if repo.is_empty() {
+        GuardedPath::new_root_from_str(".").expect("repo root joins")
+    } else {
+        GuardedPath::new_root_from_str(&repo).expect("repo root joins")
+    };
+    PathResolver::new_guarded(root.clone(), root).expect("repo resolver builds")
+}
+
+/// Audit the new crate sources: every `.rs` file under
+/// `crates/oxdock-binder/src` and `crates/oxdock-exec/src` is
+/// collected, so migrated files stay scanned. Exec sources must
+/// never name `oxdock_parser` in any span; binder sources must
+/// never name `oxdock_process`, `oxdock_pty`, `oxdock_exec`, or
+/// `oxdock_core`. Lexer-based identifier matching keeps comments
+/// from tripping the ban.
+fn audit_new_crate_sources() {
+    let resolver = repo_resolver();
+    for (dir_rel, banned) in [
+        ("crates/oxdock-exec/src", ["oxdock_parser"].as_slice()),
+        (
+            "crates/oxdock-binder/src",
+            ["oxdock_process", "oxdock_pty", "oxdock_exec", "oxdock_core"].as_slice(),
+        ),
+    ] {
+        let dir = resolver
+            .root()
+            .join(dir_rel)
+            .expect("new crate dir joins under repo root");
+        let mut files = BTreeMap::new();
+        collect_rs_files(&resolver, &dir, dir_rel, &mut files)
+            .expect("new crate tree walks cleanly");
+        assert!(
+            !files.is_empty(),
+            "expected at least 1 file under {dir_rel}, found 0"
+        );
+        let mut violations = Vec::new();
+        for (rel, source) in &files {
+            let tokens = lex(source);
+            let classified = classify(&tokens, false);
+            for name in banned {
+                for line in any_ident_uses(&classified, name) {
+                    violations.push(format!("{rel}: banned `{name}` at line {line}"));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "new-crate DAG violations:\n{}",
+            violations.join("\n")
+        );
+    }
+}
+
+/// Cargo manifest DAG lock: `oxdock-exec` must never depend on
+/// `oxdock-parser`, and `oxdock-binder` must never depend on
+/// `oxdock-process`, `oxdock-pty`, `oxdock-exec`, or `oxdock-core`,
+/// in any dependency table. Manifest text is scanned directly, so
+/// workspace-inherited (`workspace = true`) and target-specific
+/// entries fail alike, and the `Cargo.lock` transitive closure is
+/// walked so helper hops cannot smuggle a banned edge. A stray
+/// comment naming a banned crate fails closed, which keeps the
+/// gate conservative.
+#[cfg_attr(miri, ignore = "scans workspace manifests on host filesystem")]
+#[test]
+fn cargo_dag_locked() {
+    let resolver = repo_resolver();
+    let read_manifest = |rel: &str| {
+        let path = resolver
+            .root()
+            .join(rel)
+            .expect("manifest joins under repo root");
+        resolver
+            .read_to_string(&path)
+            .expect("manifest reads cleanly")
+    };
+    let exec_manifest = read_manifest("crates/oxdock-exec/Cargo.toml");
+    for banned in ["oxdock-parser", "oxdock_parser"] {
+        assert!(
+            !exec_manifest.contains(banned),
+            "oxdock-exec must never depend on {banned}"
+        );
+    }
+    let binder_manifest = read_manifest("crates/oxdock-binder/Cargo.toml");
+    for banned in [
+        "oxdock-process",
+        "oxdock_process",
+        "oxdock-pty",
+        "oxdock_pty",
+        "oxdock-exec",
+        "oxdock_exec",
+        "oxdock-core",
+        "oxdock_core",
+    ] {
+        assert!(
+            !binder_manifest.contains(banned),
+            "oxdock-binder must never depend on {banned}"
+        );
+    }
+    // Transitive closure: direct manifest text misses helper hops
+    // (`exec -> helper -> parser`), so walk the resolved
+    // `Cargo.lock` package graph. Two parser paths are sanctioned
+    // and recorded here: `exec -> oxdock-binder -> parser`
+    // (binder consumes parser steps by design while exec never
+    // names the parser crate) and the pre-existing `exec ->
+    // oxdock-process -> parser` edge (process already depends on
+    // the parser today; exec links process for the manager
+    // abstraction, never for parsing). Any other direct dep of
+    // exec that reaches the parser is a smuggled edge and fails.
+    let lock_text = read_manifest("Cargo.lock");
+    let lock_graph = parse_lock_graph(&lock_text);
+    let exec_direct = lock_graph.get("oxdock-exec").cloned().unwrap_or_default();
+    assert!(
+        !exec_direct.iter().any(|d| d == "oxdock-parser"),
+        "oxdock-exec must never depend on oxdock-parser directly"
+    );
+    for direct in &exec_direct {
+        if direct == "oxdock-binder" || direct == "oxdock-process" {
+            continue;
+        }
+        assert!(
+            !lock_reaches(&lock_graph, direct, "oxdock-parser"),
+            "oxdock-exec must never reach oxdock-parser outside oxdock-binder (via {direct})"
+        );
+    }
+    for banned in ["oxdock-process", "oxdock-pty", "oxdock-exec", "oxdock-core"] {
+        assert!(
+            !lock_reaches(&lock_graph, "oxdock-binder", banned),
+            "oxdock-binder must never reach {banned} transitively"
+        );
+    }
+}
+
+/// Parse `Cargo.lock` into a package-to-dependencies map. Only
+/// `[[package]]` `name` and `dependencies` lines are observed; dep
+/// entries reduce to their leading name token (before any version
+/// or source suffix), so path and registry edges resolve alike.
+fn parse_lock_graph(lock_text: &str) -> BTreeMap<String, Vec<String>> {
+    let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut current: Option<String> = None;
+    let mut in_deps = false;
+    for raw in lock_text.lines() {
+        let line = raw.trim();
+        if line == "[[package]]" {
+            if let Some(name) = current.take() {
+                graph.entry(name).or_default();
+            }
+            in_deps = false;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("name = ") {
+            let name = rest.trim().trim_matches('"').to_string();
+            current = Some(name);
+            in_deps = false;
+            continue;
+        }
+        if line.starts_with("dependencies = [") {
+            in_deps = true;
+            if line.ends_with(']') {
+                in_deps = false;
+            }
+            continue;
+        }
+        if in_deps {
+            if line.starts_with(']') {
+                in_deps = false;
+                continue;
+            }
+            let entry = line.trim().trim_matches([',', '"']);
+            let dep = entry.split_whitespace().next().unwrap_or("").to_string();
+            if !dep.is_empty()
+                && let Some(ref name) = current
+            {
+                graph.entry(name.clone()).or_default().push(dep);
+            }
+        }
+    }
+    if let Some(name) = current {
+        graph.entry(name).or_default();
+    }
+    graph
+}
+
+/// True when `banned` is reachable from `root` through the lock
+/// graph (root itself counts when it equals `banned`).
+fn lock_reaches(graph: &BTreeMap<String, Vec<String>>, root: &str, banned: &str) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![root.to_string()];
+    while let Some(name) = stack.pop() {
+        if name == banned {
+            return true;
+        }
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        if let Some(deps) = graph.get(&name) {
+            for dep in deps {
+                if !seen.contains(dep) {
+                    stack.push(dep.clone());
+                }
+            }
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------

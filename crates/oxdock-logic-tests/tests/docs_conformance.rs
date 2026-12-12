@@ -21,7 +21,11 @@ const FENCE_DOCUMENTS: &[&str] = &[README_NAME, OXDOCK_README_NAME];
 /// reference) and from the plugin table (HostModule fences need their
 /// modules and network): these crates document leaf vocabulary, so
 /// plain execution proves their fences.
-const CRATE_FENCE_DOCUMENTS: &[&str] = &["crates/oxdock-types/README.md"];
+const CRATE_FENCE_DOCUMENTS: &[&str] = &[
+    "crates/oxdock-types/README.md",
+    "crates/oxdock-binder/README.md",
+    "crates/oxdock-exec/README.md",
+];
 const ANCHOR_DOCUMENTS: &[&str] = &[README_NAME, OXDOCK_README_NAME, CRATE_DOCS_NAME];
 
 fn repo_root() -> Result<String> {
