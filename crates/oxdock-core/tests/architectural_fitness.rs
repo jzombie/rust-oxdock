@@ -355,8 +355,9 @@ fn lex(source: &str) -> Vec<(usize, Tok)> {
 // Test-span classification.
 // ---------------------------------------------------------------------------
 
-/// Out-of-file test modules from `mod.rs` style declarations:
-/// `#[cfg(test)] mod NAME;` names a whole test-scoped file.
+/// Out-of-file test modules from `mod.rs` or crate-root `lib.rs`
+/// declarations: `#[cfg(test)] mod NAME;` names a whole test-scoped
+/// file.
 fn find_test_mods(tokens: &[(usize, Tok)]) -> Vec<String> {
     let mut mods = Vec::new();
     let mut i = 0;
@@ -476,12 +477,29 @@ fn any_ident_uses(tokens: &[CTok], name: &str) -> Vec<usize> {
         .collect()
 }
 
-/// Basename of a collected rel path (`binder/typing.rs` trims to
-/// `typing.rs`), so per-file allowlists stay consistent when modules
-/// move from `oxdock-core/src` into `oxdock-binder/src` or
-/// `oxdock-exec/src`. Violation messages keep the full rel.
-fn base_name(rel: &str) -> &str {
-    rel.rsplit('/').next().unwrap_or(rel)
+/// Crate-aware allowlist match for single-owner exemptions.
+/// Binder-owned modules (`closure.rs`, `typing.rs`, `type_binder.rs`,
+/// `static_check.rs`) match the core path or the `binder/` path after
+/// their migration cut, never an `exec/` path; executor-owned modules
+/// (`native.rs`, `state.rs`, `steps.rs`) match the core path or the
+/// `exec/` path, never a `binder/` path. A same-basename file in the
+/// wrong crate inherits no exemption. Violation messages keep the
+/// full rel.
+fn allowlisted(rel: &str, file: &str) -> bool {
+    if is_binder_owned(file) {
+        rel == file || rel.strip_prefix("binder/") == Some(file)
+    } else {
+        rel == file || rel.strip_prefix("exec/") == Some(file)
+    }
+}
+
+/// Modules whose single-owner exemptions travel with the binder.
+/// Every other allowlisted module travels with the executor.
+fn is_binder_owned(file: &str) -> bool {
+    matches!(
+        file,
+        "closure.rs" | "typing.rs" | "type_binder.rs" | "static_check.rs"
+    )
 }
 
 /// Capture the `{ ... }` body tokens of `struct NAME`, skipping
@@ -693,7 +711,7 @@ fn audit_fold_markers(rel: &str, tokens: &[CTok]) -> Vec<String> {
     }
     for (line, test, tok) in tokens {
         if matches!(tok, Tok::Ident(s) if s == "__from_macro")
-            && !(base_name(rel) == "closure.rs" && *test)
+            && !(allowlisted(rel, "closure.rs") && *test)
         {
             out.push(format!("Audit 2: banned `__from_macro` at line {line}"));
         }
@@ -704,7 +722,7 @@ fn audit_fold_markers(rel: &str, tokens: &[CTok]) -> Vec<String> {
     // wrapper call (positional check, so `use` imports, aliased
     // modules, and multi-segment paths like
     // `oxdock_parser::ast::flat_top_level_steps` all fail alike).
-    if base_name(rel) != "closure.rs" {
+    if !allowlisted(rel, "closure.rs") {
         for line in any_ident_uses(tokens, "fold_scope") {
             out.push(format!("Audit 2: banned `fold_scope` at line {line}"));
         }
@@ -774,7 +792,9 @@ fn audit_resolution(rel: &str, tokens: &[CTok]) -> Vec<String> {
     ];
     for symbol in symbols {
         let uses = prod_ident_uses(tokens, symbol);
-        let allowed = resolution_allowlist(symbol).contains(&base_name(rel));
+        let allowed = resolution_allowlist(symbol)
+            .iter()
+            .any(|file| allowlisted(rel, file));
         if allowed && uses.is_empty() {
             out.push(format!(
                 "Audit 3: stale allowlist entry `{symbol}` in {rel} with zero occurrences"
@@ -845,14 +865,14 @@ fn audit_resolution(rel: &str, tokens: &[CTok]) -> Vec<String> {
 /// for assertions; production spans may not.
 fn audit_single_owners(rel: &str, tokens: &[CTok]) -> Vec<String> {
     let mut out = Vec::new();
-    if base_name(rel) != "type_binder.rs" {
+    if !allowlisted(rel, "type_binder.rs") {
         for line in any_ident_uses(tokens, "collect_proof_bodies_step") {
             out.push(format!(
                 "single-owner: banned `collect_proof_bodies_step` at line {line}"
             ));
         }
     }
-    if base_name(rel) != "native.rs" {
+    if !allowlisted(rel, "native.rs") {
         let mut i = 0;
         while i < tokens.len() {
             if let (line, false, Tok::Ident(s)) = &tokens[i]
@@ -949,7 +969,7 @@ fn exec_state_allowlist() -> BTreeSet<&'static str> {
 /// unguarded.
 fn audit_exec_state(rel: &str, tokens: &[CTok]) -> Vec<String> {
     let mut out = Vec::new();
-    if base_name(rel) == "state.rs" {
+    if allowlisted(rel, "state.rs") {
         match struct_body(tokens, "ExecState") {
             None => out.push("Audit 4: `pub struct ExecState` definition not found".to_string()),
             Some(body) => {
@@ -1002,7 +1022,7 @@ fn audit_exec_state(rel: &str, tokens: &[CTok]) -> Vec<String> {
 /// capture and async payload passthrough).
 fn audit_step_ctx(rel: &str, tokens: &[CTok]) -> Vec<String> {
     let mut out = Vec::new();
-    if base_name(rel) != "steps.rs" {
+    if !allowlisted(rel, "steps.rs") {
         return out;
     }
     match struct_body(tokens, "StepCtx") {
@@ -1111,17 +1131,17 @@ fn bound_program_geometry_locked() {
         .expect("exec dir joins under manifest root");
     let mut files = BTreeMap::new();
     collect_rs_files(&resolver, &exec_dir, "", &mut files).expect("exec tree walks cleanly");
-    assert!(
-        files.len() >= 22,
-        "expected at least 22 exec files, found {}",
-        files.len()
-    );
+    // Non-empty per crate: the combined assertion after the shared
+    // walk pins the total audited surface, so migration cuts need
+    // no per-cut arithmetic edits as modules move out of core.
+    assert!(!files.is_empty(), "expected core exec files, found 0");
     // Shared enrollment: binder and exec sources join the same
     // collection, so every source-hygiene, resolution, and
-    // fold-marker audit walks all three roots together. Basename
-    // allowlist matching keeps per-file exemptions consistent
-    // when modules move across crates. Prefixed rels keep
-    // violation messages unambiguous across same-named files.
+    // fold-marker audit walks all three roots together.
+    // Crate-aware allowlist matching keeps per-file exemptions tied
+    // to the owning crate when modules move across crates. Prefixed
+    // rels keep violation messages unambiguous across same-named
+    // files.
     {
         let repo = repo_resolver();
         for (dir_rel, prefix) in [
@@ -1142,13 +1162,25 @@ fn bound_program_geometry_locked() {
             files.extend(extra);
         }
     }
+    // Combined floor across all three roots (20 core plus 1 binder
+    // plus 3 exec at §8.21): moved files stay counted, so a cut
+    // that drops a file anywhere fails instead of silently
+    // shrinking the audited surface.
+    assert!(
+        files.len() >= 24,
+        "expected at least 24 files across core plus binder plus exec, found {}",
+        files.len()
+    );
     // Out-of-file test modules: `#[cfg(test)] mod NAME;` in any
-    // `mod.rs` marks the whole `NAME.rs` file test-scoped.
+    // `mod.rs` or crate-root `lib.rs` marks the whole `NAME.rs`
+    // file test-scoped. The declaring file's directory prefix
+    // (`""`, `"binder/"`, `"exec/"`) carries over, so migrated
+    // test modules never misclassify as production code.
     let mut test_files = BTreeSet::new();
     let mut lexed: BTreeMap<String, Vec<(usize, Tok)>> = BTreeMap::new();
     for (rel, source) in &files {
         let tokens = lex(source);
-        if rel.ends_with("mod.rs") {
+        if rel.ends_with("mod.rs") || rel.ends_with("lib.rs") {
             for name in find_test_mods(&tokens) {
                 let dir = rel
                     .rsplit_once('/')

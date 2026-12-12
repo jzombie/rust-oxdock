@@ -12,6 +12,26 @@ extern crate self as oxdock_exec;
 use oxdock_binder::BoundProgramView;
 use oxdock_process::ProcessManager;
 
+/// Capture-sink construction over the shared spill buffer.
+///
+/// Moved here from `oxdock-core` as the first §8 migration cut:
+/// the spill thresholds plus constructor live with the executor,
+/// and core re-exports the module so existing paths keep working.
+/// Hidden until the driver migrates: this is cross-crate facade
+/// plumbing, not a stable public surface.
+#[doc(hidden)]
+pub mod capture;
+
+/// Canonical DSL names of the compiled-in STD functions.
+///
+/// Moved here from `oxdock-core` as the first §8 migration cut:
+/// the single source of truth for registry names lives with the
+/// executor, and core re-exports the module so existing paths
+/// keep working. Hidden until the driver migrates: this is
+/// cross-crate facade plumbing, not a stable public surface.
+#[doc(hidden)]
+pub mod function_names;
+
 /// Execute a sealed bound program view.
 ///
 /// Placeholder for the bound driver that moves here from

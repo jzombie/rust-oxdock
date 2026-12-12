@@ -1513,6 +1513,7 @@ dependencies = [
  "oxdock-binder",
  "oxdock-diagnostics",
  "oxdock-fs",
+ "oxdock-pipe",
  "oxdock-process",
  "oxdock-types",
 ]

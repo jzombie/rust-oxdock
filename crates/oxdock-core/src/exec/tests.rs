@@ -4666,6 +4666,19 @@ mod escape_props {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn capture_thresholds_stay_small_under_test_harness() {
+    // Cross-crate pin: `oxdock-exec` sets `cfg(test)` only for its own
+    // test target, never when built as our dependency, so the small
+    // thresholds arrive through `oxdock-exec/test-harness` (forwarded
+    // by our dev-dependencies plus our own `test-harness` feature).
+    // Without that forwarding every spill test below silently runs
+    // against the 8 MiB production spill threshold and the 100 MiB
+    // backlog cap. This pin fails loudly instead.
+    assert_eq!(super::capture::SPILL_THRESHOLD, 1024 * 1024);
+    assert_eq!(super::capture::MAX_BACKLOG, 2 * 1024 * 1024);
+}
+
+#[test]
 #[cfg(not(miri))]
 fn spill_buffer_stays_in_memory_below_threshold() {
     use super::capture::{SPILL_THRESHOLD, new_spill_buffer};

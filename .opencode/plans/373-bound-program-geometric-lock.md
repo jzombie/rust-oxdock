@@ -1526,3 +1526,56 @@ for iteration declarations:
   clean, `cargo fmt --check` clean,
   `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
   clean.
+
+### 8.21 First migration cut: capture plus function_names into oxdock-exec (done, uncommitted)
+
+- Moved the two zero-coupling leaves verbatim from
+  `crates/oxdock-core/src/exec/` into `crates/oxdock-exec/src/`:
+  `capture.rs` (spill thresholds plus `new_spill_buffer`,
+  `oxdock-pipe` only) and `function_names.rs` (canonical STD
+  registry-name constants, zero imports). Visibility widened
+  from `pub(super)` to `pub` on the capture items so the facade
+  can reach them; the constants were already `pub`. Fixed two
+  doc-only drifts in transit: the stale `:` colons in the
+  capture header and the `super::HostRegistration` doc link in
+  `function_names.rs` (now plain ticks, since the executor owns
+  no `HostRegistration` yet and rustdoc denies broken links).
+- Core keeps every consumer path stable through facade
+  re-exports in `crates/oxdock-core/src/exec/mod.rs`
+  (`pub(crate) use oxdock_exec::capture;` plus
+  `pub(crate) use oxdock_exec::function_names;`), so
+  `handlers.rs`, `native.rs`, `diagnostics.rs`, and `tests.rs`
+  compile unchanged. Originals deleted from core.
+- Added `oxdock-pipe` to `oxdock-exec` deps (pipe needs only
+  diagnostics plus fs, so the transitive DAG lock stays green:
+  no new parser path). Marked both modules `#[doc(hidden)]`
+  while they serve as cross-crate facade plumbing.
+- Kept the 1 MiB test thresholds across the crate boundary: Rust
+  sets `cfg(test)` only for the crate under test, never for its
+  dependencies, so `capture.rs` gates on
+  `any(test, feature = "test-harness")` with a new `test-harness`
+  feature on `oxdock-exec`. `oxdock-core` forwards it from its own
+  `test-harness` feature plus its dev-dependencies, so core tests
+  (and Miri) keep 1 MiB spill plus 2 MiB backlog while production
+  keeps 8 MiB plus 100 MiB. New pin
+  `capture_thresholds_stay_small_under_test_harness` fails loudly
+  on any forwarding drift.
+- Replaced `base_name(rel)` allowlist matching with crate-aware
+  `allowlisted(rel, file)` plus an `is_binder_owned` table:
+  binder-owned exemptions (`closure`, `typing`, `type_binder`,
+  `static_check`) match the core path or the `binder/` path only,
+  executor-owned ones (`native`, `state`, `steps`) the core path
+  or the `exec/` path only, so a same-basename file in the wrong
+  crate inherits nothing. Out-of-file test discovery now scans
+  `mod.rs` plus crate-root `lib.rs` with directory-prefix
+  preservation. The core-only file floor is now a non-empty
+  assertion plus a combined three-root floor (`>= 24` at §8.21),
+  so future cuts need no arithmetic edits.
+- Verified: `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test -p oxdock-core --test architectural_fitness`
+  22 passed, `cargo test --workspace --tests --no-fail-fast` green
+  3180 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `cargo fmt --check` clean,
+  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.
