@@ -32,16 +32,24 @@ use super::function_names::{
 };
 use super::type_binder::DefSite;
 
-// The pipeline `EXIT` request diagnostic lives in `oxdock-exec`.
-// The re-exports keep every
-// `super::diagnostics::eval_exit_requested` path resolving while
-// the code has one owner.
-pub use oxdock_exec::exit::{KEY_EVAL_EXIT_REQUESTED, eval_exit_requested};
-// The chunk-read failure diagnostic lives in `oxdock-exec` with its
-// production caller. The re-export keeps every
-// `super::diagnostics::eval_read_file_failed` path resolving while
-// the code has one owner.
-pub use oxdock_exec::fs_ops::{KEY_DSL_EVAL_READ_FILE_FAILED, eval_read_file_failed};
+// The pipeline `EXIT` request, chunk-read failure, and
+// host-function argument diagnostics live in the `oxdock-exec`
+// diagnostics owner. The re-exports keep every
+// `super::diagnostics::*` path (including the macro-generated
+// `::oxdock_core::exec::diagnostics::` paths) resolving while the
+// code has one owner.
+pub use oxdock_exec::diagnostics::{
+    KEY_DSL_EVAL_READ_FILE_FAILED, KEY_DSL_FUNC_ARG_ARITY_EXACT, KEY_DSL_FUNC_ARG_ARITY_RANGE,
+    KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM, KEY_DSL_FUNC_ARG_MUST_BE_BOOL,
+    KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING, KEY_DSL_FUNC_ARG_MUST_BE_FINITE,
+    KEY_DSL_FUNC_ARG_MUST_BE_HANDLE, KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF,
+    KEY_DSL_FUNC_ARG_MUST_BE_PIPE, KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE,
+    KEY_DSL_FUNC_ARG_MUST_BE_STRING, KEY_EVAL_EXIT_REQUESTED, eval_exit_requested,
+    eval_read_file_failed, func_arg_arity_exact, func_arg_arity_range, func_arg_expects_custom,
+    func_arg_must_be_bool, func_arg_must_be_bool_or_string, func_arg_must_be_finite,
+    func_arg_must_be_handle, func_arg_must_be_one_of, func_arg_must_be_pipe,
+    func_arg_must_be_semaphore, func_arg_must_be_string,
+};
 
 /// Structured field keys. Single spelling for the whole module:
 /// constructors reference these, never literals, so a field rename is
@@ -133,7 +141,6 @@ const FIELD_TOOL: &str = "tool";
 const FIELD_TYPE: &str = "type";
 const FIELD_TYPES: &str = "types";
 const FIELD_UNIT: &str = "unit";
-const FIELD_VALUE: &str = "value";
 const FIELD_VAR: &str = "var";
 const FIELD_VERB: &str = "verb";
 const FIELD_WHAT: &str = "what";
@@ -1222,198 +1229,6 @@ pub fn func_unknown(name: &str) -> Diagnostic {
         KEY_DSL_FUNC_UNKNOWN,
         message,
         Diagnostic::make_fields(&[(FIELD_NAME, name)]),
-    )
-}
-
-pub const KEY_DSL_FUNC_ARG_ARITY_EXACT: &str = "dsl.func.arg_arity_exact";
-
-/// Exact arity mismatch at a host-function call site. Takes the
-/// caller-rendered base name and the expected/got counts; joining
-/// lives here. Single owner for the macro-generated arity check so
-/// the message stays byte-identical to the retired `bail!`.
-pub fn func_arg_arity_exact(func: &str, expected: usize, got: usize) -> Diagnostic {
-    let message = format!("{func}() expects {expected} argument(s), got {got}");
-    Diagnostic::new(
-        KEY_DSL_FUNC_ARG_ARITY_EXACT,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_FUNCTION, func),
-            (FIELD_EXPECTED, &expected.to_string()),
-            (FIELD_GOT, &got.to_string()),
-        ]),
-    )
-}
-
-pub const KEY_DSL_FUNC_ARG_ARITY_RANGE: &str = "dsl.func.arg_arity_range";
-
-/// Ranged arity mismatch (trailing optional MAP params). Takes the
-/// caller-rendered base name and the required/max/got counts.
-pub fn func_arg_arity_range(func: &str, min: usize, max: usize, got: usize) -> Diagnostic {
-    let message = format!("{func}() expects {min} to {max} argument(s), got {got}");
-    Diagnostic::new(
-        KEY_DSL_FUNC_ARG_ARITY_RANGE,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_FUNCTION, func),
-            (FIELD_MIN, &min.to_string()),
-            (FIELD_MAX, &max.to_string()),
-            (FIELD_GOT, &got.to_string()),
-        ]),
-    )
-}
-
-pub const KEY_DSL_FUNC_ARG_MUST_BE_STRING: &str = "dsl.func.arg_must_be_string";
-
-/// String extractor mismatch. Takes the function and parameter names;
-/// quoting lives here.
-pub fn func_arg_must_be_string(func: &str, param: &str) -> Diagnostic {
-    let message = format!("{func}() argument `${param}` must be a STRING");
-    Diagnostic::new(
-        KEY_DSL_FUNC_ARG_MUST_BE_STRING,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FUNCTION, func), (FIELD_PARAM, param)]),
-    )
-}
-
-pub const KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF: &str = "dsl.func.arg_must_be_one_of";
-
-/// Closed value-set mismatch. Takes the function and parameter names,
-/// the admitted values, and the received string; joining and quoting
-/// live here.
-pub fn func_arg_must_be_one_of(func: &str, param: &str, allowed: &[&str], got: &str) -> Diagnostic {
-    let joined = allowed.join(", ");
-    let message = format!("{func}() argument `${param}` must be one of: {joined}, got {got:?}");
-    Diagnostic::new(
-        KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_FUNCTION, func),
-            (FIELD_PARAM, param),
-            (FIELD_ALLOWED, &joined),
-            (FIELD_GOT, got),
-        ]),
-    )
-}
-
-pub const KEY_DSL_FUNC_ARG_MUST_BE_FINITE: &str = "dsl.func.arg_must_be_finite";
-
-/// Non-finite float. Takes the function and parameter names plus the
-/// offending value; debug rendering lives here.
-pub fn func_arg_must_be_finite(func: &str, param: &str, value: f64) -> Diagnostic {
-    let message = format!("{func}() argument `${param}` must be finite, found FLOAT ({value:?})");
-    Diagnostic::new(
-        KEY_DSL_FUNC_ARG_MUST_BE_FINITE,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_FUNCTION, func),
-            (FIELD_PARAM, param),
-            (FIELD_VALUE, &format!("{value:?}")),
-        ]),
-    )
-}
-
-pub const KEY_DSL_FUNC_ARG_MUST_BE_BOOL: &str = "dsl.func.arg_must_be_bool";
-
-/// Bool extractor mismatch on a string value. Takes the function and
-/// parameter names plus the received string; quoting lives here.
-pub fn func_arg_must_be_bool(func: &str, param: &str, got: &str) -> Diagnostic {
-    let message = format!("{func}() argument `${param}` must be a Bool, found {got:?}");
-    Diagnostic::new(
-        KEY_DSL_FUNC_ARG_MUST_BE_BOOL,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_FUNCTION, func),
-            (FIELD_PARAM, param),
-            (FIELD_GOT, got),
-        ]),
-    )
-}
-
-pub const KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING: &str = "dsl.func.arg_must_be_bool_or_string";
-
-/// Bool extractor mismatch on a non-string word. Takes the function
-/// and parameter names plus the offending word; debug rendering
-/// lives here.
-pub fn func_arg_must_be_bool_or_string(func: &str, param: &str, got: &super::Value) -> Diagnostic {
-    let message = format!("{func}() argument `${param}` must be a Bool or String, found {got:?}");
-    Diagnostic::new(
-        KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_FUNCTION, func),
-            (FIELD_PARAM, param),
-            (FIELD_GOT, &format!("{got:?}")),
-        ]),
-    )
-}
-
-pub const KEY_DSL_FUNC_ARG_MUST_BE_PIPE: &str = "dsl.func.arg_must_be_pipe";
-
-/// Pipe extractor mismatch. Takes the function and parameter names
-/// plus the received type name.
-pub fn func_arg_must_be_pipe(func: &str, param: &str, got: &str) -> Diagnostic {
-    let message = format!("{func}() argument `${param}` must be a PIPE, got {got}");
-    Diagnostic::new(
-        KEY_DSL_FUNC_ARG_MUST_BE_PIPE,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_FUNCTION, func),
-            (FIELD_PARAM, param),
-            (FIELD_GOT, got),
-        ]),
-    )
-}
-
-pub const KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE: &str = "dsl.func.arg_must_be_semaphore";
-
-/// Semaphore extractor mismatch. Takes the function and parameter
-/// names plus the received type name.
-pub fn func_arg_must_be_semaphore(func: &str, param: &str, got: &str) -> Diagnostic {
-    let message = format!("{func}() argument `${param}` must be a SEMAPHORE, got {got}");
-    Diagnostic::new(
-        KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_FUNCTION, func),
-            (FIELD_PARAM, param),
-            (FIELD_GOT, got),
-        ]),
-    )
-}
-
-pub const KEY_DSL_FUNC_ARG_MUST_BE_HANDLE: &str = "dsl.func.arg_must_be_handle";
-
-/// Handle extractor mismatch. Takes the function and parameter names
-/// plus the received type name.
-pub fn func_arg_must_be_handle(func: &str, param: &str, got: &str) -> Diagnostic {
-    let message = format!("{func}() argument `${param}` must be a HANDLE, got {got}");
-    Diagnostic::new(
-        KEY_DSL_FUNC_ARG_MUST_BE_HANDLE,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_FUNCTION, func),
-            (FIELD_PARAM, param),
-            (FIELD_GOT, got),
-        ]),
-    )
-}
-
-pub const KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM: &str = "dsl.func.arg_expects_custom";
-
-/// Custom payload extractor mismatch. Takes the function and
-/// parameter names plus the expected descriptor name and the
-/// received type name.
-pub fn func_arg_expects_custom(func: &str, param: &str, expected: &str, got: &str) -> Diagnostic {
-    let message = format!("{func}() argument `${param}` expects a {expected} value, got {got}");
-    Diagnostic::new(
-        KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_FUNCTION, func),
-            (FIELD_PARAM, param),
-            (FIELD_EXPECTED, expected),
-            (FIELD_GOT, got),
-        ]),
     )
 }
 

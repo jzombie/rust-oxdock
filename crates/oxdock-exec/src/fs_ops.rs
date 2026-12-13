@@ -1,38 +1,16 @@
 //! Filesystem helpers over `WorkspaceFs`: recursive copy, directory
 //! listing, and streaming content hashing.
 //!
-//! The chunk-read failure diagnostic lives here with its caller,
-//! so the key predicate has one owner. `FIELD_REASON` spells the
-//! same `"reason"` wire field used by the remaining core
-//! diagnostics; core builds read-file failure diagnostics only
-//! through the re-exported constructor below.
+//! The chunk-read failure diagnostic lives in the executor
+//! diagnostics owner; this module re-exports it so the established
+//! `fs_ops::` paths keep resolving.
 
-use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
+use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{EntryKind, GuardedPath, WorkspaceFs, to_forward_slashes};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 
-/// Structured `reason` field key for the read-file failure
-/// diagnostic. Mirrors the core diagnostics spelling.
-const FIELD_REASON: &str = "reason";
-
-pub const KEY_DSL_EVAL_READ_FILE_FAILED: &str = "dsl.eval.read_file_failed";
-
-/// `READ` chunk-read failure. Takes the underlying I/O failure; the
-/// static wording lives here so call sites pass no prose. Bare outer
-/// context plus chained source.
-pub fn eval_read_file_failed(reason: &std::io::Error) -> Diagnostic {
-    let reason_text = format!("{reason}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_READ_FILE_FAILED,
-        "failed to read from file".to_string(),
-        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new(std::io::Error::new(
-        reason.kind(),
-        reason.to_string(),
-    )))
-}
+pub use super::diagnostics::{KEY_DSL_EVAL_READ_FILE_FAILED, eval_read_file_failed};
 
 pub fn copy_entry(
     fs: &dyn WorkspaceFs,

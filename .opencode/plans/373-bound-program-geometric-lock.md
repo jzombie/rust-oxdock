@@ -1708,3 +1708,70 @@ for iteration declarations:
   `cargo clippy --workspace --all-targets --all-features -D warnings`
   clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
   clean.
+
+### 8.25 Fourth migration cut: func_arg diagnostics plus executor diagnostic consolidation (done, uncommitted)
+
+- Moved the eleven contiguous `func_arg_*` key plus constructor
+  pairs (arity exact and range, string, one-of, finite, bool,
+  bool-or-string, pipe, semaphore, handle, expects-custom) verbatim
+  from `crates/oxdock-core/src/exec/diagnostics.rs` into a new
+  `crates/oxdock-exec/src/diagnostics.rs` owner as `#[doc(hidden)]`
+  plumbing with a facade re-export in core, so every
+  `super::diagnostics::func_arg_*` path (including the
+  macro-generated `::oxdock_core::exec::diagnostics::` paths in
+  `oxdock-func-macro`) resolves unchanged. The block is the exact
+  plan-named exec diagnostics surface from Cut 1 and moves as one
+  contiguous range with byte-identical bodies apart from one
+  retarget: `&super::Value` becomes `&oxdock_types::Value`
+  (`Value` moved to types in Cut 1).
+- Consolidated the two earlier executor diagnostics into the new
+  owner: `KEY_EVAL_EXIT_REQUESTED` plus `eval_exit_requested`
+  plus `eval_exit_requested_code` from `exit.rs`, and
+  `KEY_DSL_EVAL_READ_FILE_FAILED` plus `eval_read_file_failed`
+  from `fs_ops.rs`, each moved byte-identical. `exit.rs` and
+  `fs_ops.rs` re-export their items from `super::diagnostics`,
+  and their internal callers (`exit_code_of_diag`, the `hash_path`
+  chunk-read mapping) resolve through the new owner, so every
+  established path (`oxdock_exec::exit::*`,
+  `oxdock_exec::fs_ops::*`, core `super::diagnostics::*`,
+  `super::exit::eval_exit_requested_code`) keeps working with
+  zero core edits. The executor now has one diagnostics owner
+  with one `FIELD_*` table covering all thirteen keys.
+- The ten structured field keys the consolidated owner uses live
+  as local mirrors in the executor, matching the earlier
+  `FIELD_CODE` and `FIELD_REASON` precedent. Core keeps its own
+  spellings for the remaining constructors and drops orphaned
+  `FIELD_VALUE` (its sole user moved with the block). No
+  cross-crate invariant exists because core builds these
+  diagnostics only through the re-exported constructors.
+- Tests in the executor: `func_arg_keys_are_stable` pins all
+  eleven wire strings, `executor_diagnostic_keys_are_distinct`
+  asserts all thirteen owned keys are listed and pairwise
+  distinct, and `func_arg_messages_render_at_owner` asserts the
+  exact message plus structured fields for every one of the
+  eleven constructors (including the `Value` debug rendering and
+  the non-finite float). Core keeps its key plus message
+  coverage, which now resolves through the facade.
+- The choke-point audit needs no new entry: its scope is handler
+  sources, and diagnostics is outside that scope. The fitness test
+  needs no edit: it names no diagnostics allowlist entries, and the
+  new executor file inherits coverage through the combined walk.
+- Remediation: the first pass spliced the §8.25 record between
+  the §8.24 header and its body and miscounted the surface as
+  ten pairs instead of eleven. Restored §8.24 intact, moved the
+  §8.25 record to the file end, and corrected the count to
+  thirteen after consolidation. The first pass also left a stray
+  `#[doc(hidden)]` inside the new file plus unformatted test
+  lines; both fixed.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 12 passed, integration 1
+  passed), `cargo test -p oxdock-core --lib` 851 passed 0 failed,
+  `cargo test -p oxdock-core --test architectural_fitness`
+  22 passed, `cargo test -p oxdock-logic-tests --test
+  docs_conformance` 10 passed, `cargo test --workspace --tests
+  --no-fail-fast` green 3186 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean. The single `oxdock-fs` anchor failure seen in the
+  superseded mid-edit run passes on the final tree, confirming a
+  filesystem-isolation flake unrelated to this cut.

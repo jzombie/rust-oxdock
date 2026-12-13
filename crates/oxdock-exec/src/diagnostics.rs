@@ -1,0 +1,474 @@
+//! Executor diagnostics for the bound executor: host-function
+//! argument failures, the keyed pipeline exit request, and the
+//! chunk-read failure.
+//!
+//! One constructor per failure shape. Stable keys, structured
+//! fields, and whole-sentence templates. Call sites pass decoded
+//! values, never `format!` strings; joining and quoting live here.
+//! The field keys below spell the same wire fields used by the
+//! remaining core diagnostics. Core builds these diagnostics only
+//! through the re-exported constructors, so each spelling has one
+//! owner.
+
+use oxdock_diagnostics::Diagnostic;
+use oxdock_types::{KEYWORD_EXIT, Value};
+
+/// Structured field keys used by the constructors below.
+const FIELD_ALLOWED: &str = "allowed";
+const FIELD_CODE: &str = "code";
+const FIELD_EXPECTED: &str = "expected";
+const FIELD_FUNCTION: &str = "function";
+const FIELD_GOT: &str = "got";
+const FIELD_MAX: &str = "max";
+const FIELD_MIN: &str = "min";
+const FIELD_PARAM: &str = "param";
+const FIELD_REASON: &str = "reason";
+const FIELD_VALUE: &str = "value";
+
+pub const KEY_DSL_FUNC_ARG_ARITY_EXACT: &str = "dsl.func.arg_arity_exact";
+
+/// Exact arity mismatch at a host-function call site. Takes the
+/// caller-rendered base name and the expected/got counts; joining
+/// lives here. Single owner for the macro-generated arity check so
+/// the message stays byte-identical to the retired `bail!`.
+pub fn func_arg_arity_exact(func: &str, expected: usize, got: usize) -> Diagnostic {
+    let message = format!("{func}() expects {expected} argument(s), got {got}");
+    Diagnostic::new(
+        KEY_DSL_FUNC_ARG_ARITY_EXACT,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_EXPECTED, &expected.to_string()),
+            (FIELD_GOT, &got.to_string()),
+        ]),
+    )
+}
+
+pub const KEY_DSL_FUNC_ARG_ARITY_RANGE: &str = "dsl.func.arg_arity_range";
+
+/// Ranged arity mismatch (trailing optional MAP params). Takes the
+/// caller-rendered base name and the required/max/got counts.
+pub fn func_arg_arity_range(func: &str, min: usize, max: usize, got: usize) -> Diagnostic {
+    let message = format!("{func}() expects {min} to {max} argument(s), got {got}");
+    Diagnostic::new(
+        KEY_DSL_FUNC_ARG_ARITY_RANGE,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_MIN, &min.to_string()),
+            (FIELD_MAX, &max.to_string()),
+            (FIELD_GOT, &got.to_string()),
+        ]),
+    )
+}
+
+pub const KEY_DSL_FUNC_ARG_MUST_BE_STRING: &str = "dsl.func.arg_must_be_string";
+
+/// String extractor mismatch. Takes the function and parameter names;
+/// quoting lives here.
+pub fn func_arg_must_be_string(func: &str, param: &str) -> Diagnostic {
+    let message = format!("{func}() argument `${param}` must be a STRING");
+    Diagnostic::new(
+        KEY_DSL_FUNC_ARG_MUST_BE_STRING,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, func), (FIELD_PARAM, param)]),
+    )
+}
+
+pub const KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF: &str = "dsl.func.arg_must_be_one_of";
+
+/// Closed value-set mismatch. Takes the function and parameter names,
+/// the admitted values, and the received string; joining and quoting
+/// live here.
+pub fn func_arg_must_be_one_of(func: &str, param: &str, allowed: &[&str], got: &str) -> Diagnostic {
+    let joined = allowed.join(", ");
+    let message = format!("{func}() argument `${param}` must be one of: {joined}, got {got:?}");
+    Diagnostic::new(
+        KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_PARAM, param),
+            (FIELD_ALLOWED, &joined),
+            (FIELD_GOT, got),
+        ]),
+    )
+}
+
+pub const KEY_DSL_FUNC_ARG_MUST_BE_FINITE: &str = "dsl.func.arg_must_be_finite";
+
+/// Non-finite float. Takes the function and parameter names plus the
+/// offending value; debug rendering lives here.
+pub fn func_arg_must_be_finite(func: &str, param: &str, value: f64) -> Diagnostic {
+    let message = format!("{func}() argument `${param}` must be finite, found FLOAT ({value:?})");
+    Diagnostic::new(
+        KEY_DSL_FUNC_ARG_MUST_BE_FINITE,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_PARAM, param),
+            (FIELD_VALUE, &format!("{value:?}")),
+        ]),
+    )
+}
+
+pub const KEY_DSL_FUNC_ARG_MUST_BE_BOOL: &str = "dsl.func.arg_must_be_bool";
+
+/// Bool extractor mismatch on a string value. Takes the function and
+/// parameter names plus the received string; quoting lives here.
+pub fn func_arg_must_be_bool(func: &str, param: &str, got: &str) -> Diagnostic {
+    let message = format!("{func}() argument `${param}` must be a Bool, found {got:?}");
+    Diagnostic::new(
+        KEY_DSL_FUNC_ARG_MUST_BE_BOOL,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_PARAM, param),
+            (FIELD_GOT, got),
+        ]),
+    )
+}
+
+pub const KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING: &str = "dsl.func.arg_must_be_bool_or_string";
+
+/// Bool extractor mismatch on a non-string word. Takes the function
+/// and parameter names plus the offending word; debug rendering
+/// lives here.
+pub fn func_arg_must_be_bool_or_string(func: &str, param: &str, got: &Value) -> Diagnostic {
+    let message = format!("{func}() argument `${param}` must be a Bool or String, found {got:?}");
+    Diagnostic::new(
+        KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_PARAM, param),
+            (FIELD_GOT, &format!("{got:?}")),
+        ]),
+    )
+}
+
+pub const KEY_DSL_FUNC_ARG_MUST_BE_PIPE: &str = "dsl.func.arg_must_be_pipe";
+
+/// Pipe extractor mismatch. Takes the function and parameter names
+/// plus the received type name.
+pub fn func_arg_must_be_pipe(func: &str, param: &str, got: &str) -> Diagnostic {
+    let message = format!("{func}() argument `${param}` must be a PIPE, got {got}");
+    Diagnostic::new(
+        KEY_DSL_FUNC_ARG_MUST_BE_PIPE,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_PARAM, param),
+            (FIELD_GOT, got),
+        ]),
+    )
+}
+
+pub const KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE: &str = "dsl.func.arg_must_be_semaphore";
+
+/// Semaphore extractor mismatch. Takes the function and parameter
+/// names plus the received type name.
+pub fn func_arg_must_be_semaphore(func: &str, param: &str, got: &str) -> Diagnostic {
+    let message = format!("{func}() argument `${param}` must be a SEMAPHORE, got {got}");
+    Diagnostic::new(
+        KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_PARAM, param),
+            (FIELD_GOT, got),
+        ]),
+    )
+}
+
+pub const KEY_DSL_FUNC_ARG_MUST_BE_HANDLE: &str = "dsl.func.arg_must_be_handle";
+
+/// Handle extractor mismatch. Takes the function and parameter names
+/// plus the received type name.
+pub fn func_arg_must_be_handle(func: &str, param: &str, got: &str) -> Diagnostic {
+    let message = format!("{func}() argument `${param}` must be a HANDLE, got {got}");
+    Diagnostic::new(
+        KEY_DSL_FUNC_ARG_MUST_BE_HANDLE,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_PARAM, param),
+            (FIELD_GOT, got),
+        ]),
+    )
+}
+
+pub const KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM: &str = "dsl.func.arg_expects_custom";
+
+/// Custom payload extractor mismatch. Takes the function and
+/// parameter names plus the expected descriptor name and the
+/// received type name.
+pub fn func_arg_expects_custom(func: &str, param: &str, expected: &str, got: &str) -> Diagnostic {
+    let message = format!("{func}() argument `${param}` expects a {expected} value, got {got}");
+    Diagnostic::new(
+        KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FUNCTION, func),
+            (FIELD_PARAM, param),
+            (FIELD_EXPECTED, expected),
+            (FIELD_GOT, got),
+        ]),
+    )
+}
+
+/// Stable key for the pipeline `EXIT` request diagnostic. Single
+/// spelling: the ctor and the code predicate reference this, never
+/// literals, so a key rename is one edit.
+pub const KEY_EVAL_EXIT_REQUESTED: &str = "dsl.eval.exit_requested";
+
+/// Pipeline `EXIT` request. Takes the numeric code; the message matches
+/// the historic carrier text byte-identically and the code rides as the
+/// `code` field. No `ExitRequest` source rides along: the key plus field
+/// carry the code (recognized by both exit-code walkers), so `{err:#}`
+/// renders the message once instead of duplicating it behind an
+/// identical source node.
+pub fn eval_exit_requested(code: i64) -> Diagnostic {
+    let code_text = code.to_string();
+    Diagnostic::new(
+        KEY_EVAL_EXIT_REQUESTED,
+        format!("{KEYWORD_EXIT} requested with code {code}"),
+        Diagnostic::make_fields(&[(FIELD_CODE, &code_text)]),
+    )
+}
+
+/// Code carried by the keyed exit-requested diagnostic, if this node
+/// is one. The key-plus-field predicate lives here with the
+/// constructor, so both exit-code walkers delegate here instead of
+/// restating the strings. Reads the `code` field so the bare-exit
+/// relay needs no identical `ExitRequest` source node (which would
+/// duplicate `{err:#}`). Visible across crates; the module itself
+/// stays `#[doc(hidden)]`.
+pub fn eval_exit_requested_code(diag: &Diagnostic) -> Option<i64> {
+    if diag.key() != KEY_EVAL_EXIT_REQUESTED {
+        return None;
+    }
+    diag.fields().get(FIELD_CODE)?.parse::<i64>().ok()
+}
+
+pub const KEY_DSL_EVAL_READ_FILE_FAILED: &str = "dsl.eval.read_file_failed";
+
+/// `READ` chunk-read failure. Takes the underlying I/O failure; the
+/// static wording lives here so call sites pass no prose. Bare outer
+/// context plus chained source.
+pub fn eval_read_file_failed(reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_READ_FILE_FAILED,
+        "failed to read from file".to_string(),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new(std::io::Error::new(
+        reason.kind(),
+        reason.to_string(),
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn func_arg_keys_are_stable() {
+        assert_eq!(KEY_DSL_FUNC_ARG_ARITY_EXACT, "dsl.func.arg_arity_exact");
+        assert_eq!(KEY_DSL_FUNC_ARG_ARITY_RANGE, "dsl.func.arg_arity_range");
+        assert_eq!(
+            KEY_DSL_FUNC_ARG_MUST_BE_STRING,
+            "dsl.func.arg_must_be_string"
+        );
+        assert_eq!(
+            KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF,
+            "dsl.func.arg_must_be_one_of"
+        );
+        assert_eq!(
+            KEY_DSL_FUNC_ARG_MUST_BE_FINITE,
+            "dsl.func.arg_must_be_finite"
+        );
+        assert_eq!(KEY_DSL_FUNC_ARG_MUST_BE_BOOL, "dsl.func.arg_must_be_bool");
+        assert_eq!(
+            KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING,
+            "dsl.func.arg_must_be_bool_or_string"
+        );
+        assert_eq!(KEY_DSL_FUNC_ARG_MUST_BE_PIPE, "dsl.func.arg_must_be_pipe");
+        assert_eq!(
+            KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE,
+            "dsl.func.arg_must_be_semaphore"
+        );
+        assert_eq!(
+            KEY_DSL_FUNC_ARG_MUST_BE_HANDLE,
+            "dsl.func.arg_must_be_handle"
+        );
+        assert_eq!(
+            KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM,
+            "dsl.func.arg_expects_custom"
+        );
+    }
+
+    #[test]
+    fn executor_diagnostic_keys_are_distinct() {
+        let mut keys = vec![
+            KEY_DSL_FUNC_ARG_ARITY_EXACT,
+            KEY_DSL_FUNC_ARG_ARITY_RANGE,
+            KEY_DSL_FUNC_ARG_MUST_BE_STRING,
+            KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF,
+            KEY_DSL_FUNC_ARG_MUST_BE_FINITE,
+            KEY_DSL_FUNC_ARG_MUST_BE_BOOL,
+            KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING,
+            KEY_DSL_FUNC_ARG_MUST_BE_PIPE,
+            KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE,
+            KEY_DSL_FUNC_ARG_MUST_BE_HANDLE,
+            KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM,
+            KEY_EVAL_EXIT_REQUESTED,
+            KEY_DSL_EVAL_READ_FILE_FAILED,
+        ];
+        keys.sort_unstable();
+        let before = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), before, "every owned key is distinct");
+        assert_eq!(keys.len(), 13, "all thirteen owned keys are listed");
+    }
+
+    fn field(diag: &Diagnostic, name: &str) -> String {
+        diag.fields()
+            .get(name)
+            .unwrap_or_else(|| panic!("missing field {name}"))
+            .clone()
+    }
+
+    #[test]
+    fn func_arg_messages_render_at_owner() {
+        let diag = func_arg_arity_exact("F", 2, 3);
+        assert_eq!(diag.key(), KEY_DSL_FUNC_ARG_ARITY_EXACT);
+        assert_eq!(diag.message(), "F() expects 2 argument(s), got 3");
+        assert_eq!(field(&diag, "function"), "F");
+        assert_eq!(field(&diag, "expected"), "2");
+        assert_eq!(field(&diag, "got"), "3");
+
+        let diag = func_arg_arity_range("F", 1, 2, 3);
+        assert_eq!(diag.key(), KEY_DSL_FUNC_ARG_ARITY_RANGE);
+        assert_eq!(diag.message(), "F() expects 1 to 2 argument(s), got 3");
+        assert_eq!(field(&diag, "function"), "F");
+        assert_eq!(field(&diag, "min"), "1");
+        assert_eq!(field(&diag, "max"), "2");
+        assert_eq!(field(&diag, "got"), "3");
+
+        let diag = func_arg_must_be_string("F", "p");
+        assert_eq!(diag.key(), KEY_DSL_FUNC_ARG_MUST_BE_STRING);
+        assert_eq!(diag.message(), "F() argument `$p` must be a STRING");
+        assert_eq!(field(&diag, "function"), "F");
+        assert_eq!(field(&diag, "param"), "p");
+
+        let diag = func_arg_must_be_one_of("F", "p", &["a", "b"], "c");
+        assert_eq!(diag.key(), KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF);
+        assert_eq!(
+            diag.message(),
+            "F() argument `$p` must be one of: a, b, got \"c\""
+        );
+        assert_eq!(field(&diag, "function"), "F");
+        assert_eq!(field(&diag, "param"), "p");
+        assert_eq!(field(&diag, "allowed"), "a, b");
+        assert_eq!(field(&diag, "got"), "c");
+
+        let diag = func_arg_must_be_finite("F", "p", f64::INFINITY);
+        assert_eq!(diag.key(), KEY_DSL_FUNC_ARG_MUST_BE_FINITE);
+        assert_eq!(
+            diag.message(),
+            "F() argument `$p` must be finite, found FLOAT (inf)"
+        );
+        assert_eq!(field(&diag, "function"), "F");
+        assert_eq!(field(&diag, "param"), "p");
+        assert_eq!(field(&diag, "value"), "inf");
+
+        let diag = func_arg_must_be_bool("F", "p", "x");
+        assert_eq!(diag.key(), KEY_DSL_FUNC_ARG_MUST_BE_BOOL);
+        assert_eq!(
+            diag.message(),
+            "F() argument `$p` must be a Bool, found \"x\""
+        );
+        assert_eq!(field(&diag, "function"), "F");
+        assert_eq!(field(&diag, "param"), "p");
+        assert_eq!(field(&diag, "got"), "x");
+
+        let diag = func_arg_must_be_bool_or_string("F", "p", &Value::string("x".to_string()));
+        assert_eq!(diag.key(), KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING);
+        assert_eq!(
+            diag.message(),
+            "F() argument `$p` must be a Bool or String, found STRING(\"x\")"
+        );
+        assert_eq!(field(&diag, "function"), "F");
+        assert_eq!(field(&diag, "param"), "p");
+        assert_eq!(field(&diag, "got"), "STRING(\"x\")");
+
+        let diag = func_arg_must_be_pipe("F", "p", "STRING");
+        assert_eq!(diag.key(), KEY_DSL_FUNC_ARG_MUST_BE_PIPE);
+        assert_eq!(
+            diag.message(),
+            "F() argument `$p` must be a PIPE, got STRING"
+        );
+        assert_eq!(field(&diag, "function"), "F");
+        assert_eq!(field(&diag, "param"), "p");
+        assert_eq!(field(&diag, "got"), "STRING");
+
+        let diag = func_arg_must_be_semaphore("F", "p", "STRING");
+        assert_eq!(diag.key(), KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE);
+        assert_eq!(
+            diag.message(),
+            "F() argument `$p` must be a SEMAPHORE, got STRING"
+        );
+        assert_eq!(field(&diag, "function"), "F");
+        assert_eq!(field(&diag, "param"), "p");
+        assert_eq!(field(&diag, "got"), "STRING");
+
+        let diag = func_arg_must_be_handle("F", "p", "STRING");
+        assert_eq!(diag.key(), KEY_DSL_FUNC_ARG_MUST_BE_HANDLE);
+        assert_eq!(
+            diag.message(),
+            "F() argument `$p` must be a HANDLE, got STRING"
+        );
+        assert_eq!(field(&diag, "function"), "F");
+        assert_eq!(field(&diag, "param"), "p");
+        assert_eq!(field(&diag, "got"), "STRING");
+
+        let diag = func_arg_expects_custom("F", "p", "T", "STRING");
+        assert_eq!(diag.key(), KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM);
+        assert_eq!(
+            diag.message(),
+            "F() argument `$p` expects a T value, got STRING"
+        );
+        assert_eq!(field(&diag, "function"), "F");
+        assert_eq!(field(&diag, "param"), "p");
+        assert_eq!(field(&diag, "expected"), "T");
+        assert_eq!(field(&diag, "got"), "STRING");
+    }
+
+    #[test]
+    fn exit_requested_code_round_trips_at_owner() {
+        let diag = eval_exit_requested(7);
+        assert_eq!(diag.key(), KEY_EVAL_EXIT_REQUESTED);
+        assert_eq!(diag.message(), "EXIT requested with code 7");
+        assert_eq!(field(&diag, "code"), "7");
+        assert_eq!(eval_exit_requested_code(&diag), Some(7));
+        let other = func_arg_must_be_string("F", "p");
+        assert_eq!(eval_exit_requested_code(&other), None);
+    }
+
+    #[test]
+    fn read_file_failed_carries_reason_and_source() {
+        use std::error::Error as _;
+        let err = eval_read_file_failed(&std::io::Error::other("x"));
+        assert_eq!(err.key(), KEY_DSL_EVAL_READ_FILE_FAILED);
+        assert_eq!(err.message(), "failed to read from file");
+        assert_eq!(field(&err, "reason"), "x");
+        let source = err
+            .source()
+            .expect("chained io source")
+            .downcast_ref::<std::io::Error>()
+            .expect("source keeps its io type");
+        assert_eq!(source.kind(), std::io::ErrorKind::Other);
+    }
+}

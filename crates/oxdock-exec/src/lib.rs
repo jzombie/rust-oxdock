@@ -15,6 +15,14 @@ use oxdock_process::ProcessManager;
 #[doc(hidden)]
 pub mod capture;
 
+/// Executor diagnostics: stable keys plus constructors for
+/// host-function argument failures, the keyed exit request, and
+/// the chunk-read failure.
+///
+/// Internal detail, not a stable public surface.
+#[doc(hidden)]
+pub mod diagnostics;
+
 /// Canonical DSL names of the compiled-in STD functions.
 ///
 /// Internal detail, not a stable public surface.

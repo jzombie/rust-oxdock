@@ -4,12 +4,9 @@
 //! process exit status. The display string matches the historic message so
 //! existing assertions keep passing; new code should match on the type.
 //!
-//! The keyed exit-requested diagnostic lives here with the request
-//! type, so the code and its key predicate share one owner.
-//! `FIELD_CODE` spells the same `"code"` wire field used by the
-//! remaining core diagnostics; core builds keyed exit diagnostics
-//! only through the re-exported constructor below, so the two
-//! spellings cannot drift.
+//! The keyed exit-requested diagnostic plus its code predicate live in
+//! the executor diagnostics owner; this module re-exports them so the
+//! established `exit::` paths keep resolving.
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::sync::Arc;
@@ -17,44 +14,9 @@ use std::sync::Arc;
 use oxdock_diagnostics::Diagnostic;
 use oxdock_types::KEYWORD_EXIT;
 
-/// Stable key for the pipeline `EXIT` request diagnostic. Single
-/// spelling: the ctor and the code predicate reference this, never
-/// literals, so a key rename is one edit.
-pub const KEY_EVAL_EXIT_REQUESTED: &str = "dsl.eval.exit_requested";
-
-/// Structured `code` field key for the exit-requested diagnostic.
-/// Mirrors the `"code"` wire field in core diagnostics; both spell the
-/// same literal so keyed diagnostics built on either side read alike.
-const FIELD_CODE: &str = "code";
-
-/// Pipeline `EXIT` request. Takes the numeric code; the message matches
-/// the historic carrier text byte-identically and the code rides as the
-/// `code` field. No `ExitRequest` source rides along: the key plus field
-/// carry the code (recognized by both exit-code walkers), so `{err:#}`
-/// renders the message once instead of duplicating it behind an
-/// identical source node.
-pub fn eval_exit_requested(code: i64) -> Diagnostic {
-    let code_text = code.to_string();
-    Diagnostic::new(
-        KEY_EVAL_EXIT_REQUESTED,
-        format!("{KEYWORD_EXIT} requested with code {code}"),
-        Diagnostic::make_fields(&[(FIELD_CODE, &code_text)]),
-    )
-}
-
-/// Code carried by the keyed exit-requested diagnostic, if this node
-/// is one. The key-plus-field predicate lives here with the
-/// constructor, so both exit-code walkers delegate here instead of
-/// restating the strings. Reads the `code` field so the bare-exit
-/// relay needs no identical `ExitRequest` source node (which would
-/// duplicate `{err:#}`). Visible across crates; the module itself
-/// stays `#[doc(hidden)]`.
-pub fn eval_exit_requested_code(diag: &Diagnostic) -> Option<i64> {
-    if diag.key() != KEY_EVAL_EXIT_REQUESTED {
-        return None;
-    }
-    diag.fields().get(FIELD_CODE)?.parse::<i64>().ok()
-}
+pub use super::diagnostics::{
+    KEY_EVAL_EXIT_REQUESTED, eval_exit_requested, eval_exit_requested_code,
+};
 
 /// Pipeline exit request carrying the numeric code. Produced by `EXIT`,
 /// re-raised by `REMOTE` when the guest exits, and mapped to the process
@@ -127,7 +89,7 @@ pub fn exit_code_of_diag(err: &Diagnostic) -> Option<i64> {
             return Some(exit.code());
         }
         if let Some(diag) = node.downcast_ref::<Diagnostic>()
-            && let Some(code) = eval_exit_requested_code(diag)
+            && let Some(code) = super::diagnostics::eval_exit_requested_code(diag)
         {
             return Some(code);
         }
@@ -157,7 +119,7 @@ pub fn describe_exit_status(status: &std::process::ExitStatus) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExitRequest, eval_exit_requested, exit_code_of_diag};
+    use super::{ExitRequest, KEY_EVAL_EXIT_REQUESTED, eval_exit_requested, exit_code_of_diag};
     use std::sync::Arc;
 
     /// Bare cancelled-shaped carrier built without the core
@@ -222,9 +184,9 @@ mod tests {
     fn keyed_exit_requested_carries_code_without_source() {
         use std::error::Error as _;
         let diag = eval_exit_requested(7);
-        assert_eq!(diag.key(), super::KEY_EVAL_EXIT_REQUESTED);
+        assert_eq!(diag.key(), KEY_EVAL_EXIT_REQUESTED);
         assert_eq!(diag.message(), "EXIT requested with code 7");
-        assert_eq!(diag.fields().get(super::FIELD_CODE), Some(&"7".to_string()));
+        assert_eq!(diag.fields().get("code"), Some(&"7".to_string()));
         assert!(
             diag.source().is_none(),
             "no identical source to duplicate rendering"
