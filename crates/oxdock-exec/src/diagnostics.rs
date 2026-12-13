@@ -1,6 +1,7 @@
 //! Executor diagnostics for the bound executor: host-function
-//! argument and call failures, fail-closed bind guards, the keyed
-//! pipeline exit request, and the chunk-read failure.
+//! argument and call failures, fail-closed bind guards, task plus
+//! isolation guards, the keyed pipeline exit request, and the
+//! chunk-read failure.
 //!
 //! One constructor per failure shape. Stable keys, structured
 //! fields, and whole-sentence templates. Call sites pass decoded
@@ -11,10 +12,13 @@
 //! owner.
 
 use oxdock_diagnostics::Diagnostic;
-use oxdock_types::{KEYWORD_EXIT, KEYWORD_FUNC, Value};
+use oxdock_types::{
+    KEYWORD_CANCEL, KEYWORD_EXIT, KEYWORD_FUNC, KEYWORD_ISOLATED, KEYWORD_TIMEOUT, Value,
+};
 
 /// Structured field keys used by the constructors below.
 const FIELD_ALLOWED: &str = "allowed";
+const FIELD_BUDGET: &str = "budget";
 const FIELD_CODE: &str = "code";
 const FIELD_EXPECTED: &str = "expected";
 const FIELD_FLOW: &str = "flow";
@@ -424,6 +428,92 @@ pub fn eval_bind_unexecuted_func_return(func: &str) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_EVAL_CANCEL_GONE: &str = "dsl.eval.cancel_gone";
+/// `CANCEL` on a reaped or unknown task. Takes the bare variable
+/// name. One key covers the missing-entry and already-completed arms:
+/// both render the same sentence. No source rides along.
+pub fn eval_cancel_gone(var: &str) -> Diagnostic {
+    let message =
+        format!("{KEYWORD_CANCEL}: task '${var}' has already been awaited or does not exist");
+    Diagnostic::new(
+        KEY_DSL_EVAL_CANCEL_GONE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VAR, var)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_CANCEL_ALREADY: &str = "dsl.eval.cancel_already";
+
+/// `CANCEL` on an already-cancelled task. Takes the bare variable
+/// name. No source rides along.
+pub fn eval_cancel_already(var: &str) -> Diagnostic {
+    let message = format!("{KEYWORD_CANCEL}: task '${var}' was already cancelled");
+    Diagnostic::new(
+        KEY_DSL_EVAL_CANCEL_ALREADY,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VAR, var)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_TIMEOUT_DEADLINE: &str = "dsl.eval.timeout_deadline";
+
+/// `TIMEOUT` deadline firing. Takes the rendered budget; the typed
+/// diagnostic is the chain head in both arms (a bare diagnostic on
+/// the success path, a `with_context` layer over the body error on
+/// the failure path, so the key, the fields, and the original chain
+/// depth are all preserved). No source rides along on the
+/// diagnostic itself.
+pub fn eval_timeout_deadline(budget: &str) -> Diagnostic {
+    let message = format!("{KEYWORD_TIMEOUT} after {budget} — deadline exceeded");
+    Diagnostic::new(
+        KEY_DSL_EVAL_TIMEOUT_DEADLINE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_BUDGET, budget)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_INSIDE_ISOLATED: &str = "dsl.eval.inside_isolated";
+
+/// Step error attributed inside an `ISOLATED` block. Parameterless:
+/// the boundary name is the whole message and the typed diagnostic
+/// rides the anyhow context chain as a `Diagnostic` layer (not a
+/// stringified message), so the key survives chain traversal.
+pub fn eval_inside_isolated() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_INSIDE_ISOLATED,
+        format!("inside {KEYWORD_ISOLATED} block"),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ISOLATED_OUTSIDE_ALLOWLIST: &str = "dsl.eval.isolated_outside_allowlist";
+
+/// `INHERIT_ENV` allowlist outside any `ISOLATED` block.
+/// Parameterless: the runtime twin of `check_isolated_allowlist`
+/// (which carries the static step prefix). Unreachable by
+/// construction, so no source rides along.
+pub fn eval_isolated_outside_allowlist() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_ISOLATED_OUTSIDE_ALLOWLIST,
+        format!("isolated allowlist outside {KEYWORD_ISOLATED}"),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_PLACEHOLDER_MISS_TEXT: &str = "dsl.eval.placeholder_miss_text";
+
+/// Lazy placeholder miss with pre-rendered text. Takes the fully
+/// formed message verbatim: quoting and remediation already live in
+/// the `describe` renderer, so the constructor adds no wrapper and
+/// attaches no source.
+pub fn eval_placeholder_miss_text(text: &str) -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_PLACEHOLDER_MISS_TEXT,
+        text.to_string(),
+        Diagnostic::make_fields(&[(FIELD_REASON, text)]),
+    )
+}
+
 /// Stable key for the pipeline `EXIT` request diagnostic. Single
 /// spelling: the ctor and the code predicate reference this, never
 /// literals, so a key rename is one edit.
@@ -544,12 +634,18 @@ mod tests {
             KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT,
             KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_PARAM,
             KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_RETURN,
+            KEY_DSL_EVAL_CANCEL_GONE,
+            KEY_DSL_EVAL_CANCEL_ALREADY,
+            KEY_DSL_EVAL_TIMEOUT_DEADLINE,
+            KEY_DSL_EVAL_INSIDE_ISOLATED,
+            KEY_DSL_EVAL_ISOLATED_OUTSIDE_ALLOWLIST,
+            KEY_DSL_EVAL_PLACEHOLDER_MISS_TEXT,
         ];
         keys.sort_unstable();
         let before = keys.len();
         keys.dedup();
         assert_eq!(keys.len(), before, "every owned key is distinct");
-        assert_eq!(keys.len(), 25, "all twenty-five owned keys are listed");
+        assert_eq!(keys.len(), 31, "all thirty-one owned keys are listed");
     }
 
     fn field(diag: &Diagnostic, name: &str) -> String {
@@ -786,6 +882,42 @@ mod tests {
             "FUNC F return type depends on an import that did not execute: the prebound type names a skipped import, so the definition fails closed instead of registering under the wrong type"
         );
         assert_eq!(field(&diag, "function"), "F");
+    }
+
+    #[test]
+    fn eval_task_isolation_messages_render_at_owner() {
+        let diag = eval_cancel_gone("t");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_CANCEL_GONE);
+        assert_eq!(
+            diag.message(),
+            "CANCEL: task '$t' has already been awaited or does not exist"
+        );
+        assert_eq!(field(&diag, "var"), "t");
+
+        let diag = eval_cancel_already("t");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_CANCEL_ALREADY);
+        assert_eq!(diag.message(), "CANCEL: task '$t' was already cancelled");
+        assert_eq!(field(&diag, "var"), "t");
+
+        let diag = eval_timeout_deadline("5s");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_TIMEOUT_DEADLINE);
+        assert_eq!(diag.message(), "TIMEOUT after 5s — deadline exceeded");
+        assert_eq!(field(&diag, "budget"), "5s");
+
+        let diag = eval_inside_isolated();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_INSIDE_ISOLATED);
+        assert_eq!(diag.message(), "inside ISOLATED block");
+        assert!(diag.fields().is_empty());
+
+        let diag = eval_isolated_outside_allowlist();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ISOLATED_OUTSIDE_ALLOWLIST);
+        assert_eq!(diag.message(), "isolated allowlist outside ISOLATED");
+        assert!(diag.fields().is_empty());
+
+        let diag = eval_placeholder_miss_text("missing $x");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_PLACEHOLDER_MISS_TEXT);
+        assert_eq!(diag.message(), "missing $x");
+        assert_eq!(field(&diag, "reason"), "missing $x");
     }
 
     #[test]

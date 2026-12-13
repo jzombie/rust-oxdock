@@ -1867,3 +1867,53 @@ for iteration declarations:
   `cargo clippy --workspace --all-targets --all-features -D warnings`
   clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
   clean.
+
+### 8.28 Seventh migration cut: task plus isolation diagnostics into oxdock-exec (done, uncommitted)
+
+- Moved the six contiguous task plus isolation key plus
+  constructor pairs (`cancel_gone`, `cancel_already`,
+  `timeout_deadline`, `inside_isolated`,
+  `isolated_outside_allowlist`, `placeholder_miss_text`)
+  verbatim from `crates/oxdock-core/src/exec/diagnostics.rs`
+  into the `crates/oxdock-exec/src/diagnostics.rs` owner, so
+  every `super::diagnostics::eval_*` path for this block
+  resolves unchanged through the core re-export. The block
+  moves as one contiguous range with byte-identical bodies.
+  The only import retargets are `KEYWORD_CANCEL`,
+  `KEYWORD_TIMEOUT`, and `KEYWORD_ISOLATED`, which now resolve
+  through `oxdock_types`. The executor now owns thirty-one
+  keys with sixteen field keys.
+- Added one structured field key mirror in the executor to
+  cover the moved block (`budget`), matching the core
+  spelling. `FIELD_VAR` and `FIELD_REASON` already existed.
+  Core keeps its own spellings for the remaining constructors.
+  No cross-crate invariant exists because core builds these
+  diagnostics only through the re-exported constructors.
+  The move orphans `FIELD_BUDGET` and `KEYWORD_CANCEL` in
+  core (zero remaining uses), so both are removed from the
+  core module.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_exec::diagnostics`, alongside the existing
+  re-exports. The moved definitions are deleted from core.
+  Core message coverage now resolves through the re-export.
+- Tests in the executor: `executor_diagnostic_keys_are_distinct`
+  asserts all thirty-one owned keys are listed and pairwise
+  distinct, and the new
+  `eval_task_isolation_messages_render_at_owner` asserts the
+  exact message plus structured fields for every one of the
+  six constructors (the `var` field for both cancel guards,
+  `budget` for the timeout guard, empty field maps for both
+  parameterless isolation guards, `reason` for the
+  placeholder guard). The choke-point audit needs no new entry
+  and the fitness test needs no edit, per the §8.25 precedent.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 15 passed, integration
+  1 passed), `cargo test -p oxdock-core --lib` 851 passed 0
+  failed, `cargo test -p oxdock-core --test
+  architectural_fitness` 22 passed,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test --workspace --tests --no-fail-fast`
+  green 3189 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.

@@ -11,15 +11,15 @@ use oxdock_parser::template::bare_sigil_error;
 use oxdock_parser::{
     ANY_TYPE_NAME, BOOL_TYPE_NAME, FLOAT_TYPE_NAME, Field, HANDLE_TYPE_NAME, INT_TYPE_NAME,
     KEYWORD_APPEND, KEYWORD_APPEND_LINE, KEYWORD_ARCHIVE, KEYWORD_ASSERT_CONTAINS, KEYWORD_ASYNC,
-    KEYWORD_AWAIT, KEYWORD_BREAK, KEYWORD_CANCEL, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_COPY,
-    KEYWORD_COPY_GIT, KEYWORD_ENV, KEYWORD_EXPAND, KEYWORD_EXPORT, KEYWORD_FOR, KEYWORD_FUNC,
-    KEYWORD_IMPORT, KEYWORD_INHERIT_ENV, KEYWORD_INSTALL, KEYWORD_ISOLATED, KEYWORD_LET,
-    KEYWORD_LIST_APPEND, KEYWORD_LS, KEYWORD_MKDIR, KEYWORD_PROMPT, KEYWORD_READ,
-    KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE, KEYWORD_RETURN, KEYWORD_RUN,
-    KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP, KEYWORD_SWITCH, KEYWORD_SYMLINK, KEYWORD_TIMEOUT,
-    KEYWORD_TYPE, KEYWORD_UNARCHIVE, KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WRITE,
-    LIST_TYPE_NAME, MAP_TYPE_NAME, MODULE_SEPARATOR, PERMIT_TYPE_NAME, PIPE_TYPE_NAME, ParseError,
-    SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME, Spelled, TypeTag, VOID_TYPE_NAME, render_structural,
+    KEYWORD_AWAIT, KEYWORD_BREAK, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_COPY, KEYWORD_COPY_GIT,
+    KEYWORD_ENV, KEYWORD_EXPAND, KEYWORD_EXPORT, KEYWORD_FOR, KEYWORD_FUNC, KEYWORD_IMPORT,
+    KEYWORD_INHERIT_ENV, KEYWORD_INSTALL, KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND,
+    KEYWORD_LS, KEYWORD_MKDIR, KEYWORD_PROMPT, KEYWORD_READ, KEYWORD_READ_LINE, KEYWORD_REMOTE,
+    KEYWORD_REMOVE, KEYWORD_RETURN, KEYWORD_RUN, KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP,
+    KEYWORD_SWITCH, KEYWORD_SYMLINK, KEYWORD_TIMEOUT, KEYWORD_TYPE, KEYWORD_UNARCHIVE,
+    KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WRITE, LIST_TYPE_NAME, MAP_TYPE_NAME,
+    MODULE_SEPARATOR, PERMIT_TYPE_NAME, PIPE_TYPE_NAME, ParseError, SEMAPHORE_TYPE_NAME,
+    STRING_TYPE_NAME, Spelled, TypeTag, VOID_TYPE_NAME, render_structural,
 };
 
 use super::function_names::{
@@ -33,10 +33,10 @@ use super::function_names::{
 use super::type_binder::DefSite;
 
 // The pipeline `EXIT` request, chunk-read failure,
-// host-function argument diagnostics, call diagnostics, and
-// fail-closed bind guards live in the `oxdock-exec` diagnostics
-// owner. The re-exports keep every `super::diagnostics::*` path
-// (including the macro-generated
+// host-function argument diagnostics, call diagnostics,
+// fail-closed bind guards, and task plus isolation guards live in
+// the `oxdock-exec` diagnostics owner. The re-exports keep every
+// `super::diagnostics::*` path (including the macro-generated
 // `::oxdock_core::exec::diagnostics::` paths) resolving while the
 // code has one owner.
 pub use oxdock_exec::diagnostics::{
@@ -45,8 +45,10 @@ pub use oxdock_exec::diagnostics::{
     KEY_DSL_EVAL_CALL_ARITY_RANGE, KEY_DSL_EVAL_CALL_FAILED, KEY_DSL_EVAL_CALL_FLOW_CROSSES_FUNC,
     KEY_DSL_EVAL_CALL_MISSING_PARAM, KEY_DSL_EVAL_CALL_RECURSION_LIMIT, KEY_DSL_EVAL_CALL_UNKNOWN,
     KEY_DSL_EVAL_CALL_UNKNOWN_RPN, KEY_DSL_EVAL_CALL_ZERO_VALUE_FAILED,
-    KEY_DSL_EVAL_READ_FILE_FAILED, KEY_DSL_FUNC_ARG_ARITY_EXACT, KEY_DSL_FUNC_ARG_ARITY_RANGE,
-    KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM, KEY_DSL_FUNC_ARG_MUST_BE_BOOL,
+    KEY_DSL_EVAL_CANCEL_ALREADY, KEY_DSL_EVAL_CANCEL_GONE, KEY_DSL_EVAL_INSIDE_ISOLATED,
+    KEY_DSL_EVAL_ISOLATED_OUTSIDE_ALLOWLIST, KEY_DSL_EVAL_PLACEHOLDER_MISS_TEXT,
+    KEY_DSL_EVAL_READ_FILE_FAILED, KEY_DSL_EVAL_TIMEOUT_DEADLINE, KEY_DSL_FUNC_ARG_ARITY_EXACT,
+    KEY_DSL_FUNC_ARG_ARITY_RANGE, KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM, KEY_DSL_FUNC_ARG_MUST_BE_BOOL,
     KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING, KEY_DSL_FUNC_ARG_MUST_BE_FINITE,
     KEY_DSL_FUNC_ARG_MUST_BE_HANDLE, KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF,
     KEY_DSL_FUNC_ARG_MUST_BE_PIPE, KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE,
@@ -54,11 +56,12 @@ pub use oxdock_exec::diagnostics::{
     eval_bind_unexecuted_func_return, eval_bind_unexecuted_import, eval_call_arity_exact,
     eval_call_arity_range, eval_call_failed, eval_call_flow_crosses_func, eval_call_missing_param,
     eval_call_recursion_limit, eval_call_unknown, eval_call_unknown_rpn,
-    eval_call_zero_value_failed, eval_exit_requested, eval_read_file_failed, func_arg_arity_exact,
-    func_arg_arity_range, func_arg_expects_custom, func_arg_must_be_bool,
-    func_arg_must_be_bool_or_string, func_arg_must_be_finite, func_arg_must_be_handle,
-    func_arg_must_be_one_of, func_arg_must_be_pipe, func_arg_must_be_semaphore,
-    func_arg_must_be_string,
+    eval_call_zero_value_failed, eval_cancel_already, eval_cancel_gone, eval_exit_requested,
+    eval_inside_isolated, eval_isolated_outside_allowlist, eval_placeholder_miss_text,
+    eval_read_file_failed, eval_timeout_deadline, func_arg_arity_exact, func_arg_arity_range,
+    func_arg_expects_custom, func_arg_must_be_bool, func_arg_must_be_bool_or_string,
+    func_arg_must_be_finite, func_arg_must_be_handle, func_arg_must_be_one_of,
+    func_arg_must_be_pipe, func_arg_must_be_semaphore, func_arg_must_be_string,
 };
 
 /// Structured field keys. Single spelling for the whole module:
@@ -71,7 +74,6 @@ const FIELD_ALLOWED: &str = "allowed";
 const FIELD_ARGV: &str = "argv";
 const FIELD_BASE: &str = "base";
 const FIELD_BINDING: &str = "binding";
-const FIELD_BUDGET: &str = "budget";
 const FIELD_CAP: &str = "cap";
 const FIELD_CHAIN: &str = "chain";
 const FIELD_CHILD: &str = "child";
@@ -2963,92 +2965,6 @@ pub fn eval_await_fell_off(kw: &str, out_var: &str, task_var: &str) -> Diagnosti
             (FIELD_OUT, out_var),
             (FIELD_TASK, task_var),
         ]),
-    )
-}
-
-pub const KEY_DSL_EVAL_CANCEL_GONE: &str = "dsl.eval.cancel_gone";
-/// `CANCEL` on a reaped or unknown task. Takes the bare variable
-/// name. One key covers the missing-entry and already-completed arms:
-/// both render the same sentence. No source rides along.
-pub fn eval_cancel_gone(var: &str) -> Diagnostic {
-    let message =
-        format!("{KEYWORD_CANCEL}: task '${var}' has already been awaited or does not exist");
-    Diagnostic::new(
-        KEY_DSL_EVAL_CANCEL_GONE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_VAR, var)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_CANCEL_ALREADY: &str = "dsl.eval.cancel_already";
-
-/// `CANCEL` on an already-cancelled task. Takes the bare variable
-/// name. No source rides along.
-pub fn eval_cancel_already(var: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_CANCEL}: task '${var}' was already cancelled");
-    Diagnostic::new(
-        KEY_DSL_EVAL_CANCEL_ALREADY,
-        message,
-        Diagnostic::make_fields(&[(FIELD_VAR, var)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_TIMEOUT_DEADLINE: &str = "dsl.eval.timeout_deadline";
-
-/// `TIMEOUT` deadline firing. Takes the rendered budget; the typed
-/// diagnostic is the chain head in both arms (a bare diagnostic on
-/// the success path, a `with_context` layer over the body error on
-/// the failure path, so the key, the fields, and the original chain
-/// depth are all preserved). No source rides along on the
-/// diagnostic itself.
-pub fn eval_timeout_deadline(budget: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_TIMEOUT} after {budget} — deadline exceeded");
-    Diagnostic::new(
-        KEY_DSL_EVAL_TIMEOUT_DEADLINE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_BUDGET, budget)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_INSIDE_ISOLATED: &str = "dsl.eval.inside_isolated";
-
-/// Step error attributed inside an `ISOLATED` block. Parameterless:
-/// the boundary name is the whole message and the typed diagnostic
-/// rides the anyhow context chain as a `Diagnostic` layer (not a
-/// stringified message), so the key survives chain traversal.
-pub fn eval_inside_isolated() -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_EVAL_INSIDE_ISOLATED,
-        format!("inside {KEYWORD_ISOLATED} block"),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_EVAL_ISOLATED_OUTSIDE_ALLOWLIST: &str = "dsl.eval.isolated_outside_allowlist";
-
-/// `INHERIT_ENV` allowlist outside any `ISOLATED` block.
-/// Parameterless: the runtime twin of `check_isolated_allowlist`
-/// (which carries the static step prefix). Unreachable by
-/// construction, so no source rides along.
-pub fn eval_isolated_outside_allowlist() -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_EVAL_ISOLATED_OUTSIDE_ALLOWLIST,
-        format!("isolated allowlist outside {KEYWORD_ISOLATED}"),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_EVAL_PLACEHOLDER_MISS_TEXT: &str = "dsl.eval.placeholder_miss_text";
-
-/// Lazy placeholder miss with pre-rendered text. Takes the fully
-/// formed message verbatim: quoting and remediation already live in
-/// the `describe` renderer, so the constructor adds no wrapper and
-/// attaches no source.
-pub fn eval_placeholder_miss_text(text: &str) -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_EVAL_PLACEHOLDER_MISS_TEXT,
-        text.to_string(),
-        Diagnostic::make_fields(&[(FIELD_REASON, text)]),
     )
 }
 
