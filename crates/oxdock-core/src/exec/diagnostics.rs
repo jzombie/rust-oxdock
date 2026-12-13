@@ -34,8 +34,8 @@ use super::type_binder::DefSite;
 
 // The pipeline `EXIT` request, chunk-read failure,
 // host-function argument diagnostics, call diagnostics,
-// fail-closed bind guards, task plus isolation guards, and remote
-// guards live in the `oxdock-exec` diagnostics owner. The
+// fail-closed bind guards, task plus isolation guards, remote
+// guards, and run guards live in the `oxdock-exec` diagnostics owner. The
 // re-exports keep every `super::diagnostics::*` path (including the
 // macro-generated `::oxdock_core::exec::diagnostics::` paths)
 // resolving while the code has one owner.
@@ -55,7 +55,11 @@ pub use oxdock_exec::diagnostics::{
     KEY_DSL_EVAL_REMOTE_PUSH_SYMLINK_OVER_DIR, KEY_DSL_EVAL_REMOTE_PUSH_TARGET_OUTSIDE,
     KEY_DSL_EVAL_REMOTE_REWIND_FAILED, KEY_DSL_EVAL_REMOTE_TRANSPORT_FAILED,
     KEY_DSL_EVAL_REMOTE_UNKNOWN_ENV, KEY_DSL_EVAL_REMOTE_UNKNOWN_VAR,
-    KEY_DSL_EVAL_REMOTE_UNRENDERABLE_VAR, KEY_DSL_EVAL_TIMEOUT_DEADLINE,
+    KEY_DSL_EVAL_REMOTE_UNRENDERABLE_VAR, KEY_DSL_EVAL_RUN_ARGV_CANCELLED,
+    KEY_DSL_EVAL_RUN_ARGV_EXIT_STATUS, KEY_DSL_EVAL_RUN_ARGV_UNEXPECTED_CAPTURE,
+    KEY_DSL_EVAL_RUN_CANCELLED, KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG, KEY_DSL_EVAL_RUN_EXIT_STATUS,
+    KEY_DSL_EVAL_RUN_NEEDS_PROGRAM, KEY_DSL_EVAL_RUN_PTY_EXIT_STATUS,
+    KEY_DSL_EVAL_RUN_UNEXPECTED_CAPTURE, KEY_DSL_EVAL_TIMEOUT_DEADLINE,
     KEY_DSL_FUNC_ARG_ARITY_EXACT, KEY_DSL_FUNC_ARG_ARITY_RANGE, KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM,
     KEY_DSL_FUNC_ARG_MUST_BE_BOOL, KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING,
     KEY_DSL_FUNC_ARG_MUST_BE_FINITE, KEY_DSL_FUNC_ARG_MUST_BE_HANDLE,
@@ -72,11 +76,13 @@ pub use oxdock_exec::diagnostics::{
     eval_remote_push_file_read_failed, eval_remote_push_file_write_failed,
     eval_remote_push_symlink_over_dir, eval_remote_push_target_outside, eval_remote_rewind_failed,
     eval_remote_transport_failed, eval_remote_unknown_env, eval_remote_unknown_var,
-    eval_remote_unrenderable_var, eval_timeout_deadline, func_arg_arity_exact,
-    func_arg_arity_range, func_arg_expects_custom, func_arg_must_be_bool,
-    func_arg_must_be_bool_or_string, func_arg_must_be_finite, func_arg_must_be_handle,
-    func_arg_must_be_one_of, func_arg_must_be_pipe, func_arg_must_be_semaphore,
-    func_arg_must_be_string,
+    eval_remote_unrenderable_var, eval_run_argv_cancelled, eval_run_argv_exit_status,
+    eval_run_argv_unexpected_capture, eval_run_cancelled, eval_run_exec_requires_arg,
+    eval_run_exit_status, eval_run_needs_program, eval_run_pty_exit_status,
+    eval_run_unexpected_capture, eval_timeout_deadline, func_arg_arity_exact, func_arg_arity_range,
+    func_arg_expects_custom, func_arg_must_be_bool, func_arg_must_be_bool_or_string,
+    func_arg_must_be_finite, func_arg_must_be_handle, func_arg_must_be_one_of,
+    func_arg_must_be_pipe, func_arg_must_be_semaphore, func_arg_must_be_string,
 };
 
 /// Structured field keys. Single spelling for the whole module:
@@ -2978,143 +2984,6 @@ pub fn eval_await_fell_off(kw: &str, out_var: &str, task_var: &str) -> Diagnosti
             (FIELD_OUT, out_var),
             (FIELD_TASK, task_var),
         ]),
-    )
-}
-
-pub const KEY_DSL_EVAL_RUN_CANCELLED: &str = "dsl.eval.run_cancelled";
-
-/// `RUN` interrupted by cancellation. Takes the rendered command
-/// (shell text or pty `what`); one key covers both, the template
-/// is identical. No source rides along.
-pub fn eval_run_cancelled(command: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_RUN} {command} interrupted by cancellation");
-    Diagnostic::new(
-        KEY_DSL_EVAL_RUN_CANCELLED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_COMMAND, command)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_RUN_ARGV_CANCELLED: &str = "dsl.eval.run_argv_cancelled";
-
-/// `RUN` argv form interrupted by cancellation. Takes the argv
-/// slice; `Debug` rendering lives here. No source rides along.
-pub fn eval_run_argv_cancelled(argv: &[String]) -> Diagnostic {
-    let message = format!("{KEYWORD_RUN} {argv:?} interrupted by cancellation");
-    Diagnostic::new(
-        KEY_DSL_EVAL_RUN_ARGV_CANCELLED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_ARGV, &format!("{argv:?}"))]),
-    )
-}
-
-pub const KEY_DSL_EVAL_RUN_UNEXPECTED_CAPTURE: &str = "dsl.eval.run_unexpected_capture";
-
-/// `RUN` unexpectedly captured output (background contract
-/// breach). Takes the rendered shell command. No source rides
-/// along.
-pub fn eval_run_unexpected_capture(command: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_RUN} {command} unexpectedly captured output");
-    Diagnostic::new(
-        KEY_DSL_EVAL_RUN_UNEXPECTED_CAPTURE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_COMMAND, command)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_RUN_ARGV_UNEXPECTED_CAPTURE: &str = "dsl.eval.run_argv_unexpected_capture";
-
-/// `RUN` argv form unexpectedly captured output. Takes the argv
-/// slice; `Debug` rendering lives here. No source rides along.
-pub fn eval_run_argv_unexpected_capture(argv: &[String]) -> Diagnostic {
-    let message = format!("{KEYWORD_RUN} {argv:?} unexpectedly captured output");
-    Diagnostic::new(
-        KEY_DSL_EVAL_RUN_ARGV_UNEXPECTED_CAPTURE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_ARGV, &format!("{argv:?}"))]),
-    )
-}
-
-pub const KEY_DSL_EVAL_RUN_EXIT_STATUS: &str = "dsl.eval.run_exit_status";
-
-/// `RUN` shell form exited non-zero. Takes the rendered command and
-/// the platform exit status; status rendering lives in the shared
-/// exit helper. Numeric codes ride as the `code` field; signal
-/// terminations without a code ride as the `status` field.
-/// No source rides along.
-pub fn eval_run_exit_status(command: &str, status: &std::process::ExitStatus) -> Diagnostic {
-    let status_text = super::exit::describe_exit_status(status);
-    let code_text = super::exit::exit_status_code(status).map(|code| code.to_string());
-    let message = format!("{KEYWORD_RUN} {command} exited with status {status_text}");
-    let status_field: (&str, &str) = match code_text.as_deref() {
-        Some(code) => (FIELD_CODE, code),
-        None => (FIELD_STATUS, &status_text),
-    };
-    Diagnostic::new(
-        KEY_DSL_EVAL_RUN_EXIT_STATUS,
-        message,
-        Diagnostic::make_fields(&[(FIELD_COMMAND, command), status_field]),
-    )
-}
-
-pub const KEY_DSL_EVAL_RUN_ARGV_EXIT_STATUS: &str = "dsl.eval.run_argv_exit_status";
-
-/// `RUN` argv form exited non-zero. Takes the argv slice and the
-/// platform exit status; status rendering lives in the shared exit
-/// helper. Numeric codes ride as the `code` field; signal
-/// terminations without a code ride as the `status` field.
-/// No source rides along.
-pub fn eval_run_argv_exit_status(argv: &[String], status: &std::process::ExitStatus) -> Diagnostic {
-    let status_text = super::exit::describe_exit_status(status);
-    let code_text = super::exit::exit_status_code(status).map(|code| code.to_string());
-    let message = format!("{KEYWORD_RUN} {argv:?} exited with status {status_text}");
-    let status_field: (&str, &str) = match code_text.as_deref() {
-        Some(code) => (FIELD_CODE, code),
-        None => (FIELD_STATUS, &status_text),
-    };
-    Diagnostic::new(
-        KEY_DSL_EVAL_RUN_ARGV_EXIT_STATUS,
-        message,
-        Diagnostic::make_fields(&[(FIELD_ARGV, &format!("{argv:?}")), status_field]),
-    )
-}
-
-pub const KEY_DSL_EVAL_RUN_NEEDS_PROGRAM: &str = "dsl.eval.run_needs_program";
-
-/// `RUN` pty form asked to spawn with no program. Takes the rendered
-/// `what` (shell argv debug or shell text). No source rides along.
-pub fn eval_run_needs_program(command: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_RUN} {command} needs at least a program");
-    Diagnostic::new(
-        KEY_DSL_EVAL_RUN_NEEDS_PROGRAM,
-        message,
-        Diagnostic::make_fields(&[(FIELD_COMMAND, command)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_RUN_PTY_EXIT_STATUS: &str = "dsl.eval.run_pty_exit_status";
-
-/// `RUN` pty form exited non-zero. Takes the rendered `what` and
-/// the numeric code. No source rides along.
-pub fn eval_run_pty_exit_status(command: &str, code: i64) -> Diagnostic {
-    let message = format!("{KEYWORD_RUN} {command} exited with status {code}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_RUN_PTY_EXIT_STATUS,
-        message,
-        Diagnostic::make_fields(&[(FIELD_COMMAND, command), (FIELD_CODE, &code.to_string())]),
-    )
-}
-
-pub const KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG: &str = "dsl.eval.run_exec_requires_arg";
-
-/// `RUN` exec form with no arguments. Parameterless: the keyword
-/// and the requirement are fixed. No source rides along.
-pub fn eval_run_exec_requires_arg() -> Diagnostic {
-    let message = format!("{KEYWORD_RUN} exec form requires at least one argument");
-    Diagnostic::new(
-        KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG,
-        message,
-        Diagnostic::make_fields(&[]),
     )
 }
 

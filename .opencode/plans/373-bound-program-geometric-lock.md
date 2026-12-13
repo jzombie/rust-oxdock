@@ -2073,3 +2073,67 @@ for iteration declarations:
   `cargo clippy --workspace --all-targets --all-features -D warnings`
   clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
   clean.
+
+### 8.32 Eleventh migration cut: run guards into oxdock-exec (done, uncommitted)
+
+- Moved the nine contiguous `RUN` key plus constructor
+  pairs (`cancelled`, `argv_cancelled`, `unexpected_capture`,
+  `argv_unexpected_capture`, `exit_status`,
+  `argv_exit_status`, `needs_program`, `pty_exit_status`,
+  `exec_requires_arg`) verbatim from
+  `crates/oxdock-core/src/exec/diagnostics.rs` into the
+  `crates/oxdock-exec/src/diagnostics.rs` owner, so every
+  `super::diagnostics::eval_run_*` path for this block
+  resolves unchanged through the core re-export. The block
+  moves as one contiguous range with byte-identical bodies
+  apart from one sanctioned retarget: the two exit-status
+  constructors call `crate::exit::describe_exit_status` and
+  `crate::exit::exit_status_code` in the executor instead of
+  `super::exit::*`, because the shared exit helper already
+  lives in `oxdock_exec::exit` and core reaches it only
+  through the `pub(crate) use oxdock_exec::exit` facade.
+  `KEYWORD_RUN` already resolves through `oxdock_types`.
+  The executor now owns fifty-six keys with twenty-four
+  field keys.
+- Added three structured field key mirrors in the executor
+  to cover the moved block (`argv`, `command`, `status`),
+  matching the core spellings. `FIELD_CODE` and
+  `FIELD_REASON` already existed. Core keeps its own
+  spellings for the remaining constructors; all three stay
+  in use there (`command` plus `got`, `status` in the
+  remaining async and await exit paths, `argv` in the
+  remaining spawn path), so no orphan removal applies.
+  No cross-crate invariant exists because core builds these
+  diagnostics only through the re-exported constructors.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_exec::diagnostics`, alongside the existing
+  re-exports. The moved definitions are deleted from core.
+  Core message coverage now resolves through the re-export.
+- Broadened the executor module, crate, and core facade
+  summaries from `remote guards` to `remote guards, run
+  guards` so the new block shares one label.
+- Tests in the executor: `executor_diagnostic_keys_are_distinct`
+  asserts all fifty-six owned keys are listed and pairwise
+  distinct, and the new `eval_run_messages_render_at_owner`
+  asserts the exact message plus structured fields for every
+  one of the nine constructors (numeric `code` arm with an
+  explicit `status` absence pin for both exit-status forms,
+  `command` alone for the shell guards, `Debug` argv text
+  for the argv guards, empty fields for the parameterless
+  exec guard). The Unix-only
+  `eval_run_exit_status_signal_carries_status_field_at_owner`
+  pins the signal shape (`status` present, `code` absent)
+  for both exit-status forms, mirroring the core field
+  contract. The choke-point audit needs no new entry and
+  the fitness test needs no edit, per the §8.25 precedent.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 20 passed, integration
+  1 passed), `cargo test -p oxdock-core --lib` 851 passed 0
+  failed, `cargo test -p oxdock-core --test
+  architectural_fitness` 22 passed,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test --workspace --tests --no-fail-fast`
+  green 3194 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.

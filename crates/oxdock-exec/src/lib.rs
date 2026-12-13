@@ -17,7 +17,7 @@ pub mod capture;
 
 /// Executor diagnostics: stable keys plus constructors for
 /// host-function argument and call failures, fail-closed bind
-/// guards, task plus isolation guards, remote guards,
+/// guards, task plus isolation guards, remote guards, run guards,
 /// the keyed exit request, and the chunk-read failure.
 ///
 /// Internal detail, not a stable public surface.

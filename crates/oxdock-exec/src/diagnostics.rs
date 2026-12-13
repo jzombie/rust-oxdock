@@ -1,6 +1,6 @@
 //! Executor diagnostics for the bound executor: host-function
 //! argument and call failures, fail-closed bind guards, task plus
-//! isolation guards, remote guards, the keyed pipeline
+//! isolation guards, remote guards, run guards, the keyed pipeline
 //! exit request, and the chunk-read failure.
 //!
 //! One constructor per failure shape. Stable keys, structured
@@ -14,15 +14,17 @@
 use oxdock_diagnostics::{Diagnostic, flatten_chain};
 use oxdock_types::{
     KEYWORD_CANCEL, KEYWORD_COPY, KEYWORD_EXIT, KEYWORD_FUNC, KEYWORD_ISOLATED, KEYWORD_REMOTE,
-    KEYWORD_TIMEOUT, KEYWORD_WITH_IO, Value,
+    KEYWORD_RUN, KEYWORD_TIMEOUT, KEYWORD_WITH_IO, Value,
 };
 
 /// Structured field keys used by the constructors below.
 const FIELD_ACTUAL: &str = "actual";
 const FIELD_ALLOWED: &str = "allowed";
+const FIELD_ARGV: &str = "argv";
 const FIELD_BUDGET: &str = "budget";
 const FIELD_CAP: &str = "cap";
 const FIELD_CODE: &str = "code";
+const FIELD_COMMAND: &str = "command";
 const FIELD_ENV: &str = "env";
 const FIELD_EXPECTED: &str = "expected";
 const FIELD_FLOW: &str = "flow";
@@ -35,6 +37,7 @@ const FIELD_NAME: &str = "name";
 const FIELD_PARAM: &str = "param";
 const FIELD_REASON: &str = "reason";
 const FIELD_REL: &str = "rel";
+const FIELD_STATUS: &str = "status";
 const FIELD_STEP: &str = "step";
 const FIELD_TARGET: &str = "target";
 const FIELD_VALUE: &str = "value";
@@ -778,6 +781,143 @@ pub fn eval_remote_push_symlink_over_dir(rel: &str) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_EVAL_RUN_CANCELLED: &str = "dsl.eval.run_cancelled";
+
+/// `RUN` interrupted by cancellation. Takes the rendered command
+/// (shell text or pty `what`); one key covers both, the template
+/// is identical. No source rides along.
+pub fn eval_run_cancelled(command: &str) -> Diagnostic {
+    let message = format!("{KEYWORD_RUN} {command} interrupted by cancellation");
+    Diagnostic::new(
+        KEY_DSL_EVAL_RUN_CANCELLED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_COMMAND, command)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_RUN_ARGV_CANCELLED: &str = "dsl.eval.run_argv_cancelled";
+
+/// `RUN` argv form interrupted by cancellation. Takes the argv
+/// slice; `Debug` rendering lives here. No source rides along.
+pub fn eval_run_argv_cancelled(argv: &[String]) -> Diagnostic {
+    let message = format!("{KEYWORD_RUN} {argv:?} interrupted by cancellation");
+    Diagnostic::new(
+        KEY_DSL_EVAL_RUN_ARGV_CANCELLED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_ARGV, &format!("{argv:?}"))]),
+    )
+}
+
+pub const KEY_DSL_EVAL_RUN_UNEXPECTED_CAPTURE: &str = "dsl.eval.run_unexpected_capture";
+
+/// `RUN` unexpectedly captured output (background contract
+/// breach). Takes the rendered shell command. No source rides
+/// along.
+pub fn eval_run_unexpected_capture(command: &str) -> Diagnostic {
+    let message = format!("{KEYWORD_RUN} {command} unexpectedly captured output");
+    Diagnostic::new(
+        KEY_DSL_EVAL_RUN_UNEXPECTED_CAPTURE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_COMMAND, command)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_RUN_ARGV_UNEXPECTED_CAPTURE: &str = "dsl.eval.run_argv_unexpected_capture";
+
+/// `RUN` argv form unexpectedly captured output. Takes the argv
+/// slice; `Debug` rendering lives here. No source rides along.
+pub fn eval_run_argv_unexpected_capture(argv: &[String]) -> Diagnostic {
+    let message = format!("{KEYWORD_RUN} {argv:?} unexpectedly captured output");
+    Diagnostic::new(
+        KEY_DSL_EVAL_RUN_ARGV_UNEXPECTED_CAPTURE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_ARGV, &format!("{argv:?}"))]),
+    )
+}
+
+pub const KEY_DSL_EVAL_RUN_EXIT_STATUS: &str = "dsl.eval.run_exit_status";
+
+/// `RUN` shell form exited non-zero. Takes the rendered command and
+/// the platform exit status; status rendering lives in the shared
+/// exit helper. Numeric codes ride as the `code` field; signal
+/// terminations without a code ride as the `status` field.
+/// No source rides along.
+pub fn eval_run_exit_status(command: &str, status: &std::process::ExitStatus) -> Diagnostic {
+    let status_text = crate::exit::describe_exit_status(status);
+    let code_text = crate::exit::exit_status_code(status).map(|code| code.to_string());
+    let message = format!("{KEYWORD_RUN} {command} exited with status {status_text}");
+    let status_field: (&str, &str) = match code_text.as_deref() {
+        Some(code) => (FIELD_CODE, code),
+        None => (FIELD_STATUS, &status_text),
+    };
+    Diagnostic::new(
+        KEY_DSL_EVAL_RUN_EXIT_STATUS,
+        message,
+        Diagnostic::make_fields(&[(FIELD_COMMAND, command), status_field]),
+    )
+}
+
+pub const KEY_DSL_EVAL_RUN_ARGV_EXIT_STATUS: &str = "dsl.eval.run_argv_exit_status";
+
+/// `RUN` argv form exited non-zero. Takes the argv slice and the
+/// platform exit status; status rendering lives in the shared exit
+/// helper. Numeric codes ride as the `code` field; signal
+/// terminations without a code ride as the `status` field.
+/// No source rides along.
+pub fn eval_run_argv_exit_status(argv: &[String], status: &std::process::ExitStatus) -> Diagnostic {
+    let status_text = crate::exit::describe_exit_status(status);
+    let code_text = crate::exit::exit_status_code(status).map(|code| code.to_string());
+    let message = format!("{KEYWORD_RUN} {argv:?} exited with status {status_text}");
+    let status_field: (&str, &str) = match code_text.as_deref() {
+        Some(code) => (FIELD_CODE, code),
+        None => (FIELD_STATUS, &status_text),
+    };
+    Diagnostic::new(
+        KEY_DSL_EVAL_RUN_ARGV_EXIT_STATUS,
+        message,
+        Diagnostic::make_fields(&[(FIELD_ARGV, &format!("{argv:?}")), status_field]),
+    )
+}
+
+pub const KEY_DSL_EVAL_RUN_NEEDS_PROGRAM: &str = "dsl.eval.run_needs_program";
+
+/// `RUN` pty form asked to spawn with no program. Takes the rendered
+/// `what` (shell argv debug or shell text). No source rides along.
+pub fn eval_run_needs_program(command: &str) -> Diagnostic {
+    let message = format!("{KEYWORD_RUN} {command} needs at least a program");
+    Diagnostic::new(
+        KEY_DSL_EVAL_RUN_NEEDS_PROGRAM,
+        message,
+        Diagnostic::make_fields(&[(FIELD_COMMAND, command)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_RUN_PTY_EXIT_STATUS: &str = "dsl.eval.run_pty_exit_status";
+
+/// `RUN` pty form exited non-zero. Takes the rendered `what` and
+/// the numeric code. No source rides along.
+pub fn eval_run_pty_exit_status(command: &str, code: i64) -> Diagnostic {
+    let message = format!("{KEYWORD_RUN} {command} exited with status {code}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_RUN_PTY_EXIT_STATUS,
+        message,
+        Diagnostic::make_fields(&[(FIELD_COMMAND, command), (FIELD_CODE, &code.to_string())]),
+    )
+}
+
+pub const KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG: &str = "dsl.eval.run_exec_requires_arg";
+
+/// `RUN` exec form with no arguments. Parameterless: the keyword
+/// and the requirement are fixed. No source rides along.
+pub fn eval_run_exec_requires_arg() -> Diagnostic {
+    let message = format!("{KEYWORD_RUN} exec form requires at least one argument");
+    Diagnostic::new(
+        KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG,
+        message,
+        Diagnostic::make_fields(&[]),
+    )
+}
+
 /// Stable key for the pipeline `EXIT` request diagnostic. Single
 /// spelling: the ctor and the code predicate reference this, never
 /// literals, so a key rename is one edit.
@@ -920,12 +1060,21 @@ mod tests {
             KEY_DSL_EVAL_REMOTE_PUSH_DESTINATION_ESCAPES,
             KEY_DSL_EVAL_REMOTE_PUSH_TARGET_OUTSIDE,
             KEY_DSL_EVAL_REMOTE_PUSH_SYMLINK_OVER_DIR,
+            KEY_DSL_EVAL_RUN_CANCELLED,
+            KEY_DSL_EVAL_RUN_ARGV_CANCELLED,
+            KEY_DSL_EVAL_RUN_UNEXPECTED_CAPTURE,
+            KEY_DSL_EVAL_RUN_ARGV_UNEXPECTED_CAPTURE,
+            KEY_DSL_EVAL_RUN_EXIT_STATUS,
+            KEY_DSL_EVAL_RUN_ARGV_EXIT_STATUS,
+            KEY_DSL_EVAL_RUN_NEEDS_PROGRAM,
+            KEY_DSL_EVAL_RUN_PTY_EXIT_STATUS,
+            KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG,
         ];
         keys.sort_unstable();
         let before = keys.len();
         keys.dedup();
         assert_eq!(keys.len(), before, "every owned key is distinct");
-        assert_eq!(keys.len(), 47, "all forty-seven owned keys are listed");
+        assert_eq!(keys.len(), 56, "all fifty-six owned keys are listed");
     }
 
     fn field(diag: &Diagnostic, name: &str) -> String {
@@ -1343,6 +1492,81 @@ mod tests {
             "REMOTE sync-back cannot replace directory \"link/l\" with a symlink"
         );
         assert_eq!(field(&diag, "rel"), "link/l");
+    }
+
+    #[test]
+    fn eval_run_messages_render_at_owner() {
+        let diag = eval_run_cancelled("echo hi");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_RUN_CANCELLED);
+        assert_eq!(diag.message(), "RUN echo hi interrupted by cancellation");
+        assert_eq!(field(&diag, "command"), "echo hi");
+
+        let diag = eval_run_argv_cancelled(&["echo".to_string()]);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_RUN_ARGV_CANCELLED);
+        assert_eq!(diag.message(), "RUN [\"echo\"] interrupted by cancellation");
+        assert_eq!(field(&diag, "argv"), "[\"echo\"]");
+
+        let diag = eval_run_unexpected_capture("echo hi");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_RUN_UNEXPECTED_CAPTURE);
+        assert_eq!(diag.message(), "RUN echo hi unexpectedly captured output");
+        assert_eq!(field(&diag, "command"), "echo hi");
+
+        let diag = eval_run_argv_unexpected_capture(&["echo".to_string()]);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_RUN_ARGV_UNEXPECTED_CAPTURE);
+        assert_eq!(
+            diag.message(),
+            "RUN [\"echo\"] unexpectedly captured output"
+        );
+        assert_eq!(field(&diag, "argv"), "[\"echo\"]");
+
+        let status = oxdock_sys_test_utils::exit_status_from_code(1);
+        let diag = eval_run_exit_status("echo hi", &status);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_RUN_EXIT_STATUS);
+        assert_eq!(diag.message(), "RUN echo hi exited with status 1");
+        assert_eq!(field(&diag, "command"), "echo hi");
+        assert_eq!(field(&diag, "code"), "1");
+        assert!(!diag.fields().contains_key("status"));
+
+        let diag = eval_run_argv_exit_status(&["echo".to_string()], &status);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_RUN_ARGV_EXIT_STATUS);
+        assert_eq!(diag.message(), "RUN [\"echo\"] exited with status 1");
+        assert_eq!(field(&diag, "argv"), "[\"echo\"]");
+        assert_eq!(field(&diag, "code"), "1");
+        assert!(!diag.fields().contains_key("status"));
+
+        let diag = eval_run_needs_program("echo hi");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_RUN_NEEDS_PROGRAM);
+        assert_eq!(diag.message(), "RUN echo hi needs at least a program");
+        assert_eq!(field(&diag, "command"), "echo hi");
+
+        let diag = eval_run_pty_exit_status("echo hi", 3);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_RUN_PTY_EXIT_STATUS);
+        assert_eq!(diag.message(), "RUN echo hi exited with status 3");
+        assert_eq!(field(&diag, "command"), "echo hi");
+        assert_eq!(field(&diag, "code"), "3");
+
+        let diag = eval_run_exec_requires_arg();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG);
+        assert_eq!(
+            diag.message(),
+            "RUN exec form requires at least one argument"
+        );
+        assert!(diag.fields().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn eval_run_exit_status_signal_carries_status_field_at_owner() {
+        use std::os::unix::process::ExitStatusExt;
+        let status = std::process::ExitStatus::from_raw(9);
+        assert_eq!(status.code(), None);
+        for diag in [
+            eval_run_exit_status("echo hi", &status),
+            eval_run_argv_exit_status(&["echo".to_string()], &status),
+        ] {
+            assert!(diag.fields().contains_key("status"));
+            assert!(!diag.fields().contains_key("code"));
+        }
     }
 
     #[test]
