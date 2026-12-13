@@ -7806,7 +7806,7 @@ fn bound_exit_serves_embedded_template() {
         "bound exit carries the exit-requested key: {err:?}"
     );
     assert_eq!(
-        super::diagnostics::eval_exit_requested_code(&err),
+        super::exit::eval_exit_requested_code(&err),
         Some(97),
         "bound dispatch serves the embedded template: {err:?}"
     );
@@ -12918,7 +12918,7 @@ fn bound_fail_serves_inner_embed() {
         "bound fail carries the exit-requested key: {err:?}"
     );
     assert_eq!(
-        super::diagnostics::eval_exit_requested_code(&err),
+        super::exit::eval_exit_requested_code(&err),
         Some(1),
         "bare-message fail exits with the default code: {err:?}"
     );
@@ -12972,7 +12972,7 @@ fn bound_fail_serves_code_embed() {
     })
     .expect_err("untampered fail must exit");
     assert_eq!(
-        super::diagnostics::eval_exit_requested_code(&err),
+        super::exit::eval_exit_requested_code(&err),
         Some(7),
         "bound dispatch serves the embedded code: {err:?}"
     );
@@ -13019,7 +13019,7 @@ fn bound_fail_serves_code_embed() {
     })
     .expect_err("tampered fail must exit");
     assert_eq!(
-        super::diagnostics::eval_exit_requested_code(&err),
+        super::exit::eval_exit_requested_code(&err),
         Some(9),
         "bound dispatch serves the tampered code embed: {err:?}"
     );
@@ -13082,7 +13082,7 @@ fn bound_fail_serves_message_embed() {
     })
     .expect_err("failing run must exit");
     assert_eq!(
-        super::diagnostics::eval_exit_requested_code(&err),
+        super::exit::eval_exit_requested_code(&err),
         Some(1),
         "message fail exits with its literal code: {err:?}"
     );
@@ -13208,7 +13208,7 @@ fn bound_fail_body_mutation_reaches_code() {
     })
     .expect_err("failing run must exit");
     assert_eq!(
-        super::diagnostics::eval_exit_requested_code(&err),
+        super::exit::eval_exit_requested_code(&err),
         Some(7),
         "bound dispatch resolves the code after the body mutation: {err:?}"
     );

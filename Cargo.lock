@@ -1515,6 +1515,7 @@ dependencies = [
  "oxdock-fs",
  "oxdock-pipe",
  "oxdock-process",
+ "oxdock-sys-test-utils",
  "oxdock-types",
 ]
 

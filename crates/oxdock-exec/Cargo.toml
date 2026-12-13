@@ -21,5 +21,8 @@ oxdock-pipe.workspace = true
 oxdock-process.workspace = true
 oxdock-types.workspace = true
 
+[dev-dependencies]
+oxdock-sys-test-utils.workspace = true
+
 [lints]
 workspace = true

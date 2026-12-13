@@ -1162,10 +1162,11 @@ fn bound_program_geometry_locked() {
             files.extend(extra);
         }
     }
-    // Combined floor across all three roots (20 core plus 1 binder
-    // plus 3 exec at §8.21): moved files stay counted, so a cut
-    // that drops a file anywhere fails instead of silently
-    // shrinking the audited surface.
+    // Combined floor across all three roots: moved files stay
+    // counted, so a cut that drops a file anywhere fails instead
+    // of silently shrinking the audited surface. No per-crate
+    // split is named here, so migration cuts move files without
+    // touching this assertion.
     assert!(
         files.len() >= 24,
         "expected at least 24 files across core plus binder plus exec, found {}",

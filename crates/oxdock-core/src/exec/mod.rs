@@ -1,16 +1,17 @@
 mod args;
-// `capture` plus `function_names` live in `oxdock-exec` since the §8.21
-// migration cut. The re-exports keep every `super::capture` plus
-// `super::function_names` path resolving while the code has one owner.
+// `capture`, `exit`, plus `function_names` live in `oxdock-exec` since
+// the §8.21 and §8.23 migration cuts. The re-exports keep every
+// `super::capture`, `super::exit`, plus `super::function_names` path
+// resolving while the code has one owner.
 pub(crate) use oxdock_exec::capture;
 pub(crate) mod closure;
 #[cfg(any(test, feature = "test-harness"))]
 pub mod conformance;
 pub mod diagnostics;
 mod engine;
-mod exit;
-mod fs_ops;
+pub(crate) use oxdock_exec::exit;
 pub(crate) use oxdock_exec::function_names;
+mod fs_ops;
 mod handlers;
 mod import;
 mod io;

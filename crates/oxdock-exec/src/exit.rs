@@ -3,12 +3,66 @@
 //! boundaries, the `REMOTE` wire protocol) so the CLI can relay it to the
 //! process exit status. The display string matches the historic message so
 //! existing assertions keep passing; new code should match on the type.
+//!
+//! Moved here from `oxdock-core` as the §8.23 migration cut: the exit
+//! request type plus its exit-code walkers and the keyed exit-requested
+//! diagnostic live with the executor, and core re-exports the module so
+//! existing paths keep working. Hidden until the driver migrates: this is
+//! cross-crate facade plumbing, not a stable public surface.
+//!
+//! The keyed diagnostic (`eval_exit_requested` plus
+//! `eval_exit_requested_code`) moves with the type because the walker
+//! reads both representations in one pass; splitting them across crates
+//! would restate the key predicate twice. `FIELD_CODE` here mirrors the
+//! `"code"` wire field spelled in core diagnostics: both must stay the
+//! literal `"code"`, and they stay in sync by construction because core
+//! builds keyed exit diagnostics only through the re-exported ctor.
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::sync::Arc;
 
 use oxdock_diagnostics::Diagnostic;
-use oxdock_parser::KEYWORD_EXIT;
+use oxdock_types::KEYWORD_EXIT;
+
+/// Stable key for the pipeline `EXIT` request diagnostic. Single
+/// spelling: the ctor and the code predicate reference this, never
+/// literals, so a key rename is one edit.
+pub const KEY_EVAL_EXIT_REQUESTED: &str = "dsl.eval.exit_requested";
+
+/// Structured `code` field key for the exit-requested diagnostic.
+/// Mirrors the `"code"` wire field in core diagnostics; both spell the
+/// same literal so keyed diagnostics built on either side read alike.
+const FIELD_CODE: &str = "code";
+
+/// Pipeline `EXIT` request. Takes the numeric code; the message matches
+/// the historic carrier text byte-identically and the code rides as the
+/// `code` field. No `ExitRequest` source rides along: the key plus field
+/// carry the code (recognized by both exit-code walkers), so `{err:#}`
+/// renders the message once instead of duplicating it behind an
+/// identical source node.
+pub fn eval_exit_requested(code: i64) -> Diagnostic {
+    let code_text = code.to_string();
+    Diagnostic::new(
+        KEY_EVAL_EXIT_REQUESTED,
+        format!("{KEYWORD_EXIT} requested with code {code}"),
+        Diagnostic::make_fields(&[(FIELD_CODE, &code_text)]),
+    )
+}
+
+/// Code carried by the keyed exit-requested diagnostic, if this node
+/// is one. Single owner for the key-plus-field predicate:
+/// serialization (`eval_exit_requested`) and parsing live together,
+/// so both exit-code walkers delegate here instead of restating
+/// the strings. Reads the `code` field so the bare-exit relay needs
+/// no identical `ExitRequest` source node (which would duplicate
+/// `{err:#}`). Widened to `pub` for the core facade; the module
+/// itself stays `#[doc(hidden)]` until the driver migrates.
+pub fn eval_exit_requested_code(diag: &Diagnostic) -> Option<i64> {
+    if diag.key() != KEY_EVAL_EXIT_REQUESTED {
+        return None;
+    }
+    diag.fields().get(FIELD_CODE)?.parse::<i64>().ok()
+}
 
 /// Pipeline exit request carrying the numeric code. Produced by `EXIT`,
 /// re-raised by `REMOTE` when the guest exits, and mapped to the process
@@ -81,7 +135,7 @@ pub fn exit_code_of_diag(err: &Diagnostic) -> Option<i64> {
             return Some(exit.code());
         }
         if let Some(diag) = node.downcast_ref::<Diagnostic>()
-            && let Some(code) = super::diagnostics::eval_exit_requested_code(diag)
+            && let Some(code) = eval_exit_requested_code(diag)
         {
             return Some(code);
         }
@@ -111,8 +165,18 @@ pub fn describe_exit_status(status: &std::process::ExitStatus) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExitRequest, exit_code_of_diag};
+    use super::{ExitRequest, eval_exit_requested, exit_code_of_diag};
     use std::sync::Arc;
+
+    /// Bare cancelled-shaped carrier built without the core
+    /// diagnostics module, so this crate keeps zero core imports.
+    fn cancelled_carrier() -> oxdock_diagnostics::Diagnostic {
+        oxdock_diagnostics::Diagnostic::new(
+            "test.cancelled",
+            "cancelled".to_string(),
+            oxdock_diagnostics::Diagnostic::make_fields(&[]),
+        )
+    }
 
     #[test]
     fn display_matches_historic_message() {
@@ -124,8 +188,7 @@ mod tests {
 
     #[test]
     fn diag_finds_code_through_source_chain() {
-        let inner = crate::exec::diagnostics::eval_async_cancelled()
-            .with_source(Arc::new(ExitRequest::new(7)));
+        let inner = cancelled_carrier().with_source(Arc::new(ExitRequest::new(7)));
         assert_eq!(exit_code_of_diag(&inner), Some(7));
     }
 
@@ -141,7 +204,7 @@ mod tests {
             .downcast_ref::<std::io::Error>()
             .expect("prior cause keeps its type");
         assert_eq!(prior.kind(), std::io::ErrorKind::NotFound);
-        let diag = crate::exec::diagnostics::eval_async_cancelled().with_source(Arc::new(exit));
+        let diag = cancelled_carrier().with_source(Arc::new(exit));
         assert_eq!(exit_code_of_diag(&diag), Some(7));
         assert!(
             diag.source()
@@ -159,23 +222,17 @@ mod tests {
 
     #[test]
     fn diag_none_without_exit() {
-        let diag = crate::exec::diagnostics::eval_async_cancelled();
+        let diag = cancelled_carrier();
         assert_eq!(exit_code_of_diag(&diag), None);
     }
 
     #[test]
     fn keyed_exit_requested_carries_code_without_source() {
         use std::error::Error as _;
-        let diag = crate::exec::diagnostics::eval_exit_requested(7);
-        assert_eq!(
-            diag.key(),
-            crate::exec::diagnostics::KEY_EVAL_EXIT_REQUESTED
-        );
+        let diag = eval_exit_requested(7);
+        assert_eq!(diag.key(), super::KEY_EVAL_EXIT_REQUESTED);
         assert_eq!(diag.message(), "EXIT requested with code 7");
-        assert_eq!(
-            diag.fields().get(crate::exec::diagnostics::FIELD_CODE),
-            Some(&"7".to_string())
-        );
+        assert_eq!(diag.fields().get(super::FIELD_CODE), Some(&"7".to_string()));
         assert!(
             diag.source().is_none(),
             "no identical source to duplicate rendering"

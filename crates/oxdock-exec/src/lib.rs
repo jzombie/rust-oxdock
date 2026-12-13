@@ -32,6 +32,17 @@ pub mod capture;
 #[doc(hidden)]
 pub mod function_names;
 
+/// Typed pipeline exit request plus exit-code walkers.
+///
+/// Moved here from `oxdock-core` as the §8.23 migration cut:
+/// the request type, the keyed exit-requested diagnostic, and the
+/// wait-status render helpers live with the executor, and core
+/// re-exports the module so existing paths keep working.
+/// Hidden until the driver migrates: this is cross-crate facade
+/// plumbing, not a stable public surface.
+#[doc(hidden)]
+pub mod exit;
+
 /// Execute a sealed bound program view.
 ///
 /// Placeholder for the bound driver that moves here from

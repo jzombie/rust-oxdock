@@ -1615,3 +1615,39 @@ for iteration declarations:
   clean, `cargo fmt --check` clean,
   `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
   clean.
+
+### 8.23 Second migration cut: exit into oxdock-exec (done, uncommitted)
+
+- Moved `exec/exit.rs` verbatim into `crates/oxdock-exec/src/exit.rs`
+  as `#[doc(hidden)]` plumbing with a facade re-export in core
+  (`pub(crate) use oxdock_exec::exit;`), so every `super::exit`
+  path in `state.rs`, `steps.rs`, `remote.rs`, `diagnostics.rs`,
+  and `tests.rs` resolves unchanged. The parser import became
+  `oxdock_types::KEYWORD_EXIT`; no new exec dependency was needed.
+- The keyed exit-requested diagnostic moved with the type:
+  `KEY_EVAL_EXIT_REQUESTED`, `eval_exit_requested`, and
+  `eval_exit_requested_code` now live in the executor, with core
+  `diagnostics.rs` re-exporting the key plus ctor. The accessor
+  widened from `pub(super)` to `pub` for the facade; the module
+  stays hidden. Core `tests.rs` reads the accessor at its owner
+  path (`super::exit::...`); no `pub(crate)` re-export lingers to
+  trip doc builds. The walker keeps its exact let-chain shape, so
+  non-diagnostic sources never reach the keyed check.
+- `FIELD_CODE` stays single-spelled per module: core diagnostics
+  keeps its own for the exit-status ctors that remain there, exec
+  spells the same `"code"` literal for the moved ctor. No
+  cross-crate invariant exists because core builds keyed exit
+  diagnostics only through the re-exported ctor.
+- Exec gained a `[dev-dependencies]` edge on
+  `oxdock-sys-test-utils` (zero-dep sys crate) for the numeric
+  status pin; the `cargo_dag_locked` walk stays green. Combined
+  audited floor unchanged, with no per-crate split named anywhere.
+- Verified: `cargo test -p oxdock-exec --lib` 7 passed,
+  `cargo test -p oxdock-core --test architectural_fitness`
+  22 passed, `cargo test -p oxdock-logic-tests --test
+  docs_conformance` 10 passed, `cargo test --workspace --tests
+  --no-fail-fast` green 3180 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `cargo fmt --check` clean,
+  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.
