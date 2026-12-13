@@ -11,12 +11,11 @@ use oxdock_parser::template::bare_sigil_error;
 use oxdock_parser::{
     ANY_TYPE_NAME, BOOL_TYPE_NAME, FLOAT_TYPE_NAME, Field, HANDLE_TYPE_NAME, INT_TYPE_NAME,
     KEYWORD_ASSERT_CONTAINS, KEYWORD_ASYNC, KEYWORD_AWAIT, KEYWORD_BREAK, KEYWORD_CONST,
-    KEYWORD_CONTINUE, KEYWORD_ENV, KEYWORD_EXPAND, KEYWORD_EXPORT, KEYWORD_FOR, KEYWORD_FUNC,
-    KEYWORD_IMPORT, KEYWORD_INHERIT_ENV, KEYWORD_INSTALL, KEYWORD_ISOLATED, KEYWORD_LET,
-    KEYWORD_LIST_APPEND, KEYWORD_PROMPT, KEYWORD_REMOTE, KEYWORD_RETURN, KEYWORD_RUN,
-    KEYWORD_SWITCH, KEYWORD_TIMEOUT, KEYWORD_TYPE, KEYWORD_WITH_IO, LIST_TYPE_NAME, MAP_TYPE_NAME,
-    MODULE_SEPARATOR, PIPE_TYPE_NAME, ParseError, STRING_TYPE_NAME, Spelled, TypeTag,
-    VOID_TYPE_NAME, render_structural,
+    KEYWORD_CONTINUE, KEYWORD_ENV, KEYWORD_EXPORT, KEYWORD_FOR, KEYWORD_FUNC, KEYWORD_IMPORT,
+    KEYWORD_INHERIT_ENV, KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_REMOTE,
+    KEYWORD_RETURN, KEYWORD_RUN, KEYWORD_SWITCH, KEYWORD_TIMEOUT, KEYWORD_TYPE, KEYWORD_WITH_IO,
+    LIST_TYPE_NAME, MAP_TYPE_NAME, MODULE_SEPARATOR, PIPE_TYPE_NAME, ParseError, STRING_TYPE_NAME,
+    Spelled, TypeTag, VOID_TYPE_NAME, render_structural,
 };
 
 use super::function_names::{
@@ -33,8 +32,8 @@ use super::type_binder::DefSite;
 // host-function argument diagnostics, call diagnostics,
 // fail-closed bind guards, task plus isolation guards, remote,
 // run, pipe, sleep, copy, symlink, archive, unarchive, workdir,
-// dir, listing, read, write, append, and remove guards live in the
-// `oxdock-exec`
+// dir, listing, read, write, append, remove, expand, install,
+// prompt, and list guards live in the `oxdock-exec`
 // diagnostics owner. The
 // re-exports keep every `super::diagnostics::*` path (including the
 // macro-generated `::oxdock_core::exec::diagnostics::` paths)
@@ -53,22 +52,27 @@ pub use oxdock_exec::diagnostics::{
     KEY_DSL_EVAL_CALL_ZERO_VALUE_FAILED, KEY_DSL_EVAL_CANCEL_ALREADY, KEY_DSL_EVAL_CANCEL_GONE,
     KEY_DSL_EVAL_COPY_DESTINATION_ESCAPES, KEY_DSL_EVAL_COPY_FAILED, KEY_DSL_EVAL_COPY_GIT_FAILED,
     KEY_DSL_EVAL_COPY_NO_FILE_NAME, KEY_DSL_EVAL_ENSURE_PARENT_FAILED,
-    KEY_DSL_EVAL_INSIDE_ISOLATED, KEY_DSL_EVAL_ISOLATED_OUTSIDE_ALLOWLIST,
+    KEY_DSL_EVAL_EXPAND_NEEDS_STDIN, KEY_DSL_EVAL_EXPAND_READ_FAILED,
+    KEY_DSL_EVAL_EXPAND_RESOLVE_FAILED, KEY_DSL_EVAL_EXPAND_WRITE_FAILED,
+    KEY_DSL_EVAL_INSIDE_ISOLATED, KEY_DSL_EVAL_INSTALL_FAILED,
+    KEY_DSL_EVAL_ISOLATED_OUTSIDE_ALLOWLIST, KEY_DSL_EVAL_LIST_APPEND_FAILED,
     KEY_DSL_EVAL_LS_READ_FAILED, KEY_DSL_EVAL_LS_RESOLVE_FAILED, KEY_DSL_EVAL_MKDIR_CREATE_FAILED,
     KEY_DSL_EVAL_MKDIR_RESOLVE_FAILED, KEY_DSL_EVAL_PIPE_NOT_UTF8,
-    KEY_DSL_EVAL_PLACEHOLDER_MISS_TEXT, KEY_DSL_EVAL_READ_FILE_FAILED,
-    KEY_DSL_EVAL_READ_LINE_NEEDS_STDIN, KEY_DSL_EVAL_READ_LINE_NOT_UTF8,
-    KEY_DSL_EVAL_READ_NEEDS_STDIN, KEY_DSL_EVAL_READ_OPEN_FAILED, KEY_DSL_EVAL_READ_RESOLVE_FAILED,
-    KEY_DSL_EVAL_READ_WRITE_FAILED, KEY_DSL_EVAL_REMOTE_COPY_OUTSIDE_GUEST,
-    KEY_DSL_EVAL_REMOTE_EXIT_STATUS, KEY_DSL_EVAL_REMOTE_FETCH_ENTRY_CAP,
-    KEY_DSL_EVAL_REMOTE_FETCH_MISSING, KEY_DSL_EVAL_REMOTE_FETCH_NO_FILE_NAME,
-    KEY_DSL_EVAL_REMOTE_NO_SESSION, KEY_DSL_EVAL_REMOTE_PUSH_DESTINATION_ESCAPES,
-    KEY_DSL_EVAL_REMOTE_PUSH_FILE_READ_FAILED, KEY_DSL_EVAL_REMOTE_PUSH_FILE_WRITE_FAILED,
-    KEY_DSL_EVAL_REMOTE_PUSH_SYMLINK_OVER_DIR, KEY_DSL_EVAL_REMOTE_PUSH_TARGET_OUTSIDE,
-    KEY_DSL_EVAL_REMOTE_REWIND_FAILED, KEY_DSL_EVAL_REMOTE_TRANSPORT_FAILED,
-    KEY_DSL_EVAL_REMOTE_UNKNOWN_ENV, KEY_DSL_EVAL_REMOTE_UNKNOWN_VAR,
-    KEY_DSL_EVAL_REMOTE_UNRENDERABLE_VAR, KEY_DSL_EVAL_REMOVE_FAILED,
-    KEY_DSL_EVAL_REMOVE_LINK_CHANGED, KEY_DSL_EVAL_REMOVE_MISSING,
+    KEY_DSL_EVAL_PLACEHOLDER_MISS_TEXT, KEY_DSL_EVAL_PROMPT_BIND_FAILED, KEY_DSL_EVAL_PROMPT_EOF,
+    KEY_DSL_EVAL_PROMPT_FLUSH_FAILED, KEY_DSL_EVAL_PROMPT_NO_ANSWER,
+    KEY_DSL_EVAL_PROMPT_READ_FAILED, KEY_DSL_EVAL_PROMPT_WRITE_FAILED,
+    KEY_DSL_EVAL_READ_FILE_FAILED, KEY_DSL_EVAL_READ_LINE_NEEDS_STDIN,
+    KEY_DSL_EVAL_READ_LINE_NOT_UTF8, KEY_DSL_EVAL_READ_NEEDS_STDIN, KEY_DSL_EVAL_READ_OPEN_FAILED,
+    KEY_DSL_EVAL_READ_RESOLVE_FAILED, KEY_DSL_EVAL_READ_WRITE_FAILED,
+    KEY_DSL_EVAL_REMOTE_COPY_OUTSIDE_GUEST, KEY_DSL_EVAL_REMOTE_EXIT_STATUS,
+    KEY_DSL_EVAL_REMOTE_FETCH_ENTRY_CAP, KEY_DSL_EVAL_REMOTE_FETCH_MISSING,
+    KEY_DSL_EVAL_REMOTE_FETCH_NO_FILE_NAME, KEY_DSL_EVAL_REMOTE_NO_SESSION,
+    KEY_DSL_EVAL_REMOTE_PUSH_DESTINATION_ESCAPES, KEY_DSL_EVAL_REMOTE_PUSH_FILE_READ_FAILED,
+    KEY_DSL_EVAL_REMOTE_PUSH_FILE_WRITE_FAILED, KEY_DSL_EVAL_REMOTE_PUSH_SYMLINK_OVER_DIR,
+    KEY_DSL_EVAL_REMOTE_PUSH_TARGET_OUTSIDE, KEY_DSL_EVAL_REMOTE_REWIND_FAILED,
+    KEY_DSL_EVAL_REMOTE_TRANSPORT_FAILED, KEY_DSL_EVAL_REMOTE_UNKNOWN_ENV,
+    KEY_DSL_EVAL_REMOTE_UNKNOWN_VAR, KEY_DSL_EVAL_REMOTE_UNRENDERABLE_VAR,
+    KEY_DSL_EVAL_REMOVE_FAILED, KEY_DSL_EVAL_REMOVE_LINK_CHANGED, KEY_DSL_EVAL_REMOVE_MISSING,
     KEY_DSL_EVAL_REMOVE_NOT_EMPTY_FAILED, KEY_DSL_EVAL_REMOVE_PROTECTED,
     KEY_DSL_EVAL_RUN_ARGV_CANCELLED, KEY_DSL_EVAL_RUN_ARGV_EXIT_STATUS,
     KEY_DSL_EVAL_RUN_ARGV_SPAWN_FAILED, KEY_DSL_EVAL_RUN_ARGV_UNEXPECTED_CAPTURE,
@@ -99,34 +103,37 @@ pub use oxdock_exec::diagnostics::{
     eval_call_missing_param, eval_call_recursion_limit, eval_call_unknown, eval_call_unknown_rpn,
     eval_call_zero_value_failed, eval_cancel_already, eval_cancel_gone,
     eval_copy_destination_escapes, eval_copy_failed, eval_copy_git_failed, eval_copy_no_file_name,
-    eval_ensure_parent_failed, eval_exit_requested, eval_inside_isolated,
-    eval_isolated_outside_allowlist, eval_ls_read_failed, eval_ls_resolve_failed,
-    eval_mkdir_create_failed, eval_mkdir_resolve_failed, eval_pipe_not_utf8,
-    eval_placeholder_miss_text, eval_read_file_failed, eval_read_line_needs_stdin,
-    eval_read_line_not_utf8, eval_read_needs_stdin, eval_read_open_failed,
-    eval_read_resolve_failed, eval_read_write_failed, eval_remote_copy_outside_guest,
-    eval_remote_exit_status, eval_remote_fetch_entry_cap, eval_remote_fetch_missing,
-    eval_remote_fetch_no_file_name, eval_remote_no_session, eval_remote_push_destination_escapes,
-    eval_remote_push_file_read_failed, eval_remote_push_file_write_failed,
-    eval_remote_push_symlink_over_dir, eval_remote_push_target_outside, eval_remote_rewind_failed,
-    eval_remote_transport_failed, eval_remote_unknown_env, eval_remote_unknown_var,
-    eval_remote_unrenderable_var, eval_remove_failed, eval_remove_link_changed,
-    eval_remove_missing, eval_remove_not_empty_failed, eval_remove_protected,
-    eval_run_argv_cancelled, eval_run_argv_exit_status, eval_run_argv_spawn_failed,
-    eval_run_argv_unexpected_capture, eval_run_cancelled, eval_run_exec_element_needs_string,
-    eval_run_exec_permit_arg, eval_run_exec_pipe_arg, eval_run_exec_requires_arg,
-    eval_run_exec_semaphore_arg, eval_run_exit_status, eval_run_needs_program,
-    eval_run_pty_exit_status, eval_run_spawn_failed, eval_run_unexpected_capture,
-    eval_set_executable_failed, eval_sleep_cancelled, eval_symlink_failed,
-    eval_symlink_no_file_name, eval_timeout_deadline, eval_unarchive_bad_max_bytes,
-    eval_unarchive_expansion_cap, eval_unarchive_failed, eval_unarchive_member_failed,
-    eval_unarchive_refuses_symlink, eval_unarchive_restore_mode_failed, eval_workdir_failed,
-    eval_write_file_failed, eval_write_needs_stdin, eval_write_open_failed,
-    eval_write_resolve_failed, eval_write_stream_failed, func_arg_arity_exact,
-    func_arg_arity_range, func_arg_expects_custom, func_arg_must_be_bool,
-    func_arg_must_be_bool_or_string, func_arg_must_be_finite, func_arg_must_be_handle,
-    func_arg_must_be_one_of, func_arg_must_be_pipe, func_arg_must_be_semaphore,
-    func_arg_must_be_string,
+    eval_ensure_parent_failed, eval_exit_requested, eval_expand_needs_stdin,
+    eval_expand_read_failed, eval_expand_resolve_failed, eval_expand_write_failed,
+    eval_inside_isolated, eval_install_failed, eval_isolated_outside_allowlist,
+    eval_list_append_failed, eval_ls_read_failed, eval_ls_resolve_failed, eval_mkdir_create_failed,
+    eval_mkdir_resolve_failed, eval_pipe_not_utf8, eval_placeholder_miss_text,
+    eval_prompt_bind_failed, eval_prompt_eof, eval_prompt_flush_failed, eval_prompt_no_answer,
+    eval_prompt_read_failed, eval_prompt_write_failed, eval_read_file_failed,
+    eval_read_line_needs_stdin, eval_read_line_not_utf8, eval_read_needs_stdin,
+    eval_read_open_failed, eval_read_resolve_failed, eval_read_write_failed,
+    eval_remote_copy_outside_guest, eval_remote_exit_status, eval_remote_fetch_entry_cap,
+    eval_remote_fetch_missing, eval_remote_fetch_no_file_name, eval_remote_no_session,
+    eval_remote_push_destination_escapes, eval_remote_push_file_read_failed,
+    eval_remote_push_file_write_failed, eval_remote_push_symlink_over_dir,
+    eval_remote_push_target_outside, eval_remote_rewind_failed, eval_remote_transport_failed,
+    eval_remote_unknown_env, eval_remote_unknown_var, eval_remote_unrenderable_var,
+    eval_remove_failed, eval_remove_link_changed, eval_remove_missing,
+    eval_remove_not_empty_failed, eval_remove_protected, eval_run_argv_cancelled,
+    eval_run_argv_exit_status, eval_run_argv_spawn_failed, eval_run_argv_unexpected_capture,
+    eval_run_cancelled, eval_run_exec_element_needs_string, eval_run_exec_permit_arg,
+    eval_run_exec_pipe_arg, eval_run_exec_requires_arg, eval_run_exec_semaphore_arg,
+    eval_run_exit_status, eval_run_needs_program, eval_run_pty_exit_status, eval_run_spawn_failed,
+    eval_run_unexpected_capture, eval_set_executable_failed, eval_sleep_cancelled,
+    eval_symlink_failed, eval_symlink_no_file_name, eval_timeout_deadline,
+    eval_unarchive_bad_max_bytes, eval_unarchive_expansion_cap, eval_unarchive_failed,
+    eval_unarchive_member_failed, eval_unarchive_refuses_symlink,
+    eval_unarchive_restore_mode_failed, eval_workdir_failed, eval_write_file_failed,
+    eval_write_needs_stdin, eval_write_open_failed, eval_write_resolve_failed,
+    eval_write_stream_failed, func_arg_arity_exact, func_arg_arity_range, func_arg_expects_custom,
+    func_arg_must_be_bool, func_arg_must_be_bool_or_string, func_arg_must_be_finite,
+    func_arg_must_be_handle, func_arg_must_be_one_of, func_arg_must_be_pipe,
+    func_arg_must_be_semaphore, func_arg_must_be_string,
 };
 
 /// Structured field keys. Single spelling for the whole module:
@@ -176,7 +183,6 @@ const FIELD_LINE: &str = "line";
 const FIELD_LIST: &str = "list";
 const FIELD_LOCK: &str = "lock";
 const FIELD_MAX: &str = "max";
-const FIELD_MESSAGE: &str = "message";
 const FIELD_MIN: &str = "min";
 const FIELD_MODULE: &str = "module";
 const FIELD_NAME: &str = "name";
@@ -3023,211 +3029,6 @@ pub fn eval_await_fell_off(kw: &str, out_var: &str, task_var: &str) -> Diagnosti
             (FIELD_TASK, task_var),
         ]),
     )
-}
-
-pub const KEY_DSL_EVAL_EXPAND_RESOLVE_FAILED: &str = "dsl.eval.expand_resolve_failed";
-
-/// `EXPAND` destination-resolution failure. Takes the script spelling
-/// and the underlying failure. Bare outer context plus chained
-/// source.
-pub fn eval_expand_resolve_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("{KEYWORD_EXPAND} {path}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_EXPAND_RESOLVE_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new((*reason).clone()))
-}
-
-pub const KEY_DSL_EVAL_EXPAND_READ_FAILED: &str = "dsl.eval.expand_read_failed";
-
-/// `EXPAND` chunk-read failure. Takes the resolved display and the
-/// underlying failure. Bare outer context plus chained source. The
-/// file-open site reuses `eval_read_open_failed`: one owner for the
-/// shared `failed to open` wording.
-pub fn eval_expand_read_failed(display: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("failed to read {display}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_EXPAND_READ_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new((*reason).clone()))
-}
-
-pub const KEY_DSL_EVAL_EXPAND_WRITE_FAILED: &str = "dsl.eval.expand_write_failed";
-
-/// `EXPAND` template-output write failure. Takes the underlying I/O
-/// failure; the static wording lives here. One key covers all three
-/// write sites (both streaming loops plus the final flush) since the
-/// outer text is identical.
-pub fn eval_expand_write_failed(reason: &std::io::Error) -> Diagnostic {
-    let reason_text = format!("{reason}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_EXPAND_WRITE_FAILED,
-        "failed to write output".to_string(),
-        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new(std::io::Error::new(
-        reason.kind(),
-        reason.to_string(),
-    )))
-}
-
-pub const KEY_DSL_EVAL_EXPAND_NEEDS_STDIN: &str = "dsl.eval.expand_needs_stdin";
-
-/// `EXPAND` without a stdin stream and no file path. Parameterless:
-/// the remediation names the shared keyword constants.
-pub fn eval_expand_needs_stdin() -> Diagnostic {
-    let message = format!(
-        "{KEYWORD_EXPAND} requires stdin when no file path is given (use {KEYWORD_WITH_IO} [stdin=...] {KEYWORD_EXPAND})"
-    );
-    Diagnostic::new(
-        KEY_DSL_EVAL_EXPAND_NEEDS_STDIN,
-        message,
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_EVAL_INSTALL_FAILED: &str = "dsl.eval.install_failed";
-
-/// `INSTALL` transport failure (read-resolve, write-resolve, or
-/// atomic install). Takes the source, destination, and the underlying
-/// failure; one key covers all three sites since the outer text is
-/// identical.
-pub fn eval_install_failed(from: &str, to: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("{KEYWORD_INSTALL} {from} {to}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_INSTALL_FAILED,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_FROM, from),
-            (FIELD_TO, to),
-            (FIELD_REASON, &reason_text),
-        ]),
-    )
-    .with_source(std::sync::Arc::new((*reason).clone()))
-}
-
-pub const KEY_DSL_EVAL_PROMPT_NO_ANSWER: &str = "dsl.eval.prompt_no_answer";
-
-/// `PROMPT` with no TTY answer and no default. Takes the rendered
-/// message; the guard fails before any I/O, so no source rides
-/// along.
-pub fn eval_prompt_no_answer(message: &str) -> Diagnostic {
-    let rendered =
-        format!("{KEYWORD_PROMPT} {message}: non-TTY stdin has no answer and no default");
-    Diagnostic::new(
-        KEY_DSL_EVAL_PROMPT_NO_ANSWER,
-        rendered,
-        Diagnostic::make_fields(&[(FIELD_MESSAGE, message)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_PROMPT_WRITE_FAILED: &str = "dsl.eval.prompt_write_failed";
-
-/// `PROMPT` banner-write failure. Takes the rendered message and the
-/// underlying I/O failure. Bare outer context plus chained source.
-pub fn eval_prompt_write_failed(message: &str, reason: &std::io::Error) -> Diagnostic {
-    let reason_text = format!("{reason}");
-    let rendered = format!("{KEYWORD_PROMPT} {message}: failed to write prompt");
-    Diagnostic::new(
-        KEY_DSL_EVAL_PROMPT_WRITE_FAILED,
-        rendered,
-        Diagnostic::make_fields(&[(FIELD_MESSAGE, message), (FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new(std::io::Error::new(
-        reason.kind(),
-        reason.to_string(),
-    )))
-}
-
-pub const KEY_DSL_EVAL_PROMPT_FLUSH_FAILED: &str = "dsl.eval.prompt_flush_failed";
-
-/// `PROMPT` banner-flush failure. Takes the rendered message and the
-/// underlying I/O failure. Bare outer context plus chained source.
-pub fn eval_prompt_flush_failed(message: &str, reason: &std::io::Error) -> Diagnostic {
-    let reason_text = format!("{reason}");
-    let rendered = format!("{KEYWORD_PROMPT} {message}: failed to flush prompt");
-    Diagnostic::new(
-        KEY_DSL_EVAL_PROMPT_FLUSH_FAILED,
-        rendered,
-        Diagnostic::make_fields(&[(FIELD_MESSAGE, message), (FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new(std::io::Error::new(
-        reason.kind(),
-        reason.to_string(),
-    )))
-}
-
-pub const KEY_DSL_EVAL_PROMPT_READ_FAILED: &str = "dsl.eval.prompt_read_failed";
-
-/// `PROMPT` answer-read failure. Takes the rendered message and the
-/// underlying I/O failure. Bare outer context plus chained source.
-pub fn eval_prompt_read_failed(message: &str, reason: &std::io::Error) -> Diagnostic {
-    let reason_text = format!("{reason}");
-    let rendered = format!("{KEYWORD_PROMPT} {message}: failed reading stdin");
-    Diagnostic::new(
-        KEY_DSL_EVAL_PROMPT_READ_FAILED,
-        rendered,
-        Diagnostic::make_fields(&[(FIELD_MESSAGE, message), (FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new(std::io::Error::new(
-        reason.kind(),
-        reason.to_string(),
-    )))
-}
-
-pub const KEY_DSL_EVAL_PROMPT_EOF: &str = "dsl.eval.prompt_eof";
-
-/// `PROMPT` hitting EOF before any input. Takes the rendered
-/// message; EOF is validation, so no source rides along.
-pub fn eval_prompt_eof(message: &str) -> Diagnostic {
-    let rendered = format!("{KEYWORD_PROMPT} {message}: EOF on stdin before any input");
-    Diagnostic::new(
-        KEY_DSL_EVAL_PROMPT_EOF,
-        rendered,
-        Diagnostic::make_fields(&[(FIELD_MESSAGE, message)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_PROMPT_BIND_FAILED: &str = "dsl.eval.prompt_bind_failed";
-
-/// `PROMPT` variable binding failure (mutate or declare). Takes the
-/// cleaned variable name and the underlying diagnostic by value; one
-/// key covers both arms since the outer text is identical. The inner
-/// diagnostic rides as the chained source with its key, fields, and
-/// chain intact (no flattening through `anyhow`), so the snapshot
-/// renderer keeps every layer.
-pub fn eval_prompt_bind_failed(var: &str, reason: Diagnostic) -> Diagnostic {
-    let reason_text = reason.to_string();
-    let message = format!("{KEYWORD_PROMPT} ${var}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_PROMPT_BIND_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_VAR, var), (FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new(reason))
-}
-
-pub const KEY_DSL_EVAL_LIST_APPEND_FAILED: &str = "dsl.eval.list_append_failed";
-
-/// `LIST_APPEND` binding failure. Takes the script spelling and the
-/// underlying diagnostic by value. Bare outer context plus the
-/// concrete diagnostic as chained source.
-pub fn eval_list_append_failed(var: &str, reason: Diagnostic) -> Diagnostic {
-    let reason_text = reason.to_string();
-    let message = format!("{KEYWORD_LIST_APPEND} ${var}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_LIST_APPEND_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_VAR, var), (FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new(reason))
 }
 
 pub const KEY_DSL_EVAL_INT_ARG_RESOLVE: &str = "dsl.eval.int_arg_resolve";

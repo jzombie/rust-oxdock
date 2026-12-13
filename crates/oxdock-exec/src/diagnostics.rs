@@ -2,7 +2,7 @@
 //! argument and call failures, fail-closed bind guards, task plus
 //! isolation guards, remote, run, pipe, sleep, copy, symlink,
 //! archive, unarchive, workdir, dir, listing, read, write, append,
-//! and remove guards, the
+//! remove, expand, install, prompt, and list guards, the
 //! keyed pipeline exit request, and the chunk-read failure.
 //!
 //! One constructor per failure shape. Stable keys, structured
@@ -16,8 +16,9 @@
 use oxdock_diagnostics::{Diagnostic, flatten_chain};
 use oxdock_types::{
     KEYWORD_APPEND, KEYWORD_APPEND_LINE, KEYWORD_ARCHIVE, KEYWORD_CANCEL, KEYWORD_COPY,
-    KEYWORD_COPY_GIT, KEYWORD_EXIT, KEYWORD_FUNC, KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LS,
-    KEYWORD_MKDIR, KEYWORD_READ, KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE, KEYWORD_RUN,
+    KEYWORD_COPY_GIT, KEYWORD_EXIT, KEYWORD_EXPAND, KEYWORD_FUNC, KEYWORD_INSTALL,
+    KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_LS, KEYWORD_MKDIR, KEYWORD_PROMPT,
+    KEYWORD_READ, KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE, KEYWORD_RUN,
     KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP, KEYWORD_SYMLINK, KEYWORD_TIMEOUT, KEYWORD_UNARCHIVE,
     KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WRITE, PERMIT_TYPE_NAME, PIPE_TYPE_NAME,
     SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME, Value,
@@ -42,6 +43,7 @@ const FIELD_FUNCTION: &str = "function";
 const FIELD_GOT: &str = "got";
 const FIELD_HINT: &str = "hint";
 const FIELD_MAX: &str = "max";
+const FIELD_MESSAGE: &str = "message";
 const FIELD_MIN: &str = "min";
 const FIELD_NAME: &str = "name";
 const FIELD_PARAM: &str = "param";
@@ -1863,6 +1865,211 @@ pub fn eval_remove_not_empty_failed(path: &str, reason: &Diagnostic) -> Diagnost
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
 
+pub const KEY_DSL_EVAL_EXPAND_RESOLVE_FAILED: &str = "dsl.eval.expand_resolve_failed";
+
+/// `EXPAND` destination-resolution failure. Takes the script spelling
+/// and the underlying failure. Bare outer context plus chained
+/// source.
+pub fn eval_expand_resolve_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("{KEYWORD_EXPAND} {path}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_EXPAND_RESOLVE_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new((*reason).clone()))
+}
+
+pub const KEY_DSL_EVAL_EXPAND_READ_FAILED: &str = "dsl.eval.expand_read_failed";
+
+/// `EXPAND` chunk-read failure. Takes the resolved display and the
+/// underlying failure. Bare outer context plus chained source. The
+/// file-open site reuses `eval_read_open_failed`: one owner for the
+/// shared `failed to open` wording.
+pub fn eval_expand_read_failed(display: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("failed to read {display}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_EXPAND_READ_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new((*reason).clone()))
+}
+
+pub const KEY_DSL_EVAL_EXPAND_WRITE_FAILED: &str = "dsl.eval.expand_write_failed";
+
+/// `EXPAND` template-output write failure. Takes the underlying I/O
+/// failure; the static wording lives here. One key covers all three
+/// write sites (both streaming loops plus the final flush) since the
+/// outer text is identical.
+pub fn eval_expand_write_failed(reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_EXPAND_WRITE_FAILED,
+        "failed to write output".to_string(),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new(std::io::Error::new(
+        reason.kind(),
+        reason.to_string(),
+    )))
+}
+
+pub const KEY_DSL_EVAL_EXPAND_NEEDS_STDIN: &str = "dsl.eval.expand_needs_stdin";
+
+/// `EXPAND` without a stdin stream and no file path. Parameterless:
+/// the remediation names the shared keyword constants.
+pub fn eval_expand_needs_stdin() -> Diagnostic {
+    let message = format!(
+        "{KEYWORD_EXPAND} requires stdin when no file path is given (use {KEYWORD_WITH_IO} [stdin=...] {KEYWORD_EXPAND})"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_EXPAND_NEEDS_STDIN,
+        message,
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_INSTALL_FAILED: &str = "dsl.eval.install_failed";
+
+/// `INSTALL` transport failure (read-resolve, write-resolve, or
+/// atomic install). Takes the source, destination, and the underlying
+/// failure; one key covers all three sites since the outer text is
+/// identical.
+pub fn eval_install_failed(from: &str, to: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("{KEYWORD_INSTALL} {from} {to}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_INSTALL_FAILED,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FROM, from),
+            (FIELD_TO, to),
+            (FIELD_REASON, &reason_text),
+        ]),
+    )
+    .with_source(std::sync::Arc::new((*reason).clone()))
+}
+
+pub const KEY_DSL_EVAL_PROMPT_NO_ANSWER: &str = "dsl.eval.prompt_no_answer";
+
+/// `PROMPT` with no TTY answer and no default. Takes the rendered
+/// message; the guard fails before any I/O, so no source rides
+/// along.
+pub fn eval_prompt_no_answer(message: &str) -> Diagnostic {
+    let rendered =
+        format!("{KEYWORD_PROMPT} {message}: non-TTY stdin has no answer and no default");
+    Diagnostic::new(
+        KEY_DSL_EVAL_PROMPT_NO_ANSWER,
+        rendered,
+        Diagnostic::make_fields(&[(FIELD_MESSAGE, message)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_PROMPT_WRITE_FAILED: &str = "dsl.eval.prompt_write_failed";
+
+/// `PROMPT` banner-write failure. Takes the rendered message and the
+/// underlying I/O failure. Bare outer context plus chained source.
+pub fn eval_prompt_write_failed(message: &str, reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason}");
+    let rendered = format!("{KEYWORD_PROMPT} {message}: failed to write prompt");
+    Diagnostic::new(
+        KEY_DSL_EVAL_PROMPT_WRITE_FAILED,
+        rendered,
+        Diagnostic::make_fields(&[(FIELD_MESSAGE, message), (FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new(std::io::Error::new(
+        reason.kind(),
+        reason.to_string(),
+    )))
+}
+
+pub const KEY_DSL_EVAL_PROMPT_FLUSH_FAILED: &str = "dsl.eval.prompt_flush_failed";
+
+/// `PROMPT` banner-flush failure. Takes the rendered message and the
+/// underlying I/O failure. Bare outer context plus chained source.
+pub fn eval_prompt_flush_failed(message: &str, reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason}");
+    let rendered = format!("{KEYWORD_PROMPT} {message}: failed to flush prompt");
+    Diagnostic::new(
+        KEY_DSL_EVAL_PROMPT_FLUSH_FAILED,
+        rendered,
+        Diagnostic::make_fields(&[(FIELD_MESSAGE, message), (FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new(std::io::Error::new(
+        reason.kind(),
+        reason.to_string(),
+    )))
+}
+
+pub const KEY_DSL_EVAL_PROMPT_READ_FAILED: &str = "dsl.eval.prompt_read_failed";
+
+/// `PROMPT` answer-read failure. Takes the rendered message and the
+/// underlying I/O failure. Bare outer context plus chained source.
+pub fn eval_prompt_read_failed(message: &str, reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason}");
+    let rendered = format!("{KEYWORD_PROMPT} {message}: failed reading stdin");
+    Diagnostic::new(
+        KEY_DSL_EVAL_PROMPT_READ_FAILED,
+        rendered,
+        Diagnostic::make_fields(&[(FIELD_MESSAGE, message), (FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new(std::io::Error::new(
+        reason.kind(),
+        reason.to_string(),
+    )))
+}
+
+pub const KEY_DSL_EVAL_PROMPT_EOF: &str = "dsl.eval.prompt_eof";
+
+/// `PROMPT` hitting EOF before any input. Takes the rendered
+/// message; EOF is validation, so no source rides along.
+pub fn eval_prompt_eof(message: &str) -> Diagnostic {
+    let rendered = format!("{KEYWORD_PROMPT} {message}: EOF on stdin before any input");
+    Diagnostic::new(
+        KEY_DSL_EVAL_PROMPT_EOF,
+        rendered,
+        Diagnostic::make_fields(&[(FIELD_MESSAGE, message)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_PROMPT_BIND_FAILED: &str = "dsl.eval.prompt_bind_failed";
+
+/// `PROMPT` variable binding failure (mutate or declare). Takes the
+/// cleaned variable name and the underlying diagnostic by value; one
+/// key covers both arms since the outer text is identical. The inner
+/// diagnostic rides as the chained source with its key, fields, and
+/// chain intact (no flattening through `anyhow`), so the snapshot
+/// renderer keeps every layer.
+pub fn eval_prompt_bind_failed(var: &str, reason: Diagnostic) -> Diagnostic {
+    let reason_text = reason.to_string();
+    let message = format!("{KEYWORD_PROMPT} ${var}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_PROMPT_BIND_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VAR, var), (FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new(reason))
+}
+
+pub const KEY_DSL_EVAL_LIST_APPEND_FAILED: &str = "dsl.eval.list_append_failed";
+
+/// `LIST_APPEND` binding failure. Takes the script spelling and the
+/// underlying diagnostic by value. Bare outer context plus the
+/// concrete diagnostic as chained source.
+pub fn eval_list_append_failed(var: &str, reason: Diagnostic) -> Diagnostic {
+    let reason_text = reason.to_string();
+    let message = format!("{KEYWORD_LIST_APPEND} ${var}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_LIST_APPEND_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VAR, var), (FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new(reason))
+}
+
 /// Stable key for the pipeline `EXIT` request diagnostic. Single
 /// spelling: the ctor and the code predicate reference this, never
 /// literals, so a key rename is one edit.
@@ -2068,12 +2275,28 @@ mod tests {
             KEY_DSL_EVAL_REMOVE_MISSING,
             KEY_DSL_EVAL_REMOVE_LINK_CHANGED,
             KEY_DSL_EVAL_REMOVE_NOT_EMPTY_FAILED,
+            KEY_DSL_EVAL_EXPAND_RESOLVE_FAILED,
+            KEY_DSL_EVAL_EXPAND_READ_FAILED,
+            KEY_DSL_EVAL_EXPAND_WRITE_FAILED,
+            KEY_DSL_EVAL_EXPAND_NEEDS_STDIN,
+            KEY_DSL_EVAL_INSTALL_FAILED,
+            KEY_DSL_EVAL_PROMPT_NO_ANSWER,
+            KEY_DSL_EVAL_PROMPT_WRITE_FAILED,
+            KEY_DSL_EVAL_PROMPT_FLUSH_FAILED,
+            KEY_DSL_EVAL_PROMPT_READ_FAILED,
+            KEY_DSL_EVAL_PROMPT_EOF,
+            KEY_DSL_EVAL_PROMPT_BIND_FAILED,
+            KEY_DSL_EVAL_LIST_APPEND_FAILED,
         ];
         keys.sort_unstable();
         let before = keys.len();
         keys.dedup();
         assert_eq!(keys.len(), before, "every owned key is distinct");
-        assert_eq!(keys.len(), 110, "all one hundred ten owned keys are listed");
+        assert_eq!(
+            keys.len(),
+            122,
+            "all one hundred twenty-two owned keys are listed"
+        );
     }
 
     fn field(diag: &Diagnostic, name: &str) -> String {
@@ -3217,6 +3440,146 @@ mod tests {
             "REMOVE p: directory not empty (use --recursive)"
         );
         assert_eq!(field(&diag, "path"), "p");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        let source = diag
+            .source()
+            .expect("chained inner diagnostic")
+            .downcast_ref::<Diagnostic>()
+            .expect("source keeps its diagnostic type");
+        assert_eq!(source.key(), KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG);
+    }
+
+    #[test]
+    fn eval_expand_install_prompt_list_messages_render_at_owner() {
+        use std::error::Error as _;
+        let inner = eval_run_exec_requires_arg();
+        let reason_text = "RUN exec form requires at least one argument";
+
+        let diag = eval_expand_resolve_failed("p", &inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_EXPAND_RESOLVE_FAILED);
+        assert_eq!(diag.message(), "EXPAND p");
+        assert_eq!(field(&diag, "path"), "p");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        let source = diag
+            .source()
+            .expect("chained inner diagnostic")
+            .downcast_ref::<Diagnostic>()
+            .expect("source keeps its diagnostic type");
+        assert_eq!(source.key(), KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG);
+
+        let diag = eval_expand_read_failed("d", &inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_EXPAND_READ_FAILED);
+        assert_eq!(diag.message(), "failed to read d");
+        assert_eq!(field(&diag, "path"), "d");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        let source = diag
+            .source()
+            .expect("chained inner diagnostic")
+            .downcast_ref::<Diagnostic>()
+            .expect("source keeps its diagnostic type");
+        assert_eq!(source.key(), KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG);
+
+        let io_err = std::io::Error::other("boom");
+        let diag = eval_expand_write_failed(&io_err);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_EXPAND_WRITE_FAILED);
+        assert_eq!(diag.message(), "failed to write output");
+        assert_eq!(field(&diag, "reason"), "boom");
+        let source = diag
+            .source()
+            .expect("chained io source")
+            .downcast_ref::<std::io::Error>()
+            .expect("source keeps its io type");
+        assert_eq!(source.kind(), std::io::ErrorKind::Other);
+
+        let diag = eval_expand_needs_stdin();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_EXPAND_NEEDS_STDIN);
+        assert_eq!(
+            diag.message(),
+            "EXPAND requires stdin when no file path is given (use WITH_IO [stdin=...] EXPAND)"
+        );
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_install_failed("f", "t", &inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_INSTALL_FAILED);
+        assert_eq!(diag.message(), "INSTALL f t");
+        assert_eq!(field(&diag, "from"), "f");
+        assert_eq!(field(&diag, "to"), "t");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        let source = diag
+            .source()
+            .expect("chained inner diagnostic")
+            .downcast_ref::<Diagnostic>()
+            .expect("source keeps its diagnostic type");
+        assert_eq!(source.key(), KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG);
+
+        let diag = eval_prompt_no_answer("m");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_PROMPT_NO_ANSWER);
+        assert_eq!(
+            diag.message(),
+            "PROMPT m: non-TTY stdin has no answer and no default"
+        );
+        assert_eq!(field(&diag, "message"), "m");
+        assert!(diag.source().is_none());
+
+        let diag = eval_prompt_write_failed("m", &io_err);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_PROMPT_WRITE_FAILED);
+        assert_eq!(diag.message(), "PROMPT m: failed to write prompt");
+        assert_eq!(field(&diag, "message"), "m");
+        assert_eq!(field(&diag, "reason"), "boom");
+        let source = diag
+            .source()
+            .expect("chained io source")
+            .downcast_ref::<std::io::Error>()
+            .expect("source keeps its io type");
+        assert_eq!(source.kind(), std::io::ErrorKind::Other);
+
+        let diag = eval_prompt_flush_failed("m", &io_err);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_PROMPT_FLUSH_FAILED);
+        assert_eq!(diag.message(), "PROMPT m: failed to flush prompt");
+        assert_eq!(field(&diag, "message"), "m");
+        assert_eq!(field(&diag, "reason"), "boom");
+        let source = diag
+            .source()
+            .expect("chained io source")
+            .downcast_ref::<std::io::Error>()
+            .expect("source keeps its io type");
+        assert_eq!(source.kind(), std::io::ErrorKind::Other);
+
+        let diag = eval_prompt_read_failed("m", &io_err);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_PROMPT_READ_FAILED);
+        assert_eq!(diag.message(), "PROMPT m: failed reading stdin");
+        assert_eq!(field(&diag, "message"), "m");
+        assert_eq!(field(&diag, "reason"), "boom");
+        let source = diag
+            .source()
+            .expect("chained io source")
+            .downcast_ref::<std::io::Error>()
+            .expect("source keeps its io type");
+        assert_eq!(source.kind(), std::io::ErrorKind::Other);
+
+        let diag = eval_prompt_eof("m");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_PROMPT_EOF);
+        assert_eq!(diag.message(), "PROMPT m: EOF on stdin before any input");
+        assert_eq!(field(&diag, "message"), "m");
+        assert!(diag.source().is_none());
+
+        let diag = eval_prompt_bind_failed("v", inner.clone());
+        assert_eq!(diag.key(), KEY_DSL_EVAL_PROMPT_BIND_FAILED);
+        assert_eq!(diag.message(), "PROMPT $v");
+        assert_eq!(field(&diag, "var"), "v");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        let source = diag
+            .source()
+            .expect("chained inner diagnostic")
+            .downcast_ref::<Diagnostic>()
+            .expect("source keeps its diagnostic type");
+        assert_eq!(source.key(), KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG);
+
+        let diag = eval_list_append_failed("v", inner.clone());
+        assert_eq!(diag.key(), KEY_DSL_EVAL_LIST_APPEND_FAILED);
+        assert_eq!(diag.message(), "LIST_APPEND $v");
+        assert_eq!(field(&diag, "var"), "v");
         assert_eq!(field(&diag, "reason"), reason_text);
         let source = diag
             .source()

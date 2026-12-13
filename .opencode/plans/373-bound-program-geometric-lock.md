@@ -2528,3 +2528,79 @@ for iteration declarations:
   `cargo clippy --workspace --all-targets --all-features -D warnings`
   clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
   clean.
+
+### 8.38 Seventeenth migration cut: expand plus install plus prompt plus list guards into oxdock-exec (done, uncommitted)
+
+- Moved the twelve contiguous key plus constructor pairs
+  (`expand_resolve_failed`, `expand_read_failed`,
+  `expand_write_failed`, `expand_needs_stdin`,
+  `install_failed`, `prompt_no_answer`,
+  `prompt_write_failed`, `prompt_flush_failed`,
+  `prompt_read_failed`, `prompt_eof`, `prompt_bind_failed`,
+  `list_append_failed`) verbatim from
+  `crates/oxdock-core/src/exec/diagnostics.rs` into the
+  `crates/oxdock-exec/src/diagnostics.rs` owner, so every
+  `super::diagnostics::eval_expand_*`,
+  `super::diagnostics::eval_install_*`,
+  `super::diagnostics::eval_prompt*`, and
+  `super::diagnostics::eval_list_append_*` path for this block
+  resolves unchanged through the core re-export. The block
+  moves as one contiguous range with byte-identical bodies,
+  including the io-error `expand_write_failed` shape, the
+  parameterless `expand_needs_stdin` shape, and the owned
+  `Diagnostic` `prompt_bind_failed` plus `list_append_failed`
+  shapes with chained sources. No retarget was needed: the
+  new keywords resolve through `oxdock_types` with zero
+  parser dependency. The executor now owns one hundred
+  twenty-two keys with thirty-five field keys.
+- Added four keyword imports plus one structured field key
+  mirror in the executor to cover the moved block (`EXPAND`
+  plus `INSTALL` plus `PROMPT` plus `LIST_APPEND`,
+  `message`), matching the core spellings. `KEYWORD_WITH_IO`,
+  `FIELD_PATH`, `FIELD_REASON`, `FIELD_FROM`, `FIELD_TO`,
+  and `FIELD_VAR` already existed. Core keeps its own
+  spellings for the remaining constructors. No cross-crate
+  invariant exists because core builds these diagnostics
+  only through the re-exported constructors. The move orphans
+  the `KEYWORD_EXPAND`, `KEYWORD_INSTALL`, plus
+  `KEYWORD_PROMPT` imports (zero remaining uses in the
+  diagnostics module) and the `FIELD_MESSAGE` const (zero
+  remaining uses), so they are removed from the core module.
+  `KEYWORD_LIST_APPEND` stays in core for the remaining
+  check plus eval constructors.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_exec::diagnostics`, alongside the existing
+  re-exports. The moved definitions are deleted from core.
+  Core message coverage now resolves through the re-export.
+- Broadened the executor module, crate, and core facade
+  summaries from `remote, run, pipe, sleep, copy, symlink,
+  archive, unarchive, workdir, dir, listing, read, write,
+  append, and remove` guards to `remote, run, pipe, sleep,
+  copy, symlink, archive, unarchive, workdir, dir, listing,
+  read, write, append, remove, expand, install, prompt, and
+  list` guards so the new block shares one label.
+- Tests in the executor: `executor_diagnostic_keys_are_distinct`
+  asserts all one hundred twenty-two owned keys are listed
+  and pairwise distinct, and the new
+  `eval_expand_install_prompt_list_messages_render_at_owner`
+  asserts the exact message plus structured fields for every
+  one of the twelve constructors (typed downcast pins on all
+  five chained-`Diagnostic` sources, io-error downcast pins
+  on all four io sources mirroring the `read_write_failed`
+  precedent, both owned-`Diagnostic` by-value ctors pinned
+  with `inner.clone()`, `source().is_none()` pins on the
+  parameterless expand guard plus both message-only prompt
+  guards, empty fields on the parameterless guard). The
+  choke-point audit needs no new entry and the fitness test
+  needs no edit, per the §8.25 precedent.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 26 passed, integration
+  1 passed), `cargo test -p oxdock-core --lib` 851 passed 0
+  failed, `cargo test -p oxdock-core --test
+  architectural_fitness` 22 passed,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test --workspace --tests --no-fail-fast`
+  green 3200 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.

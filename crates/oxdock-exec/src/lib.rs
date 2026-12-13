@@ -19,8 +19,8 @@ pub mod capture;
 /// host-function argument and call failures, fail-closed bind
 /// guards, task plus isolation guards, remote, run, pipe, sleep,
 /// copy, symlink, archive, unarchive, workdir, dir, listing,
-/// read, write, append, and remove guards, the keyed exit request,
-/// and the chunk-read failure.
+/// read, write, append, remove, expand, install, prompt, and list
+/// guards, the keyed exit request, and the chunk-read failure.
 ///
 /// Internal detail, not a stable public surface.
 #[doc(hidden)]
