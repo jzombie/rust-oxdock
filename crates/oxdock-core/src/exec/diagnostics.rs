@@ -10,16 +10,14 @@ use oxdock_diagnostics::Diagnostic;
 use oxdock_parser::template::bare_sigil_error;
 use oxdock_parser::{
     ANY_TYPE_NAME, BOOL_TYPE_NAME, FLOAT_TYPE_NAME, Field, HANDLE_TYPE_NAME, INT_TYPE_NAME,
-    KEYWORD_APPEND, KEYWORD_APPEND_LINE, KEYWORD_ARCHIVE, KEYWORD_ASSERT_CONTAINS, KEYWORD_ASYNC,
-    KEYWORD_AWAIT, KEYWORD_BREAK, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_COPY, KEYWORD_COPY_GIT,
-    KEYWORD_ENV, KEYWORD_EXPAND, KEYWORD_EXPORT, KEYWORD_FOR, KEYWORD_FUNC, KEYWORD_IMPORT,
-    KEYWORD_INHERIT_ENV, KEYWORD_INSTALL, KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND,
-    KEYWORD_LS, KEYWORD_MKDIR, KEYWORD_PROMPT, KEYWORD_READ, KEYWORD_READ_LINE, KEYWORD_REMOTE,
-    KEYWORD_REMOVE, KEYWORD_RETURN, KEYWORD_RUN, KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP,
-    KEYWORD_SWITCH, KEYWORD_SYMLINK, KEYWORD_TIMEOUT, KEYWORD_TYPE, KEYWORD_UNARCHIVE,
-    KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WRITE, LIST_TYPE_NAME, MAP_TYPE_NAME,
-    MODULE_SEPARATOR, PERMIT_TYPE_NAME, PIPE_TYPE_NAME, ParseError, SEMAPHORE_TYPE_NAME,
-    STRING_TYPE_NAME, Spelled, TypeTag, VOID_TYPE_NAME, render_structural,
+    KEYWORD_APPEND, KEYWORD_APPEND_LINE, KEYWORD_ASSERT_CONTAINS, KEYWORD_ASYNC, KEYWORD_AWAIT,
+    KEYWORD_BREAK, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_ENV, KEYWORD_EXPAND, KEYWORD_EXPORT,
+    KEYWORD_FOR, KEYWORD_FUNC, KEYWORD_IMPORT, KEYWORD_INHERIT_ENV, KEYWORD_INSTALL,
+    KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_PROMPT, KEYWORD_REMOTE,
+    KEYWORD_REMOVE, KEYWORD_RETURN, KEYWORD_RUN, KEYWORD_SWITCH, KEYWORD_TIMEOUT, KEYWORD_TYPE,
+    KEYWORD_WITH_IO, KEYWORD_WRITE, LIST_TYPE_NAME, MAP_TYPE_NAME, MODULE_SEPARATOR,
+    PIPE_TYPE_NAME, ParseError, STRING_TYPE_NAME, Spelled, TypeTag, VOID_TYPE_NAME,
+    render_structural,
 };
 
 use super::function_names::{
@@ -34,20 +32,31 @@ use super::type_binder::DefSite;
 
 // The pipeline `EXIT` request, chunk-read failure,
 // host-function argument diagnostics, call diagnostics,
-// fail-closed bind guards, task plus isolation guards, remote
-// guards, and run guards live in the `oxdock-exec` diagnostics owner. The
+// fail-closed bind guards, task plus isolation guards, remote,
+// run, pipe, sleep, copy, symlink, archive, unarchive, workdir,
+// dir, listing, and read guards live in the `oxdock-exec`
+// diagnostics owner. The
 // re-exports keep every `super::diagnostics::*` path (including the
 // macro-generated `::oxdock_core::exec::diagnostics::` paths)
 // resolving while the code has one owner.
 pub use oxdock_exec::diagnostics::{
+    KEY_DSL_EVAL_ARCHIVE_DESTINATION_INSIDE_TREE, KEY_DSL_EVAL_ARCHIVE_DESTINATION_IS_SOURCE,
+    KEY_DSL_EVAL_ARCHIVE_FAILED, KEY_DSL_EVAL_ARCHIVE_NO_FILE_NAME,
+    KEY_DSL_EVAL_ARCHIVE_REFUSES_SYMLINK, KEY_DSL_EVAL_ARCHIVE_REFUSES_SYMLINK_SOURCE,
     KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_PARAM, KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_RETURN,
     KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT, KEY_DSL_EVAL_CALL_ARITY_EXACT,
     KEY_DSL_EVAL_CALL_ARITY_RANGE, KEY_DSL_EVAL_CALL_FAILED, KEY_DSL_EVAL_CALL_FLOW_CROSSES_FUNC,
     KEY_DSL_EVAL_CALL_MISSING_PARAM, KEY_DSL_EVAL_CALL_RECURSION_LIMIT, KEY_DSL_EVAL_CALL_UNKNOWN,
     KEY_DSL_EVAL_CALL_UNKNOWN_RPN, KEY_DSL_EVAL_CALL_ZERO_VALUE_FAILED,
-    KEY_DSL_EVAL_CANCEL_ALREADY, KEY_DSL_EVAL_CANCEL_GONE, KEY_DSL_EVAL_INSIDE_ISOLATED,
-    KEY_DSL_EVAL_ISOLATED_OUTSIDE_ALLOWLIST, KEY_DSL_EVAL_PLACEHOLDER_MISS_TEXT,
-    KEY_DSL_EVAL_READ_FILE_FAILED, KEY_DSL_EVAL_REMOTE_COPY_OUTSIDE_GUEST,
+    KEY_DSL_EVAL_CANCEL_ALREADY, KEY_DSL_EVAL_CANCEL_GONE, KEY_DSL_EVAL_COPY_DESTINATION_ESCAPES,
+    KEY_DSL_EVAL_COPY_FAILED, KEY_DSL_EVAL_COPY_GIT_FAILED, KEY_DSL_EVAL_COPY_NO_FILE_NAME,
+    KEY_DSL_EVAL_INSIDE_ISOLATED, KEY_DSL_EVAL_ISOLATED_OUTSIDE_ALLOWLIST,
+    KEY_DSL_EVAL_LS_READ_FAILED, KEY_DSL_EVAL_LS_RESOLVE_FAILED, KEY_DSL_EVAL_MKDIR_CREATE_FAILED,
+    KEY_DSL_EVAL_MKDIR_RESOLVE_FAILED, KEY_DSL_EVAL_PIPE_NOT_UTF8,
+    KEY_DSL_EVAL_PLACEHOLDER_MISS_TEXT, KEY_DSL_EVAL_READ_FILE_FAILED,
+    KEY_DSL_EVAL_READ_LINE_NEEDS_STDIN, KEY_DSL_EVAL_READ_LINE_NOT_UTF8,
+    KEY_DSL_EVAL_READ_NEEDS_STDIN, KEY_DSL_EVAL_READ_OPEN_FAILED, KEY_DSL_EVAL_READ_RESOLVE_FAILED,
+    KEY_DSL_EVAL_READ_WRITE_FAILED, KEY_DSL_EVAL_REMOTE_COPY_OUTSIDE_GUEST,
     KEY_DSL_EVAL_REMOTE_EXIT_STATUS, KEY_DSL_EVAL_REMOTE_FETCH_ENTRY_CAP,
     KEY_DSL_EVAL_REMOTE_FETCH_MISSING, KEY_DSL_EVAL_REMOTE_FETCH_NO_FILE_NAME,
     KEY_DSL_EVAL_REMOTE_NO_SESSION, KEY_DSL_EVAL_REMOTE_PUSH_DESTINATION_ESCAPES,
@@ -56,33 +65,55 @@ pub use oxdock_exec::diagnostics::{
     KEY_DSL_EVAL_REMOTE_REWIND_FAILED, KEY_DSL_EVAL_REMOTE_TRANSPORT_FAILED,
     KEY_DSL_EVAL_REMOTE_UNKNOWN_ENV, KEY_DSL_EVAL_REMOTE_UNKNOWN_VAR,
     KEY_DSL_EVAL_REMOTE_UNRENDERABLE_VAR, KEY_DSL_EVAL_RUN_ARGV_CANCELLED,
-    KEY_DSL_EVAL_RUN_ARGV_EXIT_STATUS, KEY_DSL_EVAL_RUN_ARGV_UNEXPECTED_CAPTURE,
-    KEY_DSL_EVAL_RUN_CANCELLED, KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG, KEY_DSL_EVAL_RUN_EXIT_STATUS,
+    KEY_DSL_EVAL_RUN_ARGV_EXIT_STATUS, KEY_DSL_EVAL_RUN_ARGV_SPAWN_FAILED,
+    KEY_DSL_EVAL_RUN_ARGV_UNEXPECTED_CAPTURE, KEY_DSL_EVAL_RUN_CANCELLED,
+    KEY_DSL_EVAL_RUN_EXEC_ELEMENT_NEEDS_STRING, KEY_DSL_EVAL_RUN_EXEC_PERMIT_ARG,
+    KEY_DSL_EVAL_RUN_EXEC_PIPE_ARG, KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG,
+    KEY_DSL_EVAL_RUN_EXEC_SEMAPHORE_ARG, KEY_DSL_EVAL_RUN_EXIT_STATUS,
     KEY_DSL_EVAL_RUN_NEEDS_PROGRAM, KEY_DSL_EVAL_RUN_PTY_EXIT_STATUS,
-    KEY_DSL_EVAL_RUN_UNEXPECTED_CAPTURE, KEY_DSL_EVAL_TIMEOUT_DEADLINE,
-    KEY_DSL_FUNC_ARG_ARITY_EXACT, KEY_DSL_FUNC_ARG_ARITY_RANGE, KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM,
-    KEY_DSL_FUNC_ARG_MUST_BE_BOOL, KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING,
-    KEY_DSL_FUNC_ARG_MUST_BE_FINITE, KEY_DSL_FUNC_ARG_MUST_BE_HANDLE,
-    KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF, KEY_DSL_FUNC_ARG_MUST_BE_PIPE,
-    KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE, KEY_DSL_FUNC_ARG_MUST_BE_STRING, KEY_EVAL_EXIT_REQUESTED,
+    KEY_DSL_EVAL_RUN_SPAWN_FAILED, KEY_DSL_EVAL_RUN_UNEXPECTED_CAPTURE,
+    KEY_DSL_EVAL_SET_EXECUTABLE_FAILED, KEY_DSL_EVAL_SLEEP_CANCELLED, KEY_DSL_EVAL_SYMLINK_FAILED,
+    KEY_DSL_EVAL_SYMLINK_NO_FILE_NAME, KEY_DSL_EVAL_TIMEOUT_DEADLINE,
+    KEY_DSL_EVAL_UNARCHIVE_BAD_MAX_BYTES, KEY_DSL_EVAL_UNARCHIVE_EXPANSION_CAP,
+    KEY_DSL_EVAL_UNARCHIVE_FAILED, KEY_DSL_EVAL_UNARCHIVE_MEMBER_FAILED,
+    KEY_DSL_EVAL_UNARCHIVE_REFUSES_SYMLINK, KEY_DSL_EVAL_UNARCHIVE_RESTORE_MODE_FAILED,
+    KEY_DSL_EVAL_WORKDIR_FAILED, KEY_DSL_FUNC_ARG_ARITY_EXACT, KEY_DSL_FUNC_ARG_ARITY_RANGE,
+    KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM, KEY_DSL_FUNC_ARG_MUST_BE_BOOL,
+    KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING, KEY_DSL_FUNC_ARG_MUST_BE_FINITE,
+    KEY_DSL_FUNC_ARG_MUST_BE_HANDLE, KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF,
+    KEY_DSL_FUNC_ARG_MUST_BE_PIPE, KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE,
+    KEY_DSL_FUNC_ARG_MUST_BE_STRING, KEY_EVAL_EXIT_REQUESTED, eval_archive_destination_inside_tree,
+    eval_archive_destination_is_source, eval_archive_failed, eval_archive_no_file_name,
+    eval_archive_refuses_symlink, eval_archive_refuses_symlink_source,
     eval_bind_unexecuted_func_param, eval_bind_unexecuted_func_return, eval_bind_unexecuted_import,
     eval_call_arity_exact, eval_call_arity_range, eval_call_failed, eval_call_flow_crosses_func,
     eval_call_missing_param, eval_call_recursion_limit, eval_call_unknown, eval_call_unknown_rpn,
-    eval_call_zero_value_failed, eval_cancel_already, eval_cancel_gone, eval_exit_requested,
-    eval_inside_isolated, eval_isolated_outside_allowlist, eval_placeholder_miss_text,
-    eval_read_file_failed, eval_remote_copy_outside_guest, eval_remote_exit_status,
-    eval_remote_fetch_entry_cap, eval_remote_fetch_missing, eval_remote_fetch_no_file_name,
-    eval_remote_no_session, eval_remote_push_destination_escapes,
-    eval_remote_push_file_read_failed, eval_remote_push_file_write_failed,
-    eval_remote_push_symlink_over_dir, eval_remote_push_target_outside, eval_remote_rewind_failed,
-    eval_remote_transport_failed, eval_remote_unknown_env, eval_remote_unknown_var,
-    eval_remote_unrenderable_var, eval_run_argv_cancelled, eval_run_argv_exit_status,
-    eval_run_argv_unexpected_capture, eval_run_cancelled, eval_run_exec_requires_arg,
-    eval_run_exit_status, eval_run_needs_program, eval_run_pty_exit_status,
-    eval_run_unexpected_capture, eval_timeout_deadline, func_arg_arity_exact, func_arg_arity_range,
-    func_arg_expects_custom, func_arg_must_be_bool, func_arg_must_be_bool_or_string,
-    func_arg_must_be_finite, func_arg_must_be_handle, func_arg_must_be_one_of,
-    func_arg_must_be_pipe, func_arg_must_be_semaphore, func_arg_must_be_string,
+    eval_call_zero_value_failed, eval_cancel_already, eval_cancel_gone,
+    eval_copy_destination_escapes, eval_copy_failed, eval_copy_git_failed, eval_copy_no_file_name,
+    eval_exit_requested, eval_inside_isolated, eval_isolated_outside_allowlist,
+    eval_ls_read_failed, eval_ls_resolve_failed, eval_mkdir_create_failed,
+    eval_mkdir_resolve_failed, eval_pipe_not_utf8, eval_placeholder_miss_text,
+    eval_read_file_failed, eval_read_line_needs_stdin, eval_read_line_not_utf8,
+    eval_read_needs_stdin, eval_read_open_failed, eval_read_resolve_failed, eval_read_write_failed,
+    eval_remote_copy_outside_guest, eval_remote_exit_status, eval_remote_fetch_entry_cap,
+    eval_remote_fetch_missing, eval_remote_fetch_no_file_name, eval_remote_no_session,
+    eval_remote_push_destination_escapes, eval_remote_push_file_read_failed,
+    eval_remote_push_file_write_failed, eval_remote_push_symlink_over_dir,
+    eval_remote_push_target_outside, eval_remote_rewind_failed, eval_remote_transport_failed,
+    eval_remote_unknown_env, eval_remote_unknown_var, eval_remote_unrenderable_var,
+    eval_run_argv_cancelled, eval_run_argv_exit_status, eval_run_argv_spawn_failed,
+    eval_run_argv_unexpected_capture, eval_run_cancelled, eval_run_exec_element_needs_string,
+    eval_run_exec_permit_arg, eval_run_exec_pipe_arg, eval_run_exec_requires_arg,
+    eval_run_exec_semaphore_arg, eval_run_exit_status, eval_run_needs_program,
+    eval_run_pty_exit_status, eval_run_spawn_failed, eval_run_unexpected_capture,
+    eval_set_executable_failed, eval_sleep_cancelled, eval_symlink_failed,
+    eval_symlink_no_file_name, eval_timeout_deadline, eval_unarchive_bad_max_bytes,
+    eval_unarchive_expansion_cap, eval_unarchive_failed, eval_unarchive_member_failed,
+    eval_unarchive_refuses_symlink, eval_unarchive_restore_mode_failed, eval_workdir_failed,
+    func_arg_arity_exact, func_arg_arity_range, func_arg_expects_custom, func_arg_must_be_bool,
+    func_arg_must_be_bool_or_string, func_arg_must_be_finite, func_arg_must_be_handle,
+    func_arg_must_be_one_of, func_arg_must_be_pipe, func_arg_must_be_semaphore,
+    func_arg_must_be_string,
 };
 
 /// Structured field keys. Single spelling for the whole module:
@@ -92,12 +123,9 @@ const FIELD_ACTUAL: &str = "actual";
 const FIELD_ALIAS: &str = "alias";
 const FIELD_ALIASES: &str = "aliases";
 const FIELD_ALLOWED: &str = "allowed";
-const FIELD_ARGV: &str = "argv";
 const FIELD_BASE: &str = "base";
 const FIELD_BINDING: &str = "binding";
-const FIELD_CAP: &str = "cap";
 const FIELD_CHAIN: &str = "chain";
-const FIELD_CHILD: &str = "child";
 pub(crate) const FIELD_CODE: &str = "code";
 const FIELD_COL: &str = "col";
 const FIELD_COMMAND: &str = "command";
@@ -107,7 +135,6 @@ const FIELD_CTX: &str = "ctx";
 const FIELD_DECLARES: &str = "declares";
 const FIELD_DETAIL: &str = "detail";
 const FIELD_DISPLAY: &str = "display";
-const FIELD_DST: &str = "dst";
 const FIELD_EMITTED: &str = "emitted";
 const FIELD_ENTRY: &str = "entry";
 const FIELD_EXISTING: &str = "existing";
@@ -151,9 +178,7 @@ const FIELD_PATH: &str = "path";
 const FIELD_PATTERN: &str = "pattern";
 const FIELD_POS: &str = "pos";
 const FIELD_PREFIX: &str = "prefix";
-const FIELD_RAW: &str = "raw";
 const FIELD_REASON: &str = "reason";
-const FIELD_REV: &str = "rev";
 const FIELD_RIGHT: &str = "right";
 const FIELD_SCHEMAS: &str = "schemas";
 const FIELD_SCOPE: &str = "scope";
@@ -2985,688 +3010,6 @@ pub fn eval_await_fell_off(kw: &str, out_var: &str, task_var: &str) -> Diagnosti
             (FIELD_TASK, task_var),
         ]),
     )
-}
-
-pub const KEY_DSL_EVAL_PIPE_NOT_UTF8: &str = "dsl.eval.pipe_not_utf8";
-
-/// Pipe buffer that is not valid UTF-8. Takes the invoking verb and
-/// the conversion failure; `Display` rendering of the failure lives
-/// here. One key covers both `ASSERT` equality and `ASSERT_CONTAINS`,
-/// mirroring `check_flow_outside_loop`: the verb rides as a
-/// structured field. The text is inlined, so no source rides along.
-pub fn eval_pipe_not_utf8(verb: &str, reason: &std::string::FromUtf8Error) -> Diagnostic {
-    let reason_text = format!("{reason}");
-    let message = format!("{verb} pipe content is not UTF-8: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_PIPE_NOT_UTF8,
-        message,
-        Diagnostic::make_fields(&[(FIELD_VERB, verb), (FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_RUN_SPAWN_FAILED: &str = "dsl.eval.run_spawn_failed";
-
-/// `RUN` shell or pty spawn failure. Takes the rendered command
-/// (shell text or pty `what`) and the underlying failure verbatim:
-/// its message already names the cause, so the wrapper only adds the
-/// `RUN` prefix. Renders `{reason:#}` inline with no `with_source`,
-/// per the passthrough contract. One key covers both, mirroring
-/// `eval_run_cancelled`.
-pub fn eval_run_spawn_failed(command: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = flatten_chain(reason);
-    let message = format!("{KEYWORD_RUN} {command}: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_RUN_SPAWN_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_COMMAND, command), (FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_RUN_ARGV_SPAWN_FAILED: &str = "dsl.eval.run_argv_spawn_failed";
-
-/// `RUN` argv spawn failure. Takes the argv slice and the underlying
-/// failure verbatim; `Debug` rendering of the argv lives here and
-/// `{reason:#}` is inlined with no `with_source`.
-pub fn eval_run_argv_spawn_failed(argv: &[String], reason: &Diagnostic) -> Diagnostic {
-    let reason_text = flatten_chain(reason);
-    let message = format!("{KEYWORD_RUN} {argv:?}: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_RUN_ARGV_SPAWN_FAILED,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_ARGV, &format!("{argv:?}")),
-            (FIELD_REASON, &reason_text),
-        ]),
-    )
-}
-
-pub const KEY_DSL_EVAL_RUN_EXEC_PIPE_ARG: &str = "dsl.eval.run_exec_pipe_arg";
-
-/// Pipe handle in `RUN` argv position. Parameterless: the type name,
-/// the `LET` capture recipe, and the `STRING` target are fixed, so no
-/// fields vary. No source rides along.
-pub fn eval_run_exec_pipe_arg() -> Diagnostic {
-    let message = format!(
-        "cannot pass {PIPE_TYPE_NAME} as a command argument: pipes carry streams between steps, not text. Capture the producing step's output with {KEYWORD_LET} $var: {STRING_TYPE_NAME} = ... instead."
-    );
-    Diagnostic::new(
-        KEY_DSL_EVAL_RUN_EXEC_PIPE_ARG,
-        message,
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_EVAL_RUN_EXEC_SEMAPHORE_ARG: &str = "dsl.eval.run_exec_semaphore_arg";
-
-/// Semaphore in `RUN` argv position. Parameterless: the wording is
-/// fixed. No source rides along.
-pub fn eval_run_exec_semaphore_arg() -> Diagnostic {
-    let message = format!(
-        "cannot pass {SEMAPHORE_TYPE_NAME} as a command argument: semaphores coordinate task access between steps, not text."
-    );
-    Diagnostic::new(
-        KEY_DSL_EVAL_RUN_EXEC_SEMAPHORE_ARG,
-        message,
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_EVAL_RUN_EXEC_PERMIT_ARG: &str = "dsl.eval.run_exec_permit_arg";
-
-/// Permit in `RUN` argv position. Parameterless: the wording is
-/// fixed. No source rides along.
-pub fn eval_run_exec_permit_arg() -> Diagnostic {
-    let message = format!(
-        "cannot pass {PERMIT_TYPE_NAME} as a command argument: permits grant scoped task access, not text."
-    );
-    Diagnostic::new(
-        KEY_DSL_EVAL_RUN_EXEC_PERMIT_ARG,
-        message,
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_EVAL_RUN_EXEC_ELEMENT_NEEDS_STRING: &str =
-    "dsl.eval.run_exec_element_needs_string";
-
-/// `RUN` exec-form element that is not stringifiable. Takes the
-/// rendered `got` (`map` or `task handle task#N`); one key covers
-/// both shapes, mirroring `check_flow_outside_loop`. No source rides
-/// along.
-pub fn eval_run_exec_element_needs_string(got: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_RUN} exec form element must be a string, got {got}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_RUN_EXEC_ELEMENT_NEEDS_STRING,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, got)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_SLEEP_CANCELLED: &str = "dsl.eval.sleep_cancelled";
-
-/// `SLEEP` interrupted by cancellation. Parameterless: the keyword
-/// is fixed, so no fields vary. No source rides along.
-pub fn eval_sleep_cancelled() -> Diagnostic {
-    let message = format!("{KEYWORD_SLEEP} interrupted by cancellation");
-    Diagnostic::new(
-        KEY_DSL_EVAL_SLEEP_CANCELLED,
-        message,
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_EVAL_COPY_FAILED: &str = "dsl.eval.copy_failed";
-
-/// `COPY` transport failure (resolve, place, or copy). Takes the
-/// source, destination, and the underlying failure verbatim; one key
-/// covers all five call sites, the `from`/`to` pair rides as
-/// structured fields. Renders `{reason:#}` inline with no
-/// `with_source`, per the passthrough contract.
-pub fn eval_copy_failed(from: &str, to: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = flatten_chain(reason);
-    let message = format!("{KEYWORD_COPY} {from} {to}: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_COPY_FAILED,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_FROM, from),
-            (FIELD_TO, to),
-            (FIELD_REASON, &reason_text),
-        ]),
-    )
-}
-
-pub const KEY_DSL_EVAL_COPY_GIT_FAILED: &str = "dsl.eval.copy_git_failed";
-
-/// `COPY_GIT` transport failure (resolve or fetch). Takes the
-/// revision, source, destination, and the underlying failure
-/// verbatim; one key covers both call sites. Renders `{reason:#}`
-/// inline with no `with_source`.
-pub fn eval_copy_git_failed(rev: &str, from: &str, to: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = flatten_chain(reason);
-    let message = format!("{KEYWORD_COPY_GIT} {rev} {from} {to}: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_COPY_GIT_FAILED,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_REV, rev),
-            (FIELD_FROM, from),
-            (FIELD_TO, to),
-            (FIELD_REASON, &reason_text),
-        ]),
-    )
-}
-
-pub const KEY_DSL_EVAL_COPY_NO_FILE_NAME: &str = "dsl.eval.copy_no_file_name";
-
-/// `COPY` source with no file name. Takes the display path; quoting
-/// lives here. No source rides along.
-pub fn eval_copy_no_file_name(display: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_COPY} source has no file name: {display}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_COPY_NO_FILE_NAME,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, display)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_COPY_DESTINATION_ESCAPES: &str = "dsl.eval.copy_destination_escapes";
-
-/// `COPY` destination escaping the root. Takes the display path
-/// and the underlying join failure verbatim; one key covers the
-/// single call site. Renders `{reason:#}` inline with no
-/// `with_source`.
-pub fn eval_copy_destination_escapes(display: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = flatten_chain(reason);
-    let message = format!("{KEYWORD_COPY} destination escapes root: {display}: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_COPY_DESTINATION_ESCAPES,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_SYMLINK_FAILED: &str = "dsl.eval.symlink_failed";
-
-/// `SYMLINK` transport failure (resolve, place, or link). Takes the
-/// source, destination, and the underlying failure; one key covers all
-/// six call sites, mirroring `eval_copy_failed`. The message stays the
-/// bare outer context and the failure rides as the chained source, so
-/// `err.chain()` keeps its layers and the snapshot renderer keeps
-/// printing `step N (SYMLINK from to)` with the cause under `causes:`
-/// (inlining would flatten the chain and move the paren). `anyhow`
-/// carries no `std::error::Error` impl, so the full-chain text rides an
-/// `Other`-kind io error, collapsing deeper layers the same way the
-/// process io ctors collapse to kind plus text. Per the chain contract:
-/// no interpolation, source attached.
-pub fn eval_symlink_failed(from: &str, to: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("{KEYWORD_SYMLINK} {from} {to}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_SYMLINK_FAILED,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_FROM, from),
-            (FIELD_TO, to),
-            (FIELD_REASON, &reason_text),
-        ]),
-    )
-    .with_source(std::sync::Arc::new((*reason).clone()))
-}
-
-pub const KEY_DSL_EVAL_SYMLINK_NO_FILE_NAME: &str = "dsl.eval.symlink_no_file_name";
-
-/// `SYMLINK` source with no file name. Takes the script spelling;
-/// quoting lives here. No source rides along (`Option` context, no
-/// underlying error).
-pub fn eval_symlink_no_file_name(from: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_SYMLINK} source has no file name: {from}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_SYMLINK_NO_FILE_NAME,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FROM, from)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_ARCHIVE_FAILED: &str = "dsl.eval.archive_failed";
-
-/// `ARCHIVE` step failure. Takes the script spellings and the
-/// underlying failure. Bare outer context plus chained source,
-/// matching `eval_symlink_failed`, so `err.chain()` keeps its layers
-/// for the snapshot renderer. One key covers every fallible op under
-/// the pack path (resolve, listing, join, stat, open, append,
-/// flush); call sites pass decoded spellings, never `format!`.
-pub fn eval_archive_failed(src: &str, dst: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("{KEYWORD_ARCHIVE} {src} {dst}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_ARCHIVE_FAILED,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_SRC, src),
-            (FIELD_DST, dst),
-            (FIELD_REASON, &reason_text),
-        ]),
-    )
-    .with_source(std::sync::Arc::new((*reason).clone()))
-}
-
-pub const KEY_DSL_EVAL_ARCHIVE_NO_FILE_NAME: &str = "dsl.eval.archive_no_file_name";
-
-/// `ARCHIVE` source with no file name. Takes the script spellings
-/// and the resolved display; quoting lives here. No source rides
-/// along (`Option` context, no underlying error).
-pub fn eval_archive_no_file_name(src: &str, dst: &str, display: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_ARCHIVE} {src} {dst}: source has no file name: {display}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_ARCHIVE_NO_FILE_NAME,
-        message,
-        Diagnostic::make_fields(&[(FIELD_SRC, src), (FIELD_DST, dst), (FIELD_DISPLAY, display)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_ARCHIVE_REFUSES_SYMLINK_SOURCE: &str =
-    "dsl.eval.archive_refuses_symlink_source";
-
-/// `ARCHIVE` source that resolves to a symlink. Takes the script
-/// spellings; `Debug` rendering of the spelling lives here. The probe
-/// fails closed before any packing, so no source rides along.
-pub fn eval_archive_refuses_symlink_source(src: &str, dst: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_ARCHIVE} {src} {dst}: refuses to pack symlink source {src:?}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_ARCHIVE_REFUSES_SYMLINK_SOURCE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_SRC, src), (FIELD_DST, dst)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_ARCHIVE_REFUSES_SYMLINK: &str = "dsl.eval.archive_refuses_symlink";
-
-/// `ARCHIVE` tree member that is a symlink. Takes the script
-/// spellings and the child rel; `Debug` rendering lives here. The
-/// listing probe fails closed, so no source rides along.
-pub fn eval_archive_refuses_symlink(src: &str, dst: &str, child: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_ARCHIVE} {src} {dst}: refuses to pack symlink {child:?}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_ARCHIVE_REFUSES_SYMLINK,
-        message,
-        Diagnostic::make_fields(&[(FIELD_SRC, src), (FIELD_DST, dst), (FIELD_CHILD, child)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_ARCHIVE_DESTINATION_IS_SOURCE: &str =
-    "dsl.eval.archive_destination_is_source";
-
-/// `ARCHIVE` destination equal to the source. Takes the script
-/// spellings; `Debug` rendering of the destination lives here. The
-/// guard fails before truncation, so no source rides along.
-pub fn eval_archive_destination_is_source(src: &str, dst: &str) -> Diagnostic {
-    let message =
-        format!("{KEYWORD_ARCHIVE} {src} {dst}: destination {dst:?} cannot be the source itself");
-    Diagnostic::new(
-        KEY_DSL_EVAL_ARCHIVE_DESTINATION_IS_SOURCE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_SRC, src), (FIELD_DST, dst)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_ARCHIVE_DESTINATION_INSIDE_TREE: &str =
-    "dsl.eval.archive_destination_inside_tree";
-
-/// `ARCHIVE` destination inside the packed tree. Takes the script
-/// spellings; `Debug` rendering of the destination lives here. The
-/// guard fails before truncation, so no source rides along.
-pub fn eval_archive_destination_inside_tree(src: &str, dst: &str) -> Diagnostic {
-    let message = format!(
-        "{KEYWORD_ARCHIVE} {src} {dst}: destination {dst:?} cannot overwrite inside the packed tree"
-    );
-    Diagnostic::new(
-        KEY_DSL_EVAL_ARCHIVE_DESTINATION_INSIDE_TREE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_SRC, src), (FIELD_DST, dst)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_UNARCHIVE_FAILED: &str = "dsl.eval.unarchive_failed";
-
-/// `UNARCHIVE` step failure. Takes the script spellings and the
-/// underlying failure. Bare outer context plus chained source,
-/// matching `eval_symlink_failed`. One key covers every fallible op
-/// on the unpack path outside per-member apply (resolve, mkdir,
-/// open, driver, deferred mode restore call).
-pub fn eval_unarchive_failed(src: &str, dst: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("{KEYWORD_UNARCHIVE} {src} {dst}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_UNARCHIVE_FAILED,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_SRC, src),
-            (FIELD_DST, dst),
-            (FIELD_REASON, &reason_text),
-        ]),
-    )
-    .with_source(std::sync::Arc::new((*reason).clone()))
-}
-
-pub const KEY_DSL_EVAL_UNARCHIVE_MEMBER_FAILED: &str = "dsl.eval.unarchive_member_failed";
-
-/// `UNARCHIVE` per-member apply failure. Takes the script spellings
-/// and the underlying failure. Bare `member` outer plus chained
-/// source; one key covers every fallible op inside the apply
-/// callback (sanitize via round-trip, link-ancestor refusal, join,
-/// mkdir, open, flush, mode restore).
-pub fn eval_unarchive_member_failed(src: &str, dst: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("{KEYWORD_UNARCHIVE} {src} {dst}: member");
-    Diagnostic::new(
-        KEY_DSL_EVAL_UNARCHIVE_MEMBER_FAILED,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_SRC, src),
-            (FIELD_DST, dst),
-            (FIELD_REASON, &reason_text),
-        ]),
-    )
-    .with_source(std::sync::Arc::new((*reason).clone()))
-}
-
-pub const KEY_DSL_EVAL_UNARCHIVE_BAD_MAX_BYTES: &str = "dsl.eval.unarchive_bad_max_bytes";
-
-/// `UNARCHIVE` `--max-bytes` parse failure. Takes the script
-/// spellings, the raw flag spelling, and the underlying failure.
-/// Bare outer plus chained source; `Debug` rendering of the raw
-/// spelling lives here.
-pub fn eval_unarchive_bad_max_bytes(
-    src: &str,
-    dst: &str,
-    raw: &str,
-    reason: Diagnostic,
-) -> Diagnostic {
-    let reason_text = reason.to_string();
-    let message = format!("{KEYWORD_UNARCHIVE} {src} {dst}: --max-bytes {raw:?}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_UNARCHIVE_BAD_MAX_BYTES,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_SRC, src),
-            (FIELD_DST, dst),
-            (FIELD_RAW, raw),
-            (FIELD_REASON, &reason_text),
-        ]),
-    )
-    .with_source(std::sync::Arc::new(reason))
-}
-
-pub const KEY_DSL_EVAL_UNARCHIVE_EXPANSION_CAP: &str = "dsl.eval.unarchive_expansion_cap";
-
-/// `UNARCHIVE` member tripping the expansion cap. Takes the script
-/// spellings, the byte cap, and the member path; `Debug` rendering
-/// of the path lives here. The meter fails the step with no
-/// underlying error, so no source rides along.
-pub fn eval_unarchive_expansion_cap(src: &str, dst: &str, cap: u64, path: &str) -> Diagnostic {
-    let message = format!(
-        "{KEYWORD_UNARCHIVE} {src} {dst}: member: archive exceeds the {cap}-byte expansion cap at {path:?}"
-    );
-    Diagnostic::new(
-        KEY_DSL_EVAL_UNARCHIVE_EXPANSION_CAP,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_SRC, src),
-            (FIELD_DST, dst),
-            (FIELD_CAP, &cap.to_string()),
-            (FIELD_PATH, path),
-        ]),
-    )
-}
-
-pub const KEY_DSL_EVAL_UNARCHIVE_REFUSES_SYMLINK: &str = "dsl.eval.unarchive_refuses_symlink";
-
-/// `UNARCHIVE` member that is a symlink. Takes the script spellings
-/// plus the member path and target; `Debug` rendering lives here.
-/// The apply callback fails closed, so no source rides along.
-pub fn eval_unarchive_refuses_symlink(
-    src: &str,
-    dst: &str,
-    path: &str,
-    target: &str,
-) -> Diagnostic {
-    let message = format!(
-        "{KEYWORD_UNARCHIVE} {src} {dst}: member: refuses symlink member {path:?} -> {target:?}"
-    );
-    Diagnostic::new(
-        KEY_DSL_EVAL_UNARCHIVE_REFUSES_SYMLINK,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_SRC, src),
-            (FIELD_DST, dst),
-            (FIELD_PATH, path),
-            (FIELD_TARGET, target),
-        ]),
-    )
-}
-
-pub const KEY_DSL_EVAL_UNARCHIVE_RESTORE_MODE_FAILED: &str =
-    "dsl.eval.unarchive_restore_mode_failed";
-
-/// `UNARCHIVE` deferred directory-mode restore failure. Takes the
-/// script spellings and the underlying failure. Bare outer plus
-/// chained source.
-pub fn eval_unarchive_restore_mode_failed(src: &str, dst: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("{KEYWORD_UNARCHIVE} {src} {dst}: restoring mode");
-    Diagnostic::new(
-        KEY_DSL_EVAL_UNARCHIVE_RESTORE_MODE_FAILED,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_SRC, src),
-            (FIELD_DST, dst),
-            (FIELD_REASON, &reason_text),
-        ]),
-    )
-    .with_source(std::sync::Arc::new((*reason).clone()))
-}
-
-pub const KEY_DSL_EVAL_WORKDIR_FAILED: &str = "dsl.eval.workdir_failed";
-
-/// `WORKDIR` resolution failure. Takes the script spelling and the
-/// underlying failure. The message stays the bare outer context and
-/// the failure rides as the chained source, so `err.chain()` keeps
-/// its layers for the snapshot renderer. Per the chain contract:
-/// no interpolation, source attached.
-pub fn eval_workdir_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("{KEYWORD_WORKDIR} {path}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_WORKDIR_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new((*reason).clone()))
-}
-
-pub const KEY_DSL_EVAL_MKDIR_RESOLVE_FAILED: &str = "dsl.eval.mkdir_resolve_failed";
-
-/// `MKDIR` destination-resolution failure. Takes the script spelling
-/// and the underlying failure. Bare outer context plus chained
-/// source, mirroring `eval_symlink_failed`.
-pub fn eval_mkdir_resolve_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("{KEYWORD_MKDIR} {path}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_MKDIR_RESOLVE_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new((*reason).clone()))
-}
-
-pub const KEY_DSL_EVAL_MKDIR_CREATE_FAILED: &str = "dsl.eval.mkdir_create_failed";
-
-/// `MKDIR` creation failure. Takes the resolved display and the
-/// underlying failure. The `failed to create dir` wording is kept
-/// byte-identical; only the key plus fields are new.
-pub fn eval_mkdir_create_failed(display: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("failed to create dir {display}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_MKDIR_CREATE_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new((*reason).clone()))
-}
-
-pub const KEY_DSL_EVAL_SET_EXECUTABLE_FAILED: &str = "dsl.eval.set_executable_failed";
-
-/// `SET_EXECUTABLE` transport failure (resolve or chmod). Takes the
-/// script spelling and the underlying failure; one key covers both
-/// sites since the outer text is identical.
-pub fn eval_set_executable_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("{KEYWORD_SET_EXECUTABLE} {path}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_SET_EXECUTABLE_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new((*reason).clone()))
-}
-
-pub const KEY_DSL_EVAL_LS_RESOLVE_FAILED: &str = "dsl.eval.ls_resolve_failed";
-
-/// `LS` resolution failure. Takes the optional script spelling (`None`
-/// for the bare `LS` form) and the underlying failure. One key covers
-/// both resolve sites; the bare form renders without a path.
-pub fn eval_ls_resolve_failed(path: Option<&str>, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = match path {
-        Some(p) => format!("{KEYWORD_LS} {p}"),
-        None => KEYWORD_LS.to_string(),
-    };
-    let mut fields: Vec<(&str, &str)> = Vec::with_capacity(2);
-    if let Some(p) = path {
-        fields.push((FIELD_PATH, p));
-    }
-    fields.push((FIELD_REASON, &reason_text));
-    Diagnostic::new(
-        KEY_DSL_EVAL_LS_RESOLVE_FAILED,
-        message,
-        Diagnostic::make_fields(&fields),
-    )
-    .with_source(std::sync::Arc::new((*reason).clone()))
-}
-
-pub const KEY_DSL_EVAL_LS_READ_FAILED: &str = "dsl.eval.ls_read_failed";
-
-/// `LS` directory-read failure. Takes the resolved display and the
-/// underlying failure. Bare outer context plus chained source.
-pub fn eval_ls_read_failed(display: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("{KEYWORD_LS} {display}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_LS_READ_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new((*reason).clone()))
-}
-
-pub const KEY_DSL_EVAL_READ_RESOLVE_FAILED: &str = "dsl.eval.read_resolve_failed";
-
-/// `READ` destination-resolution failure. Takes the script spelling
-/// and the underlying failure. Bare outer context plus chained
-/// source, mirroring `eval_symlink_failed`.
-pub fn eval_read_resolve_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("{KEYWORD_READ} {path}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_READ_RESOLVE_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new((*reason).clone()))
-}
-
-pub const KEY_DSL_EVAL_READ_OPEN_FAILED: &str = "dsl.eval.read_open_failed";
-
-/// `READ` file-open failure. Takes the resolved display and the
-/// underlying failure. The `failed to open` wording is kept
-/// byte-identical; the cause rides as the chained source so the
-/// snapshot renderer keeps every layer (the missing-file chain
-/// test pins the leaf under `causes:`).
-pub fn eval_read_open_failed(display: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("failed to open {display}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_READ_OPEN_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new((*reason).clone()))
-}
-
-pub const KEY_DSL_EVAL_READ_WRITE_FAILED: &str = "dsl.eval.read_write_failed";
-
-/// `READ` stdout-write failure. Takes the underlying I/O failure.
-/// One key covers both the file and stdin branches since the outer
-/// text is identical.
-pub fn eval_read_write_failed(reason: &std::io::Error) -> Diagnostic {
-    let reason_text = format!("{reason}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_READ_WRITE_FAILED,
-        "failed to write to output".to_string(),
-        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new(std::io::Error::new(
-        reason.kind(),
-        reason.to_string(),
-    )))
-}
-
-pub const KEY_DSL_EVAL_READ_NEEDS_STDIN: &str = "dsl.eval.read_needs_stdin";
-
-/// `READ` without a stdin stream. Parameterless: the remediation
-/// names the shared keyword constants, so no value is passed in.
-pub fn eval_read_needs_stdin() -> Diagnostic {
-    let message =
-        format!("{KEYWORD_READ} requires stdin (use {KEYWORD_WITH_IO} [stdin=...] {KEYWORD_READ})");
-    Diagnostic::new(
-        KEY_DSL_EVAL_READ_NEEDS_STDIN,
-        message,
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_EVAL_READ_LINE_NEEDS_STDIN: &str = "dsl.eval.read_line_needs_stdin";
-
-/// `READ_LINE` without a stdin stream. Parameterless; the `$var`
-/// suffix is a literal usage hint, not the variable name.
-pub fn eval_read_line_needs_stdin() -> Diagnostic {
-    let message = format!(
-        "{KEYWORD_READ_LINE} requires stdin (use {KEYWORD_WITH_IO} [stdin=...] {KEYWORD_READ_LINE} $var)"
-    );
-    Diagnostic::new(
-        KEY_DSL_EVAL_READ_LINE_NEEDS_STDIN,
-        message,
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_EVAL_READ_LINE_NOT_UTF8: &str = "dsl.eval.read_line_not_utf8";
-
-/// `READ_LINE` decoding failure. Takes the UTF-8 error; the message
-/// stays the bare outer context and the detail rides as the chained
-/// source. No interpolation, source attached.
-pub fn eval_read_line_not_utf8(reason: &std::string::FromUtf8Error) -> Diagnostic {
-    let reason_text = format!("{reason}");
-    let message = format!("{KEYWORD_READ_LINE} received non-UTF8 bytes");
-    Diagnostic::new(
-        KEY_DSL_EVAL_READ_LINE_NOT_UTF8,
-        message,
-        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new((*reason).clone()))
 }
 
 pub const KEY_DSL_EVAL_WRITE_RESOLVE_FAILED: &str = "dsl.eval.write_resolve_failed";
