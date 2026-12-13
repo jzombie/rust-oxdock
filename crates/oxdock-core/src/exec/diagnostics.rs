@@ -35,7 +35,7 @@ use super::type_binder::DefSite;
 // The pipeline `EXIT` request, chunk-read failure,
 // host-function argument diagnostics, call diagnostics,
 // fail-closed bind guards, task plus isolation guards, and remote
-// staging guards live in the `oxdock-exec` diagnostics owner. The
+// guards live in the `oxdock-exec` diagnostics owner. The
 // re-exports keep every `super::diagnostics::*` path (including the
 // macro-generated `::oxdock_core::exec::diagnostics::` paths)
 // resolving while the code has one owner.
@@ -48,8 +48,13 @@ pub use oxdock_exec::diagnostics::{
     KEY_DSL_EVAL_CANCEL_ALREADY, KEY_DSL_EVAL_CANCEL_GONE, KEY_DSL_EVAL_INSIDE_ISOLATED,
     KEY_DSL_EVAL_ISOLATED_OUTSIDE_ALLOWLIST, KEY_DSL_EVAL_PLACEHOLDER_MISS_TEXT,
     KEY_DSL_EVAL_READ_FILE_FAILED, KEY_DSL_EVAL_REMOTE_COPY_OUTSIDE_GUEST,
+    KEY_DSL_EVAL_REMOTE_EXIT_STATUS, KEY_DSL_EVAL_REMOTE_FETCH_ENTRY_CAP,
+    KEY_DSL_EVAL_REMOTE_FETCH_MISSING, KEY_DSL_EVAL_REMOTE_FETCH_NO_FILE_NAME,
+    KEY_DSL_EVAL_REMOTE_NO_SESSION, KEY_DSL_EVAL_REMOTE_PUSH_DESTINATION_ESCAPES,
     KEY_DSL_EVAL_REMOTE_PUSH_FILE_READ_FAILED, KEY_DSL_EVAL_REMOTE_PUSH_FILE_WRITE_FAILED,
-    KEY_DSL_EVAL_REMOTE_REWIND_FAILED, KEY_DSL_EVAL_REMOTE_UNKNOWN_VAR,
+    KEY_DSL_EVAL_REMOTE_PUSH_SYMLINK_OVER_DIR, KEY_DSL_EVAL_REMOTE_PUSH_TARGET_OUTSIDE,
+    KEY_DSL_EVAL_REMOTE_REWIND_FAILED, KEY_DSL_EVAL_REMOTE_TRANSPORT_FAILED,
+    KEY_DSL_EVAL_REMOTE_UNKNOWN_ENV, KEY_DSL_EVAL_REMOTE_UNKNOWN_VAR,
     KEY_DSL_EVAL_REMOTE_UNRENDERABLE_VAR, KEY_DSL_EVAL_TIMEOUT_DEADLINE,
     KEY_DSL_FUNC_ARG_ARITY_EXACT, KEY_DSL_FUNC_ARG_ARITY_RANGE, KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM,
     KEY_DSL_FUNC_ARG_MUST_BE_BOOL, KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING,
@@ -61,8 +66,12 @@ pub use oxdock_exec::diagnostics::{
     eval_call_missing_param, eval_call_recursion_limit, eval_call_unknown, eval_call_unknown_rpn,
     eval_call_zero_value_failed, eval_cancel_already, eval_cancel_gone, eval_exit_requested,
     eval_inside_isolated, eval_isolated_outside_allowlist, eval_placeholder_miss_text,
-    eval_read_file_failed, eval_remote_copy_outside_guest, eval_remote_push_file_read_failed,
-    eval_remote_push_file_write_failed, eval_remote_rewind_failed, eval_remote_unknown_var,
+    eval_read_file_failed, eval_remote_copy_outside_guest, eval_remote_exit_status,
+    eval_remote_fetch_entry_cap, eval_remote_fetch_missing, eval_remote_fetch_no_file_name,
+    eval_remote_no_session, eval_remote_push_destination_escapes,
+    eval_remote_push_file_read_failed, eval_remote_push_file_write_failed,
+    eval_remote_push_symlink_over_dir, eval_remote_push_target_outside, eval_remote_rewind_failed,
+    eval_remote_transport_failed, eval_remote_unknown_env, eval_remote_unknown_var,
     eval_remote_unrenderable_var, eval_timeout_deadline, func_arg_arity_exact,
     func_arg_arity_range, func_arg_expects_custom, func_arg_must_be_bool,
     func_arg_must_be_bool_or_string, func_arg_must_be_finite, func_arg_must_be_handle,
@@ -95,7 +104,6 @@ const FIELD_DISPLAY: &str = "display";
 const FIELD_DST: &str = "dst";
 const FIELD_EMITTED: &str = "emitted";
 const FIELD_ENTRY: &str = "entry";
-const FIELD_ENV: &str = "env";
 const FIELD_EXISTING: &str = "existing";
 const FIELD_EXPECTED: &str = "expected";
 const FIELD_EXPR: &str = "expr";
@@ -139,7 +147,6 @@ const FIELD_POS: &str = "pos";
 const FIELD_PREFIX: &str = "prefix";
 const FIELD_RAW: &str = "raw";
 const FIELD_REASON: &str = "reason";
-const FIELD_REL: &str = "rel";
 const FIELD_REV: &str = "rev";
 const FIELD_RIGHT: &str = "right";
 const FIELD_SCHEMAS: &str = "schemas";
@@ -2971,163 +2978,6 @@ pub fn eval_await_fell_off(kw: &str, out_var: &str, task_var: &str) -> Diagnosti
             (FIELD_OUT, out_var),
             (FIELD_TASK, task_var),
         ]),
-    )
-}
-
-pub const KEY_DSL_EVAL_REMOTE_UNKNOWN_ENV: &str = "dsl.eval.remote_unknown_env";
-
-/// `REMOTE` header naming an unknown env entry. Takes the target and
-/// the name; quoting lives here. The runtime twin of
-/// `check_remote_undeclared_env` (which carries the static position
-/// and remediation); this path stands alone. No source rides along.
-pub fn eval_remote_unknown_env(target: &str, name: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_REMOTE} '{target}' uses unknown env {name}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_REMOTE_UNKNOWN_ENV,
-        message,
-        Diagnostic::make_fields(&[(FIELD_TARGET, target), (FIELD_ENV, name)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_REMOTE_FETCH_MISSING: &str = "dsl.eval.remote_fetch_missing";
-
-/// `REMOTE` fetch declaration with no host source. Takes the declared
-/// host path and the optional underlying failure: `None` on the
-/// fast-fail arm, `Some` where the entry-kind probe failed (rendered
-/// `{reason:#}` inline with no `with_source`, per the passthrough
-/// contract). One key covers both arms.
-pub fn eval_remote_fetch_missing(rel: &str, reason: Option<&Diagnostic>) -> Diagnostic {
-    let reason_text = reason.map(flatten_chain);
-    let message = match &reason_text {
-        Some(text) => format!("{KEYWORD_REMOTE} fetch source missing: {rel} ({text})"),
-        None => format!("{KEYWORD_REMOTE} fetch source missing: {rel}"),
-    };
-    let fields = match &reason_text {
-        Some(text) => Diagnostic::make_fields(&[(FIELD_REL, rel), (FIELD_REASON, text.as_str())]),
-        None => Diagnostic::make_fields(&[(FIELD_REL, rel)]),
-    };
-    Diagnostic::new(KEY_DSL_EVAL_REMOTE_FETCH_MISSING, message, fields)
-}
-
-pub const KEY_DSL_EVAL_REMOTE_FETCH_ENTRY_CAP: &str = "dsl.eval.remote_fetch_entry_cap";
-
-/// `REMOTE` fetch breaching the transfer entry cap. Takes the declared
-/// host path and the cap; one key covers every walk site. No source
-/// rides along: the cap is the whole verdict.
-pub fn eval_remote_fetch_entry_cap(rel: &str, cap: usize) -> Diagnostic {
-    let message =
-        format!("{KEYWORD_REMOTE} fetch hit the {cap} entry cap: {rel} names too many paths");
-    Diagnostic::new(
-        KEY_DSL_EVAL_REMOTE_FETCH_ENTRY_CAP,
-        message,
-        Diagnostic::make_fields(&[(FIELD_REL, rel), (FIELD_CAP, &cap.to_string())]),
-    )
-}
-
-pub const KEY_DSL_EVAL_REMOTE_FETCH_NO_FILE_NAME: &str = "dsl.eval.remote_fetch_no_file_name";
-
-/// `REMOTE` fetch source with no file name. Takes the declared host
-/// path. No source rides along: the `None` filename carries nothing.
-pub fn eval_remote_fetch_no_file_name(rel: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_REMOTE} fetch source has no file name: {rel}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_REMOTE_FETCH_NO_FILE_NAME,
-        message,
-        Diagnostic::make_fields(&[(FIELD_REL, rel)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_REMOTE_NO_SESSION: &str = "dsl.eval.remote_no_session";
-
-/// `REMOTE` target with no registered session. Takes the target; the
-/// remediation names the CLI flag spelling. No source rides along.
-pub fn eval_remote_no_session(target: &str) -> Diagnostic {
-    let message = format!(
-        "{KEYWORD_REMOTE} '{target}' has no registered session (bind it with --remote {target}=\"<command>\")"
-    );
-    Diagnostic::new(
-        KEY_DSL_EVAL_REMOTE_NO_SESSION,
-        message,
-        Diagnostic::make_fields(&[(FIELD_TARGET, target)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_REMOTE_EXIT_STATUS: &str = "dsl.eval.remote_exit_status";
-
-/// Guest `EXIT` relayed as a host failure. Takes the target and the
-/// relayed code; the typed diagnostic rides the anyhow context chain
-/// over the guest error (never stringified, per the `eval_inside_isolated`
-/// precedent). No source rides along on the diagnostic itself.
-pub fn eval_remote_exit_status(target: &str, code: i64) -> Diagnostic {
-    let message = format!("{KEYWORD_REMOTE} '{target}' exited with code {code}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_REMOTE_EXIT_STATUS,
-        message,
-        Diagnostic::make_fields(&[(FIELD_TARGET, target), (FIELD_CODE, &code.to_string())]),
-    )
-}
-
-pub const KEY_DSL_EVAL_REMOTE_TRANSPORT_FAILED: &str = "dsl.eval.remote_transport_failed";
-
-/// `REMOTE` transport failure. Takes the target; the typed diagnostic
-/// rides the anyhow context chain over the runner error (never
-/// stringified). No source rides along on the diagnostic itself.
-pub fn eval_remote_transport_failed(target: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_REMOTE} '{target}' transport failed");
-    Diagnostic::new(
-        KEY_DSL_EVAL_REMOTE_TRANSPORT_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_TARGET, target)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_REMOTE_PUSH_DESTINATION_ESCAPES: &str =
-    "dsl.eval.remote_push_destination_escapes";
-
-/// Push-symlink destination escaping the workspace. Takes the link
-/// path and the join failure; the text is inlined, so no source rides
-/// along. `Debug` rendering of the path lives here.
-pub fn eval_remote_push_destination_escapes(rel: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = flatten_chain(reason);
-    let message = format!(
-        "{KEYWORD_REMOTE} push symlink destination {rel:?} escapes the workspace: {reason_text}"
-    );
-    Diagnostic::new(
-        KEY_DSL_EVAL_REMOTE_PUSH_DESTINATION_ESCAPES,
-        message,
-        Diagnostic::make_fields(&[(FIELD_REL, rel), (FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_REMOTE_PUSH_TARGET_OUTSIDE: &str = "dsl.eval.remote_push_target_outside";
-
-/// Push-symlink target resolving outside the workspace. Takes the link
-/// path and the join failure; one key covers the absolute, nested,
-/// and bare shapings. The text is inlined, so no source rides along.
-pub fn eval_remote_push_target_outside(rel: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = flatten_chain(reason);
-    let message = format!(
-        "{KEYWORD_REMOTE} push symlink {rel:?} points outside the workspace: {reason_text}"
-    );
-    Diagnostic::new(
-        KEY_DSL_EVAL_REMOTE_PUSH_TARGET_OUTSIDE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_REL, rel), (FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_REMOTE_PUSH_SYMLINK_OVER_DIR: &str = "dsl.eval.remote_push_symlink_over_dir";
-
-/// Push-syncback refusing to replace a directory with a symlink.
-/// Takes the link path; `Debug` rendering lives here. No source rides
-/// along: the entry kind is the whole verdict.
-pub fn eval_remote_push_symlink_over_dir(rel: &str) -> Diagnostic {
-    let message =
-        format!("{KEYWORD_REMOTE} sync-back cannot replace directory {rel:?} with a symlink");
-    Diagnostic::new(
-        KEY_DSL_EVAL_REMOTE_PUSH_SYMLINK_OVER_DIR,
-        message,
-        Diagnostic::make_fields(&[(FIELD_REL, rel)]),
     )
 }
 

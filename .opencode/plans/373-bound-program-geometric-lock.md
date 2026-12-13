@@ -1969,3 +1969,107 @@ for iteration declarations:
   `cargo clippy --workspace --all-targets --all-features -D warnings`
   clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
   clean.
+
+### 8.30 Ninth migration cut: remote fetch plus session diagnostics into oxdock-exec (done, uncommitted)
+
+- Moved the six contiguous remote fetch plus session key
+  plus constructor pairs (`unknown_env`, `fetch_missing`,
+  `fetch_entry_cap`, `fetch_no_file_name`, `no_session`,
+  `exit_status`) verbatim from
+  `crates/oxdock-core/src/exec/diagnostics.rs` into the
+  `crates/oxdock-exec/src/diagnostics.rs` owner, so every
+  `super::diagnostics::eval_remote_*` path for this block
+  resolves unchanged through the core re-export. The block
+  moves as one contiguous range with byte-identical bodies.
+  No keyword retarget was needed: `KEYWORD_REMOTE` already
+  resolves through `oxdock_types`. The executor now owns
+  forty-three keys with twenty-one field keys.
+- Added three structured field key mirrors in the executor
+  to cover the moved block (`cap`, `env`, `rel`), matching
+  the core spellings. `FIELD_TARGET`, `FIELD_CODE`, and
+  `FIELD_REASON` already existed. Core keeps its own
+  spellings for the remaining constructors. No cross-crate
+  invariant exists because core builds these diagnostics
+  only through the re-exported constructors. The move
+  orphans `FIELD_ENV` in core (zero remaining uses), so it
+  is removed from the core module. `flatten_chain` needs no
+  move: both crates resolve it from `oxdock_diagnostics`.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_exec::diagnostics`, alongside the existing
+  re-exports. The moved definitions are deleted from core.
+  Core message coverage now resolves through the re-export.
+- Tests in the executor: `executor_diagnostic_keys_are_distinct`
+  asserts all forty-three owned keys are listed and pairwise
+  distinct, and the new `eval_remote_fetch_messages_render_at_owner`
+  asserts the exact message plus structured fields for every
+  one of the six constructors (both `fetch_missing` arms to
+  pin the optional reason text, `rel` plus `cap` for the
+  entry-cap guard, `rel` alone for the no-file-name guard,
+  `target` plus `code` for the exit-status guard). The
+  choke-point audit needs no new entry and the fitness test
+  needs no edit, per the §8.25 precedent.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 17 passed, integration
+  1 passed), `cargo test -p oxdock-core --lib` 851 passed 0
+  failed, `cargo test -p oxdock-core --test
+  architectural_fitness` 22 passed,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test --workspace --tests --no-fail-fast`
+  green 3191 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.
+
+### 8.31 Tenth migration cut: remote push diagnostics into oxdock-exec (done, uncommitted)
+
+- Moved the four remaining remote key plus constructor
+  pairs (`transport_failed`, `push_destination_escapes`,
+  `push_target_outside`, `push_symlink_over_dir`) verbatim
+  from `crates/oxdock-core/src/exec/diagnostics.rs` into the
+  `crates/oxdock-exec/src/diagnostics.rs` owner, so every
+  `super::diagnostics::eval_remote_*` path resolves unchanged
+  through the core re-export. The block moves as one
+  contiguous range with byte-identical bodies. No keyword or
+  field retarget was needed: `KEYWORD_REMOTE`,
+  `FIELD_TARGET`, `FIELD_REL`, and `FIELD_REASON` already
+  resolve in the executor. The executor now owns forty-seven
+  keys with twenty-one field keys.
+- Added no structured field key mirrors: the moved block
+  uses only existing executor spellings. Core keeps its own
+  spellings for the remaining constructors. No cross-crate
+  invariant exists because core builds these diagnostics
+  only through the re-exported constructors. The move
+  orphans `FIELD_REL` in core (zero remaining uses), so it
+  is removed from the core module.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_exec::diagnostics`, alongside the existing
+  re-exports. The moved definitions are deleted from core.
+  Core message coverage now resolves through the re-export.
+- Applied the §8.30 review follow-ups in the same cut.
+  Broadened the executor module, crate, and core facade
+  summaries from `remote staging guards` to `remote guards`
+  so fetch, session, and push blocks share one label. Pinned
+  the fast-fail arm of `eval_remote_fetch_missing` with
+  `assert!(!diag.fields().contains_key("reason"))` so the
+  absence of the optional key is explicit alongside the
+  populated-field assertion on the `Some` arm.
+- Tests in the executor: `executor_diagnostic_keys_are_distinct`
+  asserts all forty-seven owned keys are listed and pairwise
+  distinct, and the new `eval_remote_push_messages_render_at_owner`
+  asserts the exact message plus structured fields for every
+  one of the four constructors (`target` alone for the
+  transport guard, `rel` plus chained `reason` for both
+  push-symlink guards, `rel` alone for the over-dir guard).
+  The choke-point audit needs no new entry and the fitness
+  test needs no edit, per the §8.25 precedent.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 18 passed, integration
+  1 passed), `cargo test -p oxdock-core --lib` 851 passed 0
+  failed, `cargo test -p oxdock-core --test
+  architectural_fitness` 22 passed,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test --workspace --tests --no-fail-fast`
+  green 3192 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.

@@ -1,6 +1,6 @@
 //! Executor diagnostics for the bound executor: host-function
 //! argument and call failures, fail-closed bind guards, task plus
-//! isolation guards, remote staging guards, the keyed pipeline
+//! isolation guards, remote guards, the keyed pipeline
 //! exit request, and the chunk-read failure.
 //!
 //! One constructor per failure shape. Stable keys, structured
@@ -11,7 +11,7 @@
 //! through the re-exported constructors, so each spelling has one
 //! owner.
 
-use oxdock_diagnostics::Diagnostic;
+use oxdock_diagnostics::{Diagnostic, flatten_chain};
 use oxdock_types::{
     KEYWORD_CANCEL, KEYWORD_COPY, KEYWORD_EXIT, KEYWORD_FUNC, KEYWORD_ISOLATED, KEYWORD_REMOTE,
     KEYWORD_TIMEOUT, KEYWORD_WITH_IO, Value,
@@ -21,7 +21,9 @@ use oxdock_types::{
 const FIELD_ACTUAL: &str = "actual";
 const FIELD_ALLOWED: &str = "allowed";
 const FIELD_BUDGET: &str = "budget";
+const FIELD_CAP: &str = "cap";
 const FIELD_CODE: &str = "code";
+const FIELD_ENV: &str = "env";
 const FIELD_EXPECTED: &str = "expected";
 const FIELD_FLOW: &str = "flow";
 const FIELD_FUNCTION: &str = "function";
@@ -32,6 +34,7 @@ const FIELD_MIN: &str = "min";
 const FIELD_NAME: &str = "name";
 const FIELD_PARAM: &str = "param";
 const FIELD_REASON: &str = "reason";
+const FIELD_REL: &str = "rel";
 const FIELD_STEP: &str = "step";
 const FIELD_TARGET: &str = "target";
 const FIELD_VALUE: &str = "value";
@@ -618,6 +621,163 @@ pub fn eval_remote_unrenderable_var(name: &str, actual: &str, target: &str) -> D
     )
 }
 
+pub const KEY_DSL_EVAL_REMOTE_UNKNOWN_ENV: &str = "dsl.eval.remote_unknown_env";
+
+/// `REMOTE` header naming an unknown env entry. Takes the target and
+/// the name; quoting lives here. The runtime twin of
+/// `check_remote_undeclared_env` (which carries the static position
+/// and remediation); this path stands alone. No source rides along.
+pub fn eval_remote_unknown_env(target: &str, name: &str) -> Diagnostic {
+    let message = format!("{KEYWORD_REMOTE} '{target}' uses unknown env {name}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_REMOTE_UNKNOWN_ENV,
+        message,
+        Diagnostic::make_fields(&[(FIELD_TARGET, target), (FIELD_ENV, name)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_REMOTE_FETCH_MISSING: &str = "dsl.eval.remote_fetch_missing";
+
+/// `REMOTE` fetch declaration with no host source. Takes the declared
+/// host path and the optional underlying failure: `None` on the
+/// fast-fail arm, `Some` where the entry-kind probe failed (rendered
+/// `{reason:#}` inline with no `with_source`, per the passthrough
+/// contract). One key covers both arms.
+pub fn eval_remote_fetch_missing(rel: &str, reason: Option<&Diagnostic>) -> Diagnostic {
+    let reason_text = reason.map(flatten_chain);
+    let message = match &reason_text {
+        Some(text) => format!("{KEYWORD_REMOTE} fetch source missing: {rel} ({text})"),
+        None => format!("{KEYWORD_REMOTE} fetch source missing: {rel}"),
+    };
+    let fields = match &reason_text {
+        Some(text) => Diagnostic::make_fields(&[(FIELD_REL, rel), (FIELD_REASON, text.as_str())]),
+        None => Diagnostic::make_fields(&[(FIELD_REL, rel)]),
+    };
+    Diagnostic::new(KEY_DSL_EVAL_REMOTE_FETCH_MISSING, message, fields)
+}
+
+pub const KEY_DSL_EVAL_REMOTE_FETCH_ENTRY_CAP: &str = "dsl.eval.remote_fetch_entry_cap";
+
+/// `REMOTE` fetch breaching the transfer entry cap. Takes the declared
+/// host path and the cap; one key covers every walk site. No source
+/// rides along: the cap is the whole verdict.
+pub fn eval_remote_fetch_entry_cap(rel: &str, cap: usize) -> Diagnostic {
+    let message =
+        format!("{KEYWORD_REMOTE} fetch hit the {cap} entry cap: {rel} names too many paths");
+    Diagnostic::new(
+        KEY_DSL_EVAL_REMOTE_FETCH_ENTRY_CAP,
+        message,
+        Diagnostic::make_fields(&[(FIELD_REL, rel), (FIELD_CAP, &cap.to_string())]),
+    )
+}
+
+pub const KEY_DSL_EVAL_REMOTE_FETCH_NO_FILE_NAME: &str = "dsl.eval.remote_fetch_no_file_name";
+
+/// `REMOTE` fetch source with no file name. Takes the declared host
+/// path. No source rides along: the `None` filename carries nothing.
+pub fn eval_remote_fetch_no_file_name(rel: &str) -> Diagnostic {
+    let message = format!("{KEYWORD_REMOTE} fetch source has no file name: {rel}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_REMOTE_FETCH_NO_FILE_NAME,
+        message,
+        Diagnostic::make_fields(&[(FIELD_REL, rel)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_REMOTE_NO_SESSION: &str = "dsl.eval.remote_no_session";
+
+/// `REMOTE` target with no registered session. Takes the target; the
+/// remediation names the CLI flag spelling. No source rides along.
+pub fn eval_remote_no_session(target: &str) -> Diagnostic {
+    let message = format!(
+        "{KEYWORD_REMOTE} '{target}' has no registered session (bind it with --remote {target}=\"<command>\")"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_REMOTE_NO_SESSION,
+        message,
+        Diagnostic::make_fields(&[(FIELD_TARGET, target)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_REMOTE_EXIT_STATUS: &str = "dsl.eval.remote_exit_status";
+
+/// Guest `EXIT` relayed as a host failure. Takes the target and the
+/// relayed code; the typed diagnostic rides the anyhow context chain
+/// over the guest error (never stringified, per the `eval_inside_isolated`
+/// precedent). No source rides along on the diagnostic itself.
+pub fn eval_remote_exit_status(target: &str, code: i64) -> Diagnostic {
+    let message = format!("{KEYWORD_REMOTE} '{target}' exited with code {code}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_REMOTE_EXIT_STATUS,
+        message,
+        Diagnostic::make_fields(&[(FIELD_TARGET, target), (FIELD_CODE, &code.to_string())]),
+    )
+}
+
+pub const KEY_DSL_EVAL_REMOTE_TRANSPORT_FAILED: &str = "dsl.eval.remote_transport_failed";
+
+/// `REMOTE` transport failure. Takes the target; the typed diagnostic
+/// rides the anyhow context chain over the runner error (never
+/// stringified). No source rides along on the diagnostic itself.
+pub fn eval_remote_transport_failed(target: &str) -> Diagnostic {
+    let message = format!("{KEYWORD_REMOTE} '{target}' transport failed");
+    Diagnostic::new(
+        KEY_DSL_EVAL_REMOTE_TRANSPORT_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_TARGET, target)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_REMOTE_PUSH_DESTINATION_ESCAPES: &str =
+    "dsl.eval.remote_push_destination_escapes";
+
+/// Push-symlink destination escaping the workspace. Takes the link
+/// path and the join failure; the text is inlined, so no source rides
+/// along. `Debug` rendering of the path lives here.
+pub fn eval_remote_push_destination_escapes(rel: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    let message = format!(
+        "{KEYWORD_REMOTE} push symlink destination {rel:?} escapes the workspace: {reason_text}"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_REMOTE_PUSH_DESTINATION_ESCAPES,
+        message,
+        Diagnostic::make_fields(&[(FIELD_REL, rel), (FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_REMOTE_PUSH_TARGET_OUTSIDE: &str = "dsl.eval.remote_push_target_outside";
+
+/// Push-symlink target resolving outside the workspace. Takes the link
+/// path and the join failure; one key covers the absolute, nested,
+/// and bare shapings. The text is inlined, so no source rides along.
+pub fn eval_remote_push_target_outside(rel: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    let message = format!(
+        "{KEYWORD_REMOTE} push symlink {rel:?} points outside the workspace: {reason_text}"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_REMOTE_PUSH_TARGET_OUTSIDE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_REL, rel), (FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_REMOTE_PUSH_SYMLINK_OVER_DIR: &str = "dsl.eval.remote_push_symlink_over_dir";
+
+/// Push-syncback refusing to replace a directory with a symlink.
+/// Takes the link path; `Debug` rendering lives here. No source rides
+/// along: the entry kind is the whole verdict.
+pub fn eval_remote_push_symlink_over_dir(rel: &str) -> Diagnostic {
+    let message =
+        format!("{KEYWORD_REMOTE} sync-back cannot replace directory {rel:?} with a symlink");
+    Diagnostic::new(
+        KEY_DSL_EVAL_REMOTE_PUSH_SYMLINK_OVER_DIR,
+        message,
+        Diagnostic::make_fields(&[(FIELD_REL, rel)]),
+    )
+}
+
 /// Stable key for the pipeline `EXIT` request diagnostic. Single
 /// spelling: the ctor and the code predicate reference this, never
 /// literals, so a key rename is one edit.
@@ -750,12 +910,22 @@ mod tests {
             KEY_DSL_EVAL_REMOTE_PUSH_FILE_WRITE_FAILED,
             KEY_DSL_EVAL_REMOTE_UNKNOWN_VAR,
             KEY_DSL_EVAL_REMOTE_UNRENDERABLE_VAR,
+            KEY_DSL_EVAL_REMOTE_UNKNOWN_ENV,
+            KEY_DSL_EVAL_REMOTE_FETCH_MISSING,
+            KEY_DSL_EVAL_REMOTE_FETCH_ENTRY_CAP,
+            KEY_DSL_EVAL_REMOTE_FETCH_NO_FILE_NAME,
+            KEY_DSL_EVAL_REMOTE_NO_SESSION,
+            KEY_DSL_EVAL_REMOTE_EXIT_STATUS,
+            KEY_DSL_EVAL_REMOTE_TRANSPORT_FAILED,
+            KEY_DSL_EVAL_REMOTE_PUSH_DESTINATION_ESCAPES,
+            KEY_DSL_EVAL_REMOTE_PUSH_TARGET_OUTSIDE,
+            KEY_DSL_EVAL_REMOTE_PUSH_SYMLINK_OVER_DIR,
         ];
         keys.sort_unstable();
         let before = keys.len();
         keys.dedup();
         assert_eq!(keys.len(), before, "every owned key is distinct");
-        assert_eq!(keys.len(), 37, "all thirty-seven owned keys are listed");
+        assert_eq!(keys.len(), 47, "all forty-seven owned keys are listed");
     }
 
     fn field(diag: &Diagnostic, name: &str) -> String {
@@ -1073,6 +1243,106 @@ mod tests {
         assert_eq!(field(&diag, "var"), "x");
         assert_eq!(field(&diag, "actual"), "INT");
         assert_eq!(field(&diag, "target"), "g");
+    }
+
+    #[test]
+    fn eval_remote_fetch_messages_render_at_owner() {
+        let diag = eval_remote_unknown_env("g", "K");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOTE_UNKNOWN_ENV);
+        assert_eq!(diag.message(), "REMOTE 'g' uses unknown env K");
+        assert_eq!(field(&diag, "target"), "g");
+        assert_eq!(field(&diag, "env"), "K");
+
+        let diag = eval_remote_fetch_missing("host/a.txt", None);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOTE_FETCH_MISSING);
+        assert_eq!(diag.message(), "REMOTE fetch source missing: host/a.txt");
+        assert_eq!(field(&diag, "rel"), "host/a.txt");
+        assert!(!diag.fields().contains_key("reason"));
+
+        let inner = eval_remote_fetch_no_file_name("host/a.txt");
+        let diag = eval_remote_fetch_missing("host/a.txt", Some(&inner));
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOTE_FETCH_MISSING);
+        assert_eq!(
+            diag.message(),
+            "REMOTE fetch source missing: host/a.txt (REMOTE fetch source has no file name: host/a.txt)"
+        );
+        assert_eq!(field(&diag, "rel"), "host/a.txt");
+        assert_eq!(
+            field(&diag, "reason"),
+            "REMOTE fetch source has no file name: host/a.txt"
+        );
+
+        let diag = eval_remote_fetch_entry_cap("host/a.txt", 7);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOTE_FETCH_ENTRY_CAP);
+        assert_eq!(
+            diag.message(),
+            "REMOTE fetch hit the 7 entry cap: host/a.txt names too many paths"
+        );
+        assert_eq!(field(&diag, "rel"), "host/a.txt");
+        assert_eq!(field(&diag, "cap"), "7");
+
+        let diag = eval_remote_fetch_no_file_name("host/a.txt");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOTE_FETCH_NO_FILE_NAME);
+        assert_eq!(
+            diag.message(),
+            "REMOTE fetch source has no file name: host/a.txt"
+        );
+        assert_eq!(field(&diag, "rel"), "host/a.txt");
+
+        let diag = eval_remote_no_session("g");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOTE_NO_SESSION);
+        assert_eq!(
+            diag.message(),
+            "REMOTE 'g' has no registered session (bind it with --remote g=\"<command>\")"
+        );
+        assert_eq!(field(&diag, "target"), "g");
+
+        let diag = eval_remote_exit_status("g", 3);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOTE_EXIT_STATUS);
+        assert_eq!(diag.message(), "REMOTE 'g' exited with code 3");
+        assert_eq!(field(&diag, "target"), "g");
+        assert_eq!(field(&diag, "code"), "3");
+    }
+
+    #[test]
+    fn eval_remote_push_messages_render_at_owner() {
+        let diag = eval_remote_transport_failed("g");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOTE_TRANSPORT_FAILED);
+        assert_eq!(diag.message(), "REMOTE 'g' transport failed");
+        assert_eq!(field(&diag, "target"), "g");
+
+        let inner = eval_remote_fetch_no_file_name("host/a.txt");
+        let diag = eval_remote_push_destination_escapes("link/l", &inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOTE_PUSH_DESTINATION_ESCAPES);
+        assert_eq!(
+            diag.message(),
+            "REMOTE push symlink destination \"link/l\" escapes the workspace: REMOTE fetch source has no file name: host/a.txt"
+        );
+        assert_eq!(field(&diag, "rel"), "link/l");
+        assert_eq!(
+            field(&diag, "reason"),
+            "REMOTE fetch source has no file name: host/a.txt"
+        );
+
+        let diag = eval_remote_push_target_outside("link/l", &inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOTE_PUSH_TARGET_OUTSIDE);
+        assert_eq!(
+            diag.message(),
+            "REMOTE push symlink \"link/l\" points outside the workspace: REMOTE fetch source has no file name: host/a.txt"
+        );
+        assert_eq!(field(&diag, "rel"), "link/l");
+        assert_eq!(
+            field(&diag, "reason"),
+            "REMOTE fetch source has no file name: host/a.txt"
+        );
+
+        let diag = eval_remote_push_symlink_over_dir("link/l");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOTE_PUSH_SYMLINK_OVER_DIR);
+        assert_eq!(
+            diag.message(),
+            "REMOTE sync-back cannot replace directory \"link/l\" with a symlink"
+        );
+        assert_eq!(field(&diag, "rel"), "link/l");
     }
 
     #[test]
