@@ -20,6 +20,7 @@ oxdock-fs.workspace = true
 oxdock-pipe.workspace = true
 oxdock-process.workspace = true
 oxdock-types.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 oxdock-sys-test-utils.workspace = true

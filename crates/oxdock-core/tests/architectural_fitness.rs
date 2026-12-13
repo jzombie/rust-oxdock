@@ -479,8 +479,8 @@ fn any_ident_uses(tokens: &[CTok], name: &str) -> Vec<usize> {
 
 /// Crate-aware allowlist match for single-owner exemptions.
 /// Binder-owned modules (`closure.rs`, `typing.rs`, `type_binder.rs`,
-/// `static_check.rs`) match the core path or the `binder/` path after
-/// their migration cut, never an `exec/` path; executor-owned modules
+/// `static_check.rs`) match the core path or the `binder/` path,
+/// never an `exec/` path; executor-owned modules
 /// (`native.rs`, `state.rs`, `steps.rs`) match the core path or the
 /// `exec/` path, never a `binder/` path. A same-basename file in the
 /// wrong crate inherits no exemption. Violation messages keep the
@@ -1132,8 +1132,8 @@ fn bound_program_geometry_locked() {
     let mut files = BTreeMap::new();
     collect_rs_files(&resolver, &exec_dir, "", &mut files).expect("exec tree walks cleanly");
     // Non-empty per crate: the combined assertion after the shared
-    // walk pins the total audited surface, so migration cuts need
-    // no per-cut arithmetic edits as modules move out of core.
+    // walk pins the total audited surface, so moving files between
+    // crates needs no arithmetic edits.
     assert!(!files.is_empty(), "expected core exec files, found 0");
     // Shared enrollment: binder and exec sources join the same
     // collection, so every source-hygiene, resolution, and
@@ -1165,8 +1165,8 @@ fn bound_program_geometry_locked() {
     // Combined floor across all three roots: moved files stay
     // counted, so a cut that drops a file anywhere fails instead
     // of silently shrinking the audited surface. No per-crate
-    // split is named here, so migration cuts move files without
-    // touching this assertion.
+    // split is named here, so moving files between crates never
+    // touches this assertion.
     assert!(
         files.len() >= 24,
         "expected at least 24 files across core plus binder plus exec, found {}",

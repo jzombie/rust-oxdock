@@ -1651,3 +1651,60 @@ for iteration declarations:
   clean, `cargo fmt --check` clean,
   `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
   clean.
+
+### 8.24 Third migration cut: fs_ops plus buffer policy into oxdock-exec (done, uncommitted)
+
+- Moved `exec/fs_ops.rs` verbatim into
+  `crates/oxdock-exec/src/fs_ops.rs` as `#[doc(hidden)]` plumbing
+  with a facade re-export in core (`pub(crate) use
+  oxdock_exec::fs_ops;`), so `super::fs_ops::copy_entry`,
+  `hash_path`, `canonical_cwd`, and the `self::fs_ops::describe_dir`
+  path in `mod.rs` resolve unchanged. The four helpers widened
+  from `pub(super)` to `pub`; the module stays hidden.
+- The chunk-read failure diagnostic moved with its sole
+  production caller: `KEY_DSL_EVAL_READ_FILE_FAILED` plus
+  `eval_read_file_failed` live in the executor, with core
+  `diagnostics.rs` re-exporting both. `FIELD_REASON` stays
+  single-spelled per module with a local mirror in exec, matching
+  the §8.23 `FIELD_CODE` precedent. No cross-crate invariant
+  exists because core builds read-file failure diagnostics only
+  through the re-exported ctor.
+- Moved the `CHUNK_SIZE` buffer policy ahead of the stream
+  handles into a small `oxdock-exec/src/io.rs` owner stub: the
+  size is executor plumbing shared by pipe, file, and hash
+  streaming reads, so the single spelling lives in the executor
+  and core `io` re-exports it. Handles follow with `ExecState`
+  in a later cut. Exec gained a `sha2` workspace dependency for
+  the streaming hasher; the `cargo_dag_locked` walk stays green
+  with no new parser path.
+- The `ast_handlers_route_snapshot_demand_through_resolve_choke_points`
+  test keeps auditing the moved file: its `include_str!` entry now
+  points across the crate boundary at the executor source, so the
+  audit follows the code instead of going blind at the move.
+- Remediation: the first move dropped `*left -= 1;` from the
+  `describe_dir` entry loop, disabling the entry cap. Restored and
+  verified with a line-by-line diff against the original: no other
+  behavioral drift outside visibility widening and the diagnostic
+  co-location. The budget pin is
+  `describe_dir_stops_at_entry_budget`, an integration test in
+  `crates/oxdock-exec/tests/` (a tempdir-seeded pin cannot live in
+  `src/fs_ops.rs` without tripping the choke-point scanner, whose
+  scope is handler sources). It seeds five files, asserts a full
+  budget lists five, a budget of two lists exactly the first two in
+  sorted order, and a zero budget lists nothing; it fails with the
+  decrement removed and passes with it. `MockFs` cannot serve this
+  test since its `read_dir_entries` is unsupported, so the pin uses
+  a real tempdir with seeds under a `data/` subdir (the tempdir
+  root carries lock plus marker files). A redundant inline copy of
+  the pin briefly lived in `src/fs_ops.rs` and was removed; the
+  integration test is the single copy.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 7 passed, integration 1
+  passed), `cargo test -p oxdock-core --lib` 851 passed 0 failed,
+  `cargo test -p oxdock-core --test architectural_fitness`
+  22 passed, `cargo test -p oxdock-logic-tests --test
+  docs_conformance` 10 passed, `cargo test --workspace --tests
+  --no-fail-fast` green 3181 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.

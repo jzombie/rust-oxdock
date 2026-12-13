@@ -62,11 +62,9 @@ impl BoundProgramView<'_> {
 
 /// Bind parser steps into a sealed program.
 ///
-/// Placeholder for the closure lowering that moves here from
-/// `oxdock-core`. Naming `oxdock_parser::Step` here proves the
-/// intended dep direction: binder sees the parser, exec never does.
-/// The recorded unit count observes the input slice, so the
-/// argument is load bearing.
+/// Takes `oxdock_parser::Step`, which only the binder may name:
+/// the executor never sees the parser. The recorded unit count
+/// observes the input slice, so the argument is load bearing.
 pub fn bind_steps(steps: &[oxdock_parser::Step]) -> BoundProgram {
     BoundProgram::from_step_count(steps.len())
 }

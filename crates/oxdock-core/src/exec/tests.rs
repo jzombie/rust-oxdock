@@ -1233,7 +1233,12 @@ fn ast_handlers_route_snapshot_demand_through_resolve_choke_points() {
         ("args.rs", include_str!("args.rs")),
         ("steps.rs", include_str!("steps.rs")),
         ("state.rs", include_str!("state.rs")),
-        ("fs_ops.rs", include_str!("fs_ops.rs")),
+        // `fs_ops.rs` lives in `oxdock-exec`; the choke-point audit
+        // follows the code across the crate boundary.
+        (
+            "fs_ops.rs",
+            include_str!("../../../oxdock-exec/src/fs_ops.rs"),
+        ),
         ("io.rs", include_str!("io.rs")),
     ];
     const FORBIDDEN: &[&str] = &[

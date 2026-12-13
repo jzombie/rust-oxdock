@@ -1,11 +1,40 @@
-use oxdock_diagnostics::DiagnosticResult;
+//! Filesystem helpers over `WorkspaceFs`: recursive copy, directory
+//! listing, and streaming content hashing.
+//!
+//! The chunk-read failure diagnostic lives here with its caller,
+//! so the key predicate has one owner. `FIELD_REASON` spells the
+//! same `"reason"` wire field used by the remaining core
+//! diagnostics; core builds read-file failure diagnostics only
+//! through the re-exported constructor below.
+
+use oxdock_diagnostics::{Diagnostic, DiagnosticResult};
 use oxdock_fs::{EntryKind, GuardedPath, WorkspaceFs, to_forward_slashes};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 
-use super::diagnostics as fs_diag;
+/// Structured `reason` field key for the read-file failure
+/// diagnostic. Mirrors the core diagnostics spelling.
+const FIELD_REASON: &str = "reason";
 
-pub(super) fn copy_entry(
+pub const KEY_DSL_EVAL_READ_FILE_FAILED: &str = "dsl.eval.read_file_failed";
+
+/// `READ` chunk-read failure. Takes the underlying I/O failure; the
+/// static wording lives here so call sites pass no prose. Bare outer
+/// context plus chained source.
+pub fn eval_read_file_failed(reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_READ_FILE_FAILED,
+        "failed to read from file".to_string(),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new(std::io::Error::new(
+        reason.kind(),
+        reason.to_string(),
+    )))
+}
+
+pub fn copy_entry(
     fs: &dyn WorkspaceFs,
     src: &GuardedPath,
     dst: &GuardedPath,
@@ -24,11 +53,11 @@ pub(super) fn copy_entry(
     Ok(())
 }
 
-pub(super) fn canonical_cwd(fs: &dyn WorkspaceFs, cwd: &GuardedPath) -> DiagnosticResult<String> {
+pub fn canonical_cwd(fs: &dyn WorkspaceFs, cwd: &GuardedPath) -> DiagnosticResult<String> {
     Ok(fs.canonicalize(cwd)?.display().to_string())
 }
 
-pub(super) fn describe_dir(
+pub fn describe_dir(
     fs: &dyn WorkspaceFs,
     root: &GuardedPath,
     max_depth: usize,
@@ -106,7 +135,7 @@ pub(super) fn describe_dir(
     out
 }
 
-pub(super) fn hash_path(
+pub fn hash_path(
     fs: &dyn WorkspaceFs,
     path: &GuardedPath,
     rel: &str,
@@ -143,7 +172,7 @@ pub(super) fn hash_path(
             loop {
                 let n = reader
                     .read(&mut buf)
-                    .map_err(|err| fs_diag::eval_read_file_failed(&err))?;
+                    .map_err(|err| eval_read_file_failed(&err))?;
                 if n == 0 {
                     break;
                 }

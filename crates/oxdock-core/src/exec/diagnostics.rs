@@ -32,11 +32,16 @@ use super::function_names::{
 };
 use super::type_binder::DefSite;
 
-// The pipeline `EXIT` request diagnostic lives in `oxdock-exec`
-// since the §8.23 migration cut. The re-exports keep every
+// The pipeline `EXIT` request diagnostic lives in `oxdock-exec`.
+// The re-exports keep every
 // `super::diagnostics::eval_exit_requested` path resolving while
 // the code has one owner.
 pub use oxdock_exec::exit::{KEY_EVAL_EXIT_REQUESTED, eval_exit_requested};
+// The chunk-read failure diagnostic lives in `oxdock-exec` with its
+// production caller. The re-export keeps every
+// `super::diagnostics::eval_read_file_failed` path resolving while
+// the code has one owner.
+pub use oxdock_exec::fs_ops::{KEY_DSL_EVAL_READ_FILE_FAILED, eval_read_file_failed};
 
 /// Structured field keys. Single spelling for the whole module:
 /// constructors reference these, never literals, so a field rename is
@@ -4436,24 +4441,6 @@ pub fn eval_read_open_failed(display: &str, reason: &Diagnostic) -> Diagnostic {
         Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
     )
     .with_source(std::sync::Arc::new((*reason).clone()))
-}
-
-pub const KEY_DSL_EVAL_READ_FILE_FAILED: &str = "dsl.eval.read_file_failed";
-
-/// `READ` chunk-read failure. Takes the underlying I/O failure; the
-/// static wording lives here so call sites pass no prose. Bare outer
-/// context plus chained source.
-pub fn eval_read_file_failed(reason: &std::io::Error) -> Diagnostic {
-    let reason_text = format!("{reason}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_READ_FILE_FAILED,
-        "failed to read from file".to_string(),
-        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new(std::io::Error::new(
-        reason.kind(),
-        reason.to_string(),
-    )))
 }
 
 pub const KEY_DSL_EVAL_READ_WRITE_FAILED: &str = "dsl.eval.read_write_failed";

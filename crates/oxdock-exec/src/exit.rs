@@ -4,19 +4,12 @@
 //! process exit status. The display string matches the historic message so
 //! existing assertions keep passing; new code should match on the type.
 //!
-//! Moved here from `oxdock-core` as the §8.23 migration cut: the exit
-//! request type plus its exit-code walkers and the keyed exit-requested
-//! diagnostic live with the executor, and core re-exports the module so
-//! existing paths keep working. Hidden until the driver migrates: this is
-//! cross-crate facade plumbing, not a stable public surface.
-//!
-//! The keyed diagnostic (`eval_exit_requested` plus
-//! `eval_exit_requested_code`) moves with the type because the walker
-//! reads both representations in one pass; splitting them across crates
-//! would restate the key predicate twice. `FIELD_CODE` here mirrors the
-//! `"code"` wire field spelled in core diagnostics: both must stay the
-//! literal `"code"`, and they stay in sync by construction because core
-//! builds keyed exit diagnostics only through the re-exported ctor.
+//! The keyed exit-requested diagnostic lives here with the request
+//! type, so the code and its key predicate share one owner.
+//! `FIELD_CODE` spells the same `"code"` wire field used by the
+//! remaining core diagnostics; core builds keyed exit diagnostics
+//! only through the re-exported constructor below, so the two
+//! spellings cannot drift.
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::sync::Arc;
@@ -50,13 +43,12 @@ pub fn eval_exit_requested(code: i64) -> Diagnostic {
 }
 
 /// Code carried by the keyed exit-requested diagnostic, if this node
-/// is one. Single owner for the key-plus-field predicate:
-/// serialization (`eval_exit_requested`) and parsing live together,
-/// so both exit-code walkers delegate here instead of restating
-/// the strings. Reads the `code` field so the bare-exit relay needs
-/// no identical `ExitRequest` source node (which would duplicate
-/// `{err:#}`). Widened to `pub` for the core facade; the module
-/// itself stays `#[doc(hidden)]` until the driver migrates.
+/// is one. The key-plus-field predicate lives here with the
+/// constructor, so both exit-code walkers delegate here instead of
+/// restating the strings. Reads the `code` field so the bare-exit
+/// relay needs no identical `ExitRequest` source node (which would
+/// duplicate `{err:#}`). Visible across crates; the module itself
+/// stays `#[doc(hidden)]`.
 pub fn eval_exit_requested_code(diag: &Diagnostic) -> Option<i64> {
     if diag.key() != KEY_EVAL_EXIT_REQUESTED {
         return None;
