@@ -1,7 +1,7 @@
 //! Executor diagnostics for the bound executor: host-function
 //! argument and call failures, fail-closed bind guards, task plus
-//! isolation guards, the keyed pipeline exit request, and the
-//! chunk-read failure.
+//! isolation guards, remote staging guards, the keyed pipeline
+//! exit request, and the chunk-read failure.
 //!
 //! One constructor per failure shape. Stable keys, structured
 //! fields, and whole-sentence templates. Call sites pass decoded
@@ -13,10 +13,12 @@
 
 use oxdock_diagnostics::Diagnostic;
 use oxdock_types::{
-    KEYWORD_CANCEL, KEYWORD_EXIT, KEYWORD_FUNC, KEYWORD_ISOLATED, KEYWORD_TIMEOUT, Value,
+    KEYWORD_CANCEL, KEYWORD_COPY, KEYWORD_EXIT, KEYWORD_FUNC, KEYWORD_ISOLATED, KEYWORD_REMOTE,
+    KEYWORD_TIMEOUT, KEYWORD_WITH_IO, Value,
 };
 
 /// Structured field keys used by the constructors below.
+const FIELD_ACTUAL: &str = "actual";
 const FIELD_ALLOWED: &str = "allowed";
 const FIELD_BUDGET: &str = "budget";
 const FIELD_CODE: &str = "code";
@@ -31,6 +33,7 @@ const FIELD_NAME: &str = "name";
 const FIELD_PARAM: &str = "param";
 const FIELD_REASON: &str = "reason";
 const FIELD_STEP: &str = "step";
+const FIELD_TARGET: &str = "target";
 const FIELD_VALUE: &str = "value";
 const FIELD_VAR: &str = "var";
 
@@ -514,6 +517,107 @@ pub fn eval_placeholder_miss_text(text: &str) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_EVAL_REMOTE_COPY_OUTSIDE_GUEST: &str = "dsl.eval.remote_copy_outside_guest";
+
+/// Flagged `COPY --from-host` / `--to-host` outside a remote guest
+/// session. Parameterless: unreachable by construction (the parser
+/// only produces flagged copies inside `REMOTE` bodies), so no
+/// source rides along.
+pub fn eval_remote_copy_outside_guest() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_REMOTE_COPY_OUTSIDE_GUEST,
+        format!(
+            "{KEYWORD_COPY} --from-host and --to-host execute only inside a remote guest session"
+        ),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_REMOTE_REWIND_FAILED: &str = "dsl.eval.remote_rewind_failed";
+
+/// Transfer-stage rewind failure. Takes the underlying I/O failure;
+/// the text is inlined, so no source rides along.
+pub fn eval_remote_rewind_failed(reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("transfer stage rewind failed: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_REMOTE_REWIND_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_REMOTE_PUSH_FILE_READ_FAILED: &str = "dsl.eval.remote_push_file_read_failed";
+
+/// `REMOTE` push-file staging read failure. Takes the underlying I/O
+/// failure; the text is inlined, so no source rides along. Sibling of
+/// `eval_remote_rewind_failed` for the `apply_push_file` streaming
+/// loop (guest tarball bytes into the host file).
+pub fn eval_remote_push_file_read_failed(reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("{KEYWORD_REMOTE} push file read failed: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_REMOTE_PUSH_FILE_READ_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_REMOTE_PUSH_FILE_WRITE_FAILED: &str =
+    "dsl.eval.remote_push_file_write_failed";
+
+/// `REMOTE` push-file staging write failure. Takes the underlying I/O
+/// failure; the text is inlined, so no source rides along. Sibling of
+/// `eval_remote_rewind_failed` for the `apply_push_file` streaming
+/// loop (host file write and flush).
+pub fn eval_remote_push_file_write_failed(reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("{KEYWORD_REMOTE} push file write failed: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_REMOTE_PUSH_FILE_WRITE_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_REMOTE_UNKNOWN_VAR: &str = "dsl.eval.remote_unknown_var";
+
+/// `REMOTE` header naming an unknown variable. Takes the target and
+/// the name; quoting lives here. The runtime twin of
+/// `check_remote_unknown_var` (which renders backticks and a step
+/// prefix); this path renders single quotes with no step. No source
+/// rides along.
+pub fn eval_remote_unknown_var(target: &str, name: &str) -> Diagnostic {
+    let message = format!("{KEYWORD_REMOTE} '{target}' uses unknown variable ${name}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_REMOTE_UNKNOWN_VAR,
+        message,
+        Diagnostic::make_fields(&[(FIELD_TARGET, target), (FIELD_VAR, name)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_REMOTE_UNRENDERABLE_VAR: &str = "dsl.eval.remote_unrenderable_var";
+
+/// `REMOTE` header variable with no literal rendering. Takes the name,
+/// the value's type name, and the target; quoting lives here. The
+/// remediation names the shared keyword constants. The typed diagnostic
+/// rides the anyhow context chain over the renderer error (never
+/// stringified); no source rides along on the diagnostic itself.
+pub fn eval_remote_unrenderable_var(name: &str, actual: &str, target: &str) -> Diagnostic {
+    let message = format!(
+        "cannot pass ${name}: {actual} into {KEYWORD_REMOTE} '{target}' (pass bytes via {KEYWORD_WITH_IO}, files via the workspace)"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_REMOTE_UNRENDERABLE_VAR,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_VAR, name),
+            (FIELD_ACTUAL, actual),
+            (FIELD_TARGET, target),
+        ]),
+    )
+}
+
 /// Stable key for the pipeline `EXIT` request diagnostic. Single
 /// spelling: the ctor and the code predicate reference this, never
 /// literals, so a key rename is one edit.
@@ -640,12 +744,18 @@ mod tests {
             KEY_DSL_EVAL_INSIDE_ISOLATED,
             KEY_DSL_EVAL_ISOLATED_OUTSIDE_ALLOWLIST,
             KEY_DSL_EVAL_PLACEHOLDER_MISS_TEXT,
+            KEY_DSL_EVAL_REMOTE_COPY_OUTSIDE_GUEST,
+            KEY_DSL_EVAL_REMOTE_REWIND_FAILED,
+            KEY_DSL_EVAL_REMOTE_PUSH_FILE_READ_FAILED,
+            KEY_DSL_EVAL_REMOTE_PUSH_FILE_WRITE_FAILED,
+            KEY_DSL_EVAL_REMOTE_UNKNOWN_VAR,
+            KEY_DSL_EVAL_REMOTE_UNRENDERABLE_VAR,
         ];
         keys.sort_unstable();
         let before = keys.len();
         keys.dedup();
         assert_eq!(keys.len(), before, "every owned key is distinct");
-        assert_eq!(keys.len(), 31, "all thirty-one owned keys are listed");
+        assert_eq!(keys.len(), 37, "all thirty-seven owned keys are listed");
     }
 
     fn field(diag: &Diagnostic, name: &str) -> String {
@@ -918,6 +1028,51 @@ mod tests {
         assert_eq!(diag.key(), KEY_DSL_EVAL_PLACEHOLDER_MISS_TEXT);
         assert_eq!(diag.message(), "missing $x");
         assert_eq!(field(&diag, "reason"), "missing $x");
+    }
+
+    #[test]
+    fn eval_remote_messages_render_at_owner() {
+        let diag = eval_remote_copy_outside_guest();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOTE_COPY_OUTSIDE_GUEST);
+        assert_eq!(
+            diag.message(),
+            "COPY --from-host and --to-host execute only inside a remote guest session"
+        );
+        assert!(diag.fields().is_empty());
+
+        let err = std::io::Error::other("boom");
+        let diag = eval_remote_rewind_failed(&err);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOTE_REWIND_FAILED);
+        assert_eq!(diag.message(), "transfer stage rewind failed: boom");
+        assert_eq!(field(&diag, "reason"), "boom");
+
+        let err = std::io::Error::other("boom");
+        let diag = eval_remote_push_file_read_failed(&err);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOTE_PUSH_FILE_READ_FAILED);
+        assert_eq!(diag.message(), "REMOTE push file read failed: boom");
+        assert_eq!(field(&diag, "reason"), "boom");
+
+        let err = std::io::Error::other("boom");
+        let diag = eval_remote_push_file_write_failed(&err);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOTE_PUSH_FILE_WRITE_FAILED);
+        assert_eq!(diag.message(), "REMOTE push file write failed: boom");
+        assert_eq!(field(&diag, "reason"), "boom");
+
+        let diag = eval_remote_unknown_var("g", "x");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOTE_UNKNOWN_VAR);
+        assert_eq!(diag.message(), "REMOTE 'g' uses unknown variable $x");
+        assert_eq!(field(&diag, "target"), "g");
+        assert_eq!(field(&diag, "var"), "x");
+
+        let diag = eval_remote_unrenderable_var("x", "INT", "g");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOTE_UNRENDERABLE_VAR);
+        assert_eq!(
+            diag.message(),
+            "cannot pass $x: INT into REMOTE 'g' (pass bytes via WITH_IO, files via the workspace)"
+        );
+        assert_eq!(field(&diag, "var"), "x");
+        assert_eq!(field(&diag, "actual"), "INT");
+        assert_eq!(field(&diag, "target"), "g");
     }
 
     #[test]

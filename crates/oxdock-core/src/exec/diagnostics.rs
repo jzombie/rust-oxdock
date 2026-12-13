@@ -34,11 +34,11 @@ use super::type_binder::DefSite;
 
 // The pipeline `EXIT` request, chunk-read failure,
 // host-function argument diagnostics, call diagnostics,
-// fail-closed bind guards, and task plus isolation guards live in
-// the `oxdock-exec` diagnostics owner. The re-exports keep every
-// `super::diagnostics::*` path (including the macro-generated
-// `::oxdock_core::exec::diagnostics::` paths) resolving while the
-// code has one owner.
+// fail-closed bind guards, task plus isolation guards, and remote
+// staging guards live in the `oxdock-exec` diagnostics owner. The
+// re-exports keep every `super::diagnostics::*` path (including the
+// macro-generated `::oxdock_core::exec::diagnostics::` paths)
+// resolving while the code has one owner.
 pub use oxdock_exec::diagnostics::{
     KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_PARAM, KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_RETURN,
     KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT, KEY_DSL_EVAL_CALL_ARITY_EXACT,
@@ -47,21 +47,27 @@ pub use oxdock_exec::diagnostics::{
     KEY_DSL_EVAL_CALL_UNKNOWN_RPN, KEY_DSL_EVAL_CALL_ZERO_VALUE_FAILED,
     KEY_DSL_EVAL_CANCEL_ALREADY, KEY_DSL_EVAL_CANCEL_GONE, KEY_DSL_EVAL_INSIDE_ISOLATED,
     KEY_DSL_EVAL_ISOLATED_OUTSIDE_ALLOWLIST, KEY_DSL_EVAL_PLACEHOLDER_MISS_TEXT,
-    KEY_DSL_EVAL_READ_FILE_FAILED, KEY_DSL_EVAL_TIMEOUT_DEADLINE, KEY_DSL_FUNC_ARG_ARITY_EXACT,
-    KEY_DSL_FUNC_ARG_ARITY_RANGE, KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM, KEY_DSL_FUNC_ARG_MUST_BE_BOOL,
-    KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING, KEY_DSL_FUNC_ARG_MUST_BE_FINITE,
-    KEY_DSL_FUNC_ARG_MUST_BE_HANDLE, KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF,
-    KEY_DSL_FUNC_ARG_MUST_BE_PIPE, KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE,
-    KEY_DSL_FUNC_ARG_MUST_BE_STRING, KEY_EVAL_EXIT_REQUESTED, eval_bind_unexecuted_func_param,
-    eval_bind_unexecuted_func_return, eval_bind_unexecuted_import, eval_call_arity_exact,
-    eval_call_arity_range, eval_call_failed, eval_call_flow_crosses_func, eval_call_missing_param,
-    eval_call_recursion_limit, eval_call_unknown, eval_call_unknown_rpn,
+    KEY_DSL_EVAL_READ_FILE_FAILED, KEY_DSL_EVAL_REMOTE_COPY_OUTSIDE_GUEST,
+    KEY_DSL_EVAL_REMOTE_PUSH_FILE_READ_FAILED, KEY_DSL_EVAL_REMOTE_PUSH_FILE_WRITE_FAILED,
+    KEY_DSL_EVAL_REMOTE_REWIND_FAILED, KEY_DSL_EVAL_REMOTE_UNKNOWN_VAR,
+    KEY_DSL_EVAL_REMOTE_UNRENDERABLE_VAR, KEY_DSL_EVAL_TIMEOUT_DEADLINE,
+    KEY_DSL_FUNC_ARG_ARITY_EXACT, KEY_DSL_FUNC_ARG_ARITY_RANGE, KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM,
+    KEY_DSL_FUNC_ARG_MUST_BE_BOOL, KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING,
+    KEY_DSL_FUNC_ARG_MUST_BE_FINITE, KEY_DSL_FUNC_ARG_MUST_BE_HANDLE,
+    KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF, KEY_DSL_FUNC_ARG_MUST_BE_PIPE,
+    KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE, KEY_DSL_FUNC_ARG_MUST_BE_STRING, KEY_EVAL_EXIT_REQUESTED,
+    eval_bind_unexecuted_func_param, eval_bind_unexecuted_func_return, eval_bind_unexecuted_import,
+    eval_call_arity_exact, eval_call_arity_range, eval_call_failed, eval_call_flow_crosses_func,
+    eval_call_missing_param, eval_call_recursion_limit, eval_call_unknown, eval_call_unknown_rpn,
     eval_call_zero_value_failed, eval_cancel_already, eval_cancel_gone, eval_exit_requested,
     eval_inside_isolated, eval_isolated_outside_allowlist, eval_placeholder_miss_text,
-    eval_read_file_failed, eval_timeout_deadline, func_arg_arity_exact, func_arg_arity_range,
-    func_arg_expects_custom, func_arg_must_be_bool, func_arg_must_be_bool_or_string,
-    func_arg_must_be_finite, func_arg_must_be_handle, func_arg_must_be_one_of,
-    func_arg_must_be_pipe, func_arg_must_be_semaphore, func_arg_must_be_string,
+    eval_read_file_failed, eval_remote_copy_outside_guest, eval_remote_push_file_read_failed,
+    eval_remote_push_file_write_failed, eval_remote_rewind_failed, eval_remote_unknown_var,
+    eval_remote_unrenderable_var, eval_timeout_deadline, func_arg_arity_exact,
+    func_arg_arity_range, func_arg_expects_custom, func_arg_must_be_bool,
+    func_arg_must_be_bool_or_string, func_arg_must_be_finite, func_arg_must_be_handle,
+    func_arg_must_be_one_of, func_arg_must_be_pipe, func_arg_must_be_semaphore,
+    func_arg_must_be_string,
 };
 
 /// Structured field keys. Single spelling for the whole module:
@@ -2964,107 +2970,6 @@ pub fn eval_await_fell_off(kw: &str, out_var: &str, task_var: &str) -> Diagnosti
             (FIELD_KEYWORD, kw),
             (FIELD_OUT, out_var),
             (FIELD_TASK, task_var),
-        ]),
-    )
-}
-
-pub const KEY_DSL_EVAL_REMOTE_COPY_OUTSIDE_GUEST: &str = "dsl.eval.remote_copy_outside_guest";
-
-/// Flagged `COPY --from-host` / `--to-host` outside a remote guest
-/// session. Parameterless: unreachable by construction (the parser
-/// only produces flagged copies inside `REMOTE` bodies), so no
-/// source rides along.
-pub fn eval_remote_copy_outside_guest() -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_EVAL_REMOTE_COPY_OUTSIDE_GUEST,
-        format!(
-            "{KEYWORD_COPY} --from-host and --to-host execute only inside a remote guest session"
-        ),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_EVAL_REMOTE_REWIND_FAILED: &str = "dsl.eval.remote_rewind_failed";
-
-/// Transfer-stage rewind failure. Takes the underlying I/O failure;
-/// the text is inlined, so no source rides along.
-pub fn eval_remote_rewind_failed(reason: &std::io::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("transfer stage rewind failed: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_REMOTE_REWIND_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_REMOTE_PUSH_FILE_READ_FAILED: &str = "dsl.eval.remote_push_file_read_failed";
-
-/// `REMOTE` push-file staging read failure. Takes the underlying I/O
-/// failure; the text is inlined, so no source rides along. Sibling of
-/// `eval_remote_rewind_failed` for the `apply_push_file` streaming
-/// loop (guest tarball bytes into the host file).
-pub fn eval_remote_push_file_read_failed(reason: &std::io::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("{KEYWORD_REMOTE} push file read failed: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_REMOTE_PUSH_FILE_READ_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_REMOTE_PUSH_FILE_WRITE_FAILED: &str =
-    "dsl.eval.remote_push_file_write_failed";
-
-/// `REMOTE` push-file staging write failure. Takes the underlying I/O
-/// failure; the text is inlined, so no source rides along. Sibling of
-/// `eval_remote_rewind_failed` for the `apply_push_file` streaming
-/// loop (host file write and flush).
-pub fn eval_remote_push_file_write_failed(reason: &std::io::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("{KEYWORD_REMOTE} push file write failed: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_REMOTE_PUSH_FILE_WRITE_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_REMOTE_UNKNOWN_VAR: &str = "dsl.eval.remote_unknown_var";
-
-/// `REMOTE` header naming an unknown variable. Takes the target and
-/// the name; quoting lives here. The runtime twin of
-/// `check_remote_unknown_var` (which renders backticks and a step
-/// prefix); this path renders single quotes with no step. No source
-/// rides along.
-pub fn eval_remote_unknown_var(target: &str, name: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_REMOTE} '{target}' uses unknown variable ${name}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_REMOTE_UNKNOWN_VAR,
-        message,
-        Diagnostic::make_fields(&[(FIELD_TARGET, target), (FIELD_VAR, name)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_REMOTE_UNRENDERABLE_VAR: &str = "dsl.eval.remote_unrenderable_var";
-
-/// `REMOTE` header variable with no literal rendering. Takes the name,
-/// the value's type name, and the target; quoting lives here. The
-/// remediation names the shared keyword constants. The typed diagnostic
-/// rides the anyhow context chain over the renderer error (never
-/// stringified); no source rides along on the diagnostic itself.
-pub fn eval_remote_unrenderable_var(name: &str, actual: &str, target: &str) -> Diagnostic {
-    let message = format!(
-        "cannot pass ${name}: {actual} into {KEYWORD_REMOTE} '{target}' (pass bytes via {KEYWORD_WITH_IO}, files via the workspace)"
-    );
-    Diagnostic::new(
-        KEY_DSL_EVAL_REMOTE_UNRENDERABLE_VAR,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_VAR, name),
-            (FIELD_ACTUAL, actual),
-            (FIELD_TARGET, target),
         ]),
     )
 }
