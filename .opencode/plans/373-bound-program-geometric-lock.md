@@ -2453,3 +2453,78 @@ for iteration declarations:
   `cargo clippy --workspace --all-targets --all-features -D warnings`
   clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
   clean.
+
+### 8.37 Sixteenth migration cut: write plus append plus remove guards into oxdock-exec (done, uncommitted)
+
+- Moved the sixteen contiguous key plus constructor pairs
+  (`write_resolve_failed`, `ensure_parent_failed`,
+  `write_file_failed`, `write_needs_stdin`,
+  `write_open_failed`, `write_stream_failed`,
+  `append_resolve_failed`, `append_failed`,
+  `append_needs_stdin`, `append_open_failed`,
+  `append_line_resolve_failed`, `remove_failed`,
+  `remove_protected`, `remove_missing`,
+  `remove_link_changed`, `remove_not_empty_failed`)
+  verbatim from `crates/oxdock-core/src/exec/diagnostics.rs`
+  into the `crates/oxdock-exec/src/diagnostics.rs` owner, so
+  every `super::diagnostics::eval_write_*`,
+  `super::diagnostics::eval_ensure_parent_*`,
+  `super::diagnostics::eval_append*`, and
+  `super::diagnostics::eval_remove*` path for this block
+  resolves unchanged through the core re-export. The block
+  moves as one contiguous range with byte-identical bodies,
+  including the parent-creation `ensure_parent_failed` shape
+  shared by three invokers, the keyword-free outer texts, and
+  the chained sources throughout. No retarget was needed: the
+  new keywords resolve through `oxdock_types` with zero
+  parser dependency. The executor now owns one hundred ten
+  keys with thirty-four field keys.
+- Added four keyword imports in the executor to cover the
+  moved block (`WRITE` plus `APPEND` plus `APPEND_LINE` plus
+  `REMOVE`), matching the core spellings. `KEYWORD_WITH_IO`,
+  `FIELD_PATH`, and `FIELD_REASON` already existed. Core
+  keeps its own spellings for the remaining constructors. No
+  cross-crate invariant exists because core builds these
+  diagnostics only through the re-exported constructors. The
+  move orphans the `KEYWORD_WRITE`, `KEYWORD_APPEND`,
+  `KEYWORD_APPEND_LINE`, plus `KEYWORD_REMOVE` imports (zero
+  remaining uses in the diagnostics module), so they are
+  removed from the `oxdock_parser` import list. No field const
+  is orphaned: `FIELD_PATH` and `FIELD_REASON` stay in core
+  for the remaining constructors.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_exec::diagnostics`, alongside the existing
+  re-exports. The moved definitions are deleted from core.
+  Core message coverage now resolves through the re-export.
+- Broadened the executor module, crate, and core facade
+  summaries from `remote, run, pipe, sleep, copy, symlink,
+  archive, unarchive, workdir, dir, listing, and read` guards
+  to `remote, run, pipe, sleep, copy, symlink, archive,
+  unarchive, workdir, dir, listing, read, write, append, and
+  remove` guards so the new block shares one label.
+- Tests in the executor: `executor_diagnostic_keys_are_distinct`
+  asserts all one hundred ten owned keys are listed and
+  pairwise distinct, and the new
+  `eval_write_append_remove_messages_render_at_owner` asserts
+  the exact message plus structured fields for every one of
+  the sixteen constructors (typed downcast pins on all eleven
+  chained-`Diagnostic` sources, `reason` field pins on each,
+  `source().is_none()` pins on the two stdin guards plus the
+  three path-only remove guards, exact message plus `path`
+  field on every path-only ctor). The choke-point audit needs
+  no new entry and the fitness test needs no edit, per the
+  §8.25 precedent.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 25 passed, integration
+  1 passed), `cargo test -p oxdock-core --lib` 851 passed 0
+  failed, `cargo test -p oxdock-core --test
+  architectural_fitness` 22 passed,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test --workspace --tests --no-fail-fast`
+  green 3199 passed 0 failed (one rerun: the
+  `oxdock-net-plugin` numeric-service probe flaked once with
+  `number stayed free`, then passed alone and in the full
+  rerun),
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.

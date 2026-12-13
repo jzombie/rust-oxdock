@@ -1,7 +1,8 @@
 //! Executor diagnostics for the bound executor: host-function
 //! argument and call failures, fail-closed bind guards, task plus
 //! isolation guards, remote, run, pipe, sleep, copy, symlink,
-//! archive, unarchive, workdir, dir, listing, and read guards, the
+//! archive, unarchive, workdir, dir, listing, read, write, append,
+//! and remove guards, the
 //! keyed pipeline exit request, and the chunk-read failure.
 //!
 //! One constructor per failure shape. Stable keys, structured
@@ -14,11 +15,12 @@
 
 use oxdock_diagnostics::{Diagnostic, flatten_chain};
 use oxdock_types::{
-    KEYWORD_ARCHIVE, KEYWORD_CANCEL, KEYWORD_COPY, KEYWORD_COPY_GIT, KEYWORD_EXIT, KEYWORD_FUNC,
-    KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LS, KEYWORD_MKDIR, KEYWORD_READ, KEYWORD_READ_LINE,
-    KEYWORD_REMOTE, KEYWORD_RUN, KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP, KEYWORD_SYMLINK,
-    KEYWORD_TIMEOUT, KEYWORD_UNARCHIVE, KEYWORD_WITH_IO, KEYWORD_WORKDIR, PERMIT_TYPE_NAME,
-    PIPE_TYPE_NAME, SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME, Value,
+    KEYWORD_APPEND, KEYWORD_APPEND_LINE, KEYWORD_ARCHIVE, KEYWORD_CANCEL, KEYWORD_COPY,
+    KEYWORD_COPY_GIT, KEYWORD_EXIT, KEYWORD_FUNC, KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LS,
+    KEYWORD_MKDIR, KEYWORD_READ, KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE, KEYWORD_RUN,
+    KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP, KEYWORD_SYMLINK, KEYWORD_TIMEOUT, KEYWORD_UNARCHIVE,
+    KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WRITE, PERMIT_TYPE_NAME, PIPE_TYPE_NAME,
+    SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME, Value,
 };
 
 /// Structured field keys used by the constructors below.
@@ -1614,6 +1616,253 @@ pub fn eval_read_line_not_utf8(reason: &std::string::FromUtf8Error) -> Diagnosti
     .with_source(std::sync::Arc::new((*reason).clone()))
 }
 
+pub const KEY_DSL_EVAL_WRITE_RESOLVE_FAILED: &str = "dsl.eval.write_resolve_failed";
+
+/// `WRITE` destination-resolution failure. Takes the script spelling
+/// and the underlying failure. Bare outer context plus chained
+/// source.
+pub fn eval_write_resolve_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("{KEYWORD_WRITE} {path}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_WRITE_RESOLVE_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new((*reason).clone()))
+}
+
+pub const KEY_DSL_EVAL_ENSURE_PARENT_FAILED: &str = "dsl.eval.ensure_parent_failed";
+
+/// Parent-directory creation failure. Takes the resolved display and
+/// the underlying failure. One key covers `WRITE`, `APPEND`, and
+/// `APPEND_LINE`: the outer text names no keyword, so the invoker
+/// needs no field.
+pub fn eval_ensure_parent_failed(display: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("failed to create parent for {display}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ENSURE_PARENT_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new((*reason).clone()))
+}
+
+pub const KEY_DSL_EVAL_WRITE_FILE_FAILED: &str = "dsl.eval.write_file_failed";
+
+/// `WRITE` whole-file failure. Takes the resolved display and the
+/// underlying failure. Bare outer context plus chained source.
+pub fn eval_write_file_failed(display: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("failed to write {display}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_WRITE_FILE_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new((*reason).clone()))
+}
+
+pub const KEY_DSL_EVAL_WRITE_NEEDS_STDIN: &str = "dsl.eval.write_needs_stdin";
+
+/// `WRITE` without a stdin stream. Takes the script spelling; the
+/// remediation lives here. No underlying error, so no source.
+pub fn eval_write_needs_stdin(path: &str) -> Diagnostic {
+    let message = format!(
+        "{KEYWORD_WRITE} {path} requires stdin (use {KEYWORD_WITH_IO} [stdin=...] {KEYWORD_WRITE})"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_WRITE_NEEDS_STDIN,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_WRITE_OPEN_FAILED: &str = "dsl.eval.write_open_failed";
+
+/// `WRITE` stream-open failure. Takes the resolved display and the
+/// underlying failure. Bare outer context plus chained source.
+pub fn eval_write_open_failed(display: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("failed to open {display} for writing");
+    Diagnostic::new(
+        KEY_DSL_EVAL_WRITE_OPEN_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new((*reason).clone()))
+}
+
+pub const KEY_DSL_EVAL_WRITE_STREAM_FAILED: &str = "dsl.eval.write_stream_failed";
+
+/// `WRITE` streamed-chunk failure. Takes the resolved display and the
+/// underlying failure. Bare outer context plus chained source.
+pub fn eval_write_stream_failed(display: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("failed to write to {display}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_WRITE_STREAM_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new((*reason).clone()))
+}
+
+pub const KEY_DSL_EVAL_APPEND_RESOLVE_FAILED: &str = "dsl.eval.append_resolve_failed";
+
+/// `APPEND` destination-resolution failure. Takes the script spelling
+/// and the underlying failure. Bare outer context plus chained
+/// source.
+pub fn eval_append_resolve_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("{KEYWORD_APPEND} {path}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_APPEND_RESOLVE_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new((*reason).clone()))
+}
+
+pub const KEY_DSL_EVAL_APPEND_FAILED: &str = "dsl.eval.append_failed";
+
+/// `APPEND` write failure (whole-file or streamed chunk). Takes the
+/// resolved display and the underlying failure; one key covers both
+/// sites since the outer text is identical, mirroring
+/// `eval_set_executable_failed`.
+pub fn eval_append_failed(display: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("failed to append to {display}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_APPEND_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new((*reason).clone()))
+}
+
+pub const KEY_DSL_EVAL_APPEND_NEEDS_STDIN: &str = "dsl.eval.append_needs_stdin";
+
+/// `APPEND` without a stdin stream. Takes the script spelling; the
+/// remediation lives here. No underlying error, so no source.
+pub fn eval_append_needs_stdin(path: &str) -> Diagnostic {
+    let message = format!(
+        "{KEYWORD_APPEND} {path} requires stdin (use {KEYWORD_WITH_IO} [stdin=...] {KEYWORD_APPEND})"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_APPEND_NEEDS_STDIN,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_APPEND_OPEN_FAILED: &str = "dsl.eval.append_open_failed";
+
+/// `APPEND` stream-open failure. Takes the resolved display and the
+/// underlying failure. Bare outer context plus chained source.
+pub fn eval_append_open_failed(display: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("failed to open {display} for appending");
+    Diagnostic::new(
+        KEY_DSL_EVAL_APPEND_OPEN_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, display), (FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new((*reason).clone()))
+}
+
+pub const KEY_DSL_EVAL_APPEND_LINE_RESOLVE_FAILED: &str = "dsl.eval.append_line_resolve_failed";
+
+/// `APPEND_LINE` destination-resolution failure. Takes the script
+/// spelling and the underlying failure. The write itself reuses
+/// `eval_append_failed` and the parent step reuses
+/// `eval_ensure_parent_failed`, so this is the only new wording.
+pub fn eval_append_line_resolve_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("{KEYWORD_APPEND_LINE} {path}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_APPEND_LINE_RESOLVE_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new((*reason).clone()))
+}
+
+pub const KEY_DSL_EVAL_REMOVE_FAILED: &str = "dsl.eval.remove_failed";
+
+/// `REMOVE` transport failure (resolve, link probe, file removal, or
+/// recursive removal). Takes the script spelling and the underlying
+/// failure; one key covers all four sites since the outer text is
+/// identical.
+pub fn eval_remove_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("{KEYWORD_REMOVE} {path}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_REMOVE_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new((*reason).clone()))
+}
+
+pub const KEY_DSL_EVAL_REMOVE_PROTECTED: &str = "dsl.eval.remove_protected";
+
+/// `REMOVE` against the working directory or a root. Takes the
+/// script spelling; the guard fails closed before any driver runs,
+/// so no source rides along.
+pub fn eval_remove_protected(path: &str) -> Diagnostic {
+    let message =
+        format!("{KEYWORD_REMOVE} {path}: cannot remove working directory or workspace root");
+    Diagnostic::new(
+        KEY_DSL_EVAL_REMOVE_PROTECTED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_REMOVE_MISSING: &str = "dsl.eval.remove_missing";
+
+/// `REMOVE` of a missing path. Takes the script spelling; the probe
+/// error is discarded at the call site, so no source rides along.
+pub fn eval_remove_missing(path: &str) -> Diagnostic {
+    let message = format!("{KEYWORD_REMOVE} {path}: no such file or directory");
+    Diagnostic::new(
+        KEY_DSL_EVAL_REMOVE_MISSING,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_REMOVE_LINK_CHANGED: &str = "dsl.eval.remove_link_changed";
+
+/// `REMOVE` where a link appeared between probe and resolve. Takes
+/// the script spelling; fail-closed validation, so no source.
+pub fn eval_remove_link_changed(path: &str) -> Diagnostic {
+    let message = format!("{KEYWORD_REMOVE} {path}: link changed during removal");
+    Diagnostic::new(
+        KEY_DSL_EVAL_REMOVE_LINK_CHANGED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_REMOVE_NOT_EMPTY_FAILED: &str = "dsl.eval.remove_not_empty_failed";
+
+/// `REMOVE` of a non-empty directory without `--recursive`. Takes the
+/// script spelling and the underlying failure. Bare outer context
+/// plus chained source.
+pub fn eval_remove_not_empty_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("{KEYWORD_REMOVE} {path}: directory not empty (use --recursive)");
+    Diagnostic::new(
+        KEY_DSL_EVAL_REMOVE_NOT_EMPTY_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
+    )
+    .with_source(std::sync::Arc::new((*reason).clone()))
+}
+
 /// Stable key for the pipeline `EXIT` request diagnostic. Single
 /// spelling: the ctor and the code predicate reference this, never
 /// literals, so a key rename is one edit.
@@ -1803,12 +2052,28 @@ mod tests {
             KEY_DSL_EVAL_READ_NEEDS_STDIN,
             KEY_DSL_EVAL_READ_LINE_NEEDS_STDIN,
             KEY_DSL_EVAL_READ_LINE_NOT_UTF8,
+            KEY_DSL_EVAL_WRITE_RESOLVE_FAILED,
+            KEY_DSL_EVAL_ENSURE_PARENT_FAILED,
+            KEY_DSL_EVAL_WRITE_FILE_FAILED,
+            KEY_DSL_EVAL_WRITE_NEEDS_STDIN,
+            KEY_DSL_EVAL_WRITE_OPEN_FAILED,
+            KEY_DSL_EVAL_WRITE_STREAM_FAILED,
+            KEY_DSL_EVAL_APPEND_RESOLVE_FAILED,
+            KEY_DSL_EVAL_APPEND_FAILED,
+            KEY_DSL_EVAL_APPEND_NEEDS_STDIN,
+            KEY_DSL_EVAL_APPEND_OPEN_FAILED,
+            KEY_DSL_EVAL_APPEND_LINE_RESOLVE_FAILED,
+            KEY_DSL_EVAL_REMOVE_FAILED,
+            KEY_DSL_EVAL_REMOVE_PROTECTED,
+            KEY_DSL_EVAL_REMOVE_MISSING,
+            KEY_DSL_EVAL_REMOVE_LINK_CHANGED,
+            KEY_DSL_EVAL_REMOVE_NOT_EMPTY_FAILED,
         ];
         keys.sort_unstable();
         let before = keys.len();
         keys.dedup();
         assert_eq!(keys.len(), before, "every owned key is distinct");
-        assert_eq!(keys.len(), 94, "all ninety-four owned keys are listed");
+        assert_eq!(keys.len(), 110, "all one hundred ten owned keys are listed");
     }
 
     fn field(diag: &Diagnostic, name: &str) -> String {
@@ -2778,6 +3043,187 @@ mod tests {
                 .downcast_ref::<std::string::FromUtf8Error>()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn eval_write_append_remove_messages_render_at_owner() {
+        use std::error::Error as _;
+        let inner = eval_run_exec_requires_arg();
+        let reason_text = "RUN exec form requires at least one argument";
+
+        let diag = eval_write_resolve_failed("p", &inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_WRITE_RESOLVE_FAILED);
+        assert_eq!(diag.message(), "WRITE p");
+        assert_eq!(field(&diag, "path"), "p");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        let source = diag
+            .source()
+            .expect("chained inner diagnostic")
+            .downcast_ref::<Diagnostic>()
+            .expect("source keeps its diagnostic type");
+        assert_eq!(source.key(), KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG);
+
+        let diag = eval_ensure_parent_failed("d", &inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ENSURE_PARENT_FAILED);
+        assert_eq!(diag.message(), "failed to create parent for d");
+        assert_eq!(field(&diag, "path"), "d");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        let source = diag
+            .source()
+            .expect("chained inner diagnostic")
+            .downcast_ref::<Diagnostic>()
+            .expect("source keeps its diagnostic type");
+        assert_eq!(source.key(), KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG);
+
+        let diag = eval_write_file_failed("d", &inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_WRITE_FILE_FAILED);
+        assert_eq!(diag.message(), "failed to write d");
+        assert_eq!(field(&diag, "path"), "d");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        let source = diag
+            .source()
+            .expect("chained inner diagnostic")
+            .downcast_ref::<Diagnostic>()
+            .expect("source keeps its diagnostic type");
+        assert_eq!(source.key(), KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG);
+
+        let diag = eval_write_needs_stdin("p");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_WRITE_NEEDS_STDIN);
+        assert_eq!(
+            diag.message(),
+            "WRITE p requires stdin (use WITH_IO [stdin=...] WRITE)"
+        );
+        assert_eq!(field(&diag, "path"), "p");
+        assert!(diag.source().is_none());
+
+        let diag = eval_write_open_failed("d", &inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_WRITE_OPEN_FAILED);
+        assert_eq!(diag.message(), "failed to open d for writing");
+        assert_eq!(field(&diag, "path"), "d");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        let source = diag
+            .source()
+            .expect("chained inner diagnostic")
+            .downcast_ref::<Diagnostic>()
+            .expect("source keeps its diagnostic type");
+        assert_eq!(source.key(), KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG);
+
+        let diag = eval_write_stream_failed("d", &inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_WRITE_STREAM_FAILED);
+        assert_eq!(diag.message(), "failed to write to d");
+        assert_eq!(field(&diag, "path"), "d");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        let source = diag
+            .source()
+            .expect("chained inner diagnostic")
+            .downcast_ref::<Diagnostic>()
+            .expect("source keeps its diagnostic type");
+        assert_eq!(source.key(), KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG);
+
+        let diag = eval_append_resolve_failed("p", &inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_APPEND_RESOLVE_FAILED);
+        assert_eq!(diag.message(), "APPEND p");
+        assert_eq!(field(&diag, "path"), "p");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        let source = diag
+            .source()
+            .expect("chained inner diagnostic")
+            .downcast_ref::<Diagnostic>()
+            .expect("source keeps its diagnostic type");
+        assert_eq!(source.key(), KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG);
+
+        let diag = eval_append_failed("d", &inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_APPEND_FAILED);
+        assert_eq!(diag.message(), "failed to append to d");
+        assert_eq!(field(&diag, "path"), "d");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        let source = diag
+            .source()
+            .expect("chained inner diagnostic")
+            .downcast_ref::<Diagnostic>()
+            .expect("source keeps its diagnostic type");
+        assert_eq!(source.key(), KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG);
+
+        let diag = eval_append_needs_stdin("p");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_APPEND_NEEDS_STDIN);
+        assert_eq!(
+            diag.message(),
+            "APPEND p requires stdin (use WITH_IO [stdin=...] APPEND)"
+        );
+        assert_eq!(field(&diag, "path"), "p");
+        assert!(diag.source().is_none());
+
+        let diag = eval_append_open_failed("d", &inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_APPEND_OPEN_FAILED);
+        assert_eq!(diag.message(), "failed to open d for appending");
+        assert_eq!(field(&diag, "path"), "d");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        let source = diag
+            .source()
+            .expect("chained inner diagnostic")
+            .downcast_ref::<Diagnostic>()
+            .expect("source keeps its diagnostic type");
+        assert_eq!(source.key(), KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG);
+
+        let diag = eval_append_line_resolve_failed("p", &inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_APPEND_LINE_RESOLVE_FAILED);
+        assert_eq!(diag.message(), "APPEND_LINE p");
+        assert_eq!(field(&diag, "path"), "p");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        let source = diag
+            .source()
+            .expect("chained inner diagnostic")
+            .downcast_ref::<Diagnostic>()
+            .expect("source keeps its diagnostic type");
+        assert_eq!(source.key(), KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG);
+
+        let diag = eval_remove_failed("p", &inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOVE_FAILED);
+        assert_eq!(diag.message(), "REMOVE p");
+        assert_eq!(field(&diag, "path"), "p");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        let source = diag
+            .source()
+            .expect("chained inner diagnostic")
+            .downcast_ref::<Diagnostic>()
+            .expect("source keeps its diagnostic type");
+        assert_eq!(source.key(), KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG);
+
+        let diag = eval_remove_protected("p");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOVE_PROTECTED);
+        assert_eq!(
+            diag.message(),
+            "REMOVE p: cannot remove working directory or workspace root"
+        );
+        assert_eq!(field(&diag, "path"), "p");
+        assert!(diag.source().is_none());
+
+        let diag = eval_remove_missing("p");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOVE_MISSING);
+        assert_eq!(diag.message(), "REMOVE p: no such file or directory");
+        assert_eq!(field(&diag, "path"), "p");
+        assert!(diag.source().is_none());
+
+        let diag = eval_remove_link_changed("p");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOVE_LINK_CHANGED);
+        assert_eq!(diag.message(), "REMOVE p: link changed during removal");
+        assert_eq!(field(&diag, "path"), "p");
+        assert!(diag.source().is_none());
+
+        let diag = eval_remove_not_empty_failed("p", &inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REMOVE_NOT_EMPTY_FAILED);
+        assert_eq!(
+            diag.message(),
+            "REMOVE p: directory not empty (use --recursive)"
+        );
+        assert_eq!(field(&diag, "path"), "p");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        let source = diag
+            .source()
+            .expect("chained inner diagnostic")
+            .downcast_ref::<Diagnostic>()
+            .expect("source keeps its diagnostic type");
+        assert_eq!(source.key(), KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG);
     }
 
     #[test]
