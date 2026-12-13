@@ -10,6 +10,9 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+test-harness = []
+
 [dependencies]
 oxdock-binder.workspace = true
 oxdock-diagnostics.workspace = true
@@ -17,9 +20,6 @@ oxdock-fs.workspace = true
 oxdock-pipe.workspace = true
 oxdock-process.workspace = true
 oxdock-types.workspace = true
-
-[features]
-test-harness = []
 
 [lints]
 workspace = true
