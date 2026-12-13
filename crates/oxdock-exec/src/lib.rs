@@ -16,8 +16,8 @@ use oxdock_process::ProcessManager;
 pub mod capture;
 
 /// Executor diagnostics: stable keys plus constructors for
-/// host-function argument failures, the keyed exit request, and
-/// the chunk-read failure.
+/// host-function argument and call failures, the keyed exit request,
+/// and the chunk-read failure.
 ///
 /// Internal detail, not a stable public surface.
 #[doc(hidden)]

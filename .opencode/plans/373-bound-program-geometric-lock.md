@@ -1775,3 +1775,53 @@ for iteration declarations:
   clean. The single `oxdock-fs` anchor failure seen in the
   superseded mid-edit run passes on the final tree, confirming a
   filesystem-isolation flake unrelated to this cut.
+
+### 8.26 Fifth migration cut: eval_call diagnostics into oxdock-exec (done, uncommitted)
+
+- Moved the nine contiguous `eval_call_*` key plus constructor
+  pairs (unknown, unknown RPN, failed, recursion limit, arity
+  exact and range, missing param, zero-value failed,
+  flow-crosses-func) verbatim from
+  `crates/oxdock-core/src/exec/diagnostics.rs` into the
+  `crates/oxdock-exec/src/diagnostics.rs` owner, so every
+  `super::diagnostics::eval_call_*` path resolves unchanged
+  through the core re-export. The block moves as one contiguous
+  range with byte-identical bodies. The only import retarget is
+  `KEYWORD_FUNC`, which now resolves through `oxdock_types`
+  (`Value` already did since Cut 1). The executor now owns
+  twenty-two keys with fourteen field keys.
+- Added four structured field key mirrors in the executor to
+  cover the moved block (`flow`, `hint`, `name`, `step`),
+  matching the core spellings. Core keeps its own spellings
+  for the remaining constructors. No cross-crate invariant
+  exists because core builds these diagnostics only through
+  the re-exported constructors.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_exec::diagnostics`, alongside the existing
+  re-exports. The moved definitions are deleted from core.
+  Core message coverage now resolves through the re-export.
+- Tests in the executor: `executor_diagnostic_keys_are_distinct`
+  asserts all twenty-two owned keys are listed and pairwise
+  distinct, and `eval_call_messages_render_at_owner` asserts
+  the exact message plus structured fields for every one of
+  the nine constructors (including the `reason` field and the
+  chained `Diagnostic` source for the failed and zero-value
+  ctors, the `FUNC` keyword rendering for the recursion limit,
+  and the step plus flow fields for the cross-function flow).
+  The choke-point audit needs no new entry and the fitness
+  test needs no edit, per the §8.25 precedent.
+- Remediation: the first pass asserted function and param but
+  not the `reason` field on `eval_call_zero_value_failed`.
+  The test now captures the inner diagnostic text before the
+  move and asserts the `reason` field equals it.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 13 passed, integration
+  1 passed), `cargo test -p oxdock-core --lib` 851 passed 0
+  failed, `cargo test -p oxdock-core --test
+  architectural_fitness` 22 passed,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test --workspace --tests --no-fail-fast`
+  green 3187 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.

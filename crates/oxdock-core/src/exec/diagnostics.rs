@@ -32,23 +32,29 @@ use super::function_names::{
 };
 use super::type_binder::DefSite;
 
-// The pipeline `EXIT` request, chunk-read failure, and
-// host-function argument diagnostics live in the `oxdock-exec`
-// diagnostics owner. The re-exports keep every
+// The pipeline `EXIT` request, chunk-read failure,
+// host-function argument diagnostics, and call diagnostics live in
+// the `oxdock-exec` diagnostics owner. The re-exports keep every
 // `super::diagnostics::*` path (including the macro-generated
 // `::oxdock_core::exec::diagnostics::` paths) resolving while the
 // code has one owner.
 pub use oxdock_exec::diagnostics::{
-    KEY_DSL_EVAL_READ_FILE_FAILED, KEY_DSL_FUNC_ARG_ARITY_EXACT, KEY_DSL_FUNC_ARG_ARITY_RANGE,
-    KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM, KEY_DSL_FUNC_ARG_MUST_BE_BOOL,
-    KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING, KEY_DSL_FUNC_ARG_MUST_BE_FINITE,
-    KEY_DSL_FUNC_ARG_MUST_BE_HANDLE, KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF,
-    KEY_DSL_FUNC_ARG_MUST_BE_PIPE, KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE,
-    KEY_DSL_FUNC_ARG_MUST_BE_STRING, KEY_EVAL_EXIT_REQUESTED, eval_exit_requested,
-    eval_read_file_failed, func_arg_arity_exact, func_arg_arity_range, func_arg_expects_custom,
-    func_arg_must_be_bool, func_arg_must_be_bool_or_string, func_arg_must_be_finite,
-    func_arg_must_be_handle, func_arg_must_be_one_of, func_arg_must_be_pipe,
-    func_arg_must_be_semaphore, func_arg_must_be_string,
+    KEY_DSL_EVAL_CALL_ARITY_EXACT, KEY_DSL_EVAL_CALL_ARITY_RANGE, KEY_DSL_EVAL_CALL_FAILED,
+    KEY_DSL_EVAL_CALL_FLOW_CROSSES_FUNC, KEY_DSL_EVAL_CALL_MISSING_PARAM,
+    KEY_DSL_EVAL_CALL_RECURSION_LIMIT, KEY_DSL_EVAL_CALL_UNKNOWN, KEY_DSL_EVAL_CALL_UNKNOWN_RPN,
+    KEY_DSL_EVAL_CALL_ZERO_VALUE_FAILED, KEY_DSL_EVAL_READ_FILE_FAILED,
+    KEY_DSL_FUNC_ARG_ARITY_EXACT, KEY_DSL_FUNC_ARG_ARITY_RANGE, KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM,
+    KEY_DSL_FUNC_ARG_MUST_BE_BOOL, KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING,
+    KEY_DSL_FUNC_ARG_MUST_BE_FINITE, KEY_DSL_FUNC_ARG_MUST_BE_HANDLE,
+    KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF, KEY_DSL_FUNC_ARG_MUST_BE_PIPE,
+    KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE, KEY_DSL_FUNC_ARG_MUST_BE_STRING, KEY_EVAL_EXIT_REQUESTED,
+    eval_call_arity_exact, eval_call_arity_range, eval_call_failed, eval_call_flow_crosses_func,
+    eval_call_missing_param, eval_call_recursion_limit, eval_call_unknown, eval_call_unknown_rpn,
+    eval_call_zero_value_failed, eval_exit_requested, eval_read_file_failed, func_arg_arity_exact,
+    func_arg_arity_range, func_arg_expects_custom, func_arg_must_be_bool,
+    func_arg_must_be_bool_or_string, func_arg_must_be_finite, func_arg_must_be_handle,
+    func_arg_must_be_one_of, func_arg_must_be_pipe, func_arg_must_be_semaphore,
+    func_arg_must_be_string,
 };
 
 /// Structured field keys. Single spelling for the whole module:
@@ -1304,155 +1310,6 @@ pub fn eval_closure_missing_func_body(func: &str) -> Diagnostic {
         KEY_EVAL_CLOSURE_MISSING,
         format!("unit has no body for function `{func}`"),
         Diagnostic::make_fields(&[(FIELD_FUNCTION, func)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_CALL_UNKNOWN: &str = "dsl.eval.call_unknown";
-
-/// Runtime unknown function with an import hint suffix. Takes the
-/// name and the hint (empty when no file exports the base); joining
-/// lives here. One key covers the registry, script-site, and RPN
-/// spellings only when the backtick shape matches: the RPN spelling
-/// reports the bare name, so it owns a separate key below.
-pub fn eval_call_unknown(name: &str, hint: &str) -> Diagnostic {
-    let message = format!("unknown function `{name}`{hint}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_CALL_UNKNOWN,
-        message,
-        Diagnostic::make_fields(&[(FIELD_NAME, name), (FIELD_HINT, hint)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_CALL_UNKNOWN_RPN: &str = "dsl.eval.call_unknown_rpn";
-
-/// Runtime unknown function on the RPN path. Takes the name and the
-/// hint; the RPN spelling reports the bare name without backticks,
-/// so this owns a separate key from `eval_call_unknown`.
-pub fn eval_call_unknown_rpn(name: &str, hint: &str) -> Diagnostic {
-    let message = format!("unknown function {name}{hint}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_CALL_UNKNOWN_RPN,
-        message,
-        Diagnostic::make_fields(&[(FIELD_NAME, name), (FIELD_HINT, hint)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_CALL_FAILED: &str = "dsl.eval.call_failed";
-
-/// Call failure wrapper for one invocation. Takes the function name
-/// and the underlying (mixed-shape) failure; bare outer context
-/// plus chained source, matching `eval_symlink_failed` and
-/// `eval_install_failed` so the snapshot renderer keeps every
-/// layer.
-pub fn eval_call_failed(name: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_CALL_FAILED,
-        format!("function `{name}` failed"),
-        Diagnostic::make_fields(&[(FIELD_FUNCTION, name), (FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new((*reason).clone()))
-}
-
-pub const KEY_DSL_EVAL_CALL_RECURSION_LIMIT: &str = "dsl.eval.call_recursion_limit";
-
-/// Recursion depth budget exhausted. Takes the caller-rendered base
-/// name; quoting lives here.
-pub fn eval_call_recursion_limit(func: &str) -> Diagnostic {
-    let message = format!("recursion depth limit exceeded in {KEYWORD_FUNC} {func}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_CALL_RECURSION_LIMIT,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FUNCTION, func)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_CALL_ARITY_EXACT: &str = "dsl.eval.call_arity_exact";
-
-/// Exact arity mismatch. Takes the caller-rendered base name and the
-/// expected/got counts; joining lives here.
-pub fn eval_call_arity_exact(func: &str, expected: usize, got: usize) -> Diagnostic {
-    let message = format!("{func}() expects {expected} argument(s), got {got}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_CALL_ARITY_EXACT,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_FUNCTION, func),
-            (FIELD_EXPECTED, &expected.to_string()),
-            (FIELD_GOT, &got.to_string()),
-        ]),
-    )
-}
-
-pub const KEY_DSL_EVAL_CALL_ARITY_RANGE: &str = "dsl.eval.call_arity_range";
-
-/// Ranged arity mismatch (trailing optional MAP params). Takes the
-/// caller-rendered base name and the required/max/got counts.
-pub fn eval_call_arity_range(func: &str, min: usize, max: usize, got: usize) -> Diagnostic {
-    let message = format!("{func}() expects {min} to {max} argument(s), got {got}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_CALL_ARITY_RANGE,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_FUNCTION, func),
-            (FIELD_MIN, &min.to_string()),
-            (FIELD_MAX, &max.to_string()),
-            (FIELD_GOT, &got.to_string()),
-        ]),
-    )
-}
-
-pub const KEY_DSL_EVAL_CALL_MISSING_PARAM: &str = "dsl.eval.call_missing_param";
-
-/// Internal missing-parameter invariant. Takes the parameter name
-/// and the caller-rendered base name; quoting lives here.
-pub fn eval_call_missing_param(param: &str, func: &str) -> Diagnostic {
-    let message = format!("internal error: missing non-optional param `${param}` in {func}()");
-    Diagnostic::new(
-        KEY_DSL_EVAL_CALL_MISSING_PARAM,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PARAM, param), (FIELD_FUNCTION, func)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_CALL_ZERO_VALUE_FAILED: &str = "dsl.eval.call_zero_value_failed";
-
-/// Optional parameter with no zero value. Takes the caller-rendered
-/// base name, the parameter name, and the underlying diagnostic by
-/// value: the original site wrapped a `DiagnosticResult` with
-/// `with_context`, so the bare outer text rides with the concrete
-/// diagnostic as chained source and the chain depth is unchanged.
-pub fn eval_call_zero_value_failed(func: &str, param: &str, reason: Diagnostic) -> Diagnostic {
-    let reason_text = reason.to_string();
-    let message = format!("function `{func}` optional param `${param}` has no zero value");
-    Diagnostic::new(
-        KEY_DSL_EVAL_CALL_ZERO_VALUE_FAILED,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_FUNCTION, func),
-            (FIELD_PARAM, param),
-            (FIELD_REASON, &reason_text),
-        ]),
-    )
-    .with_source(std::sync::Arc::new(reason))
-}
-
-pub const KEY_DSL_EVAL_CALL_FLOW_CROSSES_FUNC: &str = "dsl.eval.call_flow_crosses_func";
-
-/// Flow word crossing a function boundary at runtime. Takes the
-/// 1-based step number, the word, and the function name; one key
-/// covers `BREAK` and `CONTINUE`, mirroring
-/// `check_flow_outside_loop`.
-pub fn eval_call_flow_crosses_func(step: usize, word: &str, func: &str) -> Diagnostic {
-    let message = format!("step {step}: {word} cannot cross function boundary (in {func}())");
-    Diagnostic::new(
-        KEY_DSL_EVAL_CALL_FLOW_CROSSES_FUNC,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_STEP, &step.to_string()),
-            (FIELD_FLOW, word),
-            (FIELD_FUNCTION, func),
-        ]),
     )
 }
 
