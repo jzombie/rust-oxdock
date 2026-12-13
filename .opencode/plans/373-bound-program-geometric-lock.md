@@ -1579,3 +1579,39 @@ for iteration declarations:
   clean, `cargo fmt --check` clean,
   `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
   clean.
+
+### 8.22 Publish dry-run hygiene: stale fingerprints plus yanked serde (done, uncommitted)
+
+- `cargo publish --workspace --dry-run` failed verifying
+  `oxdock-core` with `E0425 guard_platform_dead not in
+  oxdock_parser` plus an `E0521` variance error in `import.rs`,
+  although the workspace builds green. Root cause is stale
+  build cache, not source: the failing units were `oxdock-types`
+  plus `oxdock-parser` rlibs built Dec 10 from the mutable
+  publish overlay snapshot, before `guard_platform_dead`
+  existed, and cargo reused them because registry sources are
+  trusted immutable (no mtime freshness). Proven by `strings`
+  on the linked rmetas (zero hits) against identical current
+  sources, plus `.d` files pointing at the overlay snapshot.
+  Fix: `cargo clean -p` on the five oxdock crates, then the full
+  dry-run passes with exit 0.
+- Yanked deps: `serde`, `serde_core`, `serde_derive` were pinned
+  at yanked 1.0.229 (exact-pin probes fail resolution on each).
+  Fixed with `cargo update -p serde -p serde_core -p serde_derive`
+  to 1.0.230; `serde_json` 1.0.157 plus `serde_spanned` 1.1.1
+  resolve fine and stay. Zero yanked warnings remain in the
+  publish log.
+- Note for real releases: every version in this workspace
+  already exists on crates.io, so a non-dry-run publish of the
+  same numbers fails on upload. A version bump precedes any real
+  release; dry-run health is what this cut locks.
+- Verified: `cargo publish --workspace --dry-run` exit 0 with
+  zero yanked warnings and zero errors,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test -p oxdock-core --test architectural_fitness`
+  22 passed, `cargo test --workspace --tests --no-fail-fast` green
+  3180 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `cargo fmt --check` clean,
+  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.
