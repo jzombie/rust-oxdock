@@ -1,6 +1,6 @@
 //! Executor diagnostics for the bound executor: host-function
-//! argument and call failures, the keyed pipeline exit request,
-//! and the chunk-read failure.
+//! argument and call failures, fail-closed bind guards, the keyed
+//! pipeline exit request, and the chunk-read failure.
 //!
 //! One constructor per failure shape. Stable keys, structured
 //! fields, and whole-sentence templates. Call sites pass decoded
@@ -28,6 +28,7 @@ const FIELD_PARAM: &str = "param";
 const FIELD_REASON: &str = "reason";
 const FIELD_STEP: &str = "step";
 const FIELD_VALUE: &str = "value";
+const FIELD_VAR: &str = "var";
 
 pub const KEY_DSL_FUNC_ARG_ARITY_EXACT: &str = "dsl.func.arg_arity_exact";
 
@@ -370,6 +371,59 @@ pub fn eval_call_flow_crosses_func(step: usize, word: &str, func: &str) -> Diagn
     )
 }
 
+pub const KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT: &str = "dsl.eval.bind_unexecuted_import";
+
+/// Bound `LET`/`CONST` whose prebound tag observed a frame import
+/// that did not execute on this path. Takes the stripped variable
+/// name. The static tag may name a skipped harvest's shape, so
+/// trusting it would bind under the wrong type; failing closed keeps
+/// the skipped import invisible exactly like the spelling fallback
+/// did. No source rides along.
+pub fn eval_bind_unexecuted_import(var: &str) -> Diagnostic {
+    let message = format!(
+        "LET ${var} depends on an import that did not execute: the prebound type names a skipped import, so the declaration fails closed instead of binding under the wrong type"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VAR, var)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_PARAM: &str = "dsl.eval.bind_unexecuted_func_param";
+
+/// Bound `FUNC` param whose prebound tag observed a frame import
+/// that did not execute on this path. Distinct key from
+/// [`eval_bind_unexecuted_import`]: the distinct-key invariant
+/// requires one key per constructor, so the subject names the
+/// function plus parameter here instead of sharing the `LET` key.
+pub fn eval_bind_unexecuted_func_param(func: &str, param: &str) -> Diagnostic {
+    let message = format!(
+        "FUNC {func} parameter ${param} depends on an import that did not execute: the prebound type names a skipped import, so the definition fails closed instead of registering under the wrong type"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_PARAM,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, func), (FIELD_VAR, param)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_RETURN: &str = "dsl.eval.bind_unexecuted_func_return";
+
+/// Bound `FUNC` return whose prebound tag observed a frame import
+/// that did not execute on this path. Distinct key for the same
+/// distinct-key reason; subject names the function return type.
+pub fn eval_bind_unexecuted_func_return(func: &str) -> Diagnostic {
+    let message = format!(
+        "FUNC {func} return type depends on an import that did not execute: the prebound type names a skipped import, so the definition fails closed instead of registering under the wrong type"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_RETURN,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FUNCTION, func)]),
+    )
+}
+
 /// Stable key for the pipeline `EXIT` request diagnostic. Single
 /// spelling: the ctor and the code predicate reference this, never
 /// literals, so a key rename is one edit.
@@ -487,12 +541,15 @@ mod tests {
             KEY_DSL_EVAL_CALL_MISSING_PARAM,
             KEY_DSL_EVAL_CALL_ZERO_VALUE_FAILED,
             KEY_DSL_EVAL_CALL_FLOW_CROSSES_FUNC,
+            KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT,
+            KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_PARAM,
+            KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_RETURN,
         ];
         keys.sort_unstable();
         let before = keys.len();
         keys.dedup();
         assert_eq!(keys.len(), before, "every owned key is distinct");
-        assert_eq!(keys.len(), 22, "all twenty-two owned keys are listed");
+        assert_eq!(keys.len(), 25, "all twenty-five owned keys are listed");
     }
 
     fn field(diag: &Diagnostic, name: &str) -> String {
@@ -700,6 +757,34 @@ mod tests {
         );
         assert_eq!(field(&diag, "step"), "3");
         assert_eq!(field(&diag, "flow"), "BREAK");
+        assert_eq!(field(&diag, "function"), "F");
+    }
+
+    #[test]
+    fn eval_bind_messages_render_at_owner() {
+        let diag = eval_bind_unexecuted_import("v");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT);
+        assert_eq!(
+            diag.message(),
+            "LET $v depends on an import that did not execute: the prebound type names a skipped import, so the declaration fails closed instead of binding under the wrong type"
+        );
+        assert_eq!(field(&diag, "var"), "v");
+
+        let diag = eval_bind_unexecuted_func_param("F", "p");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_PARAM);
+        assert_eq!(
+            diag.message(),
+            "FUNC F parameter $p depends on an import that did not execute: the prebound type names a skipped import, so the definition fails closed instead of registering under the wrong type"
+        );
+        assert_eq!(field(&diag, "function"), "F");
+        assert_eq!(field(&diag, "var"), "p");
+
+        let diag = eval_bind_unexecuted_func_return("F");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_RETURN);
+        assert_eq!(
+            diag.message(),
+            "FUNC F return type depends on an import that did not execute: the prebound type names a skipped import, so the definition fails closed instead of registering under the wrong type"
+        );
         assert_eq!(field(&diag, "function"), "F");
     }
 

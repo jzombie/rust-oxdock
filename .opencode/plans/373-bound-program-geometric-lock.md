@@ -1825,3 +1825,45 @@ for iteration declarations:
   `cargo clippy --workspace --all-targets --all-features -D warnings`
   clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
   clean.
+
+### 8.27 Sixth migration cut: eval_bind diagnostics into oxdock-exec (done, uncommitted)
+
+- Moved the three contiguous `eval_bind_unexecuted_*` key plus
+  constructor pairs (import, func param, func return) verbatim
+  from `crates/oxdock-core/src/exec/diagnostics.rs` into the
+  `crates/oxdock-exec/src/diagnostics.rs` owner, so every
+  `super::diagnostics::eval_bind_*` path resolves unchanged
+  through the core re-export. The block moves as one contiguous
+  range with byte-identical bodies. No import retarget was
+  needed: the messages spell `LET` and `FUNC` literally and the
+  constructors take only string slices. The executor now owns
+  twenty-five keys with fifteen field keys.
+- Added one structured field key mirror in the executor to
+  cover the moved block (`var`), matching the core spelling.
+  `FIELD_FUNCTION` already existed. Core keeps its own
+  spellings for the remaining constructors. No cross-crate
+  invariant exists because core builds these diagnostics only
+  through the re-exported constructors.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_exec::diagnostics`, alongside the existing
+  re-exports. The moved definitions are deleted from core.
+  Core message coverage now resolves through the re-export.
+- Tests in the executor: `executor_diagnostic_keys_are_distinct`
+  asserts all twenty-five owned keys are listed and pairwise
+  distinct, and the new `eval_bind_messages_render_at_owner`
+  asserts the exact message plus structured fields for every
+  one of the three constructors (the `var` field for the import
+  guard, function plus `var` for the param guard, function for
+  the return guard). The choke-point audit needs no new entry
+  and the fitness test needs no edit, per the §8.25 precedent.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 14 passed, integration
+  1 passed), `cargo test -p oxdock-core --lib` 851 passed 0
+  failed, `cargo test -p oxdock-core --test
+  architectural_fitness` 22 passed,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test --workspace --tests --no-fail-fast`
+  green 3188 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.

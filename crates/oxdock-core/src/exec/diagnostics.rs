@@ -33,23 +33,27 @@ use super::function_names::{
 use super::type_binder::DefSite;
 
 // The pipeline `EXIT` request, chunk-read failure,
-// host-function argument diagnostics, and call diagnostics live in
-// the `oxdock-exec` diagnostics owner. The re-exports keep every
-// `super::diagnostics::*` path (including the macro-generated
+// host-function argument diagnostics, call diagnostics, and
+// fail-closed bind guards live in the `oxdock-exec` diagnostics
+// owner. The re-exports keep every `super::diagnostics::*` path
+// (including the macro-generated
 // `::oxdock_core::exec::diagnostics::` paths) resolving while the
 // code has one owner.
 pub use oxdock_exec::diagnostics::{
-    KEY_DSL_EVAL_CALL_ARITY_EXACT, KEY_DSL_EVAL_CALL_ARITY_RANGE, KEY_DSL_EVAL_CALL_FAILED,
-    KEY_DSL_EVAL_CALL_FLOW_CROSSES_FUNC, KEY_DSL_EVAL_CALL_MISSING_PARAM,
-    KEY_DSL_EVAL_CALL_RECURSION_LIMIT, KEY_DSL_EVAL_CALL_UNKNOWN, KEY_DSL_EVAL_CALL_UNKNOWN_RPN,
-    KEY_DSL_EVAL_CALL_ZERO_VALUE_FAILED, KEY_DSL_EVAL_READ_FILE_FAILED,
-    KEY_DSL_FUNC_ARG_ARITY_EXACT, KEY_DSL_FUNC_ARG_ARITY_RANGE, KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM,
-    KEY_DSL_FUNC_ARG_MUST_BE_BOOL, KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING,
-    KEY_DSL_FUNC_ARG_MUST_BE_FINITE, KEY_DSL_FUNC_ARG_MUST_BE_HANDLE,
-    KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF, KEY_DSL_FUNC_ARG_MUST_BE_PIPE,
-    KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE, KEY_DSL_FUNC_ARG_MUST_BE_STRING, KEY_EVAL_EXIT_REQUESTED,
-    eval_call_arity_exact, eval_call_arity_range, eval_call_failed, eval_call_flow_crosses_func,
-    eval_call_missing_param, eval_call_recursion_limit, eval_call_unknown, eval_call_unknown_rpn,
+    KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_PARAM, KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_RETURN,
+    KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT, KEY_DSL_EVAL_CALL_ARITY_EXACT,
+    KEY_DSL_EVAL_CALL_ARITY_RANGE, KEY_DSL_EVAL_CALL_FAILED, KEY_DSL_EVAL_CALL_FLOW_CROSSES_FUNC,
+    KEY_DSL_EVAL_CALL_MISSING_PARAM, KEY_DSL_EVAL_CALL_RECURSION_LIMIT, KEY_DSL_EVAL_CALL_UNKNOWN,
+    KEY_DSL_EVAL_CALL_UNKNOWN_RPN, KEY_DSL_EVAL_CALL_ZERO_VALUE_FAILED,
+    KEY_DSL_EVAL_READ_FILE_FAILED, KEY_DSL_FUNC_ARG_ARITY_EXACT, KEY_DSL_FUNC_ARG_ARITY_RANGE,
+    KEY_DSL_FUNC_ARG_EXPECTS_CUSTOM, KEY_DSL_FUNC_ARG_MUST_BE_BOOL,
+    KEY_DSL_FUNC_ARG_MUST_BE_BOOL_OR_STRING, KEY_DSL_FUNC_ARG_MUST_BE_FINITE,
+    KEY_DSL_FUNC_ARG_MUST_BE_HANDLE, KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF,
+    KEY_DSL_FUNC_ARG_MUST_BE_PIPE, KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE,
+    KEY_DSL_FUNC_ARG_MUST_BE_STRING, KEY_EVAL_EXIT_REQUESTED, eval_bind_unexecuted_func_param,
+    eval_bind_unexecuted_func_return, eval_bind_unexecuted_import, eval_call_arity_exact,
+    eval_call_arity_range, eval_call_failed, eval_call_flow_crosses_func, eval_call_missing_param,
+    eval_call_recursion_limit, eval_call_unknown, eval_call_unknown_rpn,
     eval_call_zero_value_failed, eval_exit_requested, eval_read_file_failed, func_arg_arity_exact,
     func_arg_arity_range, func_arg_expects_custom, func_arg_must_be_bool,
     func_arg_must_be_bool_or_string, func_arg_must_be_finite, func_arg_must_be_handle,
@@ -2959,59 +2963,6 @@ pub fn eval_await_fell_off(kw: &str, out_var: &str, task_var: &str) -> Diagnosti
             (FIELD_OUT, out_var),
             (FIELD_TASK, task_var),
         ]),
-    )
-}
-
-pub const KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT: &str = "dsl.eval.bind_unexecuted_import";
-
-/// Bound `LET`/`CONST` whose prebound tag observed a frame import
-/// that did not execute on this path. Takes the stripped variable
-/// name. The static tag may name a skipped harvest's shape, so
-/// trusting it would bind under the wrong type; failing closed keeps
-/// the skipped import invisible exactly like the spelling fallback
-/// did. No source rides along.
-pub fn eval_bind_unexecuted_import(var: &str) -> Diagnostic {
-    let message = format!(
-        "LET ${var} depends on an import that did not execute: the prebound type names a skipped import, so the declaration fails closed instead of binding under the wrong type"
-    );
-    Diagnostic::new(
-        KEY_DSL_EVAL_BIND_UNEXECUTED_IMPORT,
-        message,
-        Diagnostic::make_fields(&[(FIELD_VAR, var)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_PARAM: &str = "dsl.eval.bind_unexecuted_func_param";
-
-/// Bound `FUNC` param whose prebound tag observed a frame import
-/// that did not execute on this path. Distinct key from
-/// [`eval_bind_unexecuted_import`]: the distinct-key invariant
-/// requires one key per constructor, so the subject names the
-/// function plus parameter here instead of sharing the `LET` key.
-pub fn eval_bind_unexecuted_func_param(func: &str, param: &str) -> Diagnostic {
-    let message = format!(
-        "FUNC {func} parameter ${param} depends on an import that did not execute: the prebound type names a skipped import, so the definition fails closed instead of registering under the wrong type"
-    );
-    Diagnostic::new(
-        KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_PARAM,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FUNCTION, func), (FIELD_VAR, param)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_RETURN: &str = "dsl.eval.bind_unexecuted_func_return";
-
-/// Bound `FUNC` return whose prebound tag observed a frame import
-/// that did not execute on this path. Distinct key for the same
-/// distinct-key reason; subject names the function return type.
-pub fn eval_bind_unexecuted_func_return(func: &str) -> Diagnostic {
-    let message = format!(
-        "FUNC {func} return type depends on an import that did not execute: the prebound type names a skipped import, so the definition fails closed instead of registering under the wrong type"
-    );
-    Diagnostic::new(
-        KEY_DSL_EVAL_BIND_UNEXECUTED_FUNC_RETURN,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FUNCTION, func)]),
     )
 }
 
