@@ -7,9 +7,9 @@
 //! compare, lookup, path, and task-cap guards, live-pipe,
 //! async, task, and await guards, assertion guards, math,
 //! with-io, stdin, flow, and capture guards, for-loop,
-//! std type, serialization, load, and text guards, json
-//! handle guards, the keyed pipeline exit request, and the
-//! chunk-read failure.
+//! std type, serialization, load, text, and json handle
+//! guards, func registry guards, the keyed pipeline exit
+//! request, and the chunk-read failure.
 //!
 //! One constructor per failure shape. Stable keys, structured
 //! fields, and whole-sentence templates. Call sites pass decoded
@@ -32,13 +32,13 @@ use oxdock_types::{
     BOOL_TYPE_NAME, FLOAT_TYPE_NAME, HANDLE_TYPE_NAME, INT_TYPE_NAME, KEYWORD_APPEND,
     KEYWORD_APPEND_LINE, KEYWORD_ARCHIVE, KEYWORD_ASSERT_CONTAINS, KEYWORD_ASYNC, KEYWORD_AWAIT,
     KEYWORD_BREAK, KEYWORD_CANCEL, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_COPY, KEYWORD_COPY_GIT,
-    KEYWORD_EXIT, KEYWORD_EXPAND, KEYWORD_FOR, KEYWORD_FUNC, KEYWORD_INSTALL, KEYWORD_ISOLATED,
-    KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_LS, KEYWORD_MKDIR, KEYWORD_PROMPT, KEYWORD_READ,
-    KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE, KEYWORD_RETURN, KEYWORD_RUN,
-    KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP, KEYWORD_SYMLINK, KEYWORD_TIMEOUT, KEYWORD_TYPE,
-    KEYWORD_UNARCHIVE, KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WRITE, LIST_TYPE_NAME,
-    MAP_TYPE_NAME, PERMIT_TYPE_NAME, PIPE_TYPE_NAME, SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME,
-    TypeTag, Value, render_structural,
+    KEYWORD_EXIT, KEYWORD_EXPAND, KEYWORD_EXPORT, KEYWORD_FOR, KEYWORD_FUNC, KEYWORD_IMPORT,
+    KEYWORD_INSTALL, KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_LS, KEYWORD_MKDIR,
+    KEYWORD_PROMPT, KEYWORD_READ, KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE,
+    KEYWORD_RETURN, KEYWORD_RUN, KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP, KEYWORD_SYMLINK,
+    KEYWORD_TIMEOUT, KEYWORD_TYPE, KEYWORD_UNARCHIVE, KEYWORD_WITH_IO, KEYWORD_WORKDIR,
+    KEYWORD_WRITE, LIST_TYPE_NAME, MAP_TYPE_NAME, MODULE_SEPARATOR, PERMIT_TYPE_NAME,
+    PIPE_TYPE_NAME, SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME, TypeTag, Value, render_structural,
 };
 
 /// Structured field keys used by the constructors below.
@@ -73,12 +73,14 @@ const FIELD_INDEX: &str = "index";
 const FIELD_INPUT: &str = "input";
 const FIELD_KEY: &str = "key";
 const FIELD_KEYWORD: &str = "keyword";
+const FIELD_KNOWN: &str = "known";
 const FIELD_LABEL: &str = "label";
 const FIELD_LEFT: &str = "left";
 const FIELD_LOCK: &str = "lock";
 const FIELD_MAX: &str = "max";
 const FIELD_MESSAGE: &str = "message";
 const FIELD_MIN: &str = "min";
+const FIELD_MODULE: &str = "module";
 const FIELD_NAME: &str = "name";
 const FIELD_NEEDLE: &str = "needle";
 const FIELD_OUT: &str = "out";
@@ -92,6 +94,7 @@ const FIELD_REV: &str = "rev";
 const FIELD_RIGHT: &str = "right";
 const FIELD_SHA: &str = "sha";
 const FIELD_SNAPSHOT: &str = "snapshot";
+const FIELD_SPELLING: &str = "spelling";
 const FIELD_SRC: &str = "src";
 const FIELD_STATUS: &str = "status";
 const FIELD_STEP: &str = "step";
@@ -5167,6 +5170,142 @@ pub fn json_handle_encode_needs_handle(actual: &str) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_IMPORT_CONST_FORWARD_FAILED: &str = "dsl.import.const_forward_failed";
+
+/// `CONST` forward-chain failure. Takes the pre-rendered chain
+/// text verbatim: the `ForwardError` `Display` in `native` owns
+/// the wording (unknown/broken/split/cycle/ambiguous hops), so
+/// no wrapper is added and no source is attached. Callers pass
+/// the `ForwardError` rendering directly; no `anyhow` carrier
+/// sits between the walk and this key.
+pub fn import_const_forward_failed(reason: &str) -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_IMPORT_CONST_FORWARD_FAILED,
+        reason.to_string(),
+        Diagnostic::make_fields(&[(FIELD_REASON, reason)]),
+    )
+}
+
+pub const KEY_DSL_IMPORT_FLOW_CROSSES_BOUNDARY: &str = "dsl.import.flow_crosses_boundary";
+
+/// Control flow escaping an import boundary during file init. Takes
+/// the flow kind (`BREAK`/`CONTINUE`), the 1-based step number, and
+/// the importing path.
+pub fn import_flow_crosses_boundary(flow: &str, step: usize, path: &str) -> Diagnostic {
+    let message =
+        format!("step {step}: {flow} cannot cross import boundary (in {KEYWORD_IMPORT} `{path}`)");
+    Diagnostic::new(
+        KEY_DSL_IMPORT_FLOW_CROSSES_BOUNDARY,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_FLOW, flow),
+            (FIELD_STEP, &step.to_string()),
+            (FIELD_PATH, path),
+        ]),
+    )
+}
+
+pub const KEY_DSL_FUNC_ZERO_VALUE_MISSING: &str = "dsl.func.zero_value_missing";
+
+/// Function registration needing a zero value where none exists.
+/// Takes the rendered structural spelling; quoting lives here.
+pub fn func_zero_value_missing(rendered: &str) -> Diagnostic {
+    let message =
+        format!("no zero value for {rendered}; omit the `?` or pass the argument explicitly");
+    Diagnostic::new(
+        KEY_DSL_FUNC_ZERO_VALUE_MISSING,
+        message,
+        Diagnostic::make_fields(&[(FIELD_SPELLING, rendered)]),
+    )
+}
+
+pub const KEY_DSL_FUNC_SHADOW_RESERVED: &str = "dsl.func.shadow_reserved";
+
+/// Shadowing a reserved (native/host) function.
+pub fn func_shadow_reserved(name: &str) -> Diagnostic {
+    let message = format!("cannot shadow reserved function `{name}`");
+    Diagnostic::new(
+        KEY_DSL_FUNC_SHADOW_RESERVED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
+    )
+}
+
+pub const KEY_DSL_FUNC_DUPLICATE_IN_SCOPE: &str = "dsl.func.duplicate_in_scope";
+
+/// Duplicate function definition in the same scope.
+pub fn func_duplicate_in_scope(name: &str) -> Diagnostic {
+    let message = format!("duplicate function `{name}` in same scope");
+    Diagnostic::new(
+        KEY_DSL_FUNC_DUPLICATE_IN_SCOPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
+    )
+}
+
+pub const KEY_DSL_FUNC_EXPORT_UNKNOWN: &str = "dsl.func.export_unknown";
+
+/// `EXPORT` naming no defined script function and no known host
+/// function.
+pub fn func_export_unknown(name: &str) -> Diagnostic {
+    let message = format!(
+        "{KEYWORD_EXPORT} `{name}` matches no defined script function or known host function"
+    );
+    Diagnostic::new(
+        KEY_DSL_FUNC_EXPORT_UNKNOWN,
+        message,
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
+    )
+}
+
+pub const KEY_DSL_FUNC_PLACEHOLDER_UNKNOWN: &str = "dsl.func.placeholder_unknown";
+
+/// Unknown placeholder function. Takes the module and function names
+/// plus the known functions; sorting and joining live here.
+pub fn func_placeholder_unknown(module: &str, func: &str, known: &[String]) -> Diagnostic {
+    let mut known: Vec<&str> = known.iter().map(|s| s.as_str()).collect();
+    known.sort();
+    let joined = known.join(", ");
+    let message = format!(
+        "unknown placeholder function `{module}{MODULE_SEPARATOR}{func}`; known functions: {joined}"
+    );
+    Diagnostic::new(
+        KEY_DSL_FUNC_PLACEHOLDER_UNKNOWN,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_MODULE, module),
+            (FIELD_NAME, func),
+            (FIELD_KNOWN, &joined),
+        ]),
+    )
+}
+
+pub const KEY_DSL_FUNC_DESCRIBE_UNQUALIFIED: &str = "dsl.func.describe_unqualified";
+
+/// `DESCRIBE` with an unqualified name.
+pub fn func_describe_unqualified(name: &str) -> Diagnostic {
+    let message = format!(
+        "unknown function `{name}`: DESCRIBE requires a qualified name (e.g. `STD::{name}`)"
+    );
+    Diagnostic::new(
+        KEY_DSL_FUNC_DESCRIBE_UNQUALIFIED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
+    )
+}
+
+pub const KEY_DSL_FUNC_UNKNOWN: &str = "dsl.func.unknown";
+
+/// Unknown function name.
+pub fn func_unknown(name: &str) -> Diagnostic {
+    let message = format!("unknown function `{name}`");
+    Diagnostic::new(
+        KEY_DSL_FUNC_UNKNOWN,
+        message,
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
+    )
+}
+
 /// Stable key for the pipeline `EXIT` request diagnostic. Single
 /// spelling: the ctor and the code predicate reference this, never
 /// literals, so a key rename is one edit.
@@ -5597,6 +5736,15 @@ mod tests {
             KEY_DSL_JSON_HANDLE_EXACT_SHAPE,
             KEY_DSL_JSON_HANDLE_TASK_ID_POSITIVE,
             KEY_DSL_JSON_HANDLE_ENCODE_NEEDS_HANDLE,
+            KEY_DSL_IMPORT_CONST_FORWARD_FAILED,
+            KEY_DSL_IMPORT_FLOW_CROSSES_BOUNDARY,
+            KEY_DSL_FUNC_ZERO_VALUE_MISSING,
+            KEY_DSL_FUNC_SHADOW_RESERVED,
+            KEY_DSL_FUNC_DUPLICATE_IN_SCOPE,
+            KEY_DSL_FUNC_EXPORT_UNKNOWN,
+            KEY_DSL_FUNC_PLACEHOLDER_UNKNOWN,
+            KEY_DSL_FUNC_DESCRIBE_UNQUALIFIED,
+            KEY_DSL_FUNC_UNKNOWN,
         ];
         keys.sort_unstable();
         let before = keys.len();
@@ -5604,8 +5752,8 @@ mod tests {
         assert_eq!(keys.len(), before, "every owned key is distinct");
         assert_eq!(
             keys.len(),
-            335,
-            "all three hundred thirty-five owned keys are listed"
+            344,
+            "all three hundred forty-four owned keys are listed"
         );
     }
 
@@ -8742,6 +8890,84 @@ mod tests {
             "cannot encode ACT as HANDLE; expected a task handle"
         );
         assert_eq!(field(&diag, "actual"), "ACT");
+        assert!(diag.source().is_none());
+    }
+
+    #[test]
+    fn eval_func_registry_messages_render_at_owner() {
+        use std::error::Error as _;
+
+        let diag = import_const_forward_failed("chain broke");
+        assert_eq!(diag.key(), KEY_DSL_IMPORT_CONST_FORWARD_FAILED);
+        assert_eq!(diag.message(), "chain broke");
+        assert_eq!(field(&diag, "reason"), "chain broke");
+        assert!(diag.source().is_none());
+
+        let diag = import_flow_crosses_boundary("BREAK", 2, "p");
+        assert_eq!(diag.key(), KEY_DSL_IMPORT_FLOW_CROSSES_BOUNDARY);
+        assert_eq!(
+            diag.message(),
+            "step 2: BREAK cannot cross import boundary (in IMPORT `p`)"
+        );
+        assert_eq!(field(&diag, "flow"), "BREAK");
+        assert_eq!(field(&diag, "step"), "2");
+        assert_eq!(field(&diag, "path"), "p");
+        assert!(diag.source().is_none());
+
+        let diag = func_zero_value_missing("INT");
+        assert_eq!(diag.key(), KEY_DSL_FUNC_ZERO_VALUE_MISSING);
+        assert_eq!(
+            diag.message(),
+            "no zero value for INT; omit the `?` or pass the argument explicitly"
+        );
+        assert_eq!(field(&diag, "spelling"), "INT");
+        assert!(diag.source().is_none());
+
+        let diag = func_shadow_reserved("n");
+        assert_eq!(diag.key(), KEY_DSL_FUNC_SHADOW_RESERVED);
+        assert_eq!(diag.message(), "cannot shadow reserved function `n`");
+        assert_eq!(field(&diag, "name"), "n");
+        assert!(diag.source().is_none());
+
+        let diag = func_duplicate_in_scope("n");
+        assert_eq!(diag.key(), KEY_DSL_FUNC_DUPLICATE_IN_SCOPE);
+        assert_eq!(diag.message(), "duplicate function `n` in same scope");
+        assert_eq!(field(&diag, "name"), "n");
+        assert!(diag.source().is_none());
+
+        let diag = func_export_unknown("n");
+        assert_eq!(diag.key(), KEY_DSL_FUNC_EXPORT_UNKNOWN);
+        assert_eq!(
+            diag.message(),
+            "EXPORT `n` matches no defined script function or known host function"
+        );
+        assert_eq!(field(&diag, "name"), "n");
+        assert!(diag.source().is_none());
+
+        let diag = func_placeholder_unknown("m", "f", &["b".to_string(), "a".to_string()]);
+        assert_eq!(diag.key(), KEY_DSL_FUNC_PLACEHOLDER_UNKNOWN);
+        assert_eq!(
+            diag.message(),
+            "unknown placeholder function `m::f`; known functions: a, b"
+        );
+        assert_eq!(field(&diag, "module"), "m");
+        assert_eq!(field(&diag, "name"), "f");
+        assert_eq!(field(&diag, "known"), "a, b");
+        assert!(diag.source().is_none());
+
+        let diag = func_describe_unqualified("n");
+        assert_eq!(diag.key(), KEY_DSL_FUNC_DESCRIBE_UNQUALIFIED);
+        assert_eq!(
+            diag.message(),
+            "unknown function `n`: DESCRIBE requires a qualified name (e.g. `STD::n`)"
+        );
+        assert_eq!(field(&diag, "name"), "n");
+        assert!(diag.source().is_none());
+
+        let diag = func_unknown("n");
+        assert_eq!(diag.key(), KEY_DSL_FUNC_UNKNOWN);
+        assert_eq!(diag.message(), "unknown function `n`");
+        assert_eq!(field(&diag, "name"), "n");
         assert!(diag.source().is_none());
     }
 
