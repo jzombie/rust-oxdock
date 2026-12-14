@@ -3842,3 +3842,99 @@ for iteration declarations:
   `cargo clippy --workspace --all-targets --all-features
   -D warnings` clean, `RUSTDOCFLAGS="-D warnings" cargo
   doc --workspace --no-deps` clean.
+
+### 8.54 Thirty-second migration cut: first binder cut, static map plus alias plus typing diagnostics into oxdock-binder (done, uncommitted)
+
+- The executor migration is complete: every remaining core
+  diagnostic is binder-owned static, a documented deferred
+  island, or one of the two permanently core `ParseError`
+  wrappers. The three dual-caller check ctors
+  (`invalid_placeholder_key`, `return_outside`,
+  `flow_outside_loop`) stay with the check family on
+  purpose: `static_check.rs` calls them, and the binder
+  cannot depend on the executor, so executor ownership
+  would strand the future binder cut. `check_*` therefore
+  moves only into the binder, never the executor.
+- Moved twenty-five key plus twenty-seven constructor pairs
+  from one core slice in
+  `crates/oxdock-core/src/exec/diagnostics.rs` into the new
+  `crates/oxdock-binder/src/diagnostics.rs` owner: the map
+  duplicate-field guard, all eight alias guards (`self`,
+  `clash`, `cycle`, `already_defined`, `builtin_collision`,
+  `host_collision`, `schema_collision`, `func_collision`),
+  and the typing plus static-option guards (`max_depth`
+  with its spelled twin sharing the key, `bare_map`,
+  `bare_list`, `bare_handle`, `unknown`, `unregistered`,
+  `void_position`, `unknown_option`, `option_value`,
+  `no_args`, `handle_arity`, `list_arity`, `map_bare`,
+  `default_mismatch`, `empty_union`, `ambiguous` with its
+  harvest-collision twin sharing the key). Every
+  `super::diagnostics::typing_*`, `alias_*`, `map_*`, and
+  `check_unknown_option`/`check_option_value` path for this
+  block resolves unchanged through the core re-export. All
+  moves are byte-identical with zero retargets: the block
+  names no `super::` item and no core item. The binder now
+  owns twenty-five keys with its own twenty-field table.
+  Imports added to the binder cover the block with zero new
+  crate edges (`Diagnostic` plus `flatten_chain` from the
+  existing diagnostics dep, `Spelled` plus the type-name and
+  keyword spellings from the existing parser and types
+  deps). No cross-crate invariant exists because core builds
+  these diagnostics only through the re-exported
+  constructors. The move orphans `ANY_TYPE_NAME` and
+  `Spelled` in the core `oxdock_parser` import plus nine
+  `FIELD_*` consts (`ALIASES`, `CHAIN`, `EXISTING`,
+  `HEAD`, `OWNER`, `SCHEMAS`, `SPELLING`, `TYPE`, `TYPES`,
+  zero remaining uses), so all are removed. Everything
+  else covered stays for its remaining constructors.
+  `parse_failed` plus the two import-region singles stay in
+  core with documented reasons: the binder cut takes only
+  the contiguous static head, and the head stops before the
+  parser-named and closure-owned singles.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_binder::diagnostics` in a second flattened
+  `pub use` block beside the executor one, alongside the
+  existing re-exports. The moved definitions are deleted
+  from core. Core message coverage now resolves through the
+  re-export.
+- Binder `lib.rs` declares the new module with the same
+  `#[doc(hidden)]` internal-detail marker the executor
+  uses; the binder README needs no edit since its overview
+  names no modules.
+- Tests in the binder: `binder_diagnostic_keys_are_distinct`
+  asserts all twenty-five owned keys are listed and
+  pairwise distinct, and the new
+  `binder_static_messages_render_at_owner` asserts the
+  exact message plus structured fields for every one of
+  the twenty-seven constructors (live `Spelled::Named`
+  pin proving the in-ctor `Debug` render with the
+  `spelling`-field pin, multi-element join pins on
+  `unknown`/`unregistered`/`unknown_option` proving the
+  in-ctor joins, verbatim-reason pin on the flattening
+  `option_value`, shared-key pins on both `max_depth` and
+  both `ambiguous` twins, empty-field-map pin on the one
+  empty-field parameterless ctor (`typing_empty_union`)
+  plus fixed-`type`-field pins on the other five
+  parameterless ctors, `source().is_none()` pins on all
+  twenty-seven). The choke-point audit needs no new entry and the
+  fitness test needs no edit: the new file joins the
+  already-enrolled binder root the audit walks, and the
+  combined floor counts it.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-binder` green (3 passed),
+  `cargo test -p oxdock-core --lib` 851 passed 0 failed,
+  `cargo test -p oxdock-core --test architectural_fitness`
+  22 passed, `cargo test -p oxdock-logic-tests --test
+  docs_conformance` 10 passed,
+  `cargo test --workspace --tests --no-fail-fast` green
+  3218 passed 0 failed on rerun (a first full run stopped
+  at 3217 passed 1 failed on the unrelated
+  `oxdock-fs` `lazy_resolver_bare_snapshot_selection_creates_nothing`
+  timing assertion, green alone and green twice as
+  `cargo test -p oxdock-fs --lib` 72 passed 0 failed:
+  loaded-runner parallel timing outside this
+  byte-identical ctor move, same flake class as the §8.49
+  background-timing rerun),
+  `cargo clippy --workspace --all-targets --all-features
+  -D warnings` clean, `RUSTDOCFLAGS="-D warnings" cargo
+  doc --workspace --no-deps` clean.

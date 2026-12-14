@@ -9,6 +9,13 @@
 
 extern crate self as oxdock_binder;
 
+/// Binder diagnostics: stable keys plus constructors for map,
+/// alias, and typing failures plus static option guards.
+///
+/// Internal detail, not a stable public surface.
+#[doc(hidden)]
+pub mod diagnostics;
+
 /// Sealed bound program minted by the binder.
 ///
 /// Construction stays inside this crate. The executor receives only

@@ -9,11 +9,11 @@
 use oxdock_diagnostics::Diagnostic;
 use oxdock_parser::template::bare_sigil_error;
 use oxdock_parser::{
-    ANY_TYPE_NAME, Field, HANDLE_TYPE_NAME, KEYWORD_ASYNC, KEYWORD_AWAIT, KEYWORD_BREAK,
-    KEYWORD_CONST, KEYWORD_ENV, KEYWORD_EXPORT, KEYWORD_FUNC, KEYWORD_IMPORT, KEYWORD_INHERIT_ENV,
+    Field, HANDLE_TYPE_NAME, KEYWORD_ASYNC, KEYWORD_AWAIT, KEYWORD_BREAK, KEYWORD_CONST,
+    KEYWORD_ENV, KEYWORD_EXPORT, KEYWORD_FUNC, KEYWORD_IMPORT, KEYWORD_INHERIT_ENV,
     KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_REMOTE, KEYWORD_RETURN,
     KEYWORD_SWITCH, KEYWORD_TYPE, LIST_TYPE_NAME, MAP_TYPE_NAME, PIPE_TYPE_NAME, ParseError,
-    Spelled, TypeTag, VOID_TYPE_NAME, render_structural,
+    TypeTag, VOID_TYPE_NAME, render_structural,
 };
 
 use super::type_binder::DefSite;
@@ -30,10 +30,29 @@ use super::type_binder::DefSite;
 // guards, for-loop, std type, serialization, load, text,
 // json handle, func registry, mcp, import load, and
 // import member guards live in the `oxdock-exec`
+// diagnostics owner, while the map, alias, typing, and
+// static option guards live in the `oxdock-binder`
 // diagnostics owner. The
 // re-exports keep every `super::diagnostics::*` path (including the
 // macro-generated `::oxdock_core::exec::diagnostics::` paths)
 // resolving while the code has one owner.
+pub use oxdock_binder::diagnostics::{
+    KEY_DSL_ALIAS_ALREADY_DEFINED, KEY_DSL_ALIAS_BUILTIN_COLLISION, KEY_DSL_ALIAS_CLASH,
+    KEY_DSL_ALIAS_CYCLE, KEY_DSL_ALIAS_FUNC_COLLISION, KEY_DSL_ALIAS_HOST_COLLISION,
+    KEY_DSL_ALIAS_SCHEMA_COLLISION, KEY_DSL_ALIAS_SELF, KEY_DSL_CHECK_OPTION_VALUE,
+    KEY_DSL_CHECK_UNKNOWN_OPTION, KEY_DSL_MAP_DUPLICATE_FIELD, KEY_DSL_TYPING_AMBIGUOUS,
+    KEY_DSL_TYPING_BARE_HANDLE, KEY_DSL_TYPING_BARE_LIST, KEY_DSL_TYPING_BARE_MAP,
+    KEY_DSL_TYPING_DEFAULT_MISMATCH, KEY_DSL_TYPING_EMPTY_UNION, KEY_DSL_TYPING_HANDLE_ARITY,
+    KEY_DSL_TYPING_LIST_ARITY, KEY_DSL_TYPING_MAP_BARE, KEY_DSL_TYPING_MAX_DEPTH,
+    KEY_DSL_TYPING_NO_ARGS, KEY_DSL_TYPING_UNKNOWN, KEY_DSL_TYPING_UNREGISTERED,
+    KEY_DSL_TYPING_VOID_POSITION, alias_already_defined, alias_builtin_collision, alias_clash,
+    alias_cycle, alias_func_collision, alias_host_collision, alias_schema_collision, alias_self,
+    check_option_value, check_unknown_option, map_duplicate_field, typing_ambiguous,
+    typing_bare_handle, typing_bare_list, typing_bare_map, typing_default_mismatch,
+    typing_empty_union, typing_handle_arity, typing_harvest_collision, typing_list_arity,
+    typing_map_bare, typing_max_depth, typing_max_depth_spelled, typing_no_args, typing_unknown,
+    typing_unregistered, typing_void_position,
+};
 pub use oxdock_exec::diagnostics::{
     KEY_DSL_COERCE_CHECK_FAILED, KEY_DSL_COERCE_PIPE_TO_STRING, KEY_DSL_COERCE_STRING_TO_PIPE,
     KEY_DSL_COERCE_TYPE_MISMATCH, KEY_DSL_EVAL_APPEND_FAILED,
@@ -324,11 +343,9 @@ pub use oxdock_exec::diagnostics::{
 /// one edit. Covers every field name in the constructors.
 const FIELD_ACTUAL: &str = "actual";
 const FIELD_ALIAS: &str = "alias";
-const FIELD_ALIASES: &str = "aliases";
 const FIELD_ALLOWED: &str = "allowed";
 const FIELD_BASE: &str = "base";
 const FIELD_BINDING: &str = "binding";
-const FIELD_CHAIN: &str = "chain";
 const FIELD_COL: &str = "col";
 const FIELD_COMMAND: &str = "command";
 const FIELD_COUNT: &str = "count";
@@ -336,14 +353,12 @@ const FIELD_CTX: &str = "ctx";
 const FIELD_DECLARES: &str = "declares";
 const FIELD_DISPLAY: &str = "display";
 const FIELD_ENTRY: &str = "entry";
-const FIELD_EXISTING: &str = "existing";
 const FIELD_EXPECTED: &str = "expected";
 const FIELD_EXPR: &str = "expr";
 const FIELD_FIELD: &str = "field";
 const FIELD_FLOW: &str = "flow";
 const FIELD_FUNCTION: &str = "function";
 const FIELD_GOT: &str = "got";
-const FIELD_HEAD: &str = "head";
 const FIELD_HINT: &str = "hint";
 const FIELD_KEY: &str = "key";
 const FIELD_LEFT: &str = "left";
@@ -352,7 +367,6 @@ const FIELD_LIST: &str = "list";
 const FIELD_MAX: &str = "max";
 const FIELD_MIN: &str = "min";
 const FIELD_NAME: &str = "name";
-const FIELD_OWNER: &str = "owner";
 const FIELD_PARAM: &str = "param";
 const FIELD_PART: &str = "part";
 const FIELD_PATH: &str = "path";
@@ -360,15 +374,11 @@ const FIELD_POS: &str = "pos";
 const FIELD_PREFIX: &str = "prefix";
 const FIELD_REASON: &str = "reason";
 const FIELD_RIGHT: &str = "right";
-const FIELD_SCHEMAS: &str = "schemas";
 const FIELD_SCOPE: &str = "scope";
-const FIELD_SPELLING: &str = "spelling";
 const FIELD_SRC: &str = "src";
 const FIELD_STEP: &str = "step";
 const FIELD_TARGET: &str = "target";
 const FIELD_TASK: &str = "task";
-const FIELD_TYPE: &str = "type";
-const FIELD_TYPES: &str = "types";
 const FIELD_UNIT: &str = "unit";
 const FIELD_VAR: &str = "var";
 const FIELD_YIELD: &str = "yield";
@@ -387,397 +397,6 @@ pub const KEY_EVAL_TEMPLATE_INVALID_KEY: &str = "dsl.eval.template_invalid_key";
 /// so the ~40 in-module call sites keep working without restating
 /// the walk.
 pub use oxdock_diagnostics::flatten_chain;
-
-pub const KEY_DSL_MAP_DUPLICATE_FIELD: &str = "dsl.map.duplicate_field";
-
-/// Duplicate field name inside one MAP spelling.
-pub fn map_duplicate_field(field: &str) -> Diagnostic {
-    let message = format!("duplicate field `{field}` in `{MAP_TYPE_NAME}` spelling");
-    Diagnostic::new(
-        KEY_DSL_MAP_DUPLICATE_FIELD,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FIELD, field)]),
-    )
-}
-
-pub const KEY_DSL_ALIAS_SELF: &str = "dsl.alias.self";
-
-/// Alias duplicates its own field name.
-pub fn alias_self(field: &str, alias: &str) -> Diagnostic {
-    let message = format!("alias `{alias}` duplicates its own field `{field}`");
-    Diagnostic::new(
-        KEY_DSL_ALIAS_SELF,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FIELD, field), (FIELD_ALIAS, alias)]),
-    )
-}
-
-pub const KEY_DSL_ALIAS_CLASH: &str = "dsl.alias.clash";
-
-/// Alias clashes with another field or alias. Takes the alias, the
-/// field that declares it, and the owner it clashes with.
-pub fn alias_clash(alias: &str, field: &str, owner: &str) -> Diagnostic {
-    let message = format!("alias `{alias}` for field `{field}` clashes with `{owner}`");
-    Diagnostic::new(
-        KEY_DSL_ALIAS_CLASH,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_ALIAS, alias),
-            (FIELD_FIELD, field),
-            (FIELD_OWNER, owner),
-        ]),
-    )
-}
-
-pub const KEY_DSL_TYPING_MAX_DEPTH: &str = "dsl.typing.max_depth";
-
-/// Generic nesting deeper than the cap, resolving a bare name.
-pub fn typing_max_depth(max: usize, name: &str) -> Diagnostic {
-    let message = format!("type spelling exceeds maximum generic depth of {max}: `{name}`");
-    Diagnostic::new(
-        KEY_DSL_TYPING_MAX_DEPTH,
-        message,
-        Diagnostic::make_fields(&[(FIELD_MAX, &max.to_string()), (FIELD_SPELLING, name)]),
-    )
-}
-
-/// Generic nesting deeper than the cap, building a parsed spelling.
-/// Same key as [`typing_max_depth`]: one rule, two entry shapes. The
-/// `Debug` rendering lives here so call sites pass the parsed value.
-pub fn typing_max_depth_spelled(max: usize, spelled: &Spelled) -> Diagnostic {
-    let rendered = format!("{spelled:?}");
-    let message = format!("type spelling exceeds maximum generic depth of {max}: `{rendered}`");
-    Diagnostic::new(
-        KEY_DSL_TYPING_MAX_DEPTH,
-        message,
-        Diagnostic::make_fields(&[(FIELD_MAX, &max.to_string()), (FIELD_SPELLING, &rendered)]),
-    )
-}
-
-pub const KEY_DSL_TYPING_BARE_MAP: &str = "dsl.typing.bare_map";
-
-/// Bare `MAP` without arguments.
-pub fn typing_bare_map() -> Diagnostic {
-    let message = format!(
-        "bare `{MAP_TYPE_NAME}` is not a declaration type: write a shape (`{MAP_TYPE_NAME}<name: {KEYWORD_TYPE}, ...>`) or `{MAP_TYPE_NAME}<{ANY_TYPE_NAME}>` for maps with unknown keys"
-    );
-    Diagnostic::new(
-        KEY_DSL_TYPING_BARE_MAP,
-        message,
-        Diagnostic::make_fields(&[(FIELD_TYPE, MAP_TYPE_NAME)]),
-    )
-}
-
-pub const KEY_DSL_TYPING_BARE_LIST: &str = "dsl.typing.bare_list";
-
-/// Bare `LIST` without arguments.
-pub fn typing_bare_list() -> Diagnostic {
-    let message = format!(
-        "bare `{LIST_TYPE_NAME}` is not a declaration type: write a shape (`{LIST_TYPE_NAME}<{KEYWORD_TYPE}>`) or `{LIST_TYPE_NAME}<{ANY_TYPE_NAME}>` for lists with unknown elements"
-    );
-    Diagnostic::new(
-        KEY_DSL_TYPING_BARE_LIST,
-        message,
-        Diagnostic::make_fields(&[(FIELD_TYPE, LIST_TYPE_NAME)]),
-    )
-}
-
-pub const KEY_DSL_TYPING_BARE_HANDLE: &str = "dsl.typing.bare_handle";
-
-/// Bare `HANDLE` without arguments.
-pub fn typing_bare_handle() -> Diagnostic {
-    let message = format!(
-        "bare `{HANDLE_TYPE_NAME}` is not a declaration type: write `{HANDLE_TYPE_NAME}<T>` for a known payload or `{HANDLE_TYPE_NAME}<{ANY_TYPE_NAME}>` for an unknown one"
-    );
-    Diagnostic::new(
-        KEY_DSL_TYPING_BARE_HANDLE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_TYPE, HANDLE_TYPE_NAME)]),
-    )
-}
-
-pub const KEY_DSL_ALIAS_CYCLE: &str = "dsl.alias.cycle";
-
-/// Alias resolution cycle. Takes the resolution chain including the
-/// repeated name; joining lives here.
-pub fn alias_cycle(chain: &[String]) -> Diagnostic {
-    let joined = chain.join(" -> ");
-    let message = format!("type alias cycle: {joined}");
-    Diagnostic::new(
-        KEY_DSL_ALIAS_CYCLE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_CHAIN, &joined)]),
-    )
-}
-
-pub const KEY_DSL_TYPING_UNKNOWN: &str = "dsl.typing.unknown";
-
-/// Unknown type name. Takes the name plus the directory listings;
-/// joining lives here so call sites pass slices.
-pub fn typing_unknown(
-    name: &str,
-    types: &[String],
-    schemas: &[String],
-    aliases: &[String],
-) -> Diagnostic {
-    let types = types.join(", ");
-    let schemas = schemas.join(", ");
-    let aliases = aliases.join(", ");
-    let message = format!(
-        "unknown type `{name}`; known types: {types} and schemas: {schemas} and aliases: {aliases}"
-    );
-    Diagnostic::new(
-        KEY_DSL_TYPING_UNKNOWN,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_NAME, name),
-            (FIELD_TYPES, &types),
-            (FIELD_SCHEMAS, &schemas),
-            (FIELD_ALIASES, &aliases),
-        ]),
-    )
-}
-
-pub const KEY_DSL_TYPING_UNREGISTERED: &str = "dsl.typing.unregistered";
-
-/// Declaration names a custom type nobody registered. Takes the
-/// use site, the name, and the known-type directory; joining lives
-/// here so call sites pass the slice.
-pub fn typing_unregistered(what: &str, name: &str, types: &[String]) -> Diagnostic {
-    let known = types.join(", ");
-    let message = format!("{what} declares unregistered type '{name}'; known types: {known}");
-    Diagnostic::new(
-        KEY_DSL_TYPING_UNREGISTERED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_CTX, what), (FIELD_NAME, name), (FIELD_TYPES, &known)]),
-    )
-}
-
-pub const KEY_DSL_TYPING_VOID_POSITION: &str = "dsl.typing.void_position";
-
-/// `VOID` outside a return annotation. Takes the use site; the rule
-/// (bare `VOID` is a return type, or a `HANDLE` payload) is fixed
-/// wording.
-pub fn typing_void_position(what: &str) -> Diagnostic {
-    let message = format!(
-        "{what} declares {VOID_TYPE_NAME} outside a return annotation: {VOID_TYPE_NAME} is only a return type (or {HANDLE_TYPE_NAME}<{VOID_TYPE_NAME}> payload)"
-    );
-    Diagnostic::new(
-        KEY_DSL_TYPING_VOID_POSITION,
-        message,
-        Diagnostic::make_fields(&[(FIELD_CTX, what)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_UNKNOWN_OPTION: &str = "dsl.check.unknown_option";
-
-/// Unknown options-map key. Takes the function name, the offending
-/// key, and the declared option names; joining lives here so call
-/// sites pass slices. Owned by `check_options` in `typing.rs`.
-pub fn check_unknown_option(func: &str, key: &str, known: &[&str]) -> Diagnostic {
-    let expected = known.join(", ");
-    let message = format!("{func}() unknown option '{key}' (expected: {expected})");
-    Diagnostic::new(
-        KEY_DSL_CHECK_UNKNOWN_OPTION,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_FUNCTION, func),
-            (FIELD_KEY, key),
-            (FIELD_EXPECTED, &expected),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_OPTION_VALUE: &str = "dsl.check.option_value";
-
-/// Options-map value failing its declared shape. Takes the
-/// underlying shape failure verbatim: its path prefix already names
-/// func, key, expected, and actual, so no wrapper is added.
-/// Owned by `check_options` in `typing.rs`.
-pub fn check_option_value(reason: &Diagnostic) -> Diagnostic {
-    let reason_text = flatten_chain(reason);
-    Diagnostic::new(
-        KEY_DSL_CHECK_OPTION_VALUE,
-        reason_text.clone(),
-        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_TYPING_NO_ARGS: &str = "dsl.typing.no_args";
-
-/// Type arguments on a head that takes none.
-pub fn typing_no_args(name: &str) -> Diagnostic {
-    let message = format!("`{name}` takes no type arguments");
-    Diagnostic::new(
-        KEY_DSL_TYPING_NO_ARGS,
-        message,
-        Diagnostic::make_fields(&[(FIELD_TYPE, name)]),
-    )
-}
-
-pub const KEY_DSL_TYPING_HANDLE_ARITY: &str = "dsl.typing.handle_arity";
-
-/// `HANDLE` with anything but one bare argument.
-pub fn typing_handle_arity() -> Diagnostic {
-    let message = format!("`{HANDLE_TYPE_NAME}` takes exactly one bare type argument");
-    Diagnostic::new(
-        KEY_DSL_TYPING_HANDLE_ARITY,
-        message,
-        Diagnostic::make_fields(&[(FIELD_TYPE, HANDLE_TYPE_NAME)]),
-    )
-}
-
-pub const KEY_DSL_TYPING_LIST_ARITY: &str = "dsl.typing.list_arity";
-
-/// `LIST` with anything but one bare argument.
-pub fn typing_list_arity() -> Diagnostic {
-    let message = format!("`{LIST_TYPE_NAME}` takes exactly one bare type argument");
-    Diagnostic::new(
-        KEY_DSL_TYPING_LIST_ARITY,
-        message,
-        Diagnostic::make_fields(&[(FIELD_TYPE, LIST_TYPE_NAME)]),
-    )
-}
-
-pub const KEY_DSL_TYPING_MAP_BARE: &str = "dsl.typing.map_bare";
-
-/// Bare argument where `MAP` requires `name: TYPE`. Takes the head
-/// name for the trailing clause.
-pub fn typing_map_bare(head: &str) -> Diagnostic {
-    let message = format!(
-        "`{MAP_TYPE_NAME}` fields require `name: {KEYWORD_TYPE}`; `{head}` takes no bare arguments"
-    );
-    Diagnostic::new(
-        KEY_DSL_TYPING_MAP_BARE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_HEAD, head)]),
-    )
-}
-
-pub const KEY_DSL_TYPING_DEFAULT_MISMATCH: &str = "dsl.typing.default_mismatch";
-
-/// Default literal that does not check against its field type. Takes
-/// the field name and the rendered expected type.
-pub fn typing_default_mismatch(field: &str, expected: &str) -> Diagnostic {
-    let message = format!("default for field `{field}` does not match {expected}");
-    Diagnostic::new(
-        KEY_DSL_TYPING_DEFAULT_MISMATCH,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FIELD, field), (FIELD_EXPECTED, expected)]),
-    )
-}
-
-pub const KEY_DSL_TYPING_EMPTY_UNION: &str = "dsl.typing.empty_union";
-
-/// Union with no member shapes.
-pub fn typing_empty_union() -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_TYPING_EMPTY_UNION,
-        "empty union: no member shapes to admit".to_string(),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_ALIAS_ALREADY_DEFINED: &str = "dsl.alias.already_defined";
-
-/// Alias name already defined as an alias.
-pub fn alias_already_defined(name: &str) -> Diagnostic {
-    let message = format!("type alias `{name}` is already defined");
-    Diagnostic::new(
-        KEY_DSL_ALIAS_ALREADY_DEFINED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
-    )
-}
-
-pub const KEY_DSL_ALIAS_BUILTIN_COLLISION: &str = "dsl.alias.builtin_collision";
-
-/// Alias name collides with a builtin type.
-pub fn alias_builtin_collision(name: &str) -> Diagnostic {
-    let message = format!("type alias `{name}` collides with a builtin type");
-    Diagnostic::new(
-        KEY_DSL_ALIAS_BUILTIN_COLLISION,
-        message,
-        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
-    )
-}
-
-pub const KEY_DSL_ALIAS_HOST_COLLISION: &str = "dsl.alias.host_collision";
-
-/// Alias name collides with a registered host type.
-pub fn alias_host_collision(name: &str) -> Diagnostic {
-    let message = format!("type alias `{name}` collides with registered host type `{name}`");
-    Diagnostic::new(
-        KEY_DSL_ALIAS_HOST_COLLISION,
-        message,
-        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
-    )
-}
-
-pub const KEY_DSL_ALIAS_SCHEMA_COLLISION: &str = "dsl.alias.schema_collision";
-
-/// Alias name collides with a registered record schema.
-pub fn alias_schema_collision(name: &str) -> Diagnostic {
-    let message = format!("type alias `{name}` collides with registered record schema `{name}`");
-    Diagnostic::new(
-        KEY_DSL_ALIAS_SCHEMA_COLLISION,
-        message,
-        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
-    )
-}
-
-pub const KEY_DSL_ALIAS_FUNC_COLLISION: &str = "dsl.alias.func_collision";
-
-/// Alias name collides with a top-level function.
-pub fn alias_func_collision(name: &str) -> Diagnostic {
-    let message = format!("type alias `{name}` collides with function `{name}`");
-    Diagnostic::new(
-        KEY_DSL_ALIAS_FUNC_COLLISION,
-        message,
-        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
-    )
-}
-
-pub const KEY_DSL_TYPING_AMBIGUOUS: &str = "dsl.typing.ambiguous";
-
-/// Ambiguous qualified type across overlapping imports: the same
-/// `ALIAS::NAME` names distinct shapes from multiple files whose
-/// guards overlap, so no single tag can be chosen. Distinct from
-/// `alias_cycle`: this is an import ambiguity, never a recursion.
-pub fn typing_ambiguous(alias: &str, base: &str) -> Diagnostic {
-    let qualified = format!("{alias}::{base}");
-    let message = format!(
-        "type `{qualified}` is ambiguous: alias `{alias}` imports distinct types for `{base}` from multiple files with overlapping guards"
-    );
-    Diagnostic::new(
-        KEY_DSL_TYPING_AMBIGUOUS,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_NAME, &qualified),
-            (FIELD_ALIAS, alias),
-            (FIELD_BASE, base),
-        ]),
-    )
-}
-
-/// Colliding bare harvests across distinct sources: the same bare
-/// `NAME` is harvested from different defining files or host modules,
-/// so the closure-global bare namespace cannot pick one. Same source
-/// harvested twice stays idempotent and never reaches here.
-pub fn typing_harvest_collision(name: &str, existing: &str, target: &str) -> Diagnostic {
-    let message = format!(
-        "type `{name}` is ambiguous: bare harvest `{name}` collides: already defined from `{existing}`, new source `{target}`"
-    );
-    Diagnostic::new(
-        KEY_DSL_TYPING_AMBIGUOUS,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_NAME, name),
-            (FIELD_EXISTING, existing),
-            (FIELD_TARGET, target),
-        ]),
-    )
-}
 
 pub const KEY_DSL_IMPORT_PARSE_FAILED: &str = "dsl.import.parse_failed";
 
