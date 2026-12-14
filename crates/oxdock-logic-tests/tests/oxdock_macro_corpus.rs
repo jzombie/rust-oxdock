@@ -1239,8 +1239,7 @@ fn step_shell(kind: &oxdock_parser::StepKind) -> oxdock_parser::Step {
     oxdock_parser::Step {
         guard: None,
         kind: kind.clone(),
-        scope_enter: 0,
-        scope_exit: 0,
+        scope: oxdock_parser::ScopeMarkers::NONE,
         line: 0,
         col: 0,
     }

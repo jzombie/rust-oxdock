@@ -15,12 +15,24 @@ use crate::constants::{
     KEYWORD_EXIT, KEYWORD_EXPAND, KEYWORD_EXPORT, KEYWORD_FUNC, KEYWORD_INHERIT_ENV,
     KEYWORD_INSTALL, KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_MKDIR, KEYWORD_PROMPT,
     KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE, KEYWORD_RUN, KEYWORD_SET_EXECUTABLE,
-    KEYWORD_SLEEP, KEYWORD_SYMLINK, KEYWORD_TIMEOUT, KEYWORD_TYPE, KEYWORD_UNARCHIVE,
-    KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WORKSPACE, KEYWORD_WRITE, SCRIPT_MODULE_NAME,
+    KEYWORD_SLEEP, KEYWORD_SYMLINK, KEYWORD_TYPE, KEYWORD_UNARCHIVE, KEYWORD_WITH_IO,
+    KEYWORD_WORKDIR, KEYWORD_WORKSPACE, KEYWORD_WRITE, SCRIPT_MODULE_NAME,
 };
 use crate::tag::{
     BOOL_TYPE_NAME, FLOAT_TYPE_NAME, HANDLE_TYPE_NAME, INT_TYPE_NAME, LIST_TYPE_NAME,
     STRING_TYPE_NAME,
+};
+
+pub use oxdock_types::diagnostics::{
+    KEY_DSL_RENDER_NO_LITERAL_FORM, KEY_DSL_RENDER_NON_FINITE_FLOAT, KEY_DSL_TYPE_MISMATCH,
+    KEY_DSL_TYPE_RECORD_MISSING_FIELD, KEY_DSL_TYPE_RECORD_UNKNOWN_FIELD,
+    KEY_DSL_VALIDATION_BYTE_COUNT_NOT_POSITIVE, KEY_DSL_VALIDATION_BYTE_COUNT_OUT_OF_RANGE,
+    KEY_DSL_VALIDATION_INVALID_BYTE_COUNT, KEY_DSL_VALIDATION_INVALID_NUMERIC_TOKEN,
+    KEY_DSL_VALIDATION_INVALID_TIMEOUT_DURATION, KEY_DSL_VALIDATION_TIMEOUT_DURATION_NOT_POSITIVE,
+    KEY_DSL_VALIDATION_TIMEOUT_DURATION_OUT_OF_RANGE, byte_count_not_positive,
+    byte_count_out_of_range, invalid_byte_count, invalid_numeric_token, invalid_timeout_duration,
+    record_missing_field, record_unknown_field, render_no_literal_form, render_non_finite_float,
+    timeout_duration_not_positive, timeout_duration_out_of_range, type_mismatch_at,
 };
 
 /// Structured field keys. Single spelling for the whole module:
@@ -41,8 +53,6 @@ const FIELD_SECOND: &str = "second";
 const FIELD_SPELLING: &str = "spelling";
 const FIELD_LINE: &str = "line";
 const FIELD_KEY: &str = "key";
-const FIELD_PATH: &str = "path";
-const FIELD_EXPECTED: &str = "expected";
 
 /// Decode a mid-parse fragment for user output: the transient
 /// `WS_SENTINEL` boundary becomes a space. Single owner for the decode
@@ -1134,101 +1144,6 @@ pub fn sleep_takes_one() -> Diagnostic {
     )
 }
 
-pub const KEY_DSL_VALIDATION_INVALID_NUMERIC_TOKEN: &str = "dsl.validation.invalid_numeric_token";
-
-/// Numeric token with more than one whitespace-separated part or a
-/// non-numeric shape. Takes the raw token; quoting lives nowhere
-/// (bytes stay identical to the legacy bail). One key covers the
-/// too-many-parts and bad-shape arms: the failure mode is identical.
-pub fn invalid_numeric_token(got: &str) -> Diagnostic {
-    let message = format!("invalid numeric token: {got}");
-    Diagnostic::new(
-        KEY_DSL_VALIDATION_INVALID_NUMERIC_TOKEN,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, got)]),
-    )
-}
-
-pub const KEY_DSL_VALIDATION_INVALID_TIMEOUT_DURATION: &str =
-    "dsl.validation.invalid_timeout_duration";
-
-/// `TIMEOUT` duration whose digits do not parse. Takes the compacted
-/// token; bytes stay identical to the legacy bail.
-pub fn invalid_timeout_duration(got: &str) -> Diagnostic {
-    let message = format!("invalid {KEYWORD_TIMEOUT} duration: {got}");
-    Diagnostic::new(
-        KEY_DSL_VALIDATION_INVALID_TIMEOUT_DURATION,
-        message,
-        Diagnostic::make_fields(&[(FIELD_COMMAND, KEYWORD_TIMEOUT), (FIELD_GOT, got)]),
-    )
-}
-
-pub const KEY_DSL_VALIDATION_TIMEOUT_DURATION_OUT_OF_RANGE: &str =
-    "dsl.validation.timeout_duration_out_of_range";
-
-/// `TIMEOUT` duration overflowing `u64` milliseconds. Takes the
-/// compacted token.
-pub fn timeout_duration_out_of_range(got: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_TIMEOUT} duration out of range: {got}");
-    Diagnostic::new(
-        KEY_DSL_VALIDATION_TIMEOUT_DURATION_OUT_OF_RANGE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_COMMAND, KEYWORD_TIMEOUT), (FIELD_GOT, got)]),
-    )
-}
-
-pub const KEY_DSL_VALIDATION_TIMEOUT_DURATION_NOT_POSITIVE: &str =
-    "dsl.validation.timeout_duration_not_positive";
-
-/// `TIMEOUT` duration of zero. Takes the compacted token.
-pub fn timeout_duration_not_positive(got: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_TIMEOUT} duration must be positive, got: {got}");
-    Diagnostic::new(
-        KEY_DSL_VALIDATION_TIMEOUT_DURATION_NOT_POSITIVE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_COMMAND, KEYWORD_TIMEOUT), (FIELD_GOT, got)]),
-    )
-}
-
-pub const KEY_DSL_VALIDATION_INVALID_BYTE_COUNT: &str = "dsl.validation.invalid_byte_count";
-
-/// Byte-count token whose digits do not parse. Takes the compacted
-/// token; bytes stay identical to the legacy bail.
-pub fn invalid_byte_count(got: &str) -> Diagnostic {
-    let message = format!("invalid byte count: {got}");
-    Diagnostic::new(
-        KEY_DSL_VALIDATION_INVALID_BYTE_COUNT,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, got)]),
-    )
-}
-
-pub const KEY_DSL_VALIDATION_BYTE_COUNT_OUT_OF_RANGE: &str =
-    "dsl.validation.byte_count_out_of_range";
-
-/// Byte-count token overflowing `u64` bytes. Takes the compacted token.
-pub fn byte_count_out_of_range(got: &str) -> Diagnostic {
-    let message = format!("byte count out of range: {got}");
-    Diagnostic::new(
-        KEY_DSL_VALIDATION_BYTE_COUNT_OUT_OF_RANGE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, got)]),
-    )
-}
-
-pub const KEY_DSL_VALIDATION_BYTE_COUNT_NOT_POSITIVE: &str =
-    "dsl.validation.byte_count_not_positive";
-
-/// Byte-count token of zero. Takes the compacted token.
-pub fn byte_count_not_positive(got: &str) -> Diagnostic {
-    let message = format!("byte count must be positive, got: {got}");
-    Diagnostic::new(
-        KEY_DSL_VALIDATION_BYTE_COUNT_NOT_POSITIVE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, got)]),
-    )
-}
-
 pub const KEY_DSL_VALIDATION_EXPECTED_INT: &str = "dsl.validation.expected_int";
 
 /// Static literal that is not an integer. Takes the raw literal;
@@ -1294,33 +1209,6 @@ pub fn assignment_requires_key_value() -> Diagnostic {
     Diagnostic::new(
         KEY_DSL_VALIDATION_ASSIGNMENT_REQUIRES_KEY_VALUE,
         "assignment requires KEY=value format".to_string(),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_RENDER_NO_LITERAL_FORM: &str = "dsl.render.no_literal_form";
-
-/// Value whose type has no DSL literal form. Takes the runtime type
-/// name; wording lives here. Bytes stay identical to the legacy
-/// bail.
-pub fn render_no_literal_form(actual: &str) -> Diagnostic {
-    let message = format!("value of type {actual} has no DSL literal form");
-    Diagnostic::new(
-        KEY_DSL_RENDER_NO_LITERAL_FORM,
-        message,
-        Diagnostic::make_fields(&[("actual", actual)]),
-    )
-}
-
-pub const KEY_DSL_RENDER_NON_FINITE_FLOAT: &str = "dsl.render.non_finite_float";
-
-/// Non-finite float, which cannot round-trip through the parser.
-/// Parameterless: the type name is a shared constant.
-pub fn render_non_finite_float() -> Diagnostic {
-    let message = format!("non-finite {FLOAT_TYPE_NAME} has no DSL literal form");
-    Diagnostic::new(
-        KEY_DSL_RENDER_NON_FINITE_FLOAT,
-        message,
         Diagnostic::make_fields(&[]),
     )
 }
@@ -1669,63 +1557,6 @@ pub fn macro_input_parse_failed(rendered: &str) -> Diagnostic {
         KEY_DSL_MACRO_INPUT_PARSE_FAILED,
         rendered.to_string(),
         Diagnostic::make_fields(&[(FIELD_REASON, rendered)]),
-    )
-}
-
-pub const KEY_DSL_TYPE_MISMATCH: &str = "dsl.type.mismatch";
-
-/// Value failing its shape check at a caller-chosen path. Takes the
-/// path prefix, the expected shape rendering, and the actual type
-/// name; the `{path}: expected {expected}, got {got}` template lives
-/// here so `check_value_at` call sites stay `format!`-free. Single
-/// owner for every scalar, list, map, union, and custom mismatch:
-/// the message matches the retired `bail!` bytes exactly.
-pub fn type_mismatch_at(path: &str, expected: &str, got: &str) -> Diagnostic {
-    let message = format!("{path}: expected {expected}, got {got}");
-    Diagnostic::new(
-        KEY_DSL_TYPE_MISMATCH,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_PATH, path),
-            (FIELD_EXPECTED, expected),
-            (FIELD_GOT, got),
-        ]),
-    )
-}
-
-pub const KEY_DSL_TYPE_RECORD_MISSING_FIELD: &str = "dsl.type.record_missing_field";
-
-/// Record missing a required field. Takes the path prefix, the
-/// missing field name, and the pre-rendered expected-fields list;
-/// quoting lives here. Message matches the retired `bail!` bytes.
-pub fn record_missing_field(path: &str, field: &str, expected_fields: &str) -> Diagnostic {
-    let message = format!("{path}: missing field '{field}'; expected fields: {expected_fields}");
-    Diagnostic::new(
-        KEY_DSL_TYPE_RECORD_MISSING_FIELD,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_PATH, path),
-            (FIELD_FIELD, field),
-            (FIELD_EXPECTED, expected_fields),
-        ]),
-    )
-}
-
-pub const KEY_DSL_TYPE_RECORD_UNKNOWN_FIELD: &str = "dsl.type.record_unknown_field";
-
-/// Record holding an undeclared field. Takes the path prefix, the
-/// unknown key, and the pre-rendered expected-fields list; quoting
-/// lives here. Message matches the retired `bail!` bytes.
-pub fn record_unknown_field(path: &str, field: &str, expected_fields: &str) -> Diagnostic {
-    let message = format!("{path}: unknown field '{field}'; expected fields: {expected_fields}");
-    Diagnostic::new(
-        KEY_DSL_TYPE_RECORD_UNKNOWN_FIELD,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_PATH, path),
-            (FIELD_FIELD, field),
-            (FIELD_EXPECTED, expected_fields),
-        ]),
     )
 }
 

@@ -1,0 +1,35 @@
+[package]
+name = "oxdock-exec"
+description = "Bound-only executor for OxDock: runs sealed binder programs with zero parser dep."
+categories = ["development-tools"]
+keywords = ["oxdock", "dsl", "exec"]
+authors.workspace = true
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+test-harness = []
+
+[dependencies]
+base64.workspace = true
+lexopt.workspace = true
+oxdock-binder.workspace = true
+oxdock-diagnostics.workspace = true
+oxdock-fs.workspace = true
+oxdock-pipe.workspace = true
+oxdock-process.workspace = true
+oxdock-types.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+shell-words.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+oxdock-sys-test-utils.workspace = true
+
+[lints]
+workspace = true

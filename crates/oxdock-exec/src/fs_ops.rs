@@ -1,11 +1,18 @@
+//! Filesystem helpers over `WorkspaceFs`: recursive copy, directory
+//! listing, and streaming content hashing.
+//!
+//! The chunk-read failure diagnostic lives in the executor
+//! diagnostics owner; this module re-exports it so the established
+//! `fs_ops::` paths keep resolving.
+
 use oxdock_diagnostics::DiagnosticResult;
 use oxdock_fs::{EntryKind, GuardedPath, WorkspaceFs, to_forward_slashes};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 
-use super::diagnostics as fs_diag;
+pub use super::diagnostics::{KEY_DSL_EVAL_READ_FILE_FAILED, eval_read_file_failed};
 
-pub(super) fn copy_entry(
+pub fn copy_entry(
     fs: &dyn WorkspaceFs,
     src: &GuardedPath,
     dst: &GuardedPath,
@@ -24,11 +31,11 @@ pub(super) fn copy_entry(
     Ok(())
 }
 
-pub(super) fn canonical_cwd(fs: &dyn WorkspaceFs, cwd: &GuardedPath) -> DiagnosticResult<String> {
+pub fn canonical_cwd(fs: &dyn WorkspaceFs, cwd: &GuardedPath) -> DiagnosticResult<String> {
     Ok(fs.canonicalize(cwd)?.display().to_string())
 }
 
-pub(super) fn describe_dir(
+pub fn describe_dir(
     fs: &dyn WorkspaceFs,
     root: &GuardedPath,
     max_depth: usize,
@@ -106,7 +113,7 @@ pub(super) fn describe_dir(
     out
 }
 
-pub(super) fn hash_path(
+pub fn hash_path(
     fs: &dyn WorkspaceFs,
     path: &GuardedPath,
     rel: &str,
@@ -143,7 +150,7 @@ pub(super) fn hash_path(
             loop {
                 let n = reader
                     .read(&mut buf)
-                    .map_err(|err| fs_diag::eval_read_file_failed(&err))?;
+                    .map_err(|err| eval_read_file_failed(&err))?;
                 if n == 0 {
                     break;
                 }

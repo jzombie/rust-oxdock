@@ -40,17 +40,14 @@ pub mod value;
 
 pub use ast::*;
 pub use command::{
-    ArgSpec, ArgType, CommandMeta, CommandSpec, Example, FlagSpec, FlagValueType, IoDirection,
-    Stream,
+    ArgSpec, ArgType, CommandMeta, CommandSpec, FlagSpec, FlagValueType, IoDirection, Stream,
 };
 pub use commands::{
     StepImport, StepImportKind, StepImportParts, all_metadata, all_structural_metadata,
     is_bare_func_harvest_parts, is_bare_module_parts, is_bare_type_harvest_parts, lower_command,
     visible_step_number,
 };
-pub use constants::*;
 pub use error::{ParseError, ParseErrorKind, ParseResult, SpanContext};
-pub use literal::{escape_dsl_string, render_dsl_literal, render_quoted};
 #[cfg(feature = "proc-macro-api")]
 pub use macro_input::{
     DslMacroInput, ScriptSource, parse_braced_tokens, parse_braced_tokens_with_exports,
@@ -58,20 +55,14 @@ pub use macro_input::{
     script_from_braced_tokens, split_modules_prefix,
 };
 pub use markdown::{BlockMetadata, FencedBlock, expect_error_from_info, extract_fenced_blocks};
+pub use oxdock_types::*;
 pub use parser::{
-    ExportKind, Exports, ParseCtx, ParsedScript, TokenError, parse_expression_str,
-    parse_guard_expr_str, parse_script, parse_script_with_exports, parse_script_with_modules,
-    parse_script_with_modules_and_exports, parse_script_with_preseed, parse_tokens,
-    parse_tokens_with_ctx,
+    ParseCtx, ParsedScript, TokenError, parse_expression_str, parse_guard_expr_str, parse_script,
+    parse_script_with_exports, parse_script_with_modules, parse_script_with_modules_and_exports,
+    parse_script_with_preseed, parse_tokens, parse_tokens_with_ctx,
 };
 pub use strip_flags::strip_flags;
-pub use tag::{
-    ANY_TAG, ANY_TYPE_NAME, BOOL_TYPE_NAME, DURATION_TYPE_NAME, FLOAT_TYPE_NAME, Field,
-    HANDLE_TYPE_NAME, INT_TYPE_NAME, LIST_TAG, LIST_TYPE_NAME, MAP_TAG, MAP_TYPE_NAME,
-    MAX_GENERIC_DEPTH, PATH_TYPE_NAME, PERMIT_TYPE_NAME, PIPE_TYPE_NAME, SEMAPHORE_TYPE_NAME,
-    STRING_TYPE_NAME, Spelled, SpelledDefault, SpelledField, TypeTag, VOID_TYPE_NAME,
-    canonicalize_spelling, check_value, check_value_at, parse_spelling, render_structural,
-};
+pub use tag::{Spelled, SpelledDefault, SpelledField, canonicalize_spelling, parse_spelling};
 #[cfg(feature = "proc-macro-api")]
 pub use tok::lex_tokens;
 pub use tok::{GroupDelim, LexError, Tok, TokKind, lex_str};
@@ -528,12 +519,12 @@ mod tests {
         "#};
         let steps = parse_script(script, test_lower).expect("parse ok");
         assert_eq!(steps.len(), 3);
-        assert_eq!(steps[0].scope_enter, 1);
-        assert_eq!(steps[0].scope_exit, 0);
-        assert_eq!(steps[1].scope_enter, 1);
-        assert_eq!(steps[1].scope_exit, 1);
-        assert_eq!(steps[2].scope_enter, 0);
-        assert_eq!(steps[2].scope_exit, 1);
+        assert_eq!(steps[0].scope.enter, 1);
+        assert_eq!(steps[0].scope.exit, 0);
+        assert_eq!(steps[1].scope.enter, 1);
+        assert_eq!(steps[1].scope.exit, 1);
+        assert_eq!(steps[2].scope.enter, 0);
+        assert_eq!(steps[2].scope.exit, 1);
     }
 
     #[test]
@@ -645,12 +636,12 @@ mod tests {
         "#};
         let steps = parse_script(script, test_lower).expect("parse ok");
         assert_eq!(steps.len(), 4);
-        assert_eq!(steps[1].scope_enter, 1);
-        assert_eq!(steps[1].scope_exit, 0);
-        assert_eq!(steps[2].scope_enter, 0);
-        assert_eq!(steps[2].scope_exit, 1);
-        assert_eq!(steps[3].scope_enter, 0);
-        assert_eq!(steps[3].scope_exit, 0);
+        assert_eq!(steps[1].scope.enter, 1);
+        assert_eq!(steps[1].scope.exit, 0);
+        assert_eq!(steps[2].scope.enter, 0);
+        assert_eq!(steps[2].scope.exit, 1);
+        assert_eq!(steps[3].scope.enter, 0);
+        assert_eq!(steps[3].scope.exit, 0);
     }
 
     #[test]

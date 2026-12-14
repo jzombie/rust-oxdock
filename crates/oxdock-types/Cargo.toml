@@ -1,0 +1,19 @@
+[package]
+name = "oxdock-types"
+description = "Leaf DSL value and type vocabulary for OxDock: values, tags, guards, and naming constants with zero parser or runtime deps."
+categories = ["development-tools"]
+keywords = ["oxdock", "dsl", "types"]
+authors.workspace = true
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+oxdock-diagnostics.workspace = true
+oxdock-func-macro.workspace = true
+oxdock-pipe.workspace = true
+
+[lints]
+workspace = true

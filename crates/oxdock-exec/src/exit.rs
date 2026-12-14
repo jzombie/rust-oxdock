@@ -3,12 +3,20 @@
 //! boundaries, the `REMOTE` wire protocol) so the CLI can relay it to the
 //! process exit status. The display string matches the historic message so
 //! existing assertions keep passing; new code should match on the type.
+//!
+//! The keyed exit-requested diagnostic plus its code predicate live in
+//! the executor diagnostics owner; this module re-exports them so the
+//! established `exit::` paths keep resolving.
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::sync::Arc;
 
 use oxdock_diagnostics::Diagnostic;
-use oxdock_parser::KEYWORD_EXIT;
+use oxdock_types::KEYWORD_EXIT;
+
+pub use super::diagnostics::{
+    KEY_EVAL_EXIT_REQUESTED, eval_exit_requested, eval_exit_requested_code,
+};
 
 /// Pipeline exit request carrying the numeric code. Produced by `EXIT`,
 /// re-raised by `REMOTE` when the guest exits, and mapped to the process
@@ -111,8 +119,18 @@ pub fn describe_exit_status(status: &std::process::ExitStatus) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExitRequest, exit_code_of_diag};
+    use super::{ExitRequest, KEY_EVAL_EXIT_REQUESTED, eval_exit_requested, exit_code_of_diag};
     use std::sync::Arc;
+
+    /// Bare cancelled-shaped carrier built without the core
+    /// diagnostics module, so this crate keeps zero core imports.
+    fn cancelled_carrier() -> oxdock_diagnostics::Diagnostic {
+        oxdock_diagnostics::Diagnostic::new(
+            "test.cancelled",
+            "cancelled".to_string(),
+            oxdock_diagnostics::Diagnostic::make_fields(&[]),
+        )
+    }
 
     #[test]
     fn display_matches_historic_message() {
@@ -124,8 +142,7 @@ mod tests {
 
     #[test]
     fn diag_finds_code_through_source_chain() {
-        let inner = crate::exec::diagnostics::eval_async_cancelled()
-            .with_source(Arc::new(ExitRequest::new(7)));
+        let inner = cancelled_carrier().with_source(Arc::new(ExitRequest::new(7)));
         assert_eq!(exit_code_of_diag(&inner), Some(7));
     }
 
@@ -141,7 +158,7 @@ mod tests {
             .downcast_ref::<std::io::Error>()
             .expect("prior cause keeps its type");
         assert_eq!(prior.kind(), std::io::ErrorKind::NotFound);
-        let diag = crate::exec::diagnostics::eval_async_cancelled().with_source(Arc::new(exit));
+        let diag = cancelled_carrier().with_source(Arc::new(exit));
         assert_eq!(exit_code_of_diag(&diag), Some(7));
         assert!(
             diag.source()
@@ -159,23 +176,17 @@ mod tests {
 
     #[test]
     fn diag_none_without_exit() {
-        let diag = crate::exec::diagnostics::eval_async_cancelled();
+        let diag = cancelled_carrier();
         assert_eq!(exit_code_of_diag(&diag), None);
     }
 
     #[test]
     fn keyed_exit_requested_carries_code_without_source() {
         use std::error::Error as _;
-        let diag = crate::exec::diagnostics::eval_exit_requested(7);
-        assert_eq!(
-            diag.key(),
-            crate::exec::diagnostics::KEY_EVAL_EXIT_REQUESTED
-        );
+        let diag = eval_exit_requested(7);
+        assert_eq!(diag.key(), KEY_EVAL_EXIT_REQUESTED);
         assert_eq!(diag.message(), "EXIT requested with code 7");
-        assert_eq!(
-            diag.fields().get(crate::exec::diagnostics::FIELD_CODE),
-            Some(&"7".to_string())
-        );
+        assert_eq!(diag.fields().get("code"), Some(&"7".to_string()));
         assert!(
             diag.source().is_none(),
             "no identical source to duplicate rendering"

@@ -1,0 +1,1 @@
+{"name": "oxdock-binder", "description": "Compile-time binder for OxDock: consumes parser steps and mints sealed bound programs with zero runtime deps."}

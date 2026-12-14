@@ -1,0 +1,17 @@
+Bound-only executor for OxDock: the step that runs sealed
+binder programs with no parser in scope. Its manifest lists no
+`oxdock-parser` dep, so a raw step loop fails to compile. Sealed
+constructors stay private to the binder, so fabricated programs
+fail on privacy.
+
+See [rustdoc]({{ $global.docs_rs_base }}/{{ $ctx.name }}/{{ env:CRATE_VERSION }}/) for the item-level API.
+
+```oxdock
+# Executor input is always bound: plain values run unchanged.
+LET $n: INT = 21 * 2
+ASSERT_EQ $n 42
+
+# No raw spelling reaches dispatch: tags resolve before this crate runs.
+LET $s: STRING = "bound"
+ASSERT_EQ $s "bound"
+```

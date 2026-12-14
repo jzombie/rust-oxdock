@@ -126,7 +126,7 @@ pub(super) enum AliasResolution {
 /// `host` is `Some` for host harvests, `guard` carries the import
 /// guard when present.
 #[derive(Clone, Debug, PartialEq)]
-pub struct AliasTarget {
+pub(crate) struct AliasTarget {
     pub file: Option<String>,
     pub host: Option<String>,
     pub guard: Option<GuardExpr>,
@@ -136,7 +136,7 @@ pub struct AliasTarget {
     pub allowed: Option<Vec<String>>,
 }
 
-pub type AliasTargets = HashMap<String, Vec<AliasTarget>>;
+pub(crate) type AliasTargets = HashMap<String, Vec<AliasTarget>>;
 
 /// Shared frame-walk precedence for script resolution (#322):
 /// innermost nested frames, then the owning file top-level, then
@@ -1096,15 +1096,12 @@ pub(super) struct FuncDefData {
     pub(super) return_type: TypeTag,
     pub(super) return_spelling: String,
     pub(super) is_async: bool,
-    /// Shared body: one allocation per registration, cloned by `Arc`
-    /// on dispatch, fork, and frame-walk materialization.
-    pub(super) body: Arc<[Step]>,
-    /// Shared bound body: the 1:1 bound mirror of `body`, allocated
-    /// once at definition and cloned by `Arc` on dispatch. Always
-    /// present: every definition path (executed, file, harvest, and
-    /// frame-walk materializations) resolves through the retained
+    /// Shared bound body: one allocation per registration, cloned by
+    /// `Arc` on dispatch, fork, and frame-walk materialization. Always
+    /// present: every definition path resolves through the retained
     /// bound steps and fails closed on a miss, so no call ever runs
-    /// raw.
+    /// raw. The geometric lock holds because `oxdock-exec` never names
+    /// `Step`.
     pub(super) bound_body: Arc<[super::type_binder::BoundStep]>,
     /// Definition site in the defining unit: the `FUNC` step's site.
     /// Runtime resolves the bound `FuncBody` scope through the exact
@@ -1169,7 +1166,7 @@ impl TypeSnapshot {
     /// gate itself lives in `resolve_bare_frozen` (bare) and the
     /// qualified file-target branch; this entry point only threads
     /// the bundle.
-    pub fn resolve_script_params_visible(
+    pub(crate) fn resolve_script_params_visible(
         &self,
         unit: &str,
         alias_targets: &AliasTargets,
@@ -1238,11 +1235,11 @@ pub fn resolve_script_params_for_unit<P: ProcessManager>(
 /// signatures: the static top-level walk passes its accumulated
 /// walk-order set, so a `FUNC` declared before its harvest import
 /// fails closed. Table-pure (symmetric with
-/// `ExecState::resolve_tag_with_targets_visible`): `None` /
+/// `TypeSnapshot::resolve_tag_with_targets_visible`): `None` /
 /// `None`, so caller-supplied targets never collide with a prior
 /// run's retention on a reused `ExecState`. Runtime callers use
 /// `resolve_script_params_for_unit` above.
-pub fn resolve_script_params_with_targets_visible<P: ProcessManager>(
+pub(crate) fn resolve_script_params_with_targets_visible<P: ProcessManager>(
     state: &ExecState<P>,
     unit: &str,
     alias_targets: &AliasTargets,
@@ -1299,7 +1296,9 @@ pub fn bound_func_sig_or_resolve_for_unit<P: ProcessManager>(
     // the unit-top gate (same executed-set gate plus proof, any
     // level: `(unit, name, site)` is unique per declaration), so one
     // call serves unit-top and proven nested rows. Skipped rows (no
-    // bound row) miss here and fall back to spelling below.
+    // bound row) miss here and fall back to spelling below. Frame-walk
+    // only: harvest and file-full registration use the bound-only
+    // `bound_func_sig_for_unit` below and fail closed on a miss.
     if let Some(sig) = state.closure.verified_any_func_sig(
         input.unit,
         &state.executed_import_sites,
@@ -1315,6 +1314,47 @@ pub fn bound_func_sig_or_resolve_for_unit<P: ProcessManager>(
     let return_tag = state.resolve_tag_for_unit(input.unit, input.return_spelling)?;
     state.check_return_tag(&format!("function `{}` returns", input.name), &return_tag)?;
     Ok(ResolvedFuncSig { params, return_tag })
+}
+
+/// Bound-only `FUNC` signature for unit-top import registration:
+/// the proof-checked retained signature plus the prebound header's
+/// per-parameter and per-return CNF clauses, gated unit-scoped
+/// against the defining `unit`. Exact `(unit, name, site)` identity;
+/// a missing signature, proof, or header fails closed with the
+/// closure-missing key (binder bug), and a consulted-but-unexecuted
+/// clause fails closed with the func-param or func-return gate key.
+/// No spelling fallback and no unit-wide cache gate: unrelated
+/// skipped imports and disjoint dynamic alternatives never fail a
+/// `FUNC` that consults nothing. Frame-walk materialization keeps
+/// the fallback above because block-nested definitions with skipped
+/// non-unit-top imports intentionally have no bound row.
+pub fn bound_func_sig_for_unit<P: ProcessManager>(
+    state: &ExecState<P>,
+    unit: &str,
+    name: &str,
+    site: DefSite,
+) -> DiagnosticResult<ResolvedFuncSig> {
+    let Some(sig) = state.closure.func_sig_any(unit, name, site) else {
+        return Err(super::diagnostics::eval_closure_missing(unit));
+    };
+    if !state.closure.has_return_proof(unit, sig.sym) {
+        return Err(super::diagnostics::eval_closure_missing(unit));
+    }
+    let Some((header_params, _header_return, header_return_deps, _)) =
+        state.closure.bound_func_header(unit, name, site)
+    else {
+        return Err(super::diagnostics::eval_closure_missing(unit));
+    };
+    for param in header_params {
+        state.check_prebound_func_param_gate_for_unit(unit, name, &param.name, &param.deps)?;
+    }
+    state.check_prebound_func_return_gate_for_unit(unit, name, header_return_deps)?;
+    let resolved: Vec<(String, TypeTag, bool)> = sig.params.clone();
+    check_script_param_tags(name, &resolved)?;
+    Ok(ResolvedFuncSig {
+        params: resolved,
+        return_tag: sig.return_tag.clone(),
+    })
 }
 
 /// Validate already-resolved script param tags: the zero-value gate
@@ -1565,10 +1605,10 @@ pub fn streaming_placeholder_resolver(
                 ))
             }
             super::type_binder::BoundTemplatePart::Expr { expr } => match expr {
-                super::type_binder::BoundExpr::Empty => {
+                super::type_binder::BoundTemplateExpr::Empty => {
                     Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
                 }
-                super::type_binder::BoundExpr::Dollar { base, keys } => {
+                super::type_binder::BoundTemplateExpr::Dollar { base, keys } => {
                     if keys.is_empty() {
                         if let Some(val) = vars.get(base.as_str()) {
                             return oxdock_process::format_value_for_string(val);
@@ -1601,13 +1641,13 @@ pub fn streaming_placeholder_resolver(
                     )?;
                     oxdock_process::format_value_for_string(reached)
                 }
-                super::type_binder::BoundExpr::DollarQualified { .. } => {
+                super::type_binder::BoundTemplateExpr::DollarQualified { .. } => {
                     Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
                 }
                 // Malformed `$` tails land here from the binder (the
                 // binder owns `$` validity); the streaming contract
                 // rejects every invalid shape with the same key.
-                super::type_binder::BoundExpr::Invalid { .. } => {
+                super::type_binder::BoundTemplateExpr::Invalid { .. } => {
                     Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
                 }
                 // Bare-sigil spellings (`NAME`, `a.b`, `LIB::X`) and
@@ -1616,8 +1656,8 @@ pub fn streaming_placeholder_resolver(
                 // with no arg split) share one override gate:
                 // identifier-only names miss through the override
                 // check, everything else is an invalid placeholder.
-                super::type_binder::BoundExpr::BareSigil { key: sigil }
-                | super::type_binder::BoundExpr::Bare { key: sigil } => {
+                super::type_binder::BoundTemplateExpr::BareSigil { key: sigil }
+                | super::type_binder::BoundTemplateExpr::Bare { key: sigil } => {
                     if !sigil.is_empty()
                         && sigil
                             .chars()
@@ -1637,7 +1677,7 @@ pub fn streaming_placeholder_resolver(
                     }
                     Err(oxdock_process::diagnostics::invalid_placeholder_format(key))
                 }
-                super::type_binder::BoundExpr::Call { module, name, args } => {
+                super::type_binder::BoundTemplateExpr::Call { module, name, args } => {
                     let Some(resolver) = calls.as_ref() else {
                         return Err(oxdock_process::diagnostics::call_without_registry(
                             module.as_str(),
@@ -1726,7 +1766,7 @@ impl PlaceholderClasses {
     }
 }
 
-pub struct FunctionRegistry<P: ProcessManager> {
+pub(crate) struct FunctionRegistry<P: ProcessManager> {
     /// Shared entry map: `fork` (every `ASYNC` spawn) clones the `Arc`
     /// instead of the map keys, while definitions detach through
     /// `entries_mut` copy-on-write. Sealed before fan-out, so the
@@ -2171,12 +2211,13 @@ impl<P: ProcessManager> FunctionRegistry<P> {
     /// scope for call-time marking.
     /// Script `FUNC` param entries from resolved tags: the single
     /// owner for the registry `FuncMeta.params` projection, shared
-    /// by both definition paths below and the retention-sourced
-    /// introspection swap, so the three can never disagree. Script
+    /// by both definition paths below, the retention-sourced
+    /// introspection swap, and the frame-walk materialization in
+    /// `handlers.rs`, so the four can never disagree. Script
     /// params carry no prose: declarations have no doc syntax.
     /// Infallible: tags are already resolved and zero-value-gated
     /// by the caller, so no `?` and no `DiagnosticResult` wrapper.
-    fn script_func_params(params: &[(String, TypeTag, bool)]) -> Vec<FuncParam> {
+    pub(super) fn script_func_params(params: &[(String, TypeTag, bool)]) -> Vec<FuncParam> {
         params
             .iter()
             .map(|(pname, param_type, optional)| FuncParam {
@@ -2198,7 +2239,6 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         return_type: TypeTag,
         return_spelling: &str,
         is_async: bool,
-        body: Arc<[Step]>,
         bound_body: Arc<[super::type_binder::BoundStep]>,
         module: Option<&str>,
         def_jail: Option<(WorkspaceSelection, GuardedPath)>,
@@ -2247,7 +2287,6 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                     return_type,
                     return_spelling: return_spelling.to_string(),
                     is_async,
-                    body,
                     bound_body,
                     site,
                     module: module.map(|m| m.to_string()),
@@ -2277,7 +2316,6 @@ impl<P: ProcessManager> FunctionRegistry<P> {
         return_type: TypeTag,
         return_spelling: &str,
         is_async: bool,
-        body: Arc<[Step]>,
         bound_body: Arc<[super::type_binder::BoundStep]>,
         defining: &str,
         site: DefSite,
@@ -2331,7 +2369,6 @@ impl<P: ProcessManager> FunctionRegistry<P> {
                     return_type,
                     return_spelling: return_spelling.to_string(),
                     is_async,
-                    body,
                     bound_body,
                     site,
                     module: Some(defining.to_string()),
@@ -2500,7 +2537,7 @@ impl<P: ProcessManager> FunctionRegistry<P> {
     /// name the first missing export; callers fail fast before serving.
     /// Qualified names resolve through `resolve_file_call_key`, so
     /// re-exported file functions serve under the export spelling.
-    pub fn exported_metas(
+    pub(crate) fn exported_metas(
         &self,
         func_exports: &[String],
         unit_targets: &AliasTargets,
@@ -4296,241 +4333,6 @@ fn script_alias_docs(name: &str, target: &str) -> String {
     )
 }
 
-/// Whether a qualified `(alias, base)` has an executed import site
-/// for the unit: the same `ScopeGraph` view `TYPES()` filters
-/// through, so `TYPE_DESCRIBE("ALIAS::T")` never resolves through an
-/// unexecuted import. Harvest directives expose only their listed
-/// `types`; bare harvests expose no qualifier.
-fn alias_executed_through_sites(
-    directives: &[super::closure::SitedDirective],
-    executed: &super::closure::ImportSiteSet,
-    alias: &str,
-    base: &str,
-) -> bool {
-    use super::closure::ImportDirective;
-    for sited in directives {
-        if !executed.contains(&sited.site) {
-            continue;
-        }
-        let provides = match &sited.directive {
-            ImportDirective::HostModule { host, .. } => host == alias,
-            ImportDirective::FileFull { alias: bind, .. } => bind == alias,
-            ImportDirective::FileHarvest { .. } | ImportDirective::HostTypes { .. } => {
-                // Single any-types owner like the bare gate below:
-                // the alias plus non-empty-`types` shape lives once
-                // in `type_harvest`, so this gate cannot disagree
-                // with the merge scans. Bare harvests expose no
-                // qualifier; empty harvests expose no name.
-                matches!(sited.directive.type_harvest(), Some(site)
-                    if site.alias() == Some(alias)
-                        && site.types().iter().any(|t| t == base))
-            }
-        };
-        if provides {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether a bare harvested name has an executed site: aliased
-/// harvests expose no bare name.
-fn bare_harvest_executed_through_sites(
-    directives: &[super::closure::SitedDirective],
-    executed: &super::closure::ImportSiteSet,
-    base: &str,
-) -> bool {
-    for sited in directives {
-        if !executed.contains(&sited.site) {
-            continue;
-        }
-        // Single bare-type owner like retention and binder
-        // visibility: the bare shape (`alias: None` plus
-        // non-empty `types`) lives once in `bare_type_harvest`,
-        // so this gate cannot disagree with either scan.
-        // Aliased harvests expose no bare name.
-        if let Some(site) = sited.directive.bare_type_harvest()
-            && site.types().iter().any(|t| t == base)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// One-pass visibility check over a spelling: every qualified
-/// and bare leaf gates against executed sites, so compounds and
-/// unions fail closed when any leaf was skipped.
-struct SpelledGate<'a, P: ProcessManager> {
-    state: &'a ExecState<P>,
-    unit: &'a str,
-    directives: &'a [super::closure::SitedDirective],
-    executed: &'a super::closure::ImportSiteSet,
-    cached: Option<Vec<String>>,
-    name: &'a str,
-}
-
-impl<P: ProcessManager> SpelledGate<'_, P> {
-    fn visible(&mut self) -> &[String] {
-        self.cached
-            .get_or_insert_with(|| {
-                super::type_binder::visible_host_types_through_sites(
-                    self.directives,
-                    self.executed,
-                    &self.state.type_env,
-                )
-            })
-            .as_slice()
-    }
-
-    fn check_qualified(&self, alias: &str, base: &str) -> DiagnosticResult<()> {
-        if alias == SCRIPT_MODULE_NAME {
-            if !self.state.is_live_local_alias(self.unit, base) {
-                return Err(std_diag::std_unknown_type(self.name));
-            }
-            return Ok(());
-        }
-        if !alias_executed_through_sites(self.directives, self.executed, alias, base) {
-            return Err(std_diag::std_unknown_type(self.name));
-        }
-        Ok(())
-    }
-
-    fn check_bare(&mut self, base: &str) -> DiagnosticResult<()> {
-        if oxdock_parser::TypeTag::builtin(base).is_some() {
-            return Ok(());
-        }
-        if oxdock_parser::startup_descriptors()
-            .iter()
-            .any(|(known, _)| *known == base)
-        {
-            return Ok(());
-        }
-        if self.state.is_live_local_alias(self.unit, base) {
-            return Ok(());
-        }
-        if self.visible().iter().any(|known| known == base) {
-            return Ok(());
-        }
-        if bare_harvest_executed_through_sites(self.directives, self.executed, base) {
-            return Ok(());
-        }
-        Err(std_diag::std_unknown_type(self.name))
-    }
-
-    fn walk(&mut self, spelled: &oxdock_parser::Spelled) -> DiagnosticResult<()> {
-        use oxdock_parser::Spelled;
-        match spelled {
-            Spelled::Named(leaf) => {
-                if let Some((alias, base)) = split_qualified(leaf) {
-                    self.check_qualified(alias, base)
-                } else {
-                    self.check_bare(leaf)
-                }
-            }
-            Spelled::Generic { name: head, args } => {
-                if let Some((alias, base)) = split_qualified(head) {
-                    self.check_qualified(alias, base)?;
-                } else if head != oxdock_parser::LIST_TYPE_NAME
-                    && head != oxdock_parser::MAP_TYPE_NAME
-                    && head != oxdock_parser::HANDLE_TYPE_NAME
-                {
-                    self.check_bare(head)?;
-                }
-                for arg in args {
-                    self.walk(&arg.ty)?;
-                }
-                Ok(())
-            }
-            Spelled::Union(members) => {
-                for member in members {
-                    self.walk(member)?;
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
-fn check_spelled_visible<P: ProcessManager>(
-    state: &ExecState<P>,
-    unit: &str,
-    directives: &[super::closure::SitedDirective],
-    executed: &super::closure::ImportSiteSet,
-    spelled: &oxdock_parser::Spelled,
-    name: &str,
-) -> DiagnosticResult<()> {
-    SpelledGate {
-        state,
-        unit,
-        directives,
-        executed,
-        cached: None,
-        name,
-    }
-    .walk(spelled)
-}
-
-/// Resolve spelling with `SCRIPT::BASE` qualifiers stripped on
-/// the parsed tree: only a qualifier that splits to exactly
-/// `SCRIPT` and names a unit-local alias is removed, so
-/// `MYSCRIPT::T` never corrupts and `SCRIPT::STRING` never leaks.
-fn render_resolve_target<P: ProcessManager>(
-    state: &ExecState<P>,
-    unit: &str,
-    spelled: &oxdock_parser::Spelled,
-) -> String {
-    use oxdock_parser::Spelled;
-    match spelled {
-        Spelled::Named(leaf) => match split_qualified(leaf) {
-            Some((alias, base))
-                if alias == SCRIPT_MODULE_NAME && state.is_live_local_alias(unit, base) =>
-            {
-                base.to_string()
-            }
-            _ => leaf.clone(),
-        },
-        Spelled::Generic { name: head, args } => {
-            let head = match split_qualified(head) {
-                Some((alias, base))
-                    if alias == SCRIPT_MODULE_NAME && state.is_live_local_alias(unit, base) =>
-                {
-                    base.to_string()
-                }
-                _ => head.clone(),
-            };
-            let rendered: Vec<String> = args
-                .iter()
-                .map(|field| match &field.name {
-                    Some(field_name) => format!(
-                        "{}{}: {}{}{}",
-                        field_name,
-                        if field.optional { "?" } else { "" },
-                        render_resolve_target(state, unit, &field.ty),
-                        field
-                            .alias
-                            .as_ref()
-                            .map(|a| format!(" {} {a}", oxdock_parser::tag::ALIAS_KEYWORD))
-                            .unwrap_or_default(),
-                        field
-                            .default
-                            .as_ref()
-                            .map(|d| format!(" = {}", d.render()))
-                            .unwrap_or_default(),
-                    ),
-                    None => render_resolve_target(state, unit, &field.ty),
-                })
-                .collect();
-            format!("{head}<{}>", rendered.join(", "))
-        }
-        Spelled::Union(members) => members
-            .iter()
-            .map(|m| render_resolve_target(state, unit, m))
-            .collect::<Vec<_>>()
-            .join("|"),
-    }
-}
-
 /// Describe one type by name.
 ///
 /// Returns a MAP with name, summary, and docs. Errors on unknown type.
@@ -4591,15 +4393,12 @@ fn type_describe<P: ProcessManager>(
         }
         _ => trimmed,
     };
-    let canonical = oxdock_parser::canonicalize_spelling(&name);
-    let spelled =
-        oxdock_parser::parse_spelling(&canonical).map_err(|_| std_diag::std_unknown_type(&name))?;
-    let resolve_target = render_resolve_target(cx.state, &unit, &spelled);
-    if let Some(directives) = cx.state.closure.directives.get(&unit) {
-        let executed = super::import::executed_import_sites_for_unit(cx.state, &unit);
-        check_spelled_visible(cx.state, &unit, directives, &executed, &spelled, &name)?;
-    }
-    if let Ok(tag) = cx.state.resolve_tag_for_unit(&unit, &resolve_target) {
+    // Cut 5 seam: the spelling preamble (canonicalize, parse,
+    // resolve-target render, executed-site gate, resolve) runs in
+    // the binder-owned `describe_type_in_unit`, so dispatch never
+    // names a spelling type.
+    let tag = cx.state.describe_type_in_unit(&unit, &name)?;
+    if let Some(tag) = tag {
         // Record schemas have no static descriptor: describe from the
         // resolved shape so every name TYPES() lists also describes.
         // Only identifier spellings (`NAME` or `ALIAS::NAME`) qualify:
@@ -7399,18 +7198,30 @@ mod tests {
         let mut executed = ImportSiteSet::new();
         executed.insert(ImportSiteId(0));
         assert!(
-            bare_harvest_executed_through_sites(&directives, &executed, "TAG"),
+            super::super::typing::bare_harvest_executed_through_sites(
+                &directives,
+                &executed,
+                "TAG"
+            ),
             "executed bare file harvest opens its bare name"
         );
         assert!(
-            !bare_harvest_executed_through_sites(&directives, &executed, "HTAG"),
+            !super::super::typing::bare_harvest_executed_through_sites(
+                &directives,
+                &executed,
+                "HTAG"
+            ),
             "unexecuted bare host harvest opens no bare name"
         );
         // The host variant opens its own name when executed.
         let mut executed = ImportSiteSet::new();
         executed.insert(ImportSiteId(1));
         assert!(
-            bare_harvest_executed_through_sites(&directives, &executed, "HTAG"),
+            super::super::typing::bare_harvest_executed_through_sites(
+                &directives,
+                &executed,
+                "HTAG"
+            ),
             "executed bare host harvest opens its bare name"
         );
         // An executed aliased harvest opens no bare name: this pins
@@ -7419,11 +7230,19 @@ mod tests {
         let mut executed = ImportSiteSet::new();
         executed.insert(ImportSiteId(2));
         assert!(
-            !bare_harvest_executed_through_sites(&directives, &executed, "TAG"),
+            !super::super::typing::bare_harvest_executed_through_sites(
+                &directives,
+                &executed,
+                "TAG"
+            ),
             "executed aliased harvest opens no bare name"
         );
         assert!(
-            !bare_harvest_executed_through_sites(&directives, &ImportSiteSet::new(), "TAG"),
+            !super::super::typing::bare_harvest_executed_through_sites(
+                &directives,
+                &ImportSiteSet::new(),
+                "TAG"
+            ),
             "unexecuted harvest opens no bare name"
         );
     }
@@ -7486,22 +7305,32 @@ mod tests {
         let mut executed = ImportSiteSet::new();
         executed.insert(ImportSiteId(0));
         assert!(
-            alias_executed_through_sites(&directives, &executed, "A", "TAG"),
+            super::super::typing::alias_executed_through_sites(&directives, &executed, "A", "TAG"),
             "executed aliased file harvest opens its qualified name"
         );
         assert!(
-            !alias_executed_through_sites(&directives, &executed, "H", "HTAG"),
+            !super::super::typing::alias_executed_through_sites(
+                &directives,
+                &executed,
+                "H",
+                "HTAG"
+            ),
             "unexecuted aliased host harvest opens no qualified name"
         );
         // The host variant opens its own qualified name when executed.
         let mut executed = ImportSiteSet::new();
         executed.insert(ImportSiteId(1));
         assert!(
-            alias_executed_through_sites(&directives, &executed, "H", "HTAG"),
+            super::super::typing::alias_executed_through_sites(&directives, &executed, "H", "HTAG"),
             "executed aliased host harvest opens its qualified name"
         );
         assert!(
-            !alias_executed_through_sites(&directives, &executed, "H", "MISSING"),
+            !super::super::typing::alias_executed_through_sites(
+                &directives,
+                &executed,
+                "H",
+                "MISSING"
+            ),
             "unlisted type opens no qualified name"
         );
         // An executed bare harvest opens no qualified name: it binds
@@ -7510,7 +7339,7 @@ mod tests {
         let mut executed = ImportSiteSet::new();
         executed.insert(ImportSiteId(2));
         assert!(
-            !alias_executed_through_sites(&directives, &executed, "A", "TAG"),
+            !super::super::typing::alias_executed_through_sites(&directives, &executed, "A", "TAG"),
             "executed bare harvest opens no qualified name"
         );
     }
@@ -8017,18 +7846,21 @@ mod tests {
         }
     }
 
-    fn test_script_body() -> Arc<[Step]> {
-        Arc::from(crate::parse_script("RETURN 1").expect("test body parses"))
+    fn test_script_body() -> Arc<[super::super::type_binder::BoundStep]> {
+        let raw = crate::parse_script("RETURN 1").expect("test body parses");
+        Arc::from(super::super::type_binder::lower_bound_steps(
+            &raw,
+            &[],
+            false,
+        ))
     }
 
-    fn test_shared_def(body: Arc<[Step]>) -> SharedFuncDef {
-        let bound_body = Arc::from(super::super::type_binder::lower_bound_steps(&body));
+    fn test_shared_def(bound_body: Arc<[super::super::type_binder::BoundStep]>) -> SharedFuncDef {
         SharedFuncDef::new(FuncDefData {
             params: Vec::new(),
             return_type: TypeTag::Void,
             return_spelling: "VOID".to_string(),
             is_async: false,
-            body,
             bound_body,
             site: DefSite::unknown(),
             module: None,
@@ -8049,7 +7881,6 @@ mod tests {
             "VOID",
             false,
             Arc::clone(&body),
-            Arc::from(super::super::type_binder::lower_bound_steps(&body)),
             None,
             None,
             DefSite::unknown(),
@@ -8062,7 +7893,7 @@ mod tests {
         };
         assert!(a.ptr_eq(b), "get() must share the FuncDefData Arc");
         assert!(
-            Arc::ptr_eq(&a.body, &body),
+            Arc::ptr_eq(&a.bound_body, &body),
             "registry must keep the registered body Arc"
         );
         assert!(
@@ -8106,7 +7937,6 @@ mod tests {
             "VOID",
             false,
             Arc::clone(&body),
-            Arc::from(super::super::type_binder::lower_bound_steps(&body)),
             None,
             None,
             DefSite::unknown(),
@@ -8119,7 +7949,6 @@ mod tests {
             "VOID",
             false,
             Arc::clone(&body),
-            Arc::from(super::super::type_binder::lower_bound_steps(&body)),
             None,
             Some((
                 WorkspaceSelection::Snapshot,
@@ -8149,7 +7978,7 @@ mod tests {
             reg.shares_entries_with(&forked),
             "already-sealed entry must not detach the shared map"
         );
-        let bound_b = Arc::from(super::super::type_binder::lower_bound_steps(&body));
+        let bound_b = Arc::clone(&body);
         forked
             .define_script(
                 "B",
@@ -8157,7 +7986,6 @@ mod tests {
                 TypeTag::Void,
                 "VOID",
                 false,
-                body,
                 bound_b,
                 None,
                 None,
@@ -8197,7 +8025,7 @@ mod tests {
         assert!(def.def_jail.is_some(), "sealed handle gains the jail");
         assert!(!def.ptr_eq(&snapshot), "seal must detach the payload");
         assert!(
-            Arc::ptr_eq(&def.body, &snapshot.body),
+            Arc::ptr_eq(&def.bound_body, &snapshot.bound_body),
             "body steps stay shared across the copy"
         );
     }

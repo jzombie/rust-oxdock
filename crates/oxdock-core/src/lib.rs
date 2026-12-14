@@ -8,6 +8,7 @@ pub use oxdock_parser::{
     all_metadata, all_structural_metadata, lower_command,
 };
 pub use oxdock_process::ProcessManager;
+pub use oxdock_types::HandleValue;
 
 /// Parse a script using the production `lower_command` dispatcher.
 /// The typed `ParseError` lifts into a `Diagnostic` at this boundary
@@ -56,6 +57,18 @@ mod tests {
         GuardedPath, GuardedTempDir, PathResolver, env as oxdock_env, to_forward_slashes,
     };
     use std::time::Instant;
+
+    #[test]
+    fn binder_sealed_program_executes_through_exec() {
+        // Full DAG linkage: parse with the production core parser,
+        // mint sealed through the binder, borrow a view, execute
+        // through exec. Fabrication without the binder fails:
+        // construction stays `pub(crate)` to `oxdock-binder`.
+        let steps = crate::parse_script("WRITE a.txt hi").expect("parse");
+        let program = oxdock_binder::bind_steps(&steps);
+        let view = program.view();
+        assert_eq!(oxdock_exec::execute_bound_view(view), 1);
+    }
 
     fn guard_root(temp: &GuardedTempDir) -> GuardedPath {
         temp.as_guarded_path().clone()

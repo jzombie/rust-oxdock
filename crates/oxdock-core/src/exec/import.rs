@@ -209,21 +209,33 @@ pub(crate) fn gate_harvested_name(input: &HarvestGateInput<'_>) -> DiagnosticRes
     Ok(())
 }
 
-/// One harvested `FUNC` definition as collected: borrowed spellings
-/// plus return spelling, async flag, and shared body. Single owner
-/// for the collected shape, so `import_funcs` never indexes tuple
-/// positions. Params/return borrow the defining frame (`top_funcs`)
-/// or the loaded steps; only the body `Arc` is cloned (fresh `Arc`
-/// in the steps-scan fallback), never the spelling strings.
-struct HarvestedFuncView<'a> {
-    params: &'a [oxdock_parser::SpelledParam],
-    return_spelling: &'a str,
+/// One harvested `FUNC` definition as collected: async flag plus
+/// definition site. Single owner for the collected shape, so
+/// `import_funcs` never indexes tuple positions. Params and return
+/// resolve through the bound-only signature owner, never from raw
+/// spellings borrowed from the defining frame. The bound body
+/// resolves through retention, never the raw body.
+struct HarvestedFuncView {
     is_async: bool,
-    body: Arc<[Step]>,
     /// Definition site: selects the bound signature
     /// through the unit-top cache gate, like every other `FUNC`
     /// definition path.
     site: super::type_binder::DefSite,
+}
+
+/// One validated harvest pending commit: the live view plus the
+/// bound-only signature and body. Staging the whole directive
+/// before touching `functions` keeps multi-function harvests
+/// all-or-nothing: a later name failing validation leaves no
+/// partial registration behind.
+struct StagedHarvest {
+    name: String,
+    is_async: bool,
+    site: super::type_binder::DefSite,
+    params: Vec<(String, TypeTag, bool)>,
+    return_tag: TypeTag,
+    return_spelling: String,
+    bound_body: Arc<[super::type_binder::BoundStep]>,
 }
 
 /// Execute `IMPORT [[F, G FROM "<path>" (AS <ALIAS>)?]]`: load the
@@ -327,31 +339,29 @@ pub(crate) fn import_funcs<P: ProcessManager>(
     let outcome: DiagnosticResult<()> = (|| {
         let aliases = super::typing::collect_type_aliases(steps.as_ref(), &cx.state.type_env)?;
         cx.state.set_raw_aliases_for_unit(&key, aliases.clone());
-        // Stateful harvests are rejected: the file body never runs, so
-        // there is no initialized state for them to observe. Import the
-        // file to share its module instead.
-        if let Some(offender) =
-            super::static_check::harvest_touches_module(cx.state, &key, steps.as_ref(), func_names)
-                .map_err(|e| import_diag::import_failed_validation(path, e))?
-        {
-            return Err(import_diag::import_stateful_harvest(path, &offender));
-        }
-        // Single lexical top-level pass: each live `depth == 0` import
-        // runs once through the single executor below (the harvested
-        // file's own `TYPE` harvests persist under its defining key via
-        // `import_funcs`/`import_file`, so harvested `FUNC`s resolve
-        // their declared dependencies) with the harvested file on the
-        // context stack, so unit attribution matches the static pass
-        // and `unit_alias_targets(&key)` is populated when
-        // `resolve_script_params_for_unit` runs. Harvested FUNCs referencing
-        // host/file types via nested imports resolve instead of
-        // failing unknown. Ambient isolation: the caller's
-        // block/function scope and live call frames are parked so the
-        // harvested file's own top-level imports always land in its
-        // unit-top maps, never in a caller block frame that a later
-        // call floor would hide. Block-nested imports run when their
-        // block executes at init (with correct scopes), dead guards
-        // never run. Single owner (`walk_live_top_level`) shared with
+        // Seed the defining unit's root so unit-top `TYPE` aliases
+        // report live under `is_live_local_alias(&key, ...)` during
+        // the bound gate and later calls into harvested bodies.
+        // Whole-file imports seed via `ensure_module_init`; selective
+        // harvests never init, so the pre-pass seeds here. Idempotent.
+        cx.state.seed_unit_root(&key);
+        // Single lexical top-level pass first: each live `depth == 0`
+        // import runs once through the single executor below (the
+        // harvested file's own `TYPE` harvests persist under its
+        // defining key via `import_funcs`/`import_file`, so harvested
+        // `FUNC`s resolve their declared dependencies) with the
+        // harvested file on the context stack, so unit attribution
+        // matches the static pass and `unit_alias_targets(&key)` is
+        // populated before validation and registration. Harvested
+        // FUNCs referencing host/file types via nested imports
+        // resolve instead of failing unknown. Ambient isolation: the
+        // caller's block/function scope and live call frames are
+        // parked so the harvested file's own top-level imports always
+        // land in its unit-top maps, never in a caller block frame
+        // that a later call floor would hide. Block-nested imports
+        // run when their block executes at init (with correct
+        // scopes), dead guards never run. Single owner
+        // (`walk_live_top_level`) shared with
         // `resolve_own_type_harvests_inner`, evaluated against the
         // isolated seed envs (never caller ambient).
         cx.state.module_stack.push(Some(key.clone()));
@@ -374,6 +384,12 @@ pub(crate) fn import_funcs<P: ProcessManager>(
         cx.state.init_scope_depths = saved_init_depths;
         let _ = cx.state.module_stack.pop();
         pass_outcome?;
+        // Phase 1 (validate plus collect, zero `functions`
+        // mutation): every requested name resolves its live view,
+        // bound gate, and bound body into a staging vec. A later
+        // name failing leaves no partial registration behind: the
+        // registry stays untouched until every name validates.
+        let mut staged: Vec<StagedHarvest> = Vec::with_capacity(func_names.len());
         for name in func_names {
             // Harvest validity lives in `gate_harvested_name` (single
             // owner): unexported means private, undefined means no such
@@ -388,36 +404,61 @@ pub(crate) fn import_funcs<P: ProcessManager>(
             // Share the defining file's `top_funcs` body (allocated once
             // at load): harvesting clones the `Arc`, never the steps,
             // and borrows the spellings (no params/return clone per
-            // func). Falls back to a fresh `Arc` when the frame is
-            // absent (nested defs scanned from the loaded steps).
+            // func). Live-overload selection: disjoint guarded
+            // top-level `FUNC`s share one export name, so the first
+            // definition may be dead. Mirror dispatch (`live_top_func`):
+            // the last overload whose guard passes against the defining
+            // file's isolated seed envs wins. The pre-pass above
+            // evaluates nested-import guards against the same seed, so
+            // selection can never disagree with the recorded sites.
+            // Falls back to the first def (fail-closed at the gate)
+            // when no overload is live, preserving the previous
+            // skipped-consulted behavior instead of silently dropping.
             let Some(def) = cx
                 .state
                 .modules
                 .get(&key)
                 .and_then(|record| record.top_funcs.get(name))
-                .and_then(|defs| defs.first())
-                .map(|raw| HarvestedFuncView {
-                    params: raw.params.as_slice(),
-                    return_spelling: raw.return_spelling.as_str(),
-                    is_async: raw.is_async,
-                    body: Arc::clone(&raw.body),
-                    site: raw.site,
+                .and_then(|defs| {
+                    live_top_func(defs, &cx.state.seed)
+                        .or_else(|| defs.first())
+                        .map(|raw| HarvestedFuncView {
+                            is_async: raw.is_async,
+                            site: raw.site,
+                        })
+                })
+                .or_else(|| {
+                    steps
+                        .iter()
+                        .filter_map(|step| match &step.kind {
+                            StepKind::FuncDef {
+                                name: def_name,
+                                is_async,
+                                ..
+                            } if def_name == name
+                                && oxdock_parser::guard_option_allows(
+                                    step.guard.as_ref(),
+                                    &cx.state.seed,
+                                ) =>
+                            {
+                                Some(HarvestedFuncView {
+                                    is_async: *is_async,
+                                    site: super::type_binder::def_site_from_step(step),
+                                })
+                            }
+                            _ => None,
+                        })
+                        .next_back()
                 })
                 .or_else(|| {
                     steps.iter().find_map(|step| match &step.kind {
                         StepKind::FuncDef {
                             name: def_name,
-                            params,
-                            return_type,
                             is_async,
-                            body,
                             ..
                         } if def_name == name => Some(HarvestedFuncView {
-                            params: params.as_slice(),
-                            return_spelling: return_type.as_str(),
                             is_async: *is_async,
-                            body: Arc::from(body.as_slice()),
-                            site: super::type_binder::DefSite::from_step(step),
+                            site: super::type_binder::def_site_from_step(step),
                         }),
                         _ => None,
                     })
@@ -430,59 +471,87 @@ pub(crate) fn import_funcs<P: ProcessManager>(
             let super::native::ResolvedFuncSig {
                 params: resolved_params,
                 return_tag,
-            } = super::native::bound_func_sig_or_resolve_for_unit(
-                cx.state,
-                &super::native::FuncSigResolve {
-                    unit: &key,
-                    name,
-                    params: def.params,
-                    return_spelling: def.return_spelling,
-                    site: def.site,
-                },
-            )?;
+            } = super::native::bound_func_sig_for_unit(cx.state, &key, name, def.site)?;
+            // Bound-only registration: params and return come from the
+            // compile-once bound header gated unit-scoped, never from
+            // raw spellings. A miss fails closed above with no
+            // spelling fallback.
             // Owner-tagged with the module: calls resolve names against
-            // the shared store. Re-imports skip already-registered
-            // names, so shared views stay idempotent. The guard reads
-            // the canonical file key, never the importer alias. The
-            // bound body resolves through the same retained lookup the
-            // frame walk shares, so harvested calls dispatch bound.
-            // A miss is a binder bug and fails closed: no registration
-            // runs raw.
+            // the shared store. The bound body resolves through the
+            // same retained lookup the frame walk shares, so harvested
+            // calls dispatch bound. A miss is a binder bug and fails
+            // closed: no registration runs raw.
             let bound_body = cx
                 .state
                 .closure
                 .bound_func_body(&key, name, def.site)
                 .ok_or_else(|| import_diag::eval_closure_missing(&key))?;
+            // Canonical return spelling renders from the bound tag, so
+            // the registry never stores a raw spelling string.
+            let return_spelling = oxdock_types::render_structural(&return_tag);
+            staged.push(StagedHarvest {
+                name: name.clone(),
+                is_async: def.is_async,
+                site: def.site,
+                params: resolved_params,
+                return_tag,
+                return_spelling,
+                bound_body,
+            });
+        }
+        // Phase 2 (single-pass statefulness check): one walk over
+        // `steps` for the whole directive, never one per function.
+        // Phase 1 already ran the bound gate for every name, so a
+        // skipped-consulted import still fails with its gate key
+        // before the probe can preempt it; and the probe resolves the
+        // defining file's own harvested types through the recorded
+        // pre-pass sites. The file body never runs, so there is no
+        // initialized state for harvested funcs to observe. Import
+        // the file to share its module instead.
+        if !func_names.is_empty()
+            && let Some(offender) = super::static_check::harvest_touches_module(
+                cx.state,
+                &key,
+                steps.as_ref(),
+                func_names,
+            )
+            .map_err(|e| import_diag::import_failed_validation(path, e))?
+        {
+            return Err(import_diag::import_stateful_harvest(path, &offender));
+        }
+        // Phase 3 (commit): mutate `functions` only after the entire
+        // directive validates. Re-imports skip already-registered
+        // names, so shared views stay idempotent. The guard reads
+        // the canonical file key, never the importer alias.
+        for item in staged {
             match alias {
                 Some(_) => {
-                    let canonical = super::native::file_func_key(&key, name);
+                    let canonical = super::native::file_func_key(&key, &item.name);
                     if cx.state.functions.get(&canonical).is_none() {
                         cx.state.functions.define_file_func(
-                            name,
-                            &resolved_params,
-                            return_tag.clone(),
-                            def.return_spelling,
-                            def.is_async,
-                            Arc::clone(&def.body),
-                            bound_body,
+                            &item.name,
+                            &item.params,
+                            item.return_tag.clone(),
+                            &item.return_spelling,
+                            item.is_async,
+                            item.bound_body,
                             &key,
-                            def.site,
+                            item.site,
                         )?;
                     }
                 }
                 None => {
-                    if cx.state.functions.get(name).is_none() {
+                    if cx.state.functions.get(&item.name).is_none() {
                         cx.state.functions.define_script(
-                            name,
-                            &resolved_params,
-                            return_tag.clone(),
-                            def.return_spelling,
-                            def.is_async,
-                            Arc::clone(&def.body),
-                            bound_body,
-                            Some(&key),
+                            &item.name,
+                            &item.params,
+                            item.return_tag.clone(),
+                            &item.return_spelling,
+                            item.is_async,
+                            item.bound_body,
+                            Some(key.as_str()),
                             None,
-                            def.site,
+                            item.site,
                         )?;
                     }
                 }
@@ -1028,14 +1097,10 @@ fn ensure_module_init<P: ProcessManager>(
                 .steps
                 .get(key)
                 .ok_or_else(|| super::diagnostics::eval_closure_missing(key))?;
-            if super::type_binder::bound_leaf_count(bound) != steps.len() {
-                return Err(super::diagnostics::eval_closure_missing_scope_diverged());
-            }
             super::steps::execute_bound_program(super::steps::BoundProgramArgs {
                 state: cx.state,
                 process: cx.process,
                 bound,
-                steps,
                 stdin: cx.stdin.clone(),
                 expose_stdin: false,
                 out: cx.out.clone(),
@@ -1220,65 +1285,106 @@ pub(crate) fn import_file<P: ProcessManager>(
     // Runs after init (or on the cached path with the populated maps)
     // so signatures referencing the file's own imports resolve.
     {
-        let func_exported: std::collections::HashSet<&str> =
-            exports.funcs.iter().map(|e| e.as_str()).collect();
-        for step in steps.iter() {
-            if let StepKind::FuncDef {
-                name,
-                params,
-                return_type,
-                is_async,
-                body,
-                ..
-            } = &step.kind
-                && func_exported.contains(name.as_str())
+        // Live-overload registration: disjoint guarded top-level
+        // `FUNC`s share one export name, so the first parsed step may
+        // be dead. The executed definition (sealed jail from
+        // `ensure_module_init`) wins; without a sealed def, the last
+        // overload whose guard passes against the module's initialized
+        // envs wins. Registering the first step unconditionally would
+        // bind the dead overload and fail its gate. Falls back to the
+        // first parsed step (fail-closed at the gate) when no overload
+        // is live, preserving the previous behavior for all-dead
+        // definitions instead of silently dropping the export.
+        let init_envs = cx
+            .state
+            .modules
+            .get(&key)
+            .and_then(|record| record.init.as_ref())
+            .map(|init| std::sync::Arc::clone(&init.envs));
+        for name in exports.funcs.iter() {
+            {
+                let canonical = super::native::file_func_key(&key, name);
+                if cx.state.functions.get(&canonical).is_some() {
+                    continue;
+                }
+            }
+            let selected: Option<(bool, super::type_binder::DefSite)> = cx
+                .state
+                .modules
+                .get(&key)
+                .and_then(|record| record.top_funcs.get(name))
+                .and_then(|defs| {
+                    if let Some(raw) = defs.iter().rev().find(|raw| raw.jail.is_some()) {
+                        return Some((raw.is_async, raw.site));
+                    }
+                    init_envs.as_ref().and_then(|envs| {
+                        live_top_func(defs, &**envs).map(|raw| (raw.is_async, raw.site))
+                    })
+                })
+                .or_else(|| {
+                    init_envs.as_ref().and_then(|envs| {
+                        steps
+                            .iter()
+                            .filter_map(|step| match &step.kind {
+                                StepKind::FuncDef {
+                                    name: def_name,
+                                    is_async,
+                                    ..
+                                } if def_name == name
+                                    && oxdock_parser::guard_option_allows(
+                                        step.guard.as_ref(),
+                                        &**envs,
+                                    ) =>
+                                {
+                                    Some((*is_async, super::type_binder::def_site_from_step(step)))
+                                }
+                                _ => None,
+                            })
+                            .next_back()
+                    })
+                })
+                .or_else(|| {
+                    steps.iter().find_map(|step| match &step.kind {
+                        StepKind::FuncDef {
+                            name: def_name,
+                            is_async,
+                            ..
+                        } if def_name == name => {
+                            Some((*is_async, super::type_binder::def_site_from_step(step)))
+                        }
+                        _ => None,
+                    })
+                });
+            let Some((is_async, site)) = selected else {
+                continue;
+            };
             {
                 let canonical = super::native::file_func_key(&key, name);
                 if cx.state.functions.get(&canonical).is_none() {
+                    // Bound-only registration (Cut 5b): the site comes
+                    // from the live definition, but params and return come
+                    // from the compile-once bound signature. A miss
+                    // fails closed: no spelling re-resolve.
                     let super::native::ResolvedFuncSig {
                         params: resolved_params,
                         return_tag,
-                    } = super::native::bound_func_sig_or_resolve_for_unit(
-                        cx.state,
-                        &super::native::FuncSigResolve {
-                            unit: &key,
-                            name,
-                            params,
-                            return_spelling: return_type,
-                            site: super::type_binder::DefSite::from_step(step),
-                        },
-                    )?;
+                    } = super::native::bound_func_sig_for_unit(cx.state, &key, name, site)?;
                     // Share the defining file's `top_funcs` body for this
-                    // exact definition site (allocated once at load),
-                    // instead of cloning the step vector per import. The
-                    // bound body resolves through the same retained
-                    // lookup the frame walk shares, so file calls
-                    // dispatch bound.
-                    let shared = cx
-                        .state
-                        .modules
-                        .get(&key)
-                        .and_then(|record| record.top_funcs.get(name))
-                        .and_then(|defs| {
-                            defs.iter().find(|raw| {
-                                raw.site == super::type_binder::DefSite::from_step(step)
-                            })
-                        })
-                        .map(|raw| Arc::clone(&raw.body))
-                        .unwrap_or_else(|| Arc::from(body.as_slice()));
-                    let site = super::type_binder::DefSite::from_step(step);
+                    // exact definition site. The bound body resolves
+                    // through the same retained lookup the frame walk
+                    // shares, so file calls dispatch bound.
                     let bound_body = cx
                         .state
                         .closure
                         .bound_func_body(&key, name, site)
                         .ok_or_else(|| import_diag::eval_closure_missing(&key))?;
+                    let return_spelling = oxdock_types::render_structural(&return_tag);
                     cx.state.functions.define_file_func(
                         name,
                         &resolved_params,
                         return_tag,
-                        return_type,
-                        *is_async,
-                        shared,
+                        &return_spelling,
+                        is_async,
                         bound_body,
                         &key,
                         site,
@@ -1290,17 +1396,23 @@ pub(crate) fn import_file<P: ProcessManager>(
                     // so qualified calls restore the same site as frame-walk
                     // hits. The frame holds the jail sealed during init;
                     // the canonical starts `None` by construction.
+                    // Prefer the selected overload's own jail so a dead
+                    // overload's jail (none: it never executed) can never
+                    // leak onto the live registration.
                     if let Some(tops) = cx
                         .state
                         .modules
                         .get(&key)
                         .and_then(|record| record.top_funcs.get(name))
                     {
-                        for raw in tops {
-                            if let Some(jail) = raw.jail.clone() {
-                                cx.state.functions.seal_canonical_jail(&canonical, jail);
-                                break;
-                            }
+                        let jailed = tops
+                            .iter()
+                            .find(|raw| raw.site == site && raw.jail.is_some())
+                            .or_else(|| tops.iter().find(|raw| raw.jail.is_some()));
+                        if let Some(raw) = jailed
+                            && let Some(jail) = raw.jail.clone()
+                        {
+                            cx.state.functions.seal_canonical_jail(&canonical, jail);
                         }
                     }
                 }
@@ -1340,6 +1452,9 @@ pub struct ClosureFile {
     pub path: String,
     pub dir: GuardedPath,
     pub steps: Arc<[Step]>,
+    /// Bound mirror of `steps`, backfilled by `compile_closure` once
+    /// every file unit binds. Empty during expansion.
+    pub bound_steps: Arc<[super::type_binder::BoundStep]>,
     pub exports: Exports,
     pub sites: Vec<ClosureSite>,
 }
@@ -1418,36 +1533,62 @@ pub(crate) fn child_bodies(kind: &StepKind) -> Vec<&[Step]> {
         }
         _ => Vec::new(),
     };
-    // Inline blocks run in the enclosing dynamic scope, so their
-    // contents belong to the enclosing walk, exactly like child
-    // bodies above. Only direct child expressions are inspected;
-    // blocks nested deeper inside collection literals never contain
-    // imports. (`Return` boxes its expression; the rest do not.)
-    match kind {
-        StepKind::Bind {
-            rhs: oxdock_parser::BindRhs::Expr(expr),
-            ..
+    // Expression-inline blocks lower as steps at runtime, so the walk
+    // binds them before arm bodies, matching the lowering's
+    // all-exprs-then-bodies order. Only top-level blocks are listed
+    // here (a block interior walks recursively when its body is
+    // visited); deeper nesting inside collection literals is collected
+    // through the same immediate-expression order the lowering
+    // consumes, so `(0, 0)` repeats resolve in walk order.
+    let mut expr_blocks: Vec<&[Step]> = Vec::new();
+    kind.walk_exprs(&mut |expr| collect_top_block_bodies(expr, &mut expr_blocks));
+    if !expr_blocks.is_empty() {
+        let mut full = std::mem::take(&mut expr_blocks);
+        full.extend(out);
+        out = full;
+    }
+    // Legacy direct shapes stay covered by the generic collector above
+    // (`Bind`/`Set`/`Return`/`Call` direct blocks ride `walk_exprs`),
+    // so no second push here: one owner for expression blocks.
+    out
+}
+
+/// Top-level inline block bodies inside one immediate expression:
+/// a direct `Block` names its body and stops (its interior walks
+/// recursively), while composite expressions recurse into their
+/// children in the same order the lowering consumes them.
+pub(crate) fn collect_top_block_bodies<'a>(
+    expr: &'a oxdock_parser::Expr,
+    out: &mut Vec<&'a [oxdock_parser::Step]>,
+) {
+    match expr {
+        oxdock_parser::Expr::Block(body) => {
+            out.push(body);
         }
-        | StepKind::Set { expr, .. } => {
-            if let oxdock_parser::Expr::Block(body) = expr {
-                out.push(body);
-            }
-        }
-        StepKind::Return { expr, .. } => {
-            if let oxdock_parser::Expr::Block(body) = expr.as_ref() {
-                out.push(body);
-            }
-        }
-        StepKind::Call { args, .. } => {
+        oxdock_parser::Expr::Call { args, .. } => {
             for arg in args {
-                if let oxdock_parser::Expr::Block(body) = arg {
-                    out.push(body);
-                }
+                collect_top_block_bodies(arg, out);
             }
         }
+        oxdock_parser::Expr::List(items) => {
+            for item in items {
+                collect_top_block_bodies(item, out);
+            }
+        }
+        oxdock_parser::Expr::Map(entries) => {
+            for (_, value) in entries {
+                collect_top_block_bodies(value, out);
+            }
+        }
+        oxdock_parser::Expr::Compare { left, right, .. }
+        | oxdock_parser::Expr::Arithmetic { left, right, .. }
+        | oxdock_parser::Expr::Logical { left, right, .. } => {
+            collect_top_block_bodies(left, out);
+            collect_top_block_bodies(right, out);
+        }
+        oxdock_parser::Expr::Not(inner) => collect_top_block_bodies(inner, out),
         _ => {}
     }
-    out
 }
 
 /// Record an import site, deduping identical sites (diamonds share one
@@ -1475,6 +1616,7 @@ pub(crate) fn record_site(
             path,
             dir: target.nested.clone(),
             steps: Arc::clone(&target.body),
+            bound_steps: Arc::from([]),
             exports: target.exports.clone(),
             sites: vec![site],
         }),
@@ -1600,19 +1742,17 @@ fn load_file<P: ProcessManager>(
     let table = state.module_table.clone();
     let mut reserved = super::native::builtin_function_names();
     reserved.extend(table.reserved_base_names());
-    let parsed = oxdock_parser::parse_script_with_modules_and_exports(
-        text,
-        crate::lower_command,
-        reserved,
-        table,
-    )
-    .map_err(|e| import_diag::import_parse_failed(path, &e))?;
+    // Cut 5b seam: module source parses through the binder-owned
+    // entry, never by naming the parser directly from the executor.
+    let parsed = super::type_binder::parse_import_module(text, reserved, table)
+        .map_err(|e| import_diag::import_parse_failed(path, &e))?;
     let top_funcs = collect_top_funcs(&parsed.steps);
     let shared: Arc<[Step]> = Arc::from(parsed.steps);
     state.modules.insert(
         key,
         super::state::ModuleRecord {
             steps: Arc::clone(&shared),
+            bound_steps: Arc::from([]),
             exports: parsed.exports.clone(),
             init: None,
             top_funcs,
@@ -1692,7 +1832,6 @@ pub(super) fn collect_top_funcs(steps: &[Step]) -> HashMap<String, Vec<RawFuncDe
             params,
             return_type,
             is_async,
-            body,
             ..
         } = &step.kind
         {
@@ -1700,10 +1839,9 @@ pub(super) fn collect_top_funcs(steps: &[Step]) -> HashMap<String, Vec<RawFuncDe
                 params: params.clone(),
                 return_spelling: return_type.clone(),
                 is_async: *is_async,
-                body: Arc::from(body.as_slice()),
                 guard: step.guard.clone(),
                 jail: None,
-                site: super::type_binder::DefSite::from_step(step),
+                site: super::type_binder::def_site_from_step(step),
             });
         }
     }

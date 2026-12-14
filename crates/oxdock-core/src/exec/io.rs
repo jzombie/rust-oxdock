@@ -251,8 +251,10 @@ pub type PushManifestSink = Arc<Mutex<Vec<(String, String)>>>;
 /// `REMOTE` step bails naming the NET plugin.
 pub type RemoteRunnerArc = Arc<dyn super::remote::RemoteRunner>;
 
-/// Standard chunk size for all I/O handlers.
-pub const CHUNK_SIZE: usize = 8192;
+/// Standard chunk size for all I/O handlers. The single spelling
+/// lives in the executor; this re-export keeps every
+/// `super::io::CHUNK_SIZE` path resolving.
+pub use oxdock_exec::io::CHUNK_SIZE;
 
 /// Minimum ring buffer capacity. Actual capacity scales with needle length.
 const MIN_RING_CAPACITY: usize = 1024;

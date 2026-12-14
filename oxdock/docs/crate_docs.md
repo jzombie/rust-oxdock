@@ -8,7 +8,7 @@ Platform gating selects OS-specific steps, and remote targets bind over any stdi
 
 The syntax is line-oriented with optional semicolon terminators and a static type system checking scripts before the first step runs. Plain Rust functions become script functions with one attribute: `#[oxdock_func]` exports them into namespaced modules scripts call as `DEMO::NAME(...)`. See [Extending OxDock from Rust](#extending-oxdock-from-rust).
 
-[Documentation](https://docs.rs/oxdock/0.51.0-alpha/oxdock/)
+[Documentation](https://docs.rs/oxdock/0.52.0-alpha/oxdock/)
 
 ## Dynamically embed assets at compile time
 
@@ -102,8 +102,8 @@ let steps: Vec<oxdock_parser::Step> = oxdock! {
     LET $a: STRING = READ dist/alpha.txt
     LET $b: STRING = READ dist/beta.txt
     LET $p: STRING = READ dist/picked.txt
-    ASSERT_EQ $a "alpha OxDock 0.51.0-alpha"
-    ASSERT_EQ $b "beta OxDock 0.51.0-alpha"
+    ASSERT_EQ $a "alpha OxDock 0.52.0-alpha"
+    ASSERT_EQ $b "beta OxDock 0.52.0-alpha"
     ASSERT_EQ $p "alpha"
 };
 
@@ -115,7 +115,7 @@ let resolver = PathResolver::new(root.as_path(), root.as_path()).expect("resolve
 let out = root.join("dist/alpha.txt").expect("out path");
 assert_eq!(
     resolver.read_to_string(&out).expect("read out"),
-    "alpha OxDock 0.51.0-alpha"
+    "alpha OxDock 0.52.0-alpha"
 );
 ```
 
@@ -1962,6 +1962,14 @@ LET $t: BOOL = "TRUE"
 ASSERT_EQ $t true
 LET $f: BOOL = "no"
 ASSERT_EQ $f false
+
+# The words guards pass on still coerce to false here:
+# presence and parsing are separate layers.
+LET $word_false: BOOL = "false"
+ASSERT_EQ $word_false false
+
+LET $word_zero: BOOL = "0"
+ASSERT_EQ $word_zero false
 ```
 
 **Example: bool coercion rejects empty**
@@ -3931,6 +3939,40 @@ ENV PROXY_PORT=23791
 
 ASSERT_CONTAINS $o "23791"
 ```
+
+**Example: env guard presence**
+
+```oxdock
+# Bare guards test presence, not truth: empty fails,
+# every non-empty string passes, even `false` and `0`.
+ENV EMPTY_VALUE = ""
+ENV FALSE_WORD = "false"
+ENV ZERO_WORD = "0"
+
+# Empty is absent, so this write is skipped.
+[env:EMPTY_VALUE] ECHO should-not-appear
+
+# Non-empty words run, even when they look boolean or numeric.
+[env:FALSE_WORD] ECHO falsy-passes
+[env:ZERO_WORD] ECHO zero-passes
+
+# Negation inverts presence, so the empty case runs here.
+[not(env:EMPTY_VALUE)] ECHO negated-passes
+
+# Exact stdout proves the skipped guard never emitted.
+ASSERT_EQ stdout "falsy-passes\nzero-passes\nnegated-passes\n"
+```
+
+**Example: undeclared env guard fails**
+
+```oxdock expect_error:"env:OXDOCK_DOC_NO_SUCH_GUARD"
+# Guard names need the same declaration as reads: no
+# ENV or INHERIT_ENV declares this name, so the static
+# gate fails closed before anything runs.
+[env:OXDOCK_DOC_NO_SUCH_GUARD] ECHO never-runs
+```
+
+**Expected error:** `env:OXDOCK_DOC_NO_SUCH_GUARD`
 
 
 ### INHERIT_ENV

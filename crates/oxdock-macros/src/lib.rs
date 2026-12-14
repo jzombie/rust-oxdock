@@ -1718,16 +1718,14 @@ fn emit_step(step: &Step, interp: &[(proc_macro2::Ident, usize)]) -> proc_macro2
         None => quote! { None },
     };
     let kind = emit_stepkind(&step.kind, interp);
-    let scope_enter = step.scope_enter;
-    let scope_exit = step.scope_exit;
+    let (scope_enter, scope_exit) = step.scope.__macro_counts();
     let line = step.line;
     let col = step.col;
     quote! {
         oxdock_parser::Step {
             guard: #guard,
             kind: #kind,
-            scope_enter: #scope_enter,
-            scope_exit: #scope_exit,
+            scope: oxdock_parser::ScopeMarkers::__from_macro(#scope_enter, #scope_exit),
             line: #line,
             col: #col,
         }
@@ -2081,8 +2079,7 @@ mod tests {
             body: vec![Step {
                 guard: None,
                 kind: StepKind::Run(Arg::String("echo hi".to_string(), false)),
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }],
@@ -2152,8 +2149,7 @@ mod tests {
             rhs: oxdock_parser::BindRhs::Async(vec![Step {
                 guard: None,
                 kind: StepKind::Echo(Arg::String("hi".to_string(), false)),
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }]),
@@ -2175,8 +2171,7 @@ mod tests {
         let step = Step {
             guard: None,
             kind: timeout_kind("2s"),
-            scope_enter: 1,
-            scope_exit: 1,
+            scope: oxdock_parser::ScopeMarkers::__from_macro(1, 1),
             line: 0,
             col: 0,
         };

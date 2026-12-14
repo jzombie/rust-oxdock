@@ -135,7 +135,7 @@ use super::{
     ExecState, FuncMeta, FuncParam, diagnostics as check_diag,
     import::{ClosureFile, ClosureSite},
     required_arity,
-    type_binder::DefSite,
+    type_binder::{DefSite, def_site_from_step},
 };
 
 /// Maximum expression nesting and nested-body descent. Parser-bounded
@@ -626,7 +626,7 @@ pub(crate) fn harvest_touches_module<P: ProcessManager>(
                 return_type: return_type.clone(),
                 is_async: *is_async,
                 body: body.clone(),
-                site: DefSite::from_step(step),
+                site: def_site_from_step(step),
             }),
             _ => None,
         }) else {
@@ -2856,7 +2856,7 @@ fn collect_body_scopes_lowered(
                         UnitFuncSite::new(
                             module_key.to_string(),
                             name.clone(),
-                            DefSite::from_step(step),
+                            def_site_from_step(step),
                         ),
                         unit_top.clone(),
                     );
@@ -3461,7 +3461,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// block-local `IMPORT`s resolve via `effective_alias_targets`
     /// at walk sites; this top-level entry covers collection and
     /// other unit-top-only paths.
-    fn resolve_tag(&self, name: &str) -> DiagnosticResult<TypeTag> {
+    fn resolve_static_tag(&self, name: &str) -> DiagnosticResult<TypeTag> {
         resolve_static_unit_tag(
             self.exec,
             &self.active_unit,
@@ -3484,7 +3484,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
     /// `visible_harvest_entries_for_unit`), so `LIST<T>`, unions,
     /// and sibling branches resolve each scope's own shape instead
     /// of the frozen first shape.
-    fn resolve_tag_in_env(&self, env: &Env, name: &str) -> DiagnosticResult<TypeTag> {
+    fn resolve_static_tag_in_env(&self, env: &Env, name: &str) -> DiagnosticResult<TypeTag> {
         let visible = env.visible_harvests();
         let entries = harvest_entries_from_shapes(&env.visible_harvest_shapes());
         self.exec.type_env.resolve_tag_with_targets_visible(
@@ -4145,7 +4145,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             self.harvest_bindings.get(&self.active_unit),
         )?;
         let declared = self
-            .resolve_tag(return_type)
+            .resolve_static_tag(return_type)
             .map_err(|err| check_diag::check_func_tag(name, err))?;
         self.exec
             .check_return_tag(&format!("function `{name}` returns"), &declared)
@@ -4258,7 +4258,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     *is_async,
                     body,
                     Some(file.key.as_str()),
-                    DefSite::from_step(step),
+                    def_site_from_step(step),
                 )?;
                 self.harvest_first.insert(key, info);
             }
@@ -4289,7 +4289,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 *is_async,
                 body,
                 module,
-                DefSite::from_step(step),
+                def_site_from_step(step),
             )?;
             self.home_funcs
                 .entry((owner.to_string(), name.clone()))
@@ -4403,7 +4403,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 *is_async,
                 body,
                 module,
-                DefSite::from_step(step),
+                def_site_from_step(step),
             )?;
             return Ok(());
         }
@@ -4546,7 +4546,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                                     *is_async,
                                     body,
                                     Some(module),
-                                    DefSite::from_step(step),
+                                    def_site_from_step(step),
                                 )?;
                             }
                             None => {
@@ -4564,7 +4564,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                                     *is_async,
                                     body,
                                     Some(module),
-                                    DefSite::from_step(step),
+                                    def_site_from_step(step),
                                 )?;
                             }
                         }
@@ -4928,7 +4928,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             loops: scope.loops,
             switches: scope.switches,
             site,
-            pos: DefSite::from_step(step),
+            pos: def_site_from_step(step),
             idx: visible_idx,
         };
         let scope = &scoped;
@@ -5644,14 +5644,14 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
             } => {
                 self.infer_expr(in_expr, env, scope, idx, depth + 1)?;
                 let val_tag = self
-                    .resolve_tag_in_env(env, var_type)
+                    .resolve_static_tag_in_env(env, var_type)
                     .map_err(|err| check_diag::check_step_wrap(idx + 1, err))?;
                 let mut fork = env.fork();
                 fork.insert_top(clean_var(var), val_tag, step.guard.as_ref());
                 if let Some(key) = key_var {
                     let key_tag = match key_type {
                         Some(name) => self
-                            .resolve_tag_in_env(env, name)
+                            .resolve_static_tag_in_env(env, name)
                             .map_err(|err| check_diag::check_step_wrap(idx + 1, err))?,
                         None => TypeTag::Int,
                     };
@@ -5700,7 +5700,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     Some(&entries),
                 )?;
                 let declared = self
-                    .resolve_tag_in_env(env, return_type)
+                    .resolve_static_tag_in_env(env, return_type)
                     .map_err(|err| check_diag::check_func_tag(name, err))?;
                 self.exec
                     .check_return_tag(&format!("function `{name}` returns"), &declared)
@@ -5719,7 +5719,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                     body: body.clone(),
                     module: env.module.as_ref().map(|scope| scope.key.clone()),
                     name: name.clone(),
-                    site: DefSite::from_step(step),
+                    site: def_site_from_step(step),
                 };
                 // Register before validating the body: later steps in
                 // this walk resolve the nested def (mirroring runtime
@@ -5753,7 +5753,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
                 // reports HANDLE-headed before VOID position. No
                 // per-form restatement of the tag gate or const branch.
                 let tag = self
-                    .resolve_tag_in_env(env, decl_type)
+                    .resolve_static_tag_in_env(env, decl_type)
                     .map_err(|err| check_diag::check_step_wrap(idx + 1, err))?;
                 match rhs {
                     oxdock_parser::BindRhs::Expr(expr) => {
@@ -6252,8 +6252,7 @@ impl<'a, P: ProcessManager> Checker<'a, P> {
         let step = Step {
             guard: None,
             kind: cmd.clone(),
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: outer.line,
             col: outer.col,
         };
@@ -7476,8 +7475,7 @@ mod tests {
             super::super::closure::LoweredStep::Leaf(Box::new(Step {
                 guard: None,
                 kind: StepKind::Break,
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }))
@@ -7499,8 +7497,7 @@ mod tests {
                         args: Vec::new(),
                     }),
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             })),
@@ -7537,24 +7534,20 @@ mod tests {
                     body: Vec::new(),
                     docs: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line,
                 col: 0,
             }
         }
-        fn marker(enter: usize, exit: usize) -> Step {
-            Step {
-                guard: None,
-                kind: StepKind::Break,
-                scope_enter: enter,
-                scope_exit: exit,
-                line: 0,
-                col: 0,
-            }
+        fn marker_pair() -> Vec<Step> {
+            // Block delimiters come from the parser (the only marker
+            // owner): a two-step guard block folds to open and close.
+            crate::parse_script("[env:A] {\nBREAK\nBREAK\n}").expect("delimiters parse")
         }
         let dead = static_bool("false");
         assert!(!oxdock_parser::guard_satisfiable(&dead));
+        let mut delim = marker_pair().into_iter();
+        let (open, close) = (delim.next().expect("open"), delim.next().expect("close"));
         let top = Step {
             guard: None,
             kind: StepKind::FuncDef {
@@ -7565,16 +7558,15 @@ mod tests {
                 body: vec![func_step("NESTED", 2)],
                 docs: None,
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: oxdock_parser::ScopeMarkers::NONE,
             line: 1,
             col: 0,
         };
         let steps = vec![
             top,
-            marker(1, 0),
+            open,
             func_step("INNER", 3),
-            marker(0, 1),
+            close,
             Step {
                 guard: None,
                 kind: StepKind::If {
@@ -7585,8 +7577,7 @@ mod tests {
                     else_ifs: Vec::new(),
                     else_body: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             },
@@ -7600,8 +7591,7 @@ mod tests {
                     body: Vec::new(),
                     docs: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 7,
                 col: 0,
             },
@@ -7669,8 +7659,7 @@ mod tests {
                         name: "$other".to_string(),
                     }),
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             }))
@@ -7727,8 +7716,7 @@ mod tests {
                     body: Vec::new(),
                     docs: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line,
                 col: 0,
             }
@@ -7749,8 +7737,7 @@ mod tests {
                     else_ifs: Vec::new(),
                     else_body: None,
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             },
@@ -7760,8 +7747,7 @@ mod tests {
                     duration: oxdock_parser::Arg::String("1s".to_string(), false),
                     body: vec![func_step("TIMEOUT_NESTED", 5)],
                 },
-                scope_enter: 0,
-                scope_exit: 0,
+                scope: oxdock_parser::ScopeMarkers::NONE,
                 line: 0,
                 col: 0,
             },

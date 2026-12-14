@@ -17,7 +17,11 @@ development = []
 build = []
 
 [features]
-test-harness = ["oxdock-fs/mock-fs", "oxdock-process/mock-process"]
+test-harness = [
+    "oxdock-exec/test-harness",
+    "oxdock-fs/mock-fs",
+    "oxdock-process/mock-process",
+]
 
 [dependencies]
 anyhow.workspace = true
@@ -26,13 +30,16 @@ flate2.workspace = true
 indoc.workspace = true
 lexopt.workspace = true
 line-ending.workspace = true
+oxdock-binder.workspace = true
 oxdock-diagnostics.workspace = true
+oxdock-exec.workspace = true
 oxdock-fs.workspace = true
 oxdock-func-macro.workspace = true
 oxdock-parser.workspace = true
 oxdock-pipe.workspace = true
 oxdock-process.workspace = true
 oxdock-pty.workspace = true
+oxdock-types.workspace = true
 oxdock-utils.workspace = true
 rand.workspace = true
 regex.workspace = true
@@ -44,6 +51,7 @@ toml.workspace = true
 
 [dev-dependencies]
 indoc.workspace = true
+oxdock-exec = { workspace = true, features = ["test-harness"] }
 oxdock-fs = { workspace = true, features = ["mock-fs"] }
 oxdock-pipe.workspace = true
 oxdock-process = { workspace = true, features = ["mock-process"] }

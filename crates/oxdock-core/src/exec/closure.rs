@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use oxdock_diagnostics::{DiagnosticResult, Span};
 use oxdock_parser::{
-    GuardExpr, ModuleTable, Step, StepImportKind, StepImportParts, StepKind, TypeTag,
+    GuardExpr, ModuleTable, ScopeFold, Step, StepImportKind, StepImportParts, StepKind, TypeTag,
 };
 
 use super::diagnostics as import_diag;
@@ -747,75 +747,54 @@ struct BlockMeta {
     site: super::type_binder::DefSite,
 }
 
-/// Flat-marker top-level steps: single owner for the import
-/// pre-pass depth arithmetic. Add-enter, test zero, then sub-exit,
-/// so a single-step block (`scope_enter` and `scope_exit` on one
-/// step) reads nested while the following sibling restores zero,
-/// and an unclosed `scope_enter` tail stays non-top-level. Excess
-/// `scope_exit` clamps at zero via `saturating_sub`, so an
-/// unbalanced close reads top-level like the parser-emitted tail
-/// after it: callers must only feed balanced parser output, and
-/// `lower_blocks` below owns that folding separately.
+/// Flat-marker top-level steps: thin wrapper over the parser-owned
+/// fold (`oxdock_parser::flat_top_level_steps` is the single owner
+/// for the import pre-pass depth arithmetic). Add-enter, test zero,
+/// then sub-exit, so a single-step block reads nested while the
+/// following sibling restores zero, and an unclosed tail stays
+/// non-top-level. Excess closes clamp at zero.
 pub(crate) fn flat_top_level_steps(steps: &[Step]) -> impl Iterator<Item = &Step> {
-    let mut depth: usize = 0;
-    steps.iter().filter(move |step| {
-        depth = depth.saturating_add(step.scope_enter);
-        let top = depth == 0;
-        depth = depth.saturating_sub(step.scope_exit);
-        top
-    })
+    oxdock_parser::flat_top_level_steps(steps)
 }
 
 pub fn lower_blocks(steps: &[Step]) -> Vec<LoweredStep> {
     use super::type_binder::DefSite;
     let mut stack: Vec<Vec<LoweredStep>> = vec![Vec::new()];
     let mut block_meta: Vec<BlockMeta> = Vec::new();
-    for step in steps {
-        for _ in 0..step.scope_enter {
-            stack.push(Vec::new());
-            block_meta.push(BlockMeta {
-                guard: None,
-                site: DefSite::from_step(step),
-            });
-        }
-        let mut leaf = step.clone();
-        leaf.scope_enter = 0;
-        leaf.scope_exit = 0;
-        if let Some(top) = stack.last_mut() {
-            top.push(LoweredStep::Leaf(Box::new(leaf)));
-        }
-        for _ in 0..step.scope_exit {
-            if stack.len() <= 1 {
-                break;
+    for event in oxdock_parser::fold_scope(steps) {
+        match event {
+            ScopeFold::Enter { line, col } => {
+                stack.push(Vec::new());
+                block_meta.push(BlockMeta {
+                    guard: None,
+                    site: DefSite::new(line, col),
+                });
             }
-            let body = stack.pop().unwrap_or_default();
-            let meta = block_meta.pop().unwrap_or(BlockMeta {
-                guard: None,
-                site: DefSite::from_step(step),
-            });
-            let block = LoweredStep::Block {
-                guard: meta.guard,
-                body,
-                site: meta.site,
-            };
-            if let Some(top) = stack.last_mut() {
-                top.push(block);
+            ScopeFold::Leaf(step) => {
+                let mut leaf = step.clone();
+                leaf.clear_scope_markers();
+                if let Some(top) = stack.last_mut() {
+                    top.push(LoweredStep::Leaf(Box::new(leaf)));
+                }
             }
-        }
-    }
-    while stack.len() > 1 {
-        let body = stack.pop().unwrap_or_default();
-        let meta = block_meta.pop().unwrap_or(BlockMeta {
-            guard: None,
-            site: DefSite::unknown(),
-        });
-        let block = LoweredStep::Block {
-            guard: meta.guard,
-            body,
-            site: meta.site,
-        };
-        if let Some(top) = stack.last_mut() {
-            top.push(block);
+            ScopeFold::Exit => {
+                if stack.len() <= 1 {
+                    continue;
+                }
+                let body = stack.pop().unwrap_or_default();
+                let meta = block_meta.pop().unwrap_or(BlockMeta {
+                    guard: None,
+                    site: DefSite::unknown(),
+                });
+                let block = LoweredStep::Block {
+                    guard: meta.guard,
+                    body,
+                    site: meta.site,
+                };
+                if let Some(top) = stack.last_mut() {
+                    top.push(block);
+                }
+            }
         }
     }
     stack.pop().unwrap_or_default()
@@ -845,7 +824,6 @@ pub struct ClosureGraph {
     pub visible: HashMap<UnitId, HashMap<String, ImportSiteSet>>,
     pub func_sigs: HashMap<UnitId, Vec<super::type_binder::BoundFuncSig>>,
     pub binds: HashMap<UnitId, Vec<super::type_binder::BoundBind>>,
-    pub type_aliases: HashMap<UnitId, Vec<super::type_binder::BoundTypeAlias>>,
     pub bound_exprs: HashMap<UnitId, Vec<super::type_binder::BoundVarRef>>,
     pub return_proofs: HashMap<UnitId, Vec<super::type_binder::FuncReturnProof>>,
 }
@@ -1193,7 +1171,7 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         state,
     )?;
     let BuiltClosure {
-        files,
+        mut files,
         blocks,
         directives,
         ..
@@ -1239,8 +1217,6 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
     let mut binds = HashMap::new();
     let mut templates = HashMap::new();
     let mut bound_steps: HashMap<UnitId, Vec<super::type_binder::BoundStep>> = HashMap::new();
-    let mut bound_blocks: HashMap<UnitId, Vec<super::type_binder::SitedBoundBlock>> =
-        HashMap::new();
     let mut type_aliases: HashMap<UnitId, Vec<super::type_binder::BoundTypeAlias>> = HashMap::new();
     let mut bound_exprs = HashMap::new();
     let mut return_proofs = HashMap::new();
@@ -1315,7 +1291,6 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         bound_exprs.insert(unit, program.refs);
         templates.insert(unit, program.templates);
         bound_steps.insert(unit, program.steps);
-        bound_blocks.insert(unit, program.blocks);
         return_proofs.insert(
             unit,
             super::type_binder::prove_unit_func_returns(lowered, &func_sigs[&unit], unit_scopes)?,
@@ -1392,11 +1367,6 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         for (unit, list) in &bound_steps {
             retained
                 .steps
-                .insert(retention_key(unit, &files)?, list.clone());
-        }
-        for (unit, list) in &bound_blocks {
-            retained
-                .bound_blocks
                 .insert(retention_key(unit, &files)?, list.clone());
         }
         for (unit, list) in &func_sigs {
@@ -1523,6 +1493,25 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         // installs and never clears (see `pop_scope`), so straight-line
         // runs project unit-top declarations from a live root.
         state.seed_unit_root(super::import::ENTRY_UNIT);
+        // Cut 5 seam: backfill the bound mirrors onto the module
+        // registry and the file table, so future callers read
+        // `bound_steps` instead of re-lowering `steps`.
+        for (idx, file) in files.iter_mut().enumerate() {
+            let unit = UnitId((idx as u32).saturating_add(1));
+            if let Some(bound) = bound_steps.remove(&unit) {
+                let shared: std::sync::Arc<[super::type_binder::BoundStep]> =
+                    std::sync::Arc::from(bound);
+                file.bound_steps = std::sync::Arc::clone(&shared);
+                if let Some(record) = state.modules.get_mut(&file.key) {
+                    record.bound_steps = shared;
+                }
+            }
+        }
+        if let Some(entry_bound) = bound_steps.remove(&UnitId::ENTRY)
+            && let Some(record) = state.modules.get_mut(super::import::ENTRY_UNIT)
+        {
+            record.bound_steps = std::sync::Arc::from(entry_bound);
+        }
     }
     Ok(ClosureGraph {
         files,
@@ -1535,7 +1524,6 @@ pub(crate) fn compile_closure<P: oxdock_process::ProcessManager>(
         visible,
         func_sigs,
         binds,
-        type_aliases,
         bound_exprs,
         return_proofs,
     })
@@ -1792,14 +1780,14 @@ impl DryRunWalker<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oxdock_parser::ScopeMarkers;
     use oxdock_parser::StepKind;
 
     fn leaf_step(kind: StepKind, enter: usize, exit: usize) -> Step {
         Step {
             guard: None,
             kind,
-            scope_enter: enter,
-            scope_exit: exit,
+            scope: ScopeMarkers::__from_macro(enter, exit),
             line: 0,
             col: 0,
         }
@@ -1844,8 +1832,7 @@ mod tests {
                 func_names: Vec::new(),
                 type_names: Vec::new(),
             },
-            scope_enter: 1,
-            scope_exit: 1,
+            scope: ScopeMarkers::__from_macro(1, 1),
             line: 0,
             col: 0,
         };
@@ -1856,8 +1843,7 @@ mod tests {
                 assert_eq!(body.len(), 1);
                 match &body[0] {
                     LoweredStep::Leaf(step) => {
-                        assert_eq!(step.scope_enter, 0);
-                        assert_eq!(step.scope_exit, 0);
+                        assert_eq!(step.scope, ScopeMarkers::NONE);
                     }
                     LoweredStep::Block { .. } => panic!("marker stays a leaf"),
                 }
@@ -1875,8 +1861,7 @@ mod tests {
         let step = |line: usize, enter: usize, exit: usize| Step {
             guard: None,
             kind: StepKind::Break,
-            scope_enter: enter,
-            scope_exit: exit,
+            scope: ScopeMarkers::__from_macro(enter, exit),
             line,
             col: 0,
         };
@@ -2484,8 +2469,7 @@ mod tests {
                 )],
                 docs: None,
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: ScopeMarkers::NONE,
             line: 0,
             col: 0,
         };
@@ -2514,8 +2498,7 @@ mod tests {
                 else_ifs: Vec::new(),
                 else_body: None,
             },
-            scope_enter: 0,
-            scope_exit: 0,
+            scope: ScopeMarkers::NONE,
             line: 0,
             col: 0,
         };
@@ -2566,6 +2549,7 @@ mod tests {
             path: "lib.oxfile".to_string(),
             dir,
             steps: std::sync::Arc::from(steps),
+            bound_steps: std::sync::Arc::from([]),
             exports: oxdock_parser::Exports {
                 funcs: Vec::new(),
                 types: Vec::new(),
@@ -2810,6 +2794,7 @@ mod tests {
                 path: key.to_string(),
                 dir: GuardedPath::new_root_from_str(".").expect("root"),
                 steps: std::sync::Arc::from(Vec::<Step>::new()),
+                bound_steps: std::sync::Arc::from([]),
                 exports: oxdock_parser::Exports {
                     funcs: Vec::new(),
                     types: Vec::new(),
@@ -3007,6 +2992,7 @@ mod tests {
                 path: key.to_string(),
                 dir: GuardedPath::new_root_from_str(".").expect("root"),
                 steps: std::sync::Arc::from(Vec::<Step>::new()),
+                bound_steps: std::sync::Arc::from([]),
                 exports: oxdock_parser::Exports {
                     funcs: Vec::new(),
                     types: Vec::new(),
@@ -3078,6 +3064,7 @@ mod tests {
                 path: key.to_string(),
                 dir: GuardedPath::new_root_from_str(".").expect("root"),
                 steps: std::sync::Arc::from(Vec::<Step>::new()),
+                bound_steps: std::sync::Arc::from([]),
                 exports: oxdock_parser::Exports {
                     funcs: Vec::new(),
                     types: Vec::new(),
