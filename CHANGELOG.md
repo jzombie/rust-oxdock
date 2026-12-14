@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [0.52.0-alpha] - 2026-12-14
+
+### Added
+
+- Cargo dependency lock for the bound-program geometry (#373): new `oxdock-binder` and `oxdock-exec` crates complete a five-layer build graph (`oxdock-types` -> `oxdock-parser` -> `oxdock-binder` -> `oxdock-exec` -> `oxdock-core`), and `oxdock-exec` no longer depends on `oxdock-parser`. Executor code that names a raw `Step`, `parse_spelling`, or fold helper fails to compile (`E0433`) regardless of names, and sealed `BoundProgram` handles can only be minted inside the binder crate (`bind_steps` is the sole public constructor; `BoundProgramView` borrows read-only). A manifest DAG test (`cargo_dag_locked`) plus the directory-scan fitness audits keep the layering pinned on every `cargo test --workspace` run, with rejection proofs run against both bypass shapes.
+- `HostModule::states_of_type::<T>()` generic accessor plus `PreRunCheck` runner verification in `oxdock-core`: service bindings are checked before the first step runs, with zero executor knowledge of parser types.
+
+### Changed
+
+- [breaking] Host Rust API only, scripts are unaffected: compile-time diagnostics live in `oxdock-binder` (map, alias, typing, static option, check, func, and import guards) and runtime diagnostics live in `oxdock-exec`. Every previous `super::diagnostics::*` path keeps resolving through core re-exports. `oxdock-core` keeps only the key definitions that cannot move (parser-failure passthroughs, native-helper wording, and core-position carriers).
+- [breaking] Host Rust API only, scripts are unaffected: `BoundProgram` construction is sealed. External code can no longer spell struct literals or crate-private minting functions (rejected as private by the compiler); bind through `oxdock_binder::bind_steps` and read through `BoundProgramView`.
+
 ## [0.51.0-alpha] - 2026-12-10
 
 ### Changed
