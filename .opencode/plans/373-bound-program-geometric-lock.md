@@ -3761,3 +3761,84 @@ for iteration declarations:
   `cargo clippy --workspace --all-targets --all-features
   -D warnings` clean, `RUSTDOCFLAGS="-D warnings" cargo
   doc --workspace --no-deps` clean.
+- Applied the §8.52 review follow-ups (AMEND): the
+  `import_bad_utf8` pins now assert exact message equality
+  against the rendered `err` text plus the `reason`-field
+  pin, and `FIELD_CHAIN` sits above `FIELD_CHILD` in the
+  executor field table.
+
+### 8.53 Thirty-first migration cut: import member guards into oxdock-exec (done, uncommitted)
+
+- Moved twelve key plus constructor pairs from two core
+  slices in `crates/oxdock-core/src/exec/diagnostics.rs`
+  into one contiguous block in the
+  `crates/oxdock-exec/src/diagnostics.rs` owner: the
+  import member guards (`missing_export`, spelling the
+  kind word bare for `FUNC` and prefixed otherwise;
+  `unknown_member`, `unknown_function`, `type_collision`,
+  `stateful_harvest`; `unknown_type` with its optional
+  by-value tag-resolution failure rendering the same mode
+  chained and bare; `failed_validation` taking its
+  underlying failure verbatim by value with no wrapper;
+  plus five `CONST` resolution singles, `const_no_alias`,
+  `const_hinted`, `const_unknown`, `const_uninitialized`,
+  and `const_is_let`). Every
+  `super::diagnostics::import_*` path for this block
+  resolves unchanged through the core re-export. All
+  twelve moves are byte-identical with zero retargets:
+  the block names no `super::` item and no parser item.
+  The executor now owns three hundred sixty-eight keys
+  with seventy-two field keys. Added five structured
+  field key mirrors in the executor to cover the moved
+  block (`alias`, `existing`, `kind`, `noun`,
+  `offender`), matching the core spellings.
+  `FIELD_PATH`, `FIELD_NAME`, `FIELD_HINT`,
+  `FIELD_TARGET`, `FIELD_REASON`, and every covered
+  keyword (`CONST`, `FUNC`, `IMPORT`, `LET`, `TYPE`)
+  already existed. Core keeps its own spellings for the
+  remaining constructors. No cross-crate invariant exists
+  because core builds these diagnostics only through the
+  re-exported constructors. The move orphans
+  `FIELD_KIND`, `FIELD_NOUN`, and `FIELD_OFFENDER` in core
+  (zero remaining uses), so all three are removed.
+  `import_const_ambiguous` stays in core with a documented
+  reason: it renders through
+  `super::native::const_ambiguous_message`, a helper the
+  executor does not own and which the binder-owned
+  `check_const_ambiguous_at` also shares, so it moves
+  only with the native module or the binder migration,
+  never alone, per the §8.50 `ambiguous_alias` precedent.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_exec::diagnostics`, alongside the existing
+  re-exports. The moved definitions are deleted from core.
+  Core message coverage now resolves through the re-export.
+- Broadened the executor module, crate, and core facade
+  summaries from `import load guards, the keyed` to
+  `import load, and import member guards, the keyed` so
+  the new block shares one label.
+- Tests in the executor: `executor_diagnostic_keys_are_distinct`
+  asserts all three hundred sixty-eight owned keys are
+  listed and pairwise distinct, and the new
+  `eval_import_member_messages_render_at_owner` asserts
+  the exact message plus structured fields for every one
+  of the twelve constructors (bare-versus-prefixed kind
+  pins on `missing_export` proving the in-ctor branch,
+  `Some` and `None` pins on `unknown_type` proving both
+  render modes, `reason`-field pins on `unknown_type`
+  (chained) and `failed_validation` (verbatim by value)
+  proving the whole failure rides the field,
+  `source().is_none()` pins on all twelve, no
+  parameterless ctors in this block). The choke-point
+  audit needs no new entry and the fitness test needs no
+  edit, per the §8.25 precedent.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 42 passed,
+  integration 1 passed), `cargo test -p oxdock-core --lib`
+  851 passed 0 failed, `cargo test -p oxdock-core --test
+  architectural_fitness` 22 passed,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test --workspace --tests --no-fail-fast`
+  green 3216 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features
+  -D warnings` clean, `RUSTDOCFLAGS="-D warnings" cargo
+  doc --workspace --no-deps` clean.

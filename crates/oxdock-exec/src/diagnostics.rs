@@ -8,8 +8,9 @@
 //! async, task, and await guards, assertion guards, math,
 //! with-io, stdin, flow, and capture guards, for-loop,
 //! std type, serialization, load, text, json handle,
-//! func registry, mcp, and import load guards, the keyed
-//! pipeline exit request, and the chunk-read failure.
+//! func registry, mcp, import load, and import member
+//! guards, the keyed pipeline exit request, and the
+//! chunk-read failure.
 //!
 //! One constructor per failure shape. Stable keys, structured
 //! fields, and whole-sentence templates. Call sites pass decoded
@@ -43,6 +44,7 @@ use oxdock_types::{
 
 /// Structured field keys used by the constructors below.
 const FIELD_ACTUAL: &str = "actual";
+const FIELD_ALIAS: &str = "alias";
 const FIELD_ALLOWED: &str = "allowed";
 const FIELD_ARGV: &str = "argv";
 const FIELD_BUDGET: &str = "budget";
@@ -59,6 +61,7 @@ const FIELD_DISPLAY: &str = "display";
 const FIELD_DST: &str = "dst";
 const FIELD_EMITTED: &str = "emitted";
 const FIELD_ENV: &str = "env";
+const FIELD_EXISTING: &str = "existing";
 const FIELD_EXPECTED: &str = "expected";
 const FIELD_FIELD: &str = "field";
 const FIELD_FLAG: &str = "flag";
@@ -74,6 +77,7 @@ const FIELD_INDEX: &str = "index";
 const FIELD_INPUT: &str = "input";
 const FIELD_KEY: &str = "key";
 const FIELD_KEYWORD: &str = "keyword";
+const FIELD_KIND: &str = "kind";
 const FIELD_KNOWN: &str = "known";
 const FIELD_LABEL: &str = "label";
 const FIELD_LEFT: &str = "left";
@@ -84,6 +88,8 @@ const FIELD_MIN: &str = "min";
 const FIELD_MODULE: &str = "module";
 const FIELD_NAME: &str = "name";
 const FIELD_NEEDLE: &str = "needle";
+const FIELD_NOUN: &str = "noun";
+const FIELD_OFFENDER: &str = "offender";
 const FIELD_OUT: &str = "out";
 const FIELD_PARAM: &str = "param";
 const FIELD_PATH: &str = "path";
@@ -5500,6 +5506,191 @@ pub fn import_bad_utf8(path: &str, reason: &std::str::Utf8Error) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_IMPORT_MISSING_EXPORT: &str = "dsl.import.missing_export";
+
+/// IMPORT file not exporting a name. Takes the export kind
+/// (`FUNC`/`TYPE`/`CONST`); the template owns the kind word (`FUNC`
+/// exports read bare, others spell their kind).
+pub fn import_missing_export(path: &str, kind: &str, name: &str) -> Diagnostic {
+    let what = if kind == KEYWORD_FUNC {
+        String::new()
+    } else {
+        format!("{kind} ")
+    };
+    let message = format!("{KEYWORD_IMPORT} `{path}` does not export {what}`{name}`");
+    Diagnostic::new(
+        KEY_DSL_IMPORT_MISSING_EXPORT,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_KIND, kind), (FIELD_NAME, name)]),
+    )
+}
+
+pub const KEY_DSL_IMPORT_UNKNOWN_MEMBER: &str = "dsl.import.unknown_member";
+
+/// IMPORT file with no such member. Takes the noun as rendered
+/// (`function`/`TYPE`/`CONST`).
+pub fn import_unknown_member(path: &str, noun: &str, name: &str) -> Diagnostic {
+    let message = format!("{KEYWORD_IMPORT} `{path}` has no such {noun} `{name}`");
+    Diagnostic::new(
+        KEY_DSL_IMPORT_UNKNOWN_MEMBER,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_NOUN, noun), (FIELD_NAME, name)]),
+    )
+}
+
+pub const KEY_DSL_IMPORT_UNKNOWN_TYPE: &str = "dsl.import.unknown_type";
+
+/// IMPORT file with no such `TYPE`. Takes the optional resolution
+/// failure; chained and bare are the same failure mode. By value:
+/// every caller passes a tag-resolution failure, and the whole
+/// typing_* family carries zero `with_source`, so the bare render
+/// matches the retired anyhow-chain bytes exactly.
+pub fn import_unknown_type(path: &str, name: &str, reason: Option<Diagnostic>) -> Diagnostic {
+    let message = match reason {
+        Some(reason) => {
+            format!("{KEYWORD_IMPORT} `{path}` has no such {KEYWORD_TYPE} `{name}`: {reason:#}")
+        }
+        None => format!("{KEYWORD_IMPORT} `{path}` has no such {KEYWORD_TYPE} `{name}`"),
+    };
+    Diagnostic::new(
+        KEY_DSL_IMPORT_UNKNOWN_TYPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_NAME, name)]),
+    )
+}
+
+pub const KEY_DSL_IMPORT_FAILED_VALIDATION: &str = "dsl.import.failed_validation";
+
+/// IMPORT body failing validation. Takes the underlying failure
+/// verbatim: it already names the check and the cause, so no wrapper
+/// is added.
+pub fn import_failed_validation(path: &str, reason: Diagnostic) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("{KEYWORD_IMPORT} `{path}` failed validation: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_IMPORT_FAILED_VALIDATION,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_IMPORT_STATEFUL_HARVEST: &str = "dsl.import.stateful_harvest";
+
+/// IMPORT harvesting a stateful function (the file body never runs,
+/// so there is no initialized state to observe).
+pub fn import_stateful_harvest(path: &str, offender: &str) -> Diagnostic {
+    let message = format!(
+        "{KEYWORD_IMPORT} `{path}` cannot harvest stateful function `{offender}`: import the file"
+    );
+    Diagnostic::new(
+        KEY_DSL_IMPORT_STATEFUL_HARVEST,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_OFFENDER, offender)]),
+    )
+}
+
+pub const KEY_DSL_IMPORT_UNKNOWN_FUNCTION: &str = "dsl.import.unknown_function";
+
+/// IMPORT file with no such function.
+pub fn import_unknown_function(path: &str, name: &str) -> Diagnostic {
+    let message = format!("{KEYWORD_IMPORT} `{path}` has no such function `{name}`");
+    Diagnostic::new(
+        KEY_DSL_IMPORT_UNKNOWN_FUNCTION,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_NAME, name)]),
+    )
+}
+
+pub const KEY_DSL_IMPORT_TYPE_COLLISION: &str = "dsl.import.type_collision";
+
+/// IMPORT type alias colliding with a different target. Takes the
+/// previous and new targets; both ride the message so the two files
+/// are named by their targets.
+pub fn import_type_collision(path: &str, name: &str, existing: &str, target: &str) -> Diagnostic {
+    let message = format!(
+        "{KEYWORD_IMPORT} `{path}` {KEYWORD_TYPE} `{name}` collides: already defined with target `{existing}`, new target `{target}`"
+    );
+    Diagnostic::new(
+        KEY_DSL_IMPORT_TYPE_COLLISION,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_PATH, path),
+            (FIELD_NAME, name),
+            (FIELD_EXISTING, existing),
+            (FIELD_TARGET, target),
+        ]),
+    )
+}
+
+pub const KEY_DSL_IMPORT_CONST_NO_ALIAS: &str = "dsl.import.const_no_alias";
+
+/// `unknown CONST` with no import alias exporting the name.
+pub fn import_const_no_alias(qualified: &str, alias: &str) -> Diagnostic {
+    let message = format!(
+        "unknown {KEYWORD_CONST} `{qualified}`: no import alias `{alias}` exports that name"
+    );
+    Diagnostic::new(
+        KEY_DSL_IMPORT_CONST_NO_ALIAS,
+        message,
+        Diagnostic::make_fields(&[(FIELD_NAME, qualified), (FIELD_ALIAS, alias)]),
+    )
+}
+
+pub const KEY_DSL_IMPORT_CONST_HINTED: &str = "dsl.import.const_hinted";
+
+/// `unknown CONST` with a resolution hint (unexported `CONST` or
+/// private `LET` under the alias).
+pub fn import_const_hinted(qualified: &str, hint: &str) -> Diagnostic {
+    let message = format!("unknown {KEYWORD_CONST} `{qualified}`: {hint}");
+    Diagnostic::new(
+        KEY_DSL_IMPORT_CONST_HINTED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_NAME, qualified), (FIELD_HINT, hint)]),
+    )
+}
+
+pub const KEY_DSL_IMPORT_CONST_UNKNOWN: &str = "dsl.import.const_unknown";
+
+/// Bare `unknown CONST` (no holder, no terminal, no record).
+pub fn import_const_unknown(qualified: &str) -> Diagnostic {
+    let message = format!("unknown {KEYWORD_CONST} `{qualified}`");
+    Diagnostic::new(
+        KEY_DSL_IMPORT_CONST_UNKNOWN,
+        message,
+        Diagnostic::make_fields(&[(FIELD_NAME, qualified)]),
+    )
+}
+
+pub const KEY_DSL_IMPORT_CONST_UNINITIALIZED: &str = "dsl.import.const_uninitialized";
+
+/// `CONST` harvested but never initialized (module read without
+/// import).
+pub fn import_const_uninitialized(qualified: &str) -> Diagnostic {
+    let message = format!(
+        "`{qualified}` cannot be read: the module was harvested but never initialized; import the file"
+    );
+    Diagnostic::new(
+        KEY_DSL_IMPORT_CONST_UNINITIALIZED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_NAME, qualified)]),
+    )
+}
+
+pub const KEY_DSL_IMPORT_CONST_IS_LET: &str = "dsl.import.const_is_let";
+
+/// `LET` binding read as `CONST` (only `CONST` crosses the module
+/// boundary).
+pub fn import_const_is_let(qualified: &str) -> Diagnostic {
+    let message = format!(
+        "`{qualified}` is a {KEYWORD_LET} binding and cannot be exported: only {KEYWORD_CONST} bindings cross the module boundary"
+    );
+    Diagnostic::new(
+        KEY_DSL_IMPORT_CONST_IS_LET,
+        message,
+        Diagnostic::make_fields(&[(FIELD_NAME, qualified)]),
+    )
+}
+
 /// Stable key for the pipeline `EXIT` request diagnostic. Single
 /// spelling: the ctor and the code predicate reference this, never
 /// literals, so a key rename is one edit.
@@ -5951,6 +6142,18 @@ mod tests {
             KEY_DSL_IMPORT_CANNOT_RESOLVE,
             KEY_DSL_IMPORT_CANNOT_READ,
             KEY_DSL_IMPORT_BAD_UTF8,
+            KEY_DSL_IMPORT_MISSING_EXPORT,
+            KEY_DSL_IMPORT_UNKNOWN_MEMBER,
+            KEY_DSL_IMPORT_UNKNOWN_TYPE,
+            KEY_DSL_IMPORT_FAILED_VALIDATION,
+            KEY_DSL_IMPORT_STATEFUL_HARVEST,
+            KEY_DSL_IMPORT_UNKNOWN_FUNCTION,
+            KEY_DSL_IMPORT_TYPE_COLLISION,
+            KEY_DSL_IMPORT_CONST_NO_ALIAS,
+            KEY_DSL_IMPORT_CONST_HINTED,
+            KEY_DSL_IMPORT_CONST_UNKNOWN,
+            KEY_DSL_IMPORT_CONST_UNINITIALIZED,
+            KEY_DSL_IMPORT_CONST_IS_LET,
         ];
         keys.sort_unstable();
         let before = keys.len();
@@ -5958,8 +6161,8 @@ mod tests {
         assert_eq!(keys.len(), before, "every owned key is distinct");
         assert_eq!(
             keys.len(),
-            356,
-            "all three hundred fifty-six owned keys are listed"
+            368,
+            "all three hundred sixty-eight owned keys are listed"
         );
     }
 
@@ -9300,6 +9503,129 @@ mod tests {
         );
         assert_eq!(field(&diag, "path"), "p");
         assert_eq!(field(&diag, "reason"), err_text);
+        assert!(diag.source().is_none());
+    }
+
+    #[test]
+    fn eval_import_member_messages_render_at_owner() {
+        use std::error::Error as _;
+
+        let diag = import_missing_export("p", "FUNC", "f");
+        assert_eq!(diag.key(), KEY_DSL_IMPORT_MISSING_EXPORT);
+        assert_eq!(diag.message(), "IMPORT `p` does not export `f`");
+        assert_eq!(field(&diag, "path"), "p");
+        assert_eq!(field(&diag, "kind"), "FUNC");
+        assert_eq!(field(&diag, "name"), "f");
+        assert!(diag.source().is_none());
+
+        let diag = import_missing_export("p", "TYPE", "t");
+        assert_eq!(diag.message(), "IMPORT `p` does not export TYPE `t`");
+        assert!(diag.source().is_none());
+
+        let diag = import_unknown_member("p", "function", "f");
+        assert_eq!(diag.key(), KEY_DSL_IMPORT_UNKNOWN_MEMBER);
+        assert_eq!(diag.message(), "IMPORT `p` has no such function `f`");
+        assert_eq!(field(&diag, "path"), "p");
+        assert_eq!(field(&diag, "noun"), "function");
+        assert_eq!(field(&diag, "name"), "f");
+        assert!(diag.source().is_none());
+
+        let inner = import_not_found("q");
+        let reason_text = format!("{inner:#}");
+        let diag = import_unknown_type("p", "t", Some(inner));
+        assert_eq!(diag.key(), KEY_DSL_IMPORT_UNKNOWN_TYPE);
+        assert_eq!(
+            diag.message(),
+            format!("IMPORT `p` has no such TYPE `t`: {reason_text}")
+        );
+        assert_eq!(field(&diag, "path"), "p");
+        assert_eq!(field(&diag, "name"), "t");
+        assert!(diag.source().is_none());
+
+        let diag = import_unknown_type("p", "t", None);
+        assert_eq!(diag.message(), "IMPORT `p` has no such TYPE `t`");
+        assert!(diag.source().is_none());
+
+        let inner = import_not_found("q");
+        let reason_text = format!("{inner:#}");
+        let diag = import_failed_validation("p", inner);
+        assert_eq!(diag.key(), KEY_DSL_IMPORT_FAILED_VALIDATION);
+        assert_eq!(
+            diag.message(),
+            format!("IMPORT `p` failed validation: {reason_text}")
+        );
+        assert_eq!(field(&diag, "path"), "p");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        assert!(diag.source().is_none());
+
+        let diag = import_stateful_harvest("p", "f");
+        assert_eq!(diag.key(), KEY_DSL_IMPORT_STATEFUL_HARVEST);
+        assert_eq!(
+            diag.message(),
+            "IMPORT `p` cannot harvest stateful function `f`: import the file"
+        );
+        assert_eq!(field(&diag, "path"), "p");
+        assert_eq!(field(&diag, "offender"), "f");
+        assert!(diag.source().is_none());
+
+        let diag = import_unknown_function("p", "f");
+        assert_eq!(diag.key(), KEY_DSL_IMPORT_UNKNOWN_FUNCTION);
+        assert_eq!(diag.message(), "IMPORT `p` has no such function `f`");
+        assert_eq!(field(&diag, "path"), "p");
+        assert_eq!(field(&diag, "name"), "f");
+        assert!(diag.source().is_none());
+
+        let diag = import_type_collision("p", "t", "a", "b");
+        assert_eq!(diag.key(), KEY_DSL_IMPORT_TYPE_COLLISION);
+        assert_eq!(
+            diag.message(),
+            "IMPORT `p` TYPE `t` collides: already defined with target `a`, new target `b`"
+        );
+        assert_eq!(field(&diag, "path"), "p");
+        assert_eq!(field(&diag, "name"), "t");
+        assert_eq!(field(&diag, "existing"), "a");
+        assert_eq!(field(&diag, "target"), "b");
+        assert!(diag.source().is_none());
+
+        let diag = import_const_no_alias("A::C", "a");
+        assert_eq!(diag.key(), KEY_DSL_IMPORT_CONST_NO_ALIAS);
+        assert_eq!(
+            diag.message(),
+            "unknown CONST `A::C`: no import alias `a` exports that name"
+        );
+        assert_eq!(field(&diag, "name"), "A::C");
+        assert_eq!(field(&diag, "alias"), "a");
+        assert!(diag.source().is_none());
+
+        let diag = import_const_hinted("A::C", "hint text");
+        assert_eq!(diag.key(), KEY_DSL_IMPORT_CONST_HINTED);
+        assert_eq!(diag.message(), "unknown CONST `A::C`: hint text");
+        assert_eq!(field(&diag, "name"), "A::C");
+        assert_eq!(field(&diag, "hint"), "hint text");
+        assert!(diag.source().is_none());
+
+        let diag = import_const_unknown("A::C");
+        assert_eq!(diag.key(), KEY_DSL_IMPORT_CONST_UNKNOWN);
+        assert_eq!(diag.message(), "unknown CONST `A::C`");
+        assert_eq!(field(&diag, "name"), "A::C");
+        assert!(diag.source().is_none());
+
+        let diag = import_const_uninitialized("A::C");
+        assert_eq!(diag.key(), KEY_DSL_IMPORT_CONST_UNINITIALIZED);
+        assert_eq!(
+            diag.message(),
+            "`A::C` cannot be read: the module was harvested but never initialized; import the file"
+        );
+        assert_eq!(field(&diag, "name"), "A::C");
+        assert!(diag.source().is_none());
+
+        let diag = import_const_is_let("A::C");
+        assert_eq!(diag.key(), KEY_DSL_IMPORT_CONST_IS_LET);
+        assert_eq!(
+            diag.message(),
+            "`A::C` is a LET binding and cannot be exported: only CONST bindings cross the module boundary"
+        );
+        assert_eq!(field(&diag, "name"), "A::C");
         assert!(diag.source().is_none());
     }
 

@@ -28,8 +28,8 @@ use super::type_binder::DefSite;
 // task-cap guards, live-pipe, async, task, and await guards,
 // assertion guards, math, with-io, stdin, flow, and capture
 // guards, for-loop, std type, serialization, load, text,
-// json handle, func registry, mcp, and import load guards
-// live in the `oxdock-exec`
+// json handle, func registry, mcp, import load, and
+// import member guards live in the `oxdock-exec`
 // diagnostics owner. The
 // re-exports keep every `super::diagnostics::*` path (including the
 // macro-generated `::oxdock_core::exec::diagnostics::` paths)
@@ -142,12 +142,16 @@ pub use oxdock_exec::diagnostics::{
     KEY_DSL_FUNC_EXPORT_UNKNOWN, KEY_DSL_FUNC_PLACEHOLDER_UNKNOWN, KEY_DSL_FUNC_SHADOW_RESERVED,
     KEY_DSL_FUNC_UNKNOWN, KEY_DSL_FUNC_ZERO_VALUE_MISSING, KEY_DSL_IMPORT_BAD_UTF8,
     KEY_DSL_IMPORT_CANNOT_READ, KEY_DSL_IMPORT_CANNOT_RESOLVE, KEY_DSL_IMPORT_CONST_FORWARD_FAILED,
-    KEY_DSL_IMPORT_CYCLE, KEY_DSL_IMPORT_DEPTH_LIMIT, KEY_DSL_IMPORT_FLOW_CROSSES_BOUNDARY,
-    KEY_DSL_IMPORT_NOT_FOUND, KEY_DSL_JSON_HANDLE_ENCODE_NEEDS_HANDLE,
-    KEY_DSL_JSON_HANDLE_EXACT_SHAPE, KEY_DSL_JSON_HANDLE_NEEDS_OBJECT,
-    KEY_DSL_JSON_HANDLE_TASK_ID_POSITIVE, KEY_DSL_MCP_BREAK_OUTSIDE_LOOP, KEY_DSL_MCP_CALL_FAILED,
-    KEY_DSL_MCP_CONTINUE_OUTSIDE_LOOP, KEY_DSL_MCP_EXPORT_TYPE_UNKNOWN,
-    KEY_DSL_MCP_RETURN_OUTSIDE_FUNCTION, KEY_DSL_MCP_UNKNOWN_TOOL,
+    KEY_DSL_IMPORT_CONST_HINTED, KEY_DSL_IMPORT_CONST_IS_LET, KEY_DSL_IMPORT_CONST_NO_ALIAS,
+    KEY_DSL_IMPORT_CONST_UNINITIALIZED, KEY_DSL_IMPORT_CONST_UNKNOWN, KEY_DSL_IMPORT_CYCLE,
+    KEY_DSL_IMPORT_DEPTH_LIMIT, KEY_DSL_IMPORT_FAILED_VALIDATION,
+    KEY_DSL_IMPORT_FLOW_CROSSES_BOUNDARY, KEY_DSL_IMPORT_MISSING_EXPORT, KEY_DSL_IMPORT_NOT_FOUND,
+    KEY_DSL_IMPORT_STATEFUL_HARVEST, KEY_DSL_IMPORT_TYPE_COLLISION,
+    KEY_DSL_IMPORT_UNKNOWN_FUNCTION, KEY_DSL_IMPORT_UNKNOWN_MEMBER, KEY_DSL_IMPORT_UNKNOWN_TYPE,
+    KEY_DSL_JSON_HANDLE_ENCODE_NEEDS_HANDLE, KEY_DSL_JSON_HANDLE_EXACT_SHAPE,
+    KEY_DSL_JSON_HANDLE_NEEDS_OBJECT, KEY_DSL_JSON_HANDLE_TASK_ID_POSITIVE,
+    KEY_DSL_MCP_BREAK_OUTSIDE_LOOP, KEY_DSL_MCP_CALL_FAILED, KEY_DSL_MCP_CONTINUE_OUTSIDE_LOOP,
+    KEY_DSL_MCP_EXPORT_TYPE_UNKNOWN, KEY_DSL_MCP_RETURN_OUTSIDE_FUNCTION, KEY_DSL_MCP_UNKNOWN_TOOL,
     KEY_DSL_STD_ASSERT_LOCK_POISONED, KEY_DSL_STD_BASE64_DECODE_FAILED,
     KEY_DSL_STD_BASE64_DECODE_NEEDS_STRING, KEY_DSL_STD_BASE64_DECODE_NOT_UTF8,
     KEY_DSL_STD_BASE64_ENCODE_NEEDS_STRING, KEY_DSL_STD_BOOL_CANNOT_COERCE,
@@ -272,43 +276,47 @@ pub use oxdock_exec::diagnostics::{
     func_arg_must_be_semaphore, func_arg_must_be_string, func_describe_unqualified,
     func_duplicate_in_scope, func_export_unknown, func_placeholder_unknown, func_shadow_reserved,
     func_unknown, func_zero_value_missing, import_bad_utf8, import_cannot_read,
-    import_cannot_resolve, import_const_forward_failed, import_cycle, import_depth_limit,
-    import_flow_crosses_boundary, import_not_found, json_handle_encode_needs_handle,
-    json_handle_exact_shape, json_handle_needs_object, json_handle_task_id_positive,
-    mcp_break_outside_loop, mcp_call_failed, mcp_continue_outside_loop, mcp_export_type_unknown,
-    mcp_return_outside_function, mcp_unknown_tool, std_assert_lock_poisoned,
-    std_base64_decode_failed, std_base64_decode_needs_string, std_base64_decode_not_utf8,
-    std_base64_encode_needs_string, std_bool_cannot_coerce, std_bool_needs_bool_or_string,
-    std_contains_haystack_type, std_contains_needle_type, std_float_bad_string, std_float_bad_type,
-    std_float_non_finite_float, std_float_non_finite_string, std_format_byte_count_negative,
-    std_format_duration_negative, std_glob_list_failed, std_glob_needs_arg, std_glob_needs_string,
-    std_glob_resolve_failed, std_has_key_needs_map, std_int_bad_string, std_int_bad_type,
-    std_int_non_integer_float, std_is_terminal_expected, std_json_parse_failed,
-    std_len_unexpected_type, std_load_json_needs_arg, std_load_json_needs_string,
-    std_load_json_not_utf8, std_load_json_read_failed, std_load_json_resolve_failed,
-    std_load_toml_needs_arg, std_load_toml_needs_string, std_load_toml_not_utf8,
-    std_load_toml_read_failed, std_load_toml_resolve_failed, std_map_set_duplicate,
-    std_map_set_needs_map, std_merge_maps_duplicate, std_merge_maps_needs_list,
-    std_merge_maps_needs_map, std_parse_args_arg_shape, std_parse_args_arity,
-    std_parse_args_bool_flag, std_parse_args_bool_type, std_parse_args_duplicate_flag,
-    std_parse_args_expects_float, std_parse_args_expects_int, std_parse_args_lex_error,
-    std_parse_args_missing_flag, std_parse_args_needs_value, std_parse_args_not_utf8,
-    std_parse_args_schema_field_type, std_parse_args_schema_flag_empty,
-    std_parse_args_schema_shape, std_parse_args_schema_type, std_parse_args_unknown_flag,
-    std_parse_byte_count_integral, std_parse_byte_count_negative, std_parse_byte_count_range,
-    std_parse_byte_count_shape, std_parse_duration_range, std_parse_flags_arity,
-    std_parse_flags_positional, std_parse_json_needs_string, std_parse_positionals_arity,
-    std_parse_toml_needs_string, std_path_base_failed, std_path_rel_failed,
-    std_pipe_chunk_read_failed, std_pipe_close_needs_script, std_pipe_create_failed,
-    std_pipe_handle_spent, std_pipe_input_not_utf8, std_pipe_needs_pipe, std_pipe_needs_step_io,
-    std_pipe_read_failed, std_pipe_reader_lock_poisoned, std_pipe_spawn_failed,
-    std_pipe_spill_failed, std_pipe_write_failed, std_pipe_writer_lock_poisoned,
-    std_pump_downstream_closed, std_pump_not_utf8, std_pump_spill_drain_failed,
-    std_pump_spill_failed, std_pump_write_failed, std_pump_writer_lock_poisoned,
-    std_semaphore_needs_positive, std_shell_split_failed, std_text_invalid_pattern,
-    std_text_needs_needle, std_text_needs_one_based_start, std_text_needs_ordered_range,
-    std_text_needs_search, std_to_json_encode_failed, std_to_json_non_finite_float,
-    std_to_json_unencodable, std_toml_parse_failed, std_unknown_type, tail_chars,
+    import_cannot_resolve, import_const_forward_failed, import_const_hinted, import_const_is_let,
+    import_const_no_alias, import_const_uninitialized, import_const_unknown, import_cycle,
+    import_depth_limit, import_failed_validation, import_flow_crosses_boundary,
+    import_missing_export, import_not_found, import_stateful_harvest, import_type_collision,
+    import_unknown_function, import_unknown_member, import_unknown_type,
+    json_handle_encode_needs_handle, json_handle_exact_shape, json_handle_needs_object,
+    json_handle_task_id_positive, mcp_break_outside_loop, mcp_call_failed,
+    mcp_continue_outside_loop, mcp_export_type_unknown, mcp_return_outside_function,
+    mcp_unknown_tool, std_assert_lock_poisoned, std_base64_decode_failed,
+    std_base64_decode_needs_string, std_base64_decode_not_utf8, std_base64_encode_needs_string,
+    std_bool_cannot_coerce, std_bool_needs_bool_or_string, std_contains_haystack_type,
+    std_contains_needle_type, std_float_bad_string, std_float_bad_type, std_float_non_finite_float,
+    std_float_non_finite_string, std_format_byte_count_negative, std_format_duration_negative,
+    std_glob_list_failed, std_glob_needs_arg, std_glob_needs_string, std_glob_resolve_failed,
+    std_has_key_needs_map, std_int_bad_string, std_int_bad_type, std_int_non_integer_float,
+    std_is_terminal_expected, std_json_parse_failed, std_len_unexpected_type,
+    std_load_json_needs_arg, std_load_json_needs_string, std_load_json_not_utf8,
+    std_load_json_read_failed, std_load_json_resolve_failed, std_load_toml_needs_arg,
+    std_load_toml_needs_string, std_load_toml_not_utf8, std_load_toml_read_failed,
+    std_load_toml_resolve_failed, std_map_set_duplicate, std_map_set_needs_map,
+    std_merge_maps_duplicate, std_merge_maps_needs_list, std_merge_maps_needs_map,
+    std_parse_args_arg_shape, std_parse_args_arity, std_parse_args_bool_flag,
+    std_parse_args_bool_type, std_parse_args_duplicate_flag, std_parse_args_expects_float,
+    std_parse_args_expects_int, std_parse_args_lex_error, std_parse_args_missing_flag,
+    std_parse_args_needs_value, std_parse_args_not_utf8, std_parse_args_schema_field_type,
+    std_parse_args_schema_flag_empty, std_parse_args_schema_shape, std_parse_args_schema_type,
+    std_parse_args_unknown_flag, std_parse_byte_count_integral, std_parse_byte_count_negative,
+    std_parse_byte_count_range, std_parse_byte_count_shape, std_parse_duration_range,
+    std_parse_flags_arity, std_parse_flags_positional, std_parse_json_needs_string,
+    std_parse_positionals_arity, std_parse_toml_needs_string, std_path_base_failed,
+    std_path_rel_failed, std_pipe_chunk_read_failed, std_pipe_close_needs_script,
+    std_pipe_create_failed, std_pipe_handle_spent, std_pipe_input_not_utf8, std_pipe_needs_pipe,
+    std_pipe_needs_step_io, std_pipe_read_failed, std_pipe_reader_lock_poisoned,
+    std_pipe_spawn_failed, std_pipe_spill_failed, std_pipe_write_failed,
+    std_pipe_writer_lock_poisoned, std_pump_downstream_closed, std_pump_not_utf8,
+    std_pump_spill_drain_failed, std_pump_spill_failed, std_pump_write_failed,
+    std_pump_writer_lock_poisoned, std_semaphore_needs_positive, std_shell_split_failed,
+    std_text_invalid_pattern, std_text_needs_needle, std_text_needs_one_based_start,
+    std_text_needs_ordered_range, std_text_needs_search, std_to_json_encode_failed,
+    std_to_json_non_finite_float, std_to_json_unencodable, std_toml_parse_failed, std_unknown_type,
+    tail_chars,
 };
 
 /// Structured field keys. Single spelling for the whole module:
@@ -338,15 +346,12 @@ const FIELD_GOT: &str = "got";
 const FIELD_HEAD: &str = "head";
 const FIELD_HINT: &str = "hint";
 const FIELD_KEY: &str = "key";
-const FIELD_KIND: &str = "kind";
 const FIELD_LEFT: &str = "left";
 const FIELD_LINE: &str = "line";
 const FIELD_LIST: &str = "list";
 const FIELD_MAX: &str = "max";
 const FIELD_MIN: &str = "min";
 const FIELD_NAME: &str = "name";
-const FIELD_NOUN: &str = "noun";
-const FIELD_OFFENDER: &str = "offender";
 const FIELD_OWNER: &str = "owner";
 const FIELD_PARAM: &str = "param";
 const FIELD_PART: &str = "part";
@@ -809,136 +814,6 @@ pub fn engine_parse_failed(reason: &ParseError) -> Diagnostic {
     )
 }
 
-pub const KEY_DSL_IMPORT_MISSING_EXPORT: &str = "dsl.import.missing_export";
-
-/// IMPORT file not exporting a name. Takes the export kind
-/// (`FUNC`/`TYPE`/`CONST`); the template owns the kind word (`FUNC`
-/// exports read bare, others spell their kind).
-pub fn import_missing_export(path: &str, kind: &str, name: &str) -> Diagnostic {
-    let what = if kind == KEYWORD_FUNC {
-        String::new()
-    } else {
-        format!("{kind} ")
-    };
-    let message = format!("{KEYWORD_IMPORT} `{path}` does not export {what}`{name}`");
-    Diagnostic::new(
-        KEY_DSL_IMPORT_MISSING_EXPORT,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_KIND, kind), (FIELD_NAME, name)]),
-    )
-}
-
-pub const KEY_DSL_IMPORT_UNKNOWN_MEMBER: &str = "dsl.import.unknown_member";
-
-/// IMPORT file with no such member. Takes the noun as rendered
-/// (`function`/`TYPE`/`CONST`).
-pub fn import_unknown_member(path: &str, noun: &str, name: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_IMPORT} `{path}` has no such {noun} `{name}`");
-    Diagnostic::new(
-        KEY_DSL_IMPORT_UNKNOWN_MEMBER,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_NOUN, noun), (FIELD_NAME, name)]),
-    )
-}
-
-pub const KEY_DSL_IMPORT_UNKNOWN_TYPE: &str = "dsl.import.unknown_type";
-
-/// IMPORT file with no such `TYPE`. Takes the optional resolution
-/// failure; chained and bare are the same failure mode. By value:
-/// every caller passes a tag-resolution failure, and the whole
-/// typing_* family carries zero `with_source`, so the bare render
-/// matches the retired anyhow-chain bytes exactly.
-pub fn import_unknown_type(path: &str, name: &str, reason: Option<Diagnostic>) -> Diagnostic {
-    let message = match reason {
-        Some(reason) => {
-            format!("{KEYWORD_IMPORT} `{path}` has no such {KEYWORD_TYPE} `{name}`: {reason:#}")
-        }
-        None => format!("{KEYWORD_IMPORT} `{path}` has no such {KEYWORD_TYPE} `{name}`"),
-    };
-    Diagnostic::new(
-        KEY_DSL_IMPORT_UNKNOWN_TYPE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_NAME, name)]),
-    )
-}
-
-pub const KEY_DSL_IMPORT_FAILED_VALIDATION: &str = "dsl.import.failed_validation";
-
-/// IMPORT body failing validation. Takes the underlying failure
-/// verbatim: it already names the check and the cause, so no wrapper
-/// is added.
-pub fn import_failed_validation(path: &str, reason: Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("{KEYWORD_IMPORT} `{path}` failed validation: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_IMPORT_FAILED_VALIDATION,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_IMPORT_STATEFUL_HARVEST: &str = "dsl.import.stateful_harvest";
-
-/// IMPORT harvesting a stateful function (the file body never runs,
-/// so there is no initialized state to observe).
-pub fn import_stateful_harvest(path: &str, offender: &str) -> Diagnostic {
-    let message = format!(
-        "{KEYWORD_IMPORT} `{path}` cannot harvest stateful function `{offender}`: import the file"
-    );
-    Diagnostic::new(
-        KEY_DSL_IMPORT_STATEFUL_HARVEST,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_OFFENDER, offender)]),
-    )
-}
-
-pub const KEY_DSL_IMPORT_UNKNOWN_FUNCTION: &str = "dsl.import.unknown_function";
-
-/// IMPORT file with no such function.
-pub fn import_unknown_function(path: &str, name: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_IMPORT} `{path}` has no such function `{name}`");
-    Diagnostic::new(
-        KEY_DSL_IMPORT_UNKNOWN_FUNCTION,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_NAME, name)]),
-    )
-}
-
-pub const KEY_DSL_IMPORT_TYPE_COLLISION: &str = "dsl.import.type_collision";
-
-/// IMPORT type alias colliding with a different target. Takes the
-/// previous and new targets; both ride the message so the two files
-/// are named by their targets.
-pub fn import_type_collision(path: &str, name: &str, existing: &str, target: &str) -> Diagnostic {
-    let message = format!(
-        "{KEYWORD_IMPORT} `{path}` {KEYWORD_TYPE} `{name}` collides: already defined with target `{existing}`, new target `{target}`"
-    );
-    Diagnostic::new(
-        KEY_DSL_IMPORT_TYPE_COLLISION,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_PATH, path),
-            (FIELD_NAME, name),
-            (FIELD_EXISTING, existing),
-            (FIELD_TARGET, target),
-        ]),
-    )
-}
-
-pub const KEY_DSL_IMPORT_CONST_NO_ALIAS: &str = "dsl.import.const_no_alias";
-
-/// `unknown CONST` with no import alias exporting the name.
-pub fn import_const_no_alias(qualified: &str, alias: &str) -> Diagnostic {
-    let message = format!(
-        "unknown {KEYWORD_CONST} `{qualified}`: no import alias `{alias}` exports that name"
-    );
-    Diagnostic::new(
-        KEY_DSL_IMPORT_CONST_NO_ALIAS,
-        message,
-        Diagnostic::make_fields(&[(FIELD_NAME, qualified), (FIELD_ALIAS, alias)]),
-    )
-}
-
 pub const KEY_DSL_IMPORT_CONST_AMBIGUOUS: &str = "dsl.import.const_ambiguous";
 
 /// Ambiguous `CONST` alias across files. Takes the alias, the name,
@@ -954,61 +829,6 @@ pub fn import_const_ambiguous(
         KEY_DSL_IMPORT_CONST_AMBIGUOUS,
         message,
         Diagnostic::make_fields(&[(FIELD_ALIAS, alias), (FIELD_NAME, name)]),
-    )
-}
-
-pub const KEY_DSL_IMPORT_CONST_HINTED: &str = "dsl.import.const_hinted";
-
-/// `unknown CONST` with a resolution hint (unexported `CONST` or
-/// private `LET` under the alias).
-pub fn import_const_hinted(qualified: &str, hint: &str) -> Diagnostic {
-    let message = format!("unknown {KEYWORD_CONST} `{qualified}`: {hint}");
-    Diagnostic::new(
-        KEY_DSL_IMPORT_CONST_HINTED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_NAME, qualified), (FIELD_HINT, hint)]),
-    )
-}
-
-pub const KEY_DSL_IMPORT_CONST_UNKNOWN: &str = "dsl.import.const_unknown";
-
-/// Bare `unknown CONST` (no holder, no terminal, no record).
-pub fn import_const_unknown(qualified: &str) -> Diagnostic {
-    let message = format!("unknown {KEYWORD_CONST} `{qualified}`");
-    Diagnostic::new(
-        KEY_DSL_IMPORT_CONST_UNKNOWN,
-        message,
-        Diagnostic::make_fields(&[(FIELD_NAME, qualified)]),
-    )
-}
-
-pub const KEY_DSL_IMPORT_CONST_UNINITIALIZED: &str = "dsl.import.const_uninitialized";
-
-/// `CONST` harvested but never initialized (module read without
-/// import).
-pub fn import_const_uninitialized(qualified: &str) -> Diagnostic {
-    let message = format!(
-        "`{qualified}` cannot be read: the module was harvested but never initialized; import the file"
-    );
-    Diagnostic::new(
-        KEY_DSL_IMPORT_CONST_UNINITIALIZED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_NAME, qualified)]),
-    )
-}
-
-pub const KEY_DSL_IMPORT_CONST_IS_LET: &str = "dsl.import.const_is_let";
-
-/// `LET` binding read as `CONST` (only `CONST` crosses the module
-/// boundary).
-pub fn import_const_is_let(qualified: &str) -> Diagnostic {
-    let message = format!(
-        "`{qualified}` is a {KEYWORD_LET} binding and cannot be exported: only {KEYWORD_CONST} bindings cross the module boundary"
-    );
-    Diagnostic::new(
-        KEY_DSL_IMPORT_CONST_IS_LET,
-        message,
-        Diagnostic::make_fields(&[(FIELD_NAME, qualified)]),
     )
 }
 
