@@ -4377,3 +4377,32 @@ for iteration declarations:
   `cargo clippy --workspace --all-targets --all-features
   -D warnings` clean, `RUSTDOCFLAGS="-D warnings" cargo
   doc --workspace --no-deps` clean.
+
+### 8.61 Done-state rejection proofs: bypass fails in rustc, fabrication fails in privacy (done, uncommitted)
+
+- Ran the two demonstrations the §8 done state requires,
+  both reverted after the proof so the tree stays clean.
+  Proof A: a temporary `__e0433_probe` module in
+  `oxdock-exec` naming `&[oxdock_parser::Step]` plus
+  `oxdock_parser::parse_spelling` fails `cargo check -p
+  oxdock-exec` with two E0433 errors (`use of
+  unresolved module or unlinked crate oxdock_parser`,
+  one per shape). Proof B: a temporary
+  `oxdock-core/tests/__sealed_probe.rs` target calling
+  `BoundProgram::from_step_count` fails with E0624
+  (`private associated function`), and the struct
+  literal arm fails with E0451 (`field sealed of struct
+  BoundProgram is private`) plus the private `Sealed`
+  type error. The legitimate path (`bind_steps` plus
+  `view`) keeps compiling, covered by the binder unit
+  test. No scanner wording is involved on either path:
+  rejection comes from Cargo extern flags plus
+  `pub(crate)` privacy regardless of names.
+- Verified: `cargo check -p oxdock-exec` clean after
+  the revert, `git status --porcelain` empty after
+  both reverts, `cargo fmt --check` clean,
+  `cargo test --workspace --tests --no-fail-fast` green
+  3224 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features
+  -D warnings` clean, `RUSTDOCFLAGS="-D warnings" cargo
+  doc --workspace --no-deps` clean.
