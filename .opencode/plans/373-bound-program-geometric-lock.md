@@ -2604,3 +2604,623 @@ for iteration declarations:
   `cargo clippy --workspace --all-targets --all-features -D warnings`
   clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
   clean.
+
+### 8.39 Eighteenth migration cut: arg plus coercion plus scope plus declaration guards into oxdock-exec (done, uncommitted)
+
+- Moved fourteen key plus constructor pairs in two insertions
+  from `crates/oxdock-core/src/exec/diagnostics.rs` into the
+  `crates/oxdock-exec/src/diagnostics.rs` owner: the single
+  pair island `int_arg_resolve`, plus the thirteen pair
+  contiguous block `arg_expand_failed`,
+  `coerce_type_mismatch`, `coerce_string_to_pipe`,
+  `coerce_pipe_to_string`, `coerce_check_failed`,
+  `host_return_failed`, `scope_underflow`, `redeclare_var`,
+  `redeclare_const`, `no_var_scope`, `const_mutation`,
+  `undeclared_declare`, and `undeclared`. Every
+  `super::diagnostics::eval_int_arg_*`,
+  `super::diagnostics::eval_arg_expand_*`,
+  `super::diagnostics::coerce_*`,
+  `super::diagnostics::eval_host_return_*`,
+  `super::diagnostics::eval_scope_*`,
+  `super::diagnostics::eval_redeclare_*`,
+  `super::diagnostics::eval_no_var_*`,
+  `super::diagnostics::eval_const_mutation`, and
+  `super::diagnostics::eval_undeclared*` path for this block
+  resolves unchanged through the core re-export. Both moves
+  are byte-identical apart from two sanctioned retargets:
+  `&super::Value` to `&Value` in `coerce_type_mismatch` and
+  three `oxdock_parser::constants::KEYWORD_CONST` spellings to
+  `KEYWORD_CONST` in `redeclare_const` plus `const_mutation`,
+  matching the §8.26 `KEYWORD_FUNC` retarget precedent. The
+  executor now owns one hundred thirty-six keys with
+  thirty-eight field keys. The `eval_bound_arg_expr` pair
+  between the two insertions stays in core: it names
+  `super::type_binder::BoundExpr`, which the executor cannot
+  name without a core dependency, so it moves with the
+  binder migration that carries `BoundExpr` into
+  `oxdock-binder`, at which point the executor retargets to
+  `oxdock_binder::BoundExpr`.
+- Added one keyword import plus two type imports plus three
+  structured field key mirrors in the executor to cover the
+  moved block (`CONST`, `TypeTag`, `render_structural`,
+  `ctx` plus `key` plus `what`), matching the core
+  spellings. `KEYWORD_LET`, `FIELD_EXPECTED`,
+  `FIELD_ACTUAL`, `FIELD_GOT`, and `FIELD_REASON` already
+  existed. Core keeps its own spellings for the remaining
+  constructors. No cross-crate invariant exists because core
+  builds these diagnostics only through the re-exported
+  constructors. The move orphans the `FIELD_WHAT` const
+  (zero remaining uses), so it is removed from the core
+  module. `FIELD_CTX` plus `FIELD_KEY` stay in core for the
+  remaining constructors, and `KEYWORD_CONST` stays imported
+  in core for its remaining uses.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_exec::diagnostics`, alongside the existing
+  re-exports. The moved definitions are deleted from core.
+  Core message coverage now resolves through the re-export.
+- Broadened the executor module, crate, and core facade
+  summaries from `remote, run, pipe, sleep, copy, symlink,
+  archive, unarchive, workdir, dir, listing, read, write,
+  append, remove, expand, install, prompt, and list` guards
+  to `remote, run, pipe, sleep, copy, symlink, archive,
+  unarchive, workdir, dir, listing, read, write, append,
+  remove, expand, install, prompt, list, arg, coercion,
+  scope, and declaration` guards so the new block shares one
+  label.
+- Tests in the executor: `executor_diagnostic_keys_are_distinct`
+  asserts all one hundred thirty-six owned keys are listed
+  and pairwise distinct, and the new
+  `eval_arg_coerce_scope_declare_messages_render_at_owner`
+  asserts the exact message plus structured fields for every
+  one of the fourteen constructors (flattened-chain message
+  plus `reason` field pins on the three `flatten_chain`
+  by-ref passthrough ctors (`int_arg_resolve`,
+  `coerce_check_failed`, `host_return_failed`) alongside the
+  by-value leaf passthrough ctor (`arg_expand_failed`),
+  `source().is_none()` pins on all fourteen, empty fields on
+  the three parameterless ctors, exact `ctx` plus `expected`
+  plus `actual` fields on `coerce_type_mismatch` via
+  `TypeTag::String` plus `Value::int(0)`). The choke-point
+  audit needs no new entry and the fitness test needs no
+  edit, per the §8.25 precedent.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 27 passed, integration
+  1 passed), `cargo test -p oxdock-core --lib` 851 passed 0
+  failed, `cargo test -p oxdock-core --test
+  architectural_fitness` 22 passed,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test --workspace --tests --no-fail-fast`
+  green 3201 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.
+
+### 8.40 Nineteenth migration cut: list plus template guards into oxdock-exec (done, uncommitted)
+
+- Moved seven key plus constructor pairs from four core
+  slices into one contiguous executor block, taking
+  `crates/oxdock-core/src/exec/diagnostics.rs` into the
+  `crates/oxdock-exec/src/diagnostics.rs` owner: the three
+  pair list block (`list_not_list`, `list_value_not_list`,
+  `list_element_failed`) plus four single template singles
+  (`template_missing_key`, `template_empty_placeholder`,
+  `template_empty_env`, `template_placeholder_miss`). Every
+  `super::diagnostics::eval_list_*` (except the already owned
+  `eval_list_append_failed`) and the four moved
+  `super::diagnostics::eval_template_*` paths resolve
+  unchanged through the core re-export. All four slices are
+  byte-identical with zero retargets: the new names resolve
+  through `oxdock_types` (`LIST_TYPE_NAME`) with zero parser
+  dependency. The executor now owns one hundred forty-three
+  keys with thirty-nine field keys. Four template-adjacent
+  pairs stay in core across three blocker categories, each
+  with a documented reason:
+  `const_arg_bare_sigil` plus `template_bare_sigil` name
+  `oxdock_parser::template::bare_sigil_error`, which the
+  parser itself uses, so moving it is a parser-internals
+  decision out of scope for diagnostics cuts;
+  `template_invalid_key` shares the private
+  `invalid_placeholder_key_message` helper with the static
+  `check_invalid_placeholder_key` twin, so it moves jointly
+  with the check diagnostics to the binder (moving the
+  helper to the executor now would strand the future binder
+  move, since the binder cannot depend on the executor);
+  `template_unbound_site` names
+  `super::type_binder::ScopeViewId`, so it moves with the
+  binder migration that carries scope views into
+  `oxdock-binder`, at which point the executor retargets to
+  `oxdock_binder::ScopeViewId`. The four clean template
+  singles move now around those blockers rather than
+  stranding movable diagnostics behind them.
+- Added one type-name import plus one structured field key
+  mirror in the executor to cover the moved block
+  (`LIST_TYPE_NAME`, `suggestion`), matching the core
+  spellings. `KEYWORD_LIST_APPEND`, `FIELD_KEY`,
+  `FIELD_ACTUAL`, and `FIELD_REASON` already existed. Core
+  keeps its own spellings for the remaining constructors. No
+  cross-crate invariant exists because core builds these
+  diagnostics only through the re-exported constructors. The
+  move orphans the `FIELD_SUGGESTION` const (zero remaining
+  uses), so it is removed from the core module.
+  `LIST_TYPE_NAME` stays imported in core for its remaining
+  uses.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_exec::diagnostics`, alongside the existing
+  re-exports. The moved definitions are deleted from core.
+  Core message coverage now resolves through the re-export.
+- Broadened the executor module, crate, and core facade
+  summaries from `prompt, list, arg, coercion, scope, and
+  declaration` guards to `prompt, list, template, arg,
+  coercion, scope, and declaration` guards so the new block
+  shares one label.
+- Tests in the executor: `executor_diagnostic_keys_are_distinct`
+  asserts all one hundred forty-three owned keys are listed
+  and pairwise distinct, and the new
+  `eval_list_template_messages_render_at_owner` asserts the
+  exact message plus structured fields for every one of the
+  seven constructors (both `template_missing_key` arms to pin
+  the `suggestion` field plus `env:` hint wording each way,
+  flattened-chain message plus `reason` field pin on
+  `list_element_failed`, verbatim message plus `reason` field
+  pin on `template_placeholder_miss`, `source().is_none()`
+  pins on all seven, empty fields on both parameterless
+  ctors). The choke-point audit needs no new entry and the
+  fitness test needs no edit, per the §8.25 precedent.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 28 passed, integration
+  1 passed), `cargo test -p oxdock-core --lib` 851 passed 0
+  failed, `cargo test -p oxdock-core --test
+  architectural_fitness` 22 passed,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test --workspace --tests --no-fail-fast`
+  green 3202 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.
+
+### 8.41 Twentieth migration cut: pipe plus pump guards into oxdock-exec (done, uncommitted)
+
+- Moved nineteen key plus constructor pairs from two core
+  slices in `crates/oxdock-core/src/exec/diagnostics.rs` into
+  one contiguous block in the
+  `crates/oxdock-exec/src/diagnostics.rs` owner: the nineteen
+  constructor contiguous block (eighteen inline
+  key-constructor pairs plus `pump_downstream_closed`)
+  `pipe_read_failed`,
+  `pipe_create_failed`, `pipe_spawn_failed`,
+  `pipe_reader_lock_poisoned`, `pipe_writer_lock_poisoned`,
+  `pump_not_utf8`, `pump_writer_lock_poisoned`,
+  `pump_write_failed`, `pump_downstream_closed`,
+  `pump_spill_drain_failed`, `pump_spill_failed`,
+  `pipe_handle_spent`, `pipe_needs_pipe`,
+  `pipe_close_needs_script`, `assert_lock_poisoned`,
+  `pipe_chunk_read_failed`, `pipe_input_not_utf8`,
+  `pipe_spill_failed`, and `pipe_write_failed`, alongside the
+  remotely declared `KEY_STD_PUMP_DOWNSTREAM_CLOSED` const
+  that `pump_downstream_closed` names. Every
+  `super::diagnostics::std_pipe_*`,
+  `super::diagnostics::std_pump_*`, and
+  `super::diagnostics::std_assert_*` path for this block
+  resolves unchanged through the core re-export, including
+  the two `args.rs` pump-loop guards that reference the key
+  through `args_diag::KEY_STD_PUMP_DOWNSTREAM_CLOSED`. The
+  moves are byte-identical with zero retargets: the new
+  names resolve through `oxdock_types` (`PIPE_TYPE_NAME`)
+  with zero parser dependency. The executor now owns one
+  hundred sixty-two keys with forty-one field keys.
+- Added two structured field key mirrors in the executor to
+  cover the moved block (`func` plus `lock`), matching the
+  core spellings. `PIPE_TYPE_NAME`, `KEYWORD_LET`,
+  `FIELD_ACTUAL`, and `FIELD_REASON` already existed. Core
+  keeps its own spellings for the remaining constructors. No
+  cross-crate invariant exists because core builds these
+  diagnostics only through the re-exported constructors. The
+  move orphans the `FIELD_LOCK` const (zero remaining uses),
+  so it is removed from the core module. `FIELD_FUNC` stays
+  in core for the remaining constructors.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_exec::diagnostics`, alongside the existing
+  re-exports. The moved definitions are deleted from core.
+  Core message coverage now resolves through the re-export.
+- Broadened the executor module, crate, and core facade
+  summaries from `prompt, list, template, arg, coercion,
+  scope, and declaration` guards to `prompt, list, template,
+  arg, coercion, scope, declaration, std pipe, and pump` guards
+  so the new block shares one label.
+- Tests in the executor: `executor_diagnostic_keys_are_distinct`
+  asserts all one hundred sixty-two owned keys are listed
+  and pairwise distinct, and the new
+  `std_pipe_pump_messages_render_at_owner` asserts the exact
+  message plus structured fields for every one of the
+  nineteen constructors (flattened-chain message plus
+  `reason` field pins on the two `flatten_chain` by-ref
+  ctors, `source().is_none()` pins on all nineteen since
+  every input rides inlined as text with no chained source,
+  empty fields on the five parameterless ctors). The
+  choke-point audit needs no new entry and the fitness test
+  needs no edit, per the §8.25 precedent.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 29 passed, integration
+  1 passed), `cargo test -p oxdock-core --lib` 851 passed 0
+  failed, `cargo test -p oxdock-core --test
+  architectural_fitness` 22 passed,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test --workspace --tests --no-fail-fast`
+  green 3203 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.
+
+### 8.42 Twenty-first migration cut: compare plus lookup plus path plus task-cap guards into oxdock-exec (done, uncommitted)
+
+- Moved eighteen key plus constructor pairs from one
+  contiguous core slice in
+  `crates/oxdock-core/src/exec/diagnostics.rs` into one
+  contiguous block in the
+  `crates/oxdock-exec/src/diagnostics.rs` owner:
+  `compare_equality_shape`, `ordering_needs_numeric`,
+  `unstaged_int_boundary`, `undefined_var`, `key_not_found`,
+  `invalid_array_index`, `index_out_of_bounds`,
+  `traverse_scalar`, `path_type_needs_arg`,
+  `path_type_needs_string`, `is_exec_needs_arg`,
+  `is_exec_needs_string`, `path_writable_needs_arg`,
+  `path_writable_needs_string`, `path_resolve_failed`,
+  `workdir_resolve_failed`, `scratch_materialize_failed`,
+  and `task_cap_exceeded`. Every
+  `super::diagnostics::eval_compare_*`,
+  `super::diagnostics::eval_ordering_*`,
+  `super::diagnostics::eval_unstaged_*`,
+  `super::diagnostics::eval_undefined_*`,
+  `super::diagnostics::eval_key_*`,
+  `super::diagnostics::eval_invalid_*`,
+  `super::diagnostics::eval_index_*`,
+  `super::diagnostics::eval_traverse_*`,
+  `super::diagnostics::eval_path_*`,
+  `super::diagnostics::eval_is_exec_*`,
+  `super::diagnostics::eval_workdir_resolve_*`,
+  `super::diagnostics::eval_scratch_*`, and
+  `super::diagnostics::eval_task_*` path for this block
+  resolves unchanged through the core re-export. The moves
+  are byte-identical except one sanctioned retarget:
+  `ordering_needs_numeric` takes `&Value` from
+  `oxdock_types` instead of `&super::Value`, per the §8.39
+  `coerce_type_mismatch` precedent, with zero parser
+  dependency. The executor now owns one hundred eighty keys
+  with forty-four field keys.
+- Added one intra-crate import plus three structured field
+  key mirrors in the executor to cover the moved block
+  (`FUNC_IS_EXEC`, `FUNC_PATH_TYPE`, `FUNC_PATH_WRITABLE`
+  from `super::function_names`; `left`, `right`, `index`),
+  matching the core spellings. `FIELD_GOT`, `FIELD_NAME`,
+  `FIELD_KEY`, `FIELD_PATH`, `FIELD_REASON`, and
+  `FIELD_MAX` already existed. Core keeps its own
+  spellings for the remaining constructors. No
+  cross-crate invariant exists because core builds these
+  diagnostics only through the re-exported constructors.
+  The move orphans three `FUNC_*` names in the core
+  `super::function_names` import (zero remaining uses), so
+  `FUNC_IS_EXEC`, `FUNC_PATH_TYPE`, and
+  `FUNC_PATH_WRITABLE` are removed from that import while
+  the remaining names stay for their constructors. No
+  field const orphans: `FIELD_LEFT`, `FIELD_RIGHT`, and
+  `FIELD_INDEX` each keep remaining core uses.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_exec::diagnostics`, alongside the existing
+  re-exports. The moved definitions are deleted from core.
+  Core message coverage now resolves through the re-export.
+- Broadened the executor module, crate, and core facade
+  summaries from `declaration, std pipe, and pump` guards
+  to `declaration, std pipe, and pump, compare, lookup,
+  path, and task-cap` guards so the new block
+  shares one label.
+- Tests in the executor: `executor_diagnostic_keys_are_distinct`
+  asserts all one hundred eighty owned keys are listed and
+  pairwise distinct, and the new
+  `eval_compare_lookup_path_taskcap_messages_render_at_owner`
+  asserts the exact message plus structured fields for
+  every one of the eighteen constructors (flattened-chain
+  message plus `reason` field pins on the three
+  `flatten_chain` by-ref ctors, verbatim message plus
+  `reason` field pin on `scratch_materialize_failed`,
+  `source().is_none()` pins on all eighteen since every
+  input rides inlined as text with no chained source,
+  empty fields on the six parameterless ctors, exact
+  `left` plus `right` `Debug` fields on
+  `ordering_needs_numeric` via `Value::int(0)` plus
+  `Value::int(1)`). The choke-point audit needs no new
+  entry and the fitness test needs no edit, per the §8.25
+  precedent.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 30 passed, integration
+  1 passed), `cargo test -p oxdock-core --lib` 851 passed 0
+  failed, `cargo test -p oxdock-core --test
+  architectural_fitness` 22 passed,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test --workspace --tests --no-fail-fast`
+  green 3204 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.
+
+### 8.43 Twenty-second migration cut: live-pipe plus async plus task plus await guards into oxdock-exec (done, uncommitted)
+
+- Moved eleven key plus constructor pairs from one
+  contiguous core slice in
+  `crates/oxdock-core/src/exec/diagnostics.rs` into one
+  contiguous block in the
+  `crates/oxdock-exec/src/diagnostics.rs` owner:
+  `with_io_tty_live_pipe`, `write_live_pipe`,
+  `async_entry_unavailable`, `task_var_undefined`,
+  `task_not_handle`, `task_not_found`, `await_cancelled`,
+  `await_member_not_handle`, `await_timeout`,
+  `await_exit_status`, and `await_fell_off`. Every
+  `super::diagnostics::eval_with_io_tty_live_pipe`,
+  `super::diagnostics::eval_write_live_pipe`,
+  `super::diagnostics::eval_async_*`,
+  `super::diagnostics::eval_task_*`, and
+  `super::diagnostics::eval_await_*` path for this block
+  resolves unchanged through the core re-export. The moves
+  are byte-identical except one sanctioned path
+  normalization: `await_exit_status` names
+  `crate::exit::exit_status_code` plus
+  `crate::exit::describe_exit_status`, matching the §8.32
+  `eval_run_*_exit_status` spelling through the local
+  `crate::exit` module in the executor that core reaches
+  through its `pub(crate) use oxdock_exec::exit` re-export,
+  per the §8.23 exit migration; the new names otherwise
+  resolve through `oxdock_types` with zero parser
+  dependency. The executor now owns one hundred ninety-one
+  keys with
+  forty-nine field keys.
+- Added three keyword imports plus five structured field
+  key mirrors in the executor to cover the moved block
+  (`KEYWORD_ASYNC`, `KEYWORD_AWAIT`, `KEYWORD_RETURN`;
+  `keyword`, `label`, `out`, `stream`, `task`), matching
+  the core spellings. `KEYWORD_TIMEOUT`,
+  `KEYWORD_WITH_IO`, `FIELD_VAR`, `FIELD_GOT`,
+  `FIELD_CODE`, and `FIELD_STATUS` already existed. Core
+  keeps its own spellings for the remaining constructors.
+  No cross-crate invariant exists because core builds these
+  diagnostics only through the re-exported constructors.
+  The move orphans two field consts in core (zero remaining
+  uses), so `FIELD_LABEL` and `FIELD_OUT` are removed from
+  the core module, while `FIELD_STREAM`, `FIELD_KEYWORD`,
+  and `FIELD_TASK` stay for their remaining constructors.
+  The move also orphans `KEYWORD_TIMEOUT` in the core
+  `oxdock_parser` keyword import (zero remaining uses), so
+  it is removed from that import while the remaining names
+  stay for their constructors. `KEYWORD_ASYNC`,
+  `KEYWORD_AWAIT`, and `KEYWORD_RETURN` stay imported in
+  core for their remaining uses.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_exec::diagnostics`, alongside the existing
+  re-exports. The moved definitions are deleted from core.
+  Core message coverage now resolves through the re-export.
+- Broadened the executor module, crate, and core facade
+  summaries from `task-cap` guards to `task-cap guards,
+  live-pipe, async, task, and await` guards so the new
+  block shares one label.
+- Tests in the executor: `executor_diagnostic_keys_are_distinct`
+  asserts all one hundred ninety-one owned keys are listed
+  and pairwise distinct, and the new
+  `eval_live_pipe_async_task_await_messages_render_at_owner`
+  asserts the exact message plus structured fields for
+  every one of the eleven constructors (exact
+  `keyword` plus `out` plus `task` fields on
+  `await_fell_off`, `code` field pin on `await_exit_status`
+  via `oxdock_sys_test_utils::exit_status_from_code(1)`,
+  `source().is_none()` pins on all eleven since every
+  input rides inlined as text with no chained source,
+  empty fields on the single parameterless ctor), plus a
+  Unix-only
+  `eval_await_exit_status_signal_rides_status_field_at_owner`
+  pinning the `status` field branch via
+  `ExitStatusExt::from_raw(9)` with no `code` field. The
+  choke-point audit needs no new entry and the fitness test
+  needs no edit, per the §8.25 precedent.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 32 passed, integration
+  1 passed), `cargo test -p oxdock-core --lib` 851 passed 0
+  failed, `cargo test -p oxdock-core --test
+  architectural_fitness` 22 passed,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test --workspace --tests --no-fail-fast`
+  green 3206 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.
+
+### 8.44 Twenty-third migration cut: assertion guards into oxdock-exec (done, uncommitted)
+
+- Moved twenty-two key plus constructor pairs from one
+  contiguous core slice in
+  `crates/oxdock-core/src/exec/diagnostics.rs` into one
+  contiguous block in the
+  `crates/oxdock-exec/src/diagnostics.rs` owner: the full
+  `ASSERT` family from `assert_stdin_overflow` through
+  `assert_contains_pipe_mismatch` (stdin and stdout buffer
+  overflow, missing exact capture, hash mismatch and match,
+  hash needs string, stream mismatch and unexpected equal,
+  stderr unsupported, missing expected value, value
+  mismatch and unexpected equal, pipe mismatch and
+  unexpected equal, and the six `ASSERT_CONTAINS` shapes).
+  Every `super::diagnostics::eval_assert_*` path for this
+  block resolves unchanged through the core re-export. The
+  moves are byte-identical except nine sanctioned
+  retargets: the seven `&super::Value` parameters (plus two
+  `Option<&super::Value>` parameters) become `&Value` and
+  `Option<&Value>` from `oxdock_types`, per the §8.39
+  `coerce_type_mismatch` precedent, with zero parser
+  dependency. The executor now owns two hundred thirteen
+  keys with fifty-four field keys.
+- Added one keyword import plus five structured field key
+  mirrors in the executor to cover the moved block
+  (`KEYWORD_ASSERT_CONTAINS`; `computed`, `emitted`,
+  `hay`, `needle`, `sha`), matching the core spellings.
+  `FIELD_VERB`, `FIELD_EXPECTED`, and `FIELD_ACTUAL`
+  already existed. Core keeps its own spellings for the
+  remaining constructors. No cross-crate invariant exists
+  because core builds these diagnostics only through the
+  re-exported constructors. The move orphans five field
+  consts in core (zero remaining uses), so `FIELD_COMPUTED`,
+  `FIELD_EMITTED`, `FIELD_HAY`, `FIELD_NEEDLE`, and
+  `FIELD_SHA` are removed from the core module. The move
+  also orphans `KEYWORD_ASSERT_CONTAINS` in the core
+  `oxdock_parser` keyword import (zero remaining uses) and
+  `FIELD_VERB` in the core field table (this block was its
+  sole user), so both are removed. No other orphans.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_exec::diagnostics`, alongside the existing
+  re-exports. The moved definitions are deleted from core.
+  Core message coverage now resolves through the re-export.
+- Broadened the executor module, crate, and core facade
+  summaries from `await guards, the keyed` to `await guards,
+  assertion guards, the keyed` so the new block shares one
+  label.
+- Tests in the executor: `executor_diagnostic_keys_are_distinct`
+  asserts all two hundred thirteen owned keys are listed
+  and pairwise distinct, and the new
+  `eval_assert_messages_render_at_owner` asserts the exact
+  message plus structured fields for every one of the
+  twenty-two constructors (exact `Debug` field pins via
+  `Value::int(0)` plus `Value::int(1)` on the seven
+  `Value`-carrying ctors, raw-text field pins beside
+  `Debug` message pins on the mixed-shape ctors,
+  `trim_end` pin on `contains_emitted_mismatch` via a
+  padded input, `ASSERT_CONTAINS` keyword pin on
+  `stderr_unsupported`, `source().is_none()` pins on all
+  twenty-two since every input rides inlined as text with
+  no chained source). The choke-point audit needs no new
+  entry and the fitness test needs no edit, per the §8.25
+  precedent.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 33 passed, integration
+  1 passed), `cargo test -p oxdock-core --lib` 851 passed 0
+  failed, `cargo test -p oxdock-core --test
+  architectural_fitness` 22 passed,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test --workspace --tests --no-fail-fast`
+  green 3207 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean. Two unrelated environment flakes appeared during
+  gating (`oxdock-net-plugin` numeric-service port probe
+  `number stayed free`, `oxdock-fs` snapshot anchor race)
+  and both passed alone plus on the full rerun, per the
+  established flake precedent.
+
+### 8.45 Twenty-fourth migration cut: math plus with-io plus stdin plus flow plus capture guards into oxdock-exec (done, uncommitted)
+
+- Moved thirty-four keys and thirty-five constructors
+  from two core slices into one contiguous block in the
+  `crates/oxdock-exec/src/diagnostics.rs` owner: the
+  thirty-two pair contiguous block from
+  `math_stack_underflow` through `capture_not_utf8` (math
+  stack and arithmetic errors, dispatch fallback, stream
+  and pipe-assertion read failures, the five `WITH_IO`
+  geometry shapes, pipe handle mismatch, snapshot context,
+  async exit status, flow across remote, stdin lock and
+  read failures, break and continue outside loops, capture
+  flow and return escapes, block and async boundary
+  crossings, capture over stdout pipes, and the chained
+  non-UTF-8 capture failure) alongside the two remotely
+  declared key consts `KEY_EVAL_ASYNC_CANCELLED` and
+  `KEY_EVAL_ASYNC_THREAD_PANICKED` that
+  `async_cancelled` and `async_thread_panicked` name.
+  `dispatch_failed` carries no key of its own: it
+  delegates to `dispatch_fallback`, so both ctors share
+  `KEY_DSL_EVAL_DISPATCH_FAILED`. Every
+  `super::diagnostics::eval_math_*`,
+  `super::diagnostics::eval_arith_*`,
+  `super::diagnostics::eval_float_*`,
+  `super::diagnostics::eval_non_finite_*`,
+  `super::diagnostics::eval_neg_*`,
+  `super::diagnostics::eval_condition_*`,
+  `super::diagnostics::eval_expected_*`,
+  `super::diagnostics::eval_dispatch_*`,
+  `super::diagnostics::eval_stream_*`,
+  `super::diagnostics::eval_pipe_assertion_*`,
+  `super::diagnostics::eval_with_io_*`,
+  `super::diagnostics::eval_pipe_handle_*`,
+  `super::diagnostics::eval_run_snapshot_*`,
+  `super::diagnostics::eval_async_*`,
+  `super::diagnostics::eval_flow_*`,
+  `super::diagnostics::eval_stdin_*`,
+  `super::diagnostics::eval_break_*`,
+  `super::diagnostics::eval_continue_*`,
+  `super::diagnostics::eval_capture_*`, and
+  `super::diagnostics::eval_block_*` path for this block
+  resolves unchanged through the core re-export. The moves
+  are byte-identical except seven sanctioned retargets:
+  five `&super::Value` parameters become `&Value` from
+  `oxdock_types`, per the §8.39 `coerce_type_mismatch`
+  precedent, and two `super::exit::` paths become
+  `crate::exit::`, matching the §8.43 normalization, with
+  zero parser dependency. The executor now owns two
+  hundred forty-seven keys with fifty-seven field keys. The
+  remotely declared `KEY_EVAL_CLOSURE_MISSING` and
+  `KEY_EVAL_TEMPLATE_INVALID_KEY` consts stay in core:
+  their ctors live outside this block.
+- Added two keyword imports plus three structured field
+  key mirrors in the executor to cover the moved block
+  (`KEYWORD_BREAK`, `KEYWORD_CONTINUE`; `count`, `detail`,
+  `snapshot`), matching the core spellings. `FIELD_FLOW`
+  already existed. Core keeps its own spellings for the
+  remaining constructors. No cross-crate invariant exists
+  because core builds these diagnostics only through the
+  re-exported constructors. The move orphans two field
+  consts in core (zero remaining non-test uses), so
+  `FIELD_DETAIL` and `FIELD_SNAPSHOT` are removed from the
+  core module, while `FIELD_FLOW` stays for its remaining
+  constructors. The wider block also orphans
+  `KEYWORD_RUN` and `KEYWORD_WITH_IO` in the core
+  `oxdock_parser` keyword import plus `FIELD_CODE`,
+  `FIELD_KEYWORD`, `FIELD_STATUS`, and `FIELD_STREAM` in
+  the core field table (zero remaining non-test uses), so
+  all six are removed. Core message and step tests that
+  pinned those field spellings now use the string
+  literals directly. No other orphans.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_exec::diagnostics`, alongside the existing
+  re-exports. The moved definitions are deleted from core.
+  Core message coverage now resolves through the re-export.
+- Broadened the executor module, crate, and core facade
+  summaries from `assertion guards, the keyed` to
+  `assertion guards, math, with-io, stdin, flow, and
+  capture guards, the keyed` so the new block shares one
+  label.
+- Tests in the executor: `executor_diagnostic_keys_are_distinct`
+  asserts all two hundred forty-seven owned keys are
+  listed and pairwise distinct, and the new
+  `eval_math_flow_capture_messages_render_at_owner`
+  asserts the exact message plus structured fields for
+  every one of the thirty-five constructors (flattened-chain
+  message plus `reason` field pins on the two
+  `flatten_chain` by-ref ctors, verbatim message plus
+  `reason` field pins on `dispatch_fallback`,
+  `stream_write_failed`, and `async_thread_panicked`, typed
+  source downcast pin on `capture_not_utf8` to the inner
+  diagnostic key with the `reason` field carrying the same
+  text,
+  `source().is_none()` pins on the other thirty-four,
+  empty fields on the ten parameterless ctors, both
+  `async_exit_status` task arms plus the `status`-absence
+  pin on the numeric arm, both `stdin_read_failed` verb
+  arms with the `func`-absence pin on the bare arm, exact
+  `Debug` field pins via `Value::int(0)` plus
+  `Value::int(1)`), plus a Unix-only
+  `eval_async_exit_status_signal_rides_status_field_at_owner`
+  pinning the `status` field branch with no `code` field.
+  The choke-point audit needs no new entry and the fitness
+  test needs no edit, per the §8.25 precedent.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 35 passed, integration
+  1 passed), `cargo test -p oxdock-core --lib` 851 passed 0
+  failed, `cargo test -p oxdock-core --test
+  architectural_fitness` 22 passed,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test --workspace --tests --no-fail-fast`
+  green 3209 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.

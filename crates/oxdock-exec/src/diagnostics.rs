@@ -2,8 +2,12 @@
 //! argument and call failures, fail-closed bind guards, task plus
 //! isolation guards, remote, run, pipe, sleep, copy, symlink,
 //! archive, unarchive, workdir, dir, listing, read, write, append,
-//! remove, expand, install, prompt, and list guards, the
-//! keyed pipeline exit request, and the chunk-read failure.
+//! remove, expand, install, prompt, list, template, arg,
+//! coercion, scope, declaration, std pipe, and pump guards,
+//! compare, lookup, path, and task-cap guards, live-pipe,
+//! async, task, and await guards, assertion guards, math,
+//! with-io, stdin, flow, and capture guards, the keyed
+//! pipeline exit request, and the chunk-read failure.
 //!
 //! One constructor per failure shape. Stable keys, structured
 //! fields, and whole-sentence templates. Call sites pass decoded
@@ -13,15 +17,17 @@
 //! through the re-exported constructors, so each spelling has one
 //! owner.
 
+use super::function_names::{FUNC_IS_EXEC, FUNC_PATH_TYPE, FUNC_PATH_WRITABLE};
 use oxdock_diagnostics::{Diagnostic, flatten_chain};
 use oxdock_types::{
-    KEYWORD_APPEND, KEYWORD_APPEND_LINE, KEYWORD_ARCHIVE, KEYWORD_CANCEL, KEYWORD_COPY,
+    KEYWORD_APPEND, KEYWORD_APPEND_LINE, KEYWORD_ARCHIVE, KEYWORD_ASSERT_CONTAINS, KEYWORD_ASYNC,
+    KEYWORD_AWAIT, KEYWORD_BREAK, KEYWORD_CANCEL, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_COPY,
     KEYWORD_COPY_GIT, KEYWORD_EXIT, KEYWORD_EXPAND, KEYWORD_FUNC, KEYWORD_INSTALL,
     KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_LS, KEYWORD_MKDIR, KEYWORD_PROMPT,
-    KEYWORD_READ, KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE, KEYWORD_RUN,
+    KEYWORD_READ, KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE, KEYWORD_RETURN, KEYWORD_RUN,
     KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP, KEYWORD_SYMLINK, KEYWORD_TIMEOUT, KEYWORD_UNARCHIVE,
-    KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WRITE, PERMIT_TYPE_NAME, PIPE_TYPE_NAME,
-    SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME, Value,
+    KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WRITE, LIST_TYPE_NAME, PERMIT_TYPE_NAME,
+    PIPE_TYPE_NAME, SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME, TypeTag, Value, render_structural,
 };
 
 /// Structured field keys used by the constructors below.
@@ -33,33 +39,55 @@ const FIELD_CAP: &str = "cap";
 const FIELD_CHILD: &str = "child";
 const FIELD_CODE: &str = "code";
 const FIELD_COMMAND: &str = "command";
+const FIELD_COMPUTED: &str = "computed";
+const FIELD_COUNT: &str = "count";
+const FIELD_CTX: &str = "ctx";
+const FIELD_DETAIL: &str = "detail";
 const FIELD_DISPLAY: &str = "display";
 const FIELD_DST: &str = "dst";
+const FIELD_EMITTED: &str = "emitted";
 const FIELD_ENV: &str = "env";
 const FIELD_EXPECTED: &str = "expected";
 const FIELD_FLOW: &str = "flow";
 const FIELD_FROM: &str = "from";
+const FIELD_FUNC: &str = "func";
 const FIELD_FUNCTION: &str = "function";
 const FIELD_GOT: &str = "got";
+const FIELD_HAY: &str = "hay";
 const FIELD_HINT: &str = "hint";
+const FIELD_INDEX: &str = "index";
+const FIELD_KEY: &str = "key";
+const FIELD_KEYWORD: &str = "keyword";
+const FIELD_LABEL: &str = "label";
+const FIELD_LEFT: &str = "left";
+const FIELD_LOCK: &str = "lock";
 const FIELD_MAX: &str = "max";
 const FIELD_MESSAGE: &str = "message";
 const FIELD_MIN: &str = "min";
 const FIELD_NAME: &str = "name";
+const FIELD_NEEDLE: &str = "needle";
+const FIELD_OUT: &str = "out";
 const FIELD_PARAM: &str = "param";
 const FIELD_PATH: &str = "path";
 const FIELD_RAW: &str = "raw";
 const FIELD_REASON: &str = "reason";
 const FIELD_REL: &str = "rel";
 const FIELD_REV: &str = "rev";
+const FIELD_RIGHT: &str = "right";
+const FIELD_SHA: &str = "sha";
+const FIELD_SNAPSHOT: &str = "snapshot";
 const FIELD_SRC: &str = "src";
 const FIELD_STATUS: &str = "status";
 const FIELD_STEP: &str = "step";
+const FIELD_STREAM: &str = "stream";
+const FIELD_SUGGESTION: &str = "suggestion";
 const FIELD_TARGET: &str = "target";
+const FIELD_TASK: &str = "task";
 const FIELD_TO: &str = "to";
 const FIELD_VALUE: &str = "value";
 const FIELD_VAR: &str = "var";
 const FIELD_VERB: &str = "verb";
+const FIELD_WHAT: &str = "what";
 
 pub const KEY_DSL_FUNC_ARG_ARITY_EXACT: &str = "dsl.func.arg_arity_exact";
 
@@ -2070,6 +2098,1886 @@ pub fn eval_list_append_failed(var: &str, reason: Diagnostic) -> Diagnostic {
     .with_source(std::sync::Arc::new(reason))
 }
 
+pub const KEY_DSL_EVAL_INT_ARG_RESOLVE: &str = "dsl.eval.int_arg_resolve";
+
+/// `int`-typed argument whose resolution failed. Takes the underlying
+/// failure verbatim: its message already names the argument and the
+/// cause, so no wrapper is added.
+pub fn eval_int_arg_resolve(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    Diagnostic::new(
+        KEY_DSL_EVAL_INT_ARG_RESOLVE,
+        reason_text.clone(),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ARG_EXPAND_FAILED: &str = "dsl.eval.arg_expand_failed";
+
+/// String expansion failure during `Arg` resolution. Takes the
+/// underlying failure verbatim: it already names the variable and the
+/// cause, so no wrapper is added. By value: every `expand_string`
+/// failure is a sourceless leaf, so rendering the bare `Diagnostic`
+/// matches the retired anyhow-chain bytes exactly.
+pub fn eval_arg_expand_failed(reason: Diagnostic) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ARG_EXPAND_FAILED,
+        reason_text.clone(),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_COERCE_TYPE_MISMATCH: &str = "dsl.coerce.type_mismatch";
+
+/// Coercion mismatch: a value word refused at a declared slot. Takes
+/// the call-site context, the expected tag, and the offending value;
+/// structural rendering and the type word live here.
+pub fn coerce_type_mismatch(ctx: &str, expected: &TypeTag, value: &Value) -> Diagnostic {
+    let expected_text = render_structural(expected);
+    let actual = value.type_name();
+    let message = format!("{ctx}: TypeMismatch: expected {expected_text}, got {actual}");
+    Diagnostic::new(
+        KEY_DSL_COERCE_TYPE_MISMATCH,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_CTX, ctx),
+            (FIELD_EXPECTED, &expected_text),
+            (FIELD_ACTUAL, actual),
+        ]),
+    )
+}
+
+pub const KEY_DSL_COERCE_STRING_TO_PIPE: &str = "dsl.coerce.string_to_pipe";
+
+/// Plain string refused at a `PIPE` slot: handles are created
+/// explicitly via `LET`, never coerced. Takes the offered string;
+/// `Debug` rendering lives here.
+pub fn coerce_string_to_pipe(s: &str) -> Diagnostic {
+    let message = format!(
+        "TypeMismatch: expected {PIPE_TYPE_NAME}, got {STRING_TYPE_NAME} ({s:?}); declare {KEYWORD_LET} $x: {PIPE_TYPE_NAME} and pass $x"
+    );
+    Diagnostic::new(
+        KEY_DSL_COERCE_STRING_TO_PIPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, s)]),
+    )
+}
+
+pub const KEY_DSL_COERCE_PIPE_TO_STRING: &str = "dsl.coerce.pipe_to_string";
+
+/// Pipe handle refused in a string slot: streams are captured via
+/// `LET`, never rendered. Parameterless: the wording names the rule,
+/// and the operands ride the enclosing call.
+pub fn coerce_pipe_to_string() -> Diagnostic {
+    let message = format!(
+        "coercion: TypeMismatch: expected {STRING_TYPE_NAME}, got {PIPE_TYPE_NAME}: pipes carry streams between steps, not text. Capture the producing step's output with {KEYWORD_LET} $var: {STRING_TYPE_NAME} = ... instead."
+    );
+    Diagnostic::new(
+        KEY_DSL_COERCE_PIPE_TO_STRING,
+        message,
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_COERCE_CHECK_FAILED: &str = "dsl.coerce.check_failed";
+
+/// Shaped-type shape failure inside coercion. Takes the underlying
+/// parser failure verbatim: its indexed path already names the
+/// expected tag and the offending position, so no wrapper is added.
+pub fn coerce_check_failed(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    Diagnostic::new(
+        KEY_DSL_COERCE_CHECK_FAILED,
+        reason_text.clone(),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_HOST_RETURN_FAILED: &str = "dsl.eval.host_return_failed";
+
+/// Host return value failing its declared shape. Takes the underlying
+/// shape failure verbatim: the caller-supplied context already names
+/// the function, so no wrapper is added.
+pub fn eval_host_return_failed(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    Diagnostic::new(
+        KEY_DSL_EVAL_HOST_RETURN_FAILED,
+        reason_text.clone(),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_SCOPE_UNDERFLOW: &str = "dsl.eval.scope_underflow";
+
+/// Scope stack empty on pop: an internal invariant, never a user
+/// spelling. Parameterless: no operand varies.
+pub fn eval_scope_underflow() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_SCOPE_UNDERFLOW,
+        "scope stack underflow during pop".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_REDECLARE_VAR: &str = "dsl.eval.redeclare_var";
+
+/// `LET` redeclaration in one scope. Takes the key; quoting lives
+/// here.
+pub fn eval_redeclare_var(key: &str) -> Diagnostic {
+    let message = format!(
+        "redeclaration error: ${key} already declared in this scope; use ${key} = ... to mutate"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_REDECLARE_VAR,
+        message,
+        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_REDECLARE_CONST: &str = "dsl.eval.redeclare_const";
+
+/// `CONST` redeclaration in one scope. Takes the key; the keyword
+/// renders from the shared constant.
+pub fn eval_redeclare_const(key: &str) -> Diagnostic {
+    let message = format!(
+        "redeclaration error: {key} already declared in this scope; {} bindings are immutable and cannot redeclare it",
+        KEYWORD_CONST,
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_REDECLARE_CONST,
+        message,
+        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_NO_VAR_SCOPE: &str = "dsl.eval.no_var_scope";
+
+/// Declaration with no variable scope on the stack: an internal
+/// invariant, never a user spelling. Parameterless.
+pub fn eval_no_var_scope() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_NO_VAR_SCOPE,
+        "no variable scope for declaration".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_CONST_MUTATION: &str = "dsl.eval.const_mutation";
+
+/// Refused `CONST` write. Takes the offending binding description;
+/// the keyword renders from the shared constant. Single wording
+/// owner for every runtime `CONST` refusal; the `anyhow` helper in
+/// `state.rs` delegates here so macro-generated wrappers share it.
+pub fn eval_const_mutation(what: &str) -> Diagnostic {
+    let message = format!(
+        "cannot mutate {} {what}: {} bindings are deeply immutable",
+        KEYWORD_CONST, KEYWORD_CONST,
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_CONST_MUTATION,
+        message,
+        Diagnostic::make_fields(&[(FIELD_WHAT, what)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_UNDECLARED_DECLARE: &str = "dsl.eval.undeclared_declare";
+
+/// Undeclared variable with a declare-first hint. Takes the key and
+/// the expected declaration shape (`TYPE` for mutation,
+/// `LIST<...>` for append); quoting lives here.
+pub fn eval_undeclared_declare(key: &str, expected: &str) -> Diagnostic {
+    let message = format!(
+        "undeclared variable ${key}: declare it first with {KEYWORD_LET} ${key}: {expected} = ..."
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_UNDECLARED_DECLARE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_KEY, key), (FIELD_EXPECTED, expected)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_UNDECLARED: &str = "dsl.eval.undeclared";
+
+/// Undeclared variable with no hint. Takes the key; quoting lives
+/// here.
+pub fn eval_undeclared(key: &str) -> Diagnostic {
+    let message = format!("undeclared variable ${key}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_UNDECLARED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_LIST_NOT_LIST: &str = "dsl.eval.list_not_list";
+
+/// `LIST_APPEND` on a non-LIST binding. Takes the key and the actual
+/// type name; quoting lives here.
+pub fn eval_list_not_list(key: &str, actual: &str) -> Diagnostic {
+    let message =
+        format!("{KEYWORD_LIST_APPEND} ${key}: variable is {actual}, not {LIST_TYPE_NAME}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_LIST_NOT_LIST,
+        message,
+        Diagnostic::make_fields(&[(FIELD_KEY, key), (FIELD_ACTUAL, actual)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_LIST_VALUE_NOT_LIST: &str = "dsl.eval.list_value_not_list";
+
+/// `LIST_APPEND` on a binding whose value is not a list buffer.
+/// Takes the key; quoting lives here.
+pub fn eval_list_value_not_list(key: &str) -> Diagnostic {
+    let message = format!("{KEYWORD_LIST_APPEND} ${key}: variable is not a {LIST_TYPE_NAME} value");
+    Diagnostic::new(
+        KEY_DSL_EVAL_LIST_VALUE_NOT_LIST,
+        message,
+        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_LIST_ELEMENT_FAILED: &str = "dsl.eval.list_element_failed";
+
+/// Shaped-list element failing its element tag. Takes the underlying
+/// shape failure verbatim: its indexed path already names the
+/// position, so no wrapper is added.
+pub fn eval_list_element_failed(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    Diagnostic::new(
+        KEY_DSL_EVAL_LIST_ELEMENT_FAILED,
+        reason_text.clone(),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_TEMPLATE_MISSING_KEY: &str = "dsl.eval.template_missing_key";
+
+/// Unresolvable bare key in template expansion. Takes the key and
+/// whether the name bridges from the host environment: the hint names
+/// the `env:` form when bridged, else the `$` sigil form. Both call
+/// sites (bare keys and bare call heads) share this key.
+pub fn eval_template_missing_key(key: &str, env_hint: bool) -> Diagnostic {
+    let suggestion = if env_hint {
+        format!("env:{key}")
+    } else {
+        format!("${key}")
+    };
+    let message = if env_hint {
+        format!(
+            "undefined script variable: '{key}'; did you mean 'env:{key}' (environment variable)?"
+        )
+    } else {
+        format!("undefined script variable: '{key}'; did you mean '${key}'?")
+    };
+    Diagnostic::new(
+        KEY_DSL_EVAL_TEMPLATE_MISSING_KEY,
+        message,
+        Diagnostic::make_fields(&[(FIELD_KEY, key), (FIELD_SUGGESTION, &suggestion)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_TEMPLATE_EMPTY_PLACEHOLDER: &str = "dsl.eval.template_empty_placeholder";
+
+/// Empty `{{ }}` placeholder. Parameterless: the wording names the
+/// rule.
+pub fn eval_template_empty_placeholder() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_TEMPLATE_EMPTY_PLACEHOLDER,
+        "empty template placeholder".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_TEMPLATE_EMPTY_ENV: &str = "dsl.eval.template_empty_env";
+
+/// Empty `env:` / `script_env:` name. Parameterless: both prefixes
+/// share this key, and the wording names the empty spelling.
+pub fn eval_template_empty_env() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_TEMPLATE_EMPTY_ENV,
+        "undefined environment variable: ''".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_TEMPLATE_PLACEHOLDER_MISS: &str = "dsl.eval.template_placeholder_miss";
+
+/// Placeholder miss classified lazily at runtime. Takes the classified
+/// text verbatim: it already names the module, name, and miss kind,
+/// so no wrapper is added and no source is attached.
+pub fn eval_template_placeholder_miss(text: &str) -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_TEMPLATE_PLACEHOLDER_MISS,
+        text.to_string(),
+        Diagnostic::make_fields(&[(FIELD_REASON, text)]),
+    )
+}
+
+/// Stable key for the text-pump downstream-closed stop signal.
+/// Single spelling: the ctor and the pump-loop guards reference
+/// this, never literals, so a key rename is one edit.
+pub const KEY_STD_PUMP_DOWNSTREAM_CLOSED: &str = "dsl.std.pump_downstream_closed";
+
+pub const KEY_DSL_STD_PIPE_READ_FAILED: &str = "dsl.std.pipe_read_failed";
+
+/// Pipe input read failure. Takes the invoking function and the
+/// underlying failure.
+pub fn std_pipe_read_failed(func: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    let message = format!("{func} cannot read {PIPE_TYPE_NAME} input: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_STD_PIPE_READ_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FUNC, func), (FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_STD_PIPE_CREATE_FAILED: &str = "dsl.std.pipe_create_failed";
+
+/// Pipe output creation failure. Takes the invoking function and the
+/// underlying failure.
+pub fn std_pipe_create_failed(func: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    let message = format!("{func} cannot create {PIPE_TYPE_NAME} output: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_STD_PIPE_CREATE_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FUNC, func), (FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_STD_PIPE_SPAWN_FAILED: &str = "dsl.std.pipe_spawn_failed";
+
+/// Pump thread spawn failure. Takes the invoking function and the
+/// underlying I/O failure.
+pub fn std_pipe_spawn_failed(func: &str, reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason}");
+    let message = format!("{func} cannot spawn pump thread: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_STD_PIPE_SPAWN_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FUNC, func), (FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_STD_PIPE_READER_LOCK_POISONED: &str = "dsl.std.pipe_reader_lock_poisoned";
+
+/// Pipe reader lock poisoned during an eager read. Takes the invoking
+/// function; the poison flag carries no detail.
+pub fn std_pipe_reader_lock_poisoned(func: &str) -> Diagnostic {
+    let message = format!("{func} pipe reader lock poisoned");
+    Diagnostic::new(
+        KEY_DSL_STD_PIPE_READER_LOCK_POISONED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FUNC, func)]),
+    )
+}
+
+pub const KEY_DSL_STD_PIPE_WRITER_LOCK_POISONED: &str = "dsl.std.pipe_writer_lock_poisoned";
+
+/// Pipe writer lock poisoned during a completed-pipe write. Takes the
+/// invoking function; the poison flag carries no detail.
+pub fn std_pipe_writer_lock_poisoned(func: &str) -> Diagnostic {
+    let message = format!("{func} pipe writer lock poisoned");
+    Diagnostic::new(
+        KEY_DSL_STD_PIPE_WRITER_LOCK_POISONED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FUNC, func)]),
+    )
+}
+
+pub const KEY_DSL_STD_PUMP_NOT_UTF8: &str = "dsl.std.pump_not_utf8";
+
+/// Text-pump input that is not valid UTF-8. Parameterless: the four
+/// push/flush sites discard the `Utf8Error`, and the pump thread owns
+/// no call-site channel (failures trip cancellation instead of
+/// surfacing), so the wording stands alone with no source.
+pub fn std_pump_not_utf8() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_STD_PUMP_NOT_UTF8,
+        "text pump input is not valid UTF-8".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_STD_PUMP_WRITER_LOCK_POISONED: &str = "dsl.std.pump_writer_lock_poisoned";
+
+/// Text-pump writer lock poisoned. Parameterless: the poison flag
+/// carries no detail, and the pump thread trips cancellation rather
+/// than surfacing the error.
+pub fn std_pump_writer_lock_poisoned() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_STD_PUMP_WRITER_LOCK_POISONED,
+        "text pump writer lock poisoned".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_STD_PUMP_WRITE_FAILED: &str = "dsl.std.pump_write_failed";
+
+/// Text-pump write failure. Takes the underlying I/O failure; the
+/// text is inlined, so no source rides along. The `BrokenPipe` arm
+/// keeps its keyed `std_pump_downstream_closed` stop signal instead.
+pub fn std_pump_write_failed(reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason}");
+    let message = format!("text pump write failed: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_STD_PUMP_WRITE_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+/// Text-pump downstream read end closed early (Unix short-circuit,
+/// e.g. a consumer that took one line and left). Not a failure: the
+/// pump exits cleanly without tripping cancellation, so a
+/// disconnected consumer never aborts the run. Parameterless: the
+/// disconnect carries no detail, so the wording stands alone with
+/// no source.
+pub fn std_pump_downstream_closed() -> Diagnostic {
+    Diagnostic::new(
+        KEY_STD_PUMP_DOWNSTREAM_CLOSED,
+        "text pump downstream closed its read end".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_STD_PUMP_SPILL_DRAIN_FAILED: &str = "dsl.std.pump_spill_drain_failed";
+
+/// Text-pump spill-drain failure. Takes the underlying I/O failure;
+/// the text is inlined, so no source rides along.
+pub fn std_pump_spill_drain_failed(reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason}");
+    let message = format!("text pump spill drain failed: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_STD_PUMP_SPILL_DRAIN_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_STD_PUMP_SPILL_FAILED: &str = "dsl.std.pump_spill_failed";
+
+/// Text-pump spill failure. Takes the underlying I/O failure; the
+/// text is inlined, so no source rides along.
+pub fn std_pump_spill_failed(reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason}");
+    let message = format!("text pump spill failed: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_STD_PUMP_SPILL_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_STD_PIPE_HANDLE_SPENT: &str = "dsl.std.pipe_handle_spent";
+
+/// Take-twice on an OS pipe half: the descriptor already moved to a
+/// previous binding. Parameterless: every site reports the identical
+/// remedy, so the wording lives here once.
+pub fn std_pipe_handle_spent() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_STD_PIPE_HANDLE_SPENT,
+        format!(
+            "OS pipe handle has already been consumed by another binding; declare a fresh {KEYWORD_LET} $x: {PIPE_TYPE_NAME} for a new session"
+        ),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_STD_PIPE_NEEDS_PIPE: &str = "dsl.std.pipe_needs_pipe";
+
+/// Host pipe accessor handed a non-PIPE word. Takes the invoking
+/// function and the offending type; quoting lives here.
+pub fn std_pipe_needs_pipe(func: &str, actual: &str) -> Diagnostic {
+    let message = format!("host {func} needs a {PIPE_TYPE_NAME} value, got {actual}");
+    Diagnostic::new(
+        KEY_DSL_STD_PIPE_NEEDS_PIPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FUNC, func), (FIELD_ACTUAL, actual)]),
+    )
+}
+
+pub const KEY_DSL_STD_PIPE_CLOSE_NEEDS_SCRIPT: &str = "dsl.std.pipe_close_needs_script";
+
+/// Force-close on a pipe without a script backend: unbound and OS
+/// handles close by dropping their taken halves. Parameterless: the
+/// single call site names the function in the fixed text.
+pub fn std_pipe_close_needs_script() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_STD_PIPE_CLOSE_NEEDS_SCRIPT,
+        "host close_pipe needs a script-materialized pipe (unbound and OS handles cannot be force-closed)".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_STD_ASSERT_LOCK_POISONED: &str = "dsl.std.assert_lock_poisoned";
+
+/// Assertion-observer lock poisoned (a worker thread panicked while
+/// holding it). Takes the lock name; every site reports the same
+/// shape, so one key covers all three locks.
+pub fn std_assert_lock_poisoned(lock: &str) -> Diagnostic {
+    let message = format!("{lock} poisoned");
+    Diagnostic::new(
+        KEY_DSL_STD_ASSERT_LOCK_POISONED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_LOCK, lock)]),
+    )
+}
+
+pub const KEY_DSL_STD_PIPE_CHUNK_READ_FAILED: &str = "dsl.std.pipe_chunk_read_failed";
+
+/// Chunk read failure inside the eager-read loop. Takes the invoking
+/// function and the underlying I/O failure with `Display` rendering:
+/// the loop reports `{e}`, while the outer open reports `{e:#}`, so
+/// this stays a separate key to hold the wording byte-identical.
+pub fn std_pipe_chunk_read_failed(func: &str, reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason}");
+    let message = format!("{func} cannot read {PIPE_TYPE_NAME} input: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_STD_PIPE_CHUNK_READ_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FUNC, func), (FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_STD_PIPE_INPUT_NOT_UTF8: &str = "dsl.std.pipe_input_not_utf8";
+
+/// Pipe input that is not valid UTF-8. Takes the invoking function;
+/// the offending bytes carry no displayable detail, so no reason
+/// field rides along.
+pub fn std_pipe_input_not_utf8(func: &str) -> Diagnostic {
+    let message = format!("{func} {PIPE_TYPE_NAME} input is not valid UTF-8");
+    Diagnostic::new(
+        KEY_DSL_STD_PIPE_INPUT_NOT_UTF8,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FUNC, func)]),
+    )
+}
+
+pub const KEY_DSL_STD_PIPE_SPILL_FAILED: &str = "dsl.std.pipe_spill_failed";
+
+/// Spill backlog overflow while staging eager pipe input. Takes the
+/// invoking function and the underlying I/O failure.
+pub fn std_pipe_spill_failed(func: &str, reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason}");
+    let message = format!("{func} {PIPE_TYPE_NAME} input exceeds the spill backlog: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_STD_PIPE_SPILL_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FUNC, func), (FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_STD_PIPE_WRITE_FAILED: &str = "dsl.std.pipe_write_failed";
+
+/// Completed-pipe write failure. Takes the invoking function and the
+/// underlying I/O failure; `write_all` and `flush` share this key.
+pub fn std_pipe_write_failed(func: &str, reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason}");
+    let message = format!("{func} cannot write {PIPE_TYPE_NAME} output: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_STD_PIPE_WRITE_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FUNC, func), (FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_COMPARE_EQUALITY_SHAPE: &str = "dsl.eval.compare_equality_shape";
+
+/// Unreachable `==`/`!=` shape in the strict-equality fallback.
+/// Parameterless: the operands ride the enclosing expression.
+pub fn eval_compare_equality_shape() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_COMPARE_EQUALITY_SHAPE,
+        "internal error: equality shape".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ORDERING_NEEDS_NUMERIC: &str = "dsl.eval.ordering_needs_numeric";
+
+/// Ordering comparison on non-numeric operands. Takes both operands;
+/// `Debug` rendering lives here.
+pub fn eval_ordering_needs_numeric(left: &Value, right: &Value) -> Diagnostic {
+    let message = format!(
+        "Type Error: ordering comparison requires Int or Float, found {left:?} and {right:?}"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_ORDERING_NEEDS_NUMERIC,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_LEFT, &format!("{left:?}")),
+            (FIELD_RIGHT, &format!("{right:?}")),
+        ]),
+    )
+}
+
+pub const KEY_DSL_EVAL_UNSTAGED_INT_BOUNDARY: &str = "dsl.eval.unstaged_int_boundary";
+
+/// Unstaged `2^63` boundary literal reaching evaluation. Takes the raw
+/// value; the parser stages negation, so arrival here is internal.
+pub fn eval_unstaged_int_boundary(n: u64) -> Diagnostic {
+    let message = format!("internal error: unstaged integer boundary {n}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_UNSTAGED_INT_BOUNDARY,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, &n.to_string())]),
+    )
+}
+
+pub const KEY_DSL_EVAL_UNDEFINED_VAR: &str = "dsl.eval.undefined_var";
+
+/// Unbound variable read at runtime. Takes the name; the `$` sigil is
+/// part of the template, not the field.
+pub fn eval_undefined_var(name: &str) -> Diagnostic {
+    let message = format!("undefined variable ${name}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_UNDEFINED_VAR,
+        message,
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_KEY_NOT_FOUND: &str = "dsl.eval.key_not_found";
+
+/// Missing key on a map read. Takes the key; quoting lives here.
+pub fn eval_key_not_found(key: &str) -> Diagnostic {
+    let message = format!("Key '{key}' not found in map");
+    Diagnostic::new(
+        KEY_DSL_EVAL_KEY_NOT_FOUND,
+        message,
+        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_INVALID_ARRAY_INDEX: &str = "dsl.eval.invalid_array_index";
+
+/// Non-numeric index on a list read. Takes the key; quoting lives here.
+pub fn eval_invalid_array_index(key: &str) -> Diagnostic {
+    let message = format!("Invalid array index '{key}'");
+    Diagnostic::new(
+        KEY_DSL_EVAL_INVALID_ARRAY_INDEX,
+        message,
+        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_INDEX_OUT_OF_BOUNDS: &str = "dsl.eval.index_out_of_bounds";
+
+/// Out-of-range index on a list read. Takes the parsed index.
+pub fn eval_index_out_of_bounds(idx: usize) -> Diagnostic {
+    let message = format!("Index {idx} out of bounds");
+    Diagnostic::new(
+        KEY_DSL_EVAL_INDEX_OUT_OF_BOUNDS,
+        message,
+        Diagnostic::make_fields(&[(FIELD_INDEX, &idx.to_string())]),
+    )
+}
+
+pub const KEY_DSL_EVAL_TRAVERSE_SCALAR: &str = "dsl.eval.traverse_scalar";
+
+/// Key-path step into a scalar. Takes the key; quoting lives here.
+pub fn eval_traverse_scalar(key: &str) -> Diagnostic {
+    let message = format!("Cannot traverse into scalar value at key '{key}'");
+    Diagnostic::new(
+        KEY_DSL_EVAL_TRAVERSE_SCALAR,
+        message,
+        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_PATH_TYPE_NEEDS_ARG: &str = "dsl.eval.path_type_needs_arg";
+
+/// `PATH_TYPE` without its path argument. Parameterless: the arity
+/// shape already names the call, so no operand is attached.
+pub fn eval_path_type_needs_arg() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_PATH_TYPE_NEEDS_ARG,
+        format!("{FUNC_PATH_TYPE} requires a path argument"),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_PATH_TYPE_NEEDS_STRING: &str = "dsl.eval.path_type_needs_string";
+
+/// `PATH_TYPE` with a non-string path. Parameterless: the value rides
+/// the enclosing call, so no operand is attached.
+pub fn eval_path_type_needs_string() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_PATH_TYPE_NEEDS_STRING,
+        format!("{FUNC_PATH_TYPE} path argument must evaluate to a string"),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_IS_EXEC_NEEDS_ARG: &str = "dsl.eval.is_exec_needs_arg";
+
+/// `IS_EXEC` without its name argument. Parameterless.
+pub fn eval_is_exec_needs_arg() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_IS_EXEC_NEEDS_ARG,
+        format!("{FUNC_IS_EXEC} requires a name argument"),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_IS_EXEC_NEEDS_STRING: &str = "dsl.eval.is_exec_needs_string";
+
+/// `IS_EXEC` with a non-string name. Parameterless.
+pub fn eval_is_exec_needs_string() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_IS_EXEC_NEEDS_STRING,
+        format!("{FUNC_IS_EXEC} name argument must evaluate to a string"),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_PATH_WRITABLE_NEEDS_ARG: &str = "dsl.eval.path_writable_needs_arg";
+
+/// `PATH_WRITABLE` without its path argument. Parameterless.
+pub fn eval_path_writable_needs_arg() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_PATH_WRITABLE_NEEDS_ARG,
+        format!("{FUNC_PATH_WRITABLE} requires a path argument"),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_PATH_WRITABLE_NEEDS_STRING: &str = "dsl.eval.path_writable_needs_string";
+
+/// `PATH_WRITABLE` with a non-string path. Parameterless.
+pub fn eval_path_writable_needs_string() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_PATH_WRITABLE_NEEDS_STRING,
+        format!("{FUNC_PATH_WRITABLE} path argument must evaluate to a string"),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_PATH_RESOLVE_FAILED: &str = "dsl.eval.path_resolve_failed";
+
+/// Path resolution failure behind the path predicates. Takes the
+/// spelling and the underlying failure; shared by `PATH_TYPE` and
+/// `PATH_WRITABLE`, whose texts are identical.
+pub fn eval_path_resolve_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    let message = format!("failed to resolve path '{path}': {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_PATH_RESOLVE_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_WORKDIR_RESOLVE_FAILED: &str = "dsl.eval.workdir_resolve_failed";
+
+/// Working-directory resolution failure behind `PATH_WRITABLE`'s
+/// upward probe. Takes the underlying failure.
+pub fn eval_workdir_resolve_failed(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    let message = format!("failed to resolve working directory: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_WORKDIR_RESOLVE_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_SCRATCH_MATERIALIZE_FAILED: &str = "dsl.eval.scratch_materialize_failed";
+
+/// Session scratch hierarchy failing to materialize (root plus
+/// `tmp` for seeded `HOME`/`TMPDIR`). Takes the underlying failure
+/// verbatim; every spawn choke point shares this one key.
+pub fn eval_scratch_materialize_failed(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    Diagnostic::new(
+        KEY_DSL_EVAL_SCRATCH_MATERIALIZE_FAILED,
+        reason_text.clone(),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_TASK_CAP_EXCEEDED: &str = "dsl.eval.task_cap_exceeded";
+
+/// Live-task cap refusing a spawn. Takes the configured maximum;
+/// the call site passes the shared constant, so no number is
+/// hardcoded here.
+pub fn eval_task_cap_exceeded(max: u64) -> Diagnostic {
+    let message =
+        format!("concurrency limit exceeded: maximum of {max} running background tasks allowed");
+    Diagnostic::new(
+        KEY_DSL_EVAL_TASK_CAP_EXCEEDED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_MAX, &max.to_string())]),
+    )
+}
+
+pub const KEY_DSL_EVAL_WITH_IO_TTY_LIVE_PIPE: &str = "dsl.eval.with_io_tty_live_pipe";
+
+/// `WITH_IO` terminal stdio arriving on a live OS pipe. Takes the
+/// stream name (`stdin`/`stdout`); one key covers both, mirroring
+/// `eval_with_io_duplicate_stream`. No source rides along.
+pub fn eval_with_io_tty_live_pipe(stream: &str) -> Diagnostic {
+    let message = format!(
+        "{KEYWORD_WITH_IO} [tty] {stream} cannot arrive on a live OS pipe; bind a script pipe with {stream}=$var"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_WITH_IO_TTY_LIVE_PIPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_STREAM, stream)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_WRITE_LIVE_PIPE: &str = "dsl.eval.write_live_pipe";
+
+/// DSL output arriving on a live OS pipe. Takes the stream name
+/// (`stdout`/`stderr`); one key covers `write_stdout` and
+/// `write_stderr`, mirroring `eval_with_io_tty_live_pipe`. The message
+/// stays stream-free (identical bytes at both sites); the stream rides
+/// as a structured field. No source rides along: the defensive arm
+/// carries no underlying error.
+pub fn eval_write_live_pipe(stream: &str) -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_WRITE_LIVE_PIPE,
+        "cannot write DSL output to a live OS pipe".to_string(),
+        Diagnostic::make_fields(&[(FIELD_STREAM, stream)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASYNC_ENTRY_UNAVAILABLE: &str = "dsl.eval.async_entry_unavailable";
+
+/// `ASYNC` worker missing its spawned entry. Parameterless: the
+/// original site discards the channel error, so the message stands
+/// alone with no source.
+pub fn eval_async_entry_unavailable() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASYNC_ENTRY_UNAVAILABLE,
+        format!("{KEYWORD_ASYNC} task entry unavailable"),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_TASK_VAR_UNDEFINED: &str = "dsl.eval.task_var_undefined";
+
+/// Task-handle variable that is not defined. Takes the bare variable
+/// name; quoting lives here. One key covers the single-handle
+/// `AWAIT`, list-`AWAIT`, and `CANCEL` lookups: the failure mode is
+/// identical and the message names no invoker. No source rides along.
+pub fn eval_task_var_undefined(var: &str) -> Diagnostic {
+    let message = format!("variable '${var}' is not defined");
+    Diagnostic::new(
+        KEY_DSL_EVAL_TASK_VAR_UNDEFINED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VAR, var)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_TASK_NOT_HANDLE: &str = "dsl.eval.task_not_handle";
+
+/// Variable holding a non-handle in task position. Takes the bare
+/// variable name; quoting lives here. One key covers the `AWAIT` and
+/// `CANCEL` resolvers. No source rides along.
+pub fn eval_task_not_handle(var: &str) -> Diagnostic {
+    let message = format!("variable '${var}' is not a task handle");
+    Diagnostic::new(
+        KEY_DSL_EVAL_TASK_NOT_HANDLE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VAR, var)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_TASK_NOT_FOUND: &str = "dsl.eval.task_not_found";
+
+/// Task id with no live registry entry. Takes the already-sigil'd
+/// label (`$var` or `$var[idx]`); quoting lives here. One key covers
+/// the id lookup and the double-await guard: both render the same
+/// sentence. No source rides along.
+pub fn eval_task_not_found(label: &str) -> Diagnostic {
+    let message = format!("task handle for '{label}' was not found or has already been awaited");
+    Diagnostic::new(
+        KEY_DSL_EVAL_TASK_NOT_FOUND,
+        message,
+        Diagnostic::make_fields(&[(FIELD_LABEL, label)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_AWAIT_CANCELLED: &str = "dsl.eval.await_cancelled";
+
+/// `AWAIT` observing external cancellation. Takes the bare variable
+/// (or `var[idx]` member) name; the `$` lives here. One key covers
+/// the claim-time and poll-loop observations. No source rides along:
+/// cancellation carries no error payload.
+pub fn eval_await_cancelled(var: &str) -> Diagnostic {
+    let message = format!("{KEYWORD_AWAIT} task '${var}' was cancelled");
+    Diagnostic::new(
+        KEY_DSL_EVAL_AWAIT_CANCELLED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VAR, var)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_AWAIT_MEMBER_NOT_HANDLE: &str = "dsl.eval.await_member_not_handle";
+
+/// List-`AWAIT` member holding a non-handle. Takes the already-sigil'd
+/// member label and the member's type name; quoting lives here. No
+/// source rides along.
+pub fn eval_await_member_not_handle(label: &str, got: &str) -> Diagnostic {
+    let message = format!("{KEYWORD_AWAIT} '{label}' is not a task handle, got {got}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_AWAIT_MEMBER_NOT_HANDLE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_LABEL, label), (FIELD_GOT, got)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_AWAIT_TIMEOUT: &str = "dsl.eval.await_timeout";
+
+/// `AWAIT` preempted by its `TIMEOUT` deadline. Takes the bare
+/// variable name. No source rides along: the deadline owns the kill.
+pub fn eval_await_timeout(var: &str) -> Diagnostic {
+    let message = format!("{KEYWORD_AWAIT} task '${var}' interrupted by {KEYWORD_TIMEOUT}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_AWAIT_TIMEOUT,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VAR, var)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_AWAIT_EXIT_STATUS: &str = "dsl.eval.await_exit_status";
+
+/// Awaited task exiting nonzero. Takes the bare variable name and the
+/// platform exit status; the status renders through the shared exit
+/// helper. Numeric codes ride as the `code` field; signal terminations
+/// without a code ride as the `status` field. No source rides along.
+pub fn eval_await_exit_status(var: &str, status: &std::process::ExitStatus) -> Diagnostic {
+    let status_text = crate::exit::describe_exit_status(status);
+    let code_text = crate::exit::exit_status_code(status).map(|code| code.to_string());
+    let message = format!("{KEYWORD_AWAIT} task '${var}' failed with status {status_text}");
+    let status_field: (&str, &str) = match code_text.as_deref() {
+        Some(code) => (FIELD_CODE, code),
+        None => (FIELD_STATUS, &status_text),
+    };
+    Diagnostic::new(
+        KEY_DSL_EVAL_AWAIT_EXIT_STATUS,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VAR, var), status_field]),
+    )
+}
+
+pub const KEY_DSL_EVAL_AWAIT_FELL_OFF: &str = "dsl.eval.await_fell_off";
+
+/// `AWAIT` capture whose task can return but produced no value. Takes
+/// the invoking keyword (`LET`/`CONST`) and both variable spellings;
+/// quoting lives here. No source rides along.
+pub fn eval_await_fell_off(kw: &str, out_var: &str, task_var: &str) -> Diagnostic {
+    let message = format!(
+        "{kw} ${out_var} = {KEYWORD_AWAIT} ${task_var} fell off the end without {KEYWORD_RETURN}: the task body can return a value on some path but this run produced none"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_AWAIT_FELL_OFF,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_KEYWORD, kw),
+            (FIELD_OUT, out_var),
+            (FIELD_TASK, task_var),
+        ]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_STDIN_OVERFLOW: &str = "dsl.eval.assert_stdin_overflow";
+
+/// Exact-match stdin drain exceeding the byte cap. Takes the invoking
+/// verb; the cap and the remediation are fixed, so the verb is the
+/// only field. No source rides along.
+pub fn eval_assert_stdin_overflow(verb: &str) -> Diagnostic {
+    let message = format!(
+        "{verb} stdin exceeded the 8 MiB exact buffer; assert via pipe targets or harness expect.stdout"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_STDIN_OVERFLOW,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VERB, verb)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_STDOUT_OVERFLOW: &str = "dsl.eval.assert_stdout_overflow";
+
+/// Trial-cumulative exact stdout already overflowed. Takes the invoking
+/// verb; the cap and the remediation are fixed, so the verb is the
+/// only field. No source rides along.
+pub fn eval_assert_stdout_overflow(verb: &str) -> Diagnostic {
+    let message = format!(
+        "{verb} stdout overflowed the 8 MiB exact buffer; assert via pipe targets or harness expect.stdout"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_STDOUT_OVERFLOW,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VERB, verb)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_NO_EXACT_CAPTURE: &str = "dsl.eval.assert_no_exact_capture";
+
+/// Exact stdout read with no capture registered for the generation.
+/// Takes the invoking verb; no source rides along.
+pub fn eval_assert_no_exact_capture(verb: &str) -> Diagnostic {
+    let message = format!("{verb} stdout has no exact capture registered");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_NO_EXACT_CAPTURE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VERB, verb)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_HASH_MISMATCH: &str = "dsl.eval.assert_hash_mismatch";
+
+/// Assert `--hash` digest mismatch. Takes the invoking verb, the
+/// expected hex digest, and the computed hex digest; `Debug`
+/// rendering is not needed, both sides are hex text. No source
+/// rides along.
+pub fn eval_assert_hash_mismatch(verb: &str, expected: &str, computed: &str) -> Diagnostic {
+    let message = format!("{verb} --hash mismatch: expected {expected}, computed {computed}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_HASH_MISMATCH,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_VERB, verb),
+            (FIELD_EXPECTED, expected),
+            (FIELD_COMPUTED, computed),
+        ]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_HASH_MATCH: &str = "dsl.eval.assert_hash_match";
+
+/// Assert `--hash` unexpected match under `ASSERT_NE`. Takes the
+/// invoking verb and the matching digest. No source rides along.
+pub fn eval_assert_hash_match(verb: &str, sha: &str) -> Diagnostic {
+    let message = format!("{verb} --hash match: content matches {sha}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_HASH_MATCH,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VERB, verb), (FIELD_SHA, sha)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_HASH_NEEDS_STRING: &str = "dsl.eval.assert_hash_needs_string";
+
+/// Assert `--hash` with a non-string actual. Takes the invoking verb
+/// and the offending value; `Debug` rendering lives here.
+pub fn eval_assert_hash_needs_string(verb: &str, actual: &Value) -> Diagnostic {
+    let message = format!("{verb} --hash needs a string actual, found {actual:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_HASH_NEEDS_STRING,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VERB, verb), (FIELD_ACTUAL, &format!("{actual:?}"))]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_STREAM_MISMATCH: &str = "dsl.eval.assert_stream_mismatch";
+
+/// Assert stream mismatch when the expected side is an optional
+/// value (missing or non-string). Takes the invoking verb, the
+/// optional expected value, and the actual text; `Debug` rendering
+/// lives here for both sides.
+pub fn eval_assert_stream_mismatch(
+    verb: &str,
+    expected: Option<&Value>,
+    actual: &str,
+) -> Diagnostic {
+    let message = format!("{verb} stream mismatch\nexpected: {expected:?}\nactual:   {actual:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_STREAM_MISMATCH,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_VERB, verb),
+            (FIELD_EXPECTED, &format!("{expected:?}")),
+            (FIELD_ACTUAL, actual),
+        ]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_STREAM_MISMATCH_TEXT: &str = "dsl.eval.assert_stream_mismatch_text";
+
+/// Assert stream mismatch when both sides are text. Takes the
+/// invoking verb, the expected text, and the actual text; `Debug`
+/// rendering lives here.
+pub fn eval_assert_stream_mismatch_text(verb: &str, expected: &str, actual: &str) -> Diagnostic {
+    let message = format!("{verb} stream mismatch\nexpected: {expected:?}\nactual:   {actual:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_STREAM_MISMATCH_TEXT,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_VERB, verb),
+            (FIELD_EXPECTED, expected),
+            (FIELD_ACTUAL, actual),
+        ]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_STREAM_UNEXPECTED_EQUAL: &str =
+    "dsl.eval.assert_stream_unexpected_equal";
+
+/// Assert stream unexpectedly equal under `ASSERT_NE`. Takes the
+/// invoking verb and the duplicated text; `Debug` rendering lives
+/// here.
+pub fn eval_assert_stream_unexpected_equal(verb: &str, expected: &str) -> Diagnostic {
+    let message = format!("{verb} stream unexpectedly equal: {expected:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_STREAM_UNEXPECTED_EQUAL,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VERB, verb), (FIELD_EXPECTED, expected)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_STDERR_UNSUPPORTED: &str = "dsl.eval.assert_stderr_unsupported";
+
+/// Assert over `stderr`, which exact equality does not support.
+/// Takes the invoking verb; the remediation names the shared
+/// `ASSERT_CONTAINS` keyword constant so bytes stay identical.
+pub fn eval_assert_stderr_unsupported(verb: &str) -> Diagnostic {
+    let message =
+        format!("{verb} over stderr is not supported; use {KEYWORD_ASSERT_CONTAINS} stderr ...");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_STDERR_UNSUPPORTED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VERB, verb)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_REQUIRES_EXPECTED: &str = "dsl.eval.assert_requires_expected";
+
+/// Assert without an expected value. Takes the invoking verb; no
+/// source rides along.
+pub fn eval_assert_requires_expected(verb: &str) -> Diagnostic {
+    let message = format!("{verb} requires an expected value");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_REQUIRES_EXPECTED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VERB, verb)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_VALUE_MISMATCH: &str = "dsl.eval.assert_value_mismatch";
+
+/// Assert value mismatch. Takes the invoking verb and both values;
+/// `Debug` rendering lives here.
+pub fn eval_assert_value_mismatch(verb: &str, expected: &Value, actual: &Value) -> Diagnostic {
+    let message = format!("{verb} mismatch\nexpected: {expected:?}\nactual:   {actual:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_VALUE_MISMATCH,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_VERB, verb),
+            (FIELD_EXPECTED, &format!("{expected:?}")),
+            (FIELD_ACTUAL, &format!("{actual:?}")),
+        ]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_VALUE_UNEXPECTED_EQUAL: &str =
+    "dsl.eval.assert_value_unexpected_equal";
+
+/// Assert values unexpectedly equal under `ASSERT_NE`. Takes the
+/// invoking verb and both values; `Debug` rendering lives here.
+pub fn eval_assert_value_unexpected_equal(
+    verb: &str,
+    expected: &Value,
+    actual: &Value,
+) -> Diagnostic {
+    let message =
+        format!("{verb} mismatch: values are equal\nexpected: {expected:?}\nactual:   {actual:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_VALUE_UNEXPECTED_EQUAL,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_VERB, verb),
+            (FIELD_EXPECTED, &format!("{expected:?}")),
+            (FIELD_ACTUAL, &format!("{actual:?}")),
+        ]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_PIPE_MISMATCH: &str = "dsl.eval.assert_pipe_mismatch";
+
+/// Assert pipe mismatch when the expected side is an optional
+/// value (missing or non-string). Takes the invoking verb, the
+/// optional expected value, and the actual text; `Debug` rendering
+/// lives here for the expected side.
+pub fn eval_assert_pipe_mismatch(verb: &str, expected: Option<&Value>, actual: &str) -> Diagnostic {
+    let message = format!("{verb} pipe mismatch\nexpected: {expected:?}\nactual:   {actual:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_PIPE_MISMATCH,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_VERB, verb),
+            (FIELD_EXPECTED, &format!("{expected:?}")),
+            (FIELD_ACTUAL, actual),
+        ]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_PIPE_MISMATCH_TEXT: &str = "dsl.eval.assert_pipe_mismatch_text";
+
+/// Assert pipe mismatch when both sides are text. Takes the invoking
+/// verb, the expected text, and the actual text; `Debug` rendering
+/// lives here.
+pub fn eval_assert_pipe_mismatch_text(verb: &str, expected: &str, actual: &str) -> Diagnostic {
+    let message = format!("{verb} pipe mismatch\nexpected: {expected:?}\nactual:   {actual:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_PIPE_MISMATCH_TEXT,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_VERB, verb),
+            (FIELD_EXPECTED, expected),
+            (FIELD_ACTUAL, actual),
+        ]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_PIPE_UNEXPECTED_EQUAL: &str = "dsl.eval.assert_pipe_unexpected_equal";
+
+/// Assert pipe unexpectedly equal under `ASSERT_NE`. Takes the
+/// invoking verb and the duplicated text; `Debug` rendering lives
+/// here.
+pub fn eval_assert_pipe_unexpected_equal(verb: &str, expected: &str) -> Diagnostic {
+    let message = format!("{verb} pipe unexpectedly equal: {expected:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_PIPE_UNEXPECTED_EQUAL,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VERB, verb), (FIELD_EXPECTED, expected)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_CONTAINS_STR_MISMATCH: &str = "dsl.eval.assert_contains_str_mismatch";
+
+/// Containment mismatch over a string haystack. Takes the invoking
+/// verb, the needle, and the haystack text; `Debug` rendering of
+/// the haystack lives here.
+pub fn eval_assert_contains_str_mismatch(verb: &str, needle: &str, actual: &str) -> Diagnostic {
+    let message = format!("{verb} did not contain '{needle}'; actual: {actual:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_CONTAINS_STR_MISMATCH,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_VERB, verb),
+            (FIELD_NEEDLE, needle),
+            (FIELD_ACTUAL, actual),
+        ]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_CONTAINS_VALUE_MISMATCH: &str =
+    "dsl.eval.assert_contains_value_mismatch";
+
+/// Containment mismatch over a non-string value (list or the
+/// whole value). Takes the invoking verb, the needle, and the
+/// offending value; `Debug` rendering of the value lives here.
+pub fn eval_assert_contains_value_mismatch(verb: &str, needle: &str, actual: &Value) -> Diagnostic {
+    let message = format!("{verb} did not contain '{needle}'; actual: {actual:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_CONTAINS_VALUE_MISMATCH,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_VERB, verb),
+            (FIELD_NEEDLE, needle),
+            (FIELD_ACTUAL, &format!("{actual:?}")),
+        ]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_CONTAINS_MISSING: &str = "dsl.eval.assert_contains_missing";
+
+/// Containment miss with no emitted detail (map key miss, missing
+/// window). Takes the invoking verb and the needle.
+pub fn eval_assert_contains_missing(verb: &str, needle: &str) -> Diagnostic {
+    let message = format!("{verb} did not contain '{needle}'");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_CONTAINS_MISSING,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VERB, verb), (FIELD_NEEDLE, needle)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_CONTAINS_NEEDS_HAYSTACK: &str =
+    "dsl.eval.assert_contains_needs_haystack";
+
+/// Containment over a non-string/list/map haystack. Takes the
+/// invoking verb and the offending value; `Debug` rendering lives
+/// here.
+pub fn eval_assert_contains_needs_haystack(verb: &str, actual: &Value) -> Diagnostic {
+    let message = format!("{verb} needs a string, list, or map haystack, found {actual:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_CONTAINS_NEEDS_HAYSTACK,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VERB, verb), (FIELD_ACTUAL, &format!("{actual:?}"))]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_CONTAINS_EMITTED_MISMATCH: &str =
+    "dsl.eval.assert_contains_emitted_mismatch";
+
+/// Containment mismatch with emitted window detail. Takes the
+/// invoking verb, the needle, and the emitted buffer; trimming
+/// lives here so all three call sites share one wording.
+pub fn eval_assert_contains_emitted_mismatch(
+    verb: &str,
+    needle: &str,
+    emitted: &str,
+) -> Diagnostic {
+    let trimmed = emitted.trim_end();
+    let message = format!("{verb} did not contain '{needle}'; emitted:\n{trimmed}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_CONTAINS_EMITTED_MISMATCH,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_VERB, verb),
+            (FIELD_NEEDLE, needle),
+            (FIELD_EMITTED, trimmed),
+        ]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASSERT_CONTAINS_PIPE_MISMATCH: &str =
+    "dsl.eval.assert_contains_pipe_mismatch";
+
+/// Containment mismatch over a pipe buffer. Takes the invoking verb,
+/// the needle, and the pipe text; `Debug` rendering of the pipe
+/// text lives here.
+pub fn eval_assert_contains_pipe_mismatch(verb: &str, needle: &str, hay: &str) -> Diagnostic {
+    let message = format!("{verb} did not contain '{needle}'; pipe held {hay:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASSERT_CONTAINS_PIPE_MISMATCH,
+        message,
+        Diagnostic::make_fields(&[(FIELD_VERB, verb), (FIELD_NEEDLE, needle), (FIELD_HAY, hay)]),
+    )
+}
+
+/// Stable key for `ASYNC` cancellation. Single spelling for the
+/// ctor and test assertions.
+pub const KEY_EVAL_ASYNC_CANCELLED: &str = "dsl.eval.async_cancelled";
+
+/// Stable key for `ASYNC` thread panic. Single spelling for the
+/// ctor and test assertions.
+pub const KEY_EVAL_ASYNC_THREAD_PANICKED: &str = "dsl.eval.async_thread_panicked";
+
+pub const KEY_DSL_EVAL_MATH_STACK_UNDERFLOW: &str = "dsl.eval.math_stack_underflow";
+
+/// Compiled-math stack underflow at runtime. Parameterless: the RPN
+/// shape already names the site, so no operand is attached.
+pub fn eval_math_stack_underflow() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_MATH_STACK_UNDERFLOW,
+        "compiled math stack underflow".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_MATH_STACK_LEN: &str = "dsl.eval.math_stack_len";
+
+/// Compiled-math stack imbalance at finish: the RPN left other than
+/// exactly one value. Takes the leftover count; rendering lives here.
+pub fn eval_math_stack_len(len: usize) -> Diagnostic {
+    let message = format!("compiled math left {len} values on the stack");
+    Diagnostic::new(
+        KEY_DSL_EVAL_MATH_STACK_LEN,
+        message,
+        Diagnostic::make_fields(&[(FIELD_COUNT, &len.to_string())]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ARITH_OVERFLOW_DIV_ZERO: &str = "dsl.eval.arith_overflow_div_zero";
+
+/// Integer arithmetic overflow or division by zero. Parameterless:
+/// the operands ride the enclosing expression, so no value is attached.
+pub fn eval_arith_overflow_div_zero() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_ARITH_OVERFLOW_DIV_ZERO,
+        "arithmetic error: integer overflow or division by zero".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ARITH_NEEDS_NUMERIC: &str = "dsl.eval.arith_needs_numeric";
+
+/// Non-numeric operands to a binary arithmetic operator. Takes both
+/// operands; `Debug` rendering lives here.
+pub fn eval_arith_needs_numeric(left: &Value, right: &Value) -> Diagnostic {
+    let message =
+        format!("Type Error: arithmetic requires Int or Float, found {left:?} and {right:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ARITH_NEEDS_NUMERIC,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_LEFT, &format!("{left:?}")),
+            (FIELD_RIGHT, &format!("{right:?}")),
+        ]),
+    )
+}
+
+pub const KEY_DSL_EVAL_FLOAT_DIV_ZERO: &str = "dsl.eval.float_div_zero";
+
+/// Float division by zero. Parameterless: the divisor rides the
+/// enclosing expression.
+pub fn eval_float_div_zero() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_FLOAT_DIV_ZERO,
+        "arithmetic error: float division by zero".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_NON_FINITE_RESULT: &str = "dsl.eval.non_finite_result";
+
+/// Non-finite float result from arithmetic or negation. Parameterless:
+/// shared by both paths so one key owns the failure mode.
+pub fn eval_non_finite_result() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_NON_FINITE_RESULT,
+        "arithmetic error: non-finite float result".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_NEG_OVERFLOW: &str = "dsl.eval.neg_overflow";
+
+/// Integer overflow on unary negation. Parameterless: the operand
+/// rides the enclosing expression.
+pub fn eval_neg_overflow() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_NEG_OVERFLOW,
+        "arithmetic error: integer overflow".to_string(),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_NEG_NEEDS_NUMERIC: &str = "dsl.eval.neg_needs_numeric";
+
+/// Non-numeric operand to unary negation. Takes the value; `Debug`
+/// rendering lives here.
+pub fn eval_neg_needs_numeric(got: &Value) -> Diagnostic {
+    let message = format!("Type Error: unary '-' requires Int or Float, found {got:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_NEG_NEEDS_NUMERIC,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
+    )
+}
+
+pub const KEY_DSL_EVAL_CONDITION_NEEDS_BOOL: &str = "dsl.eval.condition_needs_bool";
+
+/// Non-`BOOL` condition value. Takes the value; `Debug` rendering
+/// lives here.
+pub fn eval_condition_needs_bool(got: &Value) -> Diagnostic {
+    let message = format!("Type Error: condition must be a Bool, found {got:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_CONDITION_NEEDS_BOOL,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
+    )
+}
+
+pub const KEY_DSL_EVAL_EXPECTED_INT: &str = "dsl.eval.expected_int";
+
+/// `int`-typed argument with a non-integer spelling. Takes the
+/// resolved text; `Debug` rendering lives here.
+pub fn eval_expected_int(got: &str) -> Diagnostic {
+    let message = format!("expected int, got {got:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_EXPECTED_INT,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, got)]),
+    )
+}
+
+/// Dispatch into a not-yet-migrated `anyhow` layer (placeholder
+/// calls, block bodies, statement/RPN call entries) that returned an
+/// error carrying no keyed diagnostic. Takes the failure verbatim:
+/// keyed diagnostics keep their keys through native `?` propagation
+/// and never reach here, so this is the rare unkeyed tail.
+pub fn eval_dispatch_failed(reason: &Diagnostic) -> Diagnostic {
+    eval_dispatch_fallback(&flatten_chain(reason))
+}
+
+pub const KEY_DSL_EVAL_DISPATCH_FAILED: &str = "dsl.eval.dispatch_failed";
+
+/// Unkeyed dispatch fallback. Takes the pre-rendered anyhow chain
+/// text verbatim (like `operation_failed`); rendering lives here.
+/// Single owner for the dispatch fallback so the
+/// anyhow-to-Diagnostic direction keeps one keyed home.
+pub fn eval_dispatch_fallback(reason_text: &str) -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_DISPATCH_FAILED,
+        reason_text.to_string(),
+        Diagnostic::make_fields(&[(FIELD_REASON, reason_text)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_STREAM_WRITE_FAILED: &str = "dsl.eval.stream_write_failed";
+
+/// Output-stream write/flush failure. Takes the underlying I/O
+/// failure directly (no `anyhow` carrier: the error is already a
+/// concrete `std::io::Error` at every call site). One key covers
+/// `ECHO`, `FAIL`, `LS`, assert echo-backs, and `REMOTE` replay
+/// since the outer `step N` prefix already names the location and
+/// the message carries the failure verbatim.
+pub fn eval_stream_write_failed(reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_STREAM_WRITE_FAILED,
+        reason_text.clone(),
+        Diagnostic::make_fields(&[(FIELD_REASON, reason_text.as_str())]),
+    )
+}
+
+pub const KEY_DSL_EVAL_PIPE_ASSERTION_READ_FAILED: &str = "dsl.eval.pipe_assertion_read_failed";
+
+/// Pipe content peek behind a pipe assertion. Takes the underlying
+/// failure verbatim: it already names the handle and the cause, so
+/// no wrapper is added.
+pub fn eval_pipe_assertion_read_failed(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    let message = format!("step pipe assertion cannot read pipe: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_PIPE_ASSERTION_READ_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_WITH_IO_UNEXPANDED: &str = "dsl.eval.with_io_unexpanded";
+
+/// `WITH_IO` block reaching the leaf pipeline. Parameterless: the
+/// parser expands every block before execution, so arrival here is an
+/// internal invariant, never a script spelling.
+pub fn eval_with_io_unexpanded() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_WITH_IO_UNEXPANDED,
+        format!("{KEYWORD_WITH_IO} block should have been expanded during parsing"),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_WITH_IO_GEOMETRY_NEEDS_TTY: &str = "dsl.eval.with_io_geometry_needs_tty";
+
+/// `WITH_IO` geometry without a terminal. Parameterless: the wording
+/// names the shared keyword constant; no operand varies.
+pub fn eval_with_io_geometry_needs_tty() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_WITH_IO_GEOMETRY_NEEDS_TTY,
+        format!(
+            "{KEYWORD_WITH_IO} [rows]/[cols] need [tty] on the same step: geometry without a terminal has nothing to size"
+        ),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_WITH_IO_TTY_NO_STDERR: &str = "dsl.eval.with_io_tty_no_stderr";
+
+/// `WITH_IO` tty binding stderr. Parameterless: the pty master
+/// carries one interleaved stream, so the wording is fixed.
+pub fn eval_with_io_tty_no_stderr() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_WITH_IO_TTY_NO_STDERR,
+        format!(
+            "{KEYWORD_WITH_IO} [tty] cannot bind stderr: the pty master carries stdout and stderr interleaved, so the two streams cannot demultiplex"
+        ),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_WITH_IO_TTY_NEEDS_RUN: &str = "dsl.eval.with_io_tty_needs_run";
+
+/// `WITH_IO` tty wrapping a non-RUN step. Parameterless: the required
+/// step kind rides the shared keyword constant.
+pub fn eval_with_io_tty_needs_run() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_WITH_IO_TTY_NEEDS_RUN,
+        format!(
+            "{KEYWORD_WITH_IO} [tty] only wraps a {KEYWORD_RUN} step: the pty master is one interleaved child stream, so terminal-unaware commands cannot run under it"
+        ),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_WITH_IO_DUPLICATE_STREAM: &str = "dsl.eval.with_io_duplicate_stream";
+
+/// `WITH_IO` duplicate stream binding. Takes the stream name
+/// (`stdin`, `stdout`, `stderr`, `tty`, `rows`, `cols`); one key
+/// covers all six sites since the outer text is identical.
+pub fn eval_with_io_duplicate_stream(stream: &str) -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_WITH_IO_DUPLICATE_STREAM,
+        format!("{KEYWORD_WITH_IO} declared {stream} more than once"),
+        Diagnostic::make_fields(&[(FIELD_STREAM, stream)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_PIPE_HANDLE_MISMATCH: &str = "dsl.eval.pipe_handle_mismatch";
+
+/// `WITH_IO` pipe endpoint holding a non-PIPE value. Takes the actual
+/// type name and the offending value; `Debug` rendering lives here.
+/// One key covers both match arms since the outer text is identical.
+pub fn eval_pipe_handle_mismatch(actual: &str, value: &Value) -> Diagnostic {
+    let message = format!("TypeMismatch: expected {PIPE_TYPE_NAME}, got {actual} ({value:?})");
+    let got_text = format!("{value:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_PIPE_HANDLE_MISMATCH,
+        message,
+        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual), (FIELD_GOT, &got_text)]),
+    )
+}
+
+/// `ASYNC` scope observing cancellation. Parameterless: the wording
+/// names the surface; no operand varies.
+pub fn eval_async_cancelled() -> Diagnostic {
+    Diagnostic::new(
+        KEY_EVAL_ASYNC_CANCELLED,
+        format!("{KEYWORD_ASYNC} task cancelled"),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+/// `ASYNC` background thread panicking. Takes the captured panic detail
+/// (payload text or the historic fallback). The message carries the
+/// detail verbatim so the re-emit text stays byte-identical; the key
+/// makes the thread boundary machine readable. No source rides along.
+pub fn eval_async_thread_panicked(detail: &str) -> Diagnostic {
+    Diagnostic::new(
+        KEY_EVAL_ASYNC_THREAD_PANICKED,
+        detail.to_string(),
+        Diagnostic::make_fields(&[(FIELD_DETAIL, detail)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_SNAPSHOT_CONTEXT: &str = "dsl.eval.snapshot_context";
+
+/// Outer snapshot context for a failed run. Takes the already
+/// rendered failure text plus the snapshot section verbatim
+/// (filesystem tree or pending notice); the message joins both
+/// exactly as the historic flattened renderer did, so `Display`
+/// stays byte-identical while the snapshot also rides as the
+/// `snapshot` field. Callers attach the failing diagnostic (or a
+/// bare `ExitRequest` when no keyed carrier exists) via
+/// `with_source` so keys and codes survive without flattening
+/// the chain. One owner for the snapshot wrapper.
+pub fn eval_run_snapshot_context(failure: &str, snapshot: &str) -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_SNAPSHOT_CONTEXT,
+        format!("{failure}\n{snapshot}"),
+        Diagnostic::make_fields(&[(FIELD_SNAPSHOT, snapshot)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASYNC_EXIT_STATUS: &str = "dsl.eval.async_exit_status";
+
+/// Background task exiting nonzero. Takes the named task id when the
+/// task is named (`None` for anonymous pipeline handles) and the
+/// platform exit status; the two surfaces share one key. The status
+/// renders through the shared exit helper. Numeric codes ride as the
+/// `code` field; signal terminations without a code ride as the
+/// `status` field with the platform rendering.
+pub fn eval_async_exit_status(task: Option<u64>, status: &std::process::ExitStatus) -> Diagnostic {
+    let status_text = crate::exit::describe_exit_status(status);
+    let code_text = crate::exit::exit_status_code(status).map(|code| code.to_string());
+    let message = match task {
+        Some(id) => format!("named {KEYWORD_ASYNC} task {id} exited with status {status_text}"),
+        None => format!("{KEYWORD_ASYNC} process exited with status {status_text}"),
+    };
+    let task_text = task.map(|id| id.to_string());
+    let mut fields: Vec<(&str, &str)> = Vec::with_capacity(2);
+    if let Some(task) = task_text.as_deref() {
+        fields.push((FIELD_TASK, task));
+    }
+    match code_text.as_deref() {
+        Some(code) => fields.push((FIELD_CODE, code)),
+        None => fields.push((FIELD_STATUS, &status_text)),
+    }
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASYNC_EXIT_STATUS,
+        message,
+        Diagnostic::make_fields(&fields),
+    )
+}
+
+pub const KEY_DSL_EVAL_FLOW_CROSSES_REMOTE: &str = "dsl.eval.flow_crosses_remote";
+
+/// Runtime flow word crossing a `REMOTE` boundary. Takes the 1-based
+/// step number and the word; mirrors the static async/func/block
+/// family, with the runtime article preserved verbatim.
+pub fn eval_flow_crosses_remote(step: usize, word: &str) -> Diagnostic {
+    let message = format!("step {step}: {word} cannot cross a {KEYWORD_REMOTE} boundary");
+    Diagnostic::new(
+        KEY_DSL_EVAL_FLOW_CROSSES_REMOTE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_FLOW, word)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_STDIN_LOCK_FAILED: &str = "dsl.eval.stdin_lock_failed";
+
+/// Stdin stream lock poisoned (a worker thread panicked while holding
+/// it). Takes the invoking verb; every site reports the same shape,
+/// so one key covers READ, READ_LINE, WRITE, APPEND, EXPAND, and the
+/// assert drain paths. The poison flag carries no detail, so no
+/// source rides along.
+pub fn eval_stdin_lock_failed(func: &str) -> Diagnostic {
+    let message = format!("failed to lock stdin for {func}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_STDIN_LOCK_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FUNC, func)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_STDIN_READ_FAILED: &str = "dsl.eval.stdin_read_failed";
+
+/// Stdin chunk read failure. Takes the invoking verb when the message
+/// names one (`None` for the bare READ/READ_LINE/EXPAND paths) and
+/// the underlying I/O failure; the text is inlined, so no source
+/// rides along. One key covers both shapes, mirroring
+/// `eval_async_exit_status` and its optional task field.
+pub fn eval_stdin_read_failed(func: Option<&str>, reason: &std::io::Error) -> Diagnostic {
+    let reason_text = format!("{reason}");
+    let message = match func {
+        Some(verb) => format!("failed to read from stdin for {verb}: {reason_text}"),
+        None => format!("failed to read from stdin: {reason_text}"),
+    };
+    let mut fields: Vec<(&str, &str)> = Vec::with_capacity(2);
+    if let Some(verb) = func {
+        fields.push((FIELD_FUNC, verb));
+    }
+    fields.push((FIELD_REASON, &reason_text));
+    Diagnostic::new(
+        KEY_DSL_EVAL_STDIN_READ_FAILED,
+        message,
+        Diagnostic::make_fields(&fields),
+    )
+}
+
+pub const KEY_DSL_EVAL_BREAK_OUTSIDE_LOOP: &str = "dsl.eval.break_outside_loop";
+
+/// Bare `BREAK` outside any loop. Parameterless: the keyword is
+/// fixed, so no fields vary. No source rides along.
+pub fn eval_break_outside_loop() -> Diagnostic {
+    let message = format!("{KEYWORD_BREAK} outside loop");
+    Diagnostic::new(
+        KEY_DSL_EVAL_BREAK_OUTSIDE_LOOP,
+        message,
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_CONTINUE_OUTSIDE_LOOP: &str = "dsl.eval.continue_outside_loop";
+
+/// Bare `CONTINUE` outside any loop. Parameterless: the keyword is
+/// fixed, so no fields vary. No source rides along.
+pub fn eval_continue_outside_loop() -> Diagnostic {
+    let message = format!("{KEYWORD_CONTINUE} outside loop");
+    Diagnostic::new(
+        KEY_DSL_EVAL_CONTINUE_OUTSIDE_LOOP,
+        message,
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_CAPTURE_FLOW_OUTSIDE_LOOP: &str = "dsl.eval.capture_flow_outside_loop";
+
+/// Flow word escaping a capture boundary. Takes the 1-based step
+/// number and the word (`BREAK`/`CONTINUE`); quoting lives here.
+/// One key covers both words, mirroring `check_flow_outside_loop`.
+pub fn eval_capture_flow_outside_loop(step: usize, word: &str) -> Diagnostic {
+    let message = format!("step {step}: {word} outside loop (cannot be captured)");
+    Diagnostic::new(
+        KEY_DSL_EVAL_CAPTURE_FLOW_OUTSIDE_LOOP,
+        message,
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_FLOW, word)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_CAPTURE_RETURN_OUTSIDE_FUNCTION: &str =
+    "dsl.eval.capture_return_outside_function";
+
+/// `RETURN` escaping a capture boundary. Takes the 1-based step
+/// number. No source rides along.
+pub fn eval_capture_return_outside_function(step: usize) -> Diagnostic {
+    let message = format!("step {step}: {KEYWORD_RETURN} outside function (cannot be captured)");
+    Diagnostic::new(
+        KEY_DSL_EVAL_CAPTURE_RETURN_OUTSIDE_FUNCTION,
+        message,
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string())]),
+    )
+}
+
+pub const KEY_DSL_EVAL_BLOCK_FLOW_CROSSES_BLOCK: &str = "dsl.eval.block_flow_crosses_block";
+
+/// Flow word escaping an inline block value. Takes the 1-based step
+/// number and the word; one key covers `BREAK` and `CONTINUE`,
+/// mirroring `eval_call_flow_crosses_func`. No source rides along.
+pub fn eval_block_flow_crosses_block(step: usize, word: &str) -> Diagnostic {
+    let message = format!("step {step}: {word} cannot cross block boundary");
+    Diagnostic::new(
+        KEY_DSL_EVAL_BLOCK_FLOW_CROSSES_BLOCK,
+        message,
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_FLOW, word)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_ASYNC_FLOW_CROSSES_ASYNC: &str = "dsl.eval.async_flow_crosses_async";
+
+/// Flow word escaping an `ASYNC` body. Takes the 1-based step number
+/// and the word; one key covers `BREAK`, `CONTINUE`, and `RETURN`,
+/// mirroring `eval_call_flow_crosses_func`. No source rides along.
+pub fn eval_async_flow_crosses_async(step: usize, word: &str) -> Diagnostic {
+    let message = format!("step {step}: {word} cannot cross {KEYWORD_ASYNC} boundary");
+    Diagnostic::new(
+        KEY_DSL_EVAL_ASYNC_FLOW_CROSSES_ASYNC,
+        message,
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_FLOW, word)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_CAPTURE_WITH_IO_STDOUT: &str = "dsl.eval.capture_with_io_stdout";
+
+/// Capture over `IMPORT`/`CALL` with a `WITH_IO` stdout pipe sink.
+/// Takes the invoking keyword (`LET`/`CONST`); the remediation names
+/// the shared keyword and type constants. No source rides along: the
+/// guard fails before any capture runs.
+pub fn eval_capture_with_io_stdout(kw: &str) -> Diagnostic {
+    let message = format!(
+        "{kw} capture cannot use {KEYWORD_WITH_IO} [stdout=$var]; the capture binds the {KEYWORD_RETURN} value"
+    );
+    Diagnostic::new(
+        KEY_DSL_EVAL_CAPTURE_WITH_IO_STDOUT,
+        message,
+        Diagnostic::make_fields(&[(FIELD_KEYWORD, kw)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_CAPTURE_NOT_UTF8: &str = "dsl.eval.capture_not_utf8";
+
+/// Capture sink that is not valid UTF-8. Takes the invoking keyword,
+/// the variable spelling, and the underlying failure by value: the
+/// original site built a flat `anyhow!` string over a `Diagnostic`,
+/// so the bare outer text rides with the concrete diagnostic as
+/// chained source and the chain depth is unchanged.
+pub fn eval_capture_not_utf8(kw: &str, var: &str, reason: Diagnostic) -> Diagnostic {
+    let reason_text = reason.to_string();
+    let message = format!("{kw} ${var} capture is not valid UTF-8");
+    Diagnostic::new(
+        KEY_DSL_EVAL_CAPTURE_NOT_UTF8,
+        message,
+        Diagnostic::make_fields(&[
+            (FIELD_KEYWORD, kw),
+            (FIELD_VAR, var),
+            (FIELD_REASON, &reason_text),
+        ]),
+    )
+    .with_source(std::sync::Arc::new(reason))
+}
+
 /// Stable key for the pipeline `EXIT` request diagnostic. Single
 /// spelling: the ctor and the code predicate reference this, never
 /// literals, so a key rename is one edit.
@@ -2287,6 +4195,131 @@ mod tests {
             KEY_DSL_EVAL_PROMPT_EOF,
             KEY_DSL_EVAL_PROMPT_BIND_FAILED,
             KEY_DSL_EVAL_LIST_APPEND_FAILED,
+            KEY_DSL_EVAL_INT_ARG_RESOLVE,
+            KEY_DSL_EVAL_ARG_EXPAND_FAILED,
+            KEY_DSL_COERCE_TYPE_MISMATCH,
+            KEY_DSL_COERCE_STRING_TO_PIPE,
+            KEY_DSL_COERCE_PIPE_TO_STRING,
+            KEY_DSL_COERCE_CHECK_FAILED,
+            KEY_DSL_EVAL_HOST_RETURN_FAILED,
+            KEY_DSL_EVAL_SCOPE_UNDERFLOW,
+            KEY_DSL_EVAL_REDECLARE_VAR,
+            KEY_DSL_EVAL_REDECLARE_CONST,
+            KEY_DSL_EVAL_NO_VAR_SCOPE,
+            KEY_DSL_EVAL_CONST_MUTATION,
+            KEY_DSL_EVAL_UNDECLARED_DECLARE,
+            KEY_DSL_EVAL_UNDECLARED,
+            KEY_DSL_EVAL_LIST_NOT_LIST,
+            KEY_DSL_EVAL_LIST_VALUE_NOT_LIST,
+            KEY_DSL_EVAL_LIST_ELEMENT_FAILED,
+            KEY_DSL_EVAL_TEMPLATE_MISSING_KEY,
+            KEY_DSL_EVAL_TEMPLATE_EMPTY_PLACEHOLDER,
+            KEY_DSL_EVAL_TEMPLATE_EMPTY_ENV,
+            KEY_DSL_EVAL_TEMPLATE_PLACEHOLDER_MISS,
+            KEY_STD_PUMP_DOWNSTREAM_CLOSED,
+            KEY_DSL_STD_PIPE_READ_FAILED,
+            KEY_DSL_STD_PIPE_CREATE_FAILED,
+            KEY_DSL_STD_PIPE_SPAWN_FAILED,
+            KEY_DSL_STD_PIPE_READER_LOCK_POISONED,
+            KEY_DSL_STD_PIPE_WRITER_LOCK_POISONED,
+            KEY_DSL_STD_PUMP_NOT_UTF8,
+            KEY_DSL_STD_PUMP_WRITER_LOCK_POISONED,
+            KEY_DSL_STD_PUMP_WRITE_FAILED,
+            KEY_DSL_STD_PUMP_SPILL_DRAIN_FAILED,
+            KEY_DSL_STD_PUMP_SPILL_FAILED,
+            KEY_DSL_STD_PIPE_HANDLE_SPENT,
+            KEY_DSL_STD_PIPE_NEEDS_PIPE,
+            KEY_DSL_STD_PIPE_CLOSE_NEEDS_SCRIPT,
+            KEY_DSL_STD_ASSERT_LOCK_POISONED,
+            KEY_DSL_STD_PIPE_CHUNK_READ_FAILED,
+            KEY_DSL_STD_PIPE_INPUT_NOT_UTF8,
+            KEY_DSL_STD_PIPE_SPILL_FAILED,
+            KEY_DSL_STD_PIPE_WRITE_FAILED,
+            KEY_DSL_EVAL_COMPARE_EQUALITY_SHAPE,
+            KEY_DSL_EVAL_ORDERING_NEEDS_NUMERIC,
+            KEY_DSL_EVAL_UNSTAGED_INT_BOUNDARY,
+            KEY_DSL_EVAL_UNDEFINED_VAR,
+            KEY_DSL_EVAL_KEY_NOT_FOUND,
+            KEY_DSL_EVAL_INVALID_ARRAY_INDEX,
+            KEY_DSL_EVAL_INDEX_OUT_OF_BOUNDS,
+            KEY_DSL_EVAL_TRAVERSE_SCALAR,
+            KEY_DSL_EVAL_PATH_TYPE_NEEDS_ARG,
+            KEY_DSL_EVAL_PATH_TYPE_NEEDS_STRING,
+            KEY_DSL_EVAL_IS_EXEC_NEEDS_ARG,
+            KEY_DSL_EVAL_IS_EXEC_NEEDS_STRING,
+            KEY_DSL_EVAL_PATH_WRITABLE_NEEDS_ARG,
+            KEY_DSL_EVAL_PATH_WRITABLE_NEEDS_STRING,
+            KEY_DSL_EVAL_PATH_RESOLVE_FAILED,
+            KEY_DSL_EVAL_WORKDIR_RESOLVE_FAILED,
+            KEY_DSL_EVAL_SCRATCH_MATERIALIZE_FAILED,
+            KEY_DSL_EVAL_TASK_CAP_EXCEEDED,
+            KEY_DSL_EVAL_WITH_IO_TTY_LIVE_PIPE,
+            KEY_DSL_EVAL_WRITE_LIVE_PIPE,
+            KEY_DSL_EVAL_ASYNC_ENTRY_UNAVAILABLE,
+            KEY_DSL_EVAL_TASK_VAR_UNDEFINED,
+            KEY_DSL_EVAL_TASK_NOT_HANDLE,
+            KEY_DSL_EVAL_TASK_NOT_FOUND,
+            KEY_DSL_EVAL_AWAIT_CANCELLED,
+            KEY_DSL_EVAL_AWAIT_MEMBER_NOT_HANDLE,
+            KEY_DSL_EVAL_AWAIT_TIMEOUT,
+            KEY_DSL_EVAL_AWAIT_EXIT_STATUS,
+            KEY_DSL_EVAL_AWAIT_FELL_OFF,
+            KEY_DSL_EVAL_ASSERT_STDIN_OVERFLOW,
+            KEY_DSL_EVAL_ASSERT_STDOUT_OVERFLOW,
+            KEY_DSL_EVAL_ASSERT_NO_EXACT_CAPTURE,
+            KEY_DSL_EVAL_ASSERT_HASH_MISMATCH,
+            KEY_DSL_EVAL_ASSERT_HASH_MATCH,
+            KEY_DSL_EVAL_ASSERT_HASH_NEEDS_STRING,
+            KEY_DSL_EVAL_ASSERT_STREAM_MISMATCH,
+            KEY_DSL_EVAL_ASSERT_STREAM_MISMATCH_TEXT,
+            KEY_DSL_EVAL_ASSERT_STREAM_UNEXPECTED_EQUAL,
+            KEY_DSL_EVAL_ASSERT_STDERR_UNSUPPORTED,
+            KEY_DSL_EVAL_ASSERT_REQUIRES_EXPECTED,
+            KEY_DSL_EVAL_ASSERT_VALUE_MISMATCH,
+            KEY_DSL_EVAL_ASSERT_VALUE_UNEXPECTED_EQUAL,
+            KEY_DSL_EVAL_ASSERT_PIPE_MISMATCH,
+            KEY_DSL_EVAL_ASSERT_PIPE_MISMATCH_TEXT,
+            KEY_DSL_EVAL_ASSERT_PIPE_UNEXPECTED_EQUAL,
+            KEY_DSL_EVAL_ASSERT_CONTAINS_STR_MISMATCH,
+            KEY_DSL_EVAL_ASSERT_CONTAINS_VALUE_MISMATCH,
+            KEY_DSL_EVAL_ASSERT_CONTAINS_MISSING,
+            KEY_DSL_EVAL_ASSERT_CONTAINS_NEEDS_HAYSTACK,
+            KEY_DSL_EVAL_ASSERT_CONTAINS_EMITTED_MISMATCH,
+            KEY_DSL_EVAL_ASSERT_CONTAINS_PIPE_MISMATCH,
+            KEY_EVAL_ASYNC_CANCELLED,
+            KEY_EVAL_ASYNC_THREAD_PANICKED,
+            KEY_DSL_EVAL_MATH_STACK_UNDERFLOW,
+            KEY_DSL_EVAL_MATH_STACK_LEN,
+            KEY_DSL_EVAL_ARITH_OVERFLOW_DIV_ZERO,
+            KEY_DSL_EVAL_ARITH_NEEDS_NUMERIC,
+            KEY_DSL_EVAL_FLOAT_DIV_ZERO,
+            KEY_DSL_EVAL_NON_FINITE_RESULT,
+            KEY_DSL_EVAL_NEG_OVERFLOW,
+            KEY_DSL_EVAL_NEG_NEEDS_NUMERIC,
+            KEY_DSL_EVAL_CONDITION_NEEDS_BOOL,
+            KEY_DSL_EVAL_EXPECTED_INT,
+            KEY_DSL_EVAL_DISPATCH_FAILED,
+            KEY_DSL_EVAL_STREAM_WRITE_FAILED,
+            KEY_DSL_EVAL_PIPE_ASSERTION_READ_FAILED,
+            KEY_DSL_EVAL_WITH_IO_UNEXPANDED,
+            KEY_DSL_EVAL_WITH_IO_GEOMETRY_NEEDS_TTY,
+            KEY_DSL_EVAL_WITH_IO_TTY_NO_STDERR,
+            KEY_DSL_EVAL_WITH_IO_TTY_NEEDS_RUN,
+            KEY_DSL_EVAL_WITH_IO_DUPLICATE_STREAM,
+            KEY_DSL_EVAL_PIPE_HANDLE_MISMATCH,
+            KEY_DSL_EVAL_SNAPSHOT_CONTEXT,
+            KEY_DSL_EVAL_ASYNC_EXIT_STATUS,
+            KEY_DSL_EVAL_FLOW_CROSSES_REMOTE,
+            KEY_DSL_EVAL_STDIN_LOCK_FAILED,
+            KEY_DSL_EVAL_STDIN_READ_FAILED,
+            KEY_DSL_EVAL_BREAK_OUTSIDE_LOOP,
+            KEY_DSL_EVAL_CONTINUE_OUTSIDE_LOOP,
+            KEY_DSL_EVAL_CAPTURE_FLOW_OUTSIDE_LOOP,
+            KEY_DSL_EVAL_CAPTURE_RETURN_OUTSIDE_FUNCTION,
+            KEY_DSL_EVAL_BLOCK_FLOW_CROSSES_BLOCK,
+            KEY_DSL_EVAL_ASYNC_FLOW_CROSSES_ASYNC,
+            KEY_DSL_EVAL_CAPTURE_WITH_IO_STDOUT,
+            KEY_DSL_EVAL_CAPTURE_NOT_UTF8,
         ];
         keys.sort_unstable();
         let before = keys.len();
@@ -2294,8 +4327,8 @@ mod tests {
         assert_eq!(keys.len(), before, "every owned key is distinct");
         assert_eq!(
             keys.len(),
-            122,
-            "all one hundred twenty-two owned keys are listed"
+            247,
+            "all two hundred forty-seven owned keys are listed"
         );
     }
 
@@ -3587,6 +5620,1099 @@ mod tests {
             .downcast_ref::<Diagnostic>()
             .expect("source keeps its diagnostic type");
         assert_eq!(source.key(), KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG);
+    }
+
+    #[test]
+    fn eval_arg_coerce_scope_declare_messages_render_at_owner() {
+        use std::error::Error as _;
+        let inner = eval_run_exec_requires_arg();
+        let reason_text = "RUN exec form requires at least one argument";
+
+        let diag = eval_int_arg_resolve(&inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_INT_ARG_RESOLVE);
+        assert_eq!(diag.message(), reason_text);
+        assert_eq!(field(&diag, "reason"), reason_text);
+        assert!(diag.source().is_none());
+
+        let diag = eval_arg_expand_failed(inner.clone());
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ARG_EXPAND_FAILED);
+        assert_eq!(diag.message(), reason_text);
+        assert_eq!(field(&diag, "reason"), reason_text);
+        assert!(diag.source().is_none());
+
+        let diag = coerce_type_mismatch("C", &TypeTag::String, &Value::int(0));
+        assert_eq!(diag.key(), KEY_DSL_COERCE_TYPE_MISMATCH);
+        assert_eq!(diag.message(), "C: TypeMismatch: expected STRING, got INT");
+        assert_eq!(field(&diag, "ctx"), "C");
+        assert_eq!(field(&diag, "expected"), "STRING");
+        assert_eq!(field(&diag, "actual"), "INT");
+        assert!(diag.source().is_none());
+
+        let diag = coerce_string_to_pipe("s");
+        assert_eq!(diag.key(), KEY_DSL_COERCE_STRING_TO_PIPE);
+        assert_eq!(
+            diag.message(),
+            "TypeMismatch: expected PIPE, got STRING (\"s\"); declare LET $x: PIPE and pass $x"
+        );
+        assert_eq!(field(&diag, "got"), "s");
+        assert!(diag.source().is_none());
+
+        let diag = coerce_pipe_to_string();
+        assert_eq!(diag.key(), KEY_DSL_COERCE_PIPE_TO_STRING);
+        assert_eq!(
+            diag.message(),
+            "coercion: TypeMismatch: expected STRING, got PIPE: pipes carry streams between steps, not text. Capture the producing step's output with LET $var: STRING = ... instead."
+        );
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = coerce_check_failed(&inner);
+        assert_eq!(diag.key(), KEY_DSL_COERCE_CHECK_FAILED);
+        assert_eq!(diag.message(), reason_text);
+        assert_eq!(field(&diag, "reason"), reason_text);
+        assert!(diag.source().is_none());
+
+        let diag = eval_host_return_failed(&inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_HOST_RETURN_FAILED);
+        assert_eq!(diag.message(), reason_text);
+        assert_eq!(field(&diag, "reason"), reason_text);
+        assert!(diag.source().is_none());
+
+        let diag = eval_scope_underflow();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_SCOPE_UNDERFLOW);
+        assert_eq!(diag.message(), "scope stack underflow during pop");
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_redeclare_var("k");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REDECLARE_VAR);
+        assert_eq!(
+            diag.message(),
+            "redeclaration error: $k already declared in this scope; use $k = ... to mutate"
+        );
+        assert_eq!(field(&diag, "key"), "k");
+        assert!(diag.source().is_none());
+
+        let diag = eval_redeclare_const("k");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_REDECLARE_CONST);
+        assert_eq!(
+            diag.message(),
+            "redeclaration error: k already declared in this scope; CONST bindings are immutable and cannot redeclare it"
+        );
+        assert_eq!(field(&diag, "key"), "k");
+        assert!(diag.source().is_none());
+
+        let diag = eval_no_var_scope();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_NO_VAR_SCOPE);
+        assert_eq!(diag.message(), "no variable scope for declaration");
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_const_mutation("w");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_CONST_MUTATION);
+        assert_eq!(
+            diag.message(),
+            "cannot mutate CONST w: CONST bindings are deeply immutable"
+        );
+        assert_eq!(field(&diag, "what"), "w");
+        assert!(diag.source().is_none());
+
+        let diag = eval_undeclared_declare("k", "TYPE");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_UNDECLARED_DECLARE);
+        assert_eq!(
+            diag.message(),
+            "undeclared variable $k: declare it first with LET $k: TYPE = ..."
+        );
+        assert_eq!(field(&diag, "key"), "k");
+        assert_eq!(field(&diag, "expected"), "TYPE");
+        assert!(diag.source().is_none());
+
+        let diag = eval_undeclared("k");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_UNDECLARED);
+        assert_eq!(diag.message(), "undeclared variable $k");
+        assert_eq!(field(&diag, "key"), "k");
+        assert!(diag.source().is_none());
+    }
+
+    #[test]
+    fn eval_list_template_messages_render_at_owner() {
+        use std::error::Error as _;
+        let inner = eval_run_exec_requires_arg();
+        let reason_text = "RUN exec form requires at least one argument";
+
+        let diag = eval_list_not_list("k", "ACT");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_LIST_NOT_LIST);
+        assert_eq!(diag.message(), "LIST_APPEND $k: variable is ACT, not LIST");
+        assert_eq!(field(&diag, "key"), "k");
+        assert_eq!(field(&diag, "actual"), "ACT");
+        assert!(diag.source().is_none());
+
+        let diag = eval_list_value_not_list("k");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_LIST_VALUE_NOT_LIST);
+        assert_eq!(
+            diag.message(),
+            "LIST_APPEND $k: variable is not a LIST value"
+        );
+        assert_eq!(field(&diag, "key"), "k");
+        assert!(diag.source().is_none());
+
+        let diag = eval_list_element_failed(&inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_LIST_ELEMENT_FAILED);
+        assert_eq!(diag.message(), reason_text);
+        assert_eq!(field(&diag, "reason"), reason_text);
+        assert!(diag.source().is_none());
+
+        let diag = eval_template_missing_key("k", false);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_TEMPLATE_MISSING_KEY);
+        assert_eq!(
+            diag.message(),
+            "undefined script variable: 'k'; did you mean '$k'?"
+        );
+        assert_eq!(field(&diag, "key"), "k");
+        assert_eq!(field(&diag, "suggestion"), "$k");
+        assert!(diag.source().is_none());
+
+        let diag = eval_template_missing_key("k", true);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_TEMPLATE_MISSING_KEY);
+        assert_eq!(
+            diag.message(),
+            "undefined script variable: 'k'; did you mean 'env:k' (environment variable)?"
+        );
+        assert_eq!(field(&diag, "key"), "k");
+        assert_eq!(field(&diag, "suggestion"), "env:k");
+        assert!(diag.source().is_none());
+
+        let diag = eval_template_empty_placeholder();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_TEMPLATE_EMPTY_PLACEHOLDER);
+        assert_eq!(diag.message(), "empty template placeholder");
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_template_empty_env();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_TEMPLATE_EMPTY_ENV);
+        assert_eq!(diag.message(), "undefined environment variable: ''");
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_template_placeholder_miss("t");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_TEMPLATE_PLACEHOLDER_MISS);
+        assert_eq!(diag.message(), "t");
+        assert_eq!(field(&diag, "reason"), "t");
+        assert!(diag.source().is_none());
+    }
+
+    #[test]
+    fn std_pipe_pump_messages_render_at_owner() {
+        use std::error::Error as _;
+        let inner = eval_run_exec_requires_arg();
+        let reason_text = "RUN exec form requires at least one argument";
+
+        let diag = std_pipe_read_failed("F", &inner);
+        assert_eq!(diag.key(), KEY_DSL_STD_PIPE_READ_FAILED);
+        assert_eq!(
+            diag.message(),
+            "F cannot read PIPE input: RUN exec form requires at least one argument"
+        );
+        assert_eq!(field(&diag, "func"), "F");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        assert!(diag.source().is_none());
+
+        let diag = std_pipe_create_failed("F", &inner);
+        assert_eq!(diag.key(), KEY_DSL_STD_PIPE_CREATE_FAILED);
+        assert_eq!(
+            diag.message(),
+            "F cannot create PIPE output: RUN exec form requires at least one argument"
+        );
+        assert_eq!(field(&diag, "func"), "F");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        assert!(diag.source().is_none());
+
+        let io_err = std::io::Error::other("boom");
+        let diag = std_pipe_spawn_failed("F", &io_err);
+        assert_eq!(diag.key(), KEY_DSL_STD_PIPE_SPAWN_FAILED);
+        assert_eq!(diag.message(), "F cannot spawn pump thread: boom");
+        assert_eq!(field(&diag, "func"), "F");
+        assert_eq!(field(&diag, "reason"), "boom");
+        assert!(diag.source().is_none());
+
+        let diag = std_pipe_reader_lock_poisoned("F");
+        assert_eq!(diag.key(), KEY_DSL_STD_PIPE_READER_LOCK_POISONED);
+        assert_eq!(diag.message(), "F pipe reader lock poisoned");
+        assert_eq!(field(&diag, "func"), "F");
+        assert!(diag.source().is_none());
+
+        let diag = std_pipe_writer_lock_poisoned("F");
+        assert_eq!(diag.key(), KEY_DSL_STD_PIPE_WRITER_LOCK_POISONED);
+        assert_eq!(diag.message(), "F pipe writer lock poisoned");
+        assert_eq!(field(&diag, "func"), "F");
+        assert!(diag.source().is_none());
+
+        let diag = std_pump_not_utf8();
+        assert_eq!(diag.key(), KEY_DSL_STD_PUMP_NOT_UTF8);
+        assert_eq!(diag.message(), "text pump input is not valid UTF-8");
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = std_pump_writer_lock_poisoned();
+        assert_eq!(diag.key(), KEY_DSL_STD_PUMP_WRITER_LOCK_POISONED);
+        assert_eq!(diag.message(), "text pump writer lock poisoned");
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = std_pump_write_failed(&io_err);
+        assert_eq!(diag.key(), KEY_DSL_STD_PUMP_WRITE_FAILED);
+        assert_eq!(diag.message(), "text pump write failed: boom");
+        assert_eq!(field(&diag, "reason"), "boom");
+        assert!(diag.source().is_none());
+
+        let diag = std_pump_downstream_closed();
+        assert_eq!(diag.key(), KEY_STD_PUMP_DOWNSTREAM_CLOSED);
+        assert_eq!(diag.message(), "text pump downstream closed its read end");
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = std_pump_spill_drain_failed(&io_err);
+        assert_eq!(diag.key(), KEY_DSL_STD_PUMP_SPILL_DRAIN_FAILED);
+        assert_eq!(diag.message(), "text pump spill drain failed: boom");
+        assert_eq!(field(&diag, "reason"), "boom");
+        assert!(diag.source().is_none());
+
+        let diag = std_pump_spill_failed(&io_err);
+        assert_eq!(diag.key(), KEY_DSL_STD_PUMP_SPILL_FAILED);
+        assert_eq!(diag.message(), "text pump spill failed: boom");
+        assert_eq!(field(&diag, "reason"), "boom");
+        assert!(diag.source().is_none());
+
+        let diag = std_pipe_handle_spent();
+        assert_eq!(diag.key(), KEY_DSL_STD_PIPE_HANDLE_SPENT);
+        assert_eq!(
+            diag.message(),
+            "OS pipe handle has already been consumed by another binding; declare a fresh LET $x: PIPE for a new session"
+        );
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = std_pipe_needs_pipe("F", "ACT");
+        assert_eq!(diag.key(), KEY_DSL_STD_PIPE_NEEDS_PIPE);
+        assert_eq!(diag.message(), "host F needs a PIPE value, got ACT");
+        assert_eq!(field(&diag, "func"), "F");
+        assert_eq!(field(&diag, "actual"), "ACT");
+        assert!(diag.source().is_none());
+
+        let diag = std_pipe_close_needs_script();
+        assert_eq!(diag.key(), KEY_DSL_STD_PIPE_CLOSE_NEEDS_SCRIPT);
+        assert_eq!(
+            diag.message(),
+            "host close_pipe needs a script-materialized pipe (unbound and OS handles cannot be force-closed)"
+        );
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = std_assert_lock_poisoned("L");
+        assert_eq!(diag.key(), KEY_DSL_STD_ASSERT_LOCK_POISONED);
+        assert_eq!(diag.message(), "L poisoned");
+        assert_eq!(field(&diag, "lock"), "L");
+        assert!(diag.source().is_none());
+
+        let diag = std_pipe_chunk_read_failed("F", &io_err);
+        assert_eq!(diag.key(), KEY_DSL_STD_PIPE_CHUNK_READ_FAILED);
+        assert_eq!(diag.message(), "F cannot read PIPE input: boom");
+        assert_eq!(field(&diag, "func"), "F");
+        assert_eq!(field(&diag, "reason"), "boom");
+        assert!(diag.source().is_none());
+
+        let diag = std_pipe_input_not_utf8("F");
+        assert_eq!(diag.key(), KEY_DSL_STD_PIPE_INPUT_NOT_UTF8);
+        assert_eq!(diag.message(), "F PIPE input is not valid UTF-8");
+        assert_eq!(field(&diag, "func"), "F");
+        assert!(diag.source().is_none());
+
+        let diag = std_pipe_spill_failed("F", &io_err);
+        assert_eq!(diag.key(), KEY_DSL_STD_PIPE_SPILL_FAILED);
+        assert_eq!(
+            diag.message(),
+            "F PIPE input exceeds the spill backlog: boom"
+        );
+        assert_eq!(field(&diag, "func"), "F");
+        assert_eq!(field(&diag, "reason"), "boom");
+        assert!(diag.source().is_none());
+
+        let diag = std_pipe_write_failed("F", &io_err);
+        assert_eq!(diag.key(), KEY_DSL_STD_PIPE_WRITE_FAILED);
+        assert_eq!(diag.message(), "F cannot write PIPE output: boom");
+        assert_eq!(field(&diag, "func"), "F");
+        assert_eq!(field(&diag, "reason"), "boom");
+        assert!(diag.source().is_none());
+    }
+
+    #[test]
+    fn eval_compare_lookup_path_taskcap_messages_render_at_owner() {
+        use std::error::Error as _;
+        let inner = eval_run_exec_requires_arg();
+        let reason_text = "RUN exec form requires at least one argument";
+
+        let diag = eval_compare_equality_shape();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_COMPARE_EQUALITY_SHAPE);
+        assert_eq!(diag.message(), "internal error: equality shape");
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let left = Value::int(0);
+        let right = Value::int(1);
+        let diag = eval_ordering_needs_numeric(&left, &right);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ORDERING_NEEDS_NUMERIC);
+        assert_eq!(
+            diag.message(),
+            format!(
+                "Type Error: ordering comparison requires Int or Float, found {left:?} and {right:?}"
+            )
+        );
+        assert_eq!(field(&diag, "left"), format!("{left:?}"));
+        assert_eq!(field(&diag, "right"), format!("{right:?}"));
+        assert!(diag.source().is_none());
+
+        let diag = eval_unstaged_int_boundary(5);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_UNSTAGED_INT_BOUNDARY);
+        assert_eq!(
+            diag.message(),
+            "internal error: unstaged integer boundary 5"
+        );
+        assert_eq!(field(&diag, "got"), "5");
+        assert!(diag.source().is_none());
+
+        let diag = eval_undefined_var("k");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_UNDEFINED_VAR);
+        assert_eq!(diag.message(), "undefined variable $k");
+        assert_eq!(field(&diag, "name"), "k");
+        assert!(diag.source().is_none());
+
+        let diag = eval_key_not_found("k");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_KEY_NOT_FOUND);
+        assert_eq!(diag.message(), "Key 'k' not found in map");
+        assert_eq!(field(&diag, "key"), "k");
+        assert!(diag.source().is_none());
+
+        let diag = eval_invalid_array_index("k");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_INVALID_ARRAY_INDEX);
+        assert_eq!(diag.message(), "Invalid array index 'k'");
+        assert_eq!(field(&diag, "key"), "k");
+        assert!(diag.source().is_none());
+
+        let diag = eval_index_out_of_bounds(3);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_INDEX_OUT_OF_BOUNDS);
+        assert_eq!(diag.message(), "Index 3 out of bounds");
+        assert_eq!(field(&diag, "index"), "3");
+        assert!(diag.source().is_none());
+
+        let diag = eval_traverse_scalar("k");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_TRAVERSE_SCALAR);
+        assert_eq!(
+            diag.message(),
+            "Cannot traverse into scalar value at key 'k'"
+        );
+        assert_eq!(field(&diag, "key"), "k");
+        assert!(diag.source().is_none());
+
+        let diag = eval_path_type_needs_arg();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_PATH_TYPE_NEEDS_ARG);
+        assert_eq!(diag.message(), "PATH_TYPE requires a path argument");
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_path_type_needs_string();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_PATH_TYPE_NEEDS_STRING);
+        assert_eq!(
+            diag.message(),
+            "PATH_TYPE path argument must evaluate to a string"
+        );
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_is_exec_needs_arg();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_IS_EXEC_NEEDS_ARG);
+        assert_eq!(diag.message(), "IS_EXEC requires a name argument");
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_is_exec_needs_string();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_IS_EXEC_NEEDS_STRING);
+        assert_eq!(
+            diag.message(),
+            "IS_EXEC name argument must evaluate to a string"
+        );
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_path_writable_needs_arg();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_PATH_WRITABLE_NEEDS_ARG);
+        assert_eq!(diag.message(), "PATH_WRITABLE requires a path argument");
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_path_writable_needs_string();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_PATH_WRITABLE_NEEDS_STRING);
+        assert_eq!(
+            diag.message(),
+            "PATH_WRITABLE path argument must evaluate to a string"
+        );
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_path_resolve_failed("p", &inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_PATH_RESOLVE_FAILED);
+        assert_eq!(
+            diag.message(),
+            "failed to resolve path 'p': RUN exec form requires at least one argument"
+        );
+        assert_eq!(field(&diag, "path"), "p");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        assert!(diag.source().is_none());
+
+        let diag = eval_workdir_resolve_failed(&inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_WORKDIR_RESOLVE_FAILED);
+        assert_eq!(
+            diag.message(),
+            "failed to resolve working directory: RUN exec form requires at least one argument"
+        );
+        assert_eq!(field(&diag, "reason"), reason_text);
+        assert!(diag.source().is_none());
+
+        let diag = eval_scratch_materialize_failed(&inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_SCRATCH_MATERIALIZE_FAILED);
+        assert_eq!(diag.message(), reason_text);
+        assert_eq!(field(&diag, "reason"), reason_text);
+        assert!(diag.source().is_none());
+
+        let diag = eval_task_cap_exceeded(4);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_TASK_CAP_EXCEEDED);
+        assert_eq!(
+            diag.message(),
+            "concurrency limit exceeded: maximum of 4 running background tasks allowed"
+        );
+        assert_eq!(field(&diag, "max"), "4");
+        assert!(diag.source().is_none());
+    }
+
+    #[test]
+    fn eval_live_pipe_async_task_await_messages_render_at_owner() {
+        use std::error::Error as _;
+
+        let diag = eval_with_io_tty_live_pipe("stdin");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_WITH_IO_TTY_LIVE_PIPE);
+        assert_eq!(
+            diag.message(),
+            "WITH_IO [tty] stdin cannot arrive on a live OS pipe; bind a script pipe with stdin=$var"
+        );
+        assert_eq!(field(&diag, "stream"), "stdin");
+        assert!(diag.source().is_none());
+
+        let diag = eval_write_live_pipe("stdout");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_WRITE_LIVE_PIPE);
+        assert_eq!(diag.message(), "cannot write DSL output to a live OS pipe");
+        assert_eq!(field(&diag, "stream"), "stdout");
+        assert!(diag.source().is_none());
+
+        let diag = eval_async_entry_unavailable();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASYNC_ENTRY_UNAVAILABLE);
+        assert_eq!(diag.message(), "ASYNC task entry unavailable");
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_task_var_undefined("v");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_TASK_VAR_UNDEFINED);
+        assert_eq!(diag.message(), "variable '$v' is not defined");
+        assert_eq!(field(&diag, "var"), "v");
+        assert!(diag.source().is_none());
+
+        let diag = eval_task_not_handle("v");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_TASK_NOT_HANDLE);
+        assert_eq!(diag.message(), "variable '$v' is not a task handle");
+        assert_eq!(field(&diag, "var"), "v");
+        assert!(diag.source().is_none());
+
+        let diag = eval_task_not_found("$v");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_TASK_NOT_FOUND);
+        assert_eq!(
+            diag.message(),
+            "task handle for '$v' was not found or has already been awaited"
+        );
+        assert_eq!(field(&diag, "label"), "$v");
+        assert!(diag.source().is_none());
+
+        let diag = eval_await_cancelled("v");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_AWAIT_CANCELLED);
+        assert_eq!(diag.message(), "AWAIT task '$v' was cancelled");
+        assert_eq!(field(&diag, "var"), "v");
+        assert!(diag.source().is_none());
+
+        let diag = eval_await_member_not_handle("$v[0]", "INT");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_AWAIT_MEMBER_NOT_HANDLE);
+        assert_eq!(
+            diag.message(),
+            "AWAIT '$v[0]' is not a task handle, got INT"
+        );
+        assert_eq!(field(&diag, "label"), "$v[0]");
+        assert_eq!(field(&diag, "got"), "INT");
+        assert!(diag.source().is_none());
+
+        let diag = eval_await_timeout("v");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_AWAIT_TIMEOUT);
+        assert_eq!(diag.message(), "AWAIT task '$v' interrupted by TIMEOUT");
+        assert_eq!(field(&diag, "var"), "v");
+        assert!(diag.source().is_none());
+
+        let status = oxdock_sys_test_utils::exit_status_from_code(1);
+        let diag = eval_await_exit_status("t", &status);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_AWAIT_EXIT_STATUS);
+        assert_eq!(diag.message(), "AWAIT task '$t' failed with status 1");
+        assert_eq!(field(&diag, "var"), "t");
+        assert_eq!(field(&diag, "code"), "1");
+        assert!(!diag.fields().contains_key(FIELD_STATUS));
+        assert!(diag.source().is_none());
+
+        let diag = eval_await_fell_off("LET", "o", "t");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_AWAIT_FELL_OFF);
+        assert_eq!(
+            diag.message(),
+            "LET $o = AWAIT $t fell off the end without RETURN: the task body can return a value on some path but this run produced none"
+        );
+        assert_eq!(field(&diag, "keyword"), "LET");
+        assert_eq!(field(&diag, "out"), "o");
+        assert_eq!(field(&diag, "task"), "t");
+        assert!(diag.source().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn eval_await_exit_status_signal_rides_status_field_at_owner() {
+        use std::error::Error as _;
+        use std::os::unix::process::ExitStatusExt;
+        let status = std::process::ExitStatus::from_raw(9);
+        assert_eq!(status.code(), None);
+        let diag = eval_await_exit_status("t", &status);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_AWAIT_EXIT_STATUS);
+        assert!(diag.fields().contains_key(FIELD_STATUS));
+        assert!(!diag.fields().contains_key(FIELD_CODE));
+        assert!(diag.source().is_none());
+    }
+
+    #[test]
+    fn eval_assert_messages_render_at_owner() {
+        use std::error::Error as _;
+        let expected = Value::int(0);
+        let actual = Value::int(1);
+
+        let diag = eval_assert_stdin_overflow("V");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_STDIN_OVERFLOW);
+        assert_eq!(
+            diag.message(),
+            "V stdin exceeded the 8 MiB exact buffer; assert via pipe targets or harness expect.stdout"
+        );
+        assert_eq!(field(&diag, "verb"), "V");
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_stdout_overflow("V");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_STDOUT_OVERFLOW);
+        assert_eq!(
+            diag.message(),
+            "V stdout overflowed the 8 MiB exact buffer; assert via pipe targets or harness expect.stdout"
+        );
+        assert_eq!(field(&diag, "verb"), "V");
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_no_exact_capture("V");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_NO_EXACT_CAPTURE);
+        assert_eq!(diag.message(), "V stdout has no exact capture registered");
+        assert_eq!(field(&diag, "verb"), "V");
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_hash_mismatch("V", "e", "c");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_HASH_MISMATCH);
+        assert_eq!(diag.message(), "V --hash mismatch: expected e, computed c");
+        assert_eq!(field(&diag, "verb"), "V");
+        assert_eq!(field(&diag, "expected"), "e");
+        assert_eq!(field(&diag, "computed"), "c");
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_hash_match("V", "s");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_HASH_MATCH);
+        assert_eq!(diag.message(), "V --hash match: content matches s");
+        assert_eq!(field(&diag, "verb"), "V");
+        assert_eq!(field(&diag, "sha"), "s");
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_hash_needs_string("V", &actual);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_HASH_NEEDS_STRING);
+        assert_eq!(
+            diag.message(),
+            format!("V --hash needs a string actual, found {actual:?}")
+        );
+        assert_eq!(field(&diag, "verb"), "V");
+        assert_eq!(field(&diag, "actual"), format!("{actual:?}"));
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_stream_mismatch("V", Some(&expected), "a");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_STREAM_MISMATCH);
+        assert_eq!(
+            diag.message(),
+            format!(
+                "V stream mismatch\nexpected: {:?}\nactual:   {:?}",
+                Some(&expected),
+                "a",
+            )
+        );
+        assert_eq!(field(&diag, "verb"), "V");
+        assert_eq!(field(&diag, "expected"), format!("{:?}", Some(&expected)));
+        assert_eq!(field(&diag, "actual"), "a");
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_stream_mismatch_text("V", "e", "a");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_STREAM_MISMATCH_TEXT);
+        assert_eq!(
+            diag.message(),
+            "V stream mismatch\nexpected: \"e\"\nactual:   \"a\""
+        );
+        assert_eq!(field(&diag, "verb"), "V");
+        assert_eq!(field(&diag, "expected"), "e");
+        assert_eq!(field(&diag, "actual"), "a");
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_stream_unexpected_equal("V", "e");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_STREAM_UNEXPECTED_EQUAL);
+        assert_eq!(diag.message(), "V stream unexpectedly equal: \"e\"");
+        assert_eq!(field(&diag, "verb"), "V");
+        assert_eq!(field(&diag, "expected"), "e");
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_stderr_unsupported("V");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_STDERR_UNSUPPORTED);
+        assert_eq!(
+            diag.message(),
+            "V over stderr is not supported; use ASSERT_CONTAINS stderr ..."
+        );
+        assert_eq!(field(&diag, "verb"), "V");
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_requires_expected("V");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_REQUIRES_EXPECTED);
+        assert_eq!(diag.message(), "V requires an expected value");
+        assert_eq!(field(&diag, "verb"), "V");
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_value_mismatch("V", &expected, &actual);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_VALUE_MISMATCH);
+        assert_eq!(
+            diag.message(),
+            format!("V mismatch\nexpected: {expected:?}\nactual:   {actual:?}")
+        );
+        assert_eq!(field(&diag, "verb"), "V");
+        assert_eq!(field(&diag, "expected"), format!("{expected:?}"));
+        assert_eq!(field(&diag, "actual"), format!("{actual:?}"));
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_value_unexpected_equal("V", &expected, &actual);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_VALUE_UNEXPECTED_EQUAL);
+        assert_eq!(
+            diag.message(),
+            format!("V mismatch: values are equal\nexpected: {expected:?}\nactual:   {actual:?}")
+        );
+        assert_eq!(field(&diag, "verb"), "V");
+        assert_eq!(field(&diag, "expected"), format!("{expected:?}"));
+        assert_eq!(field(&diag, "actual"), format!("{actual:?}"));
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_pipe_mismatch("V", Some(&expected), "a");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_PIPE_MISMATCH);
+        assert_eq!(
+            diag.message(),
+            format!(
+                "V pipe mismatch\nexpected: {:?}\nactual:   {:?}",
+                Some(&expected),
+                "a",
+            )
+        );
+        assert_eq!(field(&diag, "verb"), "V");
+        assert_eq!(field(&diag, "expected"), format!("{:?}", Some(&expected)));
+        assert_eq!(field(&diag, "actual"), "a");
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_pipe_mismatch_text("V", "e", "a");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_PIPE_MISMATCH_TEXT);
+        assert_eq!(
+            diag.message(),
+            "V pipe mismatch\nexpected: \"e\"\nactual:   \"a\""
+        );
+        assert_eq!(field(&diag, "verb"), "V");
+        assert_eq!(field(&diag, "expected"), "e");
+        assert_eq!(field(&diag, "actual"), "a");
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_pipe_unexpected_equal("V", "e");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_PIPE_UNEXPECTED_EQUAL);
+        assert_eq!(diag.message(), "V pipe unexpectedly equal: \"e\"");
+        assert_eq!(field(&diag, "verb"), "V");
+        assert_eq!(field(&diag, "expected"), "e");
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_contains_str_mismatch("V", "n", "a");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_CONTAINS_STR_MISMATCH);
+        assert_eq!(diag.message(), "V did not contain 'n'; actual: \"a\"");
+        assert_eq!(field(&diag, "verb"), "V");
+        assert_eq!(field(&diag, "needle"), "n");
+        assert_eq!(field(&diag, "actual"), "a");
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_contains_value_mismatch("V", "n", &actual);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_CONTAINS_VALUE_MISMATCH);
+        assert_eq!(
+            diag.message(),
+            format!("V did not contain 'n'; actual: {actual:?}")
+        );
+        assert_eq!(field(&diag, "verb"), "V");
+        assert_eq!(field(&diag, "needle"), "n");
+        assert_eq!(field(&diag, "actual"), format!("{actual:?}"));
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_contains_missing("V", "n");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_CONTAINS_MISSING);
+        assert_eq!(diag.message(), "V did not contain 'n'");
+        assert_eq!(field(&diag, "verb"), "V");
+        assert_eq!(field(&diag, "needle"), "n");
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_contains_needs_haystack("V", &actual);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_CONTAINS_NEEDS_HAYSTACK);
+        assert_eq!(
+            diag.message(),
+            format!("V needs a string, list, or map haystack, found {actual:?}")
+        );
+        assert_eq!(field(&diag, "verb"), "V");
+        assert_eq!(field(&diag, "actual"), format!("{actual:?}"));
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_contains_emitted_mismatch("V", "n", "emitted  \n");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_CONTAINS_EMITTED_MISMATCH);
+        assert_eq!(diag.message(), "V did not contain 'n'; emitted:\nemitted");
+        assert_eq!(field(&diag, "verb"), "V");
+        assert_eq!(field(&diag, "needle"), "n");
+        assert_eq!(field(&diag, "emitted"), "emitted");
+        assert!(diag.source().is_none());
+
+        let diag = eval_assert_contains_pipe_mismatch("V", "n", "h");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASSERT_CONTAINS_PIPE_MISMATCH);
+        assert_eq!(diag.message(), "V did not contain 'n'; pipe held \"h\"");
+        assert_eq!(field(&diag, "verb"), "V");
+        assert_eq!(field(&diag, "needle"), "n");
+        assert_eq!(field(&diag, "hay"), "h");
+        assert!(diag.source().is_none());
+    }
+
+    #[test]
+    fn eval_math_flow_capture_messages_render_at_owner() {
+        use std::error::Error as _;
+        let inner = eval_run_exec_requires_arg();
+        let reason_text = "RUN exec form requires at least one argument";
+        let io_err = std::io::Error::other("boom");
+        let left = Value::int(0);
+        let right = Value::int(1);
+
+        let diag = eval_math_stack_underflow();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_MATH_STACK_UNDERFLOW);
+        assert_eq!(diag.message(), "compiled math stack underflow");
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_math_stack_len(2);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_MATH_STACK_LEN);
+        assert_eq!(diag.message(), "compiled math left 2 values on the stack");
+        assert_eq!(field(&diag, "count"), "2");
+        assert!(diag.source().is_none());
+
+        let diag = eval_arith_overflow_div_zero();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ARITH_OVERFLOW_DIV_ZERO);
+        assert_eq!(
+            diag.message(),
+            "arithmetic error: integer overflow or division by zero"
+        );
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_arith_needs_numeric(&left, &right);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ARITH_NEEDS_NUMERIC);
+        assert_eq!(
+            diag.message(),
+            format!("Type Error: arithmetic requires Int or Float, found {left:?} and {right:?}")
+        );
+        assert_eq!(field(&diag, "left"), format!("{left:?}"));
+        assert_eq!(field(&diag, "right"), format!("{right:?}"));
+        assert!(diag.source().is_none());
+
+        let diag = eval_float_div_zero();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_FLOAT_DIV_ZERO);
+        assert_eq!(diag.message(), "arithmetic error: float division by zero");
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_non_finite_result();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_NON_FINITE_RESULT);
+        assert_eq!(diag.message(), "arithmetic error: non-finite float result");
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_neg_overflow();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_NEG_OVERFLOW);
+        assert_eq!(diag.message(), "arithmetic error: integer overflow");
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_neg_needs_numeric(&right);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_NEG_NEEDS_NUMERIC);
+        assert_eq!(
+            diag.message(),
+            format!("Type Error: unary '-' requires Int or Float, found {right:?}")
+        );
+        assert_eq!(field(&diag, "got"), format!("{right:?}"));
+        assert!(diag.source().is_none());
+
+        let diag = eval_condition_needs_bool(&right);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_CONDITION_NEEDS_BOOL);
+        assert_eq!(
+            diag.message(),
+            format!("Type Error: condition must be a Bool, found {right:?}")
+        );
+        assert_eq!(field(&diag, "got"), format!("{right:?}"));
+        assert!(diag.source().is_none());
+
+        let diag = eval_expected_int("x");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_EXPECTED_INT);
+        assert_eq!(diag.message(), "expected int, got \"x\"");
+        assert_eq!(field(&diag, "got"), "x");
+        assert!(diag.source().is_none());
+
+        let diag = eval_dispatch_failed(&inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_DISPATCH_FAILED);
+        assert_eq!(diag.message(), reason_text);
+        assert_eq!(field(&diag, "reason"), reason_text);
+        assert!(diag.source().is_none());
+
+        let diag = eval_dispatch_fallback("t");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_DISPATCH_FAILED);
+        assert_eq!(diag.message(), "t");
+        assert_eq!(field(&diag, "reason"), "t");
+        assert!(diag.source().is_none());
+
+        let diag = eval_stream_write_failed(&io_err);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_STREAM_WRITE_FAILED);
+        assert_eq!(diag.message(), "boom");
+        assert_eq!(field(&diag, "reason"), "boom");
+        assert!(diag.source().is_none());
+
+        let diag = eval_pipe_assertion_read_failed(&inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_PIPE_ASSERTION_READ_FAILED);
+        assert_eq!(
+            diag.message(),
+            "step pipe assertion cannot read pipe: RUN exec form requires at least one argument"
+        );
+        assert_eq!(field(&diag, "reason"), reason_text);
+        assert!(diag.source().is_none());
+
+        let diag = eval_with_io_unexpanded();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_WITH_IO_UNEXPANDED);
+        assert_eq!(
+            diag.message(),
+            "WITH_IO block should have been expanded during parsing"
+        );
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_with_io_geometry_needs_tty();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_WITH_IO_GEOMETRY_NEEDS_TTY);
+        assert_eq!(
+            diag.message(),
+            "WITH_IO [rows]/[cols] need [tty] on the same step: geometry without a terminal has nothing to size"
+        );
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_with_io_tty_no_stderr();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_WITH_IO_TTY_NO_STDERR);
+        assert_eq!(
+            diag.message(),
+            "WITH_IO [tty] cannot bind stderr: the pty master carries stdout and stderr interleaved, so the two streams cannot demultiplex"
+        );
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_with_io_tty_needs_run();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_WITH_IO_TTY_NEEDS_RUN);
+        assert_eq!(
+            diag.message(),
+            "WITH_IO [tty] only wraps a RUN step: the pty master is one interleaved child stream, so terminal-unaware commands cannot run under it"
+        );
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_with_io_duplicate_stream("stdin");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_WITH_IO_DUPLICATE_STREAM);
+        assert_eq!(diag.message(), "WITH_IO declared stdin more than once");
+        assert_eq!(field(&diag, "stream"), "stdin");
+        assert!(diag.source().is_none());
+
+        let diag = eval_pipe_handle_mismatch("ACT", &right);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_PIPE_HANDLE_MISMATCH);
+        assert_eq!(
+            diag.message(),
+            format!("TypeMismatch: expected PIPE, got ACT ({right:?})")
+        );
+        assert_eq!(field(&diag, "actual"), "ACT");
+        assert_eq!(field(&diag, "got"), format!("{right:?}"));
+        assert!(diag.source().is_none());
+
+        let diag = eval_async_cancelled();
+        assert_eq!(diag.key(), KEY_EVAL_ASYNC_CANCELLED);
+        assert_eq!(diag.message(), "ASYNC task cancelled");
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_async_thread_panicked("d");
+        assert_eq!(diag.key(), KEY_EVAL_ASYNC_THREAD_PANICKED);
+        assert_eq!(diag.message(), "d");
+        assert_eq!(field(&diag, "detail"), "d");
+        assert!(diag.source().is_none());
+
+        let diag = eval_run_snapshot_context("f", "s");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_SNAPSHOT_CONTEXT);
+        assert_eq!(diag.message(), "f\ns");
+        assert_eq!(field(&diag, "snapshot"), "s");
+        assert!(diag.source().is_none());
+
+        let status = oxdock_sys_test_utils::exit_status_from_code(1);
+        let diag = eval_async_exit_status(Some(7), &status);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASYNC_EXIT_STATUS);
+        assert_eq!(diag.message(), "named ASYNC task 7 exited with status 1");
+        assert_eq!(field(&diag, "task"), "7");
+        assert_eq!(field(&diag, "code"), "1");
+        assert!(!diag.fields().contains_key(FIELD_STATUS));
+        assert!(diag.source().is_none());
+
+        let diag = eval_async_exit_status(None, &status);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASYNC_EXIT_STATUS);
+        assert_eq!(diag.message(), "ASYNC process exited with status 1");
+        assert!(!diag.fields().contains_key(FIELD_TASK));
+        assert_eq!(field(&diag, "code"), "1");
+        assert!(diag.source().is_none());
+
+        let diag = eval_flow_crosses_remote(3, "BREAK");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_FLOW_CROSSES_REMOTE);
+        assert_eq!(
+            diag.message(),
+            "step 3: BREAK cannot cross a REMOTE boundary"
+        );
+        assert_eq!(field(&diag, "step"), "3");
+        assert_eq!(field(&diag, "flow"), "BREAK");
+        assert!(diag.source().is_none());
+
+        let diag = eval_stdin_lock_failed("READ");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_STDIN_LOCK_FAILED);
+        assert_eq!(diag.message(), "failed to lock stdin for READ");
+        assert_eq!(field(&diag, "func"), "READ");
+        assert!(diag.source().is_none());
+
+        let diag = eval_stdin_read_failed(Some("READ"), &io_err);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_STDIN_READ_FAILED);
+        assert_eq!(diag.message(), "failed to read from stdin for READ: boom");
+        assert_eq!(field(&diag, "func"), "READ");
+        assert_eq!(field(&diag, "reason"), "boom");
+        assert!(diag.source().is_none());
+
+        let diag = eval_stdin_read_failed(None, &io_err);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_STDIN_READ_FAILED);
+        assert_eq!(diag.message(), "failed to read from stdin: boom");
+        assert!(!diag.fields().contains_key(FIELD_FUNC));
+        assert_eq!(field(&diag, "reason"), "boom");
+        assert!(diag.source().is_none());
+
+        let diag = eval_break_outside_loop();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_BREAK_OUTSIDE_LOOP);
+        assert_eq!(diag.message(), "BREAK outside loop");
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_continue_outside_loop();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_CONTINUE_OUTSIDE_LOOP);
+        assert_eq!(diag.message(), "CONTINUE outside loop");
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_capture_flow_outside_loop(2, "BREAK");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_CAPTURE_FLOW_OUTSIDE_LOOP);
+        assert_eq!(
+            diag.message(),
+            "step 2: BREAK outside loop (cannot be captured)"
+        );
+        assert_eq!(field(&diag, "step"), "2");
+        assert_eq!(field(&diag, "flow"), "BREAK");
+        assert!(diag.source().is_none());
+
+        let diag = eval_capture_return_outside_function(2);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_CAPTURE_RETURN_OUTSIDE_FUNCTION);
+        assert_eq!(
+            diag.message(),
+            "step 2: RETURN outside function (cannot be captured)"
+        );
+        assert_eq!(field(&diag, "step"), "2");
+        assert!(diag.source().is_none());
+
+        let diag = eval_block_flow_crosses_block(2, "BREAK");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_BLOCK_FLOW_CROSSES_BLOCK);
+        assert_eq!(diag.message(), "step 2: BREAK cannot cross block boundary");
+        assert_eq!(field(&diag, "step"), "2");
+        assert_eq!(field(&diag, "flow"), "BREAK");
+        assert!(diag.source().is_none());
+
+        let diag = eval_async_flow_crosses_async(2, "RETURN");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASYNC_FLOW_CROSSES_ASYNC);
+        assert_eq!(diag.message(), "step 2: RETURN cannot cross ASYNC boundary");
+        assert_eq!(field(&diag, "step"), "2");
+        assert_eq!(field(&diag, "flow"), "RETURN");
+        assert!(diag.source().is_none());
+
+        let diag = eval_capture_with_io_stdout("LET");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_CAPTURE_WITH_IO_STDOUT);
+        assert_eq!(
+            diag.message(),
+            "LET capture cannot use WITH_IO [stdout=$var]; the capture binds the RETURN value"
+        );
+        assert_eq!(field(&diag, "keyword"), "LET");
+        assert!(diag.source().is_none());
+
+        let diag = eval_capture_not_utf8("LET", "v", inner);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_CAPTURE_NOT_UTF8);
+        assert_eq!(diag.message(), "LET $v capture is not valid UTF-8");
+        assert_eq!(field(&diag, "keyword"), "LET");
+        assert_eq!(field(&diag, "var"), "v");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        let source = diag
+            .source()
+            .expect("chained inner diagnostic")
+            .downcast_ref::<Diagnostic>()
+            .expect("source keeps its diagnostic type");
+        assert_eq!(source.key(), KEY_DSL_EVAL_RUN_EXEC_REQUIRES_ARG);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn eval_async_exit_status_signal_rides_status_field_at_owner() {
+        use std::error::Error as _;
+        use std::os::unix::process::ExitStatusExt;
+        let status = std::process::ExitStatus::from_raw(9);
+        assert_eq!(status.code(), None);
+        let diag = eval_async_exit_status(Some(7), &status);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_ASYNC_EXIT_STATUS);
+        assert_eq!(field(&diag, "task"), "7");
+        assert!(diag.fields().contains_key(FIELD_STATUS));
+        assert!(!diag.fields().contains_key(FIELD_CODE));
+        assert!(diag.source().is_none());
     }
 
     #[test]

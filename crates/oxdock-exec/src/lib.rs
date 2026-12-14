@@ -19,8 +19,12 @@ pub mod capture;
 /// host-function argument and call failures, fail-closed bind
 /// guards, task plus isolation guards, remote, run, pipe, sleep,
 /// copy, symlink, archive, unarchive, workdir, dir, listing,
-/// read, write, append, remove, expand, install, prompt, and list
-/// guards, the keyed exit request, and the chunk-read failure.
+/// read, write, append, remove, expand, install, prompt, list,
+/// template, arg, coercion, scope, declaration, std pipe, and
+/// pump guards, compare, lookup, path, and task-cap guards,
+/// live-pipe, async, task, and await guards, assertion
+/// guards, math, with-io, stdin, flow, and capture guards,
+/// the keyed exit request, and the chunk-read failure.
 ///
 /// Internal detail, not a stable public surface.
 #[doc(hidden)]
