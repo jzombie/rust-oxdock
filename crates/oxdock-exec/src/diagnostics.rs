@@ -6,8 +6,9 @@
 //! coercion, scope, declaration, std pipe, and pump guards,
 //! compare, lookup, path, and task-cap guards, live-pipe,
 //! async, task, and await guards, assertion guards, math,
-//! with-io, stdin, flow, and capture guards, the keyed
-//! pipeline exit request, and the chunk-read failure.
+//! with-io, stdin, flow, and capture guards, for-loop and
+//! std type guards, the keyed pipeline exit request, and the
+//! chunk-read failure.
 //!
 //! One constructor per failure shape. Stable keys, structured
 //! fields, and whole-sentence templates. Call sites pass decoded
@@ -17,17 +18,24 @@
 //! through the re-exported constructors, so each spelling has one
 //! owner.
 
-use super::function_names::{FUNC_IS_EXEC, FUNC_PATH_TYPE, FUNC_PATH_WRITABLE};
+use super::function_names::{
+    FUNC_BOOL, FUNC_CONTAINS, FUNC_FLOAT, FUNC_INT, FUNC_IS_EXEC, FUNC_IS_TERMINAL, FUNC_LEN,
+    FUNC_PARSE_ARGS, FUNC_PARSE_BYTE_COUNT, FUNC_PARSE_FLAGS, FUNC_PARSE_POSITIONALS,
+    FUNC_PATH_BASE, FUNC_PATH_REL, FUNC_PATH_TYPE, FUNC_PATH_WRITABLE, FUNC_SEMAPHORE_NEW,
+    FUNC_SHELL_SPLIT_ARGS,
+};
 use oxdock_diagnostics::{Diagnostic, flatten_chain};
 use oxdock_types::{
-    KEYWORD_APPEND, KEYWORD_APPEND_LINE, KEYWORD_ARCHIVE, KEYWORD_ASSERT_CONTAINS, KEYWORD_ASYNC,
-    KEYWORD_AWAIT, KEYWORD_BREAK, KEYWORD_CANCEL, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_COPY,
-    KEYWORD_COPY_GIT, KEYWORD_EXIT, KEYWORD_EXPAND, KEYWORD_FUNC, KEYWORD_INSTALL,
-    KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_LS, KEYWORD_MKDIR, KEYWORD_PROMPT,
-    KEYWORD_READ, KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE, KEYWORD_RETURN, KEYWORD_RUN,
-    KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP, KEYWORD_SYMLINK, KEYWORD_TIMEOUT, KEYWORD_UNARCHIVE,
-    KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WRITE, LIST_TYPE_NAME, PERMIT_TYPE_NAME,
-    PIPE_TYPE_NAME, SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME, TypeTag, Value, render_structural,
+    BOOL_TYPE_NAME, FLOAT_TYPE_NAME, INT_TYPE_NAME, KEYWORD_APPEND, KEYWORD_APPEND_LINE,
+    KEYWORD_ARCHIVE, KEYWORD_ASSERT_CONTAINS, KEYWORD_ASYNC, KEYWORD_AWAIT, KEYWORD_BREAK,
+    KEYWORD_CANCEL, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_COPY, KEYWORD_COPY_GIT, KEYWORD_EXIT,
+    KEYWORD_EXPAND, KEYWORD_FOR, KEYWORD_FUNC, KEYWORD_INSTALL, KEYWORD_ISOLATED, KEYWORD_LET,
+    KEYWORD_LIST_APPEND, KEYWORD_LS, KEYWORD_MKDIR, KEYWORD_PROMPT, KEYWORD_READ,
+    KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE, KEYWORD_RETURN, KEYWORD_RUN,
+    KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP, KEYWORD_SYMLINK, KEYWORD_TIMEOUT, KEYWORD_TYPE,
+    KEYWORD_UNARCHIVE, KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WRITE, LIST_TYPE_NAME,
+    MAP_TYPE_NAME, PERMIT_TYPE_NAME, PIPE_TYPE_NAME, SEMAPHORE_TYPE_NAME, STRING_TYPE_NAME,
+    TypeTag, Value, render_structural,
 };
 
 /// Structured field keys used by the constructors below.
@@ -48,7 +56,10 @@ const FIELD_DST: &str = "dst";
 const FIELD_EMITTED: &str = "emitted";
 const FIELD_ENV: &str = "env";
 const FIELD_EXPECTED: &str = "expected";
+const FIELD_FIELD: &str = "field";
+const FIELD_FLAG: &str = "flag";
 const FIELD_FLOW: &str = "flow";
+const FIELD_FOUND: &str = "found";
 const FIELD_FROM: &str = "from";
 const FIELD_FUNC: &str = "func";
 const FIELD_FUNCTION: &str = "function";
@@ -3978,6 +3989,587 @@ pub fn eval_capture_not_utf8(kw: &str, var: &str, reason: Diagnostic) -> Diagnos
     .with_source(std::sync::Arc::new(reason))
 }
 
+pub const KEY_DSL_EVAL_FOR_NEEDS_KEY_VALUE: &str = "dsl.eval.for_needs_key_value";
+
+/// `FOR` loop over a map without both key and value bindings.
+/// Parameterless: the remediation names the shared keyword and type
+/// constants.
+pub fn eval_for_needs_key_value() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_FOR_NEEDS_KEY_VALUE,
+        format!(
+            "{KEYWORD_FOR} loop over Map requires key and value bindings: {KEYWORD_FOR} $k: {STRING_TYPE_NAME}, $v: {KEYWORD_TYPE} IN $map"
+        ),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_EVAL_FOR_MAP_KEY_TYPE: &str = "dsl.eval.for_map_key_type";
+
+/// `FOR` loop over a map with a non-STRING key variable. Takes the
+/// actual key type name.
+pub fn eval_for_map_key_type(actual: &str) -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_EVAL_FOR_MAP_KEY_TYPE,
+        format!(
+            "{KEYWORD_FOR} loop over {MAP_TYPE_NAME} requires a {STRING_TYPE_NAME} key variable, got {actual}"
+        ),
+        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
+    )
+}
+
+pub const KEY_DSL_EVAL_FOR_NEEDS_LIST_OR_MAP: &str = "dsl.eval.for_needs_list_or_map";
+
+/// `FOR` loop over a non-list, non-map value. Takes the offending
+/// value; `Debug` rendering lives here.
+pub fn eval_for_needs_list_or_map(got: &Value) -> Diagnostic {
+    let got_text = format!("{got:?}");
+    Diagnostic::new(
+        KEY_DSL_EVAL_FOR_NEEDS_LIST_OR_MAP,
+        format!("{KEYWORD_FOR} loop requires a List or Map iterable, found {got_text}"),
+        Diagnostic::make_fields(&[(FIELD_GOT, &got_text)]),
+    )
+}
+
+pub const KEY_DSL_STD_UNKNOWN_TYPE: &str = "dsl.std.unknown_type";
+
+/// Unknown type name (bare builtin lookup).
+pub fn std_unknown_type(name: &str) -> Diagnostic {
+    let message = format!("unknown type `{name}`");
+    Diagnostic::new(
+        KEY_DSL_STD_UNKNOWN_TYPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
+    )
+}
+
+pub const KEY_DSL_STD_CONTAINS_NEEDLE_TYPE: &str = "dsl.std.contains_needle_type";
+
+/// `CONTAINS` with a non-string needle for a string haystack. Takes
+/// the actual needle type name.
+pub fn std_contains_needle_type(actual: &str) -> Diagnostic {
+    let message = format!(
+        "{FUNC_CONTAINS} needs a {STRING_TYPE_NAME} needle for a {STRING_TYPE_NAME} haystack, found `{actual}`"
+    );
+    Diagnostic::new(
+        KEY_DSL_STD_CONTAINS_NEEDLE_TYPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
+    )
+}
+
+pub const KEY_DSL_STD_CONTAINS_HAYSTACK_TYPE: &str = "dsl.std.contains_haystack_type";
+
+/// `CONTAINS` with a non-string, non-list haystack.
+pub fn std_contains_haystack_type(actual: &str) -> Diagnostic {
+    let message = format!(
+        "{FUNC_CONTAINS} needs a {STRING_TYPE_NAME} or {LIST_TYPE_NAME} haystack, found `{actual}`"
+    );
+    Diagnostic::new(
+        KEY_DSL_STD_CONTAINS_HAYSTACK_TYPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
+    )
+}
+
+pub const KEY_DSL_STD_LEN_UNEXPECTED_TYPE: &str = "dsl.std.len_unexpected_type";
+
+/// `LEN` with a non-string, non-list, non-map value.
+pub fn std_len_unexpected_type(actual: &str) -> Diagnostic {
+    let message = format!(
+        "{FUNC_LEN} needs a {STRING_TYPE_NAME}, {LIST_TYPE_NAME}, or {MAP_TYPE_NAME} value, got `{actual}`"
+    );
+    Diagnostic::new(
+        KEY_DSL_STD_LEN_UNEXPECTED_TYPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
+    )
+}
+
+pub const KEY_DSL_STD_IS_TERMINAL_EXPECTED: &str = "dsl.std.is_terminal_expected";
+
+/// `IS_TERMINAL` with an unexpected stream name.
+pub fn std_is_terminal_expected(stream: &str) -> Diagnostic {
+    let message =
+        format!("{FUNC_IS_TERMINAL} expects \"stdin\", \"stdout\", or \"stderr\", got {stream:?}");
+    Diagnostic::new(
+        KEY_DSL_STD_IS_TERMINAL_EXPECTED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, stream)]),
+    )
+}
+
+pub const KEY_DSL_STD_SEMAPHORE_NEEDS_POSITIVE: &str = "dsl.std.semaphore_needs_positive";
+
+/// `SEMAPHORE_NEW` with a non-positive max.
+pub fn std_semaphore_needs_positive(max: i64) -> Diagnostic {
+    let message = format!("{FUNC_SEMAPHORE_NEW}() requires a positive max, got {max}");
+    Diagnostic::new(
+        KEY_DSL_STD_SEMAPHORE_NEEDS_POSITIVE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_MAX, &max.to_string())]),
+    )
+}
+
+pub const KEY_DSL_STD_BOOL_NEEDS_BOOL_OR_STRING: &str = "dsl.std.bool_needs_bool_or_string";
+
+/// `BOOL` with a non-bool, non-string value. Takes the value;
+/// `Debug` rendering lives here.
+pub fn std_bool_needs_bool_or_string(got: &Value) -> Diagnostic {
+    let message = format!("{FUNC_BOOL} needs a Bool or String, found {got:?}");
+    Diagnostic::new(
+        KEY_DSL_STD_BOOL_NEEDS_BOOL_OR_STRING,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
+    )
+}
+
+pub const KEY_DSL_STD_BOOL_CANNOT_COERCE: &str = "dsl.std.bool_cannot_coerce";
+
+/// `BOOL`/`BOOL_OR` with an uncoercible string. Takes the invoking
+/// command (same failure mode, one key).
+pub fn std_bool_cannot_coerce(command: &str, got: &str) -> Diagnostic {
+    let message = format!("{command} cannot coerce {got:?} to {BOOL_TYPE_NAME}");
+    Diagnostic::new(
+        KEY_DSL_STD_BOOL_CANNOT_COERCE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_COMMAND, command), (FIELD_GOT, got)]),
+    )
+}
+
+pub const KEY_DSL_STD_PATH_BASE_FAILED: &str = "dsl.std.path_base_failed";
+
+/// `PATH_BASE` failure. Takes the underlying failure.
+pub fn std_path_base_failed(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    let message = format!("{FUNC_PATH_BASE}: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_STD_PATH_BASE_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_STD_PATH_REL_FAILED: &str = "dsl.std.path_rel_failed";
+
+/// `PATH_REL` failure. Takes the underlying failure.
+pub fn std_path_rel_failed(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    let message = format!("{FUNC_PATH_REL}: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_STD_PATH_REL_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_STD_SHELL_SPLIT_FAILED: &str = "dsl.std.shell_split_failed";
+
+/// `SHELL_SPLIT_ARGS` failure. Takes the underlying failure.
+pub fn std_shell_split_failed(reason: &shell_words::ParseError) -> Diagnostic {
+    let reason_text = format!("{reason}");
+    let message = format!("{FUNC_SHELL_SPLIT_ARGS}: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_STD_SHELL_SPLIT_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_ARGS_ARITY: &str = "dsl.std.parse_args_arity";
+
+/// `PARSE_ARGS` with other than one argument.
+pub fn std_parse_args_arity(got: usize) -> Diagnostic {
+    let message = format!("{FUNC_PARSE_ARGS}() expects 1 argument, got {got}");
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_ARGS_ARITY,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, &got.to_string())]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_ARGS_BOOL_FLAG: &str = "dsl.std.parse_args_bool_flag";
+
+/// `PARSE_ARGS` BOOL flag with an unparseable string. Takes the flag
+/// and the rendered value; quoting lives here.
+pub fn std_parse_args_bool_flag(flag: &str, got: &str) -> Diagnostic {
+    let message = format!(
+        "{FUNC_PARSE_ARGS} flag --{flag} expects {BOOL_TYPE_NAME} (true/false, 1/0, yes/no, on/off), got {got:?}"
+    );
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_ARGS_BOOL_FLAG,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FLAG, flag), (FIELD_GOT, got)]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_ARGS_BOOL_TYPE: &str = "dsl.std.parse_args_bool_type";
+
+/// `PARSE_ARGS` BOOL flag with a non-string value. Takes the flag and
+/// the actual type name.
+pub fn std_parse_args_bool_type(flag: &str, actual: &str) -> Diagnostic {
+    let message =
+        format!("{FUNC_PARSE_ARGS} flag --{flag} expects {BOOL_TYPE_NAME}, got `{actual}`");
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_ARGS_BOOL_TYPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FLAG, flag), (FIELD_ACTUAL, actual)]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_ARGS_NEEDS_VALUE: &str = "dsl.std.parse_args_needs_value";
+
+/// `PARSE_ARGS` flag without a value.
+pub fn std_parse_args_needs_value(flag: &str) -> Diagnostic {
+    let message = format!("{FUNC_PARSE_ARGS} flag --{flag} needs a value: use --{flag}=<value>");
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_ARGS_NEEDS_VALUE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FLAG, flag)]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_ARGS_EXPECTS_INT: &str = "dsl.std.parse_args_expects_int";
+
+/// `PARSE_ARGS` INT flag with an unparseable value.
+pub fn std_parse_args_expects_int(flag: &str) -> Diagnostic {
+    let message = format!("{FUNC_PARSE_ARGS} flag --{flag} expects {INT_TYPE_NAME}");
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_ARGS_EXPECTS_INT,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FLAG, flag)]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_ARGS_EXPECTS_FLOAT: &str = "dsl.std.parse_args_expects_float";
+
+/// `PARSE_ARGS` FLOAT flag with an unparseable value.
+pub fn std_parse_args_expects_float(flag: &str) -> Diagnostic {
+    let message = format!("{FUNC_PARSE_ARGS} flag --{flag} expects {FLOAT_TYPE_NAME}");
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_ARGS_EXPECTS_FLOAT,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FLAG, flag)]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_ARGS_NOT_UTF8: &str = "dsl.std.parse_args_not_utf8";
+
+/// `PARSE_ARGS` with a non-UTF-8 argument.
+pub fn std_parse_args_not_utf8() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_ARGS_NOT_UTF8,
+        format!("{FUNC_PARSE_ARGS}: argument must be UTF-8"),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_ARGS_LEX_ERROR: &str = "dsl.std.parse_args_lex_error";
+
+/// `PARSE_ARGS` lexing failure. Takes the underlying failure.
+pub fn std_parse_args_lex_error(reason: &lexopt::Error) -> Diagnostic {
+    let reason_text = format!("{reason:#}");
+    let message = format!("{FUNC_PARSE_ARGS}: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_ARGS_LEX_ERROR,
+        message,
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_ARGS_SCHEMA_FLAG_EMPTY: &str = "dsl.std.parse_args_schema_flag_empty";
+
+/// `PARSE_ARGS` schema with an empty flag name.
+pub fn std_parse_args_schema_flag_empty() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_ARGS_SCHEMA_FLAG_EMPTY,
+        format!("{FUNC_PARSE_ARGS} schema flag names must be non-empty"),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_ARGS_DUPLICATE_FLAG: &str = "dsl.std.parse_args_duplicate_flag";
+
+/// `PARSE_ARGS` flag given twice (canonical or alias). Takes the flag
+/// and its optional alias; the display name joins both spellings
+/// here.
+pub fn std_parse_args_duplicate_flag(flag: &str, alias: Option<&str>) -> Diagnostic {
+    let display = match alias {
+        Some(alias) => format!("--{flag}/--{alias}"),
+        None => format!("--{flag}"),
+    };
+    let message = format!("{FUNC_PARSE_ARGS} duplicate flag {display}");
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_ARGS_DUPLICATE_FLAG,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FLAG, flag), (FIELD_DISPLAY, &display)]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_ARGS_MISSING_FLAG: &str = "dsl.std.parse_args_missing_flag";
+
+/// `PARSE_ARGS` missing a required flag.
+pub fn std_parse_args_missing_flag(flag: &str, alias: Option<&str>) -> Diagnostic {
+    let display = match alias {
+        Some(alias) => format!("--{flag}/--{alias}"),
+        None => format!("--{flag}"),
+    };
+    let message = format!("{FUNC_PARSE_ARGS} missing required flag {display}");
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_ARGS_MISSING_FLAG,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FLAG, flag), (FIELD_DISPLAY, &display)]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_ARGS_UNKNOWN_FLAG: &str = "dsl.std.parse_args_unknown_flag";
+
+/// `PARSE_ARGS` with an undeclared flag.
+pub fn std_parse_args_unknown_flag(flag: &str) -> Diagnostic {
+    let message = format!("{FUNC_PARSE_ARGS} unknown flag --{flag}");
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_ARGS_UNKNOWN_FLAG,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FLAG, flag)]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_ARGS_SCHEMA_TYPE: &str = "dsl.std.parse_args_schema_type";
+
+/// `PARSE_ARGS` schema type resolution failure. Takes the schema name
+/// and the underlying failure.
+pub fn std_parse_args_schema_type(name: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    let message = format!("{FUNC_PARSE_ARGS} schema type {name:?}: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_ARGS_SCHEMA_TYPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_NAME, name), (FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_ARGS_SCHEMA_SHAPE: &str = "dsl.std.parse_args_schema_shape";
+
+/// `PARSE_ARGS` schema type that is not a MAP of scalars.
+pub fn std_parse_args_schema_shape(name: &str) -> Diagnostic {
+    let message = format!(
+        "{FUNC_PARSE_ARGS} schema type {name:?} must be a {MAP_TYPE_NAME} shape with scalar fields"
+    );
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_ARGS_SCHEMA_SHAPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_ARGS_SCHEMA_FIELD_TYPE: &str = "dsl.std.parse_args_schema_field_type";
+
+/// `PARSE_ARGS` schema field with a non-scalar type. Takes the field
+/// name and the actual type name.
+pub fn std_parse_args_schema_field_type(field: &str, actual: &str) -> Diagnostic {
+    let message = format!(
+        "{FUNC_PARSE_ARGS} schema for --{field}: type must be one of {STRING_TYPE_NAME}, {BOOL_TYPE_NAME}, {INT_TYPE_NAME}, or {FLOAT_TYPE_NAME}, got {actual}"
+    );
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_ARGS_SCHEMA_FIELD_TYPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FIELD, field), (FIELD_ACTUAL, actual)]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_ARGS_ARG_SHAPE: &str = "dsl.std.parse_args_arg_shape";
+
+/// `PARSE_ARGS` trio with a non-`LIST<STRING>` argv value. Takes the
+/// underlying shape failure verbatim: its path prefix already names
+/// the entry point and argument, so no wrapper is added.
+pub fn std_parse_args_arg_shape(reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_ARGS_ARG_SHAPE,
+        reason_text.clone(),
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_FLAGS_ARITY: &str = "dsl.std.parse_flags_arity";
+
+/// `PARSE_FLAGS` with other than one argument.
+pub fn std_parse_flags_arity(got: usize) -> Diagnostic {
+    let message = format!("{FUNC_PARSE_FLAGS}() expects 1 argument, got {got}");
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_FLAGS_ARITY,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, &got.to_string())]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_FLAGS_POSITIONAL: &str = "dsl.std.parse_flags_positional";
+
+/// `PARSE_FLAGS` with positional arguments. Takes the positionals;
+/// joining lives here.
+pub fn std_parse_flags_positional(items: &[String]) -> Diagnostic {
+    let joined = items.join(", ");
+    let message =
+        format!("{FUNC_PARSE_FLAGS}() does not accept positional arguments; found {joined}");
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_FLAGS_POSITIONAL,
+        message,
+        Diagnostic::make_fields(&[(FIELD_FOUND, &joined)]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_POSITIONALS_ARITY: &str = "dsl.std.parse_positionals_arity";
+
+/// `PARSE_POSITIONALS` with other than one argument.
+pub fn std_parse_positionals_arity(got: usize) -> Diagnostic {
+    let message = format!("{FUNC_PARSE_POSITIONALS}() expects 1 argument, got {got}");
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_POSITIONALS_ARITY,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, &got.to_string())]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_BYTE_COUNT_NEGATIVE: &str = "dsl.std.parse_byte_count_negative";
+
+/// `PARSE_BYTE_COUNT` with a negative count.
+pub fn std_parse_byte_count_negative(n: i64) -> Diagnostic {
+    let message = format!("{FUNC_PARSE_BYTE_COUNT} needs a non-negative byte count, got {n}");
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_BYTE_COUNT_NEGATIVE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, &n.to_string())]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_BYTE_COUNT_INTEGRAL: &str = "dsl.std.parse_byte_count_integral";
+
+/// `PARSE_BYTE_COUNT` with a non-integral float.
+pub fn std_parse_byte_count_integral(got: f64) -> Diagnostic {
+    let message = format!("{FUNC_PARSE_BYTE_COUNT} needs an integral byte count, got {got:?}");
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_BYTE_COUNT_INTEGRAL,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_BYTE_COUNT_SHAPE: &str = "dsl.std.parse_byte_count_shape";
+
+/// `PARSE_BYTE_COUNT` with neither a token nor a number. Takes
+/// the value; `Debug` rendering lives here.
+pub fn std_parse_byte_count_shape(got: &Value) -> Diagnostic {
+    let message = format!("{FUNC_PARSE_BYTE_COUNT} needs a token or number, found {got:?}");
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_BYTE_COUNT_SHAPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
+    )
+}
+
+pub const KEY_DSL_STD_PARSE_BYTE_COUNT_RANGE: &str = "dsl.std.parse_byte_count_range";
+
+/// `PARSE_BYTE_COUNT` out of `INT` range.
+pub fn std_parse_byte_count_range(s: &str) -> Diagnostic {
+    let message = format!("{FUNC_PARSE_BYTE_COUNT} out of {INT_TYPE_NAME} range: {s:?}");
+    Diagnostic::new(
+        KEY_DSL_STD_PARSE_BYTE_COUNT_RANGE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, s)]),
+    )
+}
+
+pub const KEY_DSL_STD_INT_NON_INTEGER_FLOAT: &str = "dsl.std.int_non_integer_float";
+
+/// `INT()` with a non-integral `FLOAT`. Takes the value; `Debug`
+/// rendering lives here.
+pub fn std_int_non_integer_float(got: f64) -> Diagnostic {
+    let message =
+        format!("{FUNC_INT}() requires an integer value, found {FLOAT_TYPE_NAME} ({got:?})");
+    Diagnostic::new(
+        KEY_DSL_STD_INT_NON_INTEGER_FLOAT,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
+    )
+}
+
+pub const KEY_DSL_STD_INT_BAD_STRING: &str = "dsl.std.int_bad_string";
+
+/// `INT()` with an unparsable string. Takes the raw spelling.
+pub fn std_int_bad_string(s: &str) -> Diagnostic {
+    let message = format!("{FUNC_INT}() requires an integer string, found {s:?}");
+    Diagnostic::new(
+        KEY_DSL_STD_INT_BAD_STRING,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, s)]),
+    )
+}
+
+pub const KEY_DSL_STD_INT_BAD_TYPE: &str = "dsl.std.int_bad_type";
+
+/// `INT()` with a non-numeric type. Takes the value; `Debug`
+/// rendering lives here.
+pub fn std_int_bad_type(got: &Value) -> Diagnostic {
+    let message = format!("{FUNC_INT}() requires an Int, Float, Bool, or String, found {got:?}");
+    Diagnostic::new(
+        KEY_DSL_STD_INT_BAD_TYPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
+    )
+}
+
+pub const KEY_DSL_STD_FLOAT_NON_FINITE_FLOAT: &str = "dsl.std.float_non_finite_float";
+
+/// `FLOAT()` with a non-finite `FLOAT`. Takes the value; `Debug`
+/// rendering lives here.
+pub fn std_float_non_finite_float(got: f64) -> Diagnostic {
+    let message =
+        format!("{FUNC_FLOAT}() requires a finite value, found {FLOAT_TYPE_NAME} ({got:?})");
+    Diagnostic::new(
+        KEY_DSL_STD_FLOAT_NON_FINITE_FLOAT,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
+    )
+}
+
+pub const KEY_DSL_STD_FLOAT_BAD_STRING: &str = "dsl.std.float_bad_string";
+
+/// `FLOAT()` with an unparsable string. Takes the raw spelling.
+pub fn std_float_bad_string(s: &str) -> Diagnostic {
+    let message = format!("{FUNC_FLOAT}() requires a numeric string, found {s:?}");
+    Diagnostic::new(
+        KEY_DSL_STD_FLOAT_BAD_STRING,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, s)]),
+    )
+}
+
+pub const KEY_DSL_STD_FLOAT_NON_FINITE_STRING: &str = "dsl.std.float_non_finite_string";
+
+/// `FLOAT()` with a string parsing to a non-finite value. Takes the
+/// raw spelling.
+pub fn std_float_non_finite_string(s: &str) -> Diagnostic {
+    let message = format!("{FUNC_FLOAT}() requires a finite value, found {s:?}");
+    Diagnostic::new(
+        KEY_DSL_STD_FLOAT_NON_FINITE_STRING,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, s)]),
+    )
+}
+
+pub const KEY_DSL_STD_FLOAT_BAD_TYPE: &str = "dsl.std.float_bad_type";
+
+/// `FLOAT()` with a non-numeric type. Takes the value; `Debug`
+/// rendering lives here.
+pub fn std_float_bad_type(got: &Value) -> Diagnostic {
+    let message = format!("{FUNC_FLOAT}() requires an Int, Float, or String, found {got:?}");
+    Diagnostic::new(
+        KEY_DSL_STD_FLOAT_BAD_TYPE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
+    )
+}
+
 /// Stable key for the pipeline `EXIT` request diagnostic. Single
 /// spelling: the ctor and the code predicate reference this, never
 /// literals, so a key rename is one edit.
@@ -4320,6 +4912,50 @@ mod tests {
             KEY_DSL_EVAL_ASYNC_FLOW_CROSSES_ASYNC,
             KEY_DSL_EVAL_CAPTURE_WITH_IO_STDOUT,
             KEY_DSL_EVAL_CAPTURE_NOT_UTF8,
+            KEY_DSL_EVAL_FOR_NEEDS_KEY_VALUE,
+            KEY_DSL_EVAL_FOR_MAP_KEY_TYPE,
+            KEY_DSL_EVAL_FOR_NEEDS_LIST_OR_MAP,
+            KEY_DSL_STD_UNKNOWN_TYPE,
+            KEY_DSL_STD_CONTAINS_NEEDLE_TYPE,
+            KEY_DSL_STD_CONTAINS_HAYSTACK_TYPE,
+            KEY_DSL_STD_LEN_UNEXPECTED_TYPE,
+            KEY_DSL_STD_IS_TERMINAL_EXPECTED,
+            KEY_DSL_STD_SEMAPHORE_NEEDS_POSITIVE,
+            KEY_DSL_STD_BOOL_NEEDS_BOOL_OR_STRING,
+            KEY_DSL_STD_BOOL_CANNOT_COERCE,
+            KEY_DSL_STD_PATH_BASE_FAILED,
+            KEY_DSL_STD_PATH_REL_FAILED,
+            KEY_DSL_STD_SHELL_SPLIT_FAILED,
+            KEY_DSL_STD_PARSE_ARGS_ARITY,
+            KEY_DSL_STD_PARSE_ARGS_BOOL_FLAG,
+            KEY_DSL_STD_PARSE_ARGS_BOOL_TYPE,
+            KEY_DSL_STD_PARSE_ARGS_NEEDS_VALUE,
+            KEY_DSL_STD_PARSE_ARGS_EXPECTS_INT,
+            KEY_DSL_STD_PARSE_ARGS_EXPECTS_FLOAT,
+            KEY_DSL_STD_PARSE_ARGS_NOT_UTF8,
+            KEY_DSL_STD_PARSE_ARGS_LEX_ERROR,
+            KEY_DSL_STD_PARSE_ARGS_SCHEMA_FLAG_EMPTY,
+            KEY_DSL_STD_PARSE_ARGS_DUPLICATE_FLAG,
+            KEY_DSL_STD_PARSE_ARGS_MISSING_FLAG,
+            KEY_DSL_STD_PARSE_ARGS_UNKNOWN_FLAG,
+            KEY_DSL_STD_PARSE_ARGS_SCHEMA_TYPE,
+            KEY_DSL_STD_PARSE_ARGS_SCHEMA_SHAPE,
+            KEY_DSL_STD_PARSE_ARGS_SCHEMA_FIELD_TYPE,
+            KEY_DSL_STD_PARSE_ARGS_ARG_SHAPE,
+            KEY_DSL_STD_PARSE_FLAGS_ARITY,
+            KEY_DSL_STD_PARSE_FLAGS_POSITIONAL,
+            KEY_DSL_STD_PARSE_POSITIONALS_ARITY,
+            KEY_DSL_STD_PARSE_BYTE_COUNT_NEGATIVE,
+            KEY_DSL_STD_PARSE_BYTE_COUNT_INTEGRAL,
+            KEY_DSL_STD_PARSE_BYTE_COUNT_SHAPE,
+            KEY_DSL_STD_PARSE_BYTE_COUNT_RANGE,
+            KEY_DSL_STD_INT_NON_INTEGER_FLOAT,
+            KEY_DSL_STD_INT_BAD_STRING,
+            KEY_DSL_STD_INT_BAD_TYPE,
+            KEY_DSL_STD_FLOAT_NON_FINITE_FLOAT,
+            KEY_DSL_STD_FLOAT_BAD_STRING,
+            KEY_DSL_STD_FLOAT_NON_FINITE_STRING,
+            KEY_DSL_STD_FLOAT_BAD_TYPE,
         ];
         keys.sort_unstable();
         let before = keys.len();
@@ -4327,8 +4963,8 @@ mod tests {
         assert_eq!(keys.len(), before, "every owned key is distinct");
         assert_eq!(
             keys.len(),
-            247,
-            "all two hundred forty-seven owned keys are listed"
+            291,
+            "all two hundred ninety-one owned keys are listed"
         );
     }
 
@@ -6712,6 +7348,387 @@ mod tests {
         assert_eq!(field(&diag, "task"), "7");
         assert!(diag.fields().contains_key(FIELD_STATUS));
         assert!(!diag.fields().contains_key(FIELD_CODE));
+        assert!(diag.source().is_none());
+    }
+
+    #[test]
+    fn eval_for_std_type_messages_render_at_owner() {
+        use std::error::Error as _;
+        let inner = eval_run_exec_requires_arg();
+        let reason_text = "RUN exec form requires at least one argument";
+        let got = Value::int(0);
+
+        let diag = eval_for_needs_key_value();
+        assert_eq!(diag.key(), KEY_DSL_EVAL_FOR_NEEDS_KEY_VALUE);
+        assert_eq!(
+            diag.message(),
+            "FOR loop over Map requires key and value bindings: FOR $k: STRING, $v: TYPE IN $map"
+        );
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = eval_for_map_key_type("ACT");
+        assert_eq!(diag.key(), KEY_DSL_EVAL_FOR_MAP_KEY_TYPE);
+        assert_eq!(
+            diag.message(),
+            "FOR loop over MAP requires a STRING key variable, got ACT"
+        );
+        assert_eq!(field(&diag, "actual"), "ACT");
+        assert!(diag.source().is_none());
+
+        let diag = eval_for_needs_list_or_map(&got);
+        assert_eq!(diag.key(), KEY_DSL_EVAL_FOR_NEEDS_LIST_OR_MAP);
+        assert_eq!(
+            diag.message(),
+            format!("FOR loop requires a List or Map iterable, found {got:?}")
+        );
+        assert_eq!(field(&diag, "got"), format!("{got:?}"));
+        assert!(diag.source().is_none());
+
+        let diag = std_unknown_type("n");
+        assert_eq!(diag.key(), KEY_DSL_STD_UNKNOWN_TYPE);
+        assert_eq!(diag.message(), "unknown type `n`");
+        assert_eq!(field(&diag, "name"), "n");
+        assert!(diag.source().is_none());
+
+        let diag = std_contains_needle_type("ACT");
+        assert_eq!(diag.key(), KEY_DSL_STD_CONTAINS_NEEDLE_TYPE);
+        assert_eq!(
+            diag.message(),
+            "CONTAINS needs a STRING needle for a STRING haystack, found `ACT`"
+        );
+        assert_eq!(field(&diag, "actual"), "ACT");
+        assert!(diag.source().is_none());
+
+        let diag = std_contains_haystack_type("ACT");
+        assert_eq!(diag.key(), KEY_DSL_STD_CONTAINS_HAYSTACK_TYPE);
+        assert_eq!(
+            diag.message(),
+            "CONTAINS needs a STRING or LIST haystack, found `ACT`"
+        );
+        assert_eq!(field(&diag, "actual"), "ACT");
+        assert!(diag.source().is_none());
+
+        let diag = std_len_unexpected_type("ACT");
+        assert_eq!(diag.key(), KEY_DSL_STD_LEN_UNEXPECTED_TYPE);
+        assert_eq!(
+            diag.message(),
+            "LEN needs a STRING, LIST, or MAP value, got `ACT`"
+        );
+        assert_eq!(field(&diag, "actual"), "ACT");
+        assert!(diag.source().is_none());
+
+        let diag = std_is_terminal_expected("s");
+        assert_eq!(diag.key(), KEY_DSL_STD_IS_TERMINAL_EXPECTED);
+        assert_eq!(
+            diag.message(),
+            "IS_TERMINAL expects \"stdin\", \"stdout\", or \"stderr\", got \"s\""
+        );
+        assert_eq!(field(&diag, "got"), "s");
+        assert!(diag.source().is_none());
+
+        let diag = std_semaphore_needs_positive(0);
+        assert_eq!(diag.key(), KEY_DSL_STD_SEMAPHORE_NEEDS_POSITIVE);
+        assert_eq!(
+            diag.message(),
+            "SEMAPHORE_NEW() requires a positive max, got 0"
+        );
+        assert_eq!(field(&diag, "max"), "0");
+        assert!(diag.source().is_none());
+
+        let diag = std_bool_needs_bool_or_string(&got);
+        assert_eq!(diag.key(), KEY_DSL_STD_BOOL_NEEDS_BOOL_OR_STRING);
+        assert_eq!(
+            diag.message(),
+            format!("BOOL needs a Bool or String, found {got:?}")
+        );
+        assert_eq!(field(&diag, "got"), format!("{got:?}"));
+        assert!(diag.source().is_none());
+
+        let diag = std_bool_cannot_coerce("CMD", "g");
+        assert_eq!(diag.key(), KEY_DSL_STD_BOOL_CANNOT_COERCE);
+        assert_eq!(diag.message(), "CMD cannot coerce \"g\" to BOOL");
+        assert_eq!(field(&diag, "command"), "CMD");
+        assert_eq!(field(&diag, "got"), "g");
+        assert!(diag.source().is_none());
+
+        let diag = std_path_base_failed(&inner);
+        assert_eq!(diag.key(), KEY_DSL_STD_PATH_BASE_FAILED);
+        assert_eq!(diag.message(), format!("PATH_BASE: {reason_text}"));
+        assert_eq!(field(&diag, "reason"), reason_text);
+        assert!(diag.source().is_none());
+
+        let diag = std_path_rel_failed(&inner);
+        assert_eq!(diag.key(), KEY_DSL_STD_PATH_REL_FAILED);
+        assert_eq!(diag.message(), format!("PATH_REL: {reason_text}"));
+        assert_eq!(field(&diag, "reason"), reason_text);
+        assert!(diag.source().is_none());
+
+        let shell_err = shell_words::split("foo 'bar").expect_err("unclosed quote fails");
+        let shell_text = format!("{shell_err}");
+        let diag = std_shell_split_failed(&shell_err);
+        assert_eq!(diag.key(), KEY_DSL_STD_SHELL_SPLIT_FAILED);
+        assert_eq!(diag.message(), format!("SHELL_SPLIT_ARGS: {shell_text}"));
+        assert_eq!(field(&diag, "reason"), shell_text);
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_args_arity(2);
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_ARGS_ARITY);
+        assert_eq!(diag.message(), "PARSE_ARGS() expects 1 argument, got 2");
+        assert_eq!(field(&diag, "got"), "2");
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_args_bool_flag("f", "g");
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_ARGS_BOOL_FLAG);
+        assert_eq!(
+            diag.message(),
+            "PARSE_ARGS flag --f expects BOOL (true/false, 1/0, yes/no, on/off), got \"g\""
+        );
+        assert_eq!(field(&diag, "flag"), "f");
+        assert_eq!(field(&diag, "got"), "g");
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_args_bool_type("f", "ACT");
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_ARGS_BOOL_TYPE);
+        assert_eq!(
+            diag.message(),
+            "PARSE_ARGS flag --f expects BOOL, got `ACT`"
+        );
+        assert_eq!(field(&diag, "flag"), "f");
+        assert_eq!(field(&diag, "actual"), "ACT");
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_args_needs_value("f");
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_ARGS_NEEDS_VALUE);
+        assert_eq!(
+            diag.message(),
+            "PARSE_ARGS flag --f needs a value: use --f=<value>"
+        );
+        assert_eq!(field(&diag, "flag"), "f");
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_args_expects_int("f");
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_ARGS_EXPECTS_INT);
+        assert_eq!(diag.message(), "PARSE_ARGS flag --f expects INT");
+        assert_eq!(field(&diag, "flag"), "f");
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_args_expects_float("f");
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_ARGS_EXPECTS_FLOAT);
+        assert_eq!(diag.message(), "PARSE_ARGS flag --f expects FLOAT");
+        assert_eq!(field(&diag, "flag"), "f");
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_args_not_utf8();
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_ARGS_NOT_UTF8);
+        assert_eq!(diag.message(), "PARSE_ARGS: argument must be UTF-8");
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let lex_err = lexopt::Error::UnexpectedOption("x".to_string());
+        let lex_text = format!("{lex_err:#}");
+        let diag = std_parse_args_lex_error(&lex_err);
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_ARGS_LEX_ERROR);
+        assert_eq!(diag.message(), format!("PARSE_ARGS: {lex_text}"));
+        assert_eq!(field(&diag, "reason"), lex_text);
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_args_schema_flag_empty();
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_ARGS_SCHEMA_FLAG_EMPTY);
+        assert_eq!(
+            diag.message(),
+            "PARSE_ARGS schema flag names must be non-empty"
+        );
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_args_duplicate_flag("f", Some("a"));
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_ARGS_DUPLICATE_FLAG);
+        assert_eq!(diag.message(), "PARSE_ARGS duplicate flag --f/--a");
+        assert_eq!(field(&diag, "flag"), "f");
+        assert_eq!(field(&diag, "display"), "--f/--a");
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_args_duplicate_flag("f", None);
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_ARGS_DUPLICATE_FLAG);
+        assert_eq!(diag.message(), "PARSE_ARGS duplicate flag --f");
+        assert_eq!(field(&diag, "flag"), "f");
+        assert_eq!(field(&diag, "display"), "--f");
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_args_missing_flag("f", Some("a"));
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_ARGS_MISSING_FLAG);
+        assert_eq!(diag.message(), "PARSE_ARGS missing required flag --f/--a");
+        assert_eq!(field(&diag, "flag"), "f");
+        assert_eq!(field(&diag, "display"), "--f/--a");
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_args_missing_flag("f", None);
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_ARGS_MISSING_FLAG);
+        assert_eq!(diag.message(), "PARSE_ARGS missing required flag --f");
+        assert_eq!(field(&diag, "flag"), "f");
+        assert_eq!(field(&diag, "display"), "--f");
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_args_unknown_flag("f");
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_ARGS_UNKNOWN_FLAG);
+        assert_eq!(diag.message(), "PARSE_ARGS unknown flag --f");
+        assert_eq!(field(&diag, "flag"), "f");
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_args_schema_type("n", &inner);
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_ARGS_SCHEMA_TYPE);
+        assert_eq!(
+            diag.message(),
+            format!("PARSE_ARGS schema type \"n\": {reason_text}")
+        );
+        assert_eq!(field(&diag, "name"), "n");
+        assert_eq!(field(&diag, "reason"), reason_text);
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_args_schema_shape("n");
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_ARGS_SCHEMA_SHAPE);
+        assert_eq!(
+            diag.message(),
+            "PARSE_ARGS schema type \"n\" must be a MAP shape with scalar fields"
+        );
+        assert_eq!(field(&diag, "name"), "n");
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_args_schema_field_type("f", "ACT");
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_ARGS_SCHEMA_FIELD_TYPE);
+        assert_eq!(
+            diag.message(),
+            "PARSE_ARGS schema for --f: type must be one of STRING, BOOL, INT, or FLOAT, got ACT"
+        );
+        assert_eq!(field(&diag, "field"), "f");
+        assert_eq!(field(&diag, "actual"), "ACT");
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_args_arg_shape(&inner);
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_ARGS_ARG_SHAPE);
+        assert_eq!(diag.message(), reason_text);
+        assert_eq!(field(&diag, "reason"), reason_text);
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_flags_arity(2);
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_FLAGS_ARITY);
+        assert_eq!(diag.message(), "PARSE_FLAGS() expects 1 argument, got 2");
+        assert_eq!(field(&diag, "got"), "2");
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_flags_positional(&["a".to_string(), "b".to_string()]);
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_FLAGS_POSITIONAL);
+        assert_eq!(
+            diag.message(),
+            "PARSE_FLAGS() does not accept positional arguments; found a, b"
+        );
+        assert_eq!(field(&diag, "found"), "a, b");
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_positionals_arity(2);
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_POSITIONALS_ARITY);
+        assert_eq!(
+            diag.message(),
+            "PARSE_POSITIONALS() expects 1 argument, got 2"
+        );
+        assert_eq!(field(&diag, "got"), "2");
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_byte_count_negative(-1);
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_BYTE_COUNT_NEGATIVE);
+        assert_eq!(
+            diag.message(),
+            "PARSE_BYTE_COUNT needs a non-negative byte count, got -1"
+        );
+        assert_eq!(field(&diag, "got"), "-1");
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_byte_count_integral(1.5);
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_BYTE_COUNT_INTEGRAL);
+        assert_eq!(
+            diag.message(),
+            "PARSE_BYTE_COUNT needs an integral byte count, got 1.5"
+        );
+        assert_eq!(field(&diag, "got"), "1.5");
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_byte_count_shape(&got);
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_BYTE_COUNT_SHAPE);
+        assert_eq!(
+            diag.message(),
+            format!("PARSE_BYTE_COUNT needs a token or number, found {got:?}")
+        );
+        assert_eq!(field(&diag, "got"), format!("{got:?}"));
+        assert!(diag.source().is_none());
+
+        let diag = std_parse_byte_count_range("s");
+        assert_eq!(diag.key(), KEY_DSL_STD_PARSE_BYTE_COUNT_RANGE);
+        assert_eq!(diag.message(), "PARSE_BYTE_COUNT out of INT range: \"s\"");
+        assert_eq!(field(&diag, "got"), "s");
+        assert!(diag.source().is_none());
+
+        let diag = std_int_non_integer_float(1.5);
+        assert_eq!(diag.key(), KEY_DSL_STD_INT_NON_INTEGER_FLOAT);
+        assert_eq!(
+            diag.message(),
+            "INT() requires an integer value, found FLOAT (1.5)"
+        );
+        assert_eq!(field(&diag, "got"), "1.5");
+        assert!(diag.source().is_none());
+
+        let diag = std_int_bad_string("s");
+        assert_eq!(diag.key(), KEY_DSL_STD_INT_BAD_STRING);
+        assert_eq!(
+            diag.message(),
+            "INT() requires an integer string, found \"s\""
+        );
+        assert_eq!(field(&diag, "got"), "s");
+        assert!(diag.source().is_none());
+
+        let diag = std_int_bad_type(&got);
+        assert_eq!(diag.key(), KEY_DSL_STD_INT_BAD_TYPE);
+        assert_eq!(
+            diag.message(),
+            format!("INT() requires an Int, Float, Bool, or String, found {got:?}")
+        );
+        assert_eq!(field(&diag, "got"), format!("{got:?}"));
+        assert!(diag.source().is_none());
+
+        let diag = std_float_non_finite_float(f64::INFINITY);
+        assert_eq!(diag.key(), KEY_DSL_STD_FLOAT_NON_FINITE_FLOAT);
+        assert_eq!(
+            diag.message(),
+            "FLOAT() requires a finite value, found FLOAT (inf)"
+        );
+        assert_eq!(field(&diag, "got"), "inf");
+        assert!(diag.source().is_none());
+
+        let diag = std_float_bad_string("s");
+        assert_eq!(diag.key(), KEY_DSL_STD_FLOAT_BAD_STRING);
+        assert_eq!(
+            diag.message(),
+            "FLOAT() requires a numeric string, found \"s\""
+        );
+        assert_eq!(field(&diag, "got"), "s");
+        assert!(diag.source().is_none());
+
+        let diag = std_float_non_finite_string("s");
+        assert_eq!(diag.key(), KEY_DSL_STD_FLOAT_NON_FINITE_STRING);
+        assert_eq!(
+            diag.message(),
+            "FLOAT() requires a finite value, found \"s\""
+        );
+        assert_eq!(field(&diag, "got"), "s");
+        assert!(diag.source().is_none());
+
+        let diag = std_float_bad_type(&got);
+        assert_eq!(diag.key(), KEY_DSL_STD_FLOAT_BAD_TYPE);
+        assert_eq!(
+            diag.message(),
+            format!("FLOAT() requires an Int, Float, or String, found {got:?}")
+        );
+        assert_eq!(field(&diag, "got"), format!("{got:?}"));
         assert!(diag.source().is_none());
     }
 

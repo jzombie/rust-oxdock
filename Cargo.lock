@@ -1510,6 +1510,7 @@ dependencies = [
 name = "oxdock-exec"
 version = "0.51.0-alpha"
 dependencies = [
+ "lexopt",
  "oxdock-binder",
  "oxdock-diagnostics",
  "oxdock-fs",
@@ -1518,6 +1519,7 @@ dependencies = [
  "oxdock-sys-test-utils",
  "oxdock-types",
  "sha2",
+ "shell-words",
 ]
 
 [[package]]

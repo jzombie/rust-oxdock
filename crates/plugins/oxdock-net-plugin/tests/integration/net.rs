@@ -288,14 +288,19 @@ fn numeric_service_names_never_touch_the_host() {
         accepted => panic!("numeric service touched the host network: {accepted:?}"),
     }
     // Nothing bound it either: the harness retakes the number. Retry
-    // against parallel tests; a plugin theft fails every attempt.
+    // patiently: under parallel test load the OS may re-deal the
+    // just-freed number to another test's ephemeral bind, so spin
+    // retries without sleeps can all lose to a holder that keeps it
+    // for its whole test body. A plugin theft fails every attempt.
     drop(held);
+    let start = std::time::Instant::now();
     let mut retaken = false;
-    for _ in 0..50 {
+    while start.elapsed() < std::time::Duration::from_secs(10) {
         if TcpListener::bind(format!("127.0.0.1:{number}")).is_ok() {
             retaken = true;
             break;
         }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(retaken, "number stayed free");
 }

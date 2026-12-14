@@ -11,19 +11,16 @@ use oxdock_parser::template::bare_sigil_error;
 use oxdock_parser::{
     ANY_TYPE_NAME, BOOL_TYPE_NAME, FLOAT_TYPE_NAME, Field, HANDLE_TYPE_NAME, INT_TYPE_NAME,
     KEYWORD_ASYNC, KEYWORD_AWAIT, KEYWORD_BREAK, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_ENV,
-    KEYWORD_EXPORT, KEYWORD_FOR, KEYWORD_FUNC, KEYWORD_IMPORT, KEYWORD_INHERIT_ENV,
-    KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_REMOTE, KEYWORD_RETURN,
-    KEYWORD_SWITCH, KEYWORD_TYPE, LIST_TYPE_NAME, MAP_TYPE_NAME, MODULE_SEPARATOR, PIPE_TYPE_NAME,
-    ParseError, STRING_TYPE_NAME, Spelled, TypeTag, VOID_TYPE_NAME, render_structural,
+    KEYWORD_EXPORT, KEYWORD_FUNC, KEYWORD_IMPORT, KEYWORD_INHERIT_ENV, KEYWORD_ISOLATED,
+    KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_REMOTE, KEYWORD_RETURN, KEYWORD_SWITCH, KEYWORD_TYPE,
+    LIST_TYPE_NAME, MAP_TYPE_NAME, MODULE_SEPARATOR, PIPE_TYPE_NAME, ParseError, STRING_TYPE_NAME,
+    Spelled, TypeTag, VOID_TYPE_NAME, render_structural,
 };
 
 use super::function_names::{
-    FUNC_BASE64_DECODE, FUNC_BASE64_ENCODE, FUNC_BOOL, FUNC_CONTAINS, FUNC_FLOAT,
-    FUNC_FORMAT_BYTE_COUNT, FUNC_FORMAT_DURATION, FUNC_GLOB, FUNC_HAS_KEY, FUNC_INT,
-    FUNC_IS_TERMINAL, FUNC_LEN, FUNC_LOAD_JSON, FUNC_LOAD_TOML, FUNC_MAP_SET, FUNC_MERGE_MAPS,
-    FUNC_PARSE_ARGS, FUNC_PARSE_BYTE_COUNT, FUNC_PARSE_DURATION, FUNC_PARSE_FLAGS, FUNC_PARSE_JSON,
-    FUNC_PARSE_POSITIONALS, FUNC_PARSE_TOML, FUNC_PATH_BASE, FUNC_PATH_REL, FUNC_SEMAPHORE_NEW,
-    FUNC_SHELL_SPLIT_ARGS, FUNC_TO_JSON,
+    FUNC_BASE64_DECODE, FUNC_BASE64_ENCODE, FUNC_FORMAT_BYTE_COUNT, FUNC_FORMAT_DURATION,
+    FUNC_GLOB, FUNC_HAS_KEY, FUNC_LOAD_JSON, FUNC_LOAD_TOML, FUNC_MAP_SET, FUNC_MERGE_MAPS,
+    FUNC_PARSE_DURATION, FUNC_PARSE_JSON, FUNC_PARSE_TOML, FUNC_TO_JSON,
 };
 use super::type_binder::DefSite;
 
@@ -36,7 +33,8 @@ use super::type_binder::DefSite;
 // std pipe, and pump guards, compare, lookup, path, and
 // task-cap guards, live-pipe, async, task, and await guards,
 // assertion guards, math, with-io, stdin, flow, and capture
-// guards live in the `oxdock-exec`
+// guards, for-loop and std type guards live in the
+// `oxdock-exec`
 // diagnostics owner. The
 // re-exports keep every `super::diagnostics::*` path (including the
 // macro-generated `::oxdock_core::exec::diagnostics::` paths)
@@ -80,9 +78,11 @@ pub use oxdock_exec::diagnostics::{
     KEY_DSL_EVAL_ENSURE_PARENT_FAILED, KEY_DSL_EVAL_EXPAND_NEEDS_STDIN,
     KEY_DSL_EVAL_EXPAND_READ_FAILED, KEY_DSL_EVAL_EXPAND_RESOLVE_FAILED,
     KEY_DSL_EVAL_EXPAND_WRITE_FAILED, KEY_DSL_EVAL_EXPECTED_INT, KEY_DSL_EVAL_FLOAT_DIV_ZERO,
-    KEY_DSL_EVAL_FLOW_CROSSES_REMOTE, KEY_DSL_EVAL_HOST_RETURN_FAILED,
-    KEY_DSL_EVAL_INDEX_OUT_OF_BOUNDS, KEY_DSL_EVAL_INSIDE_ISOLATED, KEY_DSL_EVAL_INSTALL_FAILED,
-    KEY_DSL_EVAL_INT_ARG_RESOLVE, KEY_DSL_EVAL_INVALID_ARRAY_INDEX, KEY_DSL_EVAL_IS_EXEC_NEEDS_ARG,
+    KEY_DSL_EVAL_FLOW_CROSSES_REMOTE, KEY_DSL_EVAL_FOR_MAP_KEY_TYPE,
+    KEY_DSL_EVAL_FOR_NEEDS_KEY_VALUE, KEY_DSL_EVAL_FOR_NEEDS_LIST_OR_MAP,
+    KEY_DSL_EVAL_HOST_RETURN_FAILED, KEY_DSL_EVAL_INDEX_OUT_OF_BOUNDS,
+    KEY_DSL_EVAL_INSIDE_ISOLATED, KEY_DSL_EVAL_INSTALL_FAILED, KEY_DSL_EVAL_INT_ARG_RESOLVE,
+    KEY_DSL_EVAL_INVALID_ARRAY_INDEX, KEY_DSL_EVAL_IS_EXEC_NEEDS_ARG,
     KEY_DSL_EVAL_IS_EXEC_NEEDS_STRING, KEY_DSL_EVAL_ISOLATED_OUTSIDE_ALLOWLIST,
     KEY_DSL_EVAL_KEY_NOT_FOUND, KEY_DSL_EVAL_LIST_APPEND_FAILED, KEY_DSL_EVAL_LIST_ELEMENT_FAILED,
     KEY_DSL_EVAL_LIST_NOT_LIST, KEY_DSL_EVAL_LIST_VALUE_NOT_LIST, KEY_DSL_EVAL_LS_READ_FAILED,
@@ -143,18 +143,38 @@ pub use oxdock_exec::diagnostics::{
     KEY_DSL_FUNC_ARG_MUST_BE_FINITE, KEY_DSL_FUNC_ARG_MUST_BE_HANDLE,
     KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF, KEY_DSL_FUNC_ARG_MUST_BE_PIPE,
     KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE, KEY_DSL_FUNC_ARG_MUST_BE_STRING,
-    KEY_DSL_STD_ASSERT_LOCK_POISONED, KEY_DSL_STD_PIPE_CHUNK_READ_FAILED,
-    KEY_DSL_STD_PIPE_CLOSE_NEEDS_SCRIPT, KEY_DSL_STD_PIPE_CREATE_FAILED,
-    KEY_DSL_STD_PIPE_HANDLE_SPENT, KEY_DSL_STD_PIPE_INPUT_NOT_UTF8, KEY_DSL_STD_PIPE_NEEDS_PIPE,
-    KEY_DSL_STD_PIPE_READ_FAILED, KEY_DSL_STD_PIPE_READER_LOCK_POISONED,
-    KEY_DSL_STD_PIPE_SPAWN_FAILED, KEY_DSL_STD_PIPE_SPILL_FAILED, KEY_DSL_STD_PIPE_WRITE_FAILED,
+    KEY_DSL_STD_ASSERT_LOCK_POISONED, KEY_DSL_STD_BOOL_CANNOT_COERCE,
+    KEY_DSL_STD_BOOL_NEEDS_BOOL_OR_STRING, KEY_DSL_STD_CONTAINS_HAYSTACK_TYPE,
+    KEY_DSL_STD_CONTAINS_NEEDLE_TYPE, KEY_DSL_STD_FLOAT_BAD_STRING, KEY_DSL_STD_FLOAT_BAD_TYPE,
+    KEY_DSL_STD_FLOAT_NON_FINITE_FLOAT, KEY_DSL_STD_FLOAT_NON_FINITE_STRING,
+    KEY_DSL_STD_INT_BAD_STRING, KEY_DSL_STD_INT_BAD_TYPE, KEY_DSL_STD_INT_NON_INTEGER_FLOAT,
+    KEY_DSL_STD_IS_TERMINAL_EXPECTED, KEY_DSL_STD_LEN_UNEXPECTED_TYPE,
+    KEY_DSL_STD_PARSE_ARGS_ARG_SHAPE, KEY_DSL_STD_PARSE_ARGS_ARITY,
+    KEY_DSL_STD_PARSE_ARGS_BOOL_FLAG, KEY_DSL_STD_PARSE_ARGS_BOOL_TYPE,
+    KEY_DSL_STD_PARSE_ARGS_DUPLICATE_FLAG, KEY_DSL_STD_PARSE_ARGS_EXPECTS_FLOAT,
+    KEY_DSL_STD_PARSE_ARGS_EXPECTS_INT, KEY_DSL_STD_PARSE_ARGS_LEX_ERROR,
+    KEY_DSL_STD_PARSE_ARGS_MISSING_FLAG, KEY_DSL_STD_PARSE_ARGS_NEEDS_VALUE,
+    KEY_DSL_STD_PARSE_ARGS_NOT_UTF8, KEY_DSL_STD_PARSE_ARGS_SCHEMA_FIELD_TYPE,
+    KEY_DSL_STD_PARSE_ARGS_SCHEMA_FLAG_EMPTY, KEY_DSL_STD_PARSE_ARGS_SCHEMA_SHAPE,
+    KEY_DSL_STD_PARSE_ARGS_SCHEMA_TYPE, KEY_DSL_STD_PARSE_ARGS_UNKNOWN_FLAG,
+    KEY_DSL_STD_PARSE_BYTE_COUNT_INTEGRAL, KEY_DSL_STD_PARSE_BYTE_COUNT_NEGATIVE,
+    KEY_DSL_STD_PARSE_BYTE_COUNT_RANGE, KEY_DSL_STD_PARSE_BYTE_COUNT_SHAPE,
+    KEY_DSL_STD_PARSE_FLAGS_ARITY, KEY_DSL_STD_PARSE_FLAGS_POSITIONAL,
+    KEY_DSL_STD_PARSE_POSITIONALS_ARITY, KEY_DSL_STD_PATH_BASE_FAILED, KEY_DSL_STD_PATH_REL_FAILED,
+    KEY_DSL_STD_PIPE_CHUNK_READ_FAILED, KEY_DSL_STD_PIPE_CLOSE_NEEDS_SCRIPT,
+    KEY_DSL_STD_PIPE_CREATE_FAILED, KEY_DSL_STD_PIPE_HANDLE_SPENT, KEY_DSL_STD_PIPE_INPUT_NOT_UTF8,
+    KEY_DSL_STD_PIPE_NEEDS_PIPE, KEY_DSL_STD_PIPE_READ_FAILED,
+    KEY_DSL_STD_PIPE_READER_LOCK_POISONED, KEY_DSL_STD_PIPE_SPAWN_FAILED,
+    KEY_DSL_STD_PIPE_SPILL_FAILED, KEY_DSL_STD_PIPE_WRITE_FAILED,
     KEY_DSL_STD_PIPE_WRITER_LOCK_POISONED, KEY_DSL_STD_PUMP_NOT_UTF8,
     KEY_DSL_STD_PUMP_SPILL_DRAIN_FAILED, KEY_DSL_STD_PUMP_SPILL_FAILED,
-    KEY_DSL_STD_PUMP_WRITE_FAILED, KEY_DSL_STD_PUMP_WRITER_LOCK_POISONED, KEY_EVAL_ASYNC_CANCELLED,
-    KEY_EVAL_ASYNC_THREAD_PANICKED, KEY_EVAL_EXIT_REQUESTED, KEY_STD_PUMP_DOWNSTREAM_CLOSED,
-    coerce_check_failed, coerce_pipe_to_string, coerce_string_to_pipe, coerce_type_mismatch,
-    eval_append_failed, eval_append_line_resolve_failed, eval_append_needs_stdin,
-    eval_append_open_failed, eval_append_resolve_failed, eval_archive_destination_inside_tree,
+    KEY_DSL_STD_PUMP_WRITE_FAILED, KEY_DSL_STD_PUMP_WRITER_LOCK_POISONED,
+    KEY_DSL_STD_SEMAPHORE_NEEDS_POSITIVE, KEY_DSL_STD_SHELL_SPLIT_FAILED, KEY_DSL_STD_UNKNOWN_TYPE,
+    KEY_EVAL_ASYNC_CANCELLED, KEY_EVAL_ASYNC_THREAD_PANICKED, KEY_EVAL_EXIT_REQUESTED,
+    KEY_STD_PUMP_DOWNSTREAM_CLOSED, coerce_check_failed, coerce_pipe_to_string,
+    coerce_string_to_pipe, coerce_type_mismatch, eval_append_failed,
+    eval_append_line_resolve_failed, eval_append_needs_stdin, eval_append_open_failed,
+    eval_append_resolve_failed, eval_archive_destination_inside_tree,
     eval_archive_destination_is_source, eval_archive_failed, eval_archive_no_file_name,
     eval_archive_refuses_symlink, eval_archive_refuses_symlink_source, eval_arg_expand_failed,
     eval_arith_needs_numeric, eval_arith_overflow_div_zero, eval_assert_contains_emitted_mismatch,
@@ -181,6 +201,7 @@ pub use oxdock_exec::diagnostics::{
     eval_dispatch_failed, eval_dispatch_fallback, eval_ensure_parent_failed, eval_exit_requested,
     eval_expand_needs_stdin, eval_expand_read_failed, eval_expand_resolve_failed,
     eval_expand_write_failed, eval_expected_int, eval_float_div_zero, eval_flow_crosses_remote,
+    eval_for_map_key_type, eval_for_needs_key_value, eval_for_needs_list_or_map,
     eval_host_return_failed, eval_index_out_of_bounds, eval_inside_isolated, eval_install_failed,
     eval_int_arg_resolve, eval_invalid_array_index, eval_is_exec_needs_arg,
     eval_is_exec_needs_string, eval_isolated_outside_allowlist, eval_key_not_found,
@@ -226,12 +247,25 @@ pub use oxdock_exec::diagnostics::{
     func_arg_must_be_bool, func_arg_must_be_bool_or_string, func_arg_must_be_finite,
     func_arg_must_be_handle, func_arg_must_be_one_of, func_arg_must_be_pipe,
     func_arg_must_be_semaphore, func_arg_must_be_string, std_assert_lock_poisoned,
+    std_bool_cannot_coerce, std_bool_needs_bool_or_string, std_contains_haystack_type,
+    std_contains_needle_type, std_float_bad_string, std_float_bad_type, std_float_non_finite_float,
+    std_float_non_finite_string, std_int_bad_string, std_int_bad_type, std_int_non_integer_float,
+    std_is_terminal_expected, std_len_unexpected_type, std_parse_args_arg_shape,
+    std_parse_args_arity, std_parse_args_bool_flag, std_parse_args_bool_type,
+    std_parse_args_duplicate_flag, std_parse_args_expects_float, std_parse_args_expects_int,
+    std_parse_args_lex_error, std_parse_args_missing_flag, std_parse_args_needs_value,
+    std_parse_args_not_utf8, std_parse_args_schema_field_type, std_parse_args_schema_flag_empty,
+    std_parse_args_schema_shape, std_parse_args_schema_type, std_parse_args_unknown_flag,
+    std_parse_byte_count_integral, std_parse_byte_count_negative, std_parse_byte_count_range,
+    std_parse_byte_count_shape, std_parse_flags_arity, std_parse_flags_positional,
+    std_parse_positionals_arity, std_path_base_failed, std_path_rel_failed,
     std_pipe_chunk_read_failed, std_pipe_close_needs_script, std_pipe_create_failed,
     std_pipe_handle_spent, std_pipe_input_not_utf8, std_pipe_needs_pipe, std_pipe_read_failed,
     std_pipe_reader_lock_poisoned, std_pipe_spawn_failed, std_pipe_spill_failed,
     std_pipe_write_failed, std_pipe_writer_lock_poisoned, std_pump_downstream_closed,
     std_pump_not_utf8, std_pump_spill_drain_failed, std_pump_spill_failed, std_pump_write_failed,
-    std_pump_writer_lock_poisoned,
+    std_pump_writer_lock_poisoned, std_semaphore_needs_positive, std_shell_split_failed,
+    std_unknown_type,
 };
 
 /// Structured field keys. Single spelling for the whole module:
@@ -255,9 +289,7 @@ const FIELD_EXISTING: &str = "existing";
 const FIELD_EXPECTED: &str = "expected";
 const FIELD_EXPR: &str = "expr";
 const FIELD_FIELD: &str = "field";
-const FIELD_FLAG: &str = "flag";
 const FIELD_FLOW: &str = "flow";
-const FIELD_FOUND: &str = "found";
 const FIELD_FROM: &str = "from";
 const FIELD_FUNC: &str = "func";
 const FIELD_FUNCTION: &str = "function";
@@ -1447,587 +1479,6 @@ pub fn eval_closure_missing_func_body(func: &str) -> Diagnostic {
         KEY_EVAL_CLOSURE_MISSING,
         format!("unit has no body for function `{func}`"),
         Diagnostic::make_fields(&[(FIELD_FUNCTION, func)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_FOR_NEEDS_KEY_VALUE: &str = "dsl.eval.for_needs_key_value";
-
-/// `FOR` loop over a map without both key and value bindings.
-/// Parameterless: the remediation names the shared keyword and type
-/// constants.
-pub fn eval_for_needs_key_value() -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_EVAL_FOR_NEEDS_KEY_VALUE,
-        format!(
-            "{KEYWORD_FOR} loop over Map requires key and value bindings: {KEYWORD_FOR} $k: {STRING_TYPE_NAME}, $v: {KEYWORD_TYPE} IN $map"
-        ),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_EVAL_FOR_MAP_KEY_TYPE: &str = "dsl.eval.for_map_key_type";
-
-/// `FOR` loop over a map with a non-STRING key variable. Takes the
-/// actual key type name.
-pub fn eval_for_map_key_type(actual: &str) -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_EVAL_FOR_MAP_KEY_TYPE,
-        format!(
-            "{KEYWORD_FOR} loop over {MAP_TYPE_NAME} requires a {STRING_TYPE_NAME} key variable, got {actual}"
-        ),
-        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
-    )
-}
-
-pub const KEY_DSL_EVAL_FOR_NEEDS_LIST_OR_MAP: &str = "dsl.eval.for_needs_list_or_map";
-
-/// `FOR` loop over a non-list, non-map value. Takes the offending
-/// value; `Debug` rendering lives here.
-pub fn eval_for_needs_list_or_map(got: &super::Value) -> Diagnostic {
-    let got_text = format!("{got:?}");
-    Diagnostic::new(
-        KEY_DSL_EVAL_FOR_NEEDS_LIST_OR_MAP,
-        format!("{KEYWORD_FOR} loop requires a List or Map iterable, found {got_text}"),
-        Diagnostic::make_fields(&[(FIELD_GOT, &got_text)]),
-    )
-}
-
-pub const KEY_DSL_STD_UNKNOWN_TYPE: &str = "dsl.std.unknown_type";
-
-/// Unknown type name (bare builtin lookup).
-pub fn std_unknown_type(name: &str) -> Diagnostic {
-    let message = format!("unknown type `{name}`");
-    Diagnostic::new(
-        KEY_DSL_STD_UNKNOWN_TYPE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
-    )
-}
-
-pub const KEY_DSL_STD_CONTAINS_NEEDLE_TYPE: &str = "dsl.std.contains_needle_type";
-
-/// `CONTAINS` with a non-string needle for a string haystack. Takes
-/// the actual needle type name.
-pub fn std_contains_needle_type(actual: &str) -> Diagnostic {
-    let message = format!(
-        "{FUNC_CONTAINS} needs a {STRING_TYPE_NAME} needle for a {STRING_TYPE_NAME} haystack, found `{actual}`"
-    );
-    Diagnostic::new(
-        KEY_DSL_STD_CONTAINS_NEEDLE_TYPE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
-    )
-}
-
-pub const KEY_DSL_STD_CONTAINS_HAYSTACK_TYPE: &str = "dsl.std.contains_haystack_type";
-
-/// `CONTAINS` with a non-string, non-list haystack.
-pub fn std_contains_haystack_type(actual: &str) -> Diagnostic {
-    let message = format!(
-        "{FUNC_CONTAINS} needs a {STRING_TYPE_NAME} or {LIST_TYPE_NAME} haystack, found `{actual}`"
-    );
-    Diagnostic::new(
-        KEY_DSL_STD_CONTAINS_HAYSTACK_TYPE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
-    )
-}
-
-pub const KEY_DSL_STD_LEN_UNEXPECTED_TYPE: &str = "dsl.std.len_unexpected_type";
-
-/// `LEN` with a non-string, non-list, non-map value.
-pub fn std_len_unexpected_type(actual: &str) -> Diagnostic {
-    let message = format!(
-        "{FUNC_LEN} needs a {STRING_TYPE_NAME}, {LIST_TYPE_NAME}, or {MAP_TYPE_NAME} value, got `{actual}`"
-    );
-    Diagnostic::new(
-        KEY_DSL_STD_LEN_UNEXPECTED_TYPE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
-    )
-}
-
-pub const KEY_DSL_STD_IS_TERMINAL_EXPECTED: &str = "dsl.std.is_terminal_expected";
-
-/// `IS_TERMINAL` with an unexpected stream name.
-pub fn std_is_terminal_expected(stream: &str) -> Diagnostic {
-    let message =
-        format!("{FUNC_IS_TERMINAL} expects \"stdin\", \"stdout\", or \"stderr\", got {stream:?}");
-    Diagnostic::new(
-        KEY_DSL_STD_IS_TERMINAL_EXPECTED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, stream)]),
-    )
-}
-
-pub const KEY_DSL_STD_SEMAPHORE_NEEDS_POSITIVE: &str = "dsl.std.semaphore_needs_positive";
-
-/// `SEMAPHORE_NEW` with a non-positive max.
-pub fn std_semaphore_needs_positive(max: i64) -> Diagnostic {
-    let message = format!("{FUNC_SEMAPHORE_NEW}() requires a positive max, got {max}");
-    Diagnostic::new(
-        KEY_DSL_STD_SEMAPHORE_NEEDS_POSITIVE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_MAX, &max.to_string())]),
-    )
-}
-
-pub const KEY_DSL_STD_BOOL_NEEDS_BOOL_OR_STRING: &str = "dsl.std.bool_needs_bool_or_string";
-
-/// `BOOL` with a non-bool, non-string value. Takes the value;
-/// `Debug` rendering lives here.
-pub fn std_bool_needs_bool_or_string(got: &super::Value) -> Diagnostic {
-    let message = format!("{FUNC_BOOL} needs a Bool or String, found {got:?}");
-    Diagnostic::new(
-        KEY_DSL_STD_BOOL_NEEDS_BOOL_OR_STRING,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
-    )
-}
-
-pub const KEY_DSL_STD_BOOL_CANNOT_COERCE: &str = "dsl.std.bool_cannot_coerce";
-
-/// `BOOL`/`BOOL_OR` with an uncoercible string. Takes the invoking
-/// command (same failure mode, one key).
-pub fn std_bool_cannot_coerce(command: &str, got: &str) -> Diagnostic {
-    let message = format!("{command} cannot coerce {got:?} to {BOOL_TYPE_NAME}");
-    Diagnostic::new(
-        KEY_DSL_STD_BOOL_CANNOT_COERCE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_COMMAND, command), (FIELD_GOT, got)]),
-    )
-}
-
-pub const KEY_DSL_STD_PATH_BASE_FAILED: &str = "dsl.std.path_base_failed";
-
-/// `PATH_BASE` failure. Takes the underlying failure.
-pub fn std_path_base_failed(reason: &Diagnostic) -> Diagnostic {
-    let reason_text = flatten_chain(reason);
-    let message = format!("{FUNC_PATH_BASE}: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_STD_PATH_BASE_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_STD_PATH_REL_FAILED: &str = "dsl.std.path_rel_failed";
-
-/// `PATH_REL` failure. Takes the underlying failure.
-pub fn std_path_rel_failed(reason: &Diagnostic) -> Diagnostic {
-    let reason_text = flatten_chain(reason);
-    let message = format!("{FUNC_PATH_REL}: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_STD_PATH_REL_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_STD_SHELL_SPLIT_FAILED: &str = "dsl.std.shell_split_failed";
-
-/// `SHELL_SPLIT_ARGS` failure. Takes the underlying failure.
-pub fn std_shell_split_failed(reason: &shell_words::ParseError) -> Diagnostic {
-    let reason_text = format!("{reason}");
-    let message = format!("{FUNC_SHELL_SPLIT_ARGS}: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_STD_SHELL_SPLIT_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_ARGS_ARITY: &str = "dsl.std.parse_args_arity";
-
-/// `PARSE_ARGS` with other than one argument.
-pub fn std_parse_args_arity(got: usize) -> Diagnostic {
-    let message = format!("{FUNC_PARSE_ARGS}() expects 1 argument, got {got}");
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_ARGS_ARITY,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, &got.to_string())]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_ARGS_BOOL_FLAG: &str = "dsl.std.parse_args_bool_flag";
-
-/// `PARSE_ARGS` BOOL flag with an unparseable string. Takes the flag
-/// and the rendered value; quoting lives here.
-pub fn std_parse_args_bool_flag(flag: &str, got: &str) -> Diagnostic {
-    let message = format!(
-        "{FUNC_PARSE_ARGS} flag --{flag} expects {BOOL_TYPE_NAME} (true/false, 1/0, yes/no, on/off), got {got:?}"
-    );
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_ARGS_BOOL_FLAG,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FLAG, flag), (FIELD_GOT, got)]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_ARGS_BOOL_TYPE: &str = "dsl.std.parse_args_bool_type";
-
-/// `PARSE_ARGS` BOOL flag with a non-string value. Takes the flag and
-/// the actual type name.
-pub fn std_parse_args_bool_type(flag: &str, actual: &str) -> Diagnostic {
-    let message =
-        format!("{FUNC_PARSE_ARGS} flag --{flag} expects {BOOL_TYPE_NAME}, got `{actual}`");
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_ARGS_BOOL_TYPE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FLAG, flag), (FIELD_ACTUAL, actual)]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_ARGS_NEEDS_VALUE: &str = "dsl.std.parse_args_needs_value";
-
-/// `PARSE_ARGS` flag without a value.
-pub fn std_parse_args_needs_value(flag: &str) -> Diagnostic {
-    let message = format!("{FUNC_PARSE_ARGS} flag --{flag} needs a value: use --{flag}=<value>");
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_ARGS_NEEDS_VALUE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FLAG, flag)]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_ARGS_EXPECTS_INT: &str = "dsl.std.parse_args_expects_int";
-
-/// `PARSE_ARGS` INT flag with an unparseable value.
-pub fn std_parse_args_expects_int(flag: &str) -> Diagnostic {
-    let message = format!("{FUNC_PARSE_ARGS} flag --{flag} expects {INT_TYPE_NAME}");
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_ARGS_EXPECTS_INT,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FLAG, flag)]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_ARGS_EXPECTS_FLOAT: &str = "dsl.std.parse_args_expects_float";
-
-/// `PARSE_ARGS` FLOAT flag with an unparseable value.
-pub fn std_parse_args_expects_float(flag: &str) -> Diagnostic {
-    let message = format!("{FUNC_PARSE_ARGS} flag --{flag} expects {FLOAT_TYPE_NAME}");
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_ARGS_EXPECTS_FLOAT,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FLAG, flag)]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_ARGS_NOT_UTF8: &str = "dsl.std.parse_args_not_utf8";
-
-/// `PARSE_ARGS` with a non-UTF-8 argument.
-pub fn std_parse_args_not_utf8() -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_ARGS_NOT_UTF8,
-        format!("{FUNC_PARSE_ARGS}: argument must be UTF-8"),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_ARGS_LEX_ERROR: &str = "dsl.std.parse_args_lex_error";
-
-/// `PARSE_ARGS` lexing failure. Takes the underlying failure.
-pub fn std_parse_args_lex_error(reason: &lexopt::Error) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("{FUNC_PARSE_ARGS}: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_ARGS_LEX_ERROR,
-        message,
-        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_ARGS_SCHEMA_FLAG_EMPTY: &str = "dsl.std.parse_args_schema_flag_empty";
-
-/// `PARSE_ARGS` schema with an empty flag name.
-pub fn std_parse_args_schema_flag_empty() -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_ARGS_SCHEMA_FLAG_EMPTY,
-        format!("{FUNC_PARSE_ARGS} schema flag names must be non-empty"),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_ARGS_DUPLICATE_FLAG: &str = "dsl.std.parse_args_duplicate_flag";
-
-/// `PARSE_ARGS` flag given twice (canonical or alias). Takes the flag
-/// and its optional alias; the display name joins both spellings
-/// here.
-pub fn std_parse_args_duplicate_flag(flag: &str, alias: Option<&str>) -> Diagnostic {
-    let display = match alias {
-        Some(alias) => format!("--{flag}/--{alias}"),
-        None => format!("--{flag}"),
-    };
-    let message = format!("{FUNC_PARSE_ARGS} duplicate flag {display}");
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_ARGS_DUPLICATE_FLAG,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FLAG, flag), (FIELD_DISPLAY, &display)]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_ARGS_MISSING_FLAG: &str = "dsl.std.parse_args_missing_flag";
-
-/// `PARSE_ARGS` missing a required flag.
-pub fn std_parse_args_missing_flag(flag: &str, alias: Option<&str>) -> Diagnostic {
-    let display = match alias {
-        Some(alias) => format!("--{flag}/--{alias}"),
-        None => format!("--{flag}"),
-    };
-    let message = format!("{FUNC_PARSE_ARGS} missing required flag {display}");
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_ARGS_MISSING_FLAG,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FLAG, flag), (FIELD_DISPLAY, &display)]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_ARGS_UNKNOWN_FLAG: &str = "dsl.std.parse_args_unknown_flag";
-
-/// `PARSE_ARGS` with an undeclared flag.
-pub fn std_parse_args_unknown_flag(flag: &str) -> Diagnostic {
-    let message = format!("{FUNC_PARSE_ARGS} unknown flag --{flag}");
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_ARGS_UNKNOWN_FLAG,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FLAG, flag)]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_ARGS_SCHEMA_TYPE: &str = "dsl.std.parse_args_schema_type";
-
-/// `PARSE_ARGS` schema type resolution failure. Takes the schema name
-/// and the underlying failure.
-pub fn std_parse_args_schema_type(name: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = flatten_chain(reason);
-    let message = format!("{FUNC_PARSE_ARGS} schema type {name:?}: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_ARGS_SCHEMA_TYPE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_NAME, name), (FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_ARGS_SCHEMA_SHAPE: &str = "dsl.std.parse_args_schema_shape";
-
-/// `PARSE_ARGS` schema type that is not a MAP of scalars.
-pub fn std_parse_args_schema_shape(name: &str) -> Diagnostic {
-    let message = format!(
-        "{FUNC_PARSE_ARGS} schema type {name:?} must be a {MAP_TYPE_NAME} shape with scalar fields"
-    );
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_ARGS_SCHEMA_SHAPE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_ARGS_SCHEMA_FIELD_TYPE: &str = "dsl.std.parse_args_schema_field_type";
-
-/// `PARSE_ARGS` schema field with a non-scalar type. Takes the field
-/// name and the actual type name.
-pub fn std_parse_args_schema_field_type(field: &str, actual: &str) -> Diagnostic {
-    let message = format!(
-        "{FUNC_PARSE_ARGS} schema for --{field}: type must be one of {STRING_TYPE_NAME}, {BOOL_TYPE_NAME}, {INT_TYPE_NAME}, or {FLOAT_TYPE_NAME}, got {actual}"
-    );
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_ARGS_SCHEMA_FIELD_TYPE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FIELD, field), (FIELD_ACTUAL, actual)]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_ARGS_ARG_SHAPE: &str = "dsl.std.parse_args_arg_shape";
-
-/// `PARSE_ARGS` trio with a non-`LIST<STRING>` argv value. Takes the
-/// underlying shape failure verbatim: its path prefix already names
-/// the entry point and argument, so no wrapper is added.
-pub fn std_parse_args_arg_shape(reason: &Diagnostic) -> Diagnostic {
-    let reason_text = flatten_chain(reason);
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_ARGS_ARG_SHAPE,
-        reason_text.clone(),
-        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_FLAGS_ARITY: &str = "dsl.std.parse_flags_arity";
-
-/// `PARSE_FLAGS` with other than one argument.
-pub fn std_parse_flags_arity(got: usize) -> Diagnostic {
-    let message = format!("{FUNC_PARSE_FLAGS}() expects 1 argument, got {got}");
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_FLAGS_ARITY,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, &got.to_string())]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_FLAGS_POSITIONAL: &str = "dsl.std.parse_flags_positional";
-
-/// `PARSE_FLAGS` with positional arguments. Takes the positionals;
-/// joining lives here.
-pub fn std_parse_flags_positional(items: &[String]) -> Diagnostic {
-    let joined = items.join(", ");
-    let message =
-        format!("{FUNC_PARSE_FLAGS}() does not accept positional arguments; found {joined}");
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_FLAGS_POSITIONAL,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FOUND, &joined)]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_POSITIONALS_ARITY: &str = "dsl.std.parse_positionals_arity";
-
-/// `PARSE_POSITIONALS` with other than one argument.
-pub fn std_parse_positionals_arity(got: usize) -> Diagnostic {
-    let message = format!("{FUNC_PARSE_POSITIONALS}() expects 1 argument, got {got}");
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_POSITIONALS_ARITY,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, &got.to_string())]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_BYTE_COUNT_NEGATIVE: &str = "dsl.std.parse_byte_count_negative";
-
-/// `PARSE_BYTE_COUNT` with a negative count.
-pub fn std_parse_byte_count_negative(n: i64) -> Diagnostic {
-    let message = format!("{FUNC_PARSE_BYTE_COUNT} needs a non-negative byte count, got {n}");
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_BYTE_COUNT_NEGATIVE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, &n.to_string())]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_BYTE_COUNT_INTEGRAL: &str = "dsl.std.parse_byte_count_integral";
-
-/// `PARSE_BYTE_COUNT` with a non-integral float.
-pub fn std_parse_byte_count_integral(got: f64) -> Diagnostic {
-    let message = format!("{FUNC_PARSE_BYTE_COUNT} needs an integral byte count, got {got:?}");
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_BYTE_COUNT_INTEGRAL,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_BYTE_COUNT_SHAPE: &str = "dsl.std.parse_byte_count_shape";
-
-/// `PARSE_BYTE_COUNT` with neither a token nor a number. Takes
-/// the value; `Debug` rendering lives here.
-pub fn std_parse_byte_count_shape(got: &super::Value) -> Diagnostic {
-    let message = format!("{FUNC_PARSE_BYTE_COUNT} needs a token or number, found {got:?}");
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_BYTE_COUNT_SHAPE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_BYTE_COUNT_RANGE: &str = "dsl.std.parse_byte_count_range";
-
-/// `PARSE_BYTE_COUNT` out of `INT` range.
-pub fn std_parse_byte_count_range(s: &str) -> Diagnostic {
-    let message = format!("{FUNC_PARSE_BYTE_COUNT} out of {INT_TYPE_NAME} range: {s:?}");
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_BYTE_COUNT_RANGE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, s)]),
-    )
-}
-
-pub const KEY_DSL_STD_INT_NON_INTEGER_FLOAT: &str = "dsl.std.int_non_integer_float";
-
-/// `INT()` with a non-integral `FLOAT`. Takes the value; `Debug`
-/// rendering lives here.
-pub fn std_int_non_integer_float(got: f64) -> Diagnostic {
-    let message =
-        format!("{FUNC_INT}() requires an integer value, found {FLOAT_TYPE_NAME} ({got:?})");
-    Diagnostic::new(
-        KEY_DSL_STD_INT_NON_INTEGER_FLOAT,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
-    )
-}
-
-pub const KEY_DSL_STD_INT_BAD_STRING: &str = "dsl.std.int_bad_string";
-
-/// `INT()` with an unparsable string. Takes the raw spelling.
-pub fn std_int_bad_string(s: &str) -> Diagnostic {
-    let message = format!("{FUNC_INT}() requires an integer string, found {s:?}");
-    Diagnostic::new(
-        KEY_DSL_STD_INT_BAD_STRING,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, s)]),
-    )
-}
-
-pub const KEY_DSL_STD_INT_BAD_TYPE: &str = "dsl.std.int_bad_type";
-
-/// `INT()` with a non-numeric type. Takes the value; `Debug`
-/// rendering lives here.
-pub fn std_int_bad_type(got: &super::Value) -> Diagnostic {
-    let message = format!("{FUNC_INT}() requires an Int, Float, Bool, or String, found {got:?}");
-    Diagnostic::new(
-        KEY_DSL_STD_INT_BAD_TYPE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
-    )
-}
-
-pub const KEY_DSL_STD_FLOAT_NON_FINITE_FLOAT: &str = "dsl.std.float_non_finite_float";
-
-/// `FLOAT()` with a non-finite `FLOAT`. Takes the value; `Debug`
-/// rendering lives here.
-pub fn std_float_non_finite_float(got: f64) -> Diagnostic {
-    let message =
-        format!("{FUNC_FLOAT}() requires a finite value, found {FLOAT_TYPE_NAME} ({got:?})");
-    Diagnostic::new(
-        KEY_DSL_STD_FLOAT_NON_FINITE_FLOAT,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
-    )
-}
-
-pub const KEY_DSL_STD_FLOAT_BAD_STRING: &str = "dsl.std.float_bad_string";
-
-/// `FLOAT()` with an unparsable string. Takes the raw spelling.
-pub fn std_float_bad_string(s: &str) -> Diagnostic {
-    let message = format!("{FUNC_FLOAT}() requires a numeric string, found {s:?}");
-    Diagnostic::new(
-        KEY_DSL_STD_FLOAT_BAD_STRING,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, s)]),
-    )
-}
-
-pub const KEY_DSL_STD_FLOAT_NON_FINITE_STRING: &str = "dsl.std.float_non_finite_string";
-
-/// `FLOAT()` with a string parsing to a non-finite value. Takes the
-/// raw spelling.
-pub fn std_float_non_finite_string(s: &str) -> Diagnostic {
-    let message = format!("{FUNC_FLOAT}() requires a finite value, found {s:?}");
-    Diagnostic::new(
-        KEY_DSL_STD_FLOAT_NON_FINITE_STRING,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, s)]),
-    )
-}
-
-pub const KEY_DSL_STD_FLOAT_BAD_TYPE: &str = "dsl.std.float_bad_type";
-
-/// `FLOAT()` with a non-numeric type. Takes the value; `Debug`
-/// rendering lives here.
-pub fn std_float_bad_type(got: &super::Value) -> Diagnostic {
-    let message = format!("{FUNC_FLOAT}() requires an Int, Float, or String, found {got:?}");
-    Diagnostic::new(
-        KEY_DSL_STD_FLOAT_BAD_TYPE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, &format!("{got:?}"))]),
     )
 }
 

@@ -3224,3 +3224,127 @@ for iteration declarations:
   `cargo clippy --workspace --all-targets --all-features -D warnings`
   clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
   clean.
+
+### 8.46 Twenty-fifth migration cut: for-loop plus std type guards into oxdock-exec (done, uncommitted)
+
+- Moved forty-four key plus constructor pairs from one
+  contiguous core slice in
+  `crates/oxdock-core/src/exec/diagnostics.rs` into one
+  contiguous block in the
+  `crates/oxdock-exec/src/diagnostics.rs` owner: the three
+  `FOR` guards (`for_needs_key_value`,
+  `for_map_key_type`, `for_needs_list_or_map`) plus the
+  forty-one pair std run from `unknown_type` through
+  `float_bad_type` (unknown types, `CONTAINS` and `LEN`
+  shapes, `IS_TERMINAL`, semaphore bounds, `BOOL`
+  coercion, `PATH_BASE` and `PATH_REL` failures,
+  `SHELL_SPLIT_ARGS` failures, the `PARSE_ARGS` family,
+  `PARSE_FLAGS` and `PARSE_POSITIONALS` arities,
+  `PARSE_BYTE_COUNT` shapes, and the `INT` and `FLOAT`
+  conversion failures). Every `super::diagnostics::eval_for_*`
+  and `super::diagnostics::std_*` path for this block
+  resolves unchanged through the core re-export. The moves
+  are byte-identical except five sanctioned retargets:
+  five `&super::Value` parameters become `&Value` from
+  `oxdock_types`, per the §8.39 `coerce_type_mismatch`
+  precedent, with zero parser dependency. The executor now
+  owns two hundred ninety-one keys with sixty field keys.
+- Added two leaf-crate dependencies to the executor
+  (`shell-words` plus `lexopt`, both pre-existing
+  workspace dependencies) because two moved constructors
+  name third-party error types in their signatures:
+  `std_shell_split_failed` takes
+  `&shell_words::ParseError` and `std_parse_args_lex_error`
+  takes `&lexopt::Error`, each rendered via `Display` with
+  no parser involvement. Added fourteen function-name
+  imports, two keyword imports, four type-name imports,
+  and three structured field key mirrors in the executor
+  to cover the moved block (`FUNC_BOOL`,
+  `FUNC_CONTAINS`, `FUNC_FLOAT`, `FUNC_INT`,
+  `FUNC_IS_TERMINAL`, `FUNC_LEN`, `FUNC_PARSE_ARGS`,
+  `FUNC_PARSE_BYTE_COUNT`, `FUNC_PARSE_FLAGS`,
+  `FUNC_PARSE_POSITIONALS`, `FUNC_PATH_BASE`,
+  `FUNC_PATH_REL`, `FUNC_SEMAPHORE_NEW`,
+  `FUNC_SHELL_SPLIT_ARGS`; `KEYWORD_FOR`, `KEYWORD_TYPE`;
+  `BOOL_TYPE_NAME`, `FLOAT_TYPE_NAME`, `INT_TYPE_NAME`,
+  `MAP_TYPE_NAME`; `field`, `flag`, `found`), matching
+  the core spellings. `FIELD_ACTUAL`, `FIELD_GOT`, and
+  the remaining names already existed. A fourth field
+  mirror (`FIELD_TYPE`) proved unnecessary: the only two
+  mentions in the block are doc prose, so it was added
+  then removed before the cut landed. Core keeps its own
+  spellings for the remaining constructors. No
+  cross-crate invariant exists because core builds these
+  diagnostics only through the re-exported constructors.
+  The move orphans two field consts in core (zero
+  remaining uses), so `FIELD_FLAG` and `FIELD_FOUND` are
+  removed from the core module, while `FIELD_FIELD`,
+  `FIELD_TYPE`, `KEYWORD_TYPE`, and `MAP_TYPE_NAME` stay
+  for their remaining constructors. The move also orphans
+  `KEYWORD_FOR` in the core `oxdock_parser` keyword
+  import plus fourteen names in the core
+  `super::function_names` import (zero remaining uses), so
+  all fifteen are removed; an over-broad first trim also
+  dropped `FUNC_PARSE_DURATION`, which a remaining core
+  constructor still names, so it was restored after the
+  compiler pointed at the exact line. No other orphans.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_exec::diagnostics`, alongside the existing
+  re-exports. The moved definitions are deleted from core.
+  Core message coverage now resolves through the re-export.
+- Broadened the executor module, crate, and core facade
+  summaries from `capture guards, the keyed` to
+  `capture guards, for-loop and std type guards, the
+  keyed` so the new block shares one label.
+- Tests in the executor: `executor_diagnostic_keys_are_distinct`
+  asserts all two hundred ninety-one owned keys are
+  listed and pairwise distinct, and the new
+  `eval_for_std_type_messages_render_at_owner` asserts the
+  exact message plus structured fields for every one of
+  the forty-four constructors (flattened-chain message
+  plus `reason` field pins on the four `flatten_chain`
+  by-ref ctors, live third-party error values in both
+  lexer-failure ctors via `shell_words::split` on an
+  unclosed quote and `lexopt::Error::UnexpectedOption`,
+  exact `Debug` field pins via `Value::int(0)`,
+  `f64::INFINITY` rendering as `inf`, both
+  `duplicate_flag` and both `missing_flag` alias arms,
+  `source().is_none()` pins on all forty-four since every
+  input rides inlined as text with no chained source,
+  empty fields on the three parameterless ctors). The
+  choke-point audit needs no new entry and the fitness
+  test needs no edit, per the §8.25 precedent.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 36 passed, integration
+  1 passed), `cargo test -p oxdock-core --lib` 851 passed 0
+  failed, `cargo test -p oxdock-core --test
+  architectural_fitness` 22 passed,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test --workspace --tests --no-fail-fast`
+  green 3210 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features -D warnings`
+  clean, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+  clean.
+
+### 8.47 Flake fix: patient port retake in `numeric_service_names_never_touch_the_host` (done, uncommitted)
+
+- `crates/plugins/oxdock-net-plugin/tests/integration/net.rs`:
+  after `drop(held)` the test retried the port retake fifty
+  times with no sleep. Under full-workspace parallel load
+  the OS can re-deal the just-freed number to another
+  test's ephemeral bind, so every microsecond retry loses
+  to a holder that keeps the number for its whole test
+  body, failing the run with `number stayed free` (seen
+  twice in a row on workspace runs, never alone). The
+  retake now retries for up to ten seconds with twenty
+  millisecond sleeps. A genuine plugin theft still fails
+  every attempt, and the earlier asserts (pre-run mapping
+  failure, zero inbound connections) already prove the
+  isolation property; the patient retake only proves the
+  run left no trace. No production code touched.
+- Verified: the probe passes alone three times in a row,
+  then `cargo test --workspace --tests --no-fail-fast`
+  green 3210 passed 0 failed on two consecutive full runs,
+  `cargo clippy --workspace --all-targets --all-features
+  -D warnings` clean, `RUSTDOCFLAGS="-D warnings" cargo
+  doc --workspace --no-deps` clean.
