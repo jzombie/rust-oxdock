@@ -24,8 +24,8 @@ pub mod capture;
 /// pump guards, compare, lookup, path, and task-cap guards,
 /// live-pipe, async, task, and await guards, assertion
 /// guards, math, with-io, stdin, flow, and capture guards,
-/// for-loop and std type guards, the keyed exit request,
-/// and the chunk-read failure.
+/// for-loop, std type, serialization, load, and text guards,
+/// the keyed exit request, and the chunk-read failure.
 ///
 /// Internal detail, not a stable public surface.
 #[doc(hidden)]

@@ -14,6 +14,7 @@ publish.workspace = true
 test-harness = []
 
 [dependencies]
+base64.workspace = true
 lexopt.workspace = true
 oxdock-binder.workspace = true
 oxdock-diagnostics.workspace = true
@@ -21,8 +22,11 @@ oxdock-fs.workspace = true
 oxdock-pipe.workspace = true
 oxdock-process.workspace = true
 oxdock-types.workspace = true
+regex.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 shell-words.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 oxdock-sys-test-utils.workspace = true

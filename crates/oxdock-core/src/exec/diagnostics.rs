@@ -9,19 +9,13 @@
 use oxdock_diagnostics::Diagnostic;
 use oxdock_parser::template::bare_sigil_error;
 use oxdock_parser::{
-    ANY_TYPE_NAME, BOOL_TYPE_NAME, FLOAT_TYPE_NAME, Field, HANDLE_TYPE_NAME, INT_TYPE_NAME,
-    KEYWORD_ASYNC, KEYWORD_AWAIT, KEYWORD_BREAK, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_ENV,
-    KEYWORD_EXPORT, KEYWORD_FUNC, KEYWORD_IMPORT, KEYWORD_INHERIT_ENV, KEYWORD_ISOLATED,
-    KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_REMOTE, KEYWORD_RETURN, KEYWORD_SWITCH, KEYWORD_TYPE,
-    LIST_TYPE_NAME, MAP_TYPE_NAME, MODULE_SEPARATOR, PIPE_TYPE_NAME, ParseError, STRING_TYPE_NAME,
-    Spelled, TypeTag, VOID_TYPE_NAME, render_structural,
+    ANY_TYPE_NAME, Field, HANDLE_TYPE_NAME, KEYWORD_ASYNC, KEYWORD_AWAIT, KEYWORD_BREAK,
+    KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_ENV, KEYWORD_EXPORT, KEYWORD_FUNC, KEYWORD_IMPORT,
+    KEYWORD_INHERIT_ENV, KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_REMOTE,
+    KEYWORD_RETURN, KEYWORD_SWITCH, KEYWORD_TYPE, LIST_TYPE_NAME, MAP_TYPE_NAME, MODULE_SEPARATOR,
+    PIPE_TYPE_NAME, ParseError, Spelled, TypeTag, VOID_TYPE_NAME, render_structural,
 };
 
-use super::function_names::{
-    FUNC_BASE64_DECODE, FUNC_BASE64_ENCODE, FUNC_FORMAT_BYTE_COUNT, FUNC_FORMAT_DURATION,
-    FUNC_GLOB, FUNC_HAS_KEY, FUNC_LOAD_JSON, FUNC_LOAD_TOML, FUNC_MAP_SET, FUNC_MERGE_MAPS,
-    FUNC_PARSE_DURATION, FUNC_PARSE_JSON, FUNC_PARSE_TOML, FUNC_TO_JSON,
-};
 use super::type_binder::DefSite;
 
 // The pipeline `EXIT` request, chunk-read failure,
@@ -33,8 +27,8 @@ use super::type_binder::DefSite;
 // std pipe, and pump guards, compare, lookup, path, and
 // task-cap guards, live-pipe, async, task, and await guards,
 // assertion guards, math, with-io, stdin, flow, and capture
-// guards, for-loop and std type guards live in the
-// `oxdock-exec`
+// guards, for-loop, std type, serialization, load, and text
+// guards live in the `oxdock-exec`
 // diagnostics owner. The
 // re-exports keep every `super::diagnostics::*` path (including the
 // macro-generated `::oxdock_core::exec::diagnostics::` paths)
@@ -143,12 +137,24 @@ pub use oxdock_exec::diagnostics::{
     KEY_DSL_FUNC_ARG_MUST_BE_FINITE, KEY_DSL_FUNC_ARG_MUST_BE_HANDLE,
     KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF, KEY_DSL_FUNC_ARG_MUST_BE_PIPE,
     KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE, KEY_DSL_FUNC_ARG_MUST_BE_STRING,
-    KEY_DSL_STD_ASSERT_LOCK_POISONED, KEY_DSL_STD_BOOL_CANNOT_COERCE,
+    KEY_DSL_STD_ASSERT_LOCK_POISONED, KEY_DSL_STD_BASE64_DECODE_FAILED,
+    KEY_DSL_STD_BASE64_DECODE_NEEDS_STRING, KEY_DSL_STD_BASE64_DECODE_NOT_UTF8,
+    KEY_DSL_STD_BASE64_ENCODE_NEEDS_STRING, KEY_DSL_STD_BOOL_CANNOT_COERCE,
     KEY_DSL_STD_BOOL_NEEDS_BOOL_OR_STRING, KEY_DSL_STD_CONTAINS_HAYSTACK_TYPE,
     KEY_DSL_STD_CONTAINS_NEEDLE_TYPE, KEY_DSL_STD_FLOAT_BAD_STRING, KEY_DSL_STD_FLOAT_BAD_TYPE,
     KEY_DSL_STD_FLOAT_NON_FINITE_FLOAT, KEY_DSL_STD_FLOAT_NON_FINITE_STRING,
-    KEY_DSL_STD_INT_BAD_STRING, KEY_DSL_STD_INT_BAD_TYPE, KEY_DSL_STD_INT_NON_INTEGER_FLOAT,
-    KEY_DSL_STD_IS_TERMINAL_EXPECTED, KEY_DSL_STD_LEN_UNEXPECTED_TYPE,
+    KEY_DSL_STD_FORMAT_BYTE_COUNT_NEGATIVE, KEY_DSL_STD_FORMAT_DURATION_NEGATIVE,
+    KEY_DSL_STD_GLOB_LIST_FAILED, KEY_DSL_STD_GLOB_NEEDS_ARG, KEY_DSL_STD_GLOB_NEEDS_STRING,
+    KEY_DSL_STD_GLOB_RESOLVE_FAILED, KEY_DSL_STD_HAS_KEY_NEEDS_MAP, KEY_DSL_STD_INT_BAD_STRING,
+    KEY_DSL_STD_INT_BAD_TYPE, KEY_DSL_STD_INT_NON_INTEGER_FLOAT, KEY_DSL_STD_IS_TERMINAL_EXPECTED,
+    KEY_DSL_STD_JSON_PARSE_FAILED, KEY_DSL_STD_LEN_UNEXPECTED_TYPE,
+    KEY_DSL_STD_LOAD_JSON_NEEDS_ARG, KEY_DSL_STD_LOAD_JSON_NEEDS_STRING,
+    KEY_DSL_STD_LOAD_JSON_NOT_UTF8, KEY_DSL_STD_LOAD_JSON_READ_FAILED,
+    KEY_DSL_STD_LOAD_JSON_RESOLVE_FAILED, KEY_DSL_STD_LOAD_TOML_NEEDS_ARG,
+    KEY_DSL_STD_LOAD_TOML_NEEDS_STRING, KEY_DSL_STD_LOAD_TOML_NOT_UTF8,
+    KEY_DSL_STD_LOAD_TOML_READ_FAILED, KEY_DSL_STD_LOAD_TOML_RESOLVE_FAILED,
+    KEY_DSL_STD_MAP_SET_DUPLICATE, KEY_DSL_STD_MAP_SET_NEEDS_MAP, KEY_DSL_STD_MERGE_MAPS_DUPLICATE,
+    KEY_DSL_STD_MERGE_MAPS_NEEDS_LIST, KEY_DSL_STD_MERGE_MAPS_NEEDS_MAP,
     KEY_DSL_STD_PARSE_ARGS_ARG_SHAPE, KEY_DSL_STD_PARSE_ARGS_ARITY,
     KEY_DSL_STD_PARSE_ARGS_BOOL_FLAG, KEY_DSL_STD_PARSE_ARGS_BOOL_TYPE,
     KEY_DSL_STD_PARSE_ARGS_DUPLICATE_FLAG, KEY_DSL_STD_PARSE_ARGS_EXPECTS_FLOAT,
@@ -159,22 +165,28 @@ pub use oxdock_exec::diagnostics::{
     KEY_DSL_STD_PARSE_ARGS_SCHEMA_TYPE, KEY_DSL_STD_PARSE_ARGS_UNKNOWN_FLAG,
     KEY_DSL_STD_PARSE_BYTE_COUNT_INTEGRAL, KEY_DSL_STD_PARSE_BYTE_COUNT_NEGATIVE,
     KEY_DSL_STD_PARSE_BYTE_COUNT_RANGE, KEY_DSL_STD_PARSE_BYTE_COUNT_SHAPE,
-    KEY_DSL_STD_PARSE_FLAGS_ARITY, KEY_DSL_STD_PARSE_FLAGS_POSITIONAL,
-    KEY_DSL_STD_PARSE_POSITIONALS_ARITY, KEY_DSL_STD_PATH_BASE_FAILED, KEY_DSL_STD_PATH_REL_FAILED,
-    KEY_DSL_STD_PIPE_CHUNK_READ_FAILED, KEY_DSL_STD_PIPE_CLOSE_NEEDS_SCRIPT,
-    KEY_DSL_STD_PIPE_CREATE_FAILED, KEY_DSL_STD_PIPE_HANDLE_SPENT, KEY_DSL_STD_PIPE_INPUT_NOT_UTF8,
-    KEY_DSL_STD_PIPE_NEEDS_PIPE, KEY_DSL_STD_PIPE_READ_FAILED,
+    KEY_DSL_STD_PARSE_DURATION_RANGE, KEY_DSL_STD_PARSE_FLAGS_ARITY,
+    KEY_DSL_STD_PARSE_FLAGS_POSITIONAL, KEY_DSL_STD_PARSE_JSON_NEEDS_STRING,
+    KEY_DSL_STD_PARSE_POSITIONALS_ARITY, KEY_DSL_STD_PARSE_TOML_NEEDS_STRING,
+    KEY_DSL_STD_PATH_BASE_FAILED, KEY_DSL_STD_PATH_REL_FAILED, KEY_DSL_STD_PIPE_CHUNK_READ_FAILED,
+    KEY_DSL_STD_PIPE_CLOSE_NEEDS_SCRIPT, KEY_DSL_STD_PIPE_CREATE_FAILED,
+    KEY_DSL_STD_PIPE_HANDLE_SPENT, KEY_DSL_STD_PIPE_INPUT_NOT_UTF8, KEY_DSL_STD_PIPE_NEEDS_PIPE,
+    KEY_DSL_STD_PIPE_NEEDS_STEP_IO, KEY_DSL_STD_PIPE_READ_FAILED,
     KEY_DSL_STD_PIPE_READER_LOCK_POISONED, KEY_DSL_STD_PIPE_SPAWN_FAILED,
     KEY_DSL_STD_PIPE_SPILL_FAILED, KEY_DSL_STD_PIPE_WRITE_FAILED,
     KEY_DSL_STD_PIPE_WRITER_LOCK_POISONED, KEY_DSL_STD_PUMP_NOT_UTF8,
     KEY_DSL_STD_PUMP_SPILL_DRAIN_FAILED, KEY_DSL_STD_PUMP_SPILL_FAILED,
     KEY_DSL_STD_PUMP_WRITE_FAILED, KEY_DSL_STD_PUMP_WRITER_LOCK_POISONED,
-    KEY_DSL_STD_SEMAPHORE_NEEDS_POSITIVE, KEY_DSL_STD_SHELL_SPLIT_FAILED, KEY_DSL_STD_UNKNOWN_TYPE,
-    KEY_EVAL_ASYNC_CANCELLED, KEY_EVAL_ASYNC_THREAD_PANICKED, KEY_EVAL_EXIT_REQUESTED,
-    KEY_STD_PUMP_DOWNSTREAM_CLOSED, coerce_check_failed, coerce_pipe_to_string,
-    coerce_string_to_pipe, coerce_type_mismatch, eval_append_failed,
-    eval_append_line_resolve_failed, eval_append_needs_stdin, eval_append_open_failed,
-    eval_append_resolve_failed, eval_archive_destination_inside_tree,
+    KEY_DSL_STD_SEMAPHORE_NEEDS_POSITIVE, KEY_DSL_STD_SHELL_SPLIT_FAILED,
+    KEY_DSL_STD_TEXT_INVALID_PATTERN, KEY_DSL_STD_TEXT_NEEDS_NEEDLE,
+    KEY_DSL_STD_TEXT_NEEDS_ONE_BASED_START, KEY_DSL_STD_TEXT_NEEDS_ORDERED_RANGE,
+    KEY_DSL_STD_TEXT_NEEDS_SEARCH, KEY_DSL_STD_TO_JSON_ENCODE_FAILED,
+    KEY_DSL_STD_TO_JSON_NON_FINITE_FLOAT, KEY_DSL_STD_TO_JSON_UNENCODABLE,
+    KEY_DSL_STD_TOML_PARSE_FAILED, KEY_DSL_STD_UNKNOWN_TYPE, KEY_EVAL_ASYNC_CANCELLED,
+    KEY_EVAL_ASYNC_THREAD_PANICKED, KEY_EVAL_EXIT_REQUESTED, KEY_STD_PUMP_DOWNSTREAM_CLOSED,
+    coerce_check_failed, coerce_pipe_to_string, coerce_string_to_pipe, coerce_type_mismatch,
+    eval_append_failed, eval_append_line_resolve_failed, eval_append_needs_stdin,
+    eval_append_open_failed, eval_append_resolve_failed, eval_archive_destination_inside_tree,
     eval_archive_destination_is_source, eval_archive_failed, eval_archive_no_file_name,
     eval_archive_refuses_symlink, eval_archive_refuses_symlink_source, eval_arg_expand_failed,
     eval_arith_needs_numeric, eval_arith_overflow_div_zero, eval_assert_contains_emitted_mismatch,
@@ -247,25 +259,38 @@ pub use oxdock_exec::diagnostics::{
     func_arg_must_be_bool, func_arg_must_be_bool_or_string, func_arg_must_be_finite,
     func_arg_must_be_handle, func_arg_must_be_one_of, func_arg_must_be_pipe,
     func_arg_must_be_semaphore, func_arg_must_be_string, std_assert_lock_poisoned,
-    std_bool_cannot_coerce, std_bool_needs_bool_or_string, std_contains_haystack_type,
-    std_contains_needle_type, std_float_bad_string, std_float_bad_type, std_float_non_finite_float,
-    std_float_non_finite_string, std_int_bad_string, std_int_bad_type, std_int_non_integer_float,
-    std_is_terminal_expected, std_len_unexpected_type, std_parse_args_arg_shape,
-    std_parse_args_arity, std_parse_args_bool_flag, std_parse_args_bool_type,
-    std_parse_args_duplicate_flag, std_parse_args_expects_float, std_parse_args_expects_int,
-    std_parse_args_lex_error, std_parse_args_missing_flag, std_parse_args_needs_value,
-    std_parse_args_not_utf8, std_parse_args_schema_field_type, std_parse_args_schema_flag_empty,
+    std_base64_decode_failed, std_base64_decode_needs_string, std_base64_decode_not_utf8,
+    std_base64_encode_needs_string, std_bool_cannot_coerce, std_bool_needs_bool_or_string,
+    std_contains_haystack_type, std_contains_needle_type, std_float_bad_string, std_float_bad_type,
+    std_float_non_finite_float, std_float_non_finite_string, std_format_byte_count_negative,
+    std_format_duration_negative, std_glob_list_failed, std_glob_needs_arg, std_glob_needs_string,
+    std_glob_resolve_failed, std_has_key_needs_map, std_int_bad_string, std_int_bad_type,
+    std_int_non_integer_float, std_is_terminal_expected, std_json_parse_failed,
+    std_len_unexpected_type, std_load_json_needs_arg, std_load_json_needs_string,
+    std_load_json_not_utf8, std_load_json_read_failed, std_load_json_resolve_failed,
+    std_load_toml_needs_arg, std_load_toml_needs_string, std_load_toml_not_utf8,
+    std_load_toml_read_failed, std_load_toml_resolve_failed, std_map_set_duplicate,
+    std_map_set_needs_map, std_merge_maps_duplicate, std_merge_maps_needs_list,
+    std_merge_maps_needs_map, std_parse_args_arg_shape, std_parse_args_arity,
+    std_parse_args_bool_flag, std_parse_args_bool_type, std_parse_args_duplicate_flag,
+    std_parse_args_expects_float, std_parse_args_expects_int, std_parse_args_lex_error,
+    std_parse_args_missing_flag, std_parse_args_needs_value, std_parse_args_not_utf8,
+    std_parse_args_schema_field_type, std_parse_args_schema_flag_empty,
     std_parse_args_schema_shape, std_parse_args_schema_type, std_parse_args_unknown_flag,
     std_parse_byte_count_integral, std_parse_byte_count_negative, std_parse_byte_count_range,
-    std_parse_byte_count_shape, std_parse_flags_arity, std_parse_flags_positional,
-    std_parse_positionals_arity, std_path_base_failed, std_path_rel_failed,
+    std_parse_byte_count_shape, std_parse_duration_range, std_parse_flags_arity,
+    std_parse_flags_positional, std_parse_json_needs_string, std_parse_positionals_arity,
+    std_parse_toml_needs_string, std_path_base_failed, std_path_rel_failed,
     std_pipe_chunk_read_failed, std_pipe_close_needs_script, std_pipe_create_failed,
-    std_pipe_handle_spent, std_pipe_input_not_utf8, std_pipe_needs_pipe, std_pipe_read_failed,
-    std_pipe_reader_lock_poisoned, std_pipe_spawn_failed, std_pipe_spill_failed,
-    std_pipe_write_failed, std_pipe_writer_lock_poisoned, std_pump_downstream_closed,
-    std_pump_not_utf8, std_pump_spill_drain_failed, std_pump_spill_failed, std_pump_write_failed,
-    std_pump_writer_lock_poisoned, std_semaphore_needs_positive, std_shell_split_failed,
-    std_unknown_type,
+    std_pipe_handle_spent, std_pipe_input_not_utf8, std_pipe_needs_pipe, std_pipe_needs_step_io,
+    std_pipe_read_failed, std_pipe_reader_lock_poisoned, std_pipe_spawn_failed,
+    std_pipe_spill_failed, std_pipe_write_failed, std_pipe_writer_lock_poisoned,
+    std_pump_downstream_closed, std_pump_not_utf8, std_pump_spill_drain_failed,
+    std_pump_spill_failed, std_pump_write_failed, std_pump_writer_lock_poisoned,
+    std_semaphore_needs_positive, std_shell_split_failed, std_text_invalid_pattern,
+    std_text_needs_needle, std_text_needs_one_based_start, std_text_needs_ordered_range,
+    std_text_needs_search, std_to_json_encode_failed, std_to_json_non_finite_float,
+    std_to_json_unencodable, std_toml_parse_failed, std_unknown_type,
 };
 
 /// Structured field keys. Single spelling for the whole module:
@@ -290,14 +315,10 @@ const FIELD_EXPECTED: &str = "expected";
 const FIELD_EXPR: &str = "expr";
 const FIELD_FIELD: &str = "field";
 const FIELD_FLOW: &str = "flow";
-const FIELD_FROM: &str = "from";
-const FIELD_FUNC: &str = "func";
 const FIELD_FUNCTION: &str = "function";
 const FIELD_GOT: &str = "got";
 const FIELD_HEAD: &str = "head";
 const FIELD_HINT: &str = "hint";
-const FIELD_INDEX: &str = "index";
-const FIELD_INPUT: &str = "input";
 const FIELD_KEY: &str = "key";
 const FIELD_KIND: &str = "kind";
 const FIELD_KNOWN: &str = "known";
@@ -314,7 +335,6 @@ const FIELD_OWNER: &str = "owner";
 const FIELD_PARAM: &str = "param";
 const FIELD_PART: &str = "part";
 const FIELD_PATH: &str = "path";
-const FIELD_PATTERN: &str = "pattern";
 const FIELD_POS: &str = "pos";
 const FIELD_PREFIX: &str = "prefix";
 const FIELD_REASON: &str = "reason";
@@ -326,7 +346,6 @@ const FIELD_SRC: &str = "src";
 const FIELD_STEP: &str = "step";
 const FIELD_TARGET: &str = "target";
 const FIELD_TASK: &str = "task";
-const FIELD_TO: &str = "to";
 const FIELD_TOOL: &str = "tool";
 const FIELD_TYPE: &str = "type";
 const FIELD_TYPES: &str = "types";
@@ -1562,544 +1581,6 @@ pub fn eval_template_bare_sigil(src: &str) -> Diagnostic {
         KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL,
         message,
         Diagnostic::make_fields(&[(FIELD_SRC, src)]),
-    )
-}
-
-pub const KEY_DSL_STD_FORMAT_BYTE_COUNT_NEGATIVE: &str = "dsl.std.format_byte_count_negative";
-
-/// `FORMAT_BYTE_COUNT` with a negative count.
-pub fn std_format_byte_count_negative(bytes: i64) -> Diagnostic {
-    let message = format!("{FUNC_FORMAT_BYTE_COUNT} needs a non-negative byte count, got {bytes}");
-    Diagnostic::new(
-        KEY_DSL_STD_FORMAT_BYTE_COUNT_NEGATIVE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, &bytes.to_string())]),
-    )
-}
-
-pub const KEY_DSL_STD_FORMAT_DURATION_NEGATIVE: &str = "dsl.std.format_duration_negative";
-
-/// `FORMAT_DURATION` with negative milliseconds.
-pub fn std_format_duration_negative(millis: i64) -> Diagnostic {
-    let message = format!("{FUNC_FORMAT_DURATION} needs non-negative milliseconds, got {millis}");
-    Diagnostic::new(
-        KEY_DSL_STD_FORMAT_DURATION_NEGATIVE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, &millis.to_string())]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_DURATION_RANGE: &str = "dsl.std.parse_duration_range";
-
-/// `PARSE_DURATION` out of `INT` range.
-pub fn std_parse_duration_range(text: &str) -> Diagnostic {
-    let message = format!("{FUNC_PARSE_DURATION} out of {INT_TYPE_NAME} range: {text:?}");
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_DURATION_RANGE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, text)]),
-    )
-}
-
-pub const KEY_DSL_STD_TO_JSON_NON_FINITE_FLOAT: &str = "dsl.std.to_json_non_finite_float";
-
-/// `TO_JSON` on a non-finite float. Takes the float; rendering lives
-/// here.
-pub fn std_to_json_non_finite_float(f: f64) -> Diagnostic {
-    let message = format!("{FUNC_TO_JSON} cannot encode non-finite float {f}");
-    Diagnostic::new(
-        KEY_DSL_STD_TO_JSON_NON_FINITE_FLOAT,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, &f.to_string())]),
-    )
-}
-
-pub const KEY_DSL_STD_TO_JSON_UNENCODABLE: &str = "dsl.std.to_json_unencodable";
-
-/// `TO_JSON` on a value outside the template-safe set. Takes the type
-/// name; the admit list lives here.
-pub fn std_to_json_unencodable(actual: &str) -> Diagnostic {
-    let message = format!(
-        "{FUNC_TO_JSON} cannot encode {actual} values; use {STRING_TYPE_NAME}, {INT_TYPE_NAME}, {FLOAT_TYPE_NAME}, {BOOL_TYPE_NAME}, {LIST_TYPE_NAME}, or {MAP_TYPE_NAME}"
-    );
-    Diagnostic::new(
-        KEY_DSL_STD_TO_JSON_UNENCODABLE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
-    )
-}
-
-pub const KEY_DSL_STD_TO_JSON_ENCODE_FAILED: &str = "dsl.std.to_json_encode_failed";
-
-/// `TO_JSON` serialization failure. Takes the underlying failure.
-pub fn std_to_json_encode_failed(reason: &serde_json::Error) -> Diagnostic {
-    let reason_text = format!("{reason}");
-    let message = format!("encode JSON: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_STD_TO_JSON_ENCODE_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_STD_BASE64_ENCODE_NEEDS_STRING: &str = "dsl.std.base64_encode_needs_string";
-
-/// `BASE64_ENCODE` with a non-string value. Takes the actual type
-/// name.
-pub fn std_base64_encode_needs_string(actual: &str) -> Diagnostic {
-    let message = format!("{FUNC_BASE64_ENCODE} expects a {STRING_TYPE_NAME}, got {actual}");
-    Diagnostic::new(
-        KEY_DSL_STD_BASE64_ENCODE_NEEDS_STRING,
-        message,
-        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
-    )
-}
-
-pub const KEY_DSL_STD_BASE64_DECODE_NEEDS_STRING: &str = "dsl.std.base64_decode_needs_string";
-
-/// `BASE64_DECODE` with a non-string value. Takes the actual type
-/// name.
-pub fn std_base64_decode_needs_string(actual: &str) -> Diagnostic {
-    let message = format!("{FUNC_BASE64_DECODE} expects a {STRING_TYPE_NAME}, got {actual}");
-    Diagnostic::new(
-        KEY_DSL_STD_BASE64_DECODE_NEEDS_STRING,
-        message,
-        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
-    )
-}
-
-pub const KEY_DSL_STD_BASE64_DECODE_FAILED: &str = "dsl.std.base64_decode_failed";
-
-/// `BASE64_DECODE` with an undecodable token. Takes the raw input
-/// (`Debug` rendering lives here) and the underlying failure.
-pub fn std_base64_decode_failed(input: &str, reason: &base64::DecodeError) -> Diagnostic {
-    let reason_text = format!("{reason}");
-    let message = format!("{FUNC_BASE64_DECODE} cannot decode {input:?}: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_STD_BASE64_DECODE_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_INPUT, input), (FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_STD_BASE64_DECODE_NOT_UTF8: &str = "dsl.std.base64_decode_not_utf8";
-
-/// `BASE64_DECODE` with a payload that is not UTF-8. Parameterless:
-/// the input rides the enclosing call.
-pub fn std_base64_decode_not_utf8() -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_STD_BASE64_DECODE_NOT_UTF8,
-        format!("{FUNC_BASE64_DECODE} decoded bytes are not UTF-8"),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_STD_LOAD_TOML_NEEDS_ARG: &str = "dsl.std.load_toml_needs_arg";
-
-/// `LOAD_TOML` without its path argument. Parameterless: the arity
-/// shape already names the call, so no operand is attached.
-pub fn std_load_toml_needs_arg() -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_STD_LOAD_TOML_NEEDS_ARG,
-        format!("{FUNC_LOAD_TOML} requires a path argument"),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_STD_LOAD_TOML_NEEDS_STRING: &str = "dsl.std.load_toml_needs_string";
-
-/// `LOAD_TOML` with a non-string path. Parameterless: the value rides
-/// the enclosing call, so no operand is attached.
-pub fn std_load_toml_needs_string() -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_STD_LOAD_TOML_NEEDS_STRING,
-        format!("{FUNC_LOAD_TOML} path argument must evaluate to a string"),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_STD_LOAD_TOML_RESOLVE_FAILED: &str = "dsl.std.load_toml_resolve_failed";
-
-/// `LOAD_TOML` path resolution failure. Takes the spelling and the
-/// underlying failure.
-pub fn std_load_toml_resolve_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = flatten_chain(reason);
-    let message = format!("failed to resolve TOML path '{path}': {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_STD_LOAD_TOML_RESOLVE_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_STD_LOAD_TOML_READ_FAILED: &str = "dsl.std.load_toml_read_failed";
-
-/// `LOAD_TOML` file read failure. Takes the spelling and the
-/// underlying failure.
-pub fn std_load_toml_read_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = flatten_chain(reason);
-    let message = format!("failed to read TOML file '{path}': {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_STD_LOAD_TOML_READ_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_STD_LOAD_TOML_NOT_UTF8: &str = "dsl.std.load_toml_not_utf8";
-
-/// `LOAD_TOML` file with invalid UTF-8. Takes the spelling and the
-/// underlying failure.
-pub fn std_load_toml_not_utf8(path: &str, reason: &std::str::Utf8Error) -> Diagnostic {
-    let reason_text = format!("{reason}");
-    let message = format!("invalid UTF-8 in TOML file '{path}': {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_STD_LOAD_TOML_NOT_UTF8,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_STD_TOML_PARSE_FAILED: &str = "dsl.std.toml_parse_failed";
-
-/// TOML content that fails to parse. Takes the underlying failure.
-pub fn std_toml_parse_failed(reason: &toml::de::Error) -> Diagnostic {
-    let reason_text = format!("{reason}");
-    let message = format!("TOML parse error: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_STD_TOML_PARSE_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_TOML_NEEDS_STRING: &str = "dsl.std.parse_toml_needs_string";
-
-/// `PARSE_TOML` with a non-string value. Takes the actual type name.
-pub fn std_parse_toml_needs_string(actual: &str) -> Diagnostic {
-    let message = format!("{FUNC_PARSE_TOML} expects a {STRING_TYPE_NAME}, got {actual}");
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_TOML_NEEDS_STRING,
-        message,
-        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
-    )
-}
-
-pub const KEY_DSL_STD_LOAD_JSON_NEEDS_ARG: &str = "dsl.std.load_json_needs_arg";
-
-/// `LOAD_JSON` without its path argument. Parameterless: the arity
-/// shape already names the call, so no operand is attached.
-pub fn std_load_json_needs_arg() -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_STD_LOAD_JSON_NEEDS_ARG,
-        format!("{FUNC_LOAD_JSON} requires a path argument"),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_STD_LOAD_JSON_NEEDS_STRING: &str = "dsl.std.load_json_needs_string";
-
-/// `LOAD_JSON` with a non-string path. Parameterless: the value rides
-/// the enclosing call, so no operand is attached.
-pub fn std_load_json_needs_string() -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_STD_LOAD_JSON_NEEDS_STRING,
-        format!("{FUNC_LOAD_JSON} path argument must evaluate to a string"),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_STD_LOAD_JSON_RESOLVE_FAILED: &str = "dsl.std.load_json_resolve_failed";
-
-/// `LOAD_JSON` path resolution failure. Takes the spelling and the
-/// underlying failure.
-pub fn std_load_json_resolve_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = flatten_chain(reason);
-    let message = format!("failed to resolve JSON path '{path}': {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_STD_LOAD_JSON_RESOLVE_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_STD_LOAD_JSON_READ_FAILED: &str = "dsl.std.load_json_read_failed";
-
-/// `LOAD_JSON` file read failure. Takes the spelling and the
-/// underlying failure.
-pub fn std_load_json_read_failed(path: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = flatten_chain(reason);
-    let message = format!("failed to read JSON file '{path}': {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_STD_LOAD_JSON_READ_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_STD_LOAD_JSON_NOT_UTF8: &str = "dsl.std.load_json_not_utf8";
-
-/// `LOAD_JSON` file with invalid UTF-8. Takes the spelling and the
-/// underlying failure.
-pub fn std_load_json_not_utf8(path: &str, reason: &std::str::Utf8Error) -> Diagnostic {
-    let reason_text = format!("{reason}");
-    let message = format!("invalid UTF-8 in JSON file '{path}': {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_STD_LOAD_JSON_NOT_UTF8,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_STD_JSON_PARSE_FAILED: &str = "dsl.std.json_parse_failed";
-
-/// JSON content that fails to parse. Takes the underlying failure.
-pub fn std_json_parse_failed(reason: &serde_json::Error) -> Diagnostic {
-    let reason_text = format!("{reason}");
-    let message = format!("JSON parse error: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_STD_JSON_PARSE_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_STD_PARSE_JSON_NEEDS_STRING: &str = "dsl.std.parse_json_needs_string";
-
-/// `PARSE_JSON` with a non-string value. Takes the actual type name.
-pub fn std_parse_json_needs_string(actual: &str) -> Diagnostic {
-    let message = format!("{FUNC_PARSE_JSON} expects a {STRING_TYPE_NAME}, got {actual}");
-    Diagnostic::new(
-        KEY_DSL_STD_PARSE_JSON_NEEDS_STRING,
-        message,
-        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
-    )
-}
-
-pub const KEY_DSL_STD_GLOB_NEEDS_ARG: &str = "dsl.std.glob_needs_arg";
-
-/// `GLOB` without its pattern argument. Parameterless: the arity
-/// shape already names the call, so no operand is attached.
-pub fn std_glob_needs_arg() -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_STD_GLOB_NEEDS_ARG,
-        format!("{FUNC_GLOB} requires a pattern argument"),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_STD_GLOB_NEEDS_STRING: &str = "dsl.std.glob_needs_string";
-
-/// `GLOB` with a non-string pattern. Parameterless: the value rides
-/// the enclosing call, so no operand is attached.
-pub fn std_glob_needs_string() -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_STD_GLOB_NEEDS_STRING,
-        format!("{FUNC_GLOB} pattern argument must evaluate to a string"),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_STD_GLOB_RESOLVE_FAILED: &str = "dsl.std.glob_resolve_failed";
-
-/// `GLOB` root-resolution failure. Takes the underlying failure
-/// verbatim: it already names the root and the cause, so no wrapper
-/// is added.
-pub fn std_glob_resolve_failed(reason: &Diagnostic) -> Diagnostic {
-    let reason_text = flatten_chain(reason);
-    Diagnostic::new(
-        KEY_DSL_STD_GLOB_RESOLVE_FAILED,
-        reason_text.clone(),
-        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_STD_GLOB_LIST_FAILED: &str = "dsl.std.glob_list_failed";
-
-/// `GLOB` listing failure. Takes the underlying I/O failure verbatim:
-/// the bare propagation it replaces carried no `GLOB` prefix, so none
-/// is added.
-pub fn std_glob_list_failed(reason: &std::io::Error) -> Diagnostic {
-    let reason_text = format!("{reason}");
-    Diagnostic::new(
-        KEY_DSL_STD_GLOB_LIST_FAILED,
-        reason_text.clone(),
-        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_STD_HAS_KEY_NEEDS_MAP: &str = "dsl.std.has_key_needs_map";
-
-/// `HAS_KEY` with a non-map first argument. Takes the actual type name.
-pub fn std_has_key_needs_map(actual: &str) -> Diagnostic {
-    let message = format!(
-        "{FUNC_HAS_KEY} expects a {} as its first argument, got {actual}",
-        MAP_TYPE_NAME
-    );
-    Diagnostic::new(
-        KEY_DSL_STD_HAS_KEY_NEEDS_MAP,
-        message,
-        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
-    )
-}
-
-pub const KEY_DSL_STD_MAP_SET_NEEDS_MAP: &str = "dsl.std.map_set_needs_map";
-
-/// `MAP_SET` with a non-map first argument. Takes the actual type name.
-pub fn std_map_set_needs_map(actual: &str) -> Diagnostic {
-    let message = format!(
-        "{FUNC_MAP_SET} expects a {} as its first argument, got {actual}",
-        MAP_TYPE_NAME
-    );
-    Diagnostic::new(
-        KEY_DSL_STD_MAP_SET_NEEDS_MAP,
-        message,
-        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
-    )
-}
-
-pub const KEY_DSL_STD_MAP_SET_DUPLICATE: &str = "dsl.std.map_set_duplicate";
-
-/// `MAP_SET` on a duplicate key. Takes the rejected key.
-pub fn std_map_set_duplicate(key: &str) -> Diagnostic {
-    let message = format!("{FUNC_MAP_SET} duplicate key '{key}'");
-    Diagnostic::new(
-        KEY_DSL_STD_MAP_SET_DUPLICATE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
-    )
-}
-
-pub const KEY_DSL_STD_MERGE_MAPS_NEEDS_LIST: &str = "dsl.std.merge_maps_needs_list";
-
-/// `MERGE_MAPS` with a non-list argument. Takes the actual type name.
-pub fn std_merge_maps_needs_list(actual: &str) -> Diagnostic {
-    let message = format!(
-        "{FUNC_MERGE_MAPS} expects a {} of {}s, got {actual}",
-        LIST_TYPE_NAME, MAP_TYPE_NAME
-    );
-    Diagnostic::new(
-        KEY_DSL_STD_MERGE_MAPS_NEEDS_LIST,
-        message,
-        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
-    )
-}
-
-pub const KEY_DSL_STD_MERGE_MAPS_NEEDS_MAP: &str = "dsl.std.merge_maps_needs_map";
-
-/// `MERGE_MAPS` element that is not a map. Takes the position and the
-/// actual type name.
-pub fn std_merge_maps_needs_map(index: usize, actual: &str) -> Diagnostic {
-    let message = format!("{FUNC_MERGE_MAPS} element {index} is {actual}, not {MAP_TYPE_NAME}");
-    Diagnostic::new(
-        KEY_DSL_STD_MERGE_MAPS_NEEDS_MAP,
-        message,
-        Diagnostic::make_fields(&[(FIELD_INDEX, &index.to_string()), (FIELD_ACTUAL, actual)]),
-    )
-}
-
-pub const KEY_DSL_STD_MERGE_MAPS_DUPLICATE: &str = "dsl.std.merge_maps_duplicate";
-
-/// `MERGE_MAPS` duplicate under `fail_on_duplicate`. Takes the
-/// repeated key.
-pub fn std_merge_maps_duplicate(key: &str) -> Diagnostic {
-    let message = format!(
-        "duplicate values key '{key}'; later files must not repeat it under fail_on_duplicate"
-    );
-    Diagnostic::new(
-        KEY_DSL_STD_MERGE_MAPS_DUPLICATE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
-    )
-}
-
-pub const KEY_DSL_STD_TEXT_INVALID_PATTERN: &str = "dsl.std.text_invalid_pattern";
-
-/// Invalid regex pattern. Takes the invoking function, the pattern,
-/// and the underlying failure; `Debug` rendering of the pattern and
-/// `Display` rendering of the failure live here.
-pub fn std_text_invalid_pattern(func: &str, pattern: &str, reason: &regex::Error) -> Diagnostic {
-    let reason_text = format!("{reason}");
-    let message = format!("{func} invalid pattern {pattern:?}: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_STD_TEXT_INVALID_PATTERN,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_FUNC, func),
-            (FIELD_PATTERN, pattern),
-            (FIELD_REASON, &reason_text),
-        ]),
-    )
-}
-
-pub const KEY_DSL_STD_TEXT_NEEDS_SEARCH: &str = "dsl.std.text_needs_search";
-
-/// Literal replacement with an empty search string. Takes the
-/// invoking function.
-pub fn std_text_needs_search(func: &str) -> Diagnostic {
-    let message = format!("{func} needs a non-empty search string");
-    Diagnostic::new(
-        KEY_DSL_STD_TEXT_NEEDS_SEARCH,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FUNC, func)]),
-    )
-}
-
-pub const KEY_DSL_STD_TEXT_NEEDS_NEEDLE: &str = "dsl.std.text_needs_needle";
-
-/// Literal counting with an empty needle. Takes the invoking function.
-pub fn std_text_needs_needle(func: &str) -> Diagnostic {
-    let message = format!("{func} needs a non-empty needle");
-    Diagnostic::new(
-        KEY_DSL_STD_TEXT_NEEDS_NEEDLE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FUNC, func)]),
-    )
-}
-
-pub const KEY_DSL_STD_TEXT_NEEDS_ONE_BASED_START: &str = "dsl.std.text_needs_one_based_start";
-
-/// Line slicing with a zero or negative start. Takes the invoking
-/// function and the rejected start.
-pub fn std_text_needs_one_based_start(func: &str, from: i64) -> Diagnostic {
-    let message = format!("{func} needs a 1-based start line, got {from}");
-    Diagnostic::new(
-        KEY_DSL_STD_TEXT_NEEDS_ONE_BASED_START,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FUNC, func), (FIELD_FROM, &from.to_string())]),
-    )
-}
-
-pub const KEY_DSL_STD_TEXT_NEEDS_ORDERED_RANGE: &str = "dsl.std.text_needs_ordered_range";
-
-/// Line slicing with the start past the end. Takes the invoking
-/// function and the rejected range.
-pub fn std_text_needs_ordered_range(func: &str, from: i64, to: i64) -> Diagnostic {
-    let message = format!("{func} needs start <= end, got {from}..={to}");
-    Diagnostic::new(
-        KEY_DSL_STD_TEXT_NEEDS_ORDERED_RANGE,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_FUNC, func),
-            (FIELD_FROM, &from.to_string()),
-            (FIELD_TO, &to.to_string()),
-        ]),
-    )
-}
-
-pub const KEY_DSL_STD_PIPE_NEEDS_STEP_IO: &str = "dsl.std.pipe_needs_step_io";
-
-/// Refusal for pipe words reaching a template projection: one message
-/// for every mirror op, so the boundary cannot drift per function.
-/// Takes the invoking function.
-pub fn std_pipe_needs_step_io(func: &str) -> Diagnostic {
-    let message = format!(
-        "{func} on {PIPE_TYPE_NAME} input needs step IO, unavailable to placeholder calls; pass a {STRING_TYPE_NAME} there"
-    );
-    Diagnostic::new(
-        KEY_DSL_STD_PIPE_NEEDS_STEP_IO,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FUNC, func)]),
     )
 }
 

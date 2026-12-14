@@ -3348,3 +3348,111 @@ for iteration declarations:
   `cargo clippy --workspace --all-targets --all-features
   -D warnings` clean, `RUSTDOCFLAGS="-D warnings" cargo
   doc --workspace --no-deps` clean.
+
+### 8.48 Twenty-sixth migration cut: std codec, load, and text guards into oxdock-exec (done, uncommitted)
+
+- Moved forty key plus constructor pairs from one
+  contiguous core slice in
+  `crates/oxdock-core/src/exec/diagnostics.rs` into one
+  contiguous block in the
+  `crates/oxdock-exec/src/diagnostics.rs` owner: the forty
+  pair std run from `format_byte_count_negative` through
+  `pipe_needs_step_io` (byte and duration formatting,
+  `PARSE_DURATION` range, `TO_JSON` encoding, `BASE64`
+  encode and decode, `LOAD_TOML` plus `PARSE_TOML` plus
+  `TOML` parse errors, `LOAD_JSON` plus `PARSE_JSON` plus
+  `JSON` parse errors, `GLOB` guards, `HAS_KEY`,
+  `MAP_SET` and `MERGE_MAPS` guards, the `TEXT_*` family,
+  and `pipe_needs_step_io`). The five template-adjacent
+  ctors immediately ahead of the block stay in core around
+  their documented blockers: `bound_arg_expr` names
+  `BoundExpr`, `const_arg_bare_sigil` plus
+  `template_bare_sigil` name the parser-owned
+  `bare_sigil_error`, `template_invalid_key` shares its
+  helper with the static check twin, and
+  `template_unbound_site` names `ScopeViewId`. Every
+  `super::diagnostics::std_*` path for this block resolves
+  unchanged through the core re-export. The move is
+  byte-identical with zero retargets: the block names no
+  `super::` item and no parser item. The executor now owns
+  three hundred thirty-one keys with sixty-two field keys.
+- Added four leaf-crate dependencies to the executor
+  (`base64`, `regex`, `serde_json`, plus `toml`, all
+  pre-existing workspace dependencies) because moved
+  constructors name third-party error types in their
+  signatures: `std_to_json_encode_failed` and
+  `std_json_parse_failed` take `&serde_json::Error`,
+  `std_base64_decode_failed` takes
+  `&base64::DecodeError`, `std_toml_parse_failed` takes
+  `&toml::de::Error`, and `std_text_invalid_pattern`
+  takes `&regex::Error`, each rendered via `Display`
+  with no parser involvement. Three more moved signatures
+  name only standard-library error types
+  (`std::str::Utf8Error`, `std::io::Error`), so no new
+  dependency. Added fourteen function-name imports and
+  two structured field key mirrors in the executor to
+  cover the moved block (`FUNC_BASE64_DECODE`,
+  `FUNC_BASE64_ENCODE`, `FUNC_FORMAT_BYTE_COUNT`,
+  `FUNC_FORMAT_DURATION`, `FUNC_GLOB`, `FUNC_HAS_KEY`,
+  `FUNC_LOAD_JSON`, `FUNC_LOAD_TOML`, `FUNC_MAP_SET`,
+  `FUNC_MERGE_MAPS`, `FUNC_PARSE_DURATION`,
+  `FUNC_PARSE_JSON`, `FUNC_PARSE_TOML`, `FUNC_TO_JSON`;
+  `input`, `pattern`), matching the core spellings. A
+  mid-cut draft also added `col`, `expr`, `line`, and
+  `unit` mirrors for the deferred ctors ahead of the
+  block, then removed them: they belong to the deferred
+  islands, not this cut. Core keeps its own spellings for
+  the remaining constructors. No cross-crate invariant
+  exists because core builds these diagnostics only
+  through the re-exported constructors. The move orphans
+  the whole core `super::function_names` import (all
+  fourteen names, zero remaining uses), so the import is
+  removed entirely, plus six field consts (`from`,
+  `func`, `index`, `input`, `pattern`, `to`) and four
+  type-name imports (`BOOL`, `FLOAT`, `INT`, `STRING`)
+  with zero remaining uses. `FIELD_LINE`, `FIELD_UNIT`,
+  `FIELD_COL`, `FIELD_EXPR`, and the parser keyword
+  imports stay for the deferred ctors and remaining
+  constructors. No other orphans.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_exec::diagnostics`, alongside the existing
+  re-exports. The moved definitions are deleted from core.
+  Core message coverage now resolves through the re-export.
+- Broadened the executor module, crate, and core facade
+  summaries from `for-loop and std type guards, the keyed`
+  to `for-loop, std type, serialization, load, and text
+  guards, the keyed` so the new block shares one label.
+- Tests in the executor: `executor_diagnostic_keys_are_distinct`
+  asserts all three hundred thirty-one owned keys are
+  listed and pairwise distinct, and the new
+  `eval_std_codec_load_text_messages_render_at_owner`
+  asserts the exact message plus structured fields for
+  every one of the forty constructors (flattened-chain
+  message plus `reason` field pins on the five
+  `flatten_chain` by-ref ctors, live error values across
+  all eight non-`Diagnostic` error ctors (six distinct
+  third-party and stdlib error types) via
+  `serde_json::from_str` on bad JSON, direct
+  `base64::DecodeError::InvalidByte`, `toml::from_str`
+  on a truncated document, `String::from_utf8` on an
+  invalid byte for both UTF-8 ctors, `std::io::Error::other`,
+  and a runtime-built `regex::Regex` failure on an open
+  class (pattern through a `String` so no literal trips
+  the invalid-regex lint), verbatim-message pins on the
+  two bare-propagation ctors (`glob_resolve_failed`,
+  `glob_list_failed`), `source().is_none()` pins on all
+  forty since every input rides inlined as text with no
+  chained source, empty fields on the seven parameterless
+  ctors). The choke-point audit needs no new entry and
+  the fitness test needs no edit, per the §8.25 precedent.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 37 passed,
+  integration 1 passed), `cargo test -p oxdock-core --lib`
+  851 passed 0 failed, `cargo test -p oxdock-core --test
+  architectural_fitness` 22 passed,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test --workspace --tests --no-fail-fast`
+  green 3211 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features
+  -D warnings` clean, `RUSTDOCFLAGS="-D warnings" cargo
+  doc --workspace --no-deps` clean.

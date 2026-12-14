@@ -1510,6 +1510,7 @@ dependencies = [
 name = "oxdock-exec"
 version = "0.51.0-alpha"
 dependencies = [
+ "base64",
  "lexopt",
  "oxdock-binder",
  "oxdock-diagnostics",
@@ -1518,8 +1519,11 @@ dependencies = [
  "oxdock-process",
  "oxdock-sys-test-utils",
  "oxdock-types",
+ "regex",
+ "serde_json",
  "sha2",
  "shell-words",
+ "toml",
 ]
 
 [[package]]
