@@ -3938,3 +3938,442 @@ for iteration declarations:
   `cargo clippy --workspace --all-targets --all-features
   -D warnings` clean, `RUSTDOCFLAGS="-D warnings" cargo
   doc --workspace --no-deps` clean.
+
+### 8.55 Thirty-third migration cut: second binder cut, first check run into oxdock-binder (done, uncommitted)
+
+- The check family is the only movable block left in
+  core: 88 of the 105 remaining core keys are `check_*`,
+  and all but four name only `oxdock-types` plus parser
+  items the binder already depends on. The four that stay
+  put are `check_disjoint_alias_miss` plus
+  `check_placeholder_miss` plus `check_const_ambiguous_at`
+  (each calls a `super::native` message helper that the
+  binder cannot name without depending on the executor
+  direction) and the shared-helper twin
+  `check_invalid_placeholder_key` (its message helper is
+  co-owned with the deferred runtime
+  `eval_template_invalid_key`, so both twins stay in core
+  until the helper finds a principled home). `check_*`
+  still moves only into the binder, never the executor,
+  per the §8.54 direction.
+- Moved sixteen key plus sixteen constructor pairs from
+  one core slice in
+  `crates/oxdock-core/src/exec/diagnostics.rs` (from
+  `KEY_DSL_CHECK_VAR_TAG` up to but excluding
+  `KEY_DSL_CHECK_INVALID_PLACEHOLDER_KEY`) into
+  `crates/oxdock-binder/src/diagnostics.rs`: the four
+  reason-wrapping passthroughs (`var_tag`, `func_tag`,
+  `step_wrap`, `ctx_wrap`), the two structural guards
+  (`exact_mismatch`, `cannot_unify`), and ten
+  declaration plus traversal guards (`undefined_var`,
+  `var_not_guaranteed`, `unknown_field`,
+  `invalid_array_index`, `cannot_traverse`,
+  `duplicate_func`, `redeclare_const`, `redeclare_let`,
+  `undeclared_env`, `empty_placeholder_var`). Every
+  `super::diagnostics::check_*` path for this block
+  resolves unchanged through the core re-export. All
+  moves are byte-identical with zero retargets: the block
+  names no `super::` item and no core item
+  (`render_structural` plus `TypeTag` plus `Field` come
+  from the existing `oxdock-types` dep, `Spelled` stays
+  from the existing parser dep). The binder now owns
+  forty-one keys with its own thirty-field table. The
+  move orphans the `Field` import plus four `FIELD_*`
+  consts (`DISPLAY`, `LEFT`, `PART`, `RIGHT`, zero
+  remaining uses), so all are removed. Everything else
+  covered stays for its remaining constructors.
+- Core re-exports every moved key and constructor in the
+  existing `pub use oxdock_binder::diagnostics` block,
+  keeping keys then constructors sorted. The moved
+  definitions are deleted from core. The facade comment
+  now names the first check run alongside the map, alias,
+  typing, and static option guards.
+- Tests in the binder: `binder_diagnostic_keys_are_distinct`
+  now asserts all forty-one owned keys are listed and
+  pairwise distinct, and the new
+  `binder_check_head_messages_render_at_owner` asserts the
+  exact message plus structured fields for every one of
+  the sixteen constructors (live `typing_empty_union` as
+  the inner reason proving the `{:#}` inline on all four
+  passthroughs with `source().is_none()` proving the
+  sourceless-leaf guarantee, structural pins on
+  `exact_mismatch`/`cannot_unify` proving the in-ctor
+  render, multi-element join pin on `unknown_field`
+  proving the in-ctor field-name join, empty-field-map pin
+  on the parameterless `empty_placeholder_var`,
+  `source().is_none()` pins on all sixteen). The
+  choke-point audit needs no new entry and the fitness
+  test needs no edit: the binder root is already enrolled
+  and the combined floor counts the moved keys.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-binder` green (4 passed),
+  `cargo test -p oxdock-core --lib` 851 passed 0 failed,
+  `cargo test -p oxdock-core --test architectural_fitness`
+  22 passed, `cargo test -p oxdock-logic-tests --test
+  docs_conformance` 10 passed,
+  `cargo test --workspace --tests --no-fail-fast` green
+  3219 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features
+  -D warnings` clean, `RUSTDOCFLAGS="-D warnings" cargo
+  doc --workspace --no-deps` clean.
+
+### 8.56 Thirty-fourth migration cut: third binder cut, sigil check run into oxdock-binder (done, uncommitted)
+
+- Applied the two non-blocking §8.55 review follow-ups:
+  the binder module doc (`diagnostics.rs`) and the
+  crate-level `pub mod diagnostics` doc (`lib.rs`) now
+  name the migrated static `check_*` guards alongside
+  the map, alias, typing, and static option guards, and
+  the redundant second `#[cfg(test)] mod check_tests`
+  (with its duplicated `fn field` helper) is folded into
+  the existing `mod tests`: `reason_leaf` plus the
+  check-head render test move over, one `fn field`
+  remains.
+- Moved three key plus three constructor pairs from one
+  core slice in
+  `crates/oxdock-core/src/exec/diagnostics.rs` (from
+  `KEY_DSL_CHECK_BARE_SIGIL` up to but excluding the
+  deferred `KEY_DSL_CHECK_DISJOINT_ALIAS_MISS`) into
+  `crates/oxdock-binder/src/diagnostics.rs`: the
+  parser-delegating `check_bare_sigil` plus
+  `check_undefined_script_var` plus
+  `check_placeholder_unknown`. Every
+  `super::diagnostics::check_*` path for this block
+  resolves unchanged through the core re-export. All
+  moves are byte-identical with zero retargets: the block
+  names no `super::` item and no core item (the
+  `bare_sigil_error` call rides the existing parser dep
+  through its full path, so the binder needs zero new
+  imports; `FIELD_KEY` plus `FIELD_NAME` were already in
+  the binder table). The one new field is `FIELD_SRC`.
+  The binder now owns forty-four keys with its own
+  thirty-one-field table. Nothing is orphaned in core:
+  the `bare_sigil_error` import stays for the deferred
+  runtime twins, and every covered `FIELD_*` stays for
+  remaining constructors.
+- Core re-exports every moved key and constructor in the
+  existing `pub use oxdock_binder::diagnostics` block,
+  keeping keys then constructors sorted. The moved
+  definitions are deleted from core.
+- Tests in the binder: `binder_diagnostic_keys_are_distinct`
+  now asserts all forty-four owned keys are listed and
+  pairwise distinct, and the new
+  `binder_check_sigil_messages_render_at_owner` asserts the
+  exact message plus structured fields for every one of
+  the three constructors (literal-bytes pin on the
+  parser-delegated `bare_sigil` message proving the
+  in-ctor delegation target, `source().is_none()` pins on
+  all three). The choke-point audit needs no new entry
+  and the fitness test needs no edit: the binder root is
+  already enrolled and the combined floor counts the
+  moved keys.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-binder` green (5 passed),
+  `cargo test -p oxdock-core --lib` 851 passed 0 failed,
+  `cargo test -p oxdock-core --test architectural_fitness`
+  22 passed, `cargo test -p oxdock-logic-tests --test
+  docs_conformance` 10 passed,
+  `cargo test --workspace --tests --no-fail-fast` green
+  3220 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features
+  -D warnings` clean, `RUSTDOCFLAGS="-D warnings" cargo
+  doc --workspace --no-deps` clean.
+
+### 8.57 Thirty-fifth migration cut: fourth binder cut, template plus async plus flow check run into oxdock-binder (done, uncommitted)
+
+- Applied the non-blocking §8.55 plus §8.56 review
+  follow-up: the core facade comment now reads
+  `static option, and check guards`, generalizing past
+  the per-cut wording so it stays aligned with the
+  binder module and crate docs across subsequent
+  `check_*` cuts.
+- Moved thirty-four key plus thirty-four constructor
+  pairs from one core slice in
+  `crates/oxdock-core/src/exec/diagnostics.rs` (from
+  `KEY_DSL_CHECK_TEMPLATE_ARITY_EXACT` up to but
+  excluding `KEY_DSL_CHECK_FLOW_CROSSES_ASYNC`, minus the
+  two `DefSite` carriers below) into
+  `crates/oxdock-binder/src/diagnostics.rs`: the template
+  arity plus arg guards, the depth guards, the
+  placeholder plus map-literal guards, the void-block and
+  capture guards, the await guards, the movable async
+  guards (`not_handle`, `bare_return`, `no_return`), the
+  return guards, the undeclared-set plus mutate-const
+  plus isolated-allowlist guards, the remote guards, the
+  list guards, the pipe-mismatch guard, the missing plus
+  unknown field guards, and the break plus flow guards.
+  Every `super::diagnostics::check_*` path for this block
+  resolves unchanged through the core re-export. All
+  moves are byte-identical with zero retargets: the block
+  names no `super::` item and no core item
+  (`render_structural` plus `TypeTag` come from the
+  existing `oxdock-types` dep, `MAX_TEMPLATE_ARG_DEPTH`
+  plus `PIPE_TYPE_NAME` from the existing parser dep).
+  The binder now owns seventy-eight keys with its own
+  forty-two-field table. Two apparent members of the
+  slice stay in core as deferred islands with documented
+  reasons: `check_async_void_yield` plus
+  `check_async_return_mismatch` each take a
+  `super::type_binder::DefSite` (a core execution
+  position the binder cannot name without depending on
+  the core direction), alongside the earlier
+  `native`-helper and shared-helper deferrals.
+- Core re-exports every moved key and constructor in the
+  existing `pub use oxdock_binder::diagnostics` block,
+  keeping keys then constructors sorted. The moved
+  definitions are deleted from core. The move orphans one
+  `FIELD_*` const in the binder (`FIELD_LINE`, only used
+  by the two reverted ctors) plus seven `FIELD_*` consts
+  (`COMMAND`, `ENTRY`, `FIELD`, `LIST`, `SCOPE`,
+  `TARGET`, `TASK`, zero remaining uses) and ten imports
+  (`KEYWORD_AWAIT`, `KEYWORD_BREAK`, `KEYWORD_ENV`,
+  `KEYWORD_INHERIT_ENV`, `KEYWORD_ISOLATED`,
+  `KEYWORD_LIST_APPEND`, `KEYWORD_REMOTE`,
+  `KEYWORD_SWITCH`, `LIST_TYPE_NAME`,
+  `PIPE_TYPE_NAME`, zero remaining uses) in core, so all
+  are removed. Everything else covered stays for its
+  remaining constructors.
+- Tests in the binder: `binder_diagnostic_keys_are_distinct`
+  now asserts all seventy-eight owned keys are listed and
+  pairwise distinct, and the new
+  `binder_check_template_flow_messages_render_at_owner`
+  asserts the exact message plus structured fields for
+  every one of the thirty-four constructors
+  (multi-element join pin on `template_arg_allowed`
+  proving the in-ctor join, shared-const pin on
+  `template_arg_depth` proving the `MAX_TEMPLATE_ARG_DEPTH`
+  render as `16`, structural pins on every `TypeTag`
+  carrier, empty-field-map pin on the parameterless
+  `empty_placeholder_arg`, `source().is_none()` pins on
+  all thirty-four). The choke-point audit needs no new
+  entry and the fitness test needs no edit: the binder
+  root is already enrolled and the combined floor counts
+  the moved keys.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-binder` green (6 passed),
+  `cargo test -p oxdock-core --lib` 851 passed 0 failed,
+  `cargo test -p oxdock-core --test architectural_fitness`
+  22 passed, `cargo test -p oxdock-logic-tests --test
+  docs_conformance` 10 passed,
+  `cargo test --workspace --tests --no-fail-fast` green
+  3221 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features
+  -D warnings` clean, `RUSTDOCFLAGS="-D warnings" cargo
+  doc --workspace --no-deps` clean.
+
+### 8.58 Thirty-sixth migration cut: fifth binder cut, final check run into oxdock-binder (done, uncommitted)
+
+- Applied the non-blocking §8.57 review follow-up:
+  `PIPE_TYPE_NAME` moves from the `oxdock_parser` import
+  into the `oxdock_types` import in the binder
+  diagnostics, so every `*_TYPE_NAME` constant resolves
+  from its canonical owner uniformly.
+- Moved twenty-seven key plus twenty-seven constructor
+  pairs from the final core check slice in
+  `crates/oxdock-core/src/exec/diagnostics.rs` (from
+  `KEY_DSL_CHECK_FLOW_CROSSES_ASYNC` through
+  `KEY_DSL_CHECK_VOID_NO_VALUE`, minus the three
+  deferred islands below) into
+  `crates/oxdock-binder/src/diagnostics.rs`: the async
+  crossing plus arg-void guards, the `ANY`-into-concrete
+  guard, the async-decl guard, the four movable func
+  guards, the unknown-function guard, the three movable
+  const guards, the five call plus apply guards, the
+  arithmetic plus negate plus compare guards, and the RPN
+  plus block-fallthrough plus void-no-value guards. Like
+  §8.57 the moved set leaves documented holes where the
+  deferred singles sit. Every
+  `super::diagnostics::check_*` path for this block
+  resolves unchanged through the core re-export. All
+  moves are byte-identical with zero retargets: the block
+  names no `super::` item and no core item
+  (`render_structural` plus `TypeTag` from the existing
+  types dep, zero parser items). The binder now owns one
+  hundred five keys with its own forty-four-field table.
+  Three members of the range stay in core as deferred
+  islands with documented reasons: `check_func_void_yield`
+  plus `check_func_return_mismatch` take a
+  `super::type_binder::DefSite` (a core execution
+  position the binder cannot name without depending on
+  the core direction), and `check_const_ambiguous_at`
+  calls the `super::native` message helper.
+- Core re-exports every moved key and constructor in the
+  existing `pub use oxdock_binder::diagnostics` block,
+  keeping keys then constructors sorted. The moved
+  definitions are deleted from core. The move orphans
+  three imports (`KEYWORD_CONST`, `KEYWORD_FUNC`,
+  `KEYWORD_LET`, zero remaining uses) plus eleven
+  `FIELD_*` consts (`ACTUAL`, `ALLOWED`, `COUNT`, `CTX`,
+  `EXPECTED`, `FLOW`, `GOT`, `HINT`, `MAX`, `MIN`,
+  `PREFIX`, zero remaining uses) in core, so all are
+  removed. Everything else covered stays for its
+  remaining constructors.
+- Tests in the binder: `binder_diagnostic_keys_are_distinct`
+  now asserts all one hundred five owned keys are listed
+  and pairwise distinct, and the new
+  `binder_check_func_call_messages_render_at_owner`
+  asserts the exact message plus structured fields for
+  every one of the twenty-seven constructors
+  (multi-element join pin on `call_arg_allowed` proving
+  the in-ctor join, structural pins on every `TypeTag`
+  carrier, empty-field-map pins on the two parameterless
+  ctors (`rpn_underflow`, `void_no_value`),
+  `source().is_none()` pins on all twenty-seven). The
+  choke-point audit needs no new entry and the fitness
+  test needs no edit: the binder root is already enrolled
+  and the combined floor counts the moved keys.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-binder` green (7 passed),
+  `cargo test -p oxdock-core --lib` 851 passed 0 failed,
+  `cargo test -p oxdock-core --test architectural_fitness`
+  22 passed, `cargo test -p oxdock-logic-tests --test
+  docs_conformance` 10 passed,
+  `cargo test --workspace --tests --no-fail-fast` green
+  3222 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features
+  -D warnings` clean, `RUSTDOCFLAGS="-D warnings" cargo
+  doc --workspace --no-deps` clean.
+
+### 8.59 Thirty-seventh migration cut: sixth binder cut, func plus import statics into oxdock-binder (done, uncommitted)
+
+- Applied the non-blocking §8.58 review follow-up:
+  plan §8.58 now counts four movable func guards and
+  five call plus apply guards, matching the twenty-seven
+  moved pairs.
+- Moved five key plus five constructor pairs from two
+  core slices in
+  `crates/oxdock-core/src/exec/diagnostics.rs` (the
+  `func_param_values_without_type` through
+  `func_optional_without_map` run and the
+  `import_not_in_closure` plus `import_export_type_mismatch`
+  run) into `crates/oxdock-binder/src/diagnostics.rs`.
+  Every `super::diagnostics::*` path for this block
+  resolves unchanged through the core re-export. All
+  moves are byte-identical with zero retargets: the block
+  names no `super::` item and no core item
+  (`KEYWORD_EXPORT`, `KEYWORD_IMPORT`, `MAP_TYPE_NAME`
+  from the existing types dep). The binder now owns one
+  hundred ten keys with its own forty-five-field table
+  (the one new field is `FIELD_PATH`, missed in the
+  first pass and caught by the compiler). Nothing else
+  in this block needs a new import: `FIELD_FUNCTION`,
+  `FIELD_PARAM`, `FIELD_NAME`, and `KEYWORD_TYPE` were
+  already tabled.
+- Core re-exports every moved key and constructor in the
+  existing `pub use oxdock_binder::diagnostics` block,
+  keeping keys then constructors sorted. The moved
+  definitions are deleted from core. The move orphans
+  three imports (`KEYWORD_EXPORT`, `KEYWORD_TYPE`,
+  `MAP_TYPE_NAME`, zero remaining uses) in core, so all
+  are removed. Every covered `FIELD_*` stays for its
+  remaining constructors.
+- Tests in the binder: `binder_diagnostic_keys_are_distinct`
+  now asserts all one hundred ten owned keys are listed
+  and pairwise distinct, and the new
+  `binder_check_func_import_messages_render_at_owner`
+  asserts the exact message plus structured fields for
+  every one of the five constructors, with
+  `source().is_none()` pins on all five. The choke-point
+  audit needs no new entry and the fitness test needs no
+  edit: the binder root is already enrolled and the
+  combined floor counts the moved keys.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-binder` green (8 passed),
+  `cargo test -p oxdock-core --lib` 851 passed 0 failed,
+  `cargo test -p oxdock-core --test architectural_fitness`
+  22 passed, `cargo test -p oxdock-logic-tests --test
+  docs_conformance` 10 passed,
+  `cargo test --workspace --tests --no-fail-fast` green
+  3223 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features
+  -D warnings` clean, `RUSTDOCFLAGS="-D warnings" cargo
+  doc --workspace --no-deps` clean.
+
+### 8.60 Migration closeout: final accounting of the eighteen core stayers (done, uncommitted)
+
+- Applied the non-blocking §8.59 review follow-up:
+  the module, crate, and facade summaries now name the
+  migrated static `func` and `import` guards alongside
+  the map, alias, typing, static option, and check
+  guards.
+- Amendment to the first closeout draft (one hundred
+  ten binder keys, twenty core stayers): review caught
+  that `func_param_type` plus `func_optional_param`
+  carry no crate-geometry blocker (both take plain
+  strings plus a `Diagnostic` and chain it with
+  `.with_source`, all available in the binder), so
+  both move here byte-identically with zero retargets:
+  every `super::diagnostics::*` path resolves
+  unchanged through the core re-export, and the move
+  orphans `FIELD_PARAM` in core (zero remaining uses),
+  so it is removed. Owner pins: the distinct-keys
+  test now asserts one hundred twelve, and the new
+  `binder_func_source_chains_render_at_owner` pins
+  key, message, `function` plus `param` plus `reason`
+  fields, and the typed `.source()` downcast on both.
+- The diagnostics migration is complete. Final
+  ownership: `oxdock-binder` owns one hundred twelve keys
+  with a forty-five-field table, `oxdock-exec` owns
+  three hundred sixty-eight keys, and `oxdock-core`
+  keeps eighteen key definitions, every one of which is
+  immovable by crate geometry with its reason recorded
+  in code docs and below. No movable key remains.
+- The eighteen stayers, each with its owner:
+  eight deferred check guards: `invalid_placeholder_key`
+  (message helper co-owned with the runtime
+  `eval_template_invalid_key` twin),
+  `disjoint_alias_miss`, `placeholder_miss`, and
+  `const_ambiguous_at` (wording owned by
+  `super::native` message helpers the binder cannot
+  name), plus `async_void_yield`,
+  `async_return_mismatch`, `func_void_yield`, and
+  `func_return_mismatch` (each taking a
+  `super::type_binder::DefSite` execution position the
+  binder cannot name without depending on the core
+  direction).
+  Six runtime eval guards: the `closure_missing` key
+  plus its six ctors (including `DefSite` carriers;
+  the family mirrors in the executor), the
+  `const_arg_bare_sigil` plus `template_bare_sigil`
+  twins (wording parser-owned through
+  `bare_sigil_error`), `template_invalid_key`
+  (message helper co-owned with the deferred static
+  twin above), `template_unbound_site`
+  (`&ScopeViewId`), and `arg_expr_needs_step_ctx`
+  (`&BoundExpr`).
+  Two ambiguity wrappers sharing the native helper
+  (`import_const_ambiguous` and `func_ambiguous_alias`
+  via `const_ambiguous_message` and
+  `ambiguous_alias_message`; the latter takes no
+  `DefSite`, only the helper plus a file set).
+  Two permanent parser-failure wrappers taking
+  `&ParseError` directly (`import_parse_failed`,
+  `engine_parse_failed`).
+  Sixteen stayers are blocked by crate-DAG type or
+  module ownership (`DefSite`, `ScopeViewId`,
+  `BoundExpr`, `super::native`, `&ParseError`, and
+  `oxdock_parser` in `oxdock-exec`); the two
+  `invalid_placeholder_key` plus
+  `eval_template_invalid_key` twins stay co-located
+  with their shared private helper
+  `invalid_placeholder_key_message` pending helper
+  extraction to a lower shared crate.
+- The `DefSite` lesson from §8.57 stands as the
+  migration's screening rule: bare-imported core types
+  hide from path scans, so every future cut must treat
+  a clean path scan as necessary but not sufficient and
+  let the compiler confirm. The three doc summaries
+  (binder module, binder crate, core facade) now
+  enumerate the full binder-owned set so the next
+  reader meets no stale scope line.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-binder` green (9 passed),
+  `cargo test -p oxdock-core --lib` 851 passed 0 failed,
+  `cargo test -p oxdock-core --test architectural_fitness`
+  22 passed, `cargo test -p oxdock-logic-tests --test
+  docs_conformance` 10 passed,
+  `cargo test --workspace --tests --no-fail-fast` green
+  3224 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features
+  -D warnings` clean, `RUSTDOCFLAGS="-D warnings" cargo
+  doc --workspace --no-deps` clean.

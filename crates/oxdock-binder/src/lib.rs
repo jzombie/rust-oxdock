@@ -10,7 +10,8 @@
 extern crate self as oxdock_binder;
 
 /// Binder diagnostics: stable keys plus constructors for map,
-/// alias, and typing failures plus static option guards.
+/// alias, typing, check, func, and import failures plus static
+/// option guards.
 ///
 /// Internal detail, not a stable public surface.
 #[doc(hidden)]

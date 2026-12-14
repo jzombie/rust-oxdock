@@ -9,11 +9,8 @@
 use oxdock_diagnostics::Diagnostic;
 use oxdock_parser::template::bare_sigil_error;
 use oxdock_parser::{
-    Field, HANDLE_TYPE_NAME, KEYWORD_ASYNC, KEYWORD_AWAIT, KEYWORD_BREAK, KEYWORD_CONST,
-    KEYWORD_ENV, KEYWORD_EXPORT, KEYWORD_FUNC, KEYWORD_IMPORT, KEYWORD_INHERIT_ENV,
-    KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_REMOTE, KEYWORD_RETURN,
-    KEYWORD_SWITCH, KEYWORD_TYPE, LIST_TYPE_NAME, MAP_TYPE_NAME, PIPE_TYPE_NAME, ParseError,
-    TypeTag, VOID_TYPE_NAME, render_structural,
+    HANDLE_TYPE_NAME, KEYWORD_ASYNC, KEYWORD_IMPORT, KEYWORD_RETURN, ParseError, TypeTag,
+    VOID_TYPE_NAME, render_structural,
 };
 
 use super::type_binder::DefSite;
@@ -30,24 +27,84 @@ use super::type_binder::DefSite;
 // guards, for-loop, std type, serialization, load, text,
 // json handle, func registry, mcp, import load, and
 // import member guards live in the `oxdock-exec`
-// diagnostics owner, while the map, alias, typing, and
-// static option guards live in the `oxdock-binder`
-// diagnostics owner. The
+// diagnostics owner, while the map, alias, typing,
+// static option, check, func, and import guards live in
+// the `oxdock-binder` diagnostics owner. The
 // re-exports keep every `super::diagnostics::*` path (including the
 // macro-generated `::oxdock_core::exec::diagnostics::` paths)
 // resolving while the code has one owner.
 pub use oxdock_binder::diagnostics::{
     KEY_DSL_ALIAS_ALREADY_DEFINED, KEY_DSL_ALIAS_BUILTIN_COLLISION, KEY_DSL_ALIAS_CLASH,
     KEY_DSL_ALIAS_CYCLE, KEY_DSL_ALIAS_FUNC_COLLISION, KEY_DSL_ALIAS_HOST_COLLISION,
-    KEY_DSL_ALIAS_SCHEMA_COLLISION, KEY_DSL_ALIAS_SELF, KEY_DSL_CHECK_OPTION_VALUE,
-    KEY_DSL_CHECK_UNKNOWN_OPTION, KEY_DSL_MAP_DUPLICATE_FIELD, KEY_DSL_TYPING_AMBIGUOUS,
+    KEY_DSL_ALIAS_SCHEMA_COLLISION, KEY_DSL_ALIAS_SELF, KEY_DSL_CHECK_ANY_INTO_CONCRETE,
+    KEY_DSL_CHECK_APPLY_ARITY_EXACT, KEY_DSL_CHECK_APPLY_ARITY_RANGE, KEY_DSL_CHECK_ARG_VOID,
+    KEY_DSL_CHECK_ARITHMETIC_TYPE, KEY_DSL_CHECK_ASYNC_BARE_RETURN,
+    KEY_DSL_CHECK_ASYNC_DECL_NOT_HANDLE, KEY_DSL_CHECK_ASYNC_NO_RETURN,
+    KEY_DSL_CHECK_ASYNC_NOT_HANDLE, KEY_DSL_CHECK_AWAIT_NOT_HANDLE,
+    KEY_DSL_CHECK_AWAIT_VOID_PAYLOAD, KEY_DSL_CHECK_AWAIT_YIELD_MISMATCH, KEY_DSL_CHECK_BARE_SIGIL,
+    KEY_DSL_CHECK_BLOCK_FALLTHROUGH, KEY_DSL_CHECK_BREAK_OUTSIDE_SWITCH,
+    KEY_DSL_CHECK_CALL_ARG_ALLOWED, KEY_DSL_CHECK_CALL_ARITY_EXACT, KEY_DSL_CHECK_CALL_ARITY_RANGE,
+    KEY_DSL_CHECK_CANNOT_TRAVERSE, KEY_DSL_CHECK_CANNOT_UNIFY, KEY_DSL_CHECK_CAPTURE_MISMATCH,
+    KEY_DSL_CHECK_CONST_HINTED_AT, KEY_DSL_CHECK_CONST_IS_LET_AT, KEY_DSL_CHECK_CONST_NO_ALIAS_AT,
+    KEY_DSL_CHECK_CTX_WRAP, KEY_DSL_CHECK_DEPTH_FUNCTION, KEY_DSL_CHECK_DEPTH_SCOPE,
+    KEY_DSL_CHECK_DUPLICATE_FUNC, KEY_DSL_CHECK_DUPLICATE_MAP_KEY,
+    KEY_DSL_CHECK_EMPTY_PLACEHOLDER_ARG, KEY_DSL_CHECK_EMPTY_PLACEHOLDER_VAR,
+    KEY_DSL_CHECK_EXACT_MISMATCH, KEY_DSL_CHECK_FLOW_CROSSES_ASYNC,
+    KEY_DSL_CHECK_FLOW_CROSSES_BLOCK, KEY_DSL_CHECK_FLOW_CROSSES_FUNC,
+    KEY_DSL_CHECK_FLOW_OUTSIDE_LOOP, KEY_DSL_CHECK_FUNC_BARE_RETURN,
+    KEY_DSL_CHECK_FUNC_FALLTHROUGH, KEY_DSL_CHECK_FUNC_NO_RETURN,
+    KEY_DSL_CHECK_FUNC_NO_VALUE_RETURN, KEY_DSL_CHECK_FUNC_TAG, KEY_DSL_CHECK_INVALID_ARRAY_INDEX,
+    KEY_DSL_CHECK_INVALID_MAP_ENTRY, KEY_DSL_CHECK_INVALID_PLACEHOLDER_ARG,
+    KEY_DSL_CHECK_ISOLATED_ALLOWLIST, KEY_DSL_CHECK_LIST_NOT_LIST, KEY_DSL_CHECK_LIST_VOID_PUSH,
+    KEY_DSL_CHECK_MISSING_FIELD, KEY_DSL_CHECK_MUTATE_CONST, KEY_DSL_CHECK_NEGATE_TYPE,
+    KEY_DSL_CHECK_OPTION_VALUE, KEY_DSL_CHECK_ORDERING_TYPE, KEY_DSL_CHECK_PIPE_MISMATCH,
+    KEY_DSL_CHECK_PLACEHOLDER_UNKNOWN, KEY_DSL_CHECK_RECORD_UNKNOWN_FIELD,
+    KEY_DSL_CHECK_REDECLARE_CONST, KEY_DSL_CHECK_REDECLARE_LET,
+    KEY_DSL_CHECK_REMOTE_UNDECLARED_ENV, KEY_DSL_CHECK_REMOTE_UNKNOWN_VAR,
+    KEY_DSL_CHECK_RETURN_CROSSES_ASYNC, KEY_DSL_CHECK_RETURN_OUTSIDE, KEY_DSL_CHECK_RPN_LEFTOVER,
+    KEY_DSL_CHECK_RPN_UNDERFLOW, KEY_DSL_CHECK_STEP_WRAP, KEY_DSL_CHECK_TEMPLATE_ARG_ALLOWED,
+    KEY_DSL_CHECK_TEMPLATE_ARG_DEPTH, KEY_DSL_CHECK_TEMPLATE_ARITY_EXACT,
+    KEY_DSL_CHECK_TEMPLATE_ARITY_RANGE, KEY_DSL_CHECK_UNDECLARED_ENV, KEY_DSL_CHECK_UNDECLARED_SET,
+    KEY_DSL_CHECK_UNDEFINED_SCRIPT_VAR, KEY_DSL_CHECK_UNDEFINED_VAR, KEY_DSL_CHECK_UNKNOWN_FIELD,
+    KEY_DSL_CHECK_UNKNOWN_FUNCTION, KEY_DSL_CHECK_UNKNOWN_OPTION, KEY_DSL_CHECK_VAR_NOT_GUARANTEED,
+    KEY_DSL_CHECK_VAR_TAG, KEY_DSL_CHECK_VOID_BLOCK_BIND, KEY_DSL_CHECK_VOID_IN_ARITHMETIC,
+    KEY_DSL_CHECK_VOID_NO_VALUE, KEY_DSL_CHECK_VOID_TO_COMPARE, KEY_DSL_CHECK_VOID_TO_NEGATE,
+    KEY_DSL_FUNC_OPTIONAL_BEFORE_REQUIRED, KEY_DSL_FUNC_OPTIONAL_PARAM,
+    KEY_DSL_FUNC_OPTIONAL_WITHOUT_MAP, KEY_DSL_FUNC_PARAM_TYPE,
+    KEY_DSL_FUNC_PARAM_VALUES_WITHOUT_TYPE, KEY_DSL_IMPORT_EXPORT_TYPE_MISMATCH,
+    KEY_DSL_IMPORT_NOT_IN_CLOSURE, KEY_DSL_MAP_DUPLICATE_FIELD, KEY_DSL_TYPING_AMBIGUOUS,
     KEY_DSL_TYPING_BARE_HANDLE, KEY_DSL_TYPING_BARE_LIST, KEY_DSL_TYPING_BARE_MAP,
     KEY_DSL_TYPING_DEFAULT_MISMATCH, KEY_DSL_TYPING_EMPTY_UNION, KEY_DSL_TYPING_HANDLE_ARITY,
     KEY_DSL_TYPING_LIST_ARITY, KEY_DSL_TYPING_MAP_BARE, KEY_DSL_TYPING_MAX_DEPTH,
     KEY_DSL_TYPING_NO_ARGS, KEY_DSL_TYPING_UNKNOWN, KEY_DSL_TYPING_UNREGISTERED,
     KEY_DSL_TYPING_VOID_POSITION, alias_already_defined, alias_builtin_collision, alias_clash,
     alias_cycle, alias_func_collision, alias_host_collision, alias_schema_collision, alias_self,
-    check_option_value, check_unknown_option, map_duplicate_field, typing_ambiguous,
+    check_any_into_concrete, check_apply_arity_exact, check_apply_arity_range, check_arg_void,
+    check_arithmetic_type, check_async_bare_return, check_async_decl_not_handle,
+    check_async_no_return, check_async_not_handle, check_await_not_handle,
+    check_await_void_payload, check_await_yield_mismatch, check_bare_sigil,
+    check_block_fallthrough, check_break_outside_switch, check_call_arg_allowed,
+    check_call_arity_exact, check_call_arity_range, check_cannot_traverse, check_cannot_unify,
+    check_capture_mismatch, check_const_hinted_at, check_const_is_let_at, check_const_no_alias_at,
+    check_ctx_wrap, check_depth_function, check_depth_scope, check_duplicate_func,
+    check_duplicate_map_key, check_empty_placeholder_arg, check_empty_placeholder_var,
+    check_exact_mismatch, check_flow_crosses_async, check_flow_crosses_block,
+    check_flow_crosses_func, check_flow_outside_loop, check_func_bare_return,
+    check_func_fallthrough, check_func_no_return, check_func_no_value_return, check_func_tag,
+    check_invalid_array_index, check_invalid_map_entry, check_invalid_placeholder_arg,
+    check_isolated_allowlist, check_list_not_list, check_list_void_push, check_missing_field,
+    check_mutate_const, check_negate_type, check_option_value, check_ordering_type,
+    check_pipe_mismatch, check_placeholder_unknown, check_record_unknown_field,
+    check_redeclare_const, check_redeclare_let, check_remote_undeclared_env,
+    check_remote_unknown_var, check_return_crosses_async, check_return_outside, check_rpn_leftover,
+    check_rpn_underflow, check_step_wrap, check_template_arg_allowed, check_template_arg_depth,
+    check_template_arity_exact, check_template_arity_range, check_undeclared_env,
+    check_undeclared_set, check_undefined_script_var, check_undefined_var, check_unknown_field,
+    check_unknown_function, check_unknown_option, check_var_not_guaranteed, check_var_tag,
+    check_void_block_bind, check_void_in_arithmetic, check_void_no_value, check_void_to_compare,
+    check_void_to_negate, func_optional_before_required, func_optional_param,
+    func_optional_without_map, func_param_type, func_param_values_without_type,
+    import_export_type_mismatch, import_not_in_closure, map_duplicate_field, typing_ambiguous,
     typing_bare_handle, typing_bare_list, typing_bare_map, typing_default_mismatch,
     typing_empty_union, typing_handle_arity, typing_harvest_collision, typing_list_arity,
     typing_map_bare, typing_max_depth, typing_max_depth_spelled, typing_no_args, typing_unknown,
@@ -341,44 +398,21 @@ pub use oxdock_exec::diagnostics::{
 /// Structured field keys. Single spelling for the whole module:
 /// constructors reference these, never literals, so a field rename is
 /// one edit. Covers every field name in the constructors.
-const FIELD_ACTUAL: &str = "actual";
 const FIELD_ALIAS: &str = "alias";
-const FIELD_ALLOWED: &str = "allowed";
 const FIELD_BASE: &str = "base";
 const FIELD_BINDING: &str = "binding";
 const FIELD_COL: &str = "col";
-const FIELD_COMMAND: &str = "command";
-const FIELD_COUNT: &str = "count";
-const FIELD_CTX: &str = "ctx";
 const FIELD_DECLARES: &str = "declares";
-const FIELD_DISPLAY: &str = "display";
-const FIELD_ENTRY: &str = "entry";
-const FIELD_EXPECTED: &str = "expected";
 const FIELD_EXPR: &str = "expr";
-const FIELD_FIELD: &str = "field";
-const FIELD_FLOW: &str = "flow";
 const FIELD_FUNCTION: &str = "function";
-const FIELD_GOT: &str = "got";
-const FIELD_HINT: &str = "hint";
 const FIELD_KEY: &str = "key";
-const FIELD_LEFT: &str = "left";
 const FIELD_LINE: &str = "line";
-const FIELD_LIST: &str = "list";
-const FIELD_MAX: &str = "max";
-const FIELD_MIN: &str = "min";
 const FIELD_NAME: &str = "name";
-const FIELD_PARAM: &str = "param";
-const FIELD_PART: &str = "part";
 const FIELD_PATH: &str = "path";
 const FIELD_POS: &str = "pos";
-const FIELD_PREFIX: &str = "prefix";
 const FIELD_REASON: &str = "reason";
-const FIELD_RIGHT: &str = "right";
-const FIELD_SCOPE: &str = "scope";
 const FIELD_SRC: &str = "src";
 const FIELD_STEP: &str = "step";
-const FIELD_TARGET: &str = "target";
-const FIELD_TASK: &str = "task";
 const FIELD_UNIT: &str = "unit";
 const FIELD_VAR: &str = "var";
 const FIELD_YIELD: &str = "yield";
@@ -448,89 +482,6 @@ pub fn import_const_ambiguous(
         KEY_DSL_IMPORT_CONST_AMBIGUOUS,
         message,
         Diagnostic::make_fields(&[(FIELD_ALIAS, alias), (FIELD_NAME, name)]),
-    )
-}
-
-pub const KEY_DSL_FUNC_PARAM_TYPE: &str = "dsl.func.param_type";
-
-/// Function parameter type resolution failure. Takes the function
-/// name and the underlying diagnostic by value. Bare outer context
-/// plus the concrete diagnostic as chained source (no flattening
-/// through `anyhow`), so the snapshot renderer keeps every layer.
-/// The `{err:#}` rendering is unchanged: the chain joins the bare
-/// outer and the inner message with `": "` exactly where the old
-/// inlined text put it.
-pub fn func_param_type(func: &str, reason: Diagnostic) -> Diagnostic {
-    let reason_text = reason.to_string();
-    let message = format!("function `{func}`");
-    Diagnostic::new(
-        KEY_DSL_FUNC_PARAM_TYPE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FUNCTION, func), (FIELD_REASON, &reason_text)]),
-    )
-    .with_source(std::sync::Arc::new(reason))
-}
-
-pub const KEY_DSL_FUNC_OPTIONAL_PARAM: &str = "dsl.func.optional_param";
-
-/// Optional function parameter without a zero value. Takes the
-/// function and parameter names plus the underlying diagnostic by
-/// value. Bare outer context plus the concrete diagnostic as
-/// chained source; `{err:#}` rendering is unchanged per
-/// `func_param_type`.
-pub fn func_optional_param(func: &str, param: &str, reason: Diagnostic) -> Diagnostic {
-    let reason_text = reason.to_string();
-    let message = format!("function `{func}` optional param `${param}`");
-    Diagnostic::new(
-        KEY_DSL_FUNC_OPTIONAL_PARAM,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_FUNCTION, func),
-            (FIELD_PARAM, param),
-            (FIELD_REASON, &reason_text),
-        ]),
-    )
-    .with_source(std::sync::Arc::new(reason))
-}
-
-pub const KEY_DSL_FUNC_PARAM_VALUES_WITHOUT_TYPE: &str = "dsl.func.param_values_without_type";
-
-/// Host parameter declaring a closed value set without a type. The
-/// set only means something alongside the type check that enforces
-/// it, so the declaration fails naming the parameter and function.
-pub fn func_param_values_without_type(param: &str, func: &str) -> Diagnostic {
-    let message = format!("param '{param}' of '{func}' declares values without a type");
-    Diagnostic::new(
-        KEY_DSL_FUNC_PARAM_VALUES_WITHOUT_TYPE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FUNCTION, func), (FIELD_PARAM, param)]),
-    )
-}
-
-pub const KEY_DSL_FUNC_OPTIONAL_BEFORE_REQUIRED: &str = "dsl.func.optional_before_required";
-
-/// Optional parameter before a required one. Omission fills trailing
-/// position only, so the declaration fails naming the offender.
-pub fn func_optional_before_required(param: &str, func: &str) -> Diagnostic {
-    let message = format!("param '{param}' of '{func}' is optional before a required param");
-    Diagnostic::new(
-        KEY_DSL_FUNC_OPTIONAL_BEFORE_REQUIRED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FUNCTION, func), (FIELD_PARAM, param)]),
-    )
-}
-
-pub const KEY_DSL_FUNC_OPTIONAL_WITHOUT_MAP: &str = "dsl.func.optional_without_map";
-
-/// Optional parameter whose type does not admit an empty MAP.
-/// Omission fills an empty MAP, so the declaration fails naming the
-/// parameter and function.
-pub fn func_optional_without_map(param: &str, func: &str) -> Diagnostic {
-    let message = format!("param '{param}' of '{func}' is optional without a {MAP_TYPE_NAME} type");
-    Diagnostic::new(
-        KEY_DSL_FUNC_OPTIONAL_WITHOUT_MAP,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FUNCTION, func), (FIELD_PARAM, param)]),
     )
 }
 
@@ -710,287 +661,6 @@ pub fn eval_template_bare_sigil(src: &str) -> Diagnostic {
     )
 }
 
-pub const KEY_DSL_IMPORT_NOT_IN_CLOSURE: &str = "dsl.import.not_in_closure";
-
-/// IMPORT naming a file outside the static import closure. Takes the
-/// path; the closure wording lives here.
-pub fn import_not_in_closure(path: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_IMPORT} `{path}` cannot be read: not in the import closure");
-    Diagnostic::new(
-        KEY_DSL_IMPORT_NOT_IN_CLOSURE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path)]),
-    )
-}
-
-pub const KEY_DSL_IMPORT_EXPORT_TYPE_MISMATCH: &str = "dsl.import.export_type_mismatch";
-
-/// IMPORT `EXPORT TYPE` naming no top-level `TYPE` in that file.
-pub fn import_export_type_mismatch(path: &str, name: &str) -> Diagnostic {
-    let message = format!(
-        "{KEYWORD_IMPORT} `{path}` {KEYWORD_EXPORT} {KEYWORD_TYPE} `{name}` does not match any top-level {KEYWORD_TYPE} in that file"
-    );
-    Diagnostic::new(
-        KEY_DSL_IMPORT_EXPORT_TYPE_MISMATCH,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_NAME, name)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_VAR_TAG: &str = "dsl.check.var_tag";
-
-/// Static variable declaration type resolution failure. Takes the
-/// variable name and the underlying failure. By value: same
-/// sourceless-leaf guarantee as [`check_func_tag`].
-pub fn check_var_tag(var: &str, reason: Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("variable `${var}`: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_CHECK_VAR_TAG,
-        message,
-        Diagnostic::make_fields(&[(FIELD_VAR, var), (FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_FUNC_TAG: &str = "dsl.check.func_tag";
-
-/// Static function tag resolution failure. Takes the function name
-/// and the underlying failure. By value: tag failures are
-/// sourceless typing leaves, so the bare render matches the
-/// retired anyhow-chain bytes exactly.
-pub fn check_func_tag(name: &str, reason: Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("function `{name}`: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_CHECK_FUNC_TAG,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FUNCTION, name), (FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_STEP_WRAP: &str = "dsl.check.step_wrap";
-
-/// Static step-attributed passthrough. Takes the 1-based step number
-/// and the underlying failure; the `step N` prefix lives here.
-/// By value: same sourceless-leaf guarantee as [`check_func_tag`].
-pub fn check_step_wrap(step: usize, reason: Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("step {step}: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_CHECK_STEP_WRAP,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_STEP, &step.to_string()),
-            (FIELD_REASON, &reason_text),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_CTX_WRAP: &str = "dsl.check.ctx_wrap";
-
-/// Static context-attributed passthrough. Takes the context prefix
-/// (a file key, `at()`, `step N, line L, col C`) and the underlying
-/// keyed diagnostic; joining lives here. The inner diagnostic
-/// renders through `{:#}` (message text for a fresh diagnostic),
-/// so the joined message stays byte-identical to the old
-/// anyhow-chain flattening with no `anyhow` carrier.
-pub fn check_ctx_wrap(ctx: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = format!("{reason:#}");
-    let message = format!("{ctx}: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_CHECK_CTX_WRAP,
-        message,
-        Diagnostic::make_fields(&[(FIELD_CTX, ctx), (FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_EXACT_MISMATCH: &str = "dsl.check.exact_mismatch";
-
-/// Static exact-shape mismatch. Takes the context and both sides;
-/// structural rendering and quoting live here.
-pub fn check_exact_mismatch(ctx: &str, expected: &TypeTag, actual: &TypeTag) -> Diagnostic {
-    let exp = render_structural(expected);
-    let act = render_structural(actual);
-    let message = format!("{ctx}: TypeMismatch: expected `{exp}`, got `{act}`");
-    Diagnostic::new(
-        KEY_DSL_CHECK_EXACT_MISMATCH,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_CTX, ctx),
-            (FIELD_EXPECTED, &exp),
-            (FIELD_ACTUAL, &act),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_CANNOT_UNIFY: &str = "dsl.check.cannot_unify";
-
-/// Static unification failure. Takes the context and both sides;
-/// structural rendering and quoting live here.
-pub fn check_cannot_unify(ctx: &str, left: &TypeTag, right: &TypeTag) -> Diagnostic {
-    let l = render_structural(left);
-    let r = render_structural(right);
-    let message = format!("{ctx}: cannot unify `{l}` and `{r}`");
-    Diagnostic::new(
-        KEY_DSL_CHECK_CANNOT_UNIFY,
-        message,
-        Diagnostic::make_fields(&[(FIELD_CTX, ctx), (FIELD_LEFT, &l), (FIELD_RIGHT, &r)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_UNDEFINED_VAR: &str = "dsl.check.undefined_var";
-
-/// Static undeclared variable read. Takes the location prefix
-/// (`step N: ` or empty in RPN contexts) and the key; the `$` sigil
-/// and quoting live here.
-pub fn check_undefined_var(prefix: &str, key: &str) -> Diagnostic {
-    let message = format!("{prefix}undefined variable `${key}`");
-    Diagnostic::new(
-        KEY_DSL_CHECK_UNDEFINED_VAR,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix), (FIELD_KEY, key)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_VAR_NOT_GUARANTEED: &str = "dsl.check.var_not_guaranteed";
-
-/// Static definite-unbound read: the name binds on no reachable path.
-/// Takes the key; quoting lives here.
-pub fn check_var_not_guaranteed(key: &str) -> Diagnostic {
-    let message = format!(
-        "variable `${key}` is not guaranteed to be defined on all reachable paths for this step"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_VAR_NOT_GUARANTEED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_UNKNOWN_FIELD: &str = "dsl.check.unknown_field";
-
-/// Static key-path field miss. Takes the location prefix, the part,
-/// and the record fields; the expected-names join lives here.
-pub fn check_unknown_field(prefix: &str, part: &str, fields: &[Field]) -> Diagnostic {
-    let expected = fields
-        .iter()
-        .map(|f| f.name.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let message = format!("{prefix}unknown field `{part}`; expected fields: {expected}");
-    Diagnostic::new(
-        KEY_DSL_CHECK_UNKNOWN_FIELD,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_PREFIX, prefix),
-            (FIELD_PART, part),
-            (FIELD_EXPECTED, &expected),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_INVALID_ARRAY_INDEX: &str = "dsl.check.invalid_array_index";
-
-/// Static key-path index miss. Takes the location prefix and the
-/// part; quoting lives here.
-pub fn check_invalid_array_index(prefix: &str, part: &str) -> Diagnostic {
-    let message = format!("{prefix}invalid array index `{part}`");
-    Diagnostic::new(
-        KEY_DSL_CHECK_INVALID_ARRAY_INDEX,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix), (FIELD_PART, part)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_CANNOT_TRAVERSE: &str = "dsl.check.cannot_traverse";
-
-/// Static key-path traversal through a scalar. Takes the location
-/// prefix and the part; quoting lives here.
-pub fn check_cannot_traverse(prefix: &str, part: &str) -> Diagnostic {
-    let message = format!("{prefix}cannot traverse into scalar value at key `{part}`");
-    Diagnostic::new(
-        KEY_DSL_CHECK_CANNOT_TRAVERSE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix), (FIELD_PART, part)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_DUPLICATE_FUNC: &str = "dsl.check.duplicate_func";
-
-/// Static duplicate function across imports. Takes the key and the
-/// display path; quoting lives here.
-pub fn check_duplicate_func(key: &str, display: &str) -> Diagnostic {
-    let message = format!("duplicate function `{key}` from `{display}` collides across imports");
-    Diagnostic::new(
-        KEY_DSL_CHECK_DUPLICATE_FUNC,
-        message,
-        Diagnostic::make_fields(&[(FIELD_KEY, key), (FIELD_DISPLAY, display)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_REDECLARE_CONST: &str = "dsl.check.redeclare_const";
-
-/// Static `CONST` redeclaration. Takes the 1-based step number and the
-/// key; quoting lives here.
-pub fn check_redeclare_const(step: usize, key: &str) -> Diagnostic {
-    let message = format!(
-        "step {step}: redeclaration error: `{key}` is a {KEYWORD_CONST} binding and cannot be redeclared; {KEYWORD_CONST} and {KEYWORD_LET} share one namespace"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_REDECLARE_CONST,
-        message,
-        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_KEY, key)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_REDECLARE_LET: &str = "dsl.check.redeclare_let";
-
-/// Static `LET` redeclaration. Takes the 1-based step number and the
-/// key; the `$` sigil and quoting live here.
-pub fn check_redeclare_let(step: usize, key: &str) -> Diagnostic {
-    let message = format!(
-        "step {step}: redeclaration error: `${key}` already declared in this scope; use `${key}` = ... to mutate"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_REDECLARE_LET,
-        message,
-        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_KEY, key)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_UNDECLARED_ENV: &str = "dsl.check.undeclared_env";
-
-/// Static undeclared environment read. Takes the step position, the
-/// scope label, the source prefix (`env:`/`script_env:`), and the
-/// name; quoting lives here.
-pub fn check_undeclared_env(pos: &str, label: &str, prefix: &str, name: &str) -> Diagnostic {
-    let message = format!(
-        "{pos} in {label}: uses undeclared environment variable `{prefix}{name}`: declare it first with {KEYWORD_ENV} or {KEYWORD_INHERIT_ENV}"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_UNDECLARED_ENV,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_POS, pos),
-            (FIELD_SCOPE, label),
-            (FIELD_PREFIX, prefix),
-            (FIELD_NAME, name),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_EMPTY_PLACEHOLDER_VAR: &str = "dsl.check.empty_placeholder_var";
-
-/// Static empty placeholder variable. Parameterless: the wording is
-/// fixed.
-pub fn check_empty_placeholder_var() -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_CHECK_EMPTY_PLACEHOLDER_VAR,
-        "invalid placeholder variable: empty variable reference".to_string(),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
 pub const KEY_DSL_CHECK_INVALID_PLACEHOLDER_KEY: &str = "dsl.check.invalid_placeholder_key";
 
 /// Static malformed placeholder key. Takes the post-`$` rest; quoting
@@ -1002,45 +672,6 @@ pub fn check_invalid_placeholder_key(rest: &str) -> Diagnostic {
         KEY_DSL_CHECK_INVALID_PLACEHOLDER_KEY,
         message,
         Diagnostic::make_fields(&[(FIELD_KEY, rest)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_BARE_SIGIL: &str = "dsl.check.bare_sigil";
-
-/// Static bare-sigil read. Takes the shaped source; the hint wording
-/// lives with the template owner.
-pub fn check_bare_sigil(src: &str) -> Diagnostic {
-    let message = oxdock_parser::template::bare_sigil_error(src);
-    Diagnostic::new(
-        KEY_DSL_CHECK_BARE_SIGIL,
-        message,
-        Diagnostic::make_fields(&[(FIELD_SRC, src)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_UNDEFINED_SCRIPT_VAR: &str = "dsl.check.undefined_script_var";
-
-/// Static bare template head. Takes the key; quoting lives here.
-pub fn check_undefined_script_var(key: &str) -> Diagnostic {
-    let message = format!("undefined script variable: `{key}`");
-    Diagnostic::new(
-        KEY_DSL_CHECK_UNDEFINED_SCRIPT_VAR,
-        message,
-        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_PLACEHOLDER_UNKNOWN: &str = "dsl.check.placeholder_unknown";
-
-/// Static unknown placeholder call. Takes the qualified name; quoting
-/// lives here. The runtime path lists known functions; the static
-/// gate cannot, so this is a distinct key.
-pub fn check_placeholder_unknown(qualified: &str) -> Diagnostic {
-    let message = format!("unknown placeholder function `{qualified}`");
-    Diagnostic::new(
-        KEY_DSL_CHECK_PLACEHOLDER_UNKNOWN,
-        message,
-        Diagnostic::make_fields(&[(FIELD_NAME, qualified)]),
     )
 }
 
@@ -1098,327 +729,6 @@ pub fn check_placeholder_miss(
     ))
 }
 
-pub const KEY_DSL_CHECK_TEMPLATE_ARITY_EXACT: &str = "dsl.check.template_arity_exact";
-
-/// Static template call arity (exact). Takes the step position, scope
-/// label, qualified name, expected total, and count.
-pub fn check_template_arity_exact(
-    pos: &str,
-    label: &str,
-    qualified: &str,
-    total: usize,
-    got: usize,
-) -> Diagnostic {
-    let message = format!("{pos} in {label}: {qualified}() expects {total} argument(s), got {got}");
-    Diagnostic::new(
-        KEY_DSL_CHECK_TEMPLATE_ARITY_EXACT,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_POS, pos),
-            (FIELD_SCOPE, label),
-            (FIELD_FUNCTION, qualified),
-            (FIELD_EXPECTED, &total.to_string()),
-            (FIELD_GOT, &got.to_string()),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_TEMPLATE_ARITY_RANGE: &str = "dsl.check.template_arity_range";
-
-/// Static template call arity (range). Takes the step position, scope
-/// label, qualified name, min, max, and count.
-pub fn check_template_arity_range(
-    pos: &str,
-    label: &str,
-    qualified: &str,
-    min: usize,
-    max: usize,
-    got: usize,
-) -> Diagnostic {
-    let message =
-        format!("{pos} in {label}: {qualified}() expects {min} to {max} argument(s), got {got}");
-    Diagnostic::new(
-        KEY_DSL_CHECK_TEMPLATE_ARITY_RANGE,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_POS, pos),
-            (FIELD_SCOPE, label),
-            (FIELD_FUNCTION, qualified),
-            (FIELD_MIN, &min.to_string()),
-            (FIELD_MAX, &max.to_string()),
-            (FIELD_GOT, &got.to_string()),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_TEMPLATE_ARG_ALLOWED: &str = "dsl.check.template_arg_allowed";
-
-/// Static template call closed-set miss. Takes the step position,
-/// scope label, qualified and parameter names, the allowed values,
-/// and the rendered literal; joining lives here.
-pub fn check_template_arg_allowed(
-    pos: &str,
-    label: &str,
-    qualified: &str,
-    param: &str,
-    allowed: &[&str],
-    got: &str,
-) -> Diagnostic {
-    let joined = allowed.join(", ");
-    let message = format!(
-        "{pos} in {label}: {qualified}() argument `${param}` must be one of: {joined}, got {got:?}"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_TEMPLATE_ARG_ALLOWED,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_POS, pos),
-            (FIELD_SCOPE, label),
-            (FIELD_FUNCTION, qualified),
-            (FIELD_PARAM, param),
-            (FIELD_ALLOWED, &joined),
-            (FIELD_GOT, got),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_TEMPLATE_ARG_DEPTH: &str = "dsl.check.template_arg_depth";
-
-/// Static template call argument nesting past the literal cap.
-/// Parameterless: the cap renders from the shared constant.
-pub fn check_template_arg_depth() -> Diagnostic {
-    let max = oxdock_parser::template::MAX_TEMPLATE_ARG_DEPTH;
-    let message = format!("placeholder call argument nests too deep (limit {max})");
-    Diagnostic::new(
-        KEY_DSL_CHECK_TEMPLATE_ARG_DEPTH,
-        message,
-        Diagnostic::make_fields(&[(FIELD_MAX, &max.to_string())]),
-    )
-}
-
-pub const KEY_DSL_CHECK_EMPTY_PLACEHOLDER_ARG: &str = "dsl.check.empty_placeholder_arg";
-
-/// Static empty template call argument. Parameterless: fixed wording.
-pub fn check_empty_placeholder_arg() -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_CHECK_EMPTY_PLACEHOLDER_ARG,
-        "invalid placeholder call argument: empty variable reference".to_string(),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_CHECK_DEPTH_FUNCTION: &str = "dsl.check.depth_function";
-
-/// Static analysis nesting past the cap inside a function.
-/// Takes the function key.
-pub fn check_depth_function(key: &str) -> Diagnostic {
-    let message = format!("static analysis depth exceeded in function `{key}`");
-    Diagnostic::new(
-        KEY_DSL_CHECK_DEPTH_FUNCTION,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FUNCTION, key)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_DEPTH_SCOPE: &str = "dsl.check.depth_scope";
-
-/// Static analysis nesting past the cap inside a scope. Takes the
-/// scope label.
-pub fn check_depth_scope(label: &str) -> Diagnostic {
-    let message = format!("static analysis depth exceeded in `{label}`");
-    Diagnostic::new(
-        KEY_DSL_CHECK_DEPTH_SCOPE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_SCOPE, label)]),
-    )
-}
-pub const KEY_DSL_CHECK_INVALID_PLACEHOLDER_ARG: &str = "dsl.check.invalid_placeholder_arg";
-
-/// Static malformed placeholder call argument. Takes the source;
-/// quoting lives here.
-pub fn check_invalid_placeholder_arg(src: &str) -> Diagnostic {
-    let message = format!("invalid placeholder call argument `{src}`");
-    Diagnostic::new(
-        KEY_DSL_CHECK_INVALID_PLACEHOLDER_ARG,
-        message,
-        Diagnostic::make_fields(&[(FIELD_SRC, src)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_INVALID_MAP_ENTRY: &str = "dsl.check.invalid_map_entry";
-
-/// Static malformed map literal entry. Takes the entry; quoting lives
-/// here.
-pub fn check_invalid_map_entry(entry: &str) -> Diagnostic {
-    let message = format!("invalid map literal entry `{entry}`: use key: value");
-    Diagnostic::new(
-        KEY_DSL_CHECK_INVALID_MAP_ENTRY,
-        message,
-        Diagnostic::make_fields(&[(FIELD_ENTRY, entry)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_DUPLICATE_MAP_KEY: &str = "dsl.check.duplicate_map_key";
-
-/// Static duplicate map literal key. Takes the key; quoting lives
-/// here.
-pub fn check_duplicate_map_key(key: &str) -> Diagnostic {
-    let message = format!("duplicate key `{key}` in map literal");
-    Diagnostic::new(
-        KEY_DSL_CHECK_DUPLICATE_MAP_KEY,
-        message,
-        Diagnostic::make_fields(&[(FIELD_KEY, key)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_VOID_BLOCK_BIND: &str = "dsl.check.void_block_bind";
-
-/// Static `VOID` block bound to a variable. Takes the 1-based step
-/// number and the variable; quoting lives here.
-pub fn check_void_block_bind(step: usize, var: &str) -> Diagnostic {
-    let message = format!("step {step}: {VOID_TYPE_NAME} block has no value to bind to `${var}`");
-    Diagnostic::new(
-        KEY_DSL_CHECK_VOID_BLOCK_BIND,
-        message,
-        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_VAR, var)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_CAPTURE_MISMATCH: &str = "dsl.check.capture_mismatch";
-
-/// Static capture yield mismatch. Takes the 1-based step number, the
-/// keyword (`LET`/`CONST`), the variable, and both sides; rendering
-/// and quoting live here.
-pub fn check_capture_mismatch(
-    step: usize,
-    kw: &str,
-    var: &str,
-    yield_tag: &TypeTag,
-    tag: &TypeTag,
-) -> Diagnostic {
-    let y = render_structural(yield_tag);
-    let t = render_structural(tag);
-    let message = format!("step {step}: {kw} `${var}` captures {y} but declares {t}");
-    Diagnostic::new(
-        KEY_DSL_CHECK_CAPTURE_MISMATCH,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_STEP, &step.to_string()),
-            (FIELD_COMMAND, kw),
-            (FIELD_VAR, var),
-            (FIELD_YIELD, &y),
-            (FIELD_DECLARES, &t),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_AWAIT_NOT_HANDLE: &str = "dsl.check.await_not_handle";
-
-/// Static `AWAIT` on a non-handle. Takes the 1-based step number, the
-/// task variable, and the actual tag; rendering lives here.
-pub fn check_await_not_handle(step: usize, task_var: &str, actual: &TypeTag) -> Diagnostic {
-    let a = render_structural(actual);
-    let message =
-        format!("step {step}: {KEYWORD_AWAIT} `${task_var}` is {a}, not {HANDLE_TYPE_NAME}");
-    Diagnostic::new(
-        KEY_DSL_CHECK_AWAIT_NOT_HANDLE,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_STEP, &step.to_string()),
-            (FIELD_TASK, task_var),
-            (FIELD_ACTUAL, &a),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_AWAIT_VOID_PAYLOAD: &str = "dsl.check.await_void_payload";
-
-/// Static `AWAIT` of a `HANDLE<VOID>` with an output binding. Takes
-/// the 1-based step number and both variables.
-pub fn check_await_void_payload(step: usize, task_var: &str, out_var: &str) -> Diagnostic {
-    let message = format!(
-        "step {step}: {KEYWORD_AWAIT} `${task_var}` is {HANDLE_TYPE_NAME}<{VOID_TYPE_NAME}>: no value to bind to `${out_var}`; use bare {KEYWORD_AWAIT} for join"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_AWAIT_VOID_PAYLOAD,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_STEP, &step.to_string()),
-            (FIELD_TASK, task_var),
-            (FIELD_VAR, out_var),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_AWAIT_YIELD_MISMATCH: &str = "dsl.check.await_yield_mismatch";
-
-/// Static `AWAIT` yield mismatch. Takes the 1-based step number, the
-/// task and output variables, and both sides.
-pub fn check_await_yield_mismatch(
-    step: usize,
-    task_var: &str,
-    payload: &TypeTag,
-    out_var: &str,
-    tag: &TypeTag,
-) -> Diagnostic {
-    let p = render_structural(payload);
-    let t = render_structural(tag);
-    let message = format!(
-        "step {step}: {KEYWORD_AWAIT} `${task_var}` yields {p} but `${out_var}` declares {t}"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_AWAIT_YIELD_MISMATCH,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_STEP, &step.to_string()),
-            (FIELD_TASK, task_var),
-            (FIELD_YIELD, &p),
-            (FIELD_VAR, out_var),
-            (FIELD_DECLARES, &t),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_ASYNC_NOT_HANDLE: &str = "dsl.check.async_not_handle";
-
-/// Static `ASYNC` binding with a non-`HANDLE` declaration. Takes the
-/// 1-based step number, the variable, and the tag.
-pub fn check_async_not_handle(step: usize, var: &str, tag: &TypeTag) -> Diagnostic {
-    let t = render_structural(tag);
-    let message = format!(
-        "step {step}: {KEYWORD_ASYNC} `${var}` declares {t}, not {HANDLE_TYPE_NAME}; every {KEYWORD_ASYNC} position is {HANDLE_TYPE_NAME}-headed"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_ASYNC_NOT_HANDLE,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_STEP, &step.to_string()),
-            (FIELD_VAR, var),
-            (FIELD_DECLARES, &t),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_ASYNC_BARE_RETURN: &str = "dsl.check.async_bare_return";
-
-/// Static `ASYNC` task with a bare `RETURN` under a valued payload.
-/// Takes the 1-based step number, the variable, and the tag.
-pub fn check_async_bare_return(step: usize, var: &str, tag: &TypeTag) -> Diagnostic {
-    let t = render_structural(tag);
-    let message = format!(
-        "step {step}: {KEYWORD_ASYNC} `${var}` declares {t} but task has a bare {KEYWORD_RETURN}; bare {KEYWORD_RETURN} is only a void exit"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_ASYNC_BARE_RETURN,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_STEP, &step.to_string()),
-            (FIELD_VAR, var),
-            (FIELD_DECLARES, &t),
-        ]),
-    )
-}
-
 pub const KEY_DSL_CHECK_ASYNC_VOID_YIELD: &str = "dsl.check.async_void_yield";
 
 /// Static `HANDLE<VOID>` task with a value `RETURN`. Takes the 1-based
@@ -1436,26 +746,6 @@ pub fn check_async_void_yield(step: usize, site: DefSite, ty: &TypeTag) -> Diagn
             (FIELD_STEP, &step.to_string()),
             (FIELD_LINE, &line.to_string()),
             (FIELD_YIELD, &t),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_ASYNC_NO_RETURN: &str = "dsl.check.async_no_return";
-
-/// Static `ASYNC` task with no value `RETURN` under a valued payload.
-/// Takes the 1-based step number, the variable, and the tag.
-pub fn check_async_no_return(step: usize, var: &str, tag: &TypeTag) -> Diagnostic {
-    let t = render_structural(tag);
-    let message = format!(
-        "step {step}: {KEYWORD_ASYNC} `${var}` declares {t} but task has no value {KEYWORD_RETURN}"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_ASYNC_NO_RETURN,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_STEP, &step.to_string()),
-            (FIELD_VAR, var),
-            (FIELD_DECLARES, &t),
         ]),
     )
 }
@@ -1491,344 +781,6 @@ pub fn check_async_return_mismatch(
     )
 }
 
-pub const KEY_DSL_CHECK_RETURN_OUTSIDE: &str = "dsl.check.return_outside";
-
-/// Static `RETURN` outside any function, task, or block. Takes the
-/// 1-based step number.
-pub fn check_return_outside(step: usize) -> Diagnostic {
-    let message = format!(
-        "step {step}: {KEYWORD_RETURN} outside function, {KEYWORD_ASYNC} task, or {KEYWORD_LET} block"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_RETURN_OUTSIDE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string())]),
-    )
-}
-
-pub const KEY_DSL_CHECK_RETURN_CROSSES_ASYNC: &str = "dsl.check.return_crosses_async";
-
-/// Static `RETURN` crossing an `ASYNC` statement boundary. Takes the
-/// 1-based step number.
-pub fn check_return_crosses_async(step: usize) -> Diagnostic {
-    let message = format!("step {step}: {KEYWORD_RETURN} cannot cross {KEYWORD_ASYNC} boundary");
-    Diagnostic::new(
-        KEY_DSL_CHECK_RETURN_CROSSES_ASYNC,
-        message,
-        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string())]),
-    )
-}
-
-pub const KEY_DSL_CHECK_UNDECLARED_SET: &str = "dsl.check.undeclared_set";
-
-/// Static mutation of an undeclared variable. Takes the 1-based step
-/// number and the key; quoting lives here.
-pub fn check_undeclared_set(step: usize, key: &str) -> Diagnostic {
-    let message = format!(
-        "step {step}: undeclared variable `${key}`: declare it first with {KEYWORD_LET} `${key}`: {KEYWORD_TYPE} = ..."
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_UNDECLARED_SET,
-        message,
-        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_KEY, key)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_MUTATE_CONST: &str = "dsl.check.mutate_const";
-
-/// Static mutation of a `CONST` binding. Takes the 1-based step number
-/// and the key; quoting lives here.
-pub fn check_mutate_const(step: usize, key: &str) -> Diagnostic {
-    let message = format!(
-        "step {step}: cannot mutate {KEYWORD_CONST} `{key}`: {KEYWORD_CONST} bindings are deeply immutable"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_MUTATE_CONST,
-        message,
-        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_KEY, key)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_ISOLATED_ALLOWLIST: &str = "dsl.check.isolated_allowlist";
-
-/// Static isolated allowlist outside `ISOLATED`. Takes the 1-based
-/// step number.
-pub fn check_isolated_allowlist(step: usize) -> Diagnostic {
-    let message = format!("step {step}: isolated allowlist outside {KEYWORD_ISOLATED}");
-    Diagnostic::new(
-        KEY_DSL_CHECK_ISOLATED_ALLOWLIST,
-        message,
-        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string())]),
-    )
-}
-
-pub const KEY_DSL_CHECK_REMOTE_UNKNOWN_VAR: &str = "dsl.check.remote_unknown_var";
-
-/// Static `REMOTE` use of a variable unknown outside. Takes the target
-/// and the key; quoting lives here.
-pub fn check_remote_unknown_var(target: &str, key: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_REMOTE} `{target}` uses unknown variable `${key}`");
-    Diagnostic::new(
-        KEY_DSL_CHECK_REMOTE_UNKNOWN_VAR,
-        message,
-        Diagnostic::make_fields(&[(FIELD_TARGET, target), (FIELD_KEY, key)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_REMOTE_UNDECLARED_ENV: &str = "dsl.check.remote_undeclared_env";
-
-/// Static `REMOTE` shipment of an undeclared environment variable.
-/// Takes the step position, scope label, target, and name.
-pub fn check_remote_undeclared_env(pos: &str, label: &str, target: &str, name: &str) -> Diagnostic {
-    let message = format!(
-        "{pos} in {label}: {KEYWORD_REMOTE} `{target}` ships undeclared environment variable `env:{name}`: declare it first with {KEYWORD_ENV} or {KEYWORD_INHERIT_ENV}"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_REMOTE_UNDECLARED_ENV,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_POS, pos),
-            (FIELD_SCOPE, label),
-            (FIELD_TARGET, target),
-            (FIELD_NAME, name),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_LIST_NOT_LIST: &str = "dsl.check.list_not_list";
-
-/// Static `LIST_APPEND` on a non-list. Takes the 1-based step number,
-/// the list variable, and the actual tag.
-pub fn check_list_not_list(step: usize, list: &str, actual: &TypeTag) -> Diagnostic {
-    let a = render_structural(actual);
-    let message = format!(
-        "step {step}: {KEYWORD_LIST_APPEND} `${list}`: variable is {a}, not {LIST_TYPE_NAME}"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_LIST_NOT_LIST,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_STEP, &step.to_string()),
-            (FIELD_LIST, list),
-            (FIELD_ACTUAL, &a),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_LIST_VOID_PUSH: &str = "dsl.check.list_void_push";
-
-/// Static `LIST_APPEND` of a `VOID` item. Takes the 1-based step
-/// number and the list variable.
-pub fn check_list_void_push(step: usize, list: &str) -> Diagnostic {
-    let message = format!(
-        "step {step}: {KEYWORD_LIST_APPEND} `${list}`: {VOID_TYPE_NAME} has no value to push"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_LIST_VOID_PUSH,
-        message,
-        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_LIST, list)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_PIPE_MISMATCH: &str = "dsl.check.pipe_mismatch";
-
-/// Static pipe binding to a non-`PIPE`. Takes the 1-based step number
-/// and the actual tag name.
-pub fn check_pipe_mismatch(step: usize, actual: &str) -> Diagnostic {
-    let message = format!("step {step}: TypeMismatch: expected `{PIPE_TYPE_NAME}`, got `{actual}`");
-    Diagnostic::new(
-        KEY_DSL_CHECK_PIPE_MISMATCH,
-        message,
-        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_ACTUAL, actual)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_MISSING_FIELD: &str = "dsl.check.missing_field";
-
-/// Static record shape missing a required field. Takes the context
-/// and the field name; quoting lives here.
-pub fn check_missing_field(ctx: &str, name: &str) -> Diagnostic {
-    let message = format!("{ctx}: missing field `{name}`");
-    Diagnostic::new(
-        KEY_DSL_CHECK_MISSING_FIELD,
-        message,
-        Diagnostic::make_fields(&[(FIELD_CTX, ctx), (FIELD_FIELD, name)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_RECORD_UNKNOWN_FIELD: &str = "dsl.check.record_unknown_field";
-
-/// Static record shape with an unknown field. Takes the context and
-/// the field name; quoting lives here.
-pub fn check_record_unknown_field(ctx: &str, name: &str) -> Diagnostic {
-    let message = format!("{ctx}: unknown field `{name}`");
-    Diagnostic::new(
-        KEY_DSL_CHECK_RECORD_UNKNOWN_FIELD,
-        message,
-        Diagnostic::make_fields(&[(FIELD_CTX, ctx), (FIELD_FIELD, name)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_BREAK_OUTSIDE_SWITCH: &str = "dsl.check.break_outside_switch";
-
-/// Static `BREAK` outside any loop or `SWITCH`. Takes the 1-based
-/// step number.
-pub fn check_break_outside_switch(step: usize) -> Diagnostic {
-    let message = format!("step {step}: {KEYWORD_BREAK} outside loop or {KEYWORD_SWITCH}");
-    Diagnostic::new(
-        KEY_DSL_CHECK_BREAK_OUTSIDE_SWITCH,
-        message,
-        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string())]),
-    )
-}
-
-pub const KEY_DSL_CHECK_FLOW_OUTSIDE_LOOP: &str = "dsl.check.flow_outside_loop";
-
-/// Static flow word outside any loop. Takes the 1-based step number
-/// and the word (`BREAK`/`CONTINUE`).
-pub fn check_flow_outside_loop(step: usize, word: &str) -> Diagnostic {
-    let message = format!("step {step}: {word} outside loop");
-    Diagnostic::new(
-        KEY_DSL_CHECK_FLOW_OUTSIDE_LOOP,
-        message,
-        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_FLOW, word)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_FLOW_CROSSES_FUNC: &str = "dsl.check.flow_crosses_func";
-
-/// Static flow word crossing a function boundary. Takes the 1-based
-/// step number, the word, and the function name.
-pub fn check_flow_crosses_func(step: usize, word: &str, name: &str) -> Diagnostic {
-    let message = format!("step {step}: {word} cannot cross function boundary (in {name}())");
-    Diagnostic::new(
-        KEY_DSL_CHECK_FLOW_CROSSES_FUNC,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_STEP, &step.to_string()),
-            (FIELD_FLOW, word),
-            (FIELD_FUNCTION, name),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_FLOW_CROSSES_BLOCK: &str = "dsl.check.flow_crosses_block";
-
-/// Static flow word crossing a block boundary. Takes the 1-based step
-/// number and the word.
-pub fn check_flow_crosses_block(step: usize, word: &str) -> Diagnostic {
-    let message = format!("step {step}: {word} cannot cross block boundary");
-    Diagnostic::new(
-        KEY_DSL_CHECK_FLOW_CROSSES_BLOCK,
-        message,
-        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_FLOW, word)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_FLOW_CROSSES_ASYNC: &str = "dsl.check.flow_crosses_async";
-
-/// Static flow word crossing an `ASYNC` boundary. Takes the 1-based
-/// step number and the word.
-pub fn check_flow_crosses_async(step: usize, word: &str) -> Diagnostic {
-    let message = format!("step {step}: {word} cannot cross {KEYWORD_ASYNC} boundary");
-    Diagnostic::new(
-        KEY_DSL_CHECK_FLOW_CROSSES_ASYNC,
-        message,
-        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string()), (FIELD_FLOW, word)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_ARG_VOID: &str = "dsl.check.arg_void";
-
-/// Static `VOID` argument where a value is required. Takes the
-/// context; the `VOID` wording lives here.
-pub fn check_arg_void(ctx: &str) -> Diagnostic {
-    let message = format!("{ctx}: {VOID_TYPE_NAME} has no value to pass");
-    Diagnostic::new(
-        KEY_DSL_CHECK_ARG_VOID,
-        message,
-        Diagnostic::make_fields(&[(FIELD_CTX, ctx)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_ANY_INTO_CONCRETE: &str = "dsl.check.any_into_concrete";
-
-/// Static untyped `ANY` flowing into a concrete parameter. Takes the
-/// context and the expected tag; rendering lives here.
-pub fn check_any_into_concrete(ctx: &str, expected: &TypeTag) -> Diagnostic {
-    let exp = render_structural(expected);
-    let message = format!(
-        "{ctx}: untyped ANY value flows into `{exp}` parameter; bind through {KEYWORD_LET} `$x`: `{exp}` first"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_ANY_INTO_CONCRETE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_CTX, ctx), (FIELD_EXPECTED, &exp)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_ASYNC_DECL_NOT_HANDLE: &str = "dsl.check.async_decl_not_handle";
-
-/// Static `ASYNC FUNC` without a `HANDLE` declaration. Takes the
-/// function key and the declared tag.
-pub fn check_async_decl_not_handle(key: &str, declared: &TypeTag) -> Diagnostic {
-    let d = render_structural(declared);
-    let message = format!(
-        "function `{key}` declares {d}, but {KEYWORD_ASYNC} {KEYWORD_FUNC} must declare {HANDLE_TYPE_NAME} or {HANDLE_TYPE_NAME}<T>"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_ASYNC_DECL_NOT_HANDLE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FUNCTION, key), (FIELD_DECLARES, &d)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_FUNC_FALLTHROUGH: &str = "dsl.check.func_fallthrough";
-
-/// Static function falling through with no `RETURN` on some path.
-/// Takes the function key and the declared tag.
-pub fn check_func_fallthrough(key: &str, declared: &TypeTag) -> Diagnostic {
-    let d = render_structural(declared);
-    let message = format!(
-        "function `{key}` declares {d} but may fall through with no {KEYWORD_RETURN} on some path"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_FUNC_FALLTHROUGH,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FUNCTION, key), (FIELD_DECLARES, &d)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_FUNC_NO_RETURN: &str = "dsl.check.func_no_return";
-
-/// Static function with no `RETURN` on any path. Takes the function
-/// key and the declared tag.
-pub fn check_func_no_return(key: &str, declared: &TypeTag) -> Diagnostic {
-    let d = render_structural(declared);
-    let message = format!("function `{key}` declares {d} but has no {KEYWORD_RETURN} on any path");
-    Diagnostic::new(
-        KEY_DSL_CHECK_FUNC_NO_RETURN,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FUNCTION, key), (FIELD_DECLARES, &d)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_FUNC_BARE_RETURN: &str = "dsl.check.func_bare_return";
-
-/// Static function with a bare `RETURN` under a valued declaration.
-/// Takes the function key and the declared tag.
-pub fn check_func_bare_return(key: &str, declared: &TypeTag) -> Diagnostic {
-    let d = render_structural(declared);
-    let message = format!(
-        "function `{key}` declares {d} but has a bare {KEYWORD_RETURN} on some path; bare {KEYWORD_RETURN} is only a void exit"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_FUNC_BARE_RETURN,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FUNCTION, key), (FIELD_DECLARES, &d)]),
-    )
-}
-
 pub const KEY_DSL_CHECK_FUNC_VOID_YIELD: &str = "dsl.check.func_void_yield";
 
 /// Static `VOID` function with a value `RETURN`. Takes the function
@@ -1847,21 +799,6 @@ pub fn check_func_void_yield(key: &str, site: DefSite, ty: &TypeTag) -> Diagnost
             (FIELD_LINE, &line.to_string()),
             (FIELD_YIELD, &t),
         ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_FUNC_NO_VALUE_RETURN: &str = "dsl.check.func_no_value_return";
-
-/// Static function with no value `RETURN` on any path. Takes the
-/// function key and the declared tag.
-pub fn check_func_no_value_return(key: &str, declared: &TypeTag) -> Diagnostic {
-    let d = render_structural(declared);
-    let message =
-        format!("function `{key}` declares {d} but has no value {KEYWORD_RETURN} on any path");
-    Diagnostic::new(
-        KEY_DSL_CHECK_FUNC_NO_VALUE_RETURN,
-        message,
-        Diagnostic::make_fields(&[(FIELD_FUNCTION, key), (FIELD_DECLARES, &d)]),
     )
 }
 
@@ -1893,39 +830,6 @@ pub fn check_func_return_mismatch(
     )
 }
 
-pub const KEY_DSL_CHECK_UNKNOWN_FUNCTION: &str = "dsl.check.unknown_function";
-
-/// Static unknown function with an import hint suffix. Takes the name
-/// and the hint (empty when no file exports the base); joining lives
-/// here.
-pub fn check_unknown_function(name: &str, hint: &str) -> Diagnostic {
-    let message = format!("unknown function `{name}`{hint}");
-    Diagnostic::new(
-        KEY_DSL_CHECK_UNKNOWN_FUNCTION,
-        message,
-        Diagnostic::make_fields(&[(FIELD_NAME, name), (FIELD_HINT, hint)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_CONST_NO_ALIAS_AT: &str = "dsl.check.const_no_alias_at";
-
-/// Static `CONST` read with no import alias exporting the name. Takes
-/// the step position, the qualified name, and the alias.
-pub fn check_const_no_alias_at(pos: &str, qualified: &str, alias: &str) -> Diagnostic {
-    let message = format!(
-        "{pos}: unknown {KEYWORD_CONST} `{qualified}`: no import alias `{alias}` exports that name"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_CONST_NO_ALIAS_AT,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_POS, pos),
-            (FIELD_NAME, qualified),
-            (FIELD_ALIAS, alias),
-        ]),
-    )
-}
-
 pub const KEY_DSL_CHECK_CONST_AMBIGUOUS_AT: &str = "dsl.check.const_ambiguous_at";
 
 /// Static ambiguous `CONST` alias. Takes the step position, alias,
@@ -1945,272 +849,6 @@ pub fn check_const_ambiguous_at(
         KEY_DSL_CHECK_CONST_AMBIGUOUS_AT,
         message,
         Diagnostic::make_fields(&[(FIELD_POS, pos), (FIELD_ALIAS, alias), (FIELD_NAME, name)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_CONST_IS_LET_AT: &str = "dsl.check.const_is_let_at";
-
-/// Static `LET` binding read as `CONST`. Takes the step position and
-/// the qualified name.
-pub fn check_const_is_let_at(pos: &str, qualified: &str) -> Diagnostic {
-    let message = format!(
-        "{pos}: `{qualified}` is a {KEYWORD_LET} binding and cannot be exported: only {KEYWORD_CONST} bindings cross the module boundary"
-    );
-    Diagnostic::new(
-        KEY_DSL_CHECK_CONST_IS_LET_AT,
-        message,
-        Diagnostic::make_fields(&[(FIELD_POS, pos), (FIELD_NAME, qualified)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_CONST_HINTED_AT: &str = "dsl.check.const_hinted_at";
-
-/// Static unknown `CONST` with a resolution hint. Takes the step
-/// position, the qualified name, and the hint.
-pub fn check_const_hinted_at(pos: &str, qualified: &str, hint: &str) -> Diagnostic {
-    let message = format!("{pos}: unknown {KEYWORD_CONST} `{qualified}`: {hint}");
-    Diagnostic::new(
-        KEY_DSL_CHECK_CONST_HINTED_AT,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_POS, pos),
-            (FIELD_NAME, qualified),
-            (FIELD_HINT, hint),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_CALL_ARITY_EXACT: &str = "dsl.check.call_arity_exact";
-
-/// Static call arity (exact). Takes the 1-based step number, the base
-/// name, the expected total, and the count.
-pub fn check_call_arity_exact(step: usize, display: &str, total: usize, got: usize) -> Diagnostic {
-    let message = format!("step {step}: {display}() expects {total} argument(s), got {got}");
-    Diagnostic::new(
-        KEY_DSL_CHECK_CALL_ARITY_EXACT,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_STEP, &step.to_string()),
-            (FIELD_FUNCTION, display),
-            (FIELD_EXPECTED, &total.to_string()),
-            (FIELD_GOT, &got.to_string()),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_CALL_ARITY_RANGE: &str = "dsl.check.call_arity_range";
-
-/// Static call arity (range). Takes the 1-based step number, the base
-/// name, min, max, and the count.
-pub fn check_call_arity_range(
-    step: usize,
-    display: &str,
-    min: usize,
-    max: usize,
-    got: usize,
-) -> Diagnostic {
-    let message = format!("step {step}: {display}() expects {min} to {max} argument(s), got {got}");
-    Diagnostic::new(
-        KEY_DSL_CHECK_CALL_ARITY_RANGE,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_STEP, &step.to_string()),
-            (FIELD_FUNCTION, display),
-            (FIELD_MIN, &min.to_string()),
-            (FIELD_MAX, &max.to_string()),
-            (FIELD_GOT, &got.to_string()),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_APPLY_ARITY_EXACT: &str = "dsl.check.apply_arity_exact";
-
-/// Static checked-call arity (exact) with an optional RPN position.
-/// Takes the location prefix, the base name, the expected total, and
-/// the count.
-pub fn check_apply_arity_exact(
-    prefix: &str,
-    display: &str,
-    total: usize,
-    got: usize,
-) -> Diagnostic {
-    let message = format!("{prefix}{display}() expects {total} argument(s), got {got}");
-    Diagnostic::new(
-        KEY_DSL_CHECK_APPLY_ARITY_EXACT,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_PREFIX, prefix),
-            (FIELD_FUNCTION, display),
-            (FIELD_EXPECTED, &total.to_string()),
-            (FIELD_GOT, &got.to_string()),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_APPLY_ARITY_RANGE: &str = "dsl.check.apply_arity_range";
-
-/// Static checked-call arity (range) with an optional RPN position.
-/// Takes the location prefix, the base name, min, max, and the count.
-pub fn check_apply_arity_range(
-    prefix: &str,
-    display: &str,
-    min: usize,
-    max: usize,
-    got: usize,
-) -> Diagnostic {
-    let message = format!("{prefix}{display}() expects {min} to {max} argument(s), got {got}");
-    Diagnostic::new(
-        KEY_DSL_CHECK_APPLY_ARITY_RANGE,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_PREFIX, prefix),
-            (FIELD_FUNCTION, display),
-            (FIELD_MIN, &min.to_string()),
-            (FIELD_MAX, &max.to_string()),
-            (FIELD_GOT, &got.to_string()),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_CALL_ARG_ALLOWED: &str = "dsl.check.call_arg_allowed";
-
-/// Static checked-call closed-set miss. Takes the argument context,
-/// the allowed values, and the rendered literal; joining lives here.
-pub fn check_call_arg_allowed(pat: &str, allowed: &[&str], text: &str) -> Diagnostic {
-    let joined = allowed.join(", ");
-    let message = format!("{pat} must be one of: {joined}, got {text:?}");
-    Diagnostic::new(
-        KEY_DSL_CHECK_CALL_ARG_ALLOWED,
-        message,
-        Diagnostic::make_fields(&[
-            (FIELD_CTX, pat),
-            (FIELD_ALLOWED, &joined),
-            (FIELD_GOT, text),
-        ]),
-    )
-}
-
-pub const KEY_DSL_CHECK_VOID_IN_ARITHMETIC: &str = "dsl.check.void_in_arithmetic";
-
-/// Static `VOID` in arithmetic. Takes the location prefix (possibly
-/// empty in RPN contexts).
-pub fn check_void_in_arithmetic(prefix: &str) -> Diagnostic {
-    let message = format!("{prefix}{VOID_TYPE_NAME} has no value in arithmetic");
-    Diagnostic::new(
-        KEY_DSL_CHECK_VOID_IN_ARITHMETIC,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_ARITHMETIC_TYPE: &str = "dsl.check.arithmetic_type";
-
-/// Static non-numeric arithmetic. Takes the location prefix.
-pub fn check_arithmetic_type(prefix: &str) -> Diagnostic {
-    let message = format!("{prefix}Type Error: arithmetic requires Int or Float");
-    Diagnostic::new(
-        KEY_DSL_CHECK_ARITHMETIC_TYPE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_VOID_TO_NEGATE: &str = "dsl.check.void_to_negate";
-
-/// Static `VOID` under unary negation. Takes the location prefix.
-pub fn check_void_to_negate(prefix: &str) -> Diagnostic {
-    let message = format!("{prefix}{VOID_TYPE_NAME} has no value to negate");
-    Diagnostic::new(
-        KEY_DSL_CHECK_VOID_TO_NEGATE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_NEGATE_TYPE: &str = "dsl.check.negate_type";
-
-/// Static non-numeric unary negation. Takes the location prefix and
-/// the actual type name.
-pub fn check_negate_type(prefix: &str, actual: &str) -> Diagnostic {
-    let message = format!("{prefix}Type Error: unary '-' requires Int or Float, got {actual}");
-    Diagnostic::new(
-        KEY_DSL_CHECK_NEGATE_TYPE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix), (FIELD_ACTUAL, actual)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_VOID_TO_COMPARE: &str = "dsl.check.void_to_compare";
-
-/// Static `VOID` in an ordering comparison. Takes the location
-/// prefix.
-pub fn check_void_to_compare(prefix: &str) -> Diagnostic {
-    let message = format!("{prefix}{VOID_TYPE_NAME} has no value to compare");
-    Diagnostic::new(
-        KEY_DSL_CHECK_VOID_TO_COMPARE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_ORDERING_TYPE: &str = "dsl.check.ordering_type";
-
-/// Static non-numeric ordering comparison. Takes the location prefix.
-pub fn check_ordering_type(prefix: &str) -> Diagnostic {
-    let message = format!("{prefix}Type Error: ordering comparison requires Int or Float");
-    Diagnostic::new(
-        KEY_DSL_CHECK_ORDERING_TYPE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PREFIX, prefix)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_RPN_UNDERFLOW: &str = "dsl.check.rpn_underflow";
-
-/// Static RPN stack underflow. Parameterless: an internal invariant,
-/// never user input.
-pub fn check_rpn_underflow() -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_CHECK_RPN_UNDERFLOW,
-        "internal error: RPN stack underflow".to_string(),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_CHECK_RPN_LEFTOVER: &str = "dsl.check.rpn_leftover";
-
-/// Static RPN stack with leftover values. Takes the count.
-pub fn check_rpn_leftover(count: usize) -> Diagnostic {
-    let message = format!("internal error: RPN stack left {count} values");
-    Diagnostic::new(
-        KEY_DSL_CHECK_RPN_LEFTOVER,
-        message,
-        Diagnostic::make_fields(&[(FIELD_COUNT, &count.to_string())]),
-    )
-}
-
-pub const KEY_DSL_CHECK_BLOCK_FALLTHROUGH: &str = "dsl.check.block_fallthrough";
-
-/// Static block falling through with no `RETURN` on some path. Takes
-/// the step position.
-pub fn check_block_fallthrough(pos: &str) -> Diagnostic {
-    let message = format!("{pos}: block may fall through with no {KEYWORD_RETURN} on some path");
-    Diagnostic::new(
-        KEY_DSL_CHECK_BLOCK_FALLTHROUGH,
-        message,
-        Diagnostic::make_fields(&[(FIELD_POS, pos)]),
-    )
-}
-
-pub const KEY_DSL_CHECK_VOID_NO_VALUE: &str = "dsl.check.void_no_value";
-
-/// Static `VOID` where a template value is required. Parameterless:
-/// fixed wording, shared by map and list literals.
-pub fn check_void_no_value() -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_CHECK_VOID_NO_VALUE,
-        "VOID has no value to pass".to_string(),
-        Diagnostic::make_fields(&[]),
     )
 }
 
