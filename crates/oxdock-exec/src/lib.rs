@@ -25,8 +25,8 @@ pub mod capture;
 /// live-pipe, async, task, and await guards, assertion
 /// guards, math, with-io, stdin, flow, and capture guards,
 /// for-loop, std type, serialization, load, text, json
-/// handle, func registry, and mcp guards, the keyed exit
-/// request, and the chunk-read failure.
+/// handle, func registry, mcp, and import load guards,
+/// the keyed exit request, and the chunk-read failure.
 ///
 /// Internal detail, not a stable public surface.
 #[doc(hidden)]

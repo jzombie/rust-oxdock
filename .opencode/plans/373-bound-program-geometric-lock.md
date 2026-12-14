@@ -3690,3 +3690,74 @@ for iteration declarations:
   `cargo clippy --workspace --all-targets --all-features
   -D warnings` clean, `RUSTDOCFLAGS="-D warnings" cargo
   doc --workspace --no-deps` clean.
+- Applied the §8.51 review follow-ups: the populated-tail
+  `mcp_call_failed` pins now assert exact message equality
+  (reason plus both tail sections with the live `out` and
+  `err` bodies), and `tail_chars` carries a multi-byte
+  UTF-8 pin (`tail_chars("aé中🦀", 2)` equals `"中🦀"`)
+  proving the char-boundary contract.
+
+### 8.52 Thirtieth migration cut: import load guards into oxdock-exec (done, uncommitted)
+
+- Moved six key plus constructor pairs from one core
+  slice in `crates/oxdock-core/src/exec/diagnostics.rs`
+  into one contiguous block in the
+  `crates/oxdock-exec/src/diagnostics.rs` owner: the
+  import load guards (`cycle`, joining the resolution
+  chain with ` -> `; `depth_limit`; `not_found`, failing
+  closed on files that must exist when the run starts;
+  `cannot_resolve` plus `cannot_read`, each flattening an
+  inner `Diagnostic` reason into the message and the
+  `reason` field; plus `bad_utf8`, rendering a
+  `std::str::Utf8Error` leaf inline). Every
+  `super::diagnostics::import_*` path for this block
+  resolves unchanged through the core re-export. All six
+  moves are byte-identical with zero retargets: the block
+  names no `super::` item and no parser item. The executor
+  now owns three hundred fifty-six keys with sixty-seven
+  field keys. Added one structured field key mirror in
+  the executor to cover the moved block (`chain`),
+  matching the core spelling. `FIELD_MAX`, `FIELD_PATH`,
+  `FIELD_REASON`, and `KEYWORD_IMPORT` already existed.
+  Core keeps its own spellings for the remaining
+  constructors, including `FIELD_CHAIN` for the
+  binder-owned `alias_cycle`, so the move orphans nothing.
+  No cross-crate invariant exists because core builds
+  these diagnostics only through the re-exported
+  constructors. `import_parse_failed` stays in core with
+  a documented reason: it takes `&ParseError`, and the
+  executor never names the parser crate.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_exec::diagnostics`, alongside the existing
+  re-exports. The moved definitions are deleted from core.
+  Core message coverage now resolves through the re-export.
+- Broadened the executor module, crate, and core facade
+  summaries from `mcp guards, the keyed` to `mcp, and
+  import load guards, the keyed` so the new block shares
+  one label.
+- Tests in the executor: `executor_diagnostic_keys_are_distinct`
+  asserts all three hundred fifty-six owned keys are
+  listed and pairwise distinct, and the new
+  `eval_import_load_messages_render_at_owner` asserts the
+  exact message plus structured fields for every one of
+  the six constructors (live-`Utf8Error` pin built from a
+  runtime `[b'a', 0xFF, b'b']` vector so clippy's
+  `invalid_from_utf8` literal lint stays silent, with exact
+  message equality against the rendered `err` text plus
+  the `reason`-field pin; `reason`-field pins on both
+  flattening ctors proving the inner chain rides the
+  field, `source().is_none()` pins on all six, no
+  parameterless ctors in this block).
+  The choke-point audit needs no new entry and the
+  fitness test needs no edit, per the §8.25 precedent.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 41 passed,
+  integration 1 passed), `cargo test -p oxdock-core --lib`
+  851 passed 0 failed, `cargo test -p oxdock-core --test
+  architectural_fitness` 22 passed,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test --workspace --tests --no-fail-fast`
+  green 3215 passed 0 failed,
+  `cargo clippy --workspace --all-targets --all-features
+  -D warnings` clean, `RUSTDOCFLAGS="-D warnings" cargo
+  doc --workspace --no-deps` clean.

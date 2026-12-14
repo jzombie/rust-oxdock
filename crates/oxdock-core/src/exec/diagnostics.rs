@@ -10,10 +10,10 @@ use oxdock_diagnostics::Diagnostic;
 use oxdock_parser::template::bare_sigil_error;
 use oxdock_parser::{
     ANY_TYPE_NAME, Field, HANDLE_TYPE_NAME, KEYWORD_ASYNC, KEYWORD_AWAIT, KEYWORD_BREAK,
-    KEYWORD_CONST, KEYWORD_ENV, KEYWORD_EXPORT, KEYWORD_FUNC, KEYWORD_IMPORT,
-    KEYWORD_INHERIT_ENV, KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_REMOTE,
-    KEYWORD_RETURN, KEYWORD_SWITCH, KEYWORD_TYPE, LIST_TYPE_NAME, MAP_TYPE_NAME, PIPE_TYPE_NAME,
-    ParseError, Spelled, TypeTag, VOID_TYPE_NAME, render_structural,
+    KEYWORD_CONST, KEYWORD_ENV, KEYWORD_EXPORT, KEYWORD_FUNC, KEYWORD_IMPORT, KEYWORD_INHERIT_ENV,
+    KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_REMOTE, KEYWORD_RETURN,
+    KEYWORD_SWITCH, KEYWORD_TYPE, LIST_TYPE_NAME, MAP_TYPE_NAME, PIPE_TYPE_NAME, ParseError,
+    Spelled, TypeTag, VOID_TYPE_NAME, render_structural,
 };
 
 use super::type_binder::DefSite;
@@ -28,8 +28,8 @@ use super::type_binder::DefSite;
 // task-cap guards, live-pipe, async, task, and await guards,
 // assertion guards, math, with-io, stdin, flow, and capture
 // guards, for-loop, std type, serialization, load, text,
-// json handle, func registry, and mcp guards live in the
-// `oxdock-exec`
+// json handle, func registry, mcp, and import load guards
+// live in the `oxdock-exec`
 // diagnostics owner. The
 // re-exports keep every `super::diagnostics::*` path (including the
 // macro-generated `::oxdock_core::exec::diagnostics::` paths)
@@ -140,8 +140,10 @@ pub use oxdock_exec::diagnostics::{
     KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE, KEY_DSL_FUNC_ARG_MUST_BE_STRING,
     KEY_DSL_FUNC_DESCRIBE_UNQUALIFIED, KEY_DSL_FUNC_DUPLICATE_IN_SCOPE,
     KEY_DSL_FUNC_EXPORT_UNKNOWN, KEY_DSL_FUNC_PLACEHOLDER_UNKNOWN, KEY_DSL_FUNC_SHADOW_RESERVED,
-    KEY_DSL_FUNC_UNKNOWN, KEY_DSL_FUNC_ZERO_VALUE_MISSING, KEY_DSL_IMPORT_CONST_FORWARD_FAILED,
-    KEY_DSL_IMPORT_FLOW_CROSSES_BOUNDARY, KEY_DSL_JSON_HANDLE_ENCODE_NEEDS_HANDLE,
+    KEY_DSL_FUNC_UNKNOWN, KEY_DSL_FUNC_ZERO_VALUE_MISSING, KEY_DSL_IMPORT_BAD_UTF8,
+    KEY_DSL_IMPORT_CANNOT_READ, KEY_DSL_IMPORT_CANNOT_RESOLVE, KEY_DSL_IMPORT_CONST_FORWARD_FAILED,
+    KEY_DSL_IMPORT_CYCLE, KEY_DSL_IMPORT_DEPTH_LIMIT, KEY_DSL_IMPORT_FLOW_CROSSES_BOUNDARY,
+    KEY_DSL_IMPORT_NOT_FOUND, KEY_DSL_JSON_HANDLE_ENCODE_NEEDS_HANDLE,
     KEY_DSL_JSON_HANDLE_EXACT_SHAPE, KEY_DSL_JSON_HANDLE_NEEDS_OBJECT,
     KEY_DSL_JSON_HANDLE_TASK_ID_POSITIVE, KEY_DSL_MCP_BREAK_OUTSIDE_LOOP, KEY_DSL_MCP_CALL_FAILED,
     KEY_DSL_MCP_CONTINUE_OUTSIDE_LOOP, KEY_DSL_MCP_EXPORT_TYPE_UNKNOWN,
@@ -269,10 +271,11 @@ pub use oxdock_exec::diagnostics::{
     func_arg_must_be_handle, func_arg_must_be_one_of, func_arg_must_be_pipe,
     func_arg_must_be_semaphore, func_arg_must_be_string, func_describe_unqualified,
     func_duplicate_in_scope, func_export_unknown, func_placeholder_unknown, func_shadow_reserved,
-    func_unknown, func_zero_value_missing, import_const_forward_failed,
-    import_flow_crosses_boundary, json_handle_encode_needs_handle, json_handle_exact_shape,
-    json_handle_needs_object, json_handle_task_id_positive, mcp_break_outside_loop,
-    mcp_call_failed, mcp_continue_outside_loop, mcp_export_type_unknown,
+    func_unknown, func_zero_value_missing, import_bad_utf8, import_cannot_read,
+    import_cannot_resolve, import_const_forward_failed, import_cycle, import_depth_limit,
+    import_flow_crosses_boundary, import_not_found, json_handle_encode_needs_handle,
+    json_handle_exact_shape, json_handle_needs_object, json_handle_task_id_positive,
+    mcp_break_outside_loop, mcp_call_failed, mcp_continue_outside_loop, mcp_export_type_unknown,
     mcp_return_outside_function, mcp_unknown_tool, std_assert_lock_poisoned,
     std_base64_decode_failed, std_base64_decode_needs_string, std_base64_decode_not_utf8,
     std_base64_encode_needs_string, std_bool_cannot_coerce, std_bool_needs_bool_or_string,
@@ -768,90 +771,6 @@ pub fn typing_harvest_collision(name: &str, existing: &str, target: &str) -> Dia
             (FIELD_EXISTING, existing),
             (FIELD_TARGET, target),
         ]),
-    )
-}
-
-pub const KEY_DSL_IMPORT_CYCLE: &str = "dsl.import.cycle";
-
-/// IMPORT cycle through already-loading files. Takes the resolution
-/// chain including the repeated key; joining lives here.
-pub fn import_cycle(chain: &[String]) -> Diagnostic {
-    let joined = chain.join(" -> ");
-    let message = format!("{KEYWORD_IMPORT} cycle detected: {joined}");
-    Diagnostic::new(
-        KEY_DSL_IMPORT_CYCLE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_CHAIN, &joined)]),
-    )
-}
-
-pub const KEY_DSL_IMPORT_DEPTH_LIMIT: &str = "dsl.import.depth_limit";
-
-/// IMPORT nesting deeper than the cap. Takes the cap and the path
-/// that exceeded it.
-pub fn import_depth_limit(max: usize, path: &str) -> Diagnostic {
-    let message = format!("{KEYWORD_IMPORT} depth limit exceeded ({max}): `{path}`");
-    Diagnostic::new(
-        KEY_DSL_IMPORT_DEPTH_LIMIT,
-        message,
-        Diagnostic::make_fields(&[(FIELD_MAX, &max.to_string()), (FIELD_PATH, path)]),
-    )
-}
-
-pub const KEY_DSL_IMPORT_NOT_FOUND: &str = "dsl.import.not_found";
-
-/// IMPORT naming a file that does not exist at run start.
-pub fn import_not_found(path: &str) -> Diagnostic {
-    let message = format!(
-        "{KEYWORD_IMPORT} `{path}` not found: the file must exist when the run starts (generated imports are not supported)"
-    );
-    Diagnostic::new(
-        KEY_DSL_IMPORT_NOT_FOUND,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path)]),
-    )
-}
-
-pub const KEY_DSL_IMPORT_CANNOT_RESOLVE: &str = "dsl.import.cannot_resolve";
-
-/// IMPORT path that cannot be resolved. Takes the underlying
-/// failure; `{reason:#}` formatting lives here so call sites stay
-/// `format!`-free.
-pub fn import_cannot_resolve(path: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = flatten_chain(reason);
-    let message = format!("{KEYWORD_IMPORT} `{path}` cannot be resolved: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_IMPORT_CANNOT_RESOLVE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_IMPORT_CANNOT_READ: &str = "dsl.import.cannot_read";
-
-/// IMPORT file that cannot be read.
-pub fn import_cannot_read(path: &str, reason: &Diagnostic) -> Diagnostic {
-    let reason_text = flatten_chain(reason);
-    let message = format!("{KEYWORD_IMPORT} `{path}` cannot be read: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_IMPORT_CANNOT_READ,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
-    )
-}
-
-pub const KEY_DSL_IMPORT_BAD_UTF8: &str = "dsl.import.bad_utf8";
-
-/// IMPORT file that is not valid UTF-8. Takes the decoding failure
-/// directly: `Utf8Error` is a leaf, so `{reason}` matches the retired
-/// anyhow-chain bytes exactly.
-pub fn import_bad_utf8(path: &str, reason: &std::str::Utf8Error) -> Diagnostic {
-    let reason_text = format!("{reason}");
-    let message = format!("{KEYWORD_IMPORT} `{path}` is not valid UTF-8: {reason_text}");
-    Diagnostic::new(
-        KEY_DSL_IMPORT_BAD_UTF8,
-        message,
-        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
     )
 }
 

@@ -8,8 +8,8 @@
 //! async, task, and await guards, assertion guards, math,
 //! with-io, stdin, flow, and capture guards, for-loop,
 //! std type, serialization, load, text, json handle,
-//! func registry, and mcp guards, the keyed pipeline exit
-//! request, and the chunk-read failure.
+//! func registry, mcp, and import load guards, the keyed
+//! pipeline exit request, and the chunk-read failure.
 //!
 //! One constructor per failure shape. Stable keys, structured
 //! fields, and whole-sentence templates. Call sites pass decoded
@@ -47,6 +47,7 @@ const FIELD_ALLOWED: &str = "allowed";
 const FIELD_ARGV: &str = "argv";
 const FIELD_BUDGET: &str = "budget";
 const FIELD_CAP: &str = "cap";
+const FIELD_CHAIN: &str = "chain";
 const FIELD_CHILD: &str = "child";
 const FIELD_CODE: &str = "code";
 const FIELD_COMMAND: &str = "command";
@@ -5415,6 +5416,90 @@ pub fn mcp_call_failed(reason: &Diagnostic, stdout: &str, stderr: &str) -> Diagn
     )
 }
 
+pub const KEY_DSL_IMPORT_CYCLE: &str = "dsl.import.cycle";
+
+/// IMPORT cycle through already-loading files. Takes the resolution
+/// chain including the repeated key; joining lives here.
+pub fn import_cycle(chain: &[String]) -> Diagnostic {
+    let joined = chain.join(" -> ");
+    let message = format!("{KEYWORD_IMPORT} cycle detected: {joined}");
+    Diagnostic::new(
+        KEY_DSL_IMPORT_CYCLE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_CHAIN, &joined)]),
+    )
+}
+
+pub const KEY_DSL_IMPORT_DEPTH_LIMIT: &str = "dsl.import.depth_limit";
+
+/// IMPORT nesting deeper than the cap. Takes the cap and the path
+/// that exceeded it.
+pub fn import_depth_limit(max: usize, path: &str) -> Diagnostic {
+    let message = format!("{KEYWORD_IMPORT} depth limit exceeded ({max}): `{path}`");
+    Diagnostic::new(
+        KEY_DSL_IMPORT_DEPTH_LIMIT,
+        message,
+        Diagnostic::make_fields(&[(FIELD_MAX, &max.to_string()), (FIELD_PATH, path)]),
+    )
+}
+
+pub const KEY_DSL_IMPORT_NOT_FOUND: &str = "dsl.import.not_found";
+
+/// IMPORT naming a file that does not exist at run start.
+pub fn import_not_found(path: &str) -> Diagnostic {
+    let message = format!(
+        "{KEYWORD_IMPORT} `{path}` not found: the file must exist when the run starts (generated imports are not supported)"
+    );
+    Diagnostic::new(
+        KEY_DSL_IMPORT_NOT_FOUND,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path)]),
+    )
+}
+
+pub const KEY_DSL_IMPORT_CANNOT_RESOLVE: &str = "dsl.import.cannot_resolve";
+
+/// IMPORT path that cannot be resolved. Takes the underlying
+/// failure; `{reason:#}` formatting lives here so call sites stay
+/// `format!`-free.
+pub fn import_cannot_resolve(path: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    let message = format!("{KEYWORD_IMPORT} `{path}` cannot be resolved: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_IMPORT_CANNOT_RESOLVE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_IMPORT_CANNOT_READ: &str = "dsl.import.cannot_read";
+
+/// IMPORT file that cannot be read.
+pub fn import_cannot_read(path: &str, reason: &Diagnostic) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    let message = format!("{KEYWORD_IMPORT} `{path}` cannot be read: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_IMPORT_CANNOT_READ,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
+    )
+}
+
+pub const KEY_DSL_IMPORT_BAD_UTF8: &str = "dsl.import.bad_utf8";
+
+/// IMPORT file that is not valid UTF-8. Takes the decoding failure
+/// directly: `Utf8Error` is a leaf, so `{reason}` matches the retired
+/// anyhow-chain bytes exactly.
+pub fn import_bad_utf8(path: &str, reason: &std::str::Utf8Error) -> Diagnostic {
+    let reason_text = format!("{reason}");
+    let message = format!("{KEYWORD_IMPORT} `{path}` is not valid UTF-8: {reason_text}");
+    Diagnostic::new(
+        KEY_DSL_IMPORT_BAD_UTF8,
+        message,
+        Diagnostic::make_fields(&[(FIELD_PATH, path), (FIELD_REASON, &reason_text)]),
+    )
+}
+
 /// Stable key for the pipeline `EXIT` request diagnostic. Single
 /// spelling: the ctor and the code predicate reference this, never
 /// literals, so a key rename is one edit.
@@ -5860,6 +5945,12 @@ mod tests {
             KEY_DSL_MCP_RETURN_OUTSIDE_FUNCTION,
             KEY_DSL_MCP_UNKNOWN_TOOL,
             KEY_DSL_MCP_CALL_FAILED,
+            KEY_DSL_IMPORT_CYCLE,
+            KEY_DSL_IMPORT_DEPTH_LIMIT,
+            KEY_DSL_IMPORT_NOT_FOUND,
+            KEY_DSL_IMPORT_CANNOT_RESOLVE,
+            KEY_DSL_IMPORT_CANNOT_READ,
+            KEY_DSL_IMPORT_BAD_UTF8,
         ];
         keys.sort_unstable();
         let before = keys.len();
@@ -5867,8 +5958,8 @@ mod tests {
         assert_eq!(keys.len(), before, "every owned key is distinct");
         assert_eq!(
             keys.len(),
-            350,
-            "all three hundred fifty owned keys are listed"
+            356,
+            "all three hundred fifty-six owned keys are listed"
         );
     }
 
@@ -9143,6 +9234,73 @@ mod tests {
         assert_eq!(tail_chars("abcdef", 3), "def");
         assert_eq!(tail_chars("ab", 5), "ab");
         assert_eq!(tail_chars("aé中🦀", 2), "中🦀");
+    }
+
+    #[test]
+    fn eval_import_load_messages_render_at_owner() {
+        use std::error::Error as _;
+
+        let diag = import_cycle(&["a".to_string(), "b".to_string(), "a".to_string()]);
+        assert_eq!(diag.key(), KEY_DSL_IMPORT_CYCLE);
+        assert_eq!(diag.message(), "IMPORT cycle detected: a -> b -> a");
+        assert_eq!(field(&diag, "chain"), "a -> b -> a");
+        assert!(diag.source().is_none());
+
+        let diag = import_depth_limit(8, "p");
+        assert_eq!(diag.key(), KEY_DSL_IMPORT_DEPTH_LIMIT);
+        assert_eq!(diag.message(), "IMPORT depth limit exceeded (8): `p`");
+        assert_eq!(field(&diag, "max"), "8");
+        assert_eq!(field(&diag, "path"), "p");
+        assert!(diag.source().is_none());
+
+        let diag = import_not_found("p");
+        assert_eq!(diag.key(), KEY_DSL_IMPORT_NOT_FOUND);
+        assert_eq!(
+            diag.message(),
+            "IMPORT `p` not found: the file must exist when the run starts (generated imports are not supported)"
+        );
+        assert_eq!(field(&diag, "path"), "p");
+        assert!(diag.source().is_none());
+
+        let inner = import_not_found("q");
+        let diag = import_cannot_resolve("p", &inner);
+        assert_eq!(diag.key(), KEY_DSL_IMPORT_CANNOT_RESOLVE);
+        assert_eq!(
+            diag.message(),
+            "IMPORT `p` cannot be resolved: IMPORT `q` not found: the file must exist when the run starts (generated imports are not supported)"
+        );
+        assert_eq!(field(&diag, "path"), "p");
+        assert_eq!(
+            field(&diag, "reason"),
+            "IMPORT `q` not found: the file must exist when the run starts (generated imports are not supported)"
+        );
+        assert!(diag.source().is_none());
+
+        let diag = import_cannot_read("p", &inner);
+        assert_eq!(diag.key(), KEY_DSL_IMPORT_CANNOT_READ);
+        assert_eq!(
+            diag.message(),
+            "IMPORT `p` cannot be read: IMPORT `q` not found: the file must exist when the run starts (generated imports are not supported)"
+        );
+        assert_eq!(field(&diag, "path"), "p");
+        assert_eq!(
+            field(&diag, "reason"),
+            "IMPORT `q` not found: the file must exist when the run starts (generated imports are not supported)"
+        );
+        assert!(diag.source().is_none());
+
+        let bytes = vec![b'a', 0xFF, b'b'];
+        let err = std::str::from_utf8(&bytes).expect_err("0xFF is never valid UTF-8");
+        let err_text = format!("{err}");
+        let diag = import_bad_utf8("p", &err);
+        assert_eq!(diag.key(), KEY_DSL_IMPORT_BAD_UTF8);
+        assert_eq!(
+            diag.message(),
+            format!("IMPORT `p` is not valid UTF-8: {err_text}")
+        );
+        assert_eq!(field(&diag, "path"), "p");
+        assert_eq!(field(&diag, "reason"), err_text);
+        assert!(diag.source().is_none());
     }
 
     #[test]
