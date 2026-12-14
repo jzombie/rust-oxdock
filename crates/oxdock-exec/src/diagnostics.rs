@@ -7,8 +7,8 @@
 //! compare, lookup, path, and task-cap guards, live-pipe,
 //! async, task, and await guards, assertion guards, math,
 //! with-io, stdin, flow, and capture guards, for-loop,
-//! std type, serialization, load, text, and json handle
-//! guards, func registry guards, the keyed pipeline exit
+//! std type, serialization, load, text, json handle,
+//! func registry, and mcp guards, the keyed pipeline exit
 //! request, and the chunk-read failure.
 //!
 //! One constructor per failure shape. Stable keys, structured
@@ -103,6 +103,7 @@ const FIELD_SUGGESTION: &str = "suggestion";
 const FIELD_TARGET: &str = "target";
 const FIELD_TASK: &str = "task";
 const FIELD_TO: &str = "to";
+const FIELD_TOOL: &str = "tool";
 const FIELD_VALUE: &str = "value";
 const FIELD_VAR: &str = "var";
 const FIELD_VERB: &str = "verb";
@@ -5306,6 +5307,114 @@ pub fn func_unknown(name: &str) -> Diagnostic {
     )
 }
 
+/// Last `n` chars of `s` on a char boundary. Error messages carry
+/// tails, never whole buffers. Single owner: the MCP call-failure
+/// template below is the only user.
+pub fn tail_chars(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_string();
+    }
+    s.chars()
+        .rev()
+        .take(n)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+pub const KEY_DSL_MCP_EXPORT_TYPE_UNKNOWN: &str = "dsl.mcp.export_type_unknown";
+
+/// MCP init `EXPORT TYPE` naming neither a local `TYPE` nor an
+/// imported file's export. Takes the exported name; quoting lives
+/// here.
+pub fn mcp_export_type_unknown(name: &str) -> Diagnostic {
+    let message = format!(
+        "{KEYWORD_EXPORT} {KEYWORD_TYPE} `{name}` matches no local {KEYWORD_TYPE} and no imported file exports it"
+    );
+    Diagnostic::new(
+        KEY_DSL_MCP_EXPORT_TYPE_UNKNOWN,
+        message,
+        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
+    )
+}
+
+pub const KEY_DSL_MCP_BREAK_OUTSIDE_LOOP: &str = "dsl.mcp.break_outside_loop";
+
+/// MCP linear init hit `BREAK` outside any loop. Takes the 1-based
+/// step number, matching the core runtime `step N` convention.
+pub fn mcp_break_outside_loop(step: usize) -> Diagnostic {
+    let message = format!("step {step}: {KEYWORD_BREAK} outside loop");
+    Diagnostic::new(
+        KEY_DSL_MCP_BREAK_OUTSIDE_LOOP,
+        message,
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string())]),
+    )
+}
+
+pub const KEY_DSL_MCP_CONTINUE_OUTSIDE_LOOP: &str = "dsl.mcp.continue_outside_loop";
+
+/// MCP linear init hit `CONTINUE` outside any loop.
+pub fn mcp_continue_outside_loop(step: usize) -> Diagnostic {
+    let message = format!("step {step}: {KEYWORD_CONTINUE} outside loop");
+    Diagnostic::new(
+        KEY_DSL_MCP_CONTINUE_OUTSIDE_LOOP,
+        message,
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string())]),
+    )
+}
+
+pub const KEY_DSL_MCP_RETURN_OUTSIDE_FUNCTION: &str = "dsl.mcp.return_outside_function";
+
+/// MCP linear init hit `RETURN` outside any function, task, or block.
+pub fn mcp_return_outside_function(step: usize) -> Diagnostic {
+    let message = format!(
+        "step {step}: {KEYWORD_RETURN} outside function, {KEYWORD_ASYNC} task, or {KEYWORD_LET} block"
+    );
+    Diagnostic::new(
+        KEY_DSL_MCP_RETURN_OUTSIDE_FUNCTION,
+        message,
+        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string())]),
+    )
+}
+
+pub const KEY_DSL_MCP_UNKNOWN_TOOL: &str = "dsl.mcp.unknown_tool";
+
+/// MCP dispatch naming no exported tool. Takes the base name.
+pub fn mcp_unknown_tool(base: &str) -> Diagnostic {
+    let message = format!("unknown MCP tool `{base}`");
+    Diagnostic::new(
+        KEY_DSL_MCP_UNKNOWN_TOOL,
+        message,
+        Diagnostic::make_fields(&[(FIELD_TOOL, base)]),
+    )
+}
+
+pub const KEY_DSL_MCP_CALL_FAILED: &str = "dsl.mcp.call_failed";
+
+/// MCP tool call failure with drained capture tails. Takes the
+/// underlying failure plus the drained stdout/stderr tails; section
+/// headers and the 4096-char tail bound live here so call sites pass
+/// structured data only. The tails ride the message (human
+/// diagnosis), the structured field carries the reason chain.
+pub fn mcp_call_failed(reason: &Diagnostic, stdout: &str, stderr: &str) -> Diagnostic {
+    let reason_text = flatten_chain(reason);
+    let mut message = reason_text.clone();
+    if !stdout.is_empty() {
+        message.push_str("\n--- captured stdout ---\n");
+        message.push_str(&tail_chars(stdout, 4096));
+    }
+    if !stderr.is_empty() {
+        message.push_str("\n--- captured stderr ---\n");
+        message.push_str(&tail_chars(stderr, 4096));
+    }
+    Diagnostic::new(
+        KEY_DSL_MCP_CALL_FAILED,
+        message,
+        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
+    )
+}
+
 /// Stable key for the pipeline `EXIT` request diagnostic. Single
 /// spelling: the ctor and the code predicate reference this, never
 /// literals, so a key rename is one edit.
@@ -5745,6 +5854,12 @@ mod tests {
             KEY_DSL_FUNC_PLACEHOLDER_UNKNOWN,
             KEY_DSL_FUNC_DESCRIBE_UNQUALIFIED,
             KEY_DSL_FUNC_UNKNOWN,
+            KEY_DSL_MCP_EXPORT_TYPE_UNKNOWN,
+            KEY_DSL_MCP_BREAK_OUTSIDE_LOOP,
+            KEY_DSL_MCP_CONTINUE_OUTSIDE_LOOP,
+            KEY_DSL_MCP_RETURN_OUTSIDE_FUNCTION,
+            KEY_DSL_MCP_UNKNOWN_TOOL,
+            KEY_DSL_MCP_CALL_FAILED,
         ];
         keys.sort_unstable();
         let before = keys.len();
@@ -5752,8 +5867,8 @@ mod tests {
         assert_eq!(keys.len(), before, "every owned key is distinct");
         assert_eq!(
             keys.len(),
-            344,
-            "all three hundred forty-four owned keys are listed"
+            350,
+            "all three hundred fifty owned keys are listed"
         );
     }
 
@@ -8969,6 +9084,65 @@ mod tests {
         assert_eq!(diag.message(), "unknown function `n`");
         assert_eq!(field(&diag, "name"), "n");
         assert!(diag.source().is_none());
+    }
+
+    #[test]
+    fn eval_mcp_messages_render_at_owner() {
+        use std::error::Error as _;
+
+        let diag = mcp_export_type_unknown("T");
+        assert_eq!(diag.key(), KEY_DSL_MCP_EXPORT_TYPE_UNKNOWN);
+        assert_eq!(
+            diag.message(),
+            "EXPORT TYPE `T` matches no local TYPE and no imported file exports it"
+        );
+        assert_eq!(field(&diag, "name"), "T");
+        assert!(diag.source().is_none());
+
+        let diag = mcp_break_outside_loop(2);
+        assert_eq!(diag.key(), KEY_DSL_MCP_BREAK_OUTSIDE_LOOP);
+        assert_eq!(diag.message(), "step 2: BREAK outside loop");
+        assert_eq!(field(&diag, "step"), "2");
+        assert!(diag.source().is_none());
+
+        let diag = mcp_continue_outside_loop(3);
+        assert_eq!(diag.key(), KEY_DSL_MCP_CONTINUE_OUTSIDE_LOOP);
+        assert_eq!(diag.message(), "step 3: CONTINUE outside loop");
+        assert_eq!(field(&diag, "step"), "3");
+        assert!(diag.source().is_none());
+
+        let diag = mcp_return_outside_function(4);
+        assert_eq!(diag.key(), KEY_DSL_MCP_RETURN_OUTSIDE_FUNCTION);
+        assert_eq!(
+            diag.message(),
+            "step 4: RETURN outside function, ASYNC task, or LET block"
+        );
+        assert_eq!(field(&diag, "step"), "4");
+        assert!(diag.source().is_none());
+
+        let diag = mcp_unknown_tool("tool");
+        assert_eq!(diag.key(), KEY_DSL_MCP_UNKNOWN_TOOL);
+        assert_eq!(diag.message(), "unknown MCP tool `tool`");
+        assert_eq!(field(&diag, "tool"), "tool");
+        assert!(diag.source().is_none());
+
+        let inner = mcp_unknown_tool("tool");
+        let diag = mcp_call_failed(&inner, "out", "err");
+        assert_eq!(diag.key(), KEY_DSL_MCP_CALL_FAILED);
+        assert_eq!(
+            diag.message(),
+            "unknown MCP tool `tool`\n--- captured stdout ---\nout\n--- captured stderr ---\nerr"
+        );
+        assert_eq!(field(&diag, "reason"), "unknown MCP tool `tool`");
+        assert!(diag.source().is_none());
+
+        let diag = mcp_call_failed(&inner, "", "");
+        assert_eq!(diag.message(), "unknown MCP tool `tool`");
+        assert!(diag.source().is_none());
+
+        assert_eq!(tail_chars("abcdef", 3), "def");
+        assert_eq!(tail_chars("ab", 5), "ab");
+        assert_eq!(tail_chars("aé中🦀", 2), "中🦀");
     }
 
     #[test]

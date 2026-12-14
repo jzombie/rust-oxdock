@@ -10,7 +10,7 @@ use oxdock_diagnostics::Diagnostic;
 use oxdock_parser::template::bare_sigil_error;
 use oxdock_parser::{
     ANY_TYPE_NAME, Field, HANDLE_TYPE_NAME, KEYWORD_ASYNC, KEYWORD_AWAIT, KEYWORD_BREAK,
-    KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_ENV, KEYWORD_EXPORT, KEYWORD_FUNC, KEYWORD_IMPORT,
+    KEYWORD_CONST, KEYWORD_ENV, KEYWORD_EXPORT, KEYWORD_FUNC, KEYWORD_IMPORT,
     KEYWORD_INHERIT_ENV, KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_REMOTE,
     KEYWORD_RETURN, KEYWORD_SWITCH, KEYWORD_TYPE, LIST_TYPE_NAME, MAP_TYPE_NAME, PIPE_TYPE_NAME,
     ParseError, Spelled, TypeTag, VOID_TYPE_NAME, render_structural,
@@ -28,7 +28,7 @@ use super::type_binder::DefSite;
 // task-cap guards, live-pipe, async, task, and await guards,
 // assertion guards, math, with-io, stdin, flow, and capture
 // guards, for-loop, std type, serialization, load, text,
-// json handle, and func registry guards live in the
+// json handle, func registry, and mcp guards live in the
 // `oxdock-exec`
 // diagnostics owner. The
 // re-exports keep every `super::diagnostics::*` path (including the
@@ -143,24 +143,26 @@ pub use oxdock_exec::diagnostics::{
     KEY_DSL_FUNC_UNKNOWN, KEY_DSL_FUNC_ZERO_VALUE_MISSING, KEY_DSL_IMPORT_CONST_FORWARD_FAILED,
     KEY_DSL_IMPORT_FLOW_CROSSES_BOUNDARY, KEY_DSL_JSON_HANDLE_ENCODE_NEEDS_HANDLE,
     KEY_DSL_JSON_HANDLE_EXACT_SHAPE, KEY_DSL_JSON_HANDLE_NEEDS_OBJECT,
-    KEY_DSL_JSON_HANDLE_TASK_ID_POSITIVE, KEY_DSL_STD_ASSERT_LOCK_POISONED,
-    KEY_DSL_STD_BASE64_DECODE_FAILED, KEY_DSL_STD_BASE64_DECODE_NEEDS_STRING,
-    KEY_DSL_STD_BASE64_DECODE_NOT_UTF8, KEY_DSL_STD_BASE64_ENCODE_NEEDS_STRING,
-    KEY_DSL_STD_BOOL_CANNOT_COERCE, KEY_DSL_STD_BOOL_NEEDS_BOOL_OR_STRING,
-    KEY_DSL_STD_CONTAINS_HAYSTACK_TYPE, KEY_DSL_STD_CONTAINS_NEEDLE_TYPE,
-    KEY_DSL_STD_FLOAT_BAD_STRING, KEY_DSL_STD_FLOAT_BAD_TYPE, KEY_DSL_STD_FLOAT_NON_FINITE_FLOAT,
-    KEY_DSL_STD_FLOAT_NON_FINITE_STRING, KEY_DSL_STD_FORMAT_BYTE_COUNT_NEGATIVE,
-    KEY_DSL_STD_FORMAT_DURATION_NEGATIVE, KEY_DSL_STD_GLOB_LIST_FAILED, KEY_DSL_STD_GLOB_NEEDS_ARG,
-    KEY_DSL_STD_GLOB_NEEDS_STRING, KEY_DSL_STD_GLOB_RESOLVE_FAILED, KEY_DSL_STD_HAS_KEY_NEEDS_MAP,
-    KEY_DSL_STD_INT_BAD_STRING, KEY_DSL_STD_INT_BAD_TYPE, KEY_DSL_STD_INT_NON_INTEGER_FLOAT,
-    KEY_DSL_STD_IS_TERMINAL_EXPECTED, KEY_DSL_STD_JSON_PARSE_FAILED,
-    KEY_DSL_STD_LEN_UNEXPECTED_TYPE, KEY_DSL_STD_LOAD_JSON_NEEDS_ARG,
-    KEY_DSL_STD_LOAD_JSON_NEEDS_STRING, KEY_DSL_STD_LOAD_JSON_NOT_UTF8,
-    KEY_DSL_STD_LOAD_JSON_READ_FAILED, KEY_DSL_STD_LOAD_JSON_RESOLVE_FAILED,
-    KEY_DSL_STD_LOAD_TOML_NEEDS_ARG, KEY_DSL_STD_LOAD_TOML_NEEDS_STRING,
-    KEY_DSL_STD_LOAD_TOML_NOT_UTF8, KEY_DSL_STD_LOAD_TOML_READ_FAILED,
-    KEY_DSL_STD_LOAD_TOML_RESOLVE_FAILED, KEY_DSL_STD_MAP_SET_DUPLICATE,
-    KEY_DSL_STD_MAP_SET_NEEDS_MAP, KEY_DSL_STD_MERGE_MAPS_DUPLICATE,
+    KEY_DSL_JSON_HANDLE_TASK_ID_POSITIVE, KEY_DSL_MCP_BREAK_OUTSIDE_LOOP, KEY_DSL_MCP_CALL_FAILED,
+    KEY_DSL_MCP_CONTINUE_OUTSIDE_LOOP, KEY_DSL_MCP_EXPORT_TYPE_UNKNOWN,
+    KEY_DSL_MCP_RETURN_OUTSIDE_FUNCTION, KEY_DSL_MCP_UNKNOWN_TOOL,
+    KEY_DSL_STD_ASSERT_LOCK_POISONED, KEY_DSL_STD_BASE64_DECODE_FAILED,
+    KEY_DSL_STD_BASE64_DECODE_NEEDS_STRING, KEY_DSL_STD_BASE64_DECODE_NOT_UTF8,
+    KEY_DSL_STD_BASE64_ENCODE_NEEDS_STRING, KEY_DSL_STD_BOOL_CANNOT_COERCE,
+    KEY_DSL_STD_BOOL_NEEDS_BOOL_OR_STRING, KEY_DSL_STD_CONTAINS_HAYSTACK_TYPE,
+    KEY_DSL_STD_CONTAINS_NEEDLE_TYPE, KEY_DSL_STD_FLOAT_BAD_STRING, KEY_DSL_STD_FLOAT_BAD_TYPE,
+    KEY_DSL_STD_FLOAT_NON_FINITE_FLOAT, KEY_DSL_STD_FLOAT_NON_FINITE_STRING,
+    KEY_DSL_STD_FORMAT_BYTE_COUNT_NEGATIVE, KEY_DSL_STD_FORMAT_DURATION_NEGATIVE,
+    KEY_DSL_STD_GLOB_LIST_FAILED, KEY_DSL_STD_GLOB_NEEDS_ARG, KEY_DSL_STD_GLOB_NEEDS_STRING,
+    KEY_DSL_STD_GLOB_RESOLVE_FAILED, KEY_DSL_STD_HAS_KEY_NEEDS_MAP, KEY_DSL_STD_INT_BAD_STRING,
+    KEY_DSL_STD_INT_BAD_TYPE, KEY_DSL_STD_INT_NON_INTEGER_FLOAT, KEY_DSL_STD_IS_TERMINAL_EXPECTED,
+    KEY_DSL_STD_JSON_PARSE_FAILED, KEY_DSL_STD_LEN_UNEXPECTED_TYPE,
+    KEY_DSL_STD_LOAD_JSON_NEEDS_ARG, KEY_DSL_STD_LOAD_JSON_NEEDS_STRING,
+    KEY_DSL_STD_LOAD_JSON_NOT_UTF8, KEY_DSL_STD_LOAD_JSON_READ_FAILED,
+    KEY_DSL_STD_LOAD_JSON_RESOLVE_FAILED, KEY_DSL_STD_LOAD_TOML_NEEDS_ARG,
+    KEY_DSL_STD_LOAD_TOML_NEEDS_STRING, KEY_DSL_STD_LOAD_TOML_NOT_UTF8,
+    KEY_DSL_STD_LOAD_TOML_READ_FAILED, KEY_DSL_STD_LOAD_TOML_RESOLVE_FAILED,
+    KEY_DSL_STD_MAP_SET_DUPLICATE, KEY_DSL_STD_MAP_SET_NEEDS_MAP, KEY_DSL_STD_MERGE_MAPS_DUPLICATE,
     KEY_DSL_STD_MERGE_MAPS_NEEDS_LIST, KEY_DSL_STD_MERGE_MAPS_NEEDS_MAP,
     KEY_DSL_STD_PARSE_ARGS_ARG_SHAPE, KEY_DSL_STD_PARSE_ARGS_ARITY,
     KEY_DSL_STD_PARSE_ARGS_BOOL_FLAG, KEY_DSL_STD_PARSE_ARGS_BOOL_TYPE,
@@ -269,7 +271,9 @@ pub use oxdock_exec::diagnostics::{
     func_duplicate_in_scope, func_export_unknown, func_placeholder_unknown, func_shadow_reserved,
     func_unknown, func_zero_value_missing, import_const_forward_failed,
     import_flow_crosses_boundary, json_handle_encode_needs_handle, json_handle_exact_shape,
-    json_handle_needs_object, json_handle_task_id_positive, std_assert_lock_poisoned,
+    json_handle_needs_object, json_handle_task_id_positive, mcp_break_outside_loop,
+    mcp_call_failed, mcp_continue_outside_loop, mcp_export_type_unknown,
+    mcp_return_outside_function, mcp_unknown_tool, std_assert_lock_poisoned,
     std_base64_decode_failed, std_base64_decode_needs_string, std_base64_decode_not_utf8,
     std_base64_encode_needs_string, std_bool_cannot_coerce, std_bool_needs_bool_or_string,
     std_contains_haystack_type, std_contains_needle_type, std_float_bad_string, std_float_bad_type,
@@ -301,7 +305,7 @@ pub use oxdock_exec::diagnostics::{
     std_semaphore_needs_positive, std_shell_split_failed, std_text_invalid_pattern,
     std_text_needs_needle, std_text_needs_one_based_start, std_text_needs_ordered_range,
     std_text_needs_search, std_to_json_encode_failed, std_to_json_non_finite_float,
-    std_to_json_unencodable, std_toml_parse_failed, std_unknown_type,
+    std_to_json_unencodable, std_toml_parse_failed, std_unknown_type, tail_chars,
 };
 
 /// Structured field keys. Single spelling for the whole module:
@@ -355,7 +359,6 @@ const FIELD_SRC: &str = "src";
 const FIELD_STEP: &str = "step";
 const FIELD_TARGET: &str = "target";
 const FIELD_TASK: &str = "task";
-const FIELD_TOOL: &str = "tool";
 const FIELD_TYPE: &str = "type";
 const FIELD_TYPES: &str = "types";
 const FIELD_UNIT: &str = "unit";
@@ -765,114 +768,6 @@ pub fn typing_harvest_collision(name: &str, existing: &str, target: &str) -> Dia
             (FIELD_EXISTING, existing),
             (FIELD_TARGET, target),
         ]),
-    )
-}
-
-/// Last `n` chars of `s` on a char boundary. Error messages carry
-/// tails, never whole buffers. Single owner: the MCP call-failure
-/// template below is the only user.
-pub fn tail_chars(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        return s.to_string();
-    }
-    s.chars()
-        .rev()
-        .take(n)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect()
-}
-
-pub const KEY_DSL_MCP_EXPORT_TYPE_UNKNOWN: &str = "dsl.mcp.export_type_unknown";
-
-/// MCP init `EXPORT TYPE` naming neither a local `TYPE` nor an
-/// imported file's export. Takes the exported name; quoting lives
-/// here.
-pub fn mcp_export_type_unknown(name: &str) -> Diagnostic {
-    let message = format!(
-        "{KEYWORD_EXPORT} {KEYWORD_TYPE} `{name}` matches no local {KEYWORD_TYPE} and no imported file exports it"
-    );
-    Diagnostic::new(
-        KEY_DSL_MCP_EXPORT_TYPE_UNKNOWN,
-        message,
-        Diagnostic::make_fields(&[(FIELD_NAME, name)]),
-    )
-}
-
-pub const KEY_DSL_MCP_BREAK_OUTSIDE_LOOP: &str = "dsl.mcp.break_outside_loop";
-
-/// MCP linear init hit `BREAK` outside any loop. Takes the 1-based
-/// step number, matching the core runtime `step N` convention.
-pub fn mcp_break_outside_loop(step: usize) -> Diagnostic {
-    let message = format!("step {step}: {KEYWORD_BREAK} outside loop");
-    Diagnostic::new(
-        KEY_DSL_MCP_BREAK_OUTSIDE_LOOP,
-        message,
-        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string())]),
-    )
-}
-
-pub const KEY_DSL_MCP_CONTINUE_OUTSIDE_LOOP: &str = "dsl.mcp.continue_outside_loop";
-
-/// MCP linear init hit `CONTINUE` outside any loop.
-pub fn mcp_continue_outside_loop(step: usize) -> Diagnostic {
-    let message = format!("step {step}: {KEYWORD_CONTINUE} outside loop");
-    Diagnostic::new(
-        KEY_DSL_MCP_CONTINUE_OUTSIDE_LOOP,
-        message,
-        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string())]),
-    )
-}
-
-pub const KEY_DSL_MCP_RETURN_OUTSIDE_FUNCTION: &str = "dsl.mcp.return_outside_function";
-
-/// MCP linear init hit `RETURN` outside any function, task, or block.
-pub fn mcp_return_outside_function(step: usize) -> Diagnostic {
-    let message = format!(
-        "step {step}: {KEYWORD_RETURN} outside function, {KEYWORD_ASYNC} task, or {KEYWORD_LET} block"
-    );
-    Diagnostic::new(
-        KEY_DSL_MCP_RETURN_OUTSIDE_FUNCTION,
-        message,
-        Diagnostic::make_fields(&[(FIELD_STEP, &step.to_string())]),
-    )
-}
-
-pub const KEY_DSL_MCP_UNKNOWN_TOOL: &str = "dsl.mcp.unknown_tool";
-
-/// MCP dispatch naming no exported tool. Takes the base name.
-pub fn mcp_unknown_tool(base: &str) -> Diagnostic {
-    let message = format!("unknown MCP tool `{base}`");
-    Diagnostic::new(
-        KEY_DSL_MCP_UNKNOWN_TOOL,
-        message,
-        Diagnostic::make_fields(&[(FIELD_TOOL, base)]),
-    )
-}
-
-pub const KEY_DSL_MCP_CALL_FAILED: &str = "dsl.mcp.call_failed";
-
-/// MCP tool call failure with drained capture tails. Takes the
-/// underlying failure plus the drained stdout/stderr tails; section
-/// headers and the 4096-char tail bound live here so call sites pass
-/// structured data only. The tails ride the message (human
-/// diagnosis), the structured field carries the reason chain.
-pub fn mcp_call_failed(reason: &Diagnostic, stdout: &str, stderr: &str) -> Diagnostic {
-    let reason_text = flatten_chain(reason);
-    let mut message = reason_text.clone();
-    if !stdout.is_empty() {
-        message.push_str("\n--- captured stdout ---\n");
-        message.push_str(&tail_chars(stdout, 4096));
-    }
-    if !stderr.is_empty() {
-        message.push_str("\n--- captured stderr ---\n");
-        message.push_str(&tail_chars(stderr, 4096));
-    }
-    Diagnostic::new(
-        KEY_DSL_MCP_CALL_FAILED,
-        message,
-        Diagnostic::make_fields(&[(FIELD_REASON, &reason_text)]),
     )
 }
 
