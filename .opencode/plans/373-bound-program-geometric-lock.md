@@ -3456,3 +3456,79 @@ for iteration declarations:
   `cargo clippy --workspace --all-targets --all-features
   -D warnings` clean, `RUSTDOCFLAGS="-D warnings" cargo
   doc --workspace --no-deps` clean.
+
+### 8.49 Twenty-seventh migration cut: json handle guards into oxdock-exec (done, uncommitted)
+
+- Moved four key plus constructor pairs from one
+  contiguous core slice in
+  `crates/oxdock-core/src/exec/diagnostics.rs` into one
+  contiguous block in the
+  `crates/oxdock-exec/src/diagnostics.rs` owner: the four
+  pair json run from `handle_needs_object` through
+  `handle_encode_needs_handle` (`HANDLE` typed JSON
+  decode shape guards plus the typed encode refusal).
+  Every `super::diagnostics::json_handle_*` path for this
+  block resolves unchanged through the core re-export.
+  The move is byte-identical with zero retargets: the
+  block names no `super::` item and no parser item. The
+  executor now owns three hundred thirty-five keys with
+  sixty-two field keys. No new dependency: `serde_json`
+  is already an executor dependency, and the only other
+  operand types are `&str` plus unit. Added one type-name
+  import in the executor to cover the moved block
+  (`HANDLE_TYPE_NAME`), matching the core spelling.
+  `FIELD_GOT` and `FIELD_ACTUAL` already existed. Core
+  keeps its own spellings for the remaining constructors.
+  No cross-crate invariant exists because core builds
+  these diagnostics only through the re-exported
+  constructors. No orphans: `HANDLE_TYPE_NAME`,
+  `FIELD_GOT`, and `FIELD_ACTUAL` all keep remaining
+  uses in core. Call sites confirm ownership: all four
+  ctors are built only from `args.rs` runtime arg
+  decoding, while the two import ctors immediately after
+  the block (`not_in_closure`, `export_type_mismatch`)
+  are built only from the binder-owned `static_check.rs`
+  and `closure.rs`, so they stay in core and move with
+  the binder migration (the binder cannot depend on the
+  executor), alongside the deferred template islands and
+  the eighty-eight pair static `check` run that follows.
+- Core re-exports every moved key and constructor directly
+  from `oxdock_exec::diagnostics`, alongside the existing
+  re-exports. The moved definitions are deleted from core.
+  Core message coverage now resolves through the re-export.
+- Broadened the executor module, crate, and core facade
+  summaries from `serialization, load, and text guards,
+  the keyed` to `serialization, load, text, and json
+  handle guards, the keyed` so the new block shares one
+  label.
+- Tests in the executor: `executor_diagnostic_keys_are_distinct`
+  asserts all three hundred thirty-five owned keys are
+  listed and pairwise distinct, and the new
+  `eval_json_handle_messages_render_at_owner` asserts the
+  exact message plus structured fields for every one of
+  the four constructors (live `serde_json::Value` built
+  via `from_str` on `42` with `Display` rendering in both
+  the message and the `got` field, `source().is_none()`
+  pins on all four since every input rides inlined as
+  text with no chained source, empty fields on the two
+  parameterless ctors). The choke-point audit needs no
+  new entry and the fitness test needs no edit, per the
+  §8.25 precedent.
+- Verified: `cargo fmt --check` clean,
+  `cargo test -p oxdock-exec` green (lib 38 passed,
+  integration 1 passed), `cargo test -p oxdock-core --lib`
+  851 passed 0 failed, `cargo test -p oxdock-core --test
+  architectural_fitness` 22 passed,
+  `cargo test -p oxdock-logic-tests --test docs_conformance`
+  10 passed, `cargo test --workspace --tests --no-fail-fast`
+  green 3212 passed 0 failed on two consecutive full runs
+  (a first workspace run failed the timing-sensitive
+  `background_killed_when_unrelated_step_fails` with
+  `late.txt` present while the suite wall time ran 34.96s
+  against 7.94s unloaded: the 30s background sleeper
+  outlived Drop teardown under parallel-load stall, a
+  process-timing artifact outside this byte-identical
+  ctor move, green alone and on both full reruns),
+  `cargo clippy --workspace --all-targets --all-features
+  -D warnings` clean, `RUSTDOCFLAGS="-D warnings" cargo
+  doc --workspace --no-deps` clean.

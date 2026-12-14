@@ -7,8 +7,9 @@
 //! compare, lookup, path, and task-cap guards, live-pipe,
 //! async, task, and await guards, assertion guards, math,
 //! with-io, stdin, flow, and capture guards, for-loop,
-//! std type, serialization, load, and text guards, the keyed
-//! pipeline exit request, and the chunk-read failure.
+//! std type, serialization, load, and text guards, json
+//! handle guards, the keyed pipeline exit request, and the
+//! chunk-read failure.
 //!
 //! One constructor per failure shape. Stable keys, structured
 //! fields, and whole-sentence templates. Call sites pass decoded
@@ -28,11 +29,11 @@ use super::function_names::{
 };
 use oxdock_diagnostics::{Diagnostic, flatten_chain};
 use oxdock_types::{
-    BOOL_TYPE_NAME, FLOAT_TYPE_NAME, INT_TYPE_NAME, KEYWORD_APPEND, KEYWORD_APPEND_LINE,
-    KEYWORD_ARCHIVE, KEYWORD_ASSERT_CONTAINS, KEYWORD_ASYNC, KEYWORD_AWAIT, KEYWORD_BREAK,
-    KEYWORD_CANCEL, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_COPY, KEYWORD_COPY_GIT, KEYWORD_EXIT,
-    KEYWORD_EXPAND, KEYWORD_FOR, KEYWORD_FUNC, KEYWORD_INSTALL, KEYWORD_ISOLATED, KEYWORD_LET,
-    KEYWORD_LIST_APPEND, KEYWORD_LS, KEYWORD_MKDIR, KEYWORD_PROMPT, KEYWORD_READ,
+    BOOL_TYPE_NAME, FLOAT_TYPE_NAME, HANDLE_TYPE_NAME, INT_TYPE_NAME, KEYWORD_APPEND,
+    KEYWORD_APPEND_LINE, KEYWORD_ARCHIVE, KEYWORD_ASSERT_CONTAINS, KEYWORD_ASYNC, KEYWORD_AWAIT,
+    KEYWORD_BREAK, KEYWORD_CANCEL, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_COPY, KEYWORD_COPY_GIT,
+    KEYWORD_EXIT, KEYWORD_EXPAND, KEYWORD_FOR, KEYWORD_FUNC, KEYWORD_INSTALL, KEYWORD_ISOLATED,
+    KEYWORD_LET, KEYWORD_LIST_APPEND, KEYWORD_LS, KEYWORD_MKDIR, KEYWORD_PROMPT, KEYWORD_READ,
     KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE, KEYWORD_RETURN, KEYWORD_RUN,
     KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP, KEYWORD_SYMLINK, KEYWORD_TIMEOUT, KEYWORD_TYPE,
     KEYWORD_UNARCHIVE, KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WRITE, LIST_TYPE_NAME,
@@ -5112,6 +5113,60 @@ pub fn std_pipe_needs_step_io(func: &str) -> Diagnostic {
     )
 }
 
+pub const KEY_DSL_JSON_HANDLE_NEEDS_OBJECT: &str = "dsl.json.handle_needs_object";
+
+/// `HANDLE` typed JSON decode on a non-object. Takes the offending
+/// JSON value; `Display` rendering lives here.
+pub fn json_handle_needs_object(other: &serde_json::Value) -> Diagnostic {
+    let message = format!(
+        "{HANDLE_TYPE_NAME} argument must be an object like {{\"task_id\": 7}}, got {other}"
+    );
+    Diagnostic::new(
+        KEY_DSL_JSON_HANDLE_NEEDS_OBJECT,
+        message,
+        Diagnostic::make_fields(&[(FIELD_GOT, &other.to_string())]),
+    )
+}
+
+pub const KEY_DSL_JSON_HANDLE_EXACT_SHAPE: &str = "dsl.json.handle_exact_shape";
+
+/// `HANDLE` typed JSON decode on a wrong-shaped object. Parameterless:
+/// the exact `{"task_id": N}` spelling lives here.
+pub fn json_handle_exact_shape() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_JSON_HANDLE_EXACT_SHAPE,
+        format!(
+            "{HANDLE_TYPE_NAME} argument must be exactly {{\"task_id\": N}} with no other keys"
+        ),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_JSON_HANDLE_TASK_ID_POSITIVE: &str = "dsl.json.handle_task_id_positive";
+
+/// `HANDLE` typed JSON decode on a non-positive `task_id`.
+/// Parameterless: the backticked spelling lives here.
+pub fn json_handle_task_id_positive() -> Diagnostic {
+    Diagnostic::new(
+        KEY_DSL_JSON_HANDLE_TASK_ID_POSITIVE,
+        format!("{HANDLE_TYPE_NAME} argument `task_id` must be a positive integer"),
+        Diagnostic::make_fields(&[]),
+    )
+}
+
+pub const KEY_DSL_JSON_HANDLE_ENCODE_NEEDS_HANDLE: &str = "dsl.json.handle_encode_needs_handle";
+
+/// Typed JSON encode of a non-handle as `HANDLE`. Takes the type name;
+/// quoting lives here.
+pub fn json_handle_encode_needs_handle(actual: &str) -> Diagnostic {
+    let message = format!("cannot encode {actual} as {HANDLE_TYPE_NAME}; expected a task handle");
+    Diagnostic::new(
+        KEY_DSL_JSON_HANDLE_ENCODE_NEEDS_HANDLE,
+        message,
+        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
+    )
+}
+
 /// Stable key for the pipeline `EXIT` request diagnostic. Single
 /// spelling: the ctor and the code predicate reference this, never
 /// literals, so a key rename is one edit.
@@ -5538,6 +5593,10 @@ mod tests {
             KEY_DSL_STD_TEXT_NEEDS_ONE_BASED_START,
             KEY_DSL_STD_TEXT_NEEDS_ORDERED_RANGE,
             KEY_DSL_STD_PIPE_NEEDS_STEP_IO,
+            KEY_DSL_JSON_HANDLE_NEEDS_OBJECT,
+            KEY_DSL_JSON_HANDLE_EXACT_SHAPE,
+            KEY_DSL_JSON_HANDLE_TASK_ID_POSITIVE,
+            KEY_DSL_JSON_HANDLE_ENCODE_NEEDS_HANDLE,
         ];
         keys.sort_unstable();
         let before = keys.len();
@@ -5545,8 +5604,8 @@ mod tests {
         assert_eq!(keys.len(), before, "every owned key is distinct");
         assert_eq!(
             keys.len(),
-            331,
-            "all three hundred thirty-one owned keys are listed"
+            335,
+            "all three hundred thirty-five owned keys are listed"
         );
     }
 
@@ -8641,6 +8700,48 @@ mod tests {
             "F on PIPE input needs step IO, unavailable to placeholder calls; pass a STRING there"
         );
         assert_eq!(field(&diag, "func"), "F");
+        assert!(diag.source().is_none());
+    }
+
+    #[test]
+    fn eval_json_handle_messages_render_at_owner() {
+        use std::error::Error as _;
+
+        let other: serde_json::Value = serde_json::from_str("42").expect("number parses");
+        let diag = json_handle_needs_object(&other);
+        assert_eq!(diag.key(), KEY_DSL_JSON_HANDLE_NEEDS_OBJECT);
+        assert_eq!(
+            diag.message(),
+            "HANDLE argument must be an object like {\"task_id\": 7}, got 42"
+        );
+        assert_eq!(field(&diag, "got"), "42");
+        assert!(diag.source().is_none());
+
+        let diag = json_handle_exact_shape();
+        assert_eq!(diag.key(), KEY_DSL_JSON_HANDLE_EXACT_SHAPE);
+        assert_eq!(
+            diag.message(),
+            "HANDLE argument must be exactly {\"task_id\": N} with no other keys"
+        );
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = json_handle_task_id_positive();
+        assert_eq!(diag.key(), KEY_DSL_JSON_HANDLE_TASK_ID_POSITIVE);
+        assert_eq!(
+            diag.message(),
+            "HANDLE argument `task_id` must be a positive integer"
+        );
+        assert!(diag.fields().is_empty());
+        assert!(diag.source().is_none());
+
+        let diag = json_handle_encode_needs_handle("ACT");
+        assert_eq!(diag.key(), KEY_DSL_JSON_HANDLE_ENCODE_NEEDS_HANDLE);
+        assert_eq!(
+            diag.message(),
+            "cannot encode ACT as HANDLE; expected a task handle"
+        );
+        assert_eq!(field(&diag, "actual"), "ACT");
         assert!(diag.source().is_none());
     }
 

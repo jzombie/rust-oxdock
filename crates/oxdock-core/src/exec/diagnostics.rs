@@ -27,8 +27,8 @@ use super::type_binder::DefSite;
 // std pipe, and pump guards, compare, lookup, path, and
 // task-cap guards, live-pipe, async, task, and await guards,
 // assertion guards, math, with-io, stdin, flow, and capture
-// guards, for-loop, std type, serialization, load, and text
-// guards live in the `oxdock-exec`
+// guards, for-loop, std type, serialization, load, text,
+// and json handle guards live in the `oxdock-exec`
 // diagnostics owner. The
 // re-exports keep every `super::diagnostics::*` path (including the
 // macro-generated `::oxdock_core::exec::diagnostics::` paths)
@@ -137,6 +137,8 @@ pub use oxdock_exec::diagnostics::{
     KEY_DSL_FUNC_ARG_MUST_BE_FINITE, KEY_DSL_FUNC_ARG_MUST_BE_HANDLE,
     KEY_DSL_FUNC_ARG_MUST_BE_ONE_OF, KEY_DSL_FUNC_ARG_MUST_BE_PIPE,
     KEY_DSL_FUNC_ARG_MUST_BE_SEMAPHORE, KEY_DSL_FUNC_ARG_MUST_BE_STRING,
+    KEY_DSL_JSON_HANDLE_ENCODE_NEEDS_HANDLE, KEY_DSL_JSON_HANDLE_EXACT_SHAPE,
+    KEY_DSL_JSON_HANDLE_NEEDS_OBJECT, KEY_DSL_JSON_HANDLE_TASK_ID_POSITIVE,
     KEY_DSL_STD_ASSERT_LOCK_POISONED, KEY_DSL_STD_BASE64_DECODE_FAILED,
     KEY_DSL_STD_BASE64_DECODE_NEEDS_STRING, KEY_DSL_STD_BASE64_DECODE_NOT_UTF8,
     KEY_DSL_STD_BASE64_ENCODE_NEEDS_STRING, KEY_DSL_STD_BOOL_CANNOT_COERCE,
@@ -258,39 +260,40 @@ pub use oxdock_exec::diagnostics::{
     eval_write_stream_failed, func_arg_arity_exact, func_arg_arity_range, func_arg_expects_custom,
     func_arg_must_be_bool, func_arg_must_be_bool_or_string, func_arg_must_be_finite,
     func_arg_must_be_handle, func_arg_must_be_one_of, func_arg_must_be_pipe,
-    func_arg_must_be_semaphore, func_arg_must_be_string, std_assert_lock_poisoned,
-    std_base64_decode_failed, std_base64_decode_needs_string, std_base64_decode_not_utf8,
-    std_base64_encode_needs_string, std_bool_cannot_coerce, std_bool_needs_bool_or_string,
-    std_contains_haystack_type, std_contains_needle_type, std_float_bad_string, std_float_bad_type,
-    std_float_non_finite_float, std_float_non_finite_string, std_format_byte_count_negative,
-    std_format_duration_negative, std_glob_list_failed, std_glob_needs_arg, std_glob_needs_string,
-    std_glob_resolve_failed, std_has_key_needs_map, std_int_bad_string, std_int_bad_type,
-    std_int_non_integer_float, std_is_terminal_expected, std_json_parse_failed,
-    std_len_unexpected_type, std_load_json_needs_arg, std_load_json_needs_string,
-    std_load_json_not_utf8, std_load_json_read_failed, std_load_json_resolve_failed,
-    std_load_toml_needs_arg, std_load_toml_needs_string, std_load_toml_not_utf8,
-    std_load_toml_read_failed, std_load_toml_resolve_failed, std_map_set_duplicate,
-    std_map_set_needs_map, std_merge_maps_duplicate, std_merge_maps_needs_list,
-    std_merge_maps_needs_map, std_parse_args_arg_shape, std_parse_args_arity,
-    std_parse_args_bool_flag, std_parse_args_bool_type, std_parse_args_duplicate_flag,
-    std_parse_args_expects_float, std_parse_args_expects_int, std_parse_args_lex_error,
-    std_parse_args_missing_flag, std_parse_args_needs_value, std_parse_args_not_utf8,
-    std_parse_args_schema_field_type, std_parse_args_schema_flag_empty,
-    std_parse_args_schema_shape, std_parse_args_schema_type, std_parse_args_unknown_flag,
-    std_parse_byte_count_integral, std_parse_byte_count_negative, std_parse_byte_count_range,
-    std_parse_byte_count_shape, std_parse_duration_range, std_parse_flags_arity,
-    std_parse_flags_positional, std_parse_json_needs_string, std_parse_positionals_arity,
-    std_parse_toml_needs_string, std_path_base_failed, std_path_rel_failed,
-    std_pipe_chunk_read_failed, std_pipe_close_needs_script, std_pipe_create_failed,
-    std_pipe_handle_spent, std_pipe_input_not_utf8, std_pipe_needs_pipe, std_pipe_needs_step_io,
-    std_pipe_read_failed, std_pipe_reader_lock_poisoned, std_pipe_spawn_failed,
-    std_pipe_spill_failed, std_pipe_write_failed, std_pipe_writer_lock_poisoned,
-    std_pump_downstream_closed, std_pump_not_utf8, std_pump_spill_drain_failed,
-    std_pump_spill_failed, std_pump_write_failed, std_pump_writer_lock_poisoned,
-    std_semaphore_needs_positive, std_shell_split_failed, std_text_invalid_pattern,
-    std_text_needs_needle, std_text_needs_one_based_start, std_text_needs_ordered_range,
-    std_text_needs_search, std_to_json_encode_failed, std_to_json_non_finite_float,
-    std_to_json_unencodable, std_toml_parse_failed, std_unknown_type,
+    func_arg_must_be_semaphore, func_arg_must_be_string, json_handle_encode_needs_handle,
+    json_handle_exact_shape, json_handle_needs_object, json_handle_task_id_positive,
+    std_assert_lock_poisoned, std_base64_decode_failed, std_base64_decode_needs_string,
+    std_base64_decode_not_utf8, std_base64_encode_needs_string, std_bool_cannot_coerce,
+    std_bool_needs_bool_or_string, std_contains_haystack_type, std_contains_needle_type,
+    std_float_bad_string, std_float_bad_type, std_float_non_finite_float,
+    std_float_non_finite_string, std_format_byte_count_negative, std_format_duration_negative,
+    std_glob_list_failed, std_glob_needs_arg, std_glob_needs_string, std_glob_resolve_failed,
+    std_has_key_needs_map, std_int_bad_string, std_int_bad_type, std_int_non_integer_float,
+    std_is_terminal_expected, std_json_parse_failed, std_len_unexpected_type,
+    std_load_json_needs_arg, std_load_json_needs_string, std_load_json_not_utf8,
+    std_load_json_read_failed, std_load_json_resolve_failed, std_load_toml_needs_arg,
+    std_load_toml_needs_string, std_load_toml_not_utf8, std_load_toml_read_failed,
+    std_load_toml_resolve_failed, std_map_set_duplicate, std_map_set_needs_map,
+    std_merge_maps_duplicate, std_merge_maps_needs_list, std_merge_maps_needs_map,
+    std_parse_args_arg_shape, std_parse_args_arity, std_parse_args_bool_flag,
+    std_parse_args_bool_type, std_parse_args_duplicate_flag, std_parse_args_expects_float,
+    std_parse_args_expects_int, std_parse_args_lex_error, std_parse_args_missing_flag,
+    std_parse_args_needs_value, std_parse_args_not_utf8, std_parse_args_schema_field_type,
+    std_parse_args_schema_flag_empty, std_parse_args_schema_shape, std_parse_args_schema_type,
+    std_parse_args_unknown_flag, std_parse_byte_count_integral, std_parse_byte_count_negative,
+    std_parse_byte_count_range, std_parse_byte_count_shape, std_parse_duration_range,
+    std_parse_flags_arity, std_parse_flags_positional, std_parse_json_needs_string,
+    std_parse_positionals_arity, std_parse_toml_needs_string, std_path_base_failed,
+    std_path_rel_failed, std_pipe_chunk_read_failed, std_pipe_close_needs_script,
+    std_pipe_create_failed, std_pipe_handle_spent, std_pipe_input_not_utf8, std_pipe_needs_pipe,
+    std_pipe_needs_step_io, std_pipe_read_failed, std_pipe_reader_lock_poisoned,
+    std_pipe_spawn_failed, std_pipe_spill_failed, std_pipe_write_failed,
+    std_pipe_writer_lock_poisoned, std_pump_downstream_closed, std_pump_not_utf8,
+    std_pump_spill_drain_failed, std_pump_spill_failed, std_pump_write_failed,
+    std_pump_writer_lock_poisoned, std_semaphore_needs_positive, std_shell_split_failed,
+    std_text_invalid_pattern, std_text_needs_needle, std_text_needs_one_based_start,
+    std_text_needs_ordered_range, std_text_needs_search, std_to_json_encode_failed,
+    std_to_json_non_finite_float, std_to_json_unencodable, std_toml_parse_failed, std_unknown_type,
 };
 
 /// Structured field keys. Single spelling for the whole module:
@@ -1581,60 +1584,6 @@ pub fn eval_template_bare_sigil(src: &str) -> Diagnostic {
         KEY_DSL_EVAL_TEMPLATE_BARE_SIGIL,
         message,
         Diagnostic::make_fields(&[(FIELD_SRC, src)]),
-    )
-}
-
-pub const KEY_DSL_JSON_HANDLE_NEEDS_OBJECT: &str = "dsl.json.handle_needs_object";
-
-/// `HANDLE` typed JSON decode on a non-object. Takes the offending
-/// JSON value; `Display` rendering lives here.
-pub fn json_handle_needs_object(other: &serde_json::Value) -> Diagnostic {
-    let message = format!(
-        "{HANDLE_TYPE_NAME} argument must be an object like {{\"task_id\": 7}}, got {other}"
-    );
-    Diagnostic::new(
-        KEY_DSL_JSON_HANDLE_NEEDS_OBJECT,
-        message,
-        Diagnostic::make_fields(&[(FIELD_GOT, &other.to_string())]),
-    )
-}
-
-pub const KEY_DSL_JSON_HANDLE_EXACT_SHAPE: &str = "dsl.json.handle_exact_shape";
-
-/// `HANDLE` typed JSON decode on a wrong-shaped object. Parameterless:
-/// the exact `{"task_id": N}` spelling lives here.
-pub fn json_handle_exact_shape() -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_JSON_HANDLE_EXACT_SHAPE,
-        format!(
-            "{HANDLE_TYPE_NAME} argument must be exactly {{\"task_id\": N}} with no other keys"
-        ),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_JSON_HANDLE_TASK_ID_POSITIVE: &str = "dsl.json.handle_task_id_positive";
-
-/// `HANDLE` typed JSON decode on a non-positive `task_id`.
-/// Parameterless: the backticked spelling lives here.
-pub fn json_handle_task_id_positive() -> Diagnostic {
-    Diagnostic::new(
-        KEY_DSL_JSON_HANDLE_TASK_ID_POSITIVE,
-        format!("{HANDLE_TYPE_NAME} argument `task_id` must be a positive integer"),
-        Diagnostic::make_fields(&[]),
-    )
-}
-
-pub const KEY_DSL_JSON_HANDLE_ENCODE_NEEDS_HANDLE: &str = "dsl.json.handle_encode_needs_handle";
-
-/// Typed JSON encode of a non-handle as `HANDLE`. Takes the type name;
-/// quoting lives here.
-pub fn json_handle_encode_needs_handle(actual: &str) -> Diagnostic {
-    let message = format!("cannot encode {actual} as {HANDLE_TYPE_NAME}; expected a task handle");
-    Diagnostic::new(
-        KEY_DSL_JSON_HANDLE_ENCODE_NEEDS_HANDLE,
-        message,
-        Diagnostic::make_fields(&[(FIELD_ACTUAL, actual)]),
     )
 }
 
