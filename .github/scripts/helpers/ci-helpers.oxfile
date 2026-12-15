@@ -14,6 +14,14 @@
 INHERIT_ENV [GITHUB_WORKSPACE]
 IMPORT [STD]
 
+# Default staging branch, the single owner for the `pre-release`
+# fallback. Module-private: `STAGING_BRANCH()` below is the sole public
+# entry point; callers never spell the literal and never import this
+# directly. Workflow `branches:` triggers and test expectations keep
+# their own literals (GitHub requires literal triggers; tests prove the
+# wiring independently), but runtime resolution flows only from here.
+CONST $DEFAULT_STAGING_BRANCH: STRING = "pre-release"
+
 # Lockfile hash for cache keys. Module calls never inherit caller
 # context: the workspace resets to the run-initial root, so reach the
 # checkout explicitly.
@@ -38,7 +46,7 @@ EXPORT RUSTC_HASH
 # pipeline's dispatch gate. $override is the workflow input (blank
 # means unset); $manifest is the already-loaded root Cargo.toml, so
 # callers never parse it twice. Precedence: override, else
-# workspace.metadata.oxdock release_branch, else `pre-release`.
+# workspace.metadata.oxdock.release_branch, else $DEFAULT_STAGING_BRANCH.
 # Fails closed: a present-but-blank manifest value and any
 # control/whitespace or non-branch character in the winner fail
 # instead of silently defaulting or reaching GITHUB_OUTPUT.
@@ -58,7 +66,7 @@ FUNC STAGING_BRANCH($manifest: MAP<ANY>, $override: STRING): STRING {
             LET $raw: STRING = $ox.release_branch
             LET $t: STRING = TEXT_TRIM($raw)
             IF $t == "" {
-              FAIL "workspace.metadata.oxdock release_branch is set but blank: name a branch or remove the key for the pre-release default"
+              FAIL "workspace.metadata.oxdock.release_branch is set but blank: name a branch or remove the key for the {{ $DEFAULT_STAGING_BRANCH }} default"
             }
             $candidate = $t
           }
@@ -67,7 +75,7 @@ FUNC STAGING_BRANCH($manifest: MAP<ANY>, $override: STRING): STRING {
     }
   }
   IF $candidate == "" {
-    RETURN "pre-release"
+    RETURN $DEFAULT_STAGING_BRANCH
   }
   IF TEXT_MATCH($candidate, "\\s") {
     FAIL "staging branch '{{ $candidate }}' contains whitespace: name a plain branch"
