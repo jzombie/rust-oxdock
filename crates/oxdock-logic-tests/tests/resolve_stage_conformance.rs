@@ -72,10 +72,16 @@ fn resolve_harness(manifest: &str, bins_input: &str, binaries: &str) -> Result<R
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
     setup.write_file(&root.join("Cargo.toml")?, manifest.as_bytes())?;
+    // The resolver imports the shared helpers module: stage the real
+    // file so the import resolves, mirroring the checkout layout.
+    let helpers = load_helpers_module()?;
+    setup.create_dir_all(&root.join("helpers")?)?;
+    setup.write_file(&root.join("helpers/ci-helpers.oxfile")?, helpers.as_bytes())?;
     let out = root.join("github_output")?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("OXDOCK_BINS_INPUT", bins_input);
     io.insert_inherit_env("OXDOCK_BINARIES", binaries);
+    io.insert_inherit_env("STAGING_BRANCH", "");
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
     io.insert_inherit_env("GITHUB_OUTPUT", out.as_path().display().to_string());
     Ok(ResolveRun {
@@ -111,7 +117,7 @@ fn resolve_reads_metadata_list() -> Result<()> {
     run_steps_with_context_result_with_io(&run.root, &run.root, &run.steps, run.io.clone())?;
     assert_eq!(
         read_out(&run)?,
-        "bins_space=oxdock oxdock-render\nbins_json=[\"oxdock\", \"oxdock-render\"]\n",
+        "bins_space=oxdock oxdock-render\nbins_json=[\"oxdock\", \"oxdock-render\"]\nstaging_branch=pre-release\n",
     );
     Ok(())
 }
@@ -122,7 +128,10 @@ fn resolve_reads_metadata_list() -> Result<()> {
 fn resolve_input_overrides_metadata() -> Result<()> {
     let run = resolve_harness(&manifest_with_bins("\"oxdock\""), "solo", "true")?;
     run_steps_with_context_result_with_io(&run.root, &run.root, &run.steps, run.io.clone())?;
-    assert_eq!(read_out(&run)?, "bins_space=solo\nbins_json=[\"solo\"]\n",);
+    assert_eq!(
+        read_out(&run)?,
+        "bins_space=solo\nbins_json=[\"solo\"]\nstaging_branch=pre-release\n",
+    );
     Ok(())
 }
 
@@ -139,7 +148,7 @@ fn resolve_trims_ragged_input() -> Result<()> {
     run_steps_with_context_result_with_io(&run.root, &run.root, &run.steps, run.io.clone())?;
     assert_eq!(
         read_out(&run)?,
-        "bins_space=alpha beta\nbins_json=[\"alpha\", \"beta\"]\n",
+        "bins_space=alpha beta\nbins_json=[\"alpha\", \"beta\"]\nstaging_branch=pre-release\n",
     );
     Ok(())
 }
@@ -205,7 +214,10 @@ fn resolve_empty_without_binaries_resolves_empty() -> Result<()> {
         "false",
     )?;
     run_steps_with_context_result_with_io(&run.root, &run.root, &run.steps, run.io.clone())?;
-    assert_eq!(read_out(&run)?, "bins_space=\nbins_json=[]\n",);
+    assert_eq!(
+        read_out(&run)?,
+        "bins_space=\nbins_json=[]\nstaging_branch=pre-release\n",
+    );
     Ok(())
 }
 

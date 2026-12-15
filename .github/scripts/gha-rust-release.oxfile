@@ -1,14 +1,15 @@
 # Release pipeline for OxDock itself: version gate, workspace publish,
 # tag, and GitHub release. Dispatch is manual only via the release
 # workflow, which bridges CONFIRM_VERSION and DRY_RUN from its inputs.
-# RELEASE_DRY_RUN is a BOOL flag: "false" publishes, anything else
-# (including unset, which defaults true) dry-runs. CI always bridges
+# RELEASE_DRY_RUN is strict: "false" publishes, "true" dry-runs, and
+# anything else fails instead of guessing (shared with the validate
+# gate through CI_HELPERS::PARSE_DRY_RUN). CI always bridges
 # inputs.dry_run explicitly; the unset case only fires on hand-runs,
-# which stay dry-run by construction.
+# which fail closed by construction.
 # The workflow builds this commit's binary and runs this commit's script,
 # so language and script stay mutually consistent by construction.
 
-INHERIT_ENV [GH_TOKEN, RELEASE_CONFIRM, RELEASE_DRY_RUN, RELEASE_BINS, RELEASE_BINARIES, GITHUB_ACTIONS, CARGO_REGISTRY_TOKEN, RUNNER_TEMP, GITHUB_WORKSPACE]
+INHERIT_ENV [GH_TOKEN, RELEASE_CONFIRM, RELEASE_DRY_RUN, RELEASE_BINS, RELEASE_BINARIES, GITHUB_ACTIONS, CARGO_REGISTRY_TOKEN, RUNNER_TEMP, GITHUB_WORKSPACE, STAGING_BRANCH, GITHUB_REF]
 IMPORT [STD, MARKDOWN, "helpers/ci-helpers.oxfile" AS CI_HELPERS]
 
 # Pin to the live tree: scripts start in an isolated snapshot, and every
@@ -21,6 +22,13 @@ LET $version: STRING = CI_HELPERS::MANIFEST_VERSION()
 # A typo or stale input fails here, before anything publishes.
 LET $confirm: STRING = "{{ env:RELEASE_CONFIRM }}"
 ASSERT_EQ $confirm $version
+
+# Staging-branch gate, the same invariant the validate job enforces
+# before the matrix (shared through CI_HELPERS::ENFORCE_STAGING_BRANCH):
+# real publishes run from the configured staging branch (full-ref
+# comparison, so tags cannot pass). Standalone runs stay gated too.
+LET $gate_manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
+LET $dry_gate: BOOL = CI_HELPERS::ENFORCE_STAGING_BRANCH($gate_manifest, "{{ env:RELEASE_DRY_RUN }}", "{{ env:STAGING_BRANCH }}", "{{ env:GITHUB_REF }}")
 
 # Release notes come from the CHANGELOG through the real markdown
 # parser, sliced under target/ (gitignored) so the notes file itself
