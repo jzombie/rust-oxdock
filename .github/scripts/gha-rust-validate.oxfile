@@ -3,10 +3,11 @@
 # check the release script enforces in full; this one just runs first.
 # The changelog date gate lives here too: an undated (TBD),
 # misformatted, inconsistent, or impossible date fails here as well,
-# before anything publishes. No publishing, tagging, or releasing
-# lives here by design.
+# before anything publishes. The staging-branch gate lives here as
+# well: real publishes dispatch from the configured staging branch.
+# No publishing, tagging, or releasing lives here by design.
 
-INHERIT_ENV [RELEASE_CONFIRM, GITHUB_WORKSPACE]
+INHERIT_ENV [RELEASE_CONFIRM, RELEASE_DRY_RUN, STAGING_BRANCH, GITHUB_REF, GITHUB_WORKSPACE]
 IMPORT [STD, "helpers/ci-helpers.oxfile" AS CI_HELPERS]
 
 # Pin to the live tree: the manifest and changelog reads must hit the
@@ -19,6 +20,14 @@ LET $version: STRING = CI_HELPERS::MANIFEST_VERSION()
 # A typo or stale input fails here with both sides named.
 LET $confirm: STRING = "{{ env:RELEASE_CONFIRM }}"
 ASSERT_EQ $confirm $version
+
+# Staging-branch gate, shared with the release script through
+# CI_HELPERS::ENFORCE_STAGING_BRANCH: real publishes dispatch from
+# the configured branch (full-ref comparison, so tags cannot pass);
+# dry runs skip it so PRs and hand-runs can still prove the pipeline
+# anywhere.
+LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
+LET $dry: BOOL = CI_HELPERS::ENFORCE_STAGING_BRANCH($manifest, "{{ env:RELEASE_DRY_RUN }}", "{{ env:STAGING_BRANCH }}", "{{ env:GITHUB_REF }}")
 
 # Changelog date gate: every `## [<version>]` heading carries its
 # release date as ` - YYYY-MM-DD`, one shape for the whole file, so

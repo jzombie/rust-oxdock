@@ -7,11 +7,21 @@ name: install-smoke
 
 on:
   push:
-    branches: [main]
+    branches: [main, pre-release]
   pull_request:
   schedule:
     - cron: "0 7 * * 1"
   workflow_dispatch:
+
+# One run per ref at a time, like rust-checks: rapid pushes cancel the
+# superseded matrix instead of stacking five-platform builds. Push and
+# pull_request runs for one SHA coexist on purpose: the PR run gates
+# the merge (required checks), the push run certifies the branch head
+# being released. Only the release merge-back PR (pre-release to main)
+# fires both, once per release.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 # Two roles, kept separate: the engine running every leg below is a
 # branch build (source: local, no version input — legs may use

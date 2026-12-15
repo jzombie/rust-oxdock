@@ -18,6 +18,14 @@
 # fallback exists: with binaries on and neither source naming a
 # product, resolution fails naming the fix.
 #
+# Staging branch (issue #214):
+# - Real publishes dispatch from the configured staging branch.
+# - Bumps and CHANGELOG land on the staging branch.
+# - Green release: merge the branch to `main` by hand, branch kept.
+# - Failed publish: `main` untouched; fix on the branch, re-dispatch there.
+# - Branch pick: `staging_branch:` input, else `release_branch` in Cargo.toml,
+#   else `pre-release`. Enforced for real publishes only; dry runs skip it.
+#
 # The pipeline pin derives from the call itself
 # (`github.workflow_ref` carries the `uses:` ref), so logic and
 # scripts can never mismatch: one pin, not two.
@@ -80,6 +88,11 @@ on:
         required: false
         default: true
         type: boolean
+      staging_branch:
+        description: "Staging branch real publishes dispatch from (defaults to workspace.metadata.oxdock release_branch, else pre-release)"
+        required: false
+        default: ""
+        type: string
   workflow_call:
     inputs:
       confirm_version:
@@ -101,6 +114,11 @@ on:
         required: false
         default: true
         type: boolean
+      staging_branch:
+        description: "Staging branch real publishes dispatch from (defaults to workspace.metadata.oxdock release_branch, else pre-release)"
+        required: false
+        default: ""
+        type: string
     secrets:
       CARGO_REGISTRY_TOKEN:
         description: "Crates.io token with publish scope"
@@ -152,6 +170,9 @@ jobs:
         env:
           OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
           RELEASE_CONFIRM: ${{ inputs.confirm_version }}
+          RELEASE_DRY_RUN: ${{ inputs.dry_run }}
+          STAGING_BRANCH: ${{ inputs.staging_branch }}
+          GITHUB_REF: ${{ github.ref }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
@@ -172,6 +193,7 @@ jobs:
     outputs:
       bins_json: ${{ steps.bins.outputs.bins_json }}
       bins_space: ${{ steps.bins.outputs.bins_space }}
+      staging_branch: ${{ steps.bins.outputs.staging_branch }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -192,13 +214,15 @@ jobs:
       # entry). Nothing else: with binaries on and neither source
       # naming a product, this fails naming the fix instead of
       # guessing. Library-only runs (binaries off) resolve empty and
-      # ship notes only.
+      # ship notes only. The staging branch resolves alongside: input
+      # wins, else the manifest release_branch, else pre-release.
       - name: Resolve release products
         id: bins
         shell: bash
         env:
           OXDOCK_BINS_INPUT: ${{ inputs.bins }}
           OXDOCK_BINARIES: ${{ inputs.binaries }}
+          STAGING_BRANCH: ${{ inputs.staging_branch }}
           GITHUB_WORKSPACE: ${{ github.workspace }}
         run: oxdock ./.github/scripts/gha-rust-resolve.oxfile
 
@@ -346,6 +370,30 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
+      # Consumes the resolve output: real publishes run from the
+      # resolved staging branch (input, else the manifest
+      # release_branch, else pre-release). The validate job already
+      # enforced this in DSL before the matrix; this re-checks it here
+      # so a bypassed or hand-triggered release still fails closed.
+      # Computed outputs cross the shell boundary through env only,
+      # never through direct expression interpolation in run:.
+      - name: Enforce staging branch for real publishes
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        env:
+          WANT_BRANCH: ${{ needs.resolve.outputs.staging_branch }}
+          ACTUAL_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ -z "$WANT_BRANCH" ]; then
+            echo "resolved staging branch is empty: refusing to guess" >&2
+            exit 1
+          fi
+          if [ "$ACTUAL_REF" != "refs/heads/$WANT_BRANCH" ]; then
+            echo "real publish must dispatch from staging branch '$WANT_BRANCH' (this run is on '$ACTUAL_REF')" >&2
+            exit 1
+          fi
+
       # Same derivation as validate: the pin is the call itself.
       - name: Resolve pipeline ref
         id: pin
@@ -444,6 +492,8 @@ jobs:
           RELEASE_DRY_RUN: ${{ inputs.dry_run }}
           RELEASE_BINS: ${{ needs.resolve.outputs.bins_space }}
           RELEASE_BINARIES: ${{ inputs.binaries }}
+          STAGING_BRANCH: ${{ inputs.staging_branch }}
+          GITHUB_REF: ${{ github.ref }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
@@ -464,6 +514,8 @@ jobs:
           RELEASE_DRY_RUN: ${{ inputs.dry_run }}
           RELEASE_BINS: ${{ needs.resolve.outputs.bins_space }}
           RELEASE_BINARIES: ${{ inputs.binaries }}
+          STAGING_BRANCH: ${{ inputs.staging_branch }}
+          GITHUB_REF: ${{ github.ref }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |

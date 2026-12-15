@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [0.52.1-alpha] - 2026-12-15
+
+### Added
+
+- Staging-branch release flow (#214): version bumps and `CHANGELOG.md` finalization land on a persistent staging branch (default `pre-release`) instead of `main`. Real publishes dispatch only from `refs/heads/<branch>` (full-ref comparison, so tags cannot pass); dry runs skip the gate so PRs prove the pipeline from anywhere. Branch pick is `staging_branch:` input, else `workspace.metadata.oxdock.release_branch` in the root `Cargo.toml`, else `pre-release`. The `resolve` job exposes the pick as its `staging_branch` output, and the `release` job enforces it in a workflow-level `Enforce staging branch for real publishes` step before the release script runs. Green releases merge back to `main` by hand; failed publishes leave `main` untouched.
+- Single-owner staging-branch gate (`CI_HELPERS::ENFORCE_STAGING_BRANCH`) enforced in the validate job (pre-matrix, seconds-fast), surfaced through the `resolve` job's `staging_branch` output, re-checked by the `release` job's workflow-level `Enforce staging branch for real publishes` step, and enforced again inside the release script itself (standalone runs stay gated).
+
+### Changed
+
+- [breaking] Strict `RELEASE_DRY_RUN` parsing shared by the validate job and the release script (`CI_HELPERS::PARSE_DRY_RUN`): only `true`/`false` pass; unset or unrecognized values now fail closed rather than defaulting to `true`.
+- `rust-checks` and `install-smoke` trigger on pushes to `main` and `pre-release` (PRs already covered every target), so post-merge CI certifies the branch head being released as well as the merge-back. `install-smoke` gains the same per-ref `concurrency` cancel block `rust-checks` already had.
+
 ## [0.52.0-alpha] - 2026-12-14
 
 ### Added
