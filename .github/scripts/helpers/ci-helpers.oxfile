@@ -168,8 +168,6 @@ EXPORT MANIFEST_VERSION
 # inherit the caller's WORKSPACE or WORKDIR, and cargo metadata must
 # resolve the real checkout (under LOCAL the module directory falls
 # outside the snapshot root).
-#
-# TODO(#254): narrow to a rest-marked record once permit-and-ignore rest markers land (narrowed MAP types are exact today, so they reject cargo metadata's extra keys)
 FUNC WORKSPACE_PACKAGES(): LIST<MAP<ANY>> {
   WORKSPACE SYSTEM
   WORKDIR "{{ env:GITHUB_WORKSPACE }}"
