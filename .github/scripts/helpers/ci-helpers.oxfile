@@ -242,7 +242,6 @@ FUNC KNOWN_TARGET_OS($target: STRING): STRING {
   IF $target == "aarch64-pc-windows-msvc" {
     RETURN "windows-11-arm"
   }
-  ECHO_STDERR "unknown release target {{ $target }}: no default runner (point it at one as {{ $target }}@<os>)"
   RETURN ""
 }
 
@@ -306,13 +305,26 @@ FUNC RELEASE_TARGETS($manifest: MAP<ANY>, $override: STRING): LIST<STRING> {
         FAIL "unknown release target {{ $triple }} (the preset knows the default five; point any other triple at a runner as {{ $triple }}@<os>)"
       }
     }
-    IF TEXT_MATCH($triple, "\\s") {
-      FAIL "release target triple '{{ $triple }}' contains whitespace: name a plain triple"
+    IF !TEXT_MATCH($triple, "^[A-Za-z0-9._-]+$") {
+      FAIL "release target triple '{{ $triple }}' must match ^[A-Za-z0-9._-]+$ (bare slug: no spaces, quotes, slashes, or backslashes)"
     }
-    IF TEXT_MATCH($os, "\\s") {
-      FAIL "release target runner '{{ $os }}' contains whitespace: name a plain runner label"
+    IF !TEXT_MATCH($os, "^[A-Za-z0-9._-]+$") {
+      FAIL "release target runner '{{ $os }}' must match ^[A-Za-z0-9._-]+$ (bare label: no spaces, quotes, slashes, or shell metacharacters)"
     }
+    # One triple, one runner: the same triple on two runners would
+    # emit duplicate leg names and colliding asset filenames.
+    # Identical triple@os repeats still collapse below.
     LET $spec: STRING = "{{ $triple }}@{{ $os }}"
+    FOR $have: STRING IN $out {
+      LET $have_caps: LIST<STRING> = TEXT_EXTRACT($have, "^([^@]+)@")
+      IF LEN($have_caps) == 2 {
+        IF $have_caps.1 == $triple {
+          IF $have != $spec {
+            FAIL "duplicate release target triple '{{ $triple }}' (already mapped to '{{ $have }}'): one triple names one runner"
+          }
+        }
+      }
+    }
     LET $seen: BOOL = false
     FOR $o: STRING IN $out {
       IF $o == $spec {

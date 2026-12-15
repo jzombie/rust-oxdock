@@ -209,6 +209,7 @@ jobs:
       expected_assets: ${{ steps.contract.outputs.expected_assets }}
       staging_branch: ${{ steps.contract.outputs.staging_branch }}
       has_artifacts: ${{ steps.contract.outputs.has_artifacts }}
+      allow_preset_installers: ${{ steps.contract.outputs.allow_preset_installers }}
       artifacts_space: ${{ steps.phases.outputs.artifacts_space }}
       has_tarball: ${{ steps.phases.outputs.has_tarball }}
       pipeline_ref: ${{ steps.pin.outputs.ref }}
@@ -235,6 +236,7 @@ jobs:
           repository: jzombie/rust-oxdock
           ref: ${{ steps.pin.outputs.ref }}
           path: .oxdock-pipeline-tmp
+          persist-credentials: false
 
       # The caller's tree stays pristine for clean-tree publishers
       # (cargo publish, np, goreleaser): the pipeline checkout moves
@@ -269,28 +271,15 @@ jobs:
       # caller checkout; else the built-in Rust preset from the
       # pipeline checkout. A set-but-missing (or escaping) path
       # fails here naming the file instead of silently building Rust.
+      # Single owner: pick-release-script.sh (whitespace trim,
+      # backslash/newline rejection, realpath confinement).
       - name: Pick the release script
         id: script
         shell: bash
         env:
           RELEASE_OXFILE: ${{ inputs.release_oxfile }}
-        run: |
-          set -euo pipefail
-          if [ -n "$RELEASE_OXFILE" ]; then
-            case "$RELEASE_OXFILE" in
-              /*|*:*|*..*)
-                echo "release_oxfile must be a workspace-relative path without '..': got '$RELEASE_OXFILE'" >&2
-                exit 1
-                ;;
-            esac
-            if [ ! -f "$GITHUB_WORKSPACE/$RELEASE_OXFILE" ]; then
-              echo "release_oxfile '$RELEASE_OXFILE' not found in the caller checkout" >&2
-              exit 1
-            fi
-            echo "path=$GITHUB_WORKSPACE/$RELEASE_OXFILE" >> "$GITHUB_OUTPUT"
-          else
-            echo "path=$RUNNER_TEMP/oxdock-pipeline/.github/scripts/release-preset-rust.oxfile" >> "$GITHUB_OUTPUT"
-          fi
+          PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
+        run: bash "$PIPELINE_DIR/.github/scripts/pick-release-script.sh"
 
       # Resolve declares the release: version, build legs, and exact
       # expected assets. Bins, artifacts, targets, and binaries tune
@@ -322,6 +311,8 @@ jobs:
           RESOLVE_EXPECTED_ASSETS: ${{ steps.phases.outputs.expected_assets }}
           RESOLVE_STAGING_BRANCH: ${{ steps.phases.outputs.staging_branch }}
           INPUTS_STAGING_BRANCH: ${{ inputs.staging_branch }}
+          IS_PRESET: ${{ steps.script.outputs.is_preset }}
+          HAS_TARBALL: ${{ steps.phases.outputs.has_tarball }}
           GITHUB_WORKSPACE: ${{ github.workspace }}
           SCRIPT_PATH: ${{ env.PIPELINE_DIR }}/.github/scripts/gha-release-contract.oxfile
         run: oxdock "$SCRIPT_PATH"
@@ -342,6 +333,7 @@ jobs:
           repository: jzombie/rust-oxdock
           ref: ${{ needs.resolve.outputs.pipeline_ref }}
           path: .oxdock-pipeline-tmp
+          persist-credentials: false
 
       - name: Move the pipeline out of the workspace
         shell: bash
@@ -383,15 +375,19 @@ jobs:
       # Tag identity predicts atomicity: if v<version> already exists
       # on origin at a non-HEAD commit, the real run could never tag
       # after publishing, so fail here before the matrix burns time
-      # or any registry is touched.
+      # or any registry is touched. Queries origin directly (a
+      # transport/auth failure fails the step, never a silent
+      # proceed) and force-updates the local ref so the comparison
+      # below always sees origin's tag, never a stale local one.
       - name: Check the tag identity
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
-          git fetch origin "refs/tags/v$RELEASE_VERSION:refs/tags/v$RELEASE_VERSION" 2>/dev/null || true
-          if git rev-parse -q --verify "refs/tags/v$RELEASE_VERSION" >/dev/null; then
+          remote_tag=$(git ls-remote --tags origin "refs/tags/v$RELEASE_VERSION")
+          if [ -n "$remote_tag" ]; then
+            git fetch --force origin "refs/tags/v$RELEASE_VERSION:refs/tags/v$RELEASE_VERSION"
             head=$(git rev-parse HEAD)
             tagged=$(git rev-list -n 1 "v$RELEASE_VERSION")
             if [ "$head" != "$tagged" ]; then
@@ -434,6 +430,7 @@ jobs:
           repository: jzombie/rust-oxdock
           ref: ${{ needs.resolve.outputs.pipeline_ref }}
           path: .oxdock-pipeline-tmp
+          persist-credentials: false
 
       - name: Move the pipeline out of the workspace
         shell: bash
@@ -461,23 +458,8 @@ jobs:
         shell: bash
         env:
           RELEASE_OXFILE: ${{ inputs.release_oxfile }}
-        run: |
-          set -euo pipefail
-          if [ -n "$RELEASE_OXFILE" ]; then
-            case "$RELEASE_OXFILE" in
-              /*|*:*|*..*)
-                echo "release_oxfile must be a workspace-relative path without '..': got '$RELEASE_OXFILE'" >&2
-                exit 1
-                ;;
-            esac
-            if [ ! -f "$GITHUB_WORKSPACE/$RELEASE_OXFILE" ]; then
-              echo "release_oxfile '$RELEASE_OXFILE' not found in the caller checkout" >&2
-              exit 1
-            fi
-            echo "path=$GITHUB_WORKSPACE/$RELEASE_OXFILE" >> "$GITHUB_OUTPUT"
-          else
-            echo "path=$RUNNER_TEMP/oxdock-pipeline/.github/scripts/release-preset-rust.oxfile" >> "$GITHUB_OUTPUT"
-          fi
+          PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
+        run: bash "$PIPELINE_DIR/.github/scripts/pick-release-script.sh"
 
       # One leg in, final release files out: the phase writes
       # target-qualified files into target/artifacts/, so all legs
@@ -542,6 +524,7 @@ jobs:
           repository: jzombie/rust-oxdock
           ref: ${{ needs.resolve.outputs.pipeline_ref }}
           path: .oxdock-pipeline-tmp
+          persist-credentials: false
 
       - name: Move the pipeline out of the workspace
         shell: bash
@@ -594,7 +577,7 @@ jobs:
       # expected_assets, and raw-only releases ship no archives for
       # tarball-expecting stubs to unpack.
       - name: Stage installer files
-        if: ${{ needs.resolve.outputs.has_artifacts == 'true' && inputs.release_oxfile == '' && needs.resolve.outputs.has_tarball == 'true' }}
+        if: ${{ needs.resolve.outputs.has_artifacts == 'true' && needs.resolve.outputs.allow_preset_installers == 'true' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -607,16 +590,19 @@ jobs:
       # SHA256SUMS rides alongside the artifacts so installers and
       # direct downloaders can pin supply chain, not just transit.
       # Written here (gitignored working file, never checked in)
-      # over exactly the attached set — expected assets plus present
-      # installer stubs — with bare filenames (no ./ prefix),
+      # over exactly the attached set — expected assets plus, only
+      # when the Rust preset stages them (ALLOW_PRESET_INSTALLERS),
+      # present installer stubs — with bare filenames (no ./ prefix),
       # LC_ALL=C sorted, NUL-delimited end to end so whitespace in
-      # names can never split an entry. An empty set fails instead
-      # of writing an empty checksums file with exit 0.
+      # names can never split an entry. `--` keeps a leading-hyphen
+      # asset from parsing as a sha256sum flag. An empty set fails
+      # instead of writing an empty checksums file with exit 0.
       - name: Write checksums file
         if: ${{ needs.resolve.outputs.has_artifacts == 'true' }}
         shell: bash
         env:
           EXPECTED_ASSETS: ${{ needs.resolve.outputs.expected_assets }}
+          ALLOW_PRESET_INSTALLERS: ${{ needs.resolve.outputs.allow_preset_installers }}
         run: |
           set -euo pipefail
           set -f
@@ -624,37 +610,51 @@ jobs:
           for a in $EXPECTED_ASSETS; do
             files="$files $a"
           done
-          for f in install.sh install.ps1 install.oxfile; do
-            [ -f "target/artifacts/$f" ] && files="$files $f"
-          done
+          if [ "$ALLOW_PRESET_INSTALLERS" = "true" ]; then
+            for f in install.sh install.ps1 install.oxfile; do
+              [ -f "target/artifacts/$f" ] && files="$files $f"
+            done
+          fi
           if [ -z "$files" ]; then
             echo "refusing to write an empty SHA256SUMS: no assets present" >&2
             exit 1
           fi
-          (cd target/artifacts && printf '%s\n' $files | LC_ALL=C sort -u | tr '\n' '\0' | xargs -0 sha256sum > SHA256SUMS)
+          (cd target/artifacts && printf '%s\n' $files | LC_ALL=C sort -u | tr '\n' '\0' | xargs -0 sha256sum -- > SHA256SUMS)
           cat target/artifacts/SHA256SUMS
 
       # No stragglers: every file in target/artifacts must belong to
-      # the attached set (expected assets, SHA256SUMS, present
-      # installer stubs). A custom build writing auxiliary files
-      # fails here instead of hashing phantom entries into
-      # SHA256SUMS that `gh release create` never attaches.
+      # the attached set (expected assets, SHA256SUMS, plus present
+      # installer stubs only when the Rust preset stages them).
+      # Custom builds declare everything via expected_assets: a
+      # custom build writing auxiliary files fails here instead of
+      # hashing phantom entries into SHA256SUMS that
+      # `gh release create` never attaches. Uses find, not shell
+      # globbing, so dotfiles and subdirectories cannot slip past
+      # (a `set -f` + `target/artifacts/*` loop would never expand
+      # and would check nothing).
       - name: Check for unattached files
         if: ${{ needs.resolve.outputs.has_artifacts == 'true' }}
         shell: bash
         env:
           EXPECTED_ASSETS: ${{ needs.resolve.outputs.expected_assets }}
+          ALLOW_PRESET_INSTALLERS: ${{ needs.resolve.outputs.allow_preset_installers }}
         run: |
           set -euo pipefail
-          set -f
-          allowed=" SHA256SUMS install.sh install.ps1 install.oxfile "
+          allowed=" SHA256SUMS "
+          if [ "$ALLOW_PRESET_INSTALLERS" = "true" ]; then
+            allowed="$allowed install.sh install.ps1 install.oxfile "
+          fi
           for a in $EXPECTED_ASSETS; do
             allowed="$allowed $a "
           done
           fail=0
-          for path in target/artifacts/*; do
-            [ -f "$path" ] || continue
-            base="${path##*/}"
+          while IFS= read -r -d '' entry; do
+            if [ ! -f "$entry" ] || [ -L "$entry" ]; then
+              echo "unexpected non-regular entry in target/artifacts: $entry" >&2
+              fail=1
+              continue
+            fi
+            base="${entry##*/}"
             case "$allowed" in
               *" $base "*) ;;
               *)
@@ -662,7 +662,7 @@ jobs:
                 fail=1
                 ;;
             esac
-          done
+          done < <(find target/artifacts -mindepth 1 -print0)
           if [ "$fail" -ne 0 ]; then
             exit 1
           fi
@@ -682,23 +682,8 @@ jobs:
         shell: bash
         env:
           RELEASE_OXFILE: ${{ inputs.release_oxfile }}
-        run: |
-          set -euo pipefail
-          if [ -n "$RELEASE_OXFILE" ]; then
-            case "$RELEASE_OXFILE" in
-              /*|*:*|*..*)
-                echo "release_oxfile must be a workspace-relative path without '..': got '$RELEASE_OXFILE'" >&2
-                exit 1
-                ;;
-            esac
-            if [ ! -f "$GITHUB_WORKSPACE/$RELEASE_OXFILE" ]; then
-              echo "release_oxfile '$RELEASE_OXFILE' not found in the caller checkout" >&2
-              exit 1
-            fi
-            echo "path=$GITHUB_WORKSPACE/$RELEASE_OXFILE" >> "$GITHUB_OUTPUT"
-          else
-            echo "path=$RUNNER_TEMP/oxdock-pipeline/.github/scripts/release-preset-rust.oxfile" >> "$GITHUB_OUTPUT"
-          fi
+          PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
+        run: bash "$PIPELINE_DIR/.github/scripts/pick-release-script.sh"
 
       # Release notes land under target/ (gitignored) so the notes
       # file itself never trips cargo's clean-tree publish guard.
@@ -726,15 +711,18 @@ jobs:
       # Tag identity before publish: if v<version> already exists on
       # origin at a non-HEAD commit, publishing now would orphan a
       # registry release no tag or GitHub release could ever match,
-      # so fail before the publish phase runs.
+      # so fail before the publish phase runs. Same origin-first
+      # check as validate: transport/auth failures fail the step,
+      # and the local ref is force-updated before comparing.
       - name: Check the tag identity
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
-          git fetch origin "refs/tags/v$RELEASE_VERSION:refs/tags/v$RELEASE_VERSION" 2>/dev/null || true
-          if git rev-parse -q --verify "refs/tags/v$RELEASE_VERSION" >/dev/null; then
+          remote_tag=$(git ls-remote --tags origin "refs/tags/v$RELEASE_VERSION")
+          if [ -n "$remote_tag" ]; then
+            git fetch --force origin "refs/tags/v$RELEASE_VERSION:refs/tags/v$RELEASE_VERSION"
             head=$(git rev-parse HEAD)
             tagged=$(git rev-list -n 1 "v$RELEASE_VERSION")
             if [ "$head" != "$tagged" ]; then
@@ -796,7 +784,11 @@ jobs:
       # creation unconditional: first runs delete nothing, resumed
       # runs replace the partial release with a fresh one from
       # current notes. `|| cd .` swallows the delete when nothing
-      # exists (cmd has no `true`).
+      # exists (cmd has no `true`). Expected assets carry the whole
+      # custom-script attachment set; installer stubs ride along
+      # only when the Rust preset stages them (ALLOW_PRESET_INSTALLERS),
+      # so a custom install.sh declared in expected_assets attaches
+      # exactly once instead of twice.
       - name: Create the GitHub release
         if: ${{ !inputs.dry_run }}
         shell: bash
@@ -804,6 +796,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
           EXPECTED_ASSETS: ${{ needs.resolve.outputs.expected_assets }}
           HAS_ARTIFACTS: ${{ needs.resolve.outputs.has_artifacts }}
+          ALLOW_PRESET_INSTALLERS: ${{ needs.resolve.outputs.allow_preset_installers }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
@@ -815,9 +808,11 @@ jobs:
               assets+=("target/artifacts/$a")
             done
             assets+=("target/artifacts/SHA256SUMS")
-            for f in install.sh install.ps1 install.oxfile; do
-              [ -f "target/artifacts/$f" ] && assets+=("target/artifacts/$f")
-            done
+            if [ "$ALLOW_PRESET_INSTALLERS" = "true" ]; then
+              for f in install.sh install.ps1 install.oxfile; do
+                [ -f "target/artifacts/$f" ] && assets+=("target/artifacts/$f")
+              done
+            fi
             gh release create "v$RELEASE_VERSION" --title "$RELEASE_VERSION" --notes-file target/release-notes.md "${assets[@]}"
           else
             gh release create "v$RELEASE_VERSION" --title "$RELEASE_VERSION" --notes-file target/release-notes.md

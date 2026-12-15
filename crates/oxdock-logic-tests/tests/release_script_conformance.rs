@@ -348,3 +348,179 @@ fn push_triggers_track_manifest_release_branch() -> Result<()> {
     }
     Ok(())
 }
+
+/// The unattached-file check scans with find, never shell globs:
+/// a `set -f` + `target/artifacts/*` loop never expands and checks
+/// nothing, silently passing stragglers.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/rust-release.yml from the repository checkout layout"
+)]
+fn release_unattached_check_uses_find_not_glob() -> Result<()> {
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
+    let workflow_path = resolver.root().join(".github/workflows/rust-release.yml")?;
+    let text = resolver.read_to_string(&workflow_path)?;
+    let at = text
+        .find("Check for unattached files")
+        .context("unattached check step")?;
+    let section = &text[at..];
+    let end = section.find("- name:").unwrap_or(section.len());
+    let body = &section[..end];
+    assert!(
+        body.contains("find target/artifacts -mindepth 1 -print0"),
+        "the check must enumerate with find (dotfiles and subdirs included)"
+    );
+    assert!(
+        !body.contains("target/artifacts/*"),
+        "the check must not glob: {body:.200}"
+    );
+    assert!(
+        !body.contains("set -f"),
+        "the check must not disable globbing around a glob loop"
+    );
+    Ok(())
+}
+
+/// Installer ownership is one flag: checksums, the unattached
+/// check, and release creation include install.sh/ps1/oxfile only
+/// when the Rust preset stages them, so custom scripts never
+/// double-attach. sha256sum takes `--` so leading-hyphen names
+/// parse as files, not flags.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/rust-release.yml from the repository checkout layout"
+)]
+fn release_installer_ownership_is_one_flag() -> Result<()> {
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
+    let workflow_path = resolver.root().join(".github/workflows/rust-release.yml")?;
+    let text = resolver.read_to_string(&workflow_path)?;
+    for step in [
+        "Write checksums file",
+        "Check for unattached files",
+        "Create the GitHub release",
+    ] {
+        let at = text.find(step).context(format!("{step} step"))?;
+        let section = &text[at..];
+        let end = section.find("- name:").unwrap_or(section.len());
+        let body = &section[..end];
+        assert!(
+            body.contains("ALLOW_PRESET_INSTALLERS"),
+            "{step} must gate installer inclusion on ALLOW_PRESET_INSTALLERS"
+        );
+    }
+    assert!(
+        text.contains("xargs -0 sha256sum --"),
+        "checksums must pass -- to sha256sum"
+    );
+    assert!(
+        text.matches("ALLOW_PRESET_INSTALLERS: ${{ inputs.release_oxfile")
+            .count()
+            >= 3,
+        "the flag must derive from preset-vs-custom in every consumer"
+    );
+    Ok(())
+}
+
+/// Pipeline checkouts never persist credentials: the checkout
+/// moves out of the workspace, so the post-step scrub cannot find
+/// the token, and $RUNNER_TEMP/oxdock-pipeline/.git/config would
+/// keep it otherwise.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/rust-release.yml from the repository checkout layout"
+)]
+fn release_pipeline_checkouts_scrub_credentials() -> Result<()> {
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
+    let workflow_path = resolver.root().join(".github/workflows/rust-release.yml")?;
+    let text = resolver.read_to_string(&workflow_path)?;
+    let checkouts = text.matches("Checkout pipeline source").count();
+    assert!(checkouts > 0, "pipeline checkouts must exist");
+    assert_eq!(
+        text.matches("persist-credentials: false").count(),
+        checkouts,
+        "every pipeline checkout must scrub credentials"
+    );
+    Ok(())
+}
+
+/// Script picking is one file: the triplicated inline block
+/// drifted, so pick-release-script.sh owns trimming, backslash
+/// and newline rejection, and realpath confinement.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the repository workflow and scripts from the checkout layout"
+)]
+fn release_pick_script_is_single_owner() -> Result<()> {
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
+    let workflow_path = resolver.root().join(".github/workflows/rust-release.yml")?;
+    let text = resolver.read_to_string(&workflow_path)?;
+    assert_eq!(
+        text.matches("run: bash \"$PIPELINE_DIR/.github/scripts/pick-release-script.sh\"")
+            .count(),
+        3,
+        "resolve, build, and release must all call the pick script"
+    );
+    assert!(
+        !text.contains("release_oxfile must be a workspace-relative path"),
+        "the inline pick block must not survive beside the script"
+    );
+    let script = resolver.read_to_string(
+        &resolver
+            .root()
+            .join(".github/scripts/pick-release-script.sh")?,
+    )?;
+    for required in [
+        "realpath -e",
+        "escapes the caller checkout",
+        "without backslashes",
+        "newlines",
+    ] {
+        assert!(
+            script.contains(required),
+            "pick-release-script.sh must handle {required}"
+        );
+    }
+    Ok(())
+}
+
+/// Tag identity queries origin first: the old
+/// `git fetch ... 2>/dev/null || true` swallowed clobber
+/// rejections and transport failures, letting publishing proceed
+/// against a stale local tag.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/rust-release.yml from the repository checkout layout"
+)]
+fn release_tag_identity_queries_origin() -> Result<()> {
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
+    let workflow_path = resolver.root().join(".github/workflows/rust-release.yml")?;
+    let text = resolver.read_to_string(&workflow_path)?;
+    assert!(
+        text.contains("git ls-remote --tags"),
+        "tag checks must query origin without swallowing failures"
+    );
+    assert!(
+        text.contains("git fetch --force"),
+        "tag checks must force-update the local ref before comparing"
+    );
+    assert!(
+        !text.contains("2>/dev/null || true"),
+        "tag checks must not mask clobbers or network errors"
+    );
+    Ok(())
+}

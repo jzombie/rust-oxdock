@@ -574,11 +574,24 @@ fn finish_run<P: ProcessManager>(
         exact_stdout,
         None,
     )));
-    let stderr = Some(StreamHandle::Stream(teed_stderr(
-        state.io.stderr(),
-        assert_windows_stderr,
-        None,
-    )));
+    // A capture sink or an active ASSERT_CONTAINS stderr window needs
+    // the tee; otherwise None so child RUN processes inherit the OS
+    // stderr descriptor (isatty(2) stays true).
+    let stderr = match state.io.stderr() {
+        Some(sink) => Some(StreamHandle::Stream(teed_stderr(
+            Some(sink),
+            Arc::clone(&assert_windows_stderr),
+            None,
+        ))),
+        None => match assert_windows_stderr.lock() {
+            Ok(windows) if !windows.is_empty() => Some(StreamHandle::Stream(teed_stderr(
+                None,
+                Arc::clone(&assert_windows_stderr),
+                None,
+            ))),
+            _ => None,
+        },
+    };
     let mut proc_mgr = process;
     // Bound cutover: the compiled entry-unit steps drive execution
     // through the shared driver. A compiled unit with no retained

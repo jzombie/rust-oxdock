@@ -27,7 +27,7 @@
 #   "true" dry-runs only, anything else fails closed via the shared
 #   strict parser instead of guessing.
 
-INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE, OXDOCK_RELEASE_PHASE, OXDOCK_BINS_INPUT, OXDOCK_BINARIES, OXDOCK_ARTIFACTS_INPUT, OXDOCK_TARGETS_INPUT, OXDOCK_MATRIX_JSON, OXDOCK_ARTIFACT_OUT, OXDOCK_ARTIFACTS, RELEASE_DRY_RUN, STAGING_BRANCH, CARGO_REGISTRY_TOKEN, RUNNER_TEMP, GITHUB_ACTIONS]
+INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE, OXDOCK_RELEASE_PHASE, OXDOCK_BINS_INPUT, OXDOCK_BINARIES, OXDOCK_ARTIFACTS_INPUT, OXDOCK_TARGETS_INPUT, OXDOCK_MATRIX_JSON, OXDOCK_ARTIFACT_OUT, OXDOCK_ARTIFACTS, RELEASE_DRY_RUN, STAGING_BRANCH, CARGO_REGISTRY_TOKEN, RUNNER_TEMP, GITHUB_ACTIONS, HOME, USERPROFILE, PATH]
 IMPORT [STD, "helpers/ci-helpers.oxfile" AS CI_HELPERS]
 
 # Triple half of a canonical triple@os spec, the single owner
@@ -87,22 +87,28 @@ IF $phase == "resolve" {
   # never as an explicit empty list.
   LET $space: STRING = TEXT_TRIM("{{ env:OXDOCK_BINS_INPUT }}")
   IF $space == "" {
-    IF HAS_KEY($manifest, "workspace") {
-      LET $ws: MAP<ANY> = $manifest.workspace
-      IF HAS_KEY($ws, "metadata") {
-        LET $md: MAP<ANY> = $ws.metadata
-        IF HAS_KEY($md, "oxdock") {
-          LET $ox: MAP<ANY> = $md.oxdock
-          IF HAS_KEY($ox, "release_bins") {
-            LET $rb: LIST<STRING> = $ox.release_bins
-            $space = TEXT_JOIN($rb, " ")
-          }
-        }
-      }
+    LET $ox_bins: MAP<ANY> = CI_HELPERS::OXDOCK_METADATA($manifest)
+    IF HAS_KEY($ox_bins, "release_bins") {
+      LET $rb: LIST<STRING> = $ox_bins.release_bins
+      $space = TEXT_JOIN($rb, " ")
     }
   }
   LET $want: BOOL = BOOL_OR("{{ env:OXDOCK_BINARIES }}", true)
-  LET $parts: LIST<STRING> = TEXT_FIELDS($space)
+  LET $raw_parts: LIST<STRING> = TEXT_FIELDS($space)
+  # Deduplicate preserving order: "demo demo" names one product,
+  # not two identical matrix legs.
+  LET $parts: LIST<STRING> = []
+  FOR $tok: STRING IN $raw_parts {
+    LET $seen_tok: BOOL = false
+    FOR $have: STRING IN $parts {
+      IF $have == $tok {
+        $seen_tok = true
+      }
+    }
+    IF !$seen_tok {
+      LIST_APPEND $parts $tok
+    }
+  }
   LET $flat_sep: STRING = " "
   LET $canon: STRING = TEXT_JOIN($parts, $flat_sep)
   IF $canon == "" {
@@ -133,19 +139,11 @@ IF $phase == "resolve" {
     $formats_raw = $formats_in
     $explicit_formats = true
   } ELSE {
-    IF HAS_KEY($manifest, "workspace") {
-      LET $ws2: MAP<ANY> = $manifest.workspace
-      IF HAS_KEY($ws2, "metadata") {
-        LET $md2: MAP<ANY> = $ws2.metadata
-        IF HAS_KEY($md2, "oxdock") {
-          LET $ox2: MAP<ANY> = $md2.oxdock
-          IF HAS_KEY($ox2, "release_artifacts") {
-            LET $ra: LIST<STRING> = $ox2.release_artifacts
-            $formats_raw = TEXT_JOIN($ra, " ")
-            $explicit_formats = true
-          }
-        }
-      }
+    LET $ox_art: MAP<ANY> = CI_HELPERS::OXDOCK_METADATA($manifest)
+    IF HAS_KEY($ox_art, "release_artifacts") {
+      LET $ra: LIST<STRING> = $ox_art.release_artifacts
+      $formats_raw = TEXT_JOIN($ra, " ")
+      $explicit_formats = true
     }
   }
   IF $formats_raw == "" {
@@ -300,23 +298,51 @@ IF $phase == "build" {
   # the directory present. Compiler and installer output streams
   # to the job log, never into files nothing prints on failure.
   MKDIR target
-  # Toolchain guard: runners without an active stable toolchain
-  # install a minimal one instead of failing on rustup/cargo.
-  RUN 'rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install stable --profile minimal'
-  RUN 'rustup target add "{{ $target }}"'
+  # Toolchain bootstrap:
+  # - Prepend the cargo bin dir: a child-shell install cannot
+  #   mutate the parent PATH, so login profiles are not enough.
+  # - OS-gated null devices (NUL on Windows, /dev/null elsewhere).
+  # - Missing rustup bootstraps from the matching installer
+  #   (Windows EXE per host arch, POSIX shell elsewhere).
+  # - No `( )` grouping around URLs: `//` inside parens opens a
+  #   DSL comment that swallows the closing paren. Bare `||`/`|`
+  #   chains group the same in shell.
+  [not(os:windows)] ENV PATH="{{ env:HOME }}/.cargo/bin:{{ env:PATH }}"
+  [os:windows] ENV PATH="{{ env:USERPROFILE }}/.cargo/bin;{{ env:PATH }}"
+  [not(os:windows)] RUN 'command -v rustup >/dev/null 2>&1 || curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable'
+  [os:windows] RUN 'where rustup >NUL 2>&1 || powershell -NoProfile -Command "$ErrorActionPreference = Stop; if ($env:PROCESSOR_ARCHITECTURE -eq ARM64) { $rustup_url = https://win.rustup.rs/aarch64 } else { $rustup_url = https://win.rustup.rs/x86_64 }; Invoke-WebRequest -UseBasicParsing $rustup_url -OutFile $env:TEMP\rustup-init.exe; & $env:TEMP\rustup-init.exe -y --profile minimal --default-toolchain stable"'
+  [not(os:windows)] RUN 'rustup show active-toolchain >/dev/null 2>&1 || (rustup toolchain install stable --profile minimal && rustup default stable)'
+  [os:windows] RUN 'rustup show active-toolchain >NUL 2>&1 || powershell -NoProfile -Command "$ErrorActionPreference = Stop; rustup toolchain install stable --profile minimal; rustup default stable"'
+  RUN ["rustup", "target", "add", "{{ $target }}"]
   IF TEXT_MATCH($target, "linux-musl$") {
-    RUN 'sudo apt-get update && sudo apt-get install -y musl-tools'
+    # musl linker:
+    # - Install only when missing (self-hosted runners may
+    #   already ship musl-gcc, or lack apt).
+    # - Export the CC wrapper only when host arch matches target
+    #   (a cross musl-gcc targets its own arch, never the other).
+    [not(os:windows)] RUN 'command -v musl-gcc >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y musl-tools)'
+    # Host arch for the CC gate. `|| echo unknown` keeps this step
+    # total on shells without uname.
+    LET $host_arch_raw: STRING = RUN "uname -m || echo unknown"
+    LET $host_arch: STRING = TEXT_TRIM($host_arch_raw)
     IF $target == "x86_64-unknown-linux-musl" {
-      ENV CC_x86_64_unknown_linux_musl="musl-gcc"
+      IF $host_arch == "x86_64" {
+        ENV CC_x86_64_unknown_linux_musl="musl-gcc"
+      }
     }
     IF $target == "aarch64-unknown-linux-musl" {
-      ENV CC_aarch64_unknown_linux_musl="musl-gcc"
+      IF $host_arch == "aarch64" {
+        ENV CC_aarch64_unknown_linux_musl="musl-gcc"
+      }
     }
   }
   IF TEXT_MATCH($target, "-windows-") {
     ENV RUSTFLAGS="-C target-feature=+crt-static"
   }
-  RUN 'cargo build --release --target "{{ $target }}" -p "{{ $bin }}" --all-features'
+  # Argv form, never shell interpolation: target triples and
+  # product names ride as literal arguments on every OS (no
+  # cmd.exe quoting drift).
+  RUN ["cargo", "build", "--release", "--target", "{{ $target }}", "-p", "{{ $bin }}", "--all-features"]
   LET $packages: LIST<MAP<ANY>> = CI_HELPERS::WORKSPACE_PACKAGES()
   LET $names: LIST<STRING> = []
   LET $found: INT = 0
@@ -366,9 +392,17 @@ IF $phase == "build" {
 # "true" dry-runs only, "false" publishes, anything else fails
 # instead of guessing.
 IF $phase == "publish" {
-  # Toolchain guard, same as the build phase: no active stable
-  # toolchain installs a minimal one instead of failing cargo.
-  RUN 'rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install stable --profile minimal'
+  # Toolchain, same as the build phase:
+  # - Cargo bin dir rides PATH explicitly (fresh installs cannot
+  #   mutate the parent environment).
+  # - OS-gated bootstrap and active-toolchain guard.
+  # - No double-slash URLs inside parens (see the build note).
+  [not(os:windows)] ENV PATH="{{ env:HOME }}/.cargo/bin:{{ env:PATH }}"
+  [os:windows] ENV PATH="{{ env:USERPROFILE }}/.cargo/bin;{{ env:PATH }}"
+  [not(os:windows)] RUN 'command -v rustup >/dev/null 2>&1 || curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable'
+  [os:windows] RUN 'where rustup >NUL 2>&1 || powershell -NoProfile -Command "$ErrorActionPreference = Stop; if ($env:PROCESSOR_ARCHITECTURE -eq ARM64) { $rustup_url = https://win.rustup.rs/aarch64 } else { $rustup_url = https://win.rustup.rs/x86_64 }; Invoke-WebRequest -UseBasicParsing $rustup_url -OutFile $env:TEMP\rustup-init.exe; & $env:TEMP\rustup-init.exe -y --profile minimal --default-toolchain stable"'
+  [not(os:windows)] RUN 'rustup show active-toolchain >/dev/null 2>&1 || (rustup toolchain install stable --profile minimal && rustup default stable)'
+  [os:windows] RUN 'rustup show active-toolchain >NUL 2>&1 || powershell -NoProfile -Command "$ErrorActionPreference = Stop; rustup toolchain install stable --profile minimal; rustup default stable"'
   [env:GITHUB_ACTIONS] {
     ECHO "::group::Publish workspace (dry-run)"
   }

@@ -502,20 +502,20 @@ fn preset_build_packs_one_leg_into_artifact_out() -> Result<()> {
         reader.read_file(&root.join("target/artifacts/demo-x86_64-unknown-linux-musl.tar.gz")?)?;
     assert!(!packed.is_empty(), "the leg tarball is packed");
     let binding = manager.calls();
-    let shells: Vec<&str> = binding
+    let argv: Vec<String> = binding
         .iter()
         .filter_map(|call| match call {
-            Call::Shell(script) => Some(script.as_str()),
-            Call::Argv(_) => None,
+            Call::Argv(args) => Some(args.join(" ")),
+            Call::Shell(_) => None,
         })
         .collect();
     assert!(
-        shells.iter().any(|s| s.contains("rustup target add")),
-        "the leg installs its target: {shells:?}"
+        argv.iter().any(|s| s.contains("rustup target add")),
+        "the leg installs its target via argv (no shell quoting drift): {argv:?}"
     );
     assert!(
-        shells.iter().any(|s| s.contains("cargo build --release")),
-        "the leg compiles: {shells:?}"
+        argv.iter().any(|s| s.contains("cargo build --release")),
+        "the leg compiles via argv: {argv:?}"
     );
     Ok(())
 }
@@ -670,7 +670,11 @@ fn preset_publish_dry_run_probes_only() -> Result<()> {
         manager.calls(),
         vec![
             Call::Shell(
-                "rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install stable --profile minimal"
+                "command -v rustup >/dev/null 2>&1 || curl --proto \"=https\" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable"
+                    .to_string()
+            ),
+            Call::Shell(
+                "rustup show active-toolchain >/dev/null 2>&1 || (rustup toolchain install stable --profile minimal && rustup default stable)"
                     .to_string()
             ),
             Call::Argv(vec![
@@ -680,7 +684,7 @@ fn preset_publish_dry_run_probes_only() -> Result<()> {
                 "--dry-run".to_string(),
             ]),
         ],
-        "toolchain guard then exactly one dry-run publish"
+        "rustup bootstrap, toolchain guard, then exactly one dry-run publish"
     );
     Ok(())
 }
@@ -841,13 +845,31 @@ struct ContractRun {
     io: ExecIo,
 }
 
-fn contract_harness(
-    version: &str,
-    matrix_json: &str,
-    expected_assets: &str,
-    resolve_branch: &str,
-    inputs_branch: &str,
-) -> Result<ContractRun> {
+struct ContractInput<'a> {
+    version: &'a str,
+    matrix_json: &'a str,
+    expected_assets: &'a str,
+    resolve_branch: &'a str,
+    inputs_branch: &'a str,
+    is_preset: &'a str,
+    has_tarball: &'a str,
+}
+
+impl<'a> Default for ContractInput<'a> {
+    fn default() -> Self {
+        Self {
+            version: "9.9.9-t",
+            matrix_json: CONTRACT_MATRIX,
+            expected_assets: "",
+            resolve_branch: "",
+            inputs_branch: "",
+            is_preset: "false",
+            has_tarball: "false",
+        }
+    }
+}
+
+fn contract_harness(input: ContractInput<'_>) -> Result<ContractRun> {
     let text = load_script("gha-release-contract.oxfile")?;
     let steps = oxdock_core::parse_script(&text)
         .map_err(|err| anyhow::anyhow!("gha-release-contract.oxfile failed to parse: {err}"))?;
@@ -859,11 +881,13 @@ fn contract_harness(
     setup.write_file(&root.join("helpers/ci-helpers.oxfile")?, helpers.as_bytes())?;
     let out = root.join("github_output")?;
     let mut io = ExecIo::new();
-    io.insert_inherit_env("RESOLVE_VERSION", version);
-    io.insert_inherit_env("RESOLVE_MATRIX_JSON", matrix_json);
-    io.insert_inherit_env("RESOLVE_EXPECTED_ASSETS", expected_assets);
-    io.insert_inherit_env("RESOLVE_STAGING_BRANCH", resolve_branch);
-    io.insert_inherit_env("INPUTS_STAGING_BRANCH", inputs_branch);
+    io.insert_inherit_env("RESOLVE_VERSION", input.version);
+    io.insert_inherit_env("RESOLVE_MATRIX_JSON", input.matrix_json);
+    io.insert_inherit_env("RESOLVE_EXPECTED_ASSETS", input.expected_assets);
+    io.insert_inherit_env("RESOLVE_STAGING_BRANCH", input.resolve_branch);
+    io.insert_inherit_env("INPUTS_STAGING_BRANCH", input.inputs_branch);
+    io.insert_inherit_env("IS_PRESET", input.is_preset);
+    io.insert_inherit_env("HAS_TARBALL", input.has_tarball);
     io.insert_inherit_env("GITHUB_OUTPUT", out.as_path().display().to_string());
     Ok(ContractRun {
         _temp: temp,
@@ -899,18 +923,19 @@ const CONTRACT_MATRIX: &str =
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn contract_accepts_well_formed_resolve() -> Result<()> {
-    let run = contract_harness(
-        "9.9.9-t",
-        CONTRACT_MATRIX,
-        "demo-x86_64-unknown-linux-musl.tar.gz",
-        "manifest-branch",
-        "hotfix",
-    )?;
+    let run = contract_harness(ContractInput {
+        expected_assets: "demo-x86_64-unknown-linux-musl.tar.gz",
+        resolve_branch: "manifest-branch",
+        inputs_branch: "hotfix",
+        is_preset: "true",
+        has_tarball: "true",
+        ..Default::default()
+    })?;
     run.execute()?;
     assert_eq!(
         run.outputs()?,
         format!(
-            "version=9.9.9-t\nmatrix_json={CONTRACT_MATRIX}\nexpected_assets=demo-x86_64-unknown-linux-musl.tar.gz\nstaging_branch=hotfix\nhas_artifacts=true\n",
+            "version=9.9.9-t\nmatrix_json={CONTRACT_MATRIX}\nexpected_assets=demo-x86_64-unknown-linux-musl.tar.gz\nstaging_branch=hotfix\nhas_artifacts=true\nallow_preset_installers=true\n",
         ),
     );
     Ok(())
@@ -920,11 +945,14 @@ fn contract_accepts_well_formed_resolve() -> Result<()> {
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn contract_accepts_empty_matrix_notes_only() -> Result<()> {
-    let run = contract_harness("9.9.9-t", "[]", "", "", "")?;
+    let run = contract_harness(ContractInput {
+        matrix_json: "[]",
+        ..Default::default()
+    })?;
     run.execute()?;
     assert_eq!(
         run.outputs()?,
-        "version=9.9.9-t\nmatrix_json=[]\nexpected_assets=\nstaging_branch=pre-release\nhas_artifacts=false\n",
+        "version=9.9.9-t\nmatrix_json=[]\nexpected_assets=\nstaging_branch=pre-release\nhas_artifacts=false\nallow_preset_installers=false\n",
     );
     Ok(())
 }
@@ -935,7 +963,11 @@ fn contract_accepts_empty_matrix_notes_only() -> Result<()> {
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn contract_rejects_bad_versions() -> Result<()> {
     for bad in ["v9.9.9-t", "", "  ", "9.9", "nine"] {
-        let run = contract_harness(bad, CONTRACT_MATRIX, "a.tar.gz", "", "")?;
+        let run = contract_harness(ContractInput {
+            version: bad,
+            expected_assets: "a.tar.gz",
+            ..Default::default()
+        })?;
         let err = run.execute().expect_err("bad version must fail");
         let rendered = format!("{err:#}");
         assert!(
@@ -958,7 +990,11 @@ fn contract_rejects_malformed_matrix() -> Result<()> {
         "[{\"name\":\"a b\",\"os\":\"ubuntu-latest\"}]",
         "[{\"name\":\"a\",\"os\":\"ubuntu-latest\"},{\"name\":\"a\",\"os\":\"macos-latest\"}]",
     ] {
-        let run = contract_harness("9.9.9-t", bad, "a", "", "")?;
+        let run = contract_harness(ContractInput {
+            matrix_json: bad,
+            expected_assets: "a",
+            ..Default::default()
+        })?;
         let err = run.execute().expect_err("bad matrix must fail");
         let rendered = format!("{err:#}");
         assert!(
@@ -990,7 +1026,11 @@ fn contract_rejects_asset_mismatches() -> Result<()> {
         (CONTRACT_MATRIX, "a*.tar.gz"),
         (CONTRACT_MATRIX, "back\\slash.tar.gz"),
     ] {
-        let run = contract_harness("9.9.9-t", matrix, assets, "", "")?;
+        let run = contract_harness(ContractInput {
+            matrix_json: matrix,
+            expected_assets: assets,
+            ..Default::default()
+        })?;
         let err = run.execute().expect_err("asset mismatch must fail");
         let rendered = format!("{err:#}");
         assert!(
@@ -1138,5 +1178,289 @@ fn notes_gate_rejects_impossible_dates() -> Result<()> {
             "impossible date {bad} exits the gate: {rendered}"
         );
     }
+    Ok(())
+}
+
+/// Pretty-printed (multi-line) matrix JSON collapses to a single
+/// line: custom scripts may emit heredoc JSON, but GITHUB_OUTPUT
+/// key=value lines cannot hold newlines.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn contract_flattens_multiline_matrix_json() -> Result<()> {
+    let pretty =
+        "[\n  {\"name\": \"demo-x86_64-unknown-linux-musl\", \"os\": \"ubuntu-latest\"}\n]";
+    let run = contract_harness(ContractInput {
+        matrix_json: pretty,
+        expected_assets: "demo-x86_64-unknown-linux-musl.tar.gz",
+        is_preset: "true",
+        has_tarball: "true",
+        ..Default::default()
+    })?;
+    run.execute()?;
+    let out = run.outputs()?;
+    assert!(
+        out.lines().count() == 6,
+        "contract outputs stay single-line: {out:?}"
+    );
+    assert!(
+        out.contains("matrix_json=[")
+            && out.contains("\"name\": \"demo-x86_64-unknown-linux-musl\""),
+        "flattened matrix round-trips the leg: {out:?}"
+    );
+    Ok(())
+}
+
+/// An unescaped newline inside a leg string value fails closed:
+/// raw JSON parses first (RFC 8259 forbids literal control
+/// characters in strings), so corrupted or injected data can never
+/// be silently repaired into valid JSON by pre-parse stripping.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn contract_rejects_newline_inside_leg_string() -> Result<()> {
+    let injected = "[{\"name\": \"demo-leg\", \"os\": \"ubuntu-latest\", \"note\": \"x\nhas_artifacts=false\"}]";
+    let run = contract_harness(ContractInput {
+        matrix_json: injected,
+        expected_assets: "demo-leg.tar.gz",
+        ..Default::default()
+    })?;
+    let err = run.execute().expect_err("raw control character must fail");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("control character"),
+        "injected newline fails at JSON parse: {rendered}"
+    );
+    Ok(())
+}
+
+/// Legs without a name fail: the contract reads $leg.name.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn contract_rejects_leg_without_name() -> Result<()> {
+    let run = contract_harness(ContractInput {
+        matrix_json: "[{\"os\": \"ubuntu-latest\"}]",
+        expected_assets: "a",
+        ..Default::default()
+    })?;
+    let err = run.execute().expect_err("nameless leg must fail");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("EXIT requested with code 1"),
+        "nameless leg exits the contract: {rendered}"
+    );
+    Ok(())
+}
+
+/// Reserved, duplicate, and flag-like filenames fail: SHA256SUMS
+/// belongs to the pipeline manifest, duplicates crash `gh release
+/// create` post-publish, and leading hyphens parse as sha256sum
+/// flags under xargs.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn contract_rejects_reserved_duplicate_and_flag_assets() -> Result<()> {
+    for assets in [
+        "a.tar.gz a.tar.gz",
+        "SHA256SUMS",
+        "a.tar.gz SHA256SUMS",
+        "-evil",
+        ".",
+        ".hidden",
+    ] {
+        let run = contract_harness(ContractInput {
+            expected_assets: assets,
+            ..Default::default()
+        })?;
+        let err = run.execute().expect_err("bad asset must fail");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("EXIT requested with code 1"),
+            "asset {assets:?} exits the contract: {rendered}"
+        );
+        let reader = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+        assert!(
+            reader.read_to_string(&run.out).is_err(),
+            "failed contract writes no outputs file"
+        );
+    }
+    Ok(())
+}
+
+/// Installer stubs fail when the pipeline stages them itself:
+/// listing install.sh would attach it twice. Custom scripts (flag
+/// blank) own every name, so install.sh passes there.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn contract_gates_installer_stubs_on_preset_ownership() -> Result<()> {
+    let run = contract_harness(ContractInput {
+        expected_assets: "install.sh",
+        is_preset: "true",
+        has_tarball: "true",
+        ..Default::default()
+    })?;
+    let err = run.execute().expect_err("preset-owned stub must fail");
+    assert!(
+        format!("{err:#}").contains("EXIT requested with code 1"),
+        "install.sh with preset installers exits the contract"
+    );
+    let run = contract_harness(ContractInput {
+        expected_assets: "install.sh",
+        ..Default::default()
+    })?;
+    run.execute()?;
+    assert!(
+        run.outputs()?.contains("expected_assets=install.sh\n"),
+        "custom scripts own every asset name"
+    );
+    Ok(())
+}
+
+/// Single-crate manifests resolve through [package.metadata.oxdock]:
+/// repos without a [workspace] table need no workflow inputs.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn preset_resolve_reads_single_crate_package_metadata() -> Result<()> {
+    let manifest = "[package]\nname = \"solo\"\nversion = \"1.2.3\"\n\n[package.metadata.oxdock]\nrelease_bins = [\"solo\"]\n";
+    let run = preset_harness(manifest, "", "true", "", "x86_64-unknown-linux-musl")?;
+    run.execute()?;
+    let out = run.outputs()?;
+    assert!(
+        out.starts_with("version=1.2.3\n"),
+        "single-crate version resolves: {out}"
+    );
+    assert!(
+        out.contains("matrix_json=[{\"name\":\"solo-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\",\"bin\":\"solo\",\"target\":\"x86_64-unknown-linux-musl\",\"exe\":\"\"}]"),
+        "single-crate bins resolve: {out}"
+    );
+    Ok(())
+}
+
+/// Duplicate bins collapse preserving order: "demo demo" names one
+/// product, not two identical matrix legs.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn preset_resolve_deduplicates_bins() -> Result<()> {
+    let run = preset_harness(&manifest_with_bins("\"demo\""), "demo demo", "true", "", "")?;
+    run.execute()?;
+    let out = run.outputs()?;
+    assert!(
+        out.contains("\nbins_space=demo\n"),
+        "duplicate bins collapse: {out}"
+    );
+    assert!(
+        out.contains(&format!("expected_assets={}", default_assets(&["demo"]))),
+        "duplicate bins emit one asset set: {out}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "markdown")]
+fn run_notes_gate(changelog: &str) -> Result<std::result::Result<String, String>> {
+    let text = load_script("gha-release-notes.oxfile")?;
+    let steps = parse_notes_script(&text)?;
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    setup.write_file(&root.join("CHANGELOG.md")?, changelog.as_bytes())?;
+    let mut io = ExecIo::new();
+    io.insert_inherit_env("RELEASE_CONFIRM", NOTES_VERSION);
+    io.insert_inherit_env("RELEASE_VERSION", NOTES_VERSION);
+    io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
+    let manager = RecordingManager::new();
+    let fs: Box<dyn oxdock_fs::WorkspaceFs> =
+        Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
+    let modules = vec![oxdock_markdown_plugin::module_with::<RecordingManager>()];
+    let outcome =
+        oxdock_core::run_steps_with_manager_with_modules(fs, &steps, manager, io, modules)
+            .map(|_| ())
+            .map_err(|err| format!("{err:#}"));
+    match outcome {
+        Ok(()) => {
+            let reader = PathResolver::new_guarded(root.clone(), root.clone())?;
+            match reader.read_to_string(&root.join("target/release-notes.md")?) {
+                Ok(notes) => Ok(Ok(notes)),
+                Err(err) => Err(anyhow::anyhow!("{err:#}")),
+            }
+        }
+        Err(rendered) => Ok(Err(rendered)),
+    }
+}
+
+/// February 29 ships only on leap years: 2026 is not one.
+#[test]
+#[cfg(feature = "markdown")]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn notes_gate_rejects_non_leap_feb29() -> Result<()> {
+    let outcome =
+        run_notes_gate("# Changelog\n\n## [9.9.9-t] - 2026-02-29\n\n### Added\n\n- Thing.\n")?;
+    let rendered = outcome.expect_err("2026-02-29 must fail the gate");
+    assert!(
+        rendered.contains("EXIT requested with code 1"),
+        "non-leap Feb 29 exits the gate: {rendered}"
+    );
+    Ok(())
+}
+
+/// February 29 passes on leap years: 2028 is one.
+#[test]
+#[cfg(feature = "markdown")]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn notes_gate_accepts_leap_feb29() -> Result<()> {
+    let outcome =
+        run_notes_gate("# Changelog\n\n## [9.9.9-t] - 2028-02-29\n\n### Added\n\n- Thing.\n")?;
+    let notes = outcome.expect("2028-02-29 must pass the gate");
+    assert!(notes.contains("Thing."), "notes carry the section: {notes}");
+    Ok(())
+}
+
+/// Implausible years fail: 0000 and 9999 are typos, not releases.
+#[test]
+#[cfg(feature = "markdown")]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn notes_gate_rejects_implausible_years() -> Result<()> {
+    for year in ["0000", "9999"] {
+        let outcome = run_notes_gate(&format!(
+            "# Changelog\n\n## [9.9.9-t] - {year}-06-15\n\n### Added\n\n- Thing.\n"
+        ))?;
+        let rendered = outcome.expect_err("implausible year must fail");
+        assert!(
+            rendered.contains("EXIT requested with code 1"),
+            "year {year} exits the gate: {rendered}"
+        );
+    }
+    Ok(())
+}
+
+/// CRLF changelogs pass: the heading trim defeats the trailing \r.
+#[test]
+#[cfg(feature = "markdown")]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn notes_gate_accepts_crlf_changelog() -> Result<()> {
+    let outcome = run_notes_gate(
+        "# Changelog\r\n\r\n## [9.9.9-t] - 2026-12-15\r\n\r\n### Added\r\n\r\n- Thing.\r\n",
+    )?;
+    let notes = outcome.expect("CRLF changelog must pass the gate");
+    assert!(notes.contains("Thing."), "notes carry the section: {notes}");
+    Ok(())
+}
+
+/// Decoy headings fail: a heading that merely starts with the
+/// version must not ship. This head passes every independent
+/// substring check (starts with `#+ [`, contains `[version]`,
+/// ends with `] - DATE`), so only the exact-shape assertion
+/// catches it.
+#[test]
+#[cfg(feature = "markdown")]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn notes_gate_rejects_decoy_heading() -> Result<()> {
+    let outcome = run_notes_gate(
+        "# Changelog\n\n## [9.9.9-t] retracted, see [9.9.9-t] - 2026-12-15\n\n### Added\n\n- Wrong.\n",
+    )?;
+    let rendered = outcome.expect_err("decoy heading must fail the gate");
+    // The fixture passes every earlier gate by construction (valid
+    // 12/15 date, real body), so only the exact-shape assertion can
+    // reject it: the FAIL text itself rides stderr, not the error.
+    assert!(
+        rendered.contains("EXIT requested with code 1"),
+        "decoy heading exits the gate: {rendered}"
+    );
     Ok(())
 }
