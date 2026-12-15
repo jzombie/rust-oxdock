@@ -70,10 +70,12 @@ IF LEN($legs) > 0 {
 # Assets are bare filenames, exact-match verified before anything
 # publishes. Each rule below fails the contract with its own
 # message:
-# - Shape: one allow-list, `^[A-Za-z0-9][A-Za-z0-9._+-]*$`.
+# - Shape: one allow-list, `^[A-Za-z0-9][A-Za-z0-9._+~-]*$`.
 #   Blocks leading `-` (sha256sum flag injection via xargs),
 #   leading `.` (dotfiles, `.`), `/` and `\` (path escapes),
 #   whitespace, control characters, and glob metacharacters.
+#   `~` stays legal past the first character for Debian
+#   pre-release `.deb` names (`tool_1.2.0~rc1_amd64.deb`).
 # - `..` is rejected even mid-name.
 # - `SHA256SUMS` is reserved for the pipeline checksum manifest.
 # - Installer stubs (`install.sh`, `install.ps1`, `install.oxfile`)
@@ -97,10 +99,16 @@ IF $is_preset_raw != "true" {
     FAIL "IS_PRESET must be 'true' or 'false' (got '{{ $is_preset_raw }}'): the pick step must name the script kind"
   }
 }
+# Custom scripts only owe version, matrix_json, expected_assets,
+# and staging_branch: they never emit the preset-internal
+# has_tarball key, so an empty HAS_TARBALL passes here and keeps
+# installers off. The preset always emits it (validated below).
 LET $has_tarball_raw: STRING = TEXT_TRIM("{{ env:HAS_TARBALL }}")
-IF $has_tarball_raw != "true" {
-  IF $has_tarball_raw != "false" {
-    FAIL "HAS_TARBALL must be 'true' or 'false' (got '{{ $has_tarball_raw }}'): the resolve phase must name the formats"
+IF $is_preset_raw == "true" {
+  IF $has_tarball_raw != "true" {
+    IF $has_tarball_raw != "false" {
+      FAIL "HAS_TARBALL must be 'true' or 'false' (got '{{ $has_tarball_raw }}'): the resolve phase must name the formats"
+    }
   }
 }
 LET $allow_preset_installers: STRING = "false"
@@ -122,8 +130,8 @@ IF $has == "true" {
 LET $allow_installers: STRING = $allow_preset_installers
 LET $seen_assets: LIST<STRING> = []
 FOR $a: STRING IN $assets {
-  IF !TEXT_MATCH($a, "^[A-Za-z0-9][A-Za-z0-9._+-]*$") {
-    FAIL "expected asset '{{ $a }}' must match ^[A-Za-z0-9][A-Za-z0-9._+-]*$ (bare filename: no leading - or ., no /, no \\, no whitespace, no glob characters)"
+  IF !TEXT_MATCH($a, "^[A-Za-z0-9][A-Za-z0-9._+~-]*$") {
+    FAIL "expected asset '{{ $a }}' must match ^[A-Za-z0-9][A-Za-z0-9._+~-]*$ (bare filename: no leading - or ., no /, no \\, no whitespace, no glob characters)"
   }
   IF CONTAINS($a, "..") {
     FAIL "expected asset '{{ $a }}' must be a bare filename (no ..)"

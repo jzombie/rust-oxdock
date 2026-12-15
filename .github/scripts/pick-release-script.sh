@@ -20,7 +20,11 @@ trimmed="$(printf '%s' "${RELEASE_OXFILE:-}")"
 trimmed="${trimmed#"${trimmed%%[![:space:]]*}"}"
 trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
 if [ -z "$trimmed" ]; then
-  echo "path=$PIPELINE_DIR/.github/scripts/release-preset-rust.oxfile" >> "$GITHUB_OUTPUT"
+  preset_path="$PIPELINE_DIR/.github/scripts/release-preset-rust.oxfile"
+  if command -v cygpath >/dev/null 2>&1; then
+    preset_path="$(cygpath -m "$preset_path")"
+  fi
+  echo "path=$preset_path" >> "$GITHUB_OUTPUT"
   echo "is_preset=true" >> "$GITHUB_OUTPUT"
   exit 0
 fi
@@ -65,12 +69,10 @@ if command -v realpath >/dev/null 2>&1; then
     echo "release_oxfile '$trimmed' does not resolve inside the caller checkout" >&2
     exit 1
   }
-  # Root-slash guard: without the trailing slash, a sibling
-  # checkout named "$GITHUB_WORKSPACE-evil" would pass the prefix
-  # check. cygpath conversion: on Windows the script runs under
-  # MSYS2 bash, so realpath yields a virtual /d/a/... POSIX mount
-  # path that native Win32 oxdock.exe cannot resolve; convert to a
-  # mixed-mode Win32 path when cygpath exists.
+  # Root-slash guard: without it, a sibling checkout named
+  # "$GITHUB_WORKSPACE-evil" passes the prefix check. cygpath
+  # converts the MSYS2 /d/a/... mount path to a Win32 path that
+  # native oxdock.exe can resolve.
   case "$resolved" in
     "${ws_root%/}"/*) ;;
     *)
@@ -84,6 +86,6 @@ if command -v realpath >/dev/null 2>&1; then
   echo "path=$resolved" >> "$GITHUB_OUTPUT"
   echo "is_preset=false" >> "$GITHUB_OUTPUT"
 else
-  echo "path=$candidate" >> "$GITHUB_OUTPUT"
-  echo "is_preset=false" >> "$GITHUB_OUTPUT"
+  echo "release_oxfile '$trimmed' cannot be confined without realpath: refusing to run '$candidate'" >&2
+  exit 1
 fi

@@ -560,6 +560,30 @@ fn finish_run<P: ProcessManager>(
     steps: &[Step],
 ) -> DiagnosticResult<(GuardedPath, Box<dyn WorkspaceFs>, BTreeMap<String, Value>)> {
     validate_closure_for_run(&mut state, steps)?;
+    // Bound cutover: the compiled entry-unit steps drive execution
+    // through the shared driver. A compiled unit with no retained
+    // steps fails closed (the run bypassed step binding); there is
+    // no silent fallback to the raw loop on this path. The `Arc`
+    // clone keeps the bound slice alive while the state borrows
+    // mutably below. Fetched before the stream handles so the
+    // stderr decision can scan for stderr observers (assertion
+    // windows only exist after pre-registration, which runs after
+    // the handles are built).
+    let retained = Arc::clone(&state.closure);
+    let bound = retained
+        .steps
+        .get(self::import::ENTRY_UNIT)
+        .ok_or_else(|| self::diagnostics::eval_closure_missing(self::import::ENTRY_UNIT))?;
+    // A static scan for stderr observers across every compiled
+    // unit: pre-registration has not run yet, so the live window map
+    // is always empty here and cannot answer whether the tee is
+    // needed. Nested bodies (including `FUNC` bodies, which execute
+    // under later generations) inherit these handles, so the scan
+    // walks whole trees, not top-level slices.
+    let needs_stderr_tee = retained
+        .steps
+        .values()
+        .any(|unit| self::steps::bound_tree_observes_stderr(unit));
     let assert_windows = Arc::clone(&state.assert_windows);
     let assert_windows_stderr = Arc::clone(&state.assert_windows_stderr);
     let exact_stdout = Arc::clone(&state.exact_stdout);
@@ -574,9 +598,10 @@ fn finish_run<P: ProcessManager>(
         exact_stdout,
         None,
     )));
-    // A capture sink or an active ASSERT_CONTAINS stderr window needs
-    // the tee; otherwise None so child RUN processes inherit the OS
-    // stderr descriptor (isatty(2) stays true).
+    // A capture sink, a live stderr window, or a statically present
+    // stderr observer needs the tee; otherwise None so child RUN
+    // processes inherit the OS stderr descriptor (isatty(2) stays
+    // true).
     let stderr = match state.io.stderr() {
         Some(sink) => Some(StreamHandle::Stream(teed_stderr(
             Some(sink),
@@ -584,26 +609,13 @@ fn finish_run<P: ProcessManager>(
             None,
         ))),
         None => match assert_windows_stderr.lock() {
-            Ok(windows) if !windows.is_empty() => Some(StreamHandle::Stream(teed_stderr(
-                None,
-                Arc::clone(&assert_windows_stderr),
-                None,
-            ))),
+            Ok(windows) if !windows.is_empty() || needs_stderr_tee => Some(StreamHandle::Stream(
+                teed_stderr(None, Arc::clone(&assert_windows_stderr), None),
+            )),
             _ => None,
         },
     };
     let mut proc_mgr = process;
-    // Bound cutover: the compiled entry-unit steps drive execution
-    // through the shared driver. A compiled unit with no retained
-    // steps fails closed (the run bypassed step binding); there is
-    // no silent fallback to the raw loop on this path. The `Arc`
-    // clone keeps the bound slice alive while the state borrows
-    // mutably below.
-    let retained = Arc::clone(&state.closure);
-    let bound = retained
-        .steps
-        .get(self::import::ENTRY_UNIT)
-        .ok_or_else(|| self::diagnostics::eval_closure_missing(self::import::ENTRY_UNIT))?;
     let flow = execute_bound_program(BoundProgramArgs {
         state: &mut state,
         process: &mut proc_mgr,

@@ -863,8 +863,11 @@ impl<'a> Default for ContractInput<'a> {
             expected_assets: "",
             resolve_branch: "",
             inputs_branch: "",
+            // Custom-script shape: no preset-internal has_tarball key,
+            // so empty stays legal (the contract only validates it
+            // for the preset).
             is_preset: "false",
-            has_tarball: "false",
+            has_tarball: "",
         }
     }
 }
@@ -1062,14 +1065,24 @@ fn notes_gate_writes_the_resolved_section() -> Result<()> {
     io.insert_inherit_env("RELEASE_CONFIRM", NOTES_VERSION);
     io.insert_inherit_env("RELEASE_VERSION", NOTES_VERSION);
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
+    let stage = GuardedPath::tempdir().context("tempdir")?;
+    let stage_root = stage.as_guarded_path().clone();
+    io.insert_inherit_env(
+        "RELEASE_NOTES_OUT",
+        stage_root
+            .join("release-notes.md")?
+            .as_path()
+            .display()
+            .to_string(),
+    );
     let manager = RecordingManager::new();
     let fs: Box<dyn oxdock_fs::WorkspaceFs> =
         Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
     let modules = vec![oxdock_markdown_plugin::module_with::<RecordingManager>()];
     oxdock_core::run_steps_with_manager_with_modules(fs, &steps, manager.clone(), io, modules)?;
     assert!(manager.calls().is_empty(), "the gate spawns no processes");
-    let reader = PathResolver::new_guarded(root.clone(), root.clone())?;
-    let notes = reader.read_to_string(&root.join("target/release-notes.md")?)?;
+    let reader = PathResolver::new_guarded(stage_root.clone(), stage_root.clone())?;
+    let notes = reader.read_to_string(&stage_root.clone().join("release-notes.md")?)?;
     assert!(notes.contains("Thing."), "notes carry the section: {notes}");
     Ok(())
 }
@@ -1089,6 +1102,16 @@ fn notes_gate_rejects_confirmation_mismatch() -> Result<()> {
     io.insert_inherit_env("RELEASE_CONFIRM", "0.0.0-nope");
     io.insert_inherit_env("RELEASE_VERSION", NOTES_VERSION);
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
+    let stage = GuardedPath::tempdir().context("tempdir")?;
+    let stage_root = stage.as_guarded_path().clone();
+    io.insert_inherit_env(
+        "RELEASE_NOTES_OUT",
+        stage_root
+            .join("release-notes.md")?
+            .as_path()
+            .display()
+            .to_string(),
+    );
     let manager = RecordingManager::new();
     let fs: Box<dyn oxdock_fs::WorkspaceFs> =
         Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
@@ -1101,17 +1124,20 @@ fn notes_gate_rejects_confirmation_mismatch() -> Result<()> {
         rendered.contains("ASSERT_EQ mismatch"),
         "mismatch exits the gate: {rendered}"
     );
-    let reader = PathResolver::new_guarded(root.clone(), root.clone())?;
+    let reader = PathResolver::new_guarded(stage_root.clone(), stage_root.clone())?;
     assert!(
         reader
-            .read_to_string(&root.join("target/release-notes.md")?)
+            .read_to_string(&stage_root.join("release-notes.md")?)
             .is_err(),
         "failed gate writes no notes file"
     );
     Ok(())
 }
 
-/// An undated (TBD) shipping heading fails the date gate.
+/// An undated (TBD) shipping heading fails the date gate. The
+/// harness captures stderr so the assertion pins the date
+/// diagnostic itself: without it, any earlier FAIL (such as a
+/// missing notes path) would satisfy a bare exit-code check.
 #[test]
 #[cfg(feature = "markdown")]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
@@ -1129,6 +1155,18 @@ fn notes_gate_rejects_undated_heading() -> Result<()> {
     io.insert_inherit_env("RELEASE_CONFIRM", NOTES_VERSION);
     io.insert_inherit_env("RELEASE_VERSION", NOTES_VERSION);
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
+    let stage = GuardedPath::tempdir().context("tempdir")?;
+    let stage_root = stage.as_guarded_path().clone();
+    io.insert_inherit_env(
+        "RELEASE_NOTES_OUT",
+        stage_root
+            .join("release-notes.md")?
+            .as_path()
+            .display()
+            .to_string(),
+    );
+    let err_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    io.set_stderr(Some(err_buf.clone()));
     let manager = RecordingManager::new();
     let fs: Box<dyn oxdock_fs::WorkspaceFs> =
         Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
@@ -1141,16 +1179,27 @@ fn notes_gate_rejects_undated_heading() -> Result<()> {
         rendered.contains("EXIT requested with code 1"),
         "TBD exits the gate: {rendered}"
     );
+    let stderr = String::from_utf8_lossy(&err_buf.lock().unwrap()).into_owned();
+    assert!(
+        stderr.contains("must end with ' - YYYY-MM-DD'"),
+        "TBD fails on the date gate, not an earlier check: {stderr}"
+    );
     Ok(())
 }
 
 /// Impossible calendar dates fail: month 13, February 30, and
-/// April 31 never ship.
+/// April 31 never ship. Each case pins its own diagnostic on
+/// captured stderr, so deleting any single calendar check fails
+/// its case instead of passing on the bare exit code.
 #[test]
 #[cfg(feature = "markdown")]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn notes_gate_rejects_impossible_dates() -> Result<()> {
-    for bad in ["2026-13-01", "2026-02-30", "2026-04-31"] {
+    for (bad, needle) in [
+        ("2026-13-01", "must end with ' - YYYY-MM-DD'"),
+        ("2026-02-30", "has no February 30"),
+        ("2026-04-31", "month 04 has only 30 days"),
+    ] {
         let text = load_script("gha-release-notes.oxfile")?;
         let steps = parse_notes_script(&text)?;
         let temp = GuardedPath::tempdir().context("tempdir")?;
@@ -1164,6 +1213,18 @@ fn notes_gate_rejects_impossible_dates() -> Result<()> {
         io.insert_inherit_env("RELEASE_CONFIRM", NOTES_VERSION);
         io.insert_inherit_env("RELEASE_VERSION", NOTES_VERSION);
         io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
+        let stage = GuardedPath::tempdir().context("tempdir")?;
+        let stage_root = stage.as_guarded_path().clone();
+        io.insert_inherit_env(
+            "RELEASE_NOTES_OUT",
+            stage_root
+                .join("release-notes.md")?
+                .as_path()
+                .display()
+                .to_string(),
+        );
+        let err_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        io.set_stderr(Some(err_buf.clone()));
         let manager = RecordingManager::new();
         let fs: Box<dyn oxdock_fs::WorkspaceFs> =
             Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
@@ -1176,6 +1237,11 @@ fn notes_gate_rejects_impossible_dates() -> Result<()> {
         assert!(
             rendered.contains("EXIT requested with code 1"),
             "impossible date {bad} exits the gate: {rendered}"
+        );
+        let stderr = String::from_utf8_lossy(&err_buf.lock().unwrap()).into_owned();
+        assert!(
+            stderr.contains(needle),
+            "impossible date {bad} fails on its own check ({needle}): {stderr}"
         );
     }
     Ok(())
@@ -1285,8 +1351,8 @@ fn contract_rejects_reserved_duplicate_and_flag_assets() -> Result<()> {
 }
 
 /// Installer stubs fail when the pipeline stages them itself:
-/// listing install.sh would attach it twice. Custom scripts (flag
-/// blank) own every name, so install.sh passes there.
+/// listing install.sh would attach it twice. Custom scripts own
+/// every name, so install.sh passes there.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn contract_gates_installer_stubs_on_preset_ownership() -> Result<()> {
@@ -1309,6 +1375,63 @@ fn contract_gates_installer_stubs_on_preset_ownership() -> Result<()> {
     assert!(
         run.outputs()?.contains("expected_assets=install.sh\n"),
         "custom scripts own every asset name"
+    );
+    Ok(())
+}
+
+/// The preset must always emit has_tarball: preset + empty fails
+/// closed, while custom scripts + empty succeed (they never owe
+/// the preset-internal key).
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn contract_gates_has_tarball_on_preset_only() -> Result<()> {
+    let run = contract_harness(ContractInput {
+        expected_assets: "install.sh",
+        is_preset: "true",
+        ..Default::default()
+    })?;
+    let err = run
+        .execute()
+        .expect_err("preset without has_tarball must fail");
+    assert!(
+        format!("{err:#}").contains("EXIT requested with code 1"),
+        "preset + empty HAS_TARBALL exits the contract: {err:#}"
+    );
+    let run = contract_harness(ContractInput {
+        expected_assets: "install.sh",
+        ..Default::default()
+    })?;
+    run.execute()?;
+    assert!(
+        run.outputs()?.contains("allow_preset_installers=false\n"),
+        "custom + empty HAS_TARBALL succeeds without installers"
+    );
+    Ok(())
+}
+
+/// Debian pre-release `.deb` names pass: `~` stays legal past the
+/// first character, while leading `~` still fails the anchor.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn contract_accepts_tilde_in_asset_names() -> Result<()> {
+    let run = contract_harness(ContractInput {
+        expected_assets: "tool_1.2.0~rc1_amd64.deb",
+        ..Default::default()
+    })?;
+    run.execute()?;
+    assert!(
+        run.outputs()?
+            .contains("expected_assets=tool_1.2.0~rc1_amd64.deb\n"),
+        "tilde .deb name passes the contract"
+    );
+    let run = contract_harness(ContractInput {
+        expected_assets: "~evil.tar.gz",
+        ..Default::default()
+    })?;
+    let err = run.execute().expect_err("leading tilde must fail");
+    assert!(
+        format!("{err:#}").contains("EXIT requested with code 1"),
+        "leading tilde exits the contract: {err:#}"
     );
     Ok(())
 }
@@ -1364,6 +1487,16 @@ fn run_notes_gate(changelog: &str) -> Result<std::result::Result<String, String>
     io.insert_inherit_env("RELEASE_CONFIRM", NOTES_VERSION);
     io.insert_inherit_env("RELEASE_VERSION", NOTES_VERSION);
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
+    let stage = GuardedPath::tempdir().context("tempdir")?;
+    let stage_root = stage.as_guarded_path().clone();
+    io.insert_inherit_env(
+        "RELEASE_NOTES_OUT",
+        stage_root
+            .join("release-notes.md")?
+            .as_path()
+            .display()
+            .to_string(),
+    );
     let manager = RecordingManager::new();
     let fs: Box<dyn oxdock_fs::WorkspaceFs> =
         Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
@@ -1374,8 +1507,8 @@ fn run_notes_gate(changelog: &str) -> Result<std::result::Result<String, String>
             .map_err(|err| format!("{err:#}"));
     match outcome {
         Ok(()) => {
-            let reader = PathResolver::new_guarded(root.clone(), root.clone())?;
-            match reader.read_to_string(&root.join("target/release-notes.md")?) {
+            let reader = PathResolver::new_guarded(stage_root.clone(), stage_root.clone())?;
+            match reader.read_to_string(&stage_root.join("release-notes.md")?) {
                 Ok(notes) => Ok(Ok(notes)),
                 Err(err) => Err(anyhow::anyhow!("{err:#}")),
             }

@@ -6,7 +6,7 @@
 # version, a missing section, or an undated heading before the
 # matrix burns any time. Ecosystem-agnostic: version arrives from
 # the resolve phase, notes from Markdown, nothing from Cargo.
-INHERIT_ENV [GITHUB_WORKSPACE, RELEASE_CONFIRM, RELEASE_VERSION]
+INHERIT_ENV [GITHUB_WORKSPACE, RELEASE_CONFIRM, RELEASE_VERSION, RELEASE_NOTES_OUT]
 IMPORT [STD, MARKDOWN]
 
 WORKSPACE SYSTEM
@@ -120,5 +120,18 @@ IF $month == "02" {
     }
   }
 }
-MKDIR target
-WRITE "target/release-notes.md" $notes
+# Notes land outside the checkout (staging dir): clean-tree
+# publishers (`np`, `release-it`, `hatch`) abort on untracked
+# files, and npm packs stray files without a `files` whitelist.
+# The parent is derived separator-agnostically (Windows
+# RUNNER_TEMP carries backslashes); a bare filename writes to the
+# workdir.
+LET $notes_out: STRING = TEXT_TRIM("{{ env:RELEASE_NOTES_OUT }}")
+IF $notes_out == "" {
+  FAIL "RELEASE_NOTES_OUT is empty: the pipeline must set the release notes path"
+}
+LET $notes_parent: STRING = STD::TEXT_REPLACE_REGEX($notes_out, "[/\\\\][^/\\\\]+$", "")
+IF $notes_parent != $notes_out {
+  MKDIR $notes_parent
+}
+WRITE $notes_out $notes

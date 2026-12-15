@@ -89,13 +89,13 @@ fn scan_workflow_header(
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/rust-release.yml from the repository checkout layout"
+    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
 )]
 fn release_workflow_declares_staging_branch_on_both_triggers() -> Result<()> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/rust-release.yml")?;
+    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
     let text = resolver.read_to_string(&workflow_path)?;
     let (children, _) = scan_workflow_header(&text);
     for trigger in ["on.workflow_dispatch.inputs", "on.workflow_call.inputs"] {
@@ -122,13 +122,13 @@ fn release_workflow_declares_staging_branch_on_both_triggers() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/rust-release.yml from the repository checkout layout"
+    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
 )]
 fn release_workflow_declares_contract_inputs_on_both_triggers() -> Result<()> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/rust-release.yml")?;
+    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
     let text = resolver.read_to_string(&workflow_path)?;
     let (children, _) = scan_workflow_header(&text);
     for trigger in ["on.workflow_dispatch.inputs", "on.workflow_call.inputs"] {
@@ -157,13 +157,13 @@ fn release_workflow_declares_contract_inputs_on_both_triggers() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/rust-release.yml from the repository checkout layout"
+    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
 )]
 fn release_matrix_and_assets_come_from_resolve() -> Result<()> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/rust-release.yml")?;
+    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
     let text = resolver.read_to_string(&workflow_path)?;
     assert!(
         text.contains("leg: ${{ fromJson(needs.resolve.outputs.matrix_json) }}"),
@@ -215,13 +215,13 @@ fn release_matrix_and_assets_come_from_resolve() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/rust-release.yml from the repository checkout layout"
+    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
 )]
 fn release_engine_comes_from_one_bootstrap() -> Result<()> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/rust-release.yml")?;
+    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
     let text = resolver.read_to_string(&workflow_path)?;
     assert_eq!(
         text.matches("GITHUB_WORKFLOW_REF##").count(),
@@ -266,13 +266,13 @@ fn release_engine_comes_from_one_bootstrap() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/rust-release.yml from the repository checkout layout"
+    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
 )]
 fn release_tag_guard_precedes_publish() -> Result<()> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/rust-release.yml")?;
+    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
     let text = resolver.read_to_string(&workflow_path)?;
     let validate_at = text.find("name: validate").context("validate job")?;
     let build_at = text.find("name: build").context("build job")?;
@@ -294,8 +294,8 @@ fn release_tag_guard_precedes_publish() -> Result<()> {
         "the tag-identity check must run before the publish phase"
     );
     assert!(
-        release_body.contains("if ! git rev-parse -q --verify"),
-        "tag creation must be idempotent for resume convergence"
+        release_body.contains("git tag -f \"v$RELEASE_VERSION\" HEAD"),
+        "tag creation must force-point at HEAD for resume convergence"
     );
     Ok(())
 }
@@ -349,19 +349,21 @@ fn push_triggers_track_manifest_release_branch() -> Result<()> {
     Ok(())
 }
 
-/// The unattached-file check scans with find, never shell globs:
-/// a `set -f` + `target/artifacts/*` loop never expands and checks
-/// nothing, silently passing stragglers.
+/// The unattached-file check scans with find, never shell globs,
+/// over the staging dir outside the checkout: a `set -f` +
+/// `$ARTIFACT_DIR/*` loop never expands and checks nothing,
+/// silently passing stragglers, and `target/` in the workspace
+/// would dirty clean-tree publishers.
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/rust-release.yml from the repository checkout layout"
+    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
 )]
 fn release_unattached_check_uses_find_not_glob() -> Result<()> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/rust-release.yml")?;
+    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
     let text = resolver.read_to_string(&workflow_path)?;
     let at = text
         .find("Check for unattached files")
@@ -370,11 +372,15 @@ fn release_unattached_check_uses_find_not_glob() -> Result<()> {
     let end = section.find("- name:").unwrap_or(section.len());
     let body = &section[..end];
     assert!(
-        body.contains("find target/artifacts -mindepth 1 -print0"),
-        "the check must enumerate with find (dotfiles and subdirs included)"
+        body.contains("find \"$ARTIFACT_DIR\" -mindepth 1 -print0"),
+        "the check must enumerate the staging dir with find (dotfiles and subdirs included)"
     );
     assert!(
-        !body.contains("target/artifacts/*"),
+        !body.contains("target/artifacts"),
+        "the check must not touch the workspace: {body:.200}"
+    );
+    assert!(
+        !body.contains("$ARTIFACT_DIR/*"),
         "the check must not glob: {body:.200}"
     );
     assert!(
@@ -392,13 +398,13 @@ fn release_unattached_check_uses_find_not_glob() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/rust-release.yml from the repository checkout layout"
+    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
 )]
 fn release_installer_ownership_is_one_flag() -> Result<()> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/rust-release.yml")?;
+    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
     let text = resolver.read_to_string(&workflow_path)?;
     for step in [
         "Write checksums file",
@@ -418,11 +424,17 @@ fn release_installer_ownership_is_one_flag() -> Result<()> {
         text.contains("xargs -0 sha256sum --"),
         "checksums must pass -- to sha256sum"
     );
+    assert_eq!(
+        text.matches(
+            "ALLOW_PRESET_INSTALLERS: ${{ needs.resolve.outputs.allow_preset_installers }}"
+        )
+        .count(),
+        3,
+        "the flag must flow from the resolve output in every consumer"
+    );
     assert!(
-        text.matches("ALLOW_PRESET_INSTALLERS: ${{ inputs.release_oxfile")
-            .count()
-            >= 3,
-        "the flag must derive from preset-vs-custom in every consumer"
+        text.contains("IS_PRESET: ${{ steps.script.outputs.is_preset }}"),
+        "the contract must derive preset-ness from the pick step"
     );
     Ok(())
 }
@@ -434,13 +446,13 @@ fn release_installer_ownership_is_one_flag() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/rust-release.yml from the repository checkout layout"
+    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
 )]
 fn release_pipeline_checkouts_scrub_credentials() -> Result<()> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/rust-release.yml")?;
+    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
     let text = resolver.read_to_string(&workflow_path)?;
     let checkouts = text.matches("Checkout pipeline source").count();
     assert!(checkouts > 0, "pipeline checkouts must exist");
@@ -464,7 +476,7 @@ fn release_pick_script_is_single_owner() -> Result<()> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/rust-release.yml")?;
+    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
     let text = resolver.read_to_string(&workflow_path)?;
     assert_eq!(
         text.matches("run: bash \"$PIPELINE_DIR/.github/scripts/pick-release-script.sh\"")
@@ -502,13 +514,13 @@ fn release_pick_script_is_single_owner() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads .github/workflows/rust-release.yml from the repository checkout layout"
+    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
 )]
 fn release_tag_identity_queries_origin() -> Result<()> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver.root().join(".github/workflows/rust-release.yml")?;
+    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
     let text = resolver.read_to_string(&workflow_path)?;
     assert!(
         text.contains("git ls-remote --tags"),
@@ -522,5 +534,181 @@ fn release_tag_identity_queries_origin() -> Result<()> {
         !text.contains("2>/dev/null || true"),
         "tag checks must not mask clobbers or network errors"
     );
+    // Persistent self-hosted runners can retain an unpushed local
+    // tag from an aborted run while origin is clean: both checks
+    // drop it instead of letting it ride a later push.
+    assert_eq!(
+        text.matches("git tag -d \"v$RELEASE_VERSION\"").count(),
+        2,
+        "both tag-identity checks must purge stale local tags"
+    );
+    // Tag creation force-points at HEAD: the check just verified
+    // origin either lacks the tag or points it at HEAD, so `-f`
+    // converges resumed runs while a concurrent push of the same
+    // tag still fails closed at push time.
+    assert!(
+        text.contains("git tag -f \"v$RELEASE_VERSION\" HEAD"),
+        "tag creation must force-point at HEAD"
+    );
+    assert!(
+        !text.contains("if ! git rev-parse -q --verify"),
+        "tag creation must not skip tagging when a stale local tag exists"
+    );
+    assert!(
+        !text.contains("git rev-list -n 1 \"v$RELEASE_VERSION\""),
+        "tag lookups must not use an unqualified ref (a branch or file could shadow the tag)"
+    );
+    assert!(
+        text.contains("git rev-list -n 1 \"refs/tags/v$RELEASE_VERSION\" --"),
+        "tag lookups must pin the refs/tags namespace with a path separator"
+    );
+    Ok(())
+}
+
+/// Pipeline-staged files stay out of the checkout: leg artifacts,
+/// SHA256SUMS, installer copies, and release notes all live under
+/// $RUNNER_TEMP/oxdock-release, so clean-tree publishers and npm
+/// packing never see pipeline scratch.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
+)]
+fn release_staging_stays_out_of_workspace() -> Result<()> {
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
+    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
+    let text = resolver.read_to_string(&workflow_path)?;
+    assert!(
+        !text.contains("target/artifacts") && !text.contains("target/release-notes"),
+        "no staged path may live under target/"
+    );
+    for staged in [
+        "OXDOCK_ARTIFACT_OUT: ${{ runner.temp }}/oxdock-release/artifacts",
+        "path: ${{ runner.temp }}/oxdock-release/artifacts",
+        "ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts",
+        "RELEASE_NOTES_OUT: ${{ runner.temp }}/oxdock-release/release-notes.md",
+    ] {
+        assert!(
+            text.contains(staged),
+            "workflow must stage via the runner-temp dir: {staged}"
+        );
+    }
+    // Persistent self-hosted runners must not leak one run's
+    // staging into the next: every job that touches the staging
+    // dir clears it right after moving the pipeline checkout in.
+    assert_eq!(
+        text.matches("rm -rf \"$RUNNER_TEMP/oxdock-release\"")
+            .count(),
+        3,
+        "validate, build, and release must each clear stale staging"
+    );
+    Ok(())
+}
+
+/// Publish-side auth: OIDC for keyless trusted publishing plus a
+/// generic token/secret-map for registries without dedicated
+/// secrets, so non-Rust ecosystems publish without workflow edits.
+/// Permissions ride the caller grant: the release job declares no
+/// `permissions:` block of its own (a declared grant would fail
+/// every caller granting less), so OIDC and package grants work
+/// exactly when the calling job declares them.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
+)]
+fn release_publish_supports_oidc_and_generic_secrets() -> Result<()> {
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
+    let canonical =
+        resolver.read_to_string(&resolver.root().join(".github/workflows/release.yml")?)?;
+    // The documented caller snippet carries the full grant:
+    // `contents: write` always, OIDC and package grants only when
+    // the registries use them.
+    let example_at = canonical
+        .find("Downstream caller")
+        .context("canonical workflow must document the caller snippet")?;
+    let example = &canonical[example_at..];
+    let open_at = example.find("```").context("snippet must open")?;
+    let after_open = &example[open_at + 3..];
+    let close_at = after_open.find("```").context("snippet must close")?;
+    let snippet = &after_open[..close_at];
+    for permission in [
+        "permissions:",
+        "contents: write",
+        "id-token: write",
+        "packages: write",
+    ] {
+        assert!(
+            snippet.contains(permission),
+            "the caller snippet must document {permission}"
+        );
+    }
+    // No job may declare OIDC or package grants of its own: any
+    // such declaration fails callers that grant less at startup. A
+    // requesting grant is a YAML block line (six-space indent at
+    // line start); `#`-prefixed mentions in comments and the header
+    // example document the caller side, not a request.
+    assert!(
+        !canonical.contains("\n      id-token: write")
+            && !canonical.contains("\n      packages: write"),
+        "no job may hardcode OIDC or package grants"
+    );
+    // The release job inherits the caller grant: no permissions
+    // block between `environment: release` and its first step.
+    let release_at = canonical
+        .find("\n  release:\n")
+        .context("release job must exist")?;
+    let release_body = &canonical[release_at..];
+    let steps_at = release_body
+        .find("\n    steps:\n")
+        .context("release job must have steps")?;
+    assert!(
+        !release_body[..steps_at].contains("\n    permissions:"),
+        "the release job must not declare a permissions block"
+    );
+    for secret in [
+        "PUBLISH_TOKEN:",
+        "PUBLISH_SECRETS_JSON:",
+        "PUBLISH_TOKEN: ${{ secrets.PUBLISH_TOKEN }}",
+        "PUBLISH_SECRETS_JSON: ${{ secrets.PUBLISH_SECRETS_JSON }}",
+    ] {
+        assert!(
+            canonical.contains(secret),
+            "workflow must declare and forward {secret}"
+        );
+    }
+    Ok(())
+}
+
+/// The publish script receives the resolved version and the staged
+/// artifact dir on its environment, so non-Rust publishers upload
+/// prebuilt matrix artifacts without hardcoding pipeline internals.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/release.yml from the repository checkout layout"
+)]
+fn release_publish_receives_artifacts_and_version() -> Result<()> {
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
+    let workflow_path = resolver.root().join(".github/workflows/release.yml")?;
+    let text = resolver.read_to_string(&workflow_path)?;
+    let at = text
+        .find("Run the publish phase")
+        .context("publish phase step")?;
+    let section = &text[at..];
+    let end = section.find("- name:").unwrap_or(section.len());
+    let body = &section[..end];
+    for var in [
+        "OXDOCK_RELEASE_VERSION: ${{ needs.resolve.outputs.version }}",
+        "OXDOCK_ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts",
+    ] {
+        assert!(body.contains(var), "the publish phase must expose {var}");
+    }
     Ok(())
 }

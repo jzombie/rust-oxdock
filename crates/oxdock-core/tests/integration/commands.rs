@@ -2625,6 +2625,29 @@ fn echo_stderr_does_not_touch_stdout() {
     );
 }
 
+/// A `FUNC` body asserting stderr sees it with no capture sink:
+/// nested bodies execute under later generations while inheriting
+/// the top-level handles, so the run boundary must scan whole
+/// trees (not top-level slices) when deciding the stderr tee.
+#[test]
+fn assert_contains_stderr_inside_func_without_capture_sink() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    run_script(
+        &root,
+        indoc! {r#"
+            FUNC SHOUT(): STRING {
+              ECHO_STDERR warn-line
+              ASSERT_CONTAINS stderr warn-line
+              RETURN "done"
+            }
+            LET $r: STRING = SHOUT()
+            ASSERT_EQ $r "done"
+        "#},
+    )
+    .expect("stderr output is recorded for nested bodies with no configured sink");
+}
+
 #[test]
 fn assert_contains_sees_streamed_child_output() {
     let temp = GuardedPath::tempdir().unwrap();

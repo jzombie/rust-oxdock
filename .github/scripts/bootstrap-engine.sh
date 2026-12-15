@@ -66,6 +66,10 @@ else
         ;;
     esac
     export PATH="$CARGO_HOME/bin:$PATH"
+    # Later steps run as fresh processes: the export above dies
+    # with this step, so publish the installer bin dir for the
+    # rest of the job (resolve metadata probes, preset guards).
+    echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
   fi
   cargo build --manifest-path "$pipeline_dir/Cargo.toml" --target-dir "$RUNNER_TEMP/pipeline-build" -p oxdock --release
   cp "$RUNNER_TEMP/pipeline-build/release/oxdock$exe" "$bin_dir/oxdock$exe"

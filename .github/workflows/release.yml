@@ -1,16 +1,37 @@
 # Release pipeline, callable from any repo plus dispatchable here.
+# Any ecosystem; the Rust preset is only the default `release_oxfile`.
 #
-# Downstream caller (ten lines in the calling repo, pinned by tag):
+# Downstream caller (in the calling repo, pinned by tag):
 #
 # ```yaml
 # jobs:
 #   release:
-#     uses: jzombie/rust-oxdock/.github/workflows/rust-release.yml@v0.24.0-alpha
+#     uses: jzombie/rust-oxdock/.github/workflows/release.yml@v0.24.0-alpha
+#     permissions:
+#       contents: write
+#       id-token: write
+#       packages: write
 #     with:
 #       confirm_version: 1.2.3
 #       dry_run: true
 #     secrets: inherit
 # ```
+#
+# Permissions ride the caller grant: the release job declares no
+# `permissions:` block of its own, so it inherits exactly what the
+# calling job grants. Grant `contents: write` always (tags and
+# GitHub releases); add `id-token: write` for keyless trusted
+# publishing or `packages: write` for GHCR/GitHub Packages only
+# when your registries use them. Direct `workflow_dispatch` runs
+# have no caller, so the repo default applies: keep Settings >
+# Actions > General > Workflow permissions at read-and-write
+# (see one-time setup below).
+#
+# Staging: every pipeline-staged file (leg artifacts, SHA256SUMS,
+# installer copies, release notes) lives under
+# $RUNNER_TEMP/oxdock-release, never in $GITHUB_WORKSPACE, so
+# clean-tree publishers (np, release-it, goreleaser, hatch) and
+# npm's file packing never see pipeline scratch.
 #
 # Phase contract: the pipeline owns release orchestration invariants
 # (engine bootstrap, staging-branch guard, tag-identity guard,
@@ -94,8 +115,9 @@
 #   matrix and skips the build legs and artifact download entirely;
 #   the release ships notes only.
 #
-# One-time setup here (repo settings, not code): registry tokens
-# plus the `release` environment with required reviewers.
+# One-time setup here (repo settings, not code): registry tokens,
+# the `release` environment with required reviewers, and
+# read-and-write workflow permissions for direct dispatches.
 # `gh` ships preinstalled on GitHub-hosted runners; self-hosted
 # runners must provide it, tar, and GNU findutils. Computed values
 # cross the shell boundary through env only, never through direct
@@ -195,6 +217,12 @@ on:
         required: false
       PYPI_API_TOKEN:
         description: "PyPI token with publish scope (custom publish phases only)"
+        required: false
+      PUBLISH_TOKEN:
+        description: "Generic registry token for ecosystems without a dedicated secret (custom publish phases only)"
+        required: false
+      PUBLISH_SECRETS_JSON:
+        description: "JSON map of extra secrets for custom publish phases (parsed by the downstream script, never logged)"
         required: false
 
 jobs:
@@ -340,6 +368,10 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf "$RUNNER_TEMP/oxdock-pipeline"
+          # Stale release staging from a previous run on a persistent
+          # self-hosted runner must never leak into this one (stale
+          # artifacts would upload here or trip the unattached check).
+          rm -rf "$RUNNER_TEMP/oxdock-release"
           mv .oxdock-pipeline-tmp "$RUNNER_TEMP/oxdock-pipeline"
           echo "PIPELINE_DIR=$RUNNER_TEMP/oxdock-pipeline" >> "$GITHUB_ENV"
 
@@ -389,10 +421,17 @@ jobs:
           if [ -n "$remote_tag" ]; then
             git fetch --force origin "refs/tags/v$RELEASE_VERSION:refs/tags/v$RELEASE_VERSION"
             head=$(git rev-parse HEAD)
-            tagged=$(git rev-list -n 1 "v$RELEASE_VERSION")
+            tagged=$(git rev-list -n 1 "refs/tags/v$RELEASE_VERSION" --)
             if [ "$head" != "$tagged" ]; then
               echo "tag v$RELEASE_VERSION already exists at $tagged, not HEAD $head: refusing to publish" >&2
               exit 1
+            fi
+          else
+            # No tag on origin, but a persistent self-hosted runner
+            # can retain an unpushed local tag from an aborted run:
+            # drop it so it can never ride a later push to origin.
+            if git rev-parse -q --verify "refs/tags/v$RELEASE_VERSION" >/dev/null; then
+              git tag -d "v$RELEASE_VERSION"
             fi
           fi
 
@@ -405,6 +444,7 @@ jobs:
           RELEASE_CONFIRM: ${{ inputs.confirm_version }}
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
           GITHUB_WORKSPACE: ${{ github.workspace }}
+          RELEASE_NOTES_OUT: ${{ runner.temp }}/oxdock-release/release-notes.md
           NOTES_SCRIPT: ${{ env.PIPELINE_DIR }}/.github/scripts/gha-release-notes.oxfile
         run: oxdock "$NOTES_SCRIPT"
 
@@ -415,7 +455,6 @@ jobs:
     runs-on: ${{ matrix.leg.os }}
     permissions:
       contents: read
-      actions: write
     strategy:
       fail-fast: false
       matrix:
@@ -437,6 +476,10 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf "$RUNNER_TEMP/oxdock-pipeline"
+          # Stale release staging from a previous run on a persistent
+          # self-hosted runner must never leak into this one (stale
+          # artifacts would upload here or trip the unattached check).
+          rm -rf "$RUNNER_TEMP/oxdock-release"
           mv .oxdock-pipeline-tmp "$RUNNER_TEMP/oxdock-pipeline"
           echo "PIPELINE_DIR=$RUNNER_TEMP/oxdock-pipeline" >> "$GITHUB_ENV"
 
@@ -462,14 +505,15 @@ jobs:
         run: bash "$PIPELINE_DIR/.github/scripts/pick-release-script.sh"
 
       # One leg in, final release files out: the phase writes
-      # target-qualified files into target/artifacts/, so all legs
+      # target-qualified files into the staging dir (outside the
+      # checkout, so the workspace stays pristine), so all legs
       # flatten into one directory without colliding.
       - name: Run the build phase
         shell: bash
         env:
           OXDOCK_RELEASE_PHASE: build
           OXDOCK_MATRIX_JSON: ${{ toJson(matrix.leg) }}
-          OXDOCK_ARTIFACT_OUT: target/artifacts
+          OXDOCK_ARTIFACT_OUT: ${{ runner.temp }}/oxdock-release/artifacts
           OXDOCK_ARTIFACTS: ${{ needs.resolve.outputs.artifacts_space }}
           GITHUB_WORKSPACE: ${{ github.workspace }}
           SCRIPT_PATH: ${{ steps.script.outputs.path }}
@@ -479,7 +523,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: leg-${{ matrix.leg.name }}
-          path: target/artifacts/*
+          path: ${{ runner.temp }}/oxdock-release/artifacts/*
           if-no-files-found: error
 
   release:
@@ -491,9 +535,11 @@ jobs:
     runs-on: ubuntu-latest
     needs: [validate, resolve, build]
     environment: release
-    permissions:
-      contents: write
-      actions: write
+    # No permissions block: the job inherits the caller grant. A
+    # `workflow_call` job declaring any grant fails every caller
+    # granting less, so declaring here would force all callers onto
+    # the union. Direct dispatches fall back to the repo
+    # workflow-permissions default (see one-time setup above).
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -531,6 +577,10 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf "$RUNNER_TEMP/oxdock-pipeline"
+          # Stale release staging from a previous run on a persistent
+          # self-hosted runner must never leak into this one (stale
+          # artifacts would upload here or trip the unattached check).
+          rm -rf "$RUNNER_TEMP/oxdock-release"
           mv .oxdock-pipeline-tmp "$RUNNER_TEMP/oxdock-pipeline"
           echo "PIPELINE_DIR=$RUNNER_TEMP/oxdock-pipeline" >> "$GITHUB_ENV"
 
@@ -543,23 +593,25 @@ jobs:
           # download glob.
           pattern: "leg-*"
           merge-multiple: true
-          path: target/artifacts
+          path: ${{ runner.temp }}/oxdock-release/artifacts
 
       # Every expected asset must exist before anything publishes
       # or tags: exact-name match, not substring, so a partial
       # matrix fails here instead of shipping a partial release.
-      # Globbing stays off: asset names never expand.
+      # Globbing stays off: asset names never expand. ARTIFACT_DIR
+      # rides the staging dir outside the checkout.
       - name: Verify the expected assets
         if: ${{ needs.resolve.outputs.has_artifacts == 'true' }}
         shell: bash
         env:
           EXPECTED_ASSETS: ${{ needs.resolve.outputs.expected_assets }}
+          ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
         run: |
           set -euo pipefail
           set -f
           missing=0
           for a in $EXPECTED_ASSETS; do
-            if [ ! -f "target/artifacts/$a" ]; then
+            if [ ! -f "$ARTIFACT_DIR/$a" ]; then
               echo "missing expected asset: $a" >&2
               missing=1
             fi
@@ -567,7 +619,7 @@ jobs:
           if [ "$missing" -ne 0 ]; then
             exit 1
           fi
-          ls target/artifacts/
+          ls "$ARTIFACT_DIR"
 
       # Installer files ride the Rust tarball release beside the
       # binaries so a bootstrap can run logic matching its engine
@@ -575,21 +627,24 @@ jobs:
       # checksums list them. Only the Rust preset with tarballs
       # enabled stages them: custom scripts declare everything via
       # expected_assets, and raw-only releases ship no archives for
-      # tarball-expecting stubs to unpack.
+      # tarball-expecting stubs to unpack. Staged outside the
+      # checkout with everything else.
       - name: Stage installer files
         if: ${{ needs.resolve.outputs.has_artifacts == 'true' && needs.resolve.outputs.allow_preset_installers == 'true' }}
         shell: bash
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
         run: |
           set -euo pipefail
-          mkdir -p target/artifacts
+          mkdir -p "$ARTIFACT_DIR"
           for f in install.sh install.ps1 install.oxfile; do
-            [ -f "$f" ] && cp "$f" target/artifacts/
+            [ -f "$f" ] && cp "$f" "$ARTIFACT_DIR/"
           done
-          ls target/artifacts/
+          ls "$ARTIFACT_DIR"
 
       # SHA256SUMS rides alongside the artifacts so installers and
       # direct downloaders can pin supply chain, not just transit.
-      # Written here (gitignored working file, never checked in)
+      # Written here (staging-dir working file, never checked in)
       # over exactly the attached set — expected assets plus, only
       # when the Rust preset stages them (ALLOW_PRESET_INSTALLERS),
       # present installer stubs — with bare filenames (no ./ prefix),
@@ -603,6 +658,7 @@ jobs:
         env:
           EXPECTED_ASSETS: ${{ needs.resolve.outputs.expected_assets }}
           ALLOW_PRESET_INSTALLERS: ${{ needs.resolve.outputs.allow_preset_installers }}
+          ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
         run: |
           set -euo pipefail
           set -f
@@ -612,17 +668,17 @@ jobs:
           done
           if [ "$ALLOW_PRESET_INSTALLERS" = "true" ]; then
             for f in install.sh install.ps1 install.oxfile; do
-              [ -f "target/artifacts/$f" ] && files="$files $f"
+              [ -f "$ARTIFACT_DIR/$f" ] && files="$files $f"
             done
           fi
           if [ -z "$files" ]; then
             echo "refusing to write an empty SHA256SUMS: no assets present" >&2
             exit 1
           fi
-          (cd target/artifacts && printf '%s\n' $files | LC_ALL=C sort -u | tr '\n' '\0' | xargs -0 sha256sum -- > SHA256SUMS)
-          cat target/artifacts/SHA256SUMS
+          (cd "$ARTIFACT_DIR" && printf '%s\n' $files | LC_ALL=C sort -u | tr '\n' '\0' | xargs -0 sha256sum -- > SHA256SUMS)
+          cat "$ARTIFACT_DIR/SHA256SUMS"
 
-      # No stragglers: every file in target/artifacts must belong to
+      # No stragglers: every file in the staging dir must belong to
       # the attached set (expected assets, SHA256SUMS, plus present
       # installer stubs only when the Rust preset stages them).
       # Custom builds declare everything via expected_assets: a
@@ -630,7 +686,7 @@ jobs:
       # hashing phantom entries into SHA256SUMS that
       # `gh release create` never attaches. Uses find, not shell
       # globbing, so dotfiles and subdirectories cannot slip past
-      # (a `set -f` + `target/artifacts/*` loop would never expand
+      # (a `set -f` + `$ARTIFACT_DIR/*` loop would never expand
       # and would check nothing).
       - name: Check for unattached files
         if: ${{ needs.resolve.outputs.has_artifacts == 'true' }}
@@ -638,6 +694,7 @@ jobs:
         env:
           EXPECTED_ASSETS: ${{ needs.resolve.outputs.expected_assets }}
           ALLOW_PRESET_INSTALLERS: ${{ needs.resolve.outputs.allow_preset_installers }}
+          ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
         run: |
           set -euo pipefail
           allowed=" SHA256SUMS "
@@ -650,7 +707,7 @@ jobs:
           fail=0
           while IFS= read -r -d '' entry; do
             if [ ! -f "$entry" ] || [ -L "$entry" ]; then
-              echo "unexpected non-regular entry in target/artifacts: $entry" >&2
+              echo "unexpected non-regular entry in staging dir: $entry" >&2
               fail=1
               continue
             fi
@@ -658,11 +715,11 @@ jobs:
             case "$allowed" in
               *" $base "*) ;;
               *)
-                echo "unattached file in target/artifacts: $base" >&2
+                echo "unattached file in staging dir: $base" >&2
                 fail=1
                 ;;
             esac
-          done < <(find target/artifacts -mindepth 1 -print0)
+          done < <(find "$ARTIFACT_DIR" -mindepth 1 -print0)
           if [ "$fail" -ne 0 ]; then
             exit 1
           fi
@@ -685,14 +742,16 @@ jobs:
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
         run: bash "$PIPELINE_DIR/.github/scripts/pick-release-script.sh"
 
-      # Release notes land under target/ (gitignored) so the notes
-      # file itself never trips cargo's clean-tree publish guard.
+      # Release notes land in the staging dir (outside the
+      # checkout) so the notes file never trips clean-tree publish
+      # guards or npm packing.
       - name: Write the release notes
         shell: bash
         env:
           RELEASE_CONFIRM: ${{ inputs.confirm_version }}
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
           GITHUB_WORKSPACE: ${{ github.workspace }}
+          RELEASE_NOTES_OUT: ${{ runner.temp }}/oxdock-release/release-notes.md
           NOTES_SCRIPT: ${{ env.PIPELINE_DIR }}/.github/scripts/gha-release-notes.oxfile
         run: oxdock "$NOTES_SCRIPT"
 
@@ -703,9 +762,10 @@ jobs:
         shell: bash
         env:
           EXPECTED_ASSETS: ${{ needs.resolve.outputs.expected_assets }}
+          RELEASE_NOTES_OUT: ${{ runner.temp }}/oxdock-release/release-notes.md
         run: |
           set -euo pipefail
-          cat target/release-notes.md
+          cat "$RELEASE_NOTES_OUT"
           echo "--- expected assets: $EXPECTED_ASSETS"
 
       # Tag identity before publish: if v<version> already exists on
@@ -724,32 +784,54 @@ jobs:
           if [ -n "$remote_tag" ]; then
             git fetch --force origin "refs/tags/v$RELEASE_VERSION:refs/tags/v$RELEASE_VERSION"
             head=$(git rev-parse HEAD)
-            tagged=$(git rev-list -n 1 "v$RELEASE_VERSION")
+            tagged=$(git rev-list -n 1 "refs/tags/v$RELEASE_VERSION" --)
             if [ "$head" != "$tagged" ]; then
               echo "tag v$RELEASE_VERSION already exists at $tagged, not HEAD $head: refusing to publish" >&2
               exit 1
+            fi
+          else
+            # No tag on origin, but a persistent self-hosted runner
+            # can retain an unpushed local tag from an aborted run:
+            # drop it so it can never ride a later push to origin.
+            if git rev-parse -q --verify "refs/tags/v$RELEASE_VERSION" >/dev/null; then
+              git tag -d "v$RELEASE_VERSION"
             fi
           fi
 
       # Registry publishing runs after verification and the
       # tag-identity check, before tagging: a failed publish never
-      # leaves a pushed tag behind.
+      # leaves a pushed tag behind. Registry secrets ride explicit
+      # env: the three dedicated tokens plus a generic PUBLISH_TOKEN
+      # and PUBLISH_SECRETS_JSON map for any other registry, and
+      # OIDC works when the caller grants `id-token: write`. The
+      # publish script also receives OXDOCK_RELEASE_VERSION (the
+      # resolved version) and OXDOCK_ARTIFACT_DIR (the staging dir
+      # holding every verified expected asset), so non-Rust
+      # publishers upload prebuilt matrix artifacts without
+      # hardcoding pipeline internals.
       - name: Run the publish phase
         shell: bash
         env:
           OXDOCK_RELEASE_PHASE: publish
           RELEASE_DRY_RUN: ${{ inputs.dry_run }}
+          OXDOCK_RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+          OXDOCK_ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
           PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+          PUBLISH_TOKEN: ${{ secrets.PUBLISH_TOKEN }}
+          PUBLISH_SECRETS_JSON: ${{ secrets.PUBLISH_SECRETS_JSON }}
           GITHUB_WORKSPACE: ${{ github.workspace }}
           SCRIPT_PATH: ${{ steps.script.outputs.path }}
         run: oxdock "$SCRIPT_PATH"
 
-      # Tag creation is idempotent: a resumed run reuses the tag
-      # when it already points at HEAD instead of aborting on
-      # `tag already exists`.
+      # Tag creation force-points the tag at HEAD: `Check the tag
+      # identity` just verified origin either lacks v<version> or
+      # points it at HEAD (purging any stale local tag), so `-f`
+      # converges resumed runs instead of aborting on `tag already
+      # exists`, while a concurrent push of the same tag still
+      # fails closed at push time.
       - name: Tag the release
         if: ${{ !inputs.dry_run }}
         shell: bash
@@ -757,9 +839,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
-          if ! git rev-parse -q --verify "refs/tags/v$RELEASE_VERSION" >/dev/null; then
-            git tag "v$RELEASE_VERSION"
-          fi
+          git tag -f "v$RELEASE_VERSION" HEAD
           git push origin "refs/tags/v$RELEASE_VERSION"
 
       # Post-push identity: the tag must point at HEAD, so
@@ -773,7 +853,7 @@ jobs:
         run: |
           set -euo pipefail
           head=$(git rev-parse HEAD)
-          tagged=$(git rev-list -n 1 "v$RELEASE_VERSION")
+          tagged=$(git rev-list -n 1 "refs/tags/v$RELEASE_VERSION" --)
           if [ "$head" != "$tagged" ]; then
             echo "tag v$RELEASE_VERSION points at $tagged, not HEAD $head: refusing to publish" >&2
             exit 1
@@ -797,6 +877,8 @@ jobs:
           EXPECTED_ASSETS: ${{ needs.resolve.outputs.expected_assets }}
           HAS_ARTIFACTS: ${{ needs.resolve.outputs.has_artifacts }}
           ALLOW_PRESET_INSTALLERS: ${{ needs.resolve.outputs.allow_preset_installers }}
+          ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
+          RELEASE_NOTES_OUT: ${{ runner.temp }}/oxdock-release/release-notes.md
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
@@ -805,15 +887,15 @@ jobs:
           if [ "$HAS_ARTIFACTS" = "true" ]; then
             assets=()
             for a in $EXPECTED_ASSETS; do
-              assets+=("target/artifacts/$a")
+              assets+=("$ARTIFACT_DIR/$a")
             done
-            assets+=("target/artifacts/SHA256SUMS")
+            assets+=("$ARTIFACT_DIR/SHA256SUMS")
             if [ "$ALLOW_PRESET_INSTALLERS" = "true" ]; then
               for f in install.sh install.ps1 install.oxfile; do
-                [ -f "target/artifacts/$f" ] && assets+=("target/artifacts/$f")
+                [ -f "$ARTIFACT_DIR/$f" ] && assets+=("$ARTIFACT_DIR/$f")
               done
             fi
-            gh release create "v$RELEASE_VERSION" --title "$RELEASE_VERSION" --notes-file target/release-notes.md "${assets[@]}"
+            gh release create "v$RELEASE_VERSION" --title "$RELEASE_VERSION" --notes-file "$RELEASE_NOTES_OUT" "${assets[@]}"
           else
-            gh release create "v$RELEASE_VERSION" --title "$RELEASE_VERSION" --notes-file target/release-notes.md
+            gh release create "v$RELEASE_VERSION" --title "$RELEASE_VERSION" --notes-file "$RELEASE_NOTES_OUT"
           fi
