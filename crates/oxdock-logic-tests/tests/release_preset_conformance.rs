@@ -666,13 +666,14 @@ fn preset_publish_dry_run_probes_only() -> Result<()> {
     let fs: Box<dyn oxdock_fs::WorkspaceFs> =
         Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
     oxdock_core::run_steps_with_manager_with_modules(fs, &steps, manager.clone(), io, Vec::new())?;
+    #[cfg(unix)]
+    let probe = "if command -v rustup >/dev/null 2>&1; then rustup show active-toolchain >/dev/null 2>&1 || (rustup toolchain install stable --profile minimal && rustup default stable); else curl --proto \"=https\" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; fi";
+    #[cfg(windows)]
+    let probe = "where rustup >NUL 2>&1 && (rustup show active-toolchain >NUL 2>&1 || (rustup toolchain install stable --profile minimal && rustup default stable)) || ((if /I \"%PROCESSOR_ARCHITECTURE%\"==\"ARM64\" (curl.exe --proto \"=https\" --tlsv1.2 -sSf \"%OXDOCK_RUSTUP_WIN_ARM64%\" -o \"%TEMP%\\rustup-init.exe\") else (curl.exe --proto \"=https\" --tlsv1.2 -sSf \"%OXDOCK_RUSTUP_WIN_X64%\" -o \"%TEMP%\\rustup-init.exe\")) && \"%TEMP%\\rustup-init.exe\" -y --profile minimal --default-toolchain stable)";
     assert_eq!(
         manager.calls(),
         vec![
-            Call::Shell(
-                "if command -v rustup >/dev/null 2>&1; then rustup show active-toolchain >/dev/null 2>&1 || (rustup toolchain install stable --profile minimal && rustup default stable); else curl --proto \"=https\" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; fi"
-                    .to_string()
-            ),
+            Call::Shell(probe.to_string()),
             Call::Argv(vec![
                 "cargo".to_string(),
                 "publish".to_string(),
