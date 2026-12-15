@@ -56,22 +56,14 @@ FUNC STAGING_BRANCH($manifest: MAP<ANY>, $override: STRING): STRING {
   IF $trimmed != "" {
     $candidate = $trimmed
   } ELSE {
-    IF HAS_KEY($manifest, "workspace") {
-      LET $ws: MAP<ANY> = $manifest.workspace
-      IF HAS_KEY($ws, "metadata") {
-        LET $md: MAP<ANY> = $ws.metadata
-        IF HAS_KEY($md, "oxdock") {
-          LET $ox: MAP<ANY> = $md.oxdock
-          IF HAS_KEY($ox, "release_branch") {
-            LET $raw: STRING = $ox.release_branch
-            LET $t: STRING = TEXT_TRIM($raw)
-            IF $t == "" {
-              FAIL "workspace.metadata.oxdock.release_branch is set but blank: name a branch or remove the key for the {{ $DEFAULT_STAGING_BRANCH }} default"
-            }
-            $candidate = $t
-          }
-        }
+    LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+    IF HAS_KEY($ox, "release_branch") {
+      LET $raw: STRING = $ox.release_branch
+      LET $t: STRING = TEXT_TRIM($raw)
+      IF $t == "" {
+        FAIL "workspace.metadata.oxdock.release_branch is set but blank: name a branch or remove the key for the {{ $DEFAULT_STAGING_BRANCH }} default"
       }
+      $candidate = $t
     }
   }
   IF $candidate == "" {
@@ -170,9 +162,7 @@ EXPORT MANIFEST_VERSION
 
 # Raw `cargo metadata` package entries (name, version, targets) in
 # workspace order. The shared primitive behind every script that
-# walks the workspace: Miri shards, release publish rounds.
-#
-# Reach the checkout explicitly and unconfined: module calls never
+# walks the workspace: Miri shards, release publish rounds. Reach the checkout explicitly and unconfined: module calls never
 # inherit the caller's WORKSPACE or WORKDIR, and cargo metadata must
 # resolve the real checkout (under LOCAL the module directory falls
 # outside the snapshot root).
@@ -188,3 +178,151 @@ FUNC WORKSPACE_PACKAGES(): LIST<MAP<ANY>> {
   RETURN $pkgs
 }
 EXPORT WORKSPACE_PACKAGES
+
+# Release metadata table, the single owner behind manifest lookups:
+# $manifest.workspace.metadata.oxdock when present, else
+# $manifest.package.metadata.oxdock (single-crate repos have no
+# [workspace] table), else empty. Every preset phase and the
+# staging-branch helper read through here, so both manifest shapes
+# behave identically with no per-site fallback restating.
+FUNC OXDOCK_METADATA($manifest: MAP<ANY>): MAP<ANY> {
+  IF HAS_KEY($manifest, "workspace") {
+    LET $ws: MAP<ANY> = $manifest.workspace
+    IF HAS_KEY($ws, "metadata") {
+      LET $md: MAP<ANY> = $ws.metadata
+      IF HAS_KEY($md, "oxdock") {
+        LET $ox: MAP<ANY> = $md.oxdock
+        RETURN $ox
+      }
+    }
+  }
+  IF HAS_KEY($manifest, "package") {
+    LET $pkg: MAP<ANY> = $manifest.package
+    IF HAS_KEY($pkg, "metadata") {
+      LET $pmd: MAP<ANY> = $pkg.metadata
+      IF HAS_KEY($pmd, "oxdock") {
+        LET $pox: MAP<ANY> = $pmd.oxdock
+        RETURN $pox
+      }
+    }
+  }
+  LET $empty: MAP<ANY> = PARSE_JSON("{}")
+  RETURN $empty
+}
+EXPORT OXDOCK_METADATA
+
+# Default release targets, the single owner behind the Rust
+# preset's platform list. The resolve phase expands these five when
+# nothing else is configured; a new default platform lands here
+# once and every phase follows.
+FUNC DEFAULT_RELEASE_TARGETS(): LIST<STRING> {
+  RETURN ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "aarch64-apple-darwin", "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
+}
+EXPORT DEFAULT_RELEASE_TARGETS
+
+# Runner OS for the well-known triples, the single owner behind
+# the default matrix. Custom triples skip this map entirely: they
+# name their runner inline as triple@os.
+#
+# Examples:
+# KNOWN_TARGET_OS("aarch64-apple-darwin") is "macos-latest".
+FUNC KNOWN_TARGET_OS($target: STRING): STRING {
+  IF $target == "x86_64-unknown-linux-musl" {
+    RETURN "ubuntu-latest"
+  }
+  IF $target == "aarch64-unknown-linux-musl" {
+    RETURN "ubuntu-26.04-arm"
+  }
+  IF $target == "aarch64-apple-darwin" {
+    RETURN "macos-latest"
+  }
+  IF $target == "x86_64-pc-windows-msvc" {
+    RETURN "windows-latest"
+  }
+  IF $target == "aarch64-pc-windows-msvc" {
+    RETURN "windows-11-arm"
+  }
+  ECHO_STDERR "unknown release target {{ $target }}: no default runner (point it at one as {{ $target }}@<os>)"
+  RETURN ""
+}
+
+# Release target resolution, the single owner behind every Rust
+# preset phase. $override is the targets input (blank means unset);
+# $manifest is the already-loaded root Cargo.toml. Precedence:
+# override, else workspace.metadata.oxdock.release_targets, else the
+# default five. Each entry is a triple or triple@os: the five
+# well-known triples infer their runner, anything else must name
+# its runner inline (so a Rust release is never capped at five
+# archs). Duplicates collapse preserving order. An explicit empty
+# list returns empty (the caller fails closed when binaries are on),
+# while nothing configured returns the default five as specs.
+# Returns canonical triple@os specs, the only shape the preset's
+# matrix legs and asset names parse.
+FUNC RELEASE_TARGETS($manifest: MAP<ANY>, $override: STRING): LIST<STRING> {
+  LET $trimmed: STRING = TEXT_TRIM($override)
+  LET $picked: LIST<STRING> = []
+  LET $explicit: BOOL = false
+  IF $trimmed != "" {
+    $picked = TEXT_FIELDS($trimmed)
+    $explicit = true
+  } ELSE {
+    LET $ox: MAP<ANY> = OXDOCK_METADATA($manifest)
+    IF HAS_KEY($ox, "release_targets") {
+      LET $rt: LIST<STRING> = $ox.release_targets
+      $picked = $rt
+      $explicit = true
+    }
+  }
+  IF !$explicit {
+    LET $defs: LIST<STRING> = DEFAULT_RELEASE_TARGETS()
+    LET $defaults: LIST<STRING> = []
+    FOR $d: STRING IN $defs {
+      LET $dos: STRING = KNOWN_TARGET_OS($d)
+      LIST_APPEND $defaults "{{ $d }}@{{ $dos }}"
+    }
+    RETURN $defaults
+  }
+  LET $out: LIST<STRING> = []
+  FOR $token: STRING IN $picked {
+    LET $triple: STRING = ""
+    LET $os: STRING = ""
+    IF CONTAINS($token, "@") {
+      LET $caps: LIST<STRING> = TEXT_EXTRACT($token, "^([^@]+)@([^@]+)$")
+      IF LEN($caps) != 3 {
+        FAIL "malformed release target {{ $token }} (want triple or triple@os with no extra @)"
+      }
+      $triple = TEXT_TRIM($caps.1)
+      $os = TEXT_TRIM($caps.2)
+      IF $triple == "" {
+        FAIL "malformed release target {{ $token }} (empty triple before @)"
+      }
+      IF $os == "" {
+        FAIL "malformed release target {{ $token }} (empty runner after @)"
+      }
+    } ELSE {
+      $triple = TEXT_TRIM($token)
+      $os = KNOWN_TARGET_OS($triple)
+      IF $os == "" {
+        FAIL "unknown release target {{ $triple }} (the preset knows the default five; point any other triple at a runner as {{ $triple }}@<os>)"
+      }
+    }
+    IF TEXT_MATCH($triple, "\\s") {
+      FAIL "release target triple '{{ $triple }}' contains whitespace: name a plain triple"
+    }
+    IF TEXT_MATCH($os, "\\s") {
+      FAIL "release target runner '{{ $os }}' contains whitespace: name a plain runner label"
+    }
+    LET $spec: STRING = "{{ $triple }}@{{ $os }}"
+    LET $seen: BOOL = false
+    FOR $o: STRING IN $out {
+      IF $o == $spec {
+        $seen = true
+      }
+    }
+    IF !$seen {
+      LIST_APPEND $out $spec
+    }
+  }
+  RETURN $out
+}
+EXPORT RELEASE_TARGETS

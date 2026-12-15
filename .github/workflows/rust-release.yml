@@ -1,6 +1,6 @@
 # Release pipeline, callable from any repo plus dispatchable here.
 #
-# Downstream caller (nine lines in the calling repo, pinned by tag):
+# Downstream caller (ten lines in the calling repo, pinned by tag):
 #
 # ```yaml
 # jobs:
@@ -9,60 +9,97 @@
 #     with:
 #       confirm_version: 1.2.3
 #       dry_run: true
-#       bins: mytool
 #     secrets: inherit
 # ```
 #
-# Products come from `bins:` when set, else the caller's
-# `workspace.metadata.oxdock` `release_bins` list. No single-product
-# fallback exists: with binaries on and neither source naming a
-# product, resolution fails naming the fix.
+# Phase contract: the pipeline owns release orchestration invariants
+# (engine bootstrap, staging-branch guard, tag-identity guard,
+# CHANGELOG `[version] - YYYY-MM-DD` extraction, resolve-contract
+# validation, matrix fan-out, artifact verification, SHA256SUMS,
+# git tagging, `gh release create`) while the downstream
+# `release_oxfile` owns ecosystem logic through three strictly
+# typed entrypoints selected by OXDOCK_RELEASE_PHASE:
+# - resolve: writes version, matrix_json, expected_assets, and
+#   staging_branch to GITHUB_OUTPUT. matrix_json is an array of
+#   build legs, each {name, os, ...} with a unique slug-safe name
+#   and a single-label GitHub runner OS; the build job fans out
+#   over them. expected_assets lists exact bare filenames the
+#   release job must find before anything publishes or tags.
+#   staging_branch is the branch real publishes must dispatch
+#   from (the dispatch input wins over it).
+# - build: runs once per matrix leg with OXDOCK_MATRIX_JSON (the
+#   leg object) and OXDOCK_ARTIFACT_OUT (a per-leg directory); it
+#   compiles, packs, and writes final release files there. The
+#   toolchain, SDK, and pack steps live here: the workflow installs
+#   no language toolchain on build runners.
+# - publish: runs once in the release job after the pipeline
+#   verifies every expected asset exists on disk and before git
+#   tagging; it performs registry publishing
+#   (cargo publish, npm publish, PyPI, or no-op) honoring
+#   RELEASE_DRY_RUN ("true" skips, "false" publishes).
+# If a repo sets no `release_oxfile`, the built-in Rust preset
+# implements the same three phases (Cargo metadata, cargo
+# build --all-features per leg, cargo publish convergence);
+# `bins`, `artifacts`, `targets`, and `binaries` tune that preset
+# and are ignored by custom scripts. The contract validator pins
+# the shape (plain version, leg schema, bare-filename assets, real
+# branch) so a malformed declaration fails in resolve, never
+# mid-release.
 #
 # Staging branch (issue #214):
-# - Real publishes dispatch from the configured staging branch.
+# - Real publishes dispatch from the resolved staging branch.
 # - Bumps and CHANGELOG land on the staging branch.
 # - Green release: merge the branch to `main` by hand, branch kept.
 # - Failed publish: `main` untouched; fix on the branch, re-dispatch there.
-# - Branch pick: `staging_branch:` input, else `release_branch` in Cargo.toml,
+# - Branch pick: `staging_branch:` input, else the resolve output,
 #   else `pre-release`. Enforced for real publishes only; dry runs skip it.
 #
-# The pipeline pin derives from the call itself
-# (`github.workflow_ref` carries the `uses:` ref), so logic and
-# scripts can never mismatch: one pin, not two.
+# Tag identity (atomicity):
+# - The tag-identity guard runs in validate (before the matrix) and
+#   again in release (before publish): if `v<version>` already exists
+#   on origin at a non-HEAD commit, the run fails before anything
+#   irreversible (registry publish, tag push) executes.
+# - Tag creation is idempotent: a resumed run reuses the tag when it
+#   already points at HEAD instead of aborting on `tag already exists`.
 #
-# Conventions a calling repo follows (all OxDock defaults here): a
-# Cargo workspace whose binary package matches `binary`, a CHANGELOG.md
-# with dated `## [<version>] - YYYY-MM-DD` sections (the validate gate
-# fails on TBD, misformatted, or impossible dates before the matrix),
-# and a `release` environment with
-# required reviewers (converge it with .github/scripts/gha-apply-settings.oxfile).
-# Callers hold no OxDock code. Asset names derive from `binary`; the
-# tag carries the product version.
+# The pipeline pin derives from the call itself
+# (`github.workflow_ref` carries the `uses:` ref), resolved once in
+# `resolve` and consumed downstream as needs.resolve.outputs.pipeline_ref.
 #
 # Explicit behavior contract:
-# - `bins` (space-separated) selects the release products, defaulting
-#   to the workspace metadata list (`workspace.metadata.oxdock`
-#   `release_bins` in the root `Cargo.toml`, read from `cargo
-#   metadata`), so adding a product is one manifest entry with no
-#   workflow or script change. With binaries on and neither source
-#   naming a product, resolution fails naming the fix instead of
-#   guessing. Each product builds with all features on five platforms
-#   (linux x86_64, linux arm64, macOS arm64, Windows x86_64, Windows
-#   arm64) and attaches one `<product>-<target>.tar.gz` per target
-#   holding all of the product package's binaries.
-#   Downloads and registry installs carry the same module surface now
-#   that default features enable every module; `--all-features` stays
-#   explicit here so test-only extras (mocks, harnesses) ride along
-#   too.
-# - `binaries: false` (library-only products) skips the build matrix
-#   and artifact download entirely; the release ships notes only.
-#   Nothing else changes: version gate, publish, tag, and resume
-#   semantics are identical.
+# - `release_oxfile` (workspace-relative path in the caller
+#   checkout, default "") names the downstream three-phase script.
+#   Empty selects the Rust preset; set-but-missing (or escaping the
+#   checkout) fails naming the file instead of silently building Rust.
+# - `bins` (space-separated) selects the Rust preset's release
+#   products, defaulting to the workspace metadata list
+#   (`workspace.metadata.oxdock` `release_bins` in the root
+#   `Cargo.toml`). With binaries on and neither source naming a
+#   product, resolution fails naming the fix instead of guessing.
+# - `artifacts` (space-separated `tarball` and/or `raw`) selects
+#   what each Rust product carries, defaulting to the workspace
+#   metadata `release_artifacts` list, else `tarball`. Tarball
+#   attaches one `<product>-<target>.tar.gz` per leg holding all of
+#   the product package's binaries. Raw attaches one
+#   `<binary>-<target>[.exe]` per leg for single-binary products;
+#   multi-binary packages must use the tarball and fail fast.
+# - `targets` (space-separated triples) selects the Rust preset's
+#   platforms: each entry is a triple or triple@os. The five
+#   well-known triples (linux x86_64, linux arm64, macOS arm64,
+#   Windows x86_64, Windows arm64) infer their runner; any other
+#   triple must name its runner inline (e.g.
+#   `x86_64-apple-darwin@macos-13`). Defaults to the workspace
+#   metadata `release_targets` list, else the default five.
+# - `binaries: false` (library-only products) resolves an empty
+#   matrix and skips the build legs and artifact download entirely;
+#   the release ships notes only.
 #
-# One-time setup here (repo settings, not code): CARGO_REGISTRY_TOKEN
-# secret plus the `release` environment with required reviewers.
+# One-time setup here (repo settings, not code): registry tokens
+# plus the `release` environment with required reviewers.
 # `gh` ships preinstalled on GitHub-hosted runners; self-hosted
-# runners must provide it and tar.
+# runners must provide it, tar, and GNU findutils. Computed values
+# cross the shell boundary through env only, never through direct
+# expression interpolation in run:.
 
 name: release
 
@@ -70,7 +107,7 @@ on:
   workflow_dispatch:
     inputs:
       confirm_version:
-        description: "Version to release (must equal the workspace version)"
+        description: "Version to release (must equal the resolved version)"
         required: true
         type: string
       dry_run:
@@ -78,8 +115,23 @@ on:
         required: false
         default: true
         type: boolean
+      release_oxfile:
+        description: "Downstream three-phase release script (workspace-relative; defaults to the built-in Rust preset)"
+        required: false
+        default: ""
+        type: string
       bins:
-        description: "Space-separated release products (defaults to the workspace metadata release_bins list)"
+        description: "Space-separated release products (Rust preset: defaults to the workspace metadata release_bins list)"
+        required: false
+        default: ""
+        type: string
+      artifacts:
+        description: "Space-separated artifact formats: tarball and/or raw (Rust preset: defaults to workspace.metadata.oxdock release_artifacts, else tarball)"
+        required: false
+        default: ""
+        type: string
+      targets:
+        description: "Space-separated triples or triple@os entries (Rust preset: defaults to workspace.metadata.oxdock release_targets, else all five)"
         required: false
         default: ""
         type: string
@@ -89,14 +141,14 @@ on:
         default: true
         type: boolean
       staging_branch:
-        description: "Staging branch real publishes dispatch from (defaults to workspace.metadata.oxdock release_branch, else pre-release)"
+        description: "Staging branch real publishes dispatch from (defaults to the resolve output, else pre-release)"
         required: false
         default: ""
         type: string
   workflow_call:
     inputs:
       confirm_version:
-        description: "Version to release (must equal the workspace version)"
+        description: "Version to release (must equal the resolved version)"
         required: true
         type: string
       dry_run:
@@ -104,8 +156,23 @@ on:
         required: false
         default: true
         type: boolean
+      release_oxfile:
+        description: "Downstream three-phase release script (workspace-relative; defaults to the built-in Rust preset)"
+        required: false
+        default: ""
+        type: string
       bins:
-        description: "Space-separated release products (defaults to the workspace metadata release_bins list)"
+        description: "Space-separated release products (Rust preset: defaults to the workspace metadata release_bins list)"
+        required: false
+        default: ""
+        type: string
+      artifacts:
+        description: "Space-separated artifact formats: tarball and/or raw (Rust preset: defaults to workspace.metadata.oxdock release_artifacts, else tarball)"
+        required: false
+        default: ""
+        type: string
+      targets:
+        description: "Space-separated triples or triple@os entries (Rust preset: defaults to workspace.metadata.oxdock release_targets, else all five)"
         required: false
         default: ""
         type: string
@@ -115,7 +182,7 @@ on:
         default: true
         type: boolean
       staging_branch:
-        description: "Staging branch real publishes dispatch from (defaults to workspace.metadata.oxdock release_branch, else pre-release)"
+        description: "Staging branch real publishes dispatch from (defaults to the resolve output, else pre-release)"
         required: false
         default: ""
         type: string
@@ -123,23 +190,35 @@ on:
       CARGO_REGISTRY_TOKEN:
         description: "Crates.io token with publish scope"
         required: false
+      NPM_TOKEN:
+        description: "npm token with publish scope (custom publish phases only)"
+        required: false
+      PYPI_API_TOKEN:
+        description: "PyPI token with publish scope (custom publish phases only)"
+        required: false
 
 jobs:
-  # Fails the run on a mistyped version before the build matrix burns
-  # any time. Same confirmation the release script enforces in full;
-  # this gate just runs first (defense in depth, not logic in bash).
-  validate:
-    name: validate
+  resolve:
+    name: resolve
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      version: ${{ steps.contract.outputs.version }}
+      matrix_json: ${{ steps.contract.outputs.matrix_json }}
+      expected_assets: ${{ steps.contract.outputs.expected_assets }}
+      staging_branch: ${{ steps.contract.outputs.staging_branch }}
+      has_artifacts: ${{ steps.contract.outputs.has_artifacts }}
+      artifacts_space: ${{ steps.phases.outputs.artifacts_space }}
+      has_tarball: ${{ steps.phases.outputs.has_tarball }}
+      pipeline_ref: ${{ steps.pin.outputs.ref }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
 
       # The pipeline pin is the call itself: the ref this file was
-      # loaded at. Short tags and branches pass through; PR-merge refs
-      # pass through verbatim (exactly the code under review).
+      # loaded at. Resolved once here; every later job consumes
+      # needs.resolve.outputs.pipeline_ref.
       - name: Resolve pipeline ref
         id: pin
         shell: bash
@@ -155,228 +234,135 @@ jobs:
         with:
           repository: jzombie/rust-oxdock
           ref: ${{ steps.pin.outputs.ref }}
-          path: rust-release
+          path: .oxdock-pipeline-tmp
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      # Prefer the already-published binary at the pinned ref; fall back
-      # to a source build when the ref has no release yet (branch under
-      # development). Either way the script comes from the central
-      # checkout, so binary and script stay mutually consistent. Shell
-      # tar here: cracking the first tarball predates any engine.
-      - name: Fail unless the confirmation matches the tree
+      # The caller's tree stays pristine for clean-tree publishers
+      # (cargo publish, np, goreleaser): the pipeline checkout moves
+      # under RUNNER_TEMP right after checkout, and every later step
+      # reaches it through PIPELINE_DIR.
+      - name: Move the pipeline out of the workspace
         shell: bash
-        env:
-          OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
-          RELEASE_CONFIRM: ${{ inputs.confirm_version }}
-          RELEASE_DRY_RUN: ${{ inputs.dry_run }}
-          STAGING_BRANCH: ${{ inputs.staging_branch }}
-          GITHUB_REF: ${{ github.ref }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if gh release download "${{ steps.pin.outputs.ref }}" -R jzombie/rust-oxdock -p "oxdock-x86_64-unknown-linux-musl.tar.gz" -D /tmp/pipeline-dl; then
-            mkdir -p /tmp/pipeline-bin
-            tar -xzf /tmp/pipeline-dl/oxdock-x86_64-unknown-linux-musl.tar.gz -C /tmp/pipeline-bin
-            chmod +x /tmp/pipeline-bin/oxdock
-            /tmp/pipeline-bin/oxdock rust-release/.github/scripts/gha-rust-validate.oxfile
-          else
-            cargo run --manifest-path rust-release/Cargo.toml -p oxdock -- rust-release/.github/scripts/gha-rust-validate.oxfile
-          fi
+          rm -rf "$RUNNER_TEMP/oxdock-pipeline"
+          mv .oxdock-pipeline-tmp "$RUNNER_TEMP/oxdock-pipeline"
+          echo "PIPELINE_DIR=$RUNNER_TEMP/oxdock-pipeline" >> "$GITHUB_ENV"
 
-  resolve:
-    name: resolve
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    outputs:
-      bins_json: ${{ steps.bins.outputs.bins_json }}
-      bins_space: ${{ steps.bins.outputs.bins_space }}
-      staging_branch: ${{ steps.bins.outputs.staging_branch }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      # The resolver runs on the DSL itself: products come from the
-      # manifest through LOAD_TOML, with no shell parsing and no
-      # second language in the pipeline. Local bootstrap: the script
-      # may use unreleased vocabulary (APPEND_LINE), which the
-      # published engine predates, so the resolver builds from this
-      # checkout like every other branch-DSL leg.
-      - name: Setup resolve engine
-        uses: ./
-        with:
-          source: local
-
-      # inputs.bins wins when set (one-off override); else the
-      # workspace metadata list (adding a product is one Cargo.toml
-      # entry). Nothing else: with binaries on and neither source
-      # naming a product, this fails naming the fix instead of
-      # guessing. Library-only runs (binaries off) resolve empty and
-      # ship notes only. The staging branch resolves alongside: input
-      # wins, else the manifest release_branch, else pre-release.
-      - name: Resolve release products
-        id: bins
+      # Pre-DSL kernel: no oxdock leg can run before an engine
+      # exists on a fresh runner. Provenance is the pipeline
+      # itself: the published binary at the pin when the ref has a
+      # release, else a source build from the pipeline checkout.
+      # Never the caller's checkout build. Why bash instead of
+      # `uses: jzombie/rust-oxdock@<pin>`: the pin is derived at
+      # runtime from GITHUB_WORKFLOW_REF and `uses:` takes no
+      # expressions, so a self-reference at the pin is not
+      # expressible. Everything after this step runs as DSL.
+      - name: Setup pipeline engine
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PIN_REF: ${{ steps.pin.outputs.ref }}
+          PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
+        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF"
+
+      # Custom downstream script wins when set and present in the
+      # caller checkout; else the built-in Rust preset from the
+      # pipeline checkout. A set-but-missing (or escaping) path
+      # fails here naming the file instead of silently building Rust.
+      - name: Pick the release script
+        id: script
+        shell: bash
+        env:
+          RELEASE_OXFILE: ${{ inputs.release_oxfile }}
+        run: |
+          set -euo pipefail
+          if [ -n "$RELEASE_OXFILE" ]; then
+            case "$RELEASE_OXFILE" in
+              /*|*:*|*..*)
+                echo "release_oxfile must be a workspace-relative path without '..': got '$RELEASE_OXFILE'" >&2
+                exit 1
+                ;;
+            esac
+            if [ ! -f "$GITHUB_WORKSPACE/$RELEASE_OXFILE" ]; then
+              echo "release_oxfile '$RELEASE_OXFILE' not found in the caller checkout" >&2
+              exit 1
+            fi
+            echo "path=$GITHUB_WORKSPACE/$RELEASE_OXFILE" >> "$GITHUB_OUTPUT"
+          else
+            echo "path=$RUNNER_TEMP/oxdock-pipeline/.github/scripts/release-preset-rust.oxfile" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Resolve declares the release: version, build legs, and exact
+      # expected assets. Bins, artifacts, targets, and binaries tune
+      # the Rust preset and are ignored by custom scripts.
+      - name: Run the resolve phase
+        id: phases
+        shell: bash
+        env:
+          OXDOCK_RELEASE_PHASE: resolve
           OXDOCK_BINS_INPUT: ${{ inputs.bins }}
           OXDOCK_BINARIES: ${{ inputs.binaries }}
+          OXDOCK_ARTIFACTS_INPUT: ${{ inputs.artifacts }}
+          OXDOCK_TARGETS_INPUT: ${{ inputs.targets }}
           STAGING_BRANCH: ${{ inputs.staging_branch }}
           GITHUB_WORKSPACE: ${{ github.workspace }}
-        run: oxdock ./.github/scripts/gha-rust-resolve.oxfile
+          SCRIPT_PATH: ${{ steps.script.outputs.path }}
+        run: oxdock "$SCRIPT_PATH"
 
-  build:
-    name: build ${{ matrix.bin }} (${{ matrix.target }})
-    if: ${{ inputs.binaries }}
-    needs: [validate, resolve]
-    runs-on: ${{ matrix.os }}
+      # The contract gate proves the resolve shape (plain version,
+      # leg schema, bare-filename assets, real branch) before the
+      # matrix fans out, so a malformed declaration fails here
+      # instead of crashing a later job mid-release.
+      - name: Validate the resolve contract
+        id: contract
+        shell: bash
+        env:
+          RESOLVE_VERSION: ${{ steps.phases.outputs.version }}
+          RESOLVE_MATRIX_JSON: ${{ steps.phases.outputs.matrix_json }}
+          RESOLVE_EXPECTED_ASSETS: ${{ steps.phases.outputs.expected_assets }}
+          RESOLVE_STAGING_BRANCH: ${{ steps.phases.outputs.staging_branch }}
+          INPUTS_STAGING_BRANCH: ${{ inputs.staging_branch }}
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+          SCRIPT_PATH: ${{ env.PIPELINE_DIR }}/.github/scripts/gha-release-contract.oxfile
+        run: oxdock "$SCRIPT_PATH"
+
+  validate:
+    name: validate
+    runs-on: ubuntu-latest
+    needs: [resolve]
     permissions:
       contents: read
-      actions: write
-    strategy:
-      fail-fast: false
-      matrix:
-        bin: ${{ fromJson(needs.resolve.outputs.bins_json) }}
-        target:
-          - x86_64-unknown-linux-musl
-          - aarch64-unknown-linux-musl
-          - aarch64-apple-darwin
-          - x86_64-pc-windows-msvc
-          - aarch64-pc-windows-msvc
-        include:
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-            exe: ""
-            cc: musl-gcc
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-26.04-arm
-            exe: ""
-            cc: musl-gcc
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            exe: ""
-            cc: ""
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            exe: ".exe"
-            cc: ""
-          - target: aarch64-pc-windows-msvc
-            os: windows-11-arm
-            exe: ".exe"
-            cc: ""
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      # musl libc headers and wrapper so C dependencies (ring,
-      # aws-lc-sys) compile against musl; the Rust musl targets then
-      # link fully static binaries that run in scratch containers.
-      - name: Install musl toolchain
-        if: ${{ endsWith(matrix.target, 'linux-musl') }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-
-      # All features: the release binary carries every module, and
-      # default `cargo install` builds now match it. `--all-features`
-      # stays explicit here so test-only extras (mocks, harnesses)
-      # ride along too.
-      - name: Build the release binaries
-        shell: bash
-        env:
-          # Static CRT on MSVC so downloaders need no VCRedist:
-          # aws-lc-sys honors it through CARGO_ENCODED_RUSTFLAGS and
-          # the Rust code links vcruntime plus UCRT statically.
-          RUSTFLAGS: ${{ (startsWith(matrix.os, 'windows') && '-C target-feature=+crt-static') || '' }}
-        run: |
-          set -euo pipefail
-          # Underscores only: dashes are illegal in shell identifiers,
-          # and the cc crate reads the underscored TARGET_CC form.
-          if [ -n "${{ matrix.cc }}" ]; then
-            cc_var="CC_$(echo '${{ matrix.target }}' | tr '-' '_')"
-            export "${cc_var}=${{ matrix.cc }}"
-          fi
-          cargo build --release --target ${{ matrix.target }} -p ${{ matrix.bin }} --all-features
-
-      # NOTE: This step is intentionally kept (see next step).
-      #
-      # Pack with the release candidate's own engine: setup-oxdock
-      # builds the caller's checkout (source: local), so the packer
-      # carries the very ARCHIVE under release. A broken ARCHIVE fails
-      # this pack before anything publishes: the release proves its own
-      # engine. Membership matches the historical pack exactly (every
-      # binary of the product package at top level, modes kept); a
-      # broken pack fails the runner self-extract below before anything
-      # publishes. The duplicate build is an intentional self-hosting
-      # proof, not a candidate for reuse of the step above.
-      - name: Setup pack engine
-        uses: ./
-        with:
-          source: local
-
-      # Stage first in DSL: the product set varies per package
-      # (sidecars ride along), resolved from the workspace metadata
-      # like every other product list here. The ARCHIVE itself still
-      # runs under the candidate engine, so the self-hosting proof
-      # holds for every product.
-      - name: Stage the product binaries
-        shell: bash
-        env:
-          GITHUB_WORKSPACE: ${{ github.workspace }}
-          OXDOCK_MATRIX_BIN: ${{ matrix.bin }}
-          OXDOCK_MATRIX_TARGET: ${{ matrix.target }}
-          OXDOCK_MATRIX_EXE: ${{ matrix.exe }}
-        run: oxdock ./.github/scripts/gha-rust-stage.oxfile
-
-      # NOTE: This intentionally reuses the candidate engine from the
-      # step above instead of the binary from "Build the release
-      # binaries": the duplicate build validates the candidate engine
-      # by self-hosting the archive step.
-      - name: Archive the product
-        shell: oxdock --script {0}
-        run: |
-          INHERIT_ENV [GITHUB_WORKSPACE]
-          WORKSPACE SYSTEM
-          WORKDIR {{ env:GITHUB_WORKSPACE }}
-          ARCHIVE target/pkg-stage {{ env:GITHUB_WORKSPACE }}/${{ matrix.bin }}-${{ matrix.target }}.tar.gz
-
-      - name: Upload the archive
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.bin }}-${{ matrix.target }}.tar.gz
-          path: ${{ matrix.bin }}-${{ matrix.target }}.tar.gz
-
-  release:
-    name: release
-    # Runs when validation and resolution passed and the build succeeded
-    # or was skipped (binaries off): a failed or cancelled build still
-    # stops everything.
-    if: ${{ always() && needs.validate.result == 'success' && needs.resolve.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
-    runs-on: ubuntu-latest
-    needs: [validate, resolve, build]
-    environment: release
-    permissions:
-      contents: write
-      actions: write
-    steps:
-      - name: Checkout repository
+      - name: Checkout pipeline source
         uses: actions/checkout@v6
+        with:
+          repository: jzombie/rust-oxdock
+          ref: ${{ needs.resolve.outputs.pipeline_ref }}
+          path: .oxdock-pipeline-tmp
 
-      # Consumes the resolve output: real publishes run from the
-      # resolved staging branch (input, else the manifest
-      # release_branch, else pre-release). The validate job already
-      # enforced this in DSL before the matrix; this re-checks it here
-      # so a bypassed or hand-triggered release still fails closed.
-      # Computed outputs cross the shell boundary through env only,
-      # never through direct expression interpolation in run:.
+      - name: Move the pipeline out of the workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/oxdock-pipeline"
+          mv .oxdock-pipeline-tmp "$RUNNER_TEMP/oxdock-pipeline"
+          echo "PIPELINE_DIR=$RUNNER_TEMP/oxdock-pipeline" >> "$GITHUB_ENV"
+
+      # Same pre-DSL kernel as resolve: pipeline provenance, per-OS
+      # asset, RUNNER_TEMP paths, authenticated download.
+      - name: Setup pipeline engine
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PIN_REF: ${{ needs.resolve.outputs.pipeline_ref }}
+          PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
+        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF"
+
+      # Real publishes run from the staging branch, enforced before
+      # the matrix so a wrong branch fails fast. Dry runs skip it.
       - name: Enforce staging branch for real publishes
         if: ${{ !inputs.dry_run }}
         shell: bash
@@ -394,137 +380,445 @@ jobs:
             exit 1
           fi
 
-      # Same derivation as validate: the pin is the call itself.
-      - name: Resolve pipeline ref
-        id: pin
+      # Tag identity predicts atomicity: if v<version> already exists
+      # on origin at a non-HEAD commit, the real run could never tag
+      # after publishing, so fail here before the matrix burns time
+      # or any registry is touched.
+      - name: Check the tag identity
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
-          ref="${GITHUB_WORKFLOW_REF##*@}"
-          ref="${ref#refs/tags/}"
-          ref="${ref#refs/heads/}"
-          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          git fetch origin "refs/tags/v$RELEASE_VERSION:refs/tags/v$RELEASE_VERSION" 2>/dev/null || true
+          if git rev-parse -q --verify "refs/tags/v$RELEASE_VERSION" >/dev/null; then
+            head=$(git rev-parse HEAD)
+            tagged=$(git rev-list -n 1 "v$RELEASE_VERSION")
+            if [ "$head" != "$tagged" ]; then
+              echo "tag v$RELEASE_VERSION already exists at $tagged, not HEAD $head: refusing to publish" >&2
+              exit 1
+            fi
+          fi
+
+      # Confirmation and CHANGELOG gates: the dispatched version must
+      # equal the resolved version and its CHANGELOG section must
+      # carry a real calendar date, before the matrix burns any time.
+      - name: Check confirmation and release notes
+        shell: bash
+        env:
+          RELEASE_CONFIRM: ${{ inputs.confirm_version }}
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+          NOTES_SCRIPT: ${{ env.PIPELINE_DIR }}/.github/scripts/gha-release-notes.oxfile
+        run: oxdock "$NOTES_SCRIPT"
+
+  build:
+    name: build ${{ matrix.leg.name }}
+    if: ${{ needs.resolve.outputs.has_artifacts == 'true' }}
+    needs: [validate, resolve]
+    runs-on: ${{ matrix.leg.os }}
+    permissions:
+      contents: read
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ${{ fromJson(needs.resolve.outputs.matrix_json) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
 
       - name: Checkout pipeline source
         uses: actions/checkout@v6
         with:
           repository: jzombie/rust-oxdock
-          ref: ${{ steps.pin.outputs.ref }}
-          path: rust-release
+          ref: ${{ needs.resolve.outputs.pipeline_ref }}
+          path: .oxdock-pipeline-tmp
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Move the pipeline out of the workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/oxdock-pipeline"
+          mv .oxdock-pipeline-tmp "$RUNNER_TEMP/oxdock-pipeline"
+          echo "PIPELINE_DIR=$RUNNER_TEMP/oxdock-pipeline" >> "$GITHUB_ENV"
 
-      - name: Download build archives
-        if: ${{ inputs.binaries }}
+      # Same pre-DSL kernel as resolve, on whatever OS this leg
+      # runs: the uname case picks the matching engine asset, so
+      # macOS and Windows legs never receive a linux ELF. The leg
+      # itself owns its language toolchain (the preset installs the
+      # Rust target); the workflow installs none.
+      - name: Setup pipeline engine
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PIN_REF: ${{ needs.resolve.outputs.pipeline_ref }}
+          PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
+        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF"
+
+      - name: Pick the release script
+        id: script
+        shell: bash
+        env:
+          RELEASE_OXFILE: ${{ inputs.release_oxfile }}
+        run: |
+          set -euo pipefail
+          if [ -n "$RELEASE_OXFILE" ]; then
+            case "$RELEASE_OXFILE" in
+              /*|*:*|*..*)
+                echo "release_oxfile must be a workspace-relative path without '..': got '$RELEASE_OXFILE'" >&2
+                exit 1
+                ;;
+            esac
+            if [ ! -f "$GITHUB_WORKSPACE/$RELEASE_OXFILE" ]; then
+              echo "release_oxfile '$RELEASE_OXFILE' not found in the caller checkout" >&2
+              exit 1
+            fi
+            echo "path=$GITHUB_WORKSPACE/$RELEASE_OXFILE" >> "$GITHUB_OUTPUT"
+          else
+            echo "path=$RUNNER_TEMP/oxdock-pipeline/.github/scripts/release-preset-rust.oxfile" >> "$GITHUB_OUTPUT"
+          fi
+
+      # One leg in, final release files out: the phase writes
+      # target-qualified files into target/artifacts/, so all legs
+      # flatten into one directory without colliding.
+      - name: Run the build phase
+        shell: bash
+        env:
+          OXDOCK_RELEASE_PHASE: build
+          OXDOCK_MATRIX_JSON: ${{ toJson(matrix.leg) }}
+          OXDOCK_ARTIFACT_OUT: target/artifacts
+          OXDOCK_ARTIFACTS: ${{ needs.resolve.outputs.artifacts_space }}
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+          SCRIPT_PATH: ${{ steps.script.outputs.path }}
+        run: oxdock "$SCRIPT_PATH"
+
+      - name: Upload the leg artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: leg-${{ matrix.leg.name }}
+          path: target/artifacts/*
+          if-no-files-found: error
+
+  release:
+    name: release
+    # Runs when resolution and validation passed and the build succeeded
+    # or was skipped (empty matrix): a failed or cancelled build still
+    # stops everything.
+    if: ${{ always() && needs.validate.result == 'success' && needs.resolve.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    needs: [validate, resolve, build]
+    environment: release
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      # Same staging gate as validate: real publishes run from the
+      # resolved branch, so a bypassed or hand-triggered release
+      # still fails closed.
+      - name: Enforce staging branch for real publishes
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        env:
+          WANT_BRANCH: ${{ needs.resolve.outputs.staging_branch }}
+          ACTUAL_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ -z "$WANT_BRANCH" ]; then
+            echo "resolved staging branch is empty: refusing to guess" >&2
+            exit 1
+          fi
+          if [ "$ACTUAL_REF" != "refs/heads/$WANT_BRANCH" ]; then
+            echo "real publish must dispatch from staging branch '$WANT_BRANCH' (this run is on '$ACTUAL_REF')" >&2
+            exit 1
+          fi
+
+      - name: Checkout pipeline source
+        uses: actions/checkout@v6
+        with:
+          repository: jzombie/rust-oxdock
+          ref: ${{ needs.resolve.outputs.pipeline_ref }}
+          path: .oxdock-pipeline-tmp
+
+      - name: Move the pipeline out of the workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/oxdock-pipeline"
+          mv .oxdock-pipeline-tmp "$RUNNER_TEMP/oxdock-pipeline"
+          echo "PIPELINE_DIR=$RUNNER_TEMP/oxdock-pipeline" >> "$GITHUB_ENV"
+
+      - name: Download leg artifacts
+        if: ${{ needs.resolve.outputs.has_artifacts == 'true' }}
         uses: actions/download-artifact@v4
         with:
-          pattern: "*-*.tar.gz"
+          # Leg uploads are namespaced (leg-<name>), so a workspace
+          # crate with an exotic name can never collide with the
+          # download glob.
+          pattern: "leg-*"
           merge-multiple: true
           path: target/artifacts
 
-      # Installer files ride the release beside the tarballs so a
-      # bootstrap can run logic matching its engine version: the stubs
-      # hand off to these copies when the checksums list them. Staged
-      # from this checkout, which is the tree being released.
-      - name: Stage installer files
-        if: ${{ inputs.binaries }}
+      # Every expected asset must exist before anything publishes
+      # or tags: exact-name match, not substring, so a partial
+      # matrix fails here instead of shipping a partial release.
+      # Globbing stays off: asset names never expand.
+      - name: Verify the expected assets
+        if: ${{ needs.resolve.outputs.has_artifacts == 'true' }}
         shell: bash
+        env:
+          EXPECTED_ASSETS: ${{ needs.resolve.outputs.expected_assets }}
         run: |
           set -euo pipefail
-          cp install.sh install.ps1 install.oxfile target/artifacts/
-          ls target/artifacts/install.sh target/artifacts/install.ps1 target/artifacts/install.oxfile
+          set -f
+          missing=0
+          for a in $EXPECTED_ASSETS; do
+            if [ ! -f "target/artifacts/$a" ]; then
+              echo "missing expected asset: $a" >&2
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+          ls target/artifacts/
 
-      # SHA256SUMS rides alongside the tarballs so installers can pin
-      # supply chain, not just transit. Written here (gitignored working
-      # file, never checked in) and attached by the script like any
-      # other asset. Installer entries stay bare filenames: the stubs
-      # match ` install.sh` with a leading space, which a `./` prefix
-      # would defeat (tarball entries keep their historical `./` form,
-      # which their looser patterns tolerate).
-      - name: Write checksums file
-        if: ${{ inputs.binaries }}
+      # Installer files ride the Rust tarball release beside the
+      # binaries so a bootstrap can run logic matching its engine
+      # version: the stubs hand off to these copies when the
+      # checksums list them. Only the Rust preset with tarballs
+      # enabled stages them: custom scripts declare everything via
+      # expected_assets, and raw-only releases ship no archives for
+      # tarball-expecting stubs to unpack.
+      - name: Stage installer files
+        if: ${{ needs.resolve.outputs.has_artifacts == 'true' && inputs.release_oxfile == '' && needs.resolve.outputs.has_tarball == 'true' }}
         shell: bash
         run: |
           set -euo pipefail
-          (cd target/artifacts && sha256sum ./*.tar.gz install.sh install.ps1 install.oxfile > SHA256SUMS)
+          mkdir -p target/artifacts
+          for f in install.sh install.ps1 install.oxfile; do
+            [ -f "$f" ] && cp "$f" target/artifacts/
+          done
+          ls target/artifacts/
+
+      # SHA256SUMS rides alongside the artifacts so installers and
+      # direct downloaders can pin supply chain, not just transit.
+      # Written here (gitignored working file, never checked in)
+      # over exactly the attached set — expected assets plus present
+      # installer stubs — with bare filenames (no ./ prefix),
+      # LC_ALL=C sorted, NUL-delimited end to end so whitespace in
+      # names can never split an entry. An empty set fails instead
+      # of writing an empty checksums file with exit 0.
+      - name: Write checksums file
+        if: ${{ needs.resolve.outputs.has_artifacts == 'true' }}
+        shell: bash
+        env:
+          EXPECTED_ASSETS: ${{ needs.resolve.outputs.expected_assets }}
+        run: |
+          set -euo pipefail
+          set -f
+          files=""
+          for a in $EXPECTED_ASSETS; do
+            files="$files $a"
+          done
+          for f in install.sh install.ps1 install.oxfile; do
+            [ -f "target/artifacts/$f" ] && files="$files $f"
+          done
+          if [ -z "$files" ]; then
+            echo "refusing to write an empty SHA256SUMS: no assets present" >&2
+            exit 1
+          fi
+          (cd target/artifacts && printf '%s\n' $files | LC_ALL=C sort -u | tr '\n' '\0' | xargs -0 sha256sum > SHA256SUMS)
           cat target/artifacts/SHA256SUMS
 
-      # Bootstrap engine for the DSL steps below: the release job has
-      # no engine of its own yet, and the runner binary is still inside
-      # its tarball. Built from this checkout like every other job, so
-      # new DSL stays usable here.
-      - name: Setup extract engine
-        if: ${{ inputs.binaries }}
-        uses: ./
-        with:
-          source: local
-
-      # Unpack the linux archive for the self-run step below with the
-      # checkout's own engine: UNARCHIVE reads the DSL-packed asset
-      # and SET_EXECUTABLE guarantees the runner bit, the pack step in
-      # reverse. The binary's baked manifest directory points at the
-      # build runner, so the self-run step overrides the workspace root
-      # back to this tree. System-tar interop stays proven where it
-      # matters: the installer stubs unpack every release tarball with
-      # the host tar on all five platforms. The runner is always
-      # oxdock: it alone carries the MARKDOWN the release script
-      # imports, and every product list includes it.
-      - name: Extract the release runner
-        if: ${{ inputs.binaries }}
-        shell: oxdock --script {0}
-        run: |
-          INHERIT_ENV [GITHUB_WORKSPACE]
-          WORKSPACE SYSTEM
-          WORKDIR {{ env:GITHUB_WORKSPACE }}
-          UNARCHIVE target/artifacts/oxdock-x86_64-unknown-linux-musl.tar.gz target/runner
-          SET_EXECUTABLE target/runner/oxdock
-
-      # Self release with artifacts: the fresh matrix binary runs the
-      # dispatched branch's script in place. Only this repo qualifies:
-      # any other caller's binary lacks the MARKDOWN the script imports.
-      - name: Run your branch's gha-rust-release.oxfile with the fresh binary
-        if: ${{ github.repository == 'jzombie/rust-oxdock' && inputs.binaries }}
+      # No stragglers: every file in target/artifacts must belong to
+      # the attached set (expected assets, SHA256SUMS, present
+      # installer stubs). A custom build writing auxiliary files
+      # fails here instead of hashing phantom entries into
+      # SHA256SUMS that `gh release create` never attaches.
+      - name: Check for unattached files
+        if: ${{ needs.resolve.outputs.has_artifacts == 'true' }}
         shell: bash
         env:
-          OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
-          RELEASE_CONFIRM: ${{ inputs.confirm_version }}
-          RELEASE_DRY_RUN: ${{ inputs.dry_run }}
-          RELEASE_BINS: ${{ needs.resolve.outputs.bins_space }}
-          RELEASE_BINARIES: ${{ inputs.binaries }}
-          STAGING_BRANCH: ${{ inputs.staging_branch }}
-          GITHUB_REF: ${{ github.ref }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          EXPECTED_ASSETS: ${{ needs.resolve.outputs.expected_assets }}
         run: |
           set -euo pipefail
-          ./target/runner/oxdock ./.github/scripts/gha-rust-release.oxfile
+          set -f
+          allowed=" SHA256SUMS install.sh install.ps1 install.oxfile "
+          for a in $EXPECTED_ASSETS; do
+            allowed="$allowed $a "
+          done
+          fail=0
+          for path in target/artifacts/*; do
+            [ -f "$path" ] || continue
+            base="${path##*/}"
+            case "$allowed" in
+              *" $base "*) ;;
+              *)
+                echo "unattached file in target/artifacts: $base" >&2
+                fail=1
+                ;;
+            esac
+          done
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
 
-      # Everything else runs the central script with the central runner:
-      # published binary at the derived pin if the ref has a release,
-      # else a source build from the central checkout. The caller's own
-      # binary is never the runner. Shell tar below for the same
-      # reason: the first unpack predates any engine.
-      - name: Run OxDock's gha-rust-release.oxfile at the derived pin (published binary, else source build)
-        if: ${{ !(github.repository == 'jzombie/rust-oxdock' && inputs.binaries) }}
+      # Same pre-DSL kernel as resolve: pipeline provenance, per-OS
+      # asset, RUNNER_TEMP paths, authenticated download.
+      - name: Setup pipeline engine
         shell: bash
         env:
-          OXDOCK_WORKSPACE_ROOT: ${{ github.workspace }}
-          RELEASE_CONFIRM: ${{ inputs.confirm_version }}
-          RELEASE_DRY_RUN: ${{ inputs.dry_run }}
-          RELEASE_BINS: ${{ needs.resolve.outputs.bins_space }}
-          RELEASE_BINARIES: ${{ inputs.binaries }}
-          STAGING_BRANCH: ${{ inputs.staging_branch }}
-          GITHUB_REF: ${{ github.ref }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          PIN_REF: ${{ needs.resolve.outputs.pipeline_ref }}
+          PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
+        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF"
+
+      - name: Pick the release script
+        id: script
+        shell: bash
+        env:
+          RELEASE_OXFILE: ${{ inputs.release_oxfile }}
         run: |
           set -euo pipefail
-          if gh release download "${{ steps.pin.outputs.ref }}" -R jzombie/rust-oxdock -p "oxdock-x86_64-unknown-linux-musl.tar.gz" -D /tmp/pipeline-dl; then
-            mkdir -p /tmp/pipeline-bin
-            tar -xzf /tmp/pipeline-dl/oxdock-x86_64-unknown-linux-musl.tar.gz -C /tmp/pipeline-bin
-            chmod +x /tmp/pipeline-bin/oxdock
-            /tmp/pipeline-bin/oxdock rust-release/.github/scripts/gha-rust-release.oxfile
+          if [ -n "$RELEASE_OXFILE" ]; then
+            case "$RELEASE_OXFILE" in
+              /*|*:*|*..*)
+                echo "release_oxfile must be a workspace-relative path without '..': got '$RELEASE_OXFILE'" >&2
+                exit 1
+                ;;
+            esac
+            if [ ! -f "$GITHUB_WORKSPACE/$RELEASE_OXFILE" ]; then
+              echo "release_oxfile '$RELEASE_OXFILE' not found in the caller checkout" >&2
+              exit 1
+            fi
+            echo "path=$GITHUB_WORKSPACE/$RELEASE_OXFILE" >> "$GITHUB_OUTPUT"
           else
-            cargo run --manifest-path rust-release/Cargo.toml -p oxdock --features markdown -- rust-release/.github/scripts/gha-rust-release.oxfile
+            echo "path=$RUNNER_TEMP/oxdock-pipeline/.github/scripts/release-preset-rust.oxfile" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Release notes land under target/ (gitignored) so the notes
+      # file itself never trips cargo's clean-tree publish guard.
+      - name: Write the release notes
+        shell: bash
+        env:
+          RELEASE_CONFIRM: ${{ inputs.confirm_version }}
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+          NOTES_SCRIPT: ${{ env.PIPELINE_DIR }}/.github/scripts/gha-release-notes.oxfile
+        run: oxdock "$NOTES_SCRIPT"
+
+      # Dry-run preview: notes plus the exact asset list, so
+      # reviewers see what a real run would ship.
+      - name: Preview the release (dry run)
+        if: ${{ inputs.dry_run }}
+        shell: bash
+        env:
+          EXPECTED_ASSETS: ${{ needs.resolve.outputs.expected_assets }}
+        run: |
+          set -euo pipefail
+          cat target/release-notes.md
+          echo "--- expected assets: $EXPECTED_ASSETS"
+
+      # Tag identity before publish: if v<version> already exists on
+      # origin at a non-HEAD commit, publishing now would orphan a
+      # registry release no tag or GitHub release could ever match,
+      # so fail before the publish phase runs.
+      - name: Check the tag identity
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          git fetch origin "refs/tags/v$RELEASE_VERSION:refs/tags/v$RELEASE_VERSION" 2>/dev/null || true
+          if git rev-parse -q --verify "refs/tags/v$RELEASE_VERSION" >/dev/null; then
+            head=$(git rev-parse HEAD)
+            tagged=$(git rev-list -n 1 "v$RELEASE_VERSION")
+            if [ "$head" != "$tagged" ]; then
+              echo "tag v$RELEASE_VERSION already exists at $tagged, not HEAD $head: refusing to publish" >&2
+              exit 1
+            fi
+          fi
+
+      # Registry publishing runs after verification and the
+      # tag-identity check, before tagging: a failed publish never
+      # leaves a pushed tag behind.
+      - name: Run the publish phase
+        shell: bash
+        env:
+          OXDOCK_RELEASE_PHASE: publish
+          RELEASE_DRY_RUN: ${{ inputs.dry_run }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+          GITHUB_WORKSPACE: ${{ github.workspace }}
+          SCRIPT_PATH: ${{ steps.script.outputs.path }}
+        run: oxdock "$SCRIPT_PATH"
+
+      # Tag creation is idempotent: a resumed run reuses the tag
+      # when it already points at HEAD instead of aborting on
+      # `tag already exists`.
+      - name: Tag the release
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          if ! git rev-parse -q --verify "refs/tags/v$RELEASE_VERSION" >/dev/null; then
+            git tag "v$RELEASE_VERSION"
+          fi
+          git push origin "refs/tags/v$RELEASE_VERSION"
+
+      # Post-push identity: the tag must point at HEAD, so
+      # wrong-version binaries can never replace a release under an
+      # old tag.
+      - name: Confirm the tag identity
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          tagged=$(git rev-list -n 1 "v$RELEASE_VERSION")
+          if [ "$head" != "$tagged" ]; then
+            echo "tag v$RELEASE_VERSION points at $tagged, not HEAD $head: refusing to publish" >&2
+            exit 1
+          fi
+
+      # Resume safety: a run that dies mid-release must converge on
+      # re-dispatch. Deleting any existing release first makes
+      # creation unconditional: first runs delete nothing, resumed
+      # runs replace the partial release with a fresh one from
+      # current notes. `|| cd .` swallows the delete when nothing
+      # exists (cmd has no `true`).
+      - name: Create the GitHub release
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+          EXPECTED_ASSETS: ${{ needs.resolve.outputs.expected_assets }}
+          HAS_ARTIFACTS: ${{ needs.resolve.outputs.has_artifacts }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          set -f
+          gh release delete "v$RELEASE_VERSION" --yes || cd .
+          if [ "$HAS_ARTIFACTS" = "true" ]; then
+            assets=()
+            for a in $EXPECTED_ASSETS; do
+              assets+=("target/artifacts/$a")
+            done
+            assets+=("target/artifacts/SHA256SUMS")
+            for f in install.sh install.ps1 install.oxfile; do
+              [ -f "target/artifacts/$f" ] && assets+=("target/artifacts/$f")
+            done
+            gh release create "v$RELEASE_VERSION" --title "$RELEASE_VERSION" --notes-file target/release-notes.md "${assets[@]}"
+          else
+            gh release create "v$RELEASE_VERSION" --title "$RELEASE_VERSION" --notes-file target/release-notes.md
           fi

@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Pipeline engine bootstrap, the single owner behind every
+# `Setup pipeline engine` step. Puts the pipeline's own OxDock
+# engine on PATH: the published binary at the pin when the ref has
+# a release, else a source build from the pipeline checkout.
+# Never the caller's checkout build: callers may not even have an
+# oxdock member. Arguments: <pipeline-dir> <pin-ref>. GH_TOKEN
+# must ride the environment: an unauthenticated `gh release
+# download` fails on runners and would silently force a source
+# build on every run. The runner's own OS/arch picks the asset
+# (uname case below), never a hardcoded triple: a linux asset on a
+# macOS, Windows, or ARM64 runner would poison it with an
+# unexecutable binary. RUNNER_TEMP (not /tmp) keeps paths valid on
+# Win32 runners outside MSYS, and GNU tar gets --force-local there
+# so a drive-colon path is never mistaken for a remote HOST:FILE.
+set -euo pipefail
+pipeline_dir="${1:?usage: bootstrap-engine.sh <pipeline-dir> <pin-ref>}"
+pin_ref="${2:?usage: bootstrap-engine.sh <pipeline-dir> <pin-ref>}"
+if [ -z "${GH_TOKEN:-}" ]; then
+  echo "GH_TOKEN is empty: refusing an unauthenticated engine download" >&2
+  exit 1
+fi
+case "$(uname -s)/$(uname -m)" in
+  Linux/x86_64) asset="oxdock-x86_64-unknown-linux-musl.tar.gz"; exe="" ;;
+  Linux/aarch64) asset="oxdock-aarch64-unknown-linux-musl.tar.gz"; exe="" ;;
+  Darwin/arm64) asset="oxdock-aarch64-apple-darwin.tar.gz"; exe="" ;;
+  Darwin/x86_64) echo "unsupported Intel Mac runner: refusing to guess" >&2; exit 1 ;;
+  MINGW*/x86_64|MSYS*/x86_64|CYGWIN*/x86_64) asset="oxdock-x86_64-pc-windows-msvc.tar.gz"; exe=".exe"; tar_flags="--force-local" ;;
+  MINGW*/aarch64|MSYS*/aarch64|CYGWIN*/aarch64) asset="oxdock-aarch64-pc-windows-msvc.tar.gz"; exe=".exe"; tar_flags="--force-local" ;;
+  *) echo "unsupported runner $(uname -s)/$(uname -m): refusing to guess" >&2; exit 1 ;;
+esac
+bin_dir="$RUNNER_TEMP/pipeline-bin"
+mkdir -p "$bin_dir" "$RUNNER_TEMP/pipeline-dl"
+if gh release download "$pin_ref" -R jzombie/rust-oxdock -p "$asset" -D "$RUNNER_TEMP/pipeline-dl"; then
+  # Unquoted on purpose: empty by default, --force-local under MSYS
+  # where GNU tar would read a drive-colon path as HOST:FILE.
+  # shellcheck disable=SC2086
+  tar ${tar_flags:-} -xzf "$RUNNER_TEMP/pipeline-dl/$asset" -C "$bin_dir"
+else
+  if ! command -v cargo >/dev/null 2>&1; then
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+    export PATH="$HOME/.cargo/bin:$PATH"
+  fi
+  cargo build --manifest-path "$pipeline_dir/Cargo.toml" --target-dir "$RUNNER_TEMP/pipeline-build" -p oxdock --release
+  cp "$RUNNER_TEMP/pipeline-build/release/oxdock$exe" "$bin_dir/oxdock$exe"
+fi
+chmod +x "$bin_dir/oxdock$exe"
+echo "$bin_dir" >> "$GITHUB_PATH"

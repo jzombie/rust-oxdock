@@ -2591,6 +2591,41 @@ fn assert_contains_sees_interpreter_output_without_capture_sink() {
 }
 
 #[test]
+fn echo_stderr_lands_on_stderr() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    // Headless: no sinks configured, so the top-level tees forward
+    // to the real streams. Both assertions must see their own
+    // stream, proving ECHO_STDERR routes to stderr, not stdout.
+    run_script(
+        &root,
+        indoc! {r#"
+            ECHO_STDERR warn-line
+            ECHO info-line
+            ASSERT_CONTAINS stderr warn-line
+            ASSERT_CONTAINS stdout info-line
+        "#},
+    )
+    .expect("stderr output is recorded even with no configured sink");
+}
+
+#[test]
+fn echo_stderr_does_not_touch_stdout() {
+    let temp = GuardedPath::tempdir().unwrap();
+    let root = guard_root(&temp);
+    let (res, out, err) = run_script_captured(&root, "ECHO_STDERR warn-line\n");
+    res.expect("echo_stderr runs");
+    assert!(
+        err.contains("warn-line"),
+        "ECHO_STDERR must land on stderr, got: {err:?}"
+    );
+    assert!(
+        !out.contains("warn-line"),
+        "ECHO_STDERR must not touch stdout, got: {out:?}"
+    );
+}
+
+#[test]
 fn assert_contains_sees_streamed_child_output() {
     let temp = GuardedPath::tempdir().unwrap();
     let root = guard_root(&temp);
@@ -2914,6 +2949,7 @@ fn _assert_step_kind_exhaustiveness(kind: &StepKind) {
         StepKind::Run(_) => {}
         StepKind::RunExec { .. } => {}
         StepKind::Echo(_) => {}
+        StepKind::EchoStderr(_) => {}
         StepKind::AsyncBlock { .. } => {}
         StepKind::Copy { .. } => {}
         StepKind::CopyGit { .. } => {}

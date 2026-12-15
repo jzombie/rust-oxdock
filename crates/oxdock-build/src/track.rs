@@ -281,7 +281,9 @@ pub fn collect_env_references(steps: &[Step]) -> BTreeSet<String> {
             StepKind::IsolatedInheritEnv { keys: inherit } => {
                 keys.extend(inherit.iter().cloned());
             }
-            StepKind::Run(t) | StepKind::Echo(t) => template_keys(&mut keys, t),
+            StepKind::Run(t) | StepKind::Echo(t) | StepKind::EchoStderr(t) => {
+                template_keys(&mut keys, t)
+            }
             StepKind::RunExec { argv } => {
                 for arg in argv {
                     template_keys(&mut keys, arg);

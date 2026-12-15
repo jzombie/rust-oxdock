@@ -139,6 +139,13 @@ pub mod test_lower_mock {
                     .ok_or_else(|| invalid("ECHO", dsl_diag::needs_value("ECHO")))?;
                 Ok(StepKind::Echo(msg))
             }
+            "ECHO_STDERR" => {
+                let msg = args
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| invalid("ECHO_STDERR", dsl_diag::needs_value("ECHO_STDERR")))?;
+                Ok(StepKind::EchoStderr(msg))
+            }
             "RUN" => {
                 let cmd = args
                     .into_iter()
@@ -1977,6 +1984,14 @@ mod tests {
         parse_script("LET $x: STRING = $   y", test_lower).expect_err("spaced sigil must fail");
         let steps = parse_script("ECHO $x", test_lower).expect("tight sigil parses");
         assert!(matches!(&steps[0].kind, StepKind::Echo(_)));
+    }
+
+    #[test]
+    fn echo_stderr_parses_to_own_variant() {
+        let steps = parse_script("ECHO_STDERR hi", test_lower).expect("parse should succeed");
+        assert!(matches!(&steps[0].kind, StepKind::EchoStderr(_)));
+        let steps = parse_script("ECHO_STDERR $x", test_lower).expect("tight sigil parses");
+        assert!(matches!(&steps[0].kind, StepKind::EchoStderr(_)));
     }
 
     #[test]

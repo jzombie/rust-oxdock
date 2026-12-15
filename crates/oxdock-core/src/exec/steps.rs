@@ -1262,6 +1262,11 @@ pub(super) fn dispatch_bound_kind<P: ProcessManager>(
             handlers::echo(&mut cx, &msg)?;
             Ok(Flow::Done)
         }
+        BoundStepKind::EchoStderr(arg) => {
+            let msg = super::args::resolve_bound_arg(arg, &mut cx)?;
+            handlers::echo_stderr(&mut cx, &msg)?;
+            Ok(Flow::Done)
+        }
         BoundStepKind::Env { key, value } => {
             let resolved = super::args::resolve_bound_arg(value, &mut cx)?;
             handlers::env(&mut cx, key, &resolved)?;

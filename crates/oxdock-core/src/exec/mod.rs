@@ -574,10 +574,11 @@ fn finish_run<P: ProcessManager>(
         exact_stdout,
         None,
     )));
-    let stderr = state
-        .io
-        .stderr()
-        .map(|sink| StreamHandle::Stream(teed_stderr(Some(sink), assert_windows_stderr, None)));
+    let stderr = Some(StreamHandle::Stream(teed_stderr(
+        state.io.stderr(),
+        assert_windows_stderr,
+        None,
+    )));
     let mut proc_mgr = process;
     // Bound cutover: the compiled entry-unit steps drive execution
     // through the shared driver. A compiled unit with no retained

@@ -715,6 +715,23 @@ pub(super) fn echo<P: ProcessManager>(cx: &mut StepCtx<'_, P>, msg: &str) -> Dia
     Ok(())
 }
 
+pub(super) fn echo_stderr<P: ProcessManager>(
+    cx: &mut StepCtx<'_, P>,
+    msg: &str,
+) -> DiagnosticResult<()> {
+    // Stderr twin of `echo`: diagnostics ride this stream so stdout
+    // stays machine-readable for pipes and captures. Same single
+    // `write_all` atomicity, mirrored onto the error handle.
+    let line = format!("{msg}\n");
+    write_stderr(cx.err.clone(), |writer| {
+        writer
+            .write_all(line.as_bytes())
+            .map_err(|e| diag::eval_stream_write_failed(&e))?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
 /// Dispatch `SLEEP <duration>` : park the step without spawning a shell.
 ///
 /// Cooperative: sleeps in bounded chunks and checks the cancellation token

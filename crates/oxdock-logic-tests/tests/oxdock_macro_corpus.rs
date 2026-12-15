@@ -741,6 +741,7 @@ fn kind_covered(kind: &oxdock_parser::StepKind) -> bool {
     match kind {
         StepKind::Workdir(..)
         | StepKind::Echo(..)
+        | StepKind::EchoStderr(..)
         | StepKind::Run(..)
         | StepKind::Mkdir(..)
         | StepKind::Exit(..)
@@ -807,6 +808,7 @@ fn step_content_eq(a: &oxdock_parser::Step, b: &oxdock_parser::Step) -> bool {
     match (&a.kind, &b.kind) {
         (StepKind::Workdir(x), StepKind::Workdir(y))
         | (StepKind::Echo(x), StepKind::Echo(y))
+        | (StepKind::EchoStderr(x), StepKind::EchoStderr(y))
         | (StepKind::Run(x), StepKind::Run(y))
         | (StepKind::Mkdir(x), StepKind::Mkdir(y))
         | (StepKind::Exit(x), StepKind::Exit(y)) => arg_content_eq(x, y),

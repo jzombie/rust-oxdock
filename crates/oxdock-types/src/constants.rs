@@ -88,6 +88,7 @@ pub const KEYWORD_FROM: &str = "FROM";
 pub const KEYWORD_WORKDIR: &str = "WORKDIR";
 pub const KEYWORD_WORKSPACE: &str = "WORKSPACE";
 pub const KEYWORD_ECHO: &str = "ECHO";
+pub const KEYWORD_ECHO_STDERR: &str = "ECHO_STDERR";
 pub const KEYWORD_COPY: &str = "COPY";
 pub const KEYWORD_COPY_GIT: &str = "COPY_GIT";
 pub const KEYWORD_SYMLINK: &str = "SYMLINK";

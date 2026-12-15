@@ -1,0 +1,437 @@
+# Rust release preset: the default downstream implementation of the
+# pipeline's three-phase release contract. Selected when the caller
+# sets no `release_oxfile`; any other ecosystem implements the same
+# contract in its own script. The pipeline owns orchestration
+# invariants (engine bootstrap, staging-branch guard, notes
+# extraction, matrix fan-out, artifact verification, SHA256SUMS,
+# tagging, `gh release create`); this file owns Rust specifics
+# (Cargo metadata, cargo build, cargo publish) and nothing else.
+#
+# Contract: OXDOCK_RELEASE_PHASE selects the entrypoint.
+# - resolve: writes version, matrix_json, expected_assets,
+#   bins_space, bins_json, artifacts_space, and staging_branch to
+#   GITHUB_OUTPUT. matrix_json is an array of build legs, each
+#   {name, os, bin, target, exe}; the build job fans out over them.
+#   expected_assets lists exact filenames the release job must find
+#   before anything publishes or tags. bins/artifacts ride along for
+#   back-compat; targets resolve input, else the manifest
+#   release_targets list, else the default five.
+# - build: reads one OXDOCK_MATRIX_JSON leg, compiles it with all
+#   features, and writes final release files into
+#   OXDOCK_ARTIFACT_OUT/ (tarballs and/or target-qualified raw
+#   binaries per the resolved formats). Toolchain, target, and musl
+#   setup happen here: the workflow installs no language toolchain.
+# - publish: runs once in the release job after the pipeline
+#   verifies every expected asset exists on disk and before git
+#   tagging; converges `cargo publish`. Honors RELEASE_DRY_RUN:
+#   "true" dry-runs only, anything else fails closed via the shared
+#   strict parser instead of guessing.
+
+INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE, OXDOCK_RELEASE_PHASE, OXDOCK_BINS_INPUT, OXDOCK_BINARIES, OXDOCK_ARTIFACTS_INPUT, OXDOCK_TARGETS_INPUT, OXDOCK_MATRIX_JSON, OXDOCK_ARTIFACT_OUT, OXDOCK_ARTIFACTS, RELEASE_DRY_RUN, STAGING_BRANCH, CARGO_REGISTRY_TOKEN, RUNNER_TEMP, GITHUB_ACTIONS]
+IMPORT [STD, "helpers/ci-helpers.oxfile" AS CI_HELPERS]
+
+# Triple half of a canonical triple@os spec, the single owner
+# behind spec parsing: resolve, legs, and assets all split specs
+# here, so the shape stays one implementation.
+#
+# Examples:
+# RUST_SPEC_TRIPLE("aarch64-apple-darwin@macos-latest") is
+# "aarch64-apple-darwin".
+FUNC RUST_SPEC_TRIPLE($spec: STRING): STRING {
+  LET $caps: LIST<STRING> = TEXT_EXTRACT($spec, "^([^@]+)@([^@]+)$")
+  RETURN $caps.1
+}
+# Runner half of a canonical triple@os spec.
+#
+# Examples:
+# RUST_SPEC_OS("aarch64-apple-darwin@macos-latest") is
+# "macos-latest".
+FUNC RUST_SPEC_OS($spec: STRING): STRING {
+  LET $caps: LIST<STRING> = TEXT_EXTRACT($spec, "^([^@]+)@([^@]+)$")
+  RETURN $caps.2
+}
+
+# Executable suffix per target: Windows legs carry .exe, the rest
+# bare. Matches any windows triple (msvc, gnu), never the OS name.
+FUNC RUST_LEG_EXE($target: STRING): STRING {
+  IF TEXT_MATCH($target, "-windows-") {
+    RETURN ".exe"
+  }
+  RETURN ""
+}
+
+# One matrix entry: {name, os, bin, target, exe} as JSON. Single
+# construction site for the resolve loop below.
+FUNC RUST_LEG_ENTRY($bin: STRING, $triple: STRING, $os: STRING): STRING {
+  LET $exe: STRING = RUST_LEG_EXE($triple)
+  RETURN "{\"name\":\"{{ $bin }}-{{ $triple }}\",\"os\":\"{{ $os }}\",\"bin\":\"{{ $bin }}\",\"target\":\"{{ $triple }}\",\"exe\":\"{{ $exe }}\"}"
+}
+
+WORKSPACE SYSTEM
+WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+
+LET $phase: STRING = "{{ env:OXDOCK_RELEASE_PHASE }}"
+
+# Resolve: products, formats, and targets settle before the matrix
+# exists. An empty product list with binaries on fails here, so a
+# bad resolution can never leave a pushed tag with no release
+# behind it. Bins arrive as OXDOCK_BINS_INPUT (else the workspace
+# metadata release_bins list); formats as OXDOCK_ARTIFACTS_INPUT
+# (else manifest release_artifacts, else tarball); targets via the
+# shared helper (input, else manifest release_targets, else the
+# default five). Unknown names fail naming the allowed set.
+IF $phase == "resolve" {
+  LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
+  LET $version: STRING = CI_HELPERS::MANIFEST_VERSION()
+  # Blank input counts as unset (falls through to the manifest),
+  # never as an explicit empty list.
+  LET $space: STRING = TEXT_TRIM("{{ env:OXDOCK_BINS_INPUT }}")
+  IF $space == "" {
+    IF HAS_KEY($manifest, "workspace") {
+      LET $ws: MAP<ANY> = $manifest.workspace
+      IF HAS_KEY($ws, "metadata") {
+        LET $md: MAP<ANY> = $ws.metadata
+        IF HAS_KEY($md, "oxdock") {
+          LET $ox: MAP<ANY> = $md.oxdock
+          IF HAS_KEY($ox, "release_bins") {
+            LET $rb: LIST<STRING> = $ox.release_bins
+            $space = TEXT_JOIN($rb, " ")
+          }
+        }
+      }
+    }
+  }
+  LET $want: BOOL = BOOL_OR("{{ env:OXDOCK_BINARIES }}", true)
+  LET $parts: LIST<STRING> = TEXT_FIELDS($space)
+  LET $flat_sep: STRING = " "
+  LET $canon: STRING = TEXT_JOIN($parts, $flat_sep)
+  IF $canon == "" {
+    IF $want {
+      FAIL "no release products: set bins: or add workspace.metadata.oxdock release_bins to the root Cargo.toml"
+    }
+  }
+  FOR $p: STRING IN $parts {
+    IF !TEXT_MATCH($p, "^[A-Za-z0-9_-]+$") {
+      FAIL "invalid release product {{ $p }} (want letters, digits, '_' or '-')"
+    }
+  }
+  LET $quoted: LIST<STRING> = []
+  FOR $p: STRING IN $parts {
+    LIST_APPEND $quoted "\"{{ $p }}\""
+  }
+  LET $sep: STRING = ", "
+  LET $json: STRING = "[{{ STD::TEXT_JOIN($quoted, $sep) }}]"
+  # Blank input counts as unset (falls through to the manifest);
+  # an explicitly empty manifest list fails closed when binaries
+  # are on instead of silently defaulting. The default fills both
+  # the canonical string and the token list, so the loops below
+  # and the output below can never disagree.
+  LET $formats_in: STRING = TEXT_TRIM("{{ env:OXDOCK_ARTIFACTS_INPUT }}")
+  LET $explicit_formats: BOOL = false
+  LET $formats_raw: STRING = ""
+  IF $formats_in != "" {
+    $formats_raw = $formats_in
+    $explicit_formats = true
+  } ELSE {
+    IF HAS_KEY($manifest, "workspace") {
+      LET $ws2: MAP<ANY> = $manifest.workspace
+      IF HAS_KEY($ws2, "metadata") {
+        LET $md2: MAP<ANY> = $ws2.metadata
+        IF HAS_KEY($md2, "oxdock") {
+          LET $ox2: MAP<ANY> = $md2.oxdock
+          IF HAS_KEY($ox2, "release_artifacts") {
+            LET $ra: LIST<STRING> = $ox2.release_artifacts
+            $formats_raw = TEXT_JOIN($ra, " ")
+            $explicit_formats = true
+          }
+        }
+      }
+    }
+  }
+  IF $formats_raw == "" {
+    IF $explicit_formats {
+      IF $want {
+        FAIL "no artifact formats: release_artifacts is explicitly empty (want tarball and/or raw)"
+      }
+    } ELSE {
+      $formats_raw = "tarball"
+    }
+  }
+  LET $format_seen: LIST<STRING> = []
+  FOR $ft: STRING IN TEXT_FIELDS($formats_raw) {
+    IF $ft != "tarball" {
+      IF $ft != "raw" {
+        FAIL "unknown artifact format {{ $ft }} (want tarball and/or raw)"
+      }
+    }
+    LET $dup: BOOL = false
+    FOR $fs: STRING IN $format_seen {
+      IF $fs == $ft {
+        $dup = true
+      }
+    }
+    IF !$dup {
+      LIST_APPEND $format_seen $ft
+    }
+  }
+  LET $format_parts: LIST<STRING> = $format_seen
+  LET $format_canon: STRING = TEXT_JOIN($format_parts, $flat_sep)
+  IF $format_canon == "" {
+    IF $want {
+      FAIL "no artifact formats resolved: set artifacts: or add workspace.metadata.oxdock release_artifacts to the root Cargo.toml"
+    }
+    $format_canon = "tarball"
+    $format_parts = ["tarball"]
+  }
+  LET $targets: LIST<STRING> = CI_HELPERS::RELEASE_TARGETS($manifest, "{{ env:OXDOCK_TARGETS_INPUT }}")
+  IF LEN($targets) == 0 {
+    IF $want {
+      FAIL "no release targets: set targets: or add workspace.metadata.oxdock release_targets to the root Cargo.toml"
+    }
+  }
+  # Matrix legs: one entry per product and target spec, carrying
+  # the runner OS the build job fans out over. Empty when binaries
+  # are off: the notes-only release skips the matrix entirely.
+  LET $legs: LIST<STRING> = []
+  IF $want {
+    FOR $p: STRING IN $parts {
+      FOR $s: STRING IN $targets {
+        LIST_APPEND $legs RUST_LEG_ENTRY($p, RUST_SPEC_TRIPLE($s), RUST_SPEC_OS($s))
+      }
+    }
+  }
+  LET $leg_sep: STRING = ","
+  LET $matrix: STRING = "[{{ STD::TEXT_JOIN($legs, $leg_sep) }}]"
+  # Expected assets: exact filenames the release job must find
+  # before anything publishes or tags. Tarball attaches one
+  # <product>-<target>.tar.gz per leg holding all of the product
+  # package's binaries (sidecars ride along). Raw attaches one
+  # <binary>-<target>[.exe] per leg for single-binary products;
+  # multi-binary packages must use the tarball and fail here,
+  # before the matrix burns any time.
+  LET $want_tarball: BOOL = false
+  LET $want_raw: BOOL = false
+  FOR $fl: STRING IN $format_parts {
+    IF $fl == "tarball" {
+      $want_tarball = true
+    } ELSE {
+      IF $fl == "raw" {
+        $want_raw = true
+      }
+    }
+  }
+  LET $assets: LIST<STRING> = []
+  IF $want {
+    IF $want_tarball {
+      FOR $p: STRING IN $parts {
+        FOR $s: STRING IN $targets {
+          LET $t: STRING = RUST_SPEC_TRIPLE($s)
+          LIST_APPEND $assets "{{ $p }}-{{ $t }}.tar.gz"
+        }
+      }
+    }
+    IF $want_raw {
+      LET $allpkgs: LIST<MAP<ANY>> = CI_HELPERS::WORKSPACE_PACKAGES()
+      FOR $p: STRING IN $parts {
+        LET $sole: STRING = ""
+        LET $nbin: INT = 0
+        FOR $pkg: MAP<ANY> IN $allpkgs {
+          LET $pname: STRING = $pkg.name
+          IF $pname == $p {
+            LET $tgts: LIST<MAP<ANY>> = $pkg.targets
+            FOR $entry: MAP<ANY> IN $tgts {
+              LET $kinds: LIST<STRING> = $entry.kind
+              FOR $kd: STRING IN $kinds {
+                IF $kd == "bin" {
+                  $sole = $entry.name
+                  $nbin = $nbin + 1
+                }
+              }
+            }
+          }
+        }
+        IF $nbin != 1 {
+          FAIL "raw artifacts need exactly one binary in product {{ $p }} (found {{ $nbin }}): use the tarball format"
+        }
+        FOR $s: STRING IN $targets {
+          LET $t: STRING = RUST_SPEC_TRIPLE($s)
+          LET $exe: STRING = RUST_LEG_EXE($t)
+          LIST_APPEND $assets "{{ $sole }}-{{ $t }}{{ $exe }}"
+        }
+      }
+    }
+  }
+  LET $expected: STRING = TEXT_JOIN($assets, $flat_sep)
+  LET $has_tarball: STRING = "false"
+  IF $want {
+    IF $want_tarball {
+      $has_tarball = "true"
+    }
+  }
+  LET $branch: STRING = CI_HELPERS::STAGING_BRANCH($manifest, "{{ env:STAGING_BRANCH }}")
+  LET $gh_out: STRING = "{{ env:GITHUB_OUTPUT }}"
+  APPEND_LINE $gh_out "version={{ $version }}"
+  APPEND_LINE $gh_out "matrix_json={{ $matrix }}"
+  APPEND_LINE $gh_out "expected_assets={{ $expected }}"
+  APPEND_LINE $gh_out "bins_space={{ $canon }}"
+  APPEND_LINE $gh_out "bins_json={{ $json }}"
+  APPEND_LINE $gh_out "artifacts_space={{ $format_canon }}"
+  APPEND_LINE $gh_out "has_tarball={{ $has_tarball }}"
+  APPEND_LINE $gh_out "staging_branch={{ $branch }}"
+}
+
+# Build: one matrix leg in, final release files out. The leg's
+# target picks the toolchain (rustup), the C linker for musl legs,
+# and the static CRT for Windows legs; cargo builds with all
+# features so the release binary carries every module. Staged
+# binaries pack into OXDOCK_ARTIFACT_OUT/ with target-qualified
+# names, so all legs flatten into one directory without colliding.
+IF $phase == "build" {
+  LET $leg: MAP<ANY> = PARSE_JSON(env:OXDOCK_MATRIX_JSON)
+  LET $bin: STRING = $leg.bin
+  LET $target: STRING = $leg.target
+  LET $exe: STRING = $leg.exe
+  LET $outdir: STRING = "{{ env:OXDOCK_ARTIFACT_OUT }}"
+  IF $outdir == "" {
+    FAIL "OXDOCK_ARTIFACT_OUT is empty: the pipeline must set the per-leg artifact directory"
+  }
+  # target/ exists before any redirection or build output lands:
+  # a fresh checkout on any OS reaches the cargo build below with
+  # the directory present. Compiler and installer output streams
+  # to the job log, never into files nothing prints on failure.
+  MKDIR target
+  # Toolchain guard: runners without an active stable toolchain
+  # install a minimal one instead of failing on rustup/cargo.
+  RUN 'rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install stable --profile minimal'
+  RUN 'rustup target add "{{ $target }}"'
+  IF TEXT_MATCH($target, "linux-musl$") {
+    RUN 'sudo apt-get update && sudo apt-get install -y musl-tools'
+    IF $target == "x86_64-unknown-linux-musl" {
+      ENV CC_x86_64_unknown_linux_musl="musl-gcc"
+    }
+    IF $target == "aarch64-unknown-linux-musl" {
+      ENV CC_aarch64_unknown_linux_musl="musl-gcc"
+    }
+  }
+  IF TEXT_MATCH($target, "-windows-") {
+    ENV RUSTFLAGS="-C target-feature=+crt-static"
+  }
+  RUN 'cargo build --release --target "{{ $target }}" -p "{{ $bin }}" --all-features'
+  LET $packages: LIST<MAP<ANY>> = CI_HELPERS::WORKSPACE_PACKAGES()
+  LET $names: LIST<STRING> = []
+  LET $found: INT = 0
+  FOR $p: MAP<ANY> IN $packages {
+    LET $pname: STRING = $p.name
+    IF $pname == $bin {
+      LET $tgts: LIST<MAP<ANY>> = $p.targets
+      FOR $t: MAP<ANY> IN $tgts {
+        LET $kinds: LIST<STRING> = $t.kind
+        FOR $k: STRING IN $kinds {
+          IF $k == "bin" {
+            LIST_APPEND $names $t.name
+            $found = $found + 1
+          }
+        }
+      }
+    }
+  }
+  IF $found == 0 {
+    FAIL "no binaries for product {{ $bin }}: check bins and the package's [[bin]] targets"
+  }
+  LET $formats: STRING = "{{ env:OXDOCK_ARTIFACTS }}"
+  LET $want_tarball: BOOL = TEXT_MATCH($formats, "(^| )tarball( |$)")
+  LET $want_raw: BOOL = TEXT_MATCH($formats, "(^| )raw( |$)")
+  IF $want_raw {
+    IF $found != 1 {
+      FAIL "raw artifacts need exactly one binary in product {{ $bin }} (found {{ $found }}): use the tarball format"
+    }
+  }
+  MKDIR target/pkg-stage
+  FOR $b: STRING IN $names {
+    COPY "target/{{ $target }}/release/{{ $b }}{{ $exe }}" "target/pkg-stage/"
+  }
+  MKDIR $outdir
+  IF $want_tarball {
+    ARCHIVE target/pkg-stage "{{ $outdir }}/{{ $bin }}-{{ $target }}.tar.gz"
+  }
+  IF $want_raw {
+    FOR $b: STRING IN $names {
+      COPY "target/pkg-stage/{{ $b }}{{ $exe }}" "{{ $outdir }}/{{ $b }}-{{ $target }}{{ $exe }}"
+    }
+  }
+}
+
+# Publish: registry convergence once, after the pipeline verifies
+# every expected asset and before tagging. Strict dry-run polarity:
+# "true" dry-runs only, "false" publishes, anything else fails
+# instead of guessing.
+IF $phase == "publish" {
+  # Toolchain guard, same as the build phase: no active stable
+  # toolchain installs a minimal one instead of failing cargo.
+  RUN 'rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install stable --profile minimal'
+  [env:GITHUB_ACTIONS] {
+    ECHO "::group::Publish workspace (dry-run)"
+  }
+  RUN ["cargo", "publish", "--workspace", "--dry-run"]
+  [env:GITHUB_ACTIONS] {
+    ECHO "::endgroup::"
+  }
+  LET $dry: BOOL = CI_HELPERS::PARSE_DRY_RUN("{{ env:RELEASE_DRY_RUN }}")
+  IF !$dry {
+    [env:GITHUB_ACTIONS] {
+      ECHO "::group::Publish workspace"
+    }
+    LET $probedir: STRING = "{{ env:RUNNER_TEMP }}"
+    IF $probedir == "" {
+      $probedir = "/tmp"
+    }
+    LET $packages: LIST<MAP<ANY>> = CI_HELPERS::WORKSPACE_PACKAGES()
+    LET $round: INT = 0
+    LET $landed: BOOL = false
+    WHILE !$landed {
+      $round = $round + 1
+      IF $round == 10 {
+        FAIL "workspace publish did not converge"
+      }
+      LET $excludes: STRING = ""
+      LET $missing: INT = 0
+      FOR $pkg: MAP<ANY> IN $packages {
+        LET $pname: STRING = $pkg.name
+        LET $pver: STRING = $pkg.version
+        LET $probe: STRING = RUN 'cd "{{ $probedir }}" && cargo info "{{ $pname }}@{{ $pver }}" >/dev/null 2>&1 || printf OXDOCK_PUBLISH_MISSING'
+        IF $probe == "" {
+          $excludes = "{{ $excludes }} --exclude {{ $pname }}"
+        } ELSE {
+          $missing = $missing + 1
+        }
+      }
+      IF $missing == 0 {
+        $landed = true
+      } ELSE {
+        LET $round_out: STRING = RUN 'cargo publish --workspace{{ $excludes }} >"{{ $probedir }}/publish-round.log" 2>&1 || printf OXDOCK_PUBLISH_ROUND_FAILED'
+        IF $round_out == "OXDOCK_PUBLISH_ROUND_FAILED" {
+          ECHO "publish round failed; last output:"
+          LET $diag: STRING = RUN cat "{{ $probedir }}/publish-round.log"
+          ECHO "{{ $diag }}"
+          ECHO "rechecking the registry"
+          SLEEP 30s
+        } ELSE {
+          $landed = true
+        }
+      }
+    }
+    [env:GITHUB_ACTIONS] {
+      ECHO "::endgroup::"
+    }
+  } ELSE {
+    ECHO "Dry run complete: registry publish skipped."
+  }
+}
+
+IF $phase != "resolve" {
+  IF $phase != "build" {
+    IF $phase != "publish" {
+      FAIL "unknown OXDOCK_RELEASE_PHASE '{{ $phase }}' (want resolve, build, or publish)"
+    }
+  }
+}

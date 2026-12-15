@@ -559,6 +559,7 @@ See the [changelog](https://github.com/jzombie/rust-oxdock/blob/main/CHANGELOG.m
 | [`ENV`](#env) | `ENV KEY=value` |
 | [`INHERIT_ENV`](#inherit_env) | `INHERIT_ENV [<key>, ...]` |
 | [`ECHO`](#echo) | `ECHO <message>` |
+| [`ECHO_STDERR`](#echo_stderr) | `ECHO_STDERR <message>` |
 | [`RUN`](#run) | `RUN <command...> \| RUN ["exe", "arg", ...]` |
 | [`COPY`](#copy) | `COPY [--from-workspace SNAPSHOT\|LOCAL\|CACHE\|SYSTEM] [--from-host \| --to-host] <from> <to>` |
 | [`COPY_GIT`](#copy_git) | `COPY_GIT [--include-dirty] <rev> <src> <dst>` |
@@ -3418,6 +3419,41 @@ ECHO "Hello {{ env:OXDOCK_DOC_NO_SUCH_KEY }}!"
 ```
 
 **Expected error:** `env:OXDOCK_DOC_NO_SUCH_KEY`
+
+
+### ECHO_STDERR
+
+Print to stderr.
+
+**Syntax:** `ECHO_STDERR <message>`
+
+Outputs message to stderr. Diagnostics and warnings ride this stream so stdout stays machine-readable for pipes and captures.
+
+**Arguments:**
+
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `message` | [`STRING`](#value-type-string) | yes | Text |
+
+**Output:** Stderr
+
+**Examples:**
+
+**Example: echo stderr**
+
+```oxdock
+ECHO_STDERR build-failed
+ASSERT_CONTAINS stderr "build-failed"
+```
+
+**Example: variables**
+
+```oxdock
+LET $x: STRING = "World"
+ECHO_STDERR "braced:{{ $x }}"
+ECHO_STDERR $x
+ASSERT_CONTAINS stderr "braced:World\nWorld\n"
+```
 
 
 ### RUN

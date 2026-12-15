@@ -740,6 +740,16 @@ mod fingerprint_tests {
                 })?;
                 Ok(StepKind::Echo(msg))
             }
+            "ECHO_STDERR" => {
+                let msg = args.into_iter().next().ok_or_else(|| {
+                    oxdock_parser::ParseError::validation(
+                        "ECHO_STDERR",
+                        "ECHO_STDERR requires arg".to_string(),
+                        &oxdock_parser::SpanContext::line_only(0),
+                    )
+                })?;
+                Ok(StepKind::EchoStderr(msg))
+            }
             "ENV" => Ok(oxdock_parser::commands::lower_env_assignment(args)?),
             _ => Err(oxdock_parser::ParseError::unknown_command(
                 name,

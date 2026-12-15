@@ -359,6 +359,7 @@ fn flat_body_image_eq(a: &Step, b: &Step) -> bool {
     }
     match (&a.kind, &b.kind) {
         (StepKind::Echo(x), StepKind::Echo(y)) => arg_content_eq(x, y),
+        (StepKind::EchoStderr(x), StepKind::EchoStderr(y)) => arg_content_eq(x, y),
         (
             StepKind::Write {
                 path: px,
@@ -2646,6 +2647,7 @@ fn fuzz_covers_kind(kind: &StepKind) -> bool {
         | StepKind::Env { .. }
         | StepKind::InheritEnv { .. }
         | StepKind::Echo(..)
+        | StepKind::EchoStderr(..)
         | StepKind::Run(..)
         | StepKind::RunExec { .. }
         | StepKind::Copy { .. }

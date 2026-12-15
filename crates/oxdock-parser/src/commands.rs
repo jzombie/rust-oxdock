@@ -27,15 +27,15 @@ use crate::constants::{
     KEYWORD_APPEND, KEYWORD_APPEND_LINE, KEYWORD_ARCHIVE, KEYWORD_ASSERT_CONTAINS,
     KEYWORD_ASSERT_EQ, KEYWORD_ASSERT_NE, KEYWORD_ASYNC, KEYWORD_AWAIT, KEYWORD_BREAK,
     KEYWORD_CANCEL, KEYWORD_CASE, KEYWORD_CONST, KEYWORD_CONTINUE, KEYWORD_COPY, KEYWORD_COPY_GIT,
-    KEYWORD_DEFAULT, KEYWORD_ECHO, KEYWORD_ELSE, KEYWORD_ENV, KEYWORD_EXIT, KEYWORD_EXPAND,
-    KEYWORD_EXPORT, KEYWORD_FAIL, KEYWORD_FOR, KEYWORD_FUNC, KEYWORD_IF, KEYWORD_IMPORT,
-    KEYWORD_INHERIT_ENV, KEYWORD_INSTALL, KEYWORD_ISOLATED, KEYWORD_LET, KEYWORD_LIST_APPEND,
-    KEYWORD_LS, KEYWORD_MKDIR, KEYWORD_PROMPT, KEYWORD_READ, KEYWORD_READ_LINE, KEYWORD_REMOTE,
-    KEYWORD_REMOVE, KEYWORD_RETURN, KEYWORD_RUN, KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP,
-    KEYWORD_SWITCH, KEYWORD_SYMLINK, KEYWORD_TIMEOUT, KEYWORD_TYPE, KEYWORD_UNARCHIVE,
-    KEYWORD_WHILE, KEYWORD_WITH_IO, KEYWORD_WORKDIR, KEYWORD_WORKSPACE, KEYWORD_WRITE,
-    VAR_SIGIL_CHAR, WORKSPACE_CACHE, WORKSPACE_LOCAL, WORKSPACE_SNAPSHOT, WORKSPACE_SYSTEM,
-    sigil_var, strip_sigil,
+    KEYWORD_DEFAULT, KEYWORD_ECHO, KEYWORD_ECHO_STDERR, KEYWORD_ELSE, KEYWORD_ENV, KEYWORD_EXIT,
+    KEYWORD_EXPAND, KEYWORD_EXPORT, KEYWORD_FAIL, KEYWORD_FOR, KEYWORD_FUNC, KEYWORD_IF,
+    KEYWORD_IMPORT, KEYWORD_INHERIT_ENV, KEYWORD_INSTALL, KEYWORD_ISOLATED, KEYWORD_LET,
+    KEYWORD_LIST_APPEND, KEYWORD_LS, KEYWORD_MKDIR, KEYWORD_PROMPT, KEYWORD_READ,
+    KEYWORD_READ_LINE, KEYWORD_REMOTE, KEYWORD_REMOVE, KEYWORD_RETURN, KEYWORD_RUN,
+    KEYWORD_SET_EXECUTABLE, KEYWORD_SLEEP, KEYWORD_SWITCH, KEYWORD_SYMLINK, KEYWORD_TIMEOUT,
+    KEYWORD_TYPE, KEYWORD_UNARCHIVE, KEYWORD_WHILE, KEYWORD_WITH_IO, KEYWORD_WORKDIR,
+    KEYWORD_WORKSPACE, KEYWORD_WRITE, VAR_SIGIL_CHAR, WORKSPACE_CACHE, WORKSPACE_LOCAL,
+    WORKSPACE_SNAPSHOT, WORKSPACE_SYSTEM, sigil_var, strip_sigil,
 };
 use crate::diagnostics as dsl_diag;
 use crate::error::{ParseError, ParseErrorKind, ParseResult, SpanContext};
@@ -1030,6 +1030,7 @@ impl StepKind {
             }
             StepKind::Workdir(arg)
             | StepKind::Echo(arg)
+            | StepKind::EchoStderr(arg)
             | StepKind::Run(arg)
             | StepKind::Mkdir(arg)
             | StepKind::Exit(arg) => walk_arg(arg, f),
@@ -1134,6 +1135,7 @@ impl StepKind {
                 }
                 StepKind::Workdir(arg)
                 | StepKind::Echo(arg)
+                | StepKind::EchoStderr(arg)
                 | StepKind::Run(arg)
                 | StepKind::Mkdir(arg)
                 | StepKind::Exit(arg) => walk_arg(arg, f),
@@ -1265,6 +1267,7 @@ impl StepKind {
             | StepKind::Workspace(_)
             | StepKind::Env { .. }
             | StepKind::Echo(_)
+            | StepKind::EchoStderr(_)
             | StepKind::Run(_)
             | StepKind::RunExec { .. }
             | StepKind::Copy { .. }
@@ -1361,6 +1364,7 @@ impl StepKind {
             | StepKind::Workspace(_)
             | StepKind::Env { .. }
             | StepKind::Echo(_)
+            | StepKind::EchoStderr(_)
             | StepKind::Run(_)
             | StepKind::RunExec { .. }
             | StepKind::Copy { .. }
@@ -2018,6 +2022,30 @@ declare_commands! {
             "#} },
         ],
         lower: |_flags, args| Ok(StepKind::Echo(join_value(args, KEYWORD_ECHO)?)),
+    ],
+
+    EchoStderr => [
+        name: KEYWORD_ECHO_STDERR,
+        variant: EchoStderr(Arg),
+        syntax: "ECHO_STDERR <message>",
+        summary: "Print to stderr.",
+        description: "Outputs message to stderr. Diagnostics and warnings ride this stream so stdout stays machine-readable for pipes and captures.",
+        args: &[ ArgSpec { name: "message", arg_type: ArgType::String, description: "Text", io: IoDirection::Write, index: 0, required: true, fallback_stream: None } ],
+        flags: &[],
+        default_output: Some(Stream::Stderr),
+        examples: &[
+            Example { name: "echo stderr", fence_meta: None, code: indoc! {r#"
+                ECHO_STDERR build-failed
+                ASSERT_CONTAINS stderr "build-failed"
+            "#} },
+            Example { name: "variables", fence_meta: None, code: indoc! {r#"
+                LET $x: STRING = "World"
+                ECHO_STDERR "braced:{{ $x }}"
+                ECHO_STDERR $x
+                ASSERT_CONTAINS stderr "braced:World\nWorld\n"
+            "#} },
+        ],
+        lower: |_flags, args| Ok(StepKind::EchoStderr(join_value(args, KEYWORD_ECHO_STDERR)?)),
     ],
 
     Run => [
@@ -5871,6 +5899,9 @@ impl fmt::Display for StepKind {
                 write!(f, "{} [{}]", KEYWORD_RUN, parts.join(", "))
             }
             StepKind::Echo(m) => write!(f, "{} {}", KEYWORD_ECHO, fmt_value(m, quote_msg)),
+            StepKind::EchoStderr(m) => {
+                write!(f, "{} {}", KEYWORD_ECHO_STDERR, fmt_value(m, quote_msg))
+            }
             StepKind::Copy {
                 from_workspace,
                 from_host,
@@ -8592,6 +8623,7 @@ mod tests {
                 | StepKind::InheritEnv { .. }
                 | StepKind::Run(_)
                 | StepKind::Echo(_)
+                | StepKind::EchoStderr(_)
                 | StepKind::Copy { .. }
                 | StepKind::Symlink { .. }
                 | StepKind::Mkdir(_)
