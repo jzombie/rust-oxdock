@@ -71,15 +71,12 @@ FUNC RUST_LEG_ENTRY($bin: STRING, $triple: STRING, $os: STRING): STRING {
 # inside DSL parens opens a comment, and the cmd.exe guard below
 # groups everything in parens so no false branch can leak a stale
 # ERRORLEVEL.
-[os:windows] ENV OXDOCK_RUSTUP_WIN_ARM64="https://win.rustup.rs/aarch64"
-[os:windows] ENV OXDOCK_RUSTUP_WIN_X64="https://win.rustup.rs/x86_64"
-
-# Cargo bin dir rides PATH from the top: a child-shell install
-# cannot mutate the parent PATH, so the dir must be active before
-# RUST_TOOLCHAIN() runs (a fresh rustup install is invisible to
-# the very next RUN otherwise), not after it returns.
+[os:windows] {
+  ENV OXDOCK_RUSTUP_WIN_ARM64="https://win.rustup.rs/aarch64"
+  ENV OXDOCK_RUSTUP_WIN_X64="https://win.rustup.rs/x86_64"
+  ENV PATH="{{ env:USERPROFILE }}\\.cargo\\bin;{{ env:PATH }}"
+}
 [not(os:windows)] ENV PATH="{{ env:HOME }}/.cargo/bin:{{ env:PATH }}"
-[os:windows] ENV PATH="{{ env:USERPROFILE }}\\.cargo\\bin;{{ env:PATH }}"
 
 # Rust toolchain guard, the single owner behind the rustup
 # bootstrap: build, publish, and the resolve raw path all enter
@@ -96,10 +93,16 @@ FUNC RUST_LEG_ENTRY($bin: STRING, $triple: STRING, $os: STRING): STRING {
 #   false `if` with no `else` keeps the prior ERRORLEVEL, so the
 #   two-arch download must be a single if/else inside the group.
 FUNC RUST_TOOLCHAIN(): STRING {
-  [not(os:windows)] RUN 'command -v rustup >/dev/null 2>&1 || curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable'
-  [os:windows] RUN 'where rustup >NUL 2>&1 || ((if /I "%PROCESSOR_ARCHITECTURE%"=="ARM64" (curl.exe --proto "=https" --tlsv1.2 -sSf "%OXDOCK_RUSTUP_WIN_ARM64%" -o "%TEMP%\rustup-init.exe") else (curl.exe --proto "=https" --tlsv1.2 -sSf "%OXDOCK_RUSTUP_WIN_X64%" -o "%TEMP%\rustup-init.exe")) && "%TEMP%\rustup-init.exe" -y --profile minimal --default-toolchain stable)'
-  [not(os:windows)] RUN 'rustup show active-toolchain >/dev/null 2>&1 || (rustup toolchain install stable --profile minimal && rustup default stable)'
-  [os:windows] RUN 'rustup show active-toolchain >NUL 2>&1 || (rustup toolchain install stable --profile minimal && rustup default stable)'
+  # One probe per OS: a missing rustup installs (the installer
+  # already sets the default toolchain), a present rustup gets
+  # its toolchain ensured instead. A fresh install never
+  # re-probes `rustup show`.
+  [not(os:windows)] {
+    RUN 'if command -v rustup >/dev/null 2>&1; then rustup show active-toolchain >/dev/null 2>&1 || (rustup toolchain install stable --profile minimal && rustup default stable); else curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; fi'
+  }
+  [os:windows] {
+    RUN 'where rustup >NUL 2>&1 && (rustup show active-toolchain >NUL 2>&1 || (rustup toolchain install stable --profile minimal && rustup default stable)) || ((if /I "%PROCESSOR_ARCHITECTURE%"=="ARM64" (curl.exe --proto "=https" --tlsv1.2 -sSf "%OXDOCK_RUSTUP_WIN_ARM64%" -o "%TEMP%\rustup-init.exe") else (curl.exe --proto "=https" --tlsv1.2 -sSf "%OXDOCK_RUSTUP_WIN_X64%" -o "%TEMP%\rustup-init.exe")) && "%TEMP%\rustup-init.exe" -y --profile minimal --default-toolchain stable)'
+  }
   RETURN "ok"
 }
 

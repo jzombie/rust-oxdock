@@ -670,11 +670,7 @@ fn preset_publish_dry_run_probes_only() -> Result<()> {
         manager.calls(),
         vec![
             Call::Shell(
-                "command -v rustup >/dev/null 2>&1 || curl --proto \"=https\" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable"
-                    .to_string()
-            ),
-            Call::Shell(
-                "rustup show active-toolchain >/dev/null 2>&1 || (rustup toolchain install stable --profile minimal && rustup default stable)"
+                "if command -v rustup >/dev/null 2>&1; then rustup show active-toolchain >/dev/null 2>&1 || (rustup toolchain install stable --profile minimal && rustup default stable); else curl --proto \"=https\" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; fi"
                     .to_string()
             ),
             Call::Argv(vec![
@@ -684,7 +680,7 @@ fn preset_publish_dry_run_probes_only() -> Result<()> {
                 "--dry-run".to_string(),
             ]),
         ],
-        "rustup bootstrap, toolchain guard, then exactly one dry-run publish"
+        "one combined toolchain probe, then exactly one dry-run publish"
     );
     Ok(())
 }
