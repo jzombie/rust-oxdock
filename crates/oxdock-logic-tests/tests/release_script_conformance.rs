@@ -406,7 +406,14 @@ fn release_harness(
     bins: &str,
     changelog: &str,
 ) -> Result<ReleaseRun> {
-    release_harness_on_ref(confirm, dry_run, binaries, bins, changelog, "refs/heads/pre-release")
+    release_harness_on_ref(
+        confirm,
+        dry_run,
+        binaries,
+        bins,
+        changelog,
+        "refs/heads/pre-release",
+    )
 }
 
 /// Release harness dispatched from an explicit full ref, so gate tests
@@ -924,8 +931,7 @@ fn real_run_rejects_matching_tag_ref() -> Result<()> {
         .expect_err("a tag ref must fail the release gate");
     let rendered = format!("{err:#}");
     assert!(
-        rendered.contains("refs/tags/pre-release")
-            && rendered.contains("refs/heads/pre-release"),
+        rendered.contains("refs/tags/pre-release") && rendered.contains("refs/heads/pre-release"),
         "gate names the tag ref and the expected branch ref: {rendered}"
     );
     assert!(
@@ -1036,7 +1042,10 @@ fn real_run_honors_staging_branch_override() -> Result<()> {
     )?;
     script_registry(&run, &["demo-a", "demo-b"]);
     run.execute()?;
-    assert!(!run.calls().is_empty(), "the override branch ships the release");
+    assert!(
+        !run.calls().is_empty(),
+        "the override branch ships the release"
+    );
     Ok(())
 }
 
@@ -1152,8 +1161,7 @@ fn validate_real_publish_rejects_matching_tag_ref() -> Result<()> {
     let err = result.expect_err("a tag ref must fail the staging gate");
     let rendered = format!("{err:#}");
     assert!(
-        rendered.contains("refs/tags/pre-release")
-            && rendered.contains("refs/heads/pre-release"),
+        rendered.contains("refs/tags/pre-release") && rendered.contains("refs/heads/pre-release"),
         "gate names the tag ref and the expected branch ref: {rendered}"
     );
     Ok(())
@@ -1310,7 +1318,11 @@ fn run_resolve(
     io.insert_inherit_env("GITHUB_WORKSPACE", fixture.as_path().display().to_string());
     io.insert_inherit_env(
         "GITHUB_OUTPUT",
-        fixture.join("github-output.txt")?.as_path().display().to_string(),
+        fixture
+            .join("github-output.txt")?
+            .as_path()
+            .display()
+            .to_string(),
     );
     let stdout = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1509,7 +1521,10 @@ fn scan_workflow_header(
             None => key.to_string(),
         };
         if let Some((_, parent)) = stack.last() {
-            children.entry(parent.clone()).or_default().push(key.to_string());
+            children
+                .entry(parent.clone())
+                .or_default()
+                .push(key.to_string());
         }
         children.entry(path.clone()).or_default();
         let value = rest[1..].trim().to_string();
@@ -1535,9 +1550,7 @@ fn release_workflow_declares_staging_branch_on_both_triggers() -> Result<()> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver
-        .root()
-        .join(".github/workflows/rust-release.yml")?;
+    let workflow_path = resolver.root().join(".github/workflows/rust-release.yml")?;
     let text = resolver.read_to_string(&workflow_path)?;
     let (children, _) = scan_workflow_header(&text);
     for trigger in ["on.workflow_dispatch.inputs", "on.workflow_call.inputs"] {
@@ -1584,9 +1597,9 @@ fn push_triggers_track_manifest_release_branch() -> Result<()> {
     ] {
         let text = resolver.read_to_string(&resolver.root().join(workflow)?)?;
         let (_, values) = scan_workflow_header(&text);
-        let branches = values.get("on.push.branches").context(format!(
-            "{workflow} must declare on.push.branches"
-        ))?;
+        let branches = values
+            .get("on.push.branches")
+            .context(format!("{workflow} must declare on.push.branches"))?;
         let listed: Vec<String> = branches
             .trim_start_matches('[')
             .trim_end_matches(']')
