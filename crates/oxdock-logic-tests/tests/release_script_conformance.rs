@@ -1465,33 +1465,22 @@ fn resolve_rejects_git_forbidden_branch_shapes() -> Result<()> {
     Ok(())
 }
 
-/// The workflow declares staging_branch under both triggers with
-/// proper nesting: the earlier indentation break placed the dispatch
-/// input as a peer of `inputs:`, which GitHub rejects at load. This
-/// resolves mapping key paths structurally (indent stack, not string
-/// matching), so a misnested key or malformed children fail the test.
-#[test]
-#[cfg_attr(
-    miri,
-    ignore = "reads .github/workflows/rust-release.yml from the repository checkout layout"
-)]
-fn release_workflow_declares_staging_branch_on_both_triggers() -> Result<()> {
-    let repo_root = repo_root()?;
-    let root = GuardedPath::new_root_from_str(&repo_root)?;
-    let resolver = PathResolver::new_guarded(root.clone(), root)?;
-    let workflow_path = resolver
-        .root()
-        .join(".github/workflows/rust-release.yml")?;
-    let text = resolver.read_to_string(&workflow_path)?;
-    // Minimal mapping-path resolver: each `key:` line at indent N pops
-    // the stack to N and pushes its dotted path; list items and blanks
-    // never disturb mapping ancestry. Only the header (through `jobs:`)
-    // is scanned, and tab indentation is rejected, so `run: |` block
-    // scalars below cannot pollute the key map. Enough to pin nesting
-    // without a YAML dependency.
+/// Minimal workflow header scanner: each `key:` line at indent N pops
+/// the stack to N and pushes its dotted path; list items and blanks
+/// never disturb mapping ancestry. Stops at top-level `jobs:` and
+/// rejects tab indentation, so `run: |` block scalars below cannot
+/// pollute the key map. Returns child keys plus scalar values per
+/// path. Enough to pin nesting without a YAML dependency.
+fn scan_workflow_header(
+    text: &str,
+) -> (
+    std::collections::HashMap<String, Vec<String>>,
+    std::collections::HashMap<String, String>,
+) {
     let mut stack: Vec<(usize, String)> = Vec::new();
     let mut children: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
+    let mut values: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for line in text.lines() {
         if line == "jobs:" {
             break;
@@ -1523,8 +1512,34 @@ fn release_workflow_declares_staging_branch_on_both_triggers() -> Result<()> {
             children.entry(parent.clone()).or_default().push(key.to_string());
         }
         children.entry(path.clone()).or_default();
+        let value = rest[1..].trim().to_string();
+        if !value.is_empty() {
+            values.insert(path.clone(), value);
+        }
         stack.push((indent, path));
     }
+    (children, values)
+}
+
+/// The workflow declares staging_branch under both triggers with
+/// proper nesting: the earlier indentation break placed the dispatch
+/// input as a peer of `inputs:`, which GitHub rejects at load. Key
+/// paths resolve structurally (indent stack, not string matching), so
+/// a misnested key or malformed children fail the test.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/rust-release.yml from the repository checkout layout"
+)]
+fn release_workflow_declares_staging_branch_on_both_triggers() -> Result<()> {
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
+    let workflow_path = resolver
+        .root()
+        .join(".github/workflows/rust-release.yml")?;
+    let text = resolver.read_to_string(&workflow_path)?;
+    let (children, _) = scan_workflow_header(&text);
     for trigger in ["on.workflow_dispatch.inputs", "on.workflow_call.inputs"] {
         let path = format!("{trigger}.staging_branch");
         assert!(
@@ -1537,6 +1552,55 @@ fn release_workflow_declares_staging_branch_on_both_triggers() -> Result<()> {
                 "{path} must declare {child}"
             );
         }
+    }
+    Ok(())
+}
+
+/// Push-trigger parity with the manifest: `release_branch` in the root
+/// Cargo.toml is the single source of truth for the staging branch, so
+/// rust-checks and install-smoke must list exactly that branch under
+/// on.push.branches (alongside main, which covers the merge-back).
+/// A manifest rename without a trigger update would silently stop
+/// post-merge CI on the staging branch.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the repository manifest and workflows from the checkout layout"
+)]
+fn push_triggers_track_manifest_release_branch() -> Result<()> {
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
+    let manifest_text = resolver.read_to_string(&resolver.root().join("Cargo.toml")?)?;
+    let document: toml_edit::DocumentMut = manifest_text
+        .parse()
+        .context("root Cargo.toml must parse")?;
+    let branch = document["workspace"]["metadata"]["oxdock"]["release_branch"]
+        .as_str()
+        .context("workspace.metadata.oxdock release_branch must exist")?;
+    for workflow in [
+        ".github/workflows/rust-checks.yml",
+        ".github/workflows/install-smoke.yml",
+    ] {
+        let text = resolver.read_to_string(&resolver.root().join(workflow)?)?;
+        let (_, values) = scan_workflow_header(&text);
+        let branches = values.get("on.push.branches").context(format!(
+            "{workflow} must declare on.push.branches"
+        ))?;
+        let listed: Vec<String> = branches
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(',')
+            .map(|part| part.trim().to_string())
+            .collect();
+        assert!(
+            listed.contains(&branch.to_string()),
+            "{workflow} on.push.branches {listed:?} must list manifest release_branch '{branch}'"
+        );
+        assert!(
+            listed.contains(&"main".to_string()),
+            "{workflow} on.push.branches {listed:?} must keep main for merge-back coverage"
+        );
     }
     Ok(())
 }
