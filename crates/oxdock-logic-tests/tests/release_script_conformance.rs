@@ -96,6 +96,32 @@ fn validate_script_parses_and_gates_on_version() -> Result<()> {
 /// confirmation bridged in. The script owns every branch; the harness
 /// owns the root and the fixtures.
 fn run_validate(manifest: &str, changelog: &str, confirm: &str) -> Result<()> {
+    let (result, _) = run_validate_full(
+        manifest,
+        changelog,
+        confirm,
+        "true",
+        "",
+        "refs/heads/pre-release",
+    )?;
+    result
+}
+
+/// Full validate harness: dry_run, staging-branch override, and full
+/// ref ride alongside the confirmation so the staging-branch gate
+/// executes for real. Dry runs skip the gate; real publishes enforce
+/// it (input wins, else the manifest release_branch, else pre-release;
+/// the full ref must equal `refs/heads/<branch>` so tags cannot pass).
+/// Returns the run outcome plus captured stdout/stderr, so failure
+/// tests can assert the exact diagnostic instead of a bare exit code.
+fn run_validate_full(
+    manifest: &str,
+    changelog: &str,
+    confirm: &str,
+    dry_run: &str,
+    staging_branch: &str,
+    git_ref: &str,
+) -> Result<(anyhow::Result<()>, String)> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
@@ -121,10 +147,22 @@ fn run_validate(manifest: &str, changelog: &str, confirm: &str) -> Result<()> {
     )?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("RELEASE_CONFIRM", confirm);
+    io.insert_inherit_env("RELEASE_DRY_RUN", dry_run);
+    io.insert_inherit_env("STAGING_BRANCH", staging_branch);
+    io.insert_inherit_env("GITHUB_REF", git_ref);
     io.insert_inherit_env("GITHUB_WORKSPACE", fixture.as_path().display().to_string());
-    run_steps_with_context_result_with_io(&fixture, &fixture, &steps, io)
+    // Capture both streams: ECHO context goes to stdout and FAIL text
+    // to stderr, so failure tests can pin the exact diagnostic.
+    let stdout = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    io.set_stdout(Some(stdout.clone()));
+    io.set_stderr(Some(stderr.clone()));
+    let result = run_steps_with_context_result_with_io(&fixture, &fixture, &steps, io)
         .map(|_| ())
-        .map_err(anyhow::Error::from)
+        .map_err(anyhow::Error::from);
+    let mut out = String::from_utf8(stdout.lock().unwrap().clone()).unwrap_or_default();
+    out.push_str(&String::from_utf8(stderr.lock().unwrap().clone()).unwrap_or_default());
+    Ok((result, out))
 }
 
 /// The version fallback executes for real: the actual
@@ -356,9 +394,10 @@ struct ReleaseRun {
     manager: RecordingManager,
     steps: Vec<oxdock_parser::Step>,
     io: ExecIo,
+    stdout: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    stderr: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
-#[cfg(feature = "markdown")]
 #[cfg(feature = "markdown")]
 fn release_harness(
     confirm: &str,
@@ -367,12 +406,53 @@ fn release_harness(
     bins: &str,
     changelog: &str,
 ) -> Result<ReleaseRun> {
+    release_harness_on_ref(confirm, dry_run, binaries, bins, changelog, "refs/heads/pre-release")
+}
+
+/// Release harness dispatched from an explicit full ref, so gate tests
+/// can prove the release script enforces the staging branch itself
+/// instead of relying on the validate job upstream.
+#[cfg(feature = "markdown")]
+fn release_harness_on_ref(
+    confirm: &str,
+    dry_run: &str,
+    binaries: &str,
+    bins: &str,
+    changelog: &str,
+    git_ref: &str,
+) -> Result<ReleaseRun> {
+    release_harness_full(
+        confirm,
+        dry_run,
+        binaries,
+        bins,
+        changelog,
+        git_ref,
+        "",
+        &fixture_manifest(),
+    )
+}
+
+/// Fully parameterized harness: ref, staging-branch override, and
+/// manifest all vary, so branch-source precedence executes for real.
+#[cfg(feature = "markdown")]
+#[allow(clippy::too_many_arguments)]
+fn release_harness_full(
+    confirm: &str,
+    dry_run: &str,
+    binaries: &str,
+    bins: &str,
+    changelog: &str,
+    git_ref: &str,
+    staging_branch: &str,
+    manifest: &str,
+) -> Result<ReleaseRun> {
     let text = load_release_script()?;
     let steps = parse_release_script(&text)?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
-    setup.write_file(&root.join("Cargo.toml")?, fixture_manifest().as_bytes())?;
+    setup.write_file(&root.join("Cargo.toml")?, manifest.as_bytes())?;
     setup.write_file(&root.join("CHANGELOG.md")?, changelog.as_bytes())?;
     setup.create_dir_all(&root.join("target")?)?;
     // The script imports the shared helpers module: stage the real file
@@ -386,7 +466,15 @@ fn release_harness(
     io.insert_inherit_env("RELEASE_DRY_RUN", dry_run);
     io.insert_inherit_env("RELEASE_BINS", bins);
     io.insert_inherit_env("RELEASE_BINARIES", binaries);
+    io.insert_inherit_env("STAGING_BRANCH", staging_branch);
+    io.insert_inherit_env("GITHUB_REF", git_ref);
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
+    // Capture both streams: ECHO context goes to stdout and FAIL text
+    // to stderr, so failure tests can pin the exact diagnostic.
+    let stdout = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    io.set_stdout(Some(stdout.clone()));
+    io.set_stderr(Some(stderr.clone()));
     // Declared-but-absent reads as empty: the script falls back to
     // /tmp for an empty RUNNER_TEMP, so the harness leaves it absent.
     Ok(ReleaseRun {
@@ -395,6 +483,8 @@ fn release_harness(
         manager,
         steps,
         io,
+        stdout,
+        stderr,
     })
 }
 
@@ -402,6 +492,12 @@ fn release_harness(
 impl ReleaseRun {
     fn calls(&self) -> Vec<Call> {
         self.manager.calls()
+    }
+
+    fn output(&self) -> String {
+        let mut out = String::from_utf8(self.stdout.lock().unwrap().clone()).unwrap_or_default();
+        out.push_str(&String::from_utf8(self.stderr.lock().unwrap().clone()).unwrap_or_default());
+        out
     }
 
     fn execute(&self) -> Result<()> {
@@ -775,6 +871,175 @@ fn empty_bins_fails_naming_the_fix() -> Result<()> {
     Ok(())
 }
 
+/// A standalone release run from the wrong branch fails at the gate
+/// with nothing spawned: the release script enforces the staging
+/// branch itself, independent of the validate job upstream.
+#[test]
+#[cfg(feature = "markdown")]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn real_run_from_wrong_branch_fails_before_any_publish() -> Result<()> {
+    let run = release_harness_on_ref(
+        FIXTURE_VERSION,
+        "false",
+        "true",
+        "demo",
+        &fixture_changelog(),
+        "refs/heads/main",
+    )?;
+    script_registry(&run, &["demo-a", "demo-b"]);
+    let err = run
+        .execute()
+        .expect_err("wrong-branch release must fail at the gate");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("refs/heads/main") && rendered.contains("refs/heads/pre-release"),
+        "gate names the actual and expected refs: {rendered}"
+    );
+    assert!(
+        run.calls().is_empty(),
+        "gate fails before anything spawns: {:?}",
+        run.calls()
+    );
+    Ok(())
+}
+
+/// A tag matching the staging branch fails the release script's own
+/// gate: full-ref comparison rejects `refs/tags/pre-release` with
+/// nothing spawned.
+#[test]
+#[cfg(feature = "markdown")]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn real_run_rejects_matching_tag_ref() -> Result<()> {
+    let run = release_harness_on_ref(
+        FIXTURE_VERSION,
+        "false",
+        "true",
+        "demo",
+        &fixture_changelog(),
+        "refs/tags/pre-release",
+    )?;
+    script_registry(&run, &["demo-a", "demo-b"]);
+    let err = run
+        .execute()
+        .expect_err("a tag ref must fail the release gate");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("refs/tags/pre-release")
+            && rendered.contains("refs/heads/pre-release"),
+        "gate names the tag ref and the expected branch ref: {rendered}"
+    );
+    assert!(
+        run.calls().is_empty(),
+        "gate fails before anything spawns: {:?}",
+        run.calls()
+    );
+    Ok(())
+}
+
+/// A malformed RELEASE_DRY_RUN fails the release script closed: the
+/// shared strict parser trips before the dry-run publish spawns.
+#[test]
+#[cfg(feature = "markdown")]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn real_run_malformed_dry_run_fails_closed() -> Result<()> {
+    let run = release_harness_on_ref(
+        FIXTURE_VERSION,
+        "maybe",
+        "true",
+        "demo",
+        &fixture_changelog(),
+        "refs/heads/pre-release",
+    )?;
+    script_registry(&run, &["demo-a", "demo-b"]);
+    run.execute()
+        .expect_err("a malformed dry-run flag must fail closed");
+    assert!(
+        run.output()
+            .contains("RELEASE_DRY_RUN must be 'true' or 'false'"),
+        "failure names the malformed flag: {}",
+        run.output()
+    );
+    assert!(
+        run.calls().is_empty(),
+        "strict polarity fails before anything spawns: {:?}",
+        run.calls()
+    );
+    Ok(())
+}
+
+/// The release script honors the manifest release_branch: a notes-only
+/// run on the manifest branch ships, while the default branch fails
+/// with nothing spawned.
+#[test]
+#[cfg(feature = "markdown")]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn real_run_honors_manifest_release_branch() -> Result<()> {
+    let manifest = "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_branch = \"stable-staging\"\n";
+    let run = release_harness_full(
+        FIXTURE_VERSION,
+        "false",
+        "false",
+        "demo",
+        &fixture_changelog(),
+        "refs/heads/stable-staging",
+        "",
+        manifest,
+    )?;
+    script_registry(&run, &["demo-a", "demo-b"]);
+    run.execute()?;
+    assert!(
+        !run.calls().is_empty(),
+        "the manifest branch ships the release"
+    );
+    let run = release_harness_full(
+        FIXTURE_VERSION,
+        "false",
+        "false",
+        "demo",
+        &fixture_changelog(),
+        "refs/heads/pre-release",
+        "",
+        manifest,
+    )?;
+    script_registry(&run, &["demo-a", "demo-b"]);
+    let err = run
+        .execute()
+        .expect_err("the default branch must fail under a manifest override");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("refs/heads/stable-staging"),
+        "gate names the manifest branch ref: {rendered}"
+    );
+    assert!(
+        run.calls().is_empty(),
+        "gate fails before anything spawns: {:?}",
+        run.calls()
+    );
+    Ok(())
+}
+
+/// The release script honors the STAGING_BRANCH override: a one-off
+/// input needs no Cargo.toml change to ship from elsewhere.
+#[test]
+#[cfg(feature = "markdown")]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn real_run_honors_staging_branch_override() -> Result<()> {
+    let run = release_harness_full(
+        FIXTURE_VERSION,
+        "false",
+        "false",
+        "demo",
+        &fixture_changelog(),
+        "refs/heads/hotfix-release",
+        "hotfix-release",
+        &fixture_manifest(),
+    )?;
+    script_registry(&run, &["demo-a", "demo-b"]);
+    run.execute()?;
+    assert!(!run.calls().is_empty(), "the override branch ships the release");
+    Ok(())
+}
+
 /// Missing CHANGELOG section fails naming the needle, before any
 /// publish, tag, or release step runs.
 #[test]
@@ -803,6 +1068,8 @@ fn missing_section_fails_naming_the_needle() -> Result<()> {
     io.insert_inherit_env("RELEASE_DRY_RUN", "true");
     io.insert_inherit_env("RELEASE_BINS", "demo");
     io.insert_inherit_env("RELEASE_BINARIES", "true");
+    io.insert_inherit_env("STAGING_BRANCH", "");
+    io.insert_inherit_env("GITHUB_REF", "refs/heads/pre-release");
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
     let modules = vec![oxdock_markdown_plugin::module_with::<RecordingManager>()];
     let fs: Box<dyn oxdock_fs::WorkspaceFs> =
@@ -821,5 +1088,455 @@ fn missing_section_fails_naming_the_needle() -> Result<()> {
         manager.calls().is_empty(),
         "no process spawned before notes extraction"
     );
+    Ok(())
+}
+
+/// Real publish from the default staging branch passes the gate: the
+/// only difference from the rejection below is the ref, so the pass
+/// proves the gate compares rather than always failing.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
+fn validate_real_publish_passes_on_default_staging_branch() -> Result<()> {
+    let (result, _) = run_validate_full(
+        "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n",
+        "# Changelog\n\n## [1.2.3-ws] - 2026-10-09\n\n- Ws.\n",
+        "1.2.3-ws",
+        "false",
+        "",
+        "refs/heads/pre-release",
+    )?;
+    result
+}
+
+/// Real publish from any other branch fails naming both sides: the
+/// ASSERT_EQ diagnostic carries the actual and expected refs, and the
+/// ECHO context names the staging branch. `main` stays clean, the fix
+/// lands on the staging branch, re-dispatch happens from there.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
+fn validate_real_publish_rejects_wrong_branch() -> Result<()> {
+    let (result, out) = run_validate_full(
+        "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n",
+        "# Changelog\n\n## [1.2.3-ws] - 2026-10-09\n\n- Ws.\n",
+        "1.2.3-ws",
+        "false",
+        "",
+        "refs/heads/main",
+    )?;
+    let err = result.expect_err("real publish from main must fail the staging gate");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("refs/heads/main") && rendered.contains("refs/heads/pre-release"),
+        "gate names the actual and expected refs: {rendered}"
+    );
+    assert!(
+        out.contains("must dispatch from staging branch 'pre-release'"),
+        "gate context names the staging branch: {out}"
+    );
+    Ok(())
+}
+
+/// A tag matching the staging-branch short name still fails: the gate
+/// compares the full ref, so `refs/tags/pre-release` never passes.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
+fn validate_real_publish_rejects_matching_tag_ref() -> Result<()> {
+    let (result, _) = run_validate_full(
+        "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n",
+        "# Changelog\n\n## [1.2.3-ws] - 2026-10-09\n\n- Ws.\n",
+        "1.2.3-ws",
+        "false",
+        "",
+        "refs/tags/pre-release",
+    )?;
+    let err = result.expect_err("a tag ref must fail the staging gate");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("refs/tags/pre-release")
+            && rendered.contains("refs/heads/pre-release"),
+        "gate names the tag ref and the expected branch ref: {rendered}"
+    );
+    Ok(())
+}
+
+/// Dry runs skip the gate so PRs prove the pipeline from anywhere:
+/// same wrong-branch setup as above, only the dry-run flag differs.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
+fn validate_dry_run_skips_branch_gate() -> Result<()> {
+    let (result, _) = run_validate_full(
+        "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n",
+        "# Changelog\n\n## [1.2.3-ws] - 2026-10-09\n\n- Ws.\n",
+        "1.2.3-ws",
+        "true",
+        "",
+        "refs/heads/main",
+    )?;
+    result
+}
+
+/// A malformed RELEASE_DRY_RUN fails instead of guessing: anything but
+/// exactly "true" or "false" trips the gate before the ref check.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
+fn validate_malformed_dry_run_fails_closed() -> Result<()> {
+    let (result, out) = run_validate_full(
+        "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n",
+        "# Changelog\n\n## [1.2.3-ws] - 2026-10-09\n\n- Ws.\n",
+        "1.2.3-ws",
+        "maybe",
+        "",
+        "refs/heads/pre-release",
+    )?;
+    result.expect_err("a malformed dry-run flag must fail closed");
+    assert!(
+        out.contains("RELEASE_DRY_RUN must be 'true' or 'false'"),
+        "failure names the malformed flag: {out}"
+    );
+    Ok(())
+}
+
+/// A blank manifest release_branch fails instead of silently falling
+/// back to the default: explicit misconfiguration stays loud.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
+fn validate_blank_manifest_branch_fails_closed() -> Result<()> {
+    let manifest = "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n\n[workspace.metadata.oxdock]\nrelease_branch = \"\"\n";
+    let (result, out) = run_validate_full(
+        manifest,
+        "# Changelog\n\n## [1.2.3-ws] - 2026-10-09\n\n- Ws.\n",
+        "1.2.3-ws",
+        "false",
+        "",
+        "refs/heads/pre-release",
+    )?;
+    result.expect_err("a blank manifest branch must fail closed");
+    assert!(
+        out.contains("release_branch is set but blank"),
+        "failure names the blank key: {out}"
+    );
+    Ok(())
+}
+
+/// Manifest release_branch wins over the default: a repo staging on a
+/// custom branch publishes from there and rejects pre-release.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
+fn validate_honors_manifest_release_branch() -> Result<()> {
+    let manifest = "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n\n[workspace.metadata.oxdock]\nrelease_branch = \"stable-staging\"\n";
+    let changelog = "# Changelog\n\n## [1.2.3-ws] - 2026-10-09\n\n- Ws.\n";
+    let (pass, _) = run_validate_full(
+        manifest,
+        changelog,
+        "1.2.3-ws",
+        "false",
+        "",
+        "refs/heads/stable-staging",
+    )?;
+    pass?;
+    let (result, _) = run_validate_full(
+        manifest,
+        changelog,
+        "1.2.3-ws",
+        "false",
+        "",
+        "refs/heads/pre-release",
+    )?;
+    let err = result.expect_err("manifest branch must reject the default");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("refs/heads/stable-staging"),
+        "gate names the manifest branch ref: {rendered}"
+    );
+    Ok(())
+}
+
+/// Input staging_branch wins over the manifest: one-off overrides
+/// need no Cargo.toml change.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
+fn validate_input_overrides_manifest_branch() -> Result<()> {
+    let manifest = "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n\n[workspace.metadata.oxdock]\nrelease_branch = \"stable-staging\"\n";
+    let changelog = "# Changelog\n\n## [1.2.3-ws] - 2026-10-09\n\n- Ws.\n";
+    let (result, _) = run_validate_full(
+        manifest,
+        changelog,
+        "1.2.3-ws",
+        "false",
+        "hotfix-release",
+        "refs/heads/hotfix-release",
+    )?;
+    result
+}
+
+/// Run the real `.github/scripts/gha-rust-resolve.oxfile` against a
+/// synthetic root, returning the run outcome, the GITHUB_OUTPUT lines
+/// it appended, and captured stdout/stderr. The script owns every
+/// branch; the harness owns the root.
+fn run_resolve(
+    manifest: &str,
+    bins_input: &str,
+    binaries: &str,
+    staging_input: &str,
+) -> Result<(anyhow::Result<()>, String, String)> {
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
+    let script_path = resolver
+        .root()
+        .join(".github/scripts/gha-rust-resolve.oxfile")?;
+    let text = resolver.read_to_string(&script_path)?;
+    let steps = oxdock_core::parse_script(&text).map_err(|err| {
+        anyhow::anyhow!(".github/scripts/gha-rust-resolve.oxfile failed to parse: {err}")
+    })?;
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let fixture = temp.as_guarded_path().clone();
+    let setup = PathResolver::new_guarded(fixture.clone(), fixture.clone())?;
+    setup.write_file(&fixture.join("Cargo.toml")?, manifest.as_bytes())?;
+    let output = fixture.join("github-output.txt")?;
+    setup.write_file(&output, b"")?;
+    // The script imports the shared helpers module: stage the real file
+    // so the import resolves, mirroring the checkout layout.
+    let helpers = load_helpers_module()?;
+    setup.create_dir_all(&fixture.join("helpers")?)?;
+    setup.write_file(
+        &fixture.join("helpers/ci-helpers.oxfile")?,
+        helpers.as_bytes(),
+    )?;
+    let mut io = ExecIo::new();
+    io.insert_inherit_env("OXDOCK_BINS_INPUT", bins_input);
+    io.insert_inherit_env("OXDOCK_BINARIES", binaries);
+    io.insert_inherit_env("STAGING_BRANCH", staging_input);
+    io.insert_inherit_env("GITHUB_WORKSPACE", fixture.as_path().display().to_string());
+    io.insert_inherit_env(
+        "GITHUB_OUTPUT",
+        fixture.join("github-output.txt")?.as_path().display().to_string(),
+    );
+    let stdout = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    io.set_stdout(Some(stdout.clone()));
+    io.set_stderr(Some(stderr.clone()));
+    let result = run_steps_with_context_result_with_io(&fixture, &fixture, &steps, io)
+        .map(|_| ())
+        .map_err(anyhow::Error::from);
+    let reader = PathResolver::new_guarded(fixture.clone(), fixture.clone())?;
+    let out = reader.read_to_string(&fixture.join("github-output.txt")?)?;
+    let mut log = String::from_utf8(stdout.lock().unwrap().clone()).unwrap_or_default();
+    log.push_str(&String::from_utf8(stderr.lock().unwrap().clone()).unwrap_or_default());
+    Ok((result, out, log))
+}
+
+/// The resolver must always parse: it runs on every release before the
+/// matrix, so a breaking language change fails the PR, never release day.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/scripts/gha-rust-resolve.oxfile from the repository checkout layout"
+)]
+fn resolve_script_parses() -> Result<()> {
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
+    let script_path = resolver
+        .root()
+        .join(".github/scripts/gha-rust-resolve.oxfile")?;
+    let text = resolver.read_to_string(&script_path)?;
+    oxdock_core::parse_script(&text).map_err(|err| {
+        anyhow::anyhow!(".github/scripts/gha-rust-resolve.oxfile failed to parse: {err}")
+    })?;
+    Ok(())
+}
+
+/// Resolver defaults the staging branch to pre-release when neither
+/// the input nor the manifest names one.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
+fn resolve_defaults_staging_branch_to_pre_release() -> Result<()> {
+    let (result, out, _) = run_resolve(
+        "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"demo\"]\n",
+        "",
+        "true",
+        "",
+    )?;
+    result?;
+    assert!(
+        out.contains("staging_branch=pre-release"),
+        "default staging branch rides GITHUB_OUTPUT: {out}"
+    );
+    assert!(
+        out.contains("bins_space=demo"),
+        "product resolution unchanged: {out}"
+    );
+    Ok(())
+}
+
+/// Resolver prefers the input, then the manifest, for the staging branch.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
+fn resolve_staging_branch_input_wins_over_manifest() -> Result<()> {
+    let manifest = "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"demo\"]\nrelease_branch = \"stable-staging\"\n";
+    let (result, from_manifest, _) = run_resolve(manifest, "", "true", "")?;
+    result?;
+    assert!(
+        from_manifest.contains("staging_branch=stable-staging"),
+        "manifest branch resolves: {from_manifest}"
+    );
+    let (result, from_input, _) = run_resolve(manifest, "", "true", "hotfix-release")?;
+    result?;
+    assert!(
+        from_input.contains("staging_branch=hotfix-release"),
+        "input overrides manifest: {from_input}"
+    );
+    Ok(())
+}
+
+/// A newline-bearing branch never reaches GITHUB_OUTPUT: resolution
+/// fails closed and leaves the file untouched, so no extra output key
+/// can be smuggled in.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
+fn resolve_rejects_newline_branch_without_output_injection() -> Result<()> {
+    let (result, out, log) = run_resolve(
+        "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"demo\"]\n",
+        "",
+        "true",
+        "pre-release\nstaging_branch=evil",
+    )?;
+    result.expect_err("a newline-bearing branch must fail resolution");
+    assert!(
+        out.is_empty(),
+        "a failed resolution must leave GITHUB_OUTPUT untouched: {out:?}"
+    );
+    assert!(
+        log.contains("whitespace"),
+        "failure names the whitespace violation: {log}"
+    );
+    Ok(())
+}
+
+/// A blank manifest release_branch fails instead of silently falling
+/// back: a failed resolution leaves GITHUB_OUTPUT untouched.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
+fn resolve_rejects_blank_manifest_branch() -> Result<()> {
+    let manifest = "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"demo\"]\nrelease_branch = \"  \"\n";
+    let (result, out, log) = run_resolve(manifest, "", "true", "")?;
+    result.expect_err("a blank manifest branch must fail resolution");
+    assert!(
+        out.is_empty(),
+        "a failed resolution must leave GITHUB_OUTPUT untouched: {out:?}"
+    );
+    assert!(
+        log.contains("release_branch is set but blank"),
+        "failure names the blank key: {log}"
+    );
+    Ok(())
+}
+
+/// Branch names the git ref format forbids fail closed: consecutive
+/// slashes, dot-led/trailing components, `.lock` components, and
+/// leading hyphens never reach the ref comparison or GITHUB_OUTPUT.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for synthetic Cargo roots")]
+fn resolve_rejects_git_forbidden_branch_shapes() -> Result<()> {
+    for (bad, needle) in [
+        ("a//b", "'//'"),
+        ("a/.b", "starting with '.'"),
+        ("a./b", "ending with '.'"),
+        ("pre-release.lock", "'.lock'"),
+        ("-pre-release", "starts with '-'"),
+    ] {
+        let (result, out, log) = run_resolve(
+            "[workspace]\n[workspace.package]\nversion = \"1.2.3-ws\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"demo\"]\n",
+            "",
+            "true",
+            bad,
+        )?;
+        result.expect_err(&format!("{bad} must fail resolution"));
+        assert!(
+            out.is_empty(),
+            "a failed resolution must leave GITHUB_OUTPUT untouched for {bad}: {out:?}"
+        );
+        assert!(
+            log.contains(needle),
+            "failure names the violation for {bad}: {log}"
+        );
+    }
+    Ok(())
+}
+
+/// The workflow declares staging_branch under both triggers with
+/// proper nesting: the earlier indentation break placed the dispatch
+/// input as a peer of `inputs:`, which GitHub rejects at load. This
+/// resolves mapping key paths structurally (indent stack, not string
+/// matching), so a misnested key or malformed children fail the test.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads .github/workflows/rust-release.yml from the repository checkout layout"
+)]
+fn release_workflow_declares_staging_branch_on_both_triggers() -> Result<()> {
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
+    let workflow_path = resolver
+        .root()
+        .join(".github/workflows/rust-release.yml")?;
+    let text = resolver.read_to_string(&workflow_path)?;
+    // Minimal mapping-path resolver: each `key:` line at indent N pops
+    // the stack to N and pushes its dotted path; list items and blanks
+    // never disturb mapping ancestry. Only the header (through `jobs:`)
+    // is scanned, and tab indentation is rejected, so `run: |` block
+    // scalars below cannot pollute the key map. Enough to pin nesting
+    // without a YAML dependency.
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    let mut children: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for line in text.lines() {
+        if line == "jobs:" {
+            break;
+        }
+        let trimmed = line.trim_start();
+        assert!(
+            !line[..line.len() - trimmed.len()].contains('\t'),
+            "workflow header must not use tab indentation: {line:?}"
+        );
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+            continue;
+        }
+        let Some(colon) = trimmed.find(':') else {
+            continue;
+        };
+        let (key, rest) = trimmed.split_at(colon);
+        if key.contains(' ') || !(rest == ":" || rest.starts_with(": ")) {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        while stack.last().is_some_and(|(n, _)| *n >= indent) {
+            stack.pop();
+        }
+        let path = match stack.last() {
+            Some((_, parent)) => format!("{parent}.{key}"),
+            None => key.to_string(),
+        };
+        if let Some((_, parent)) = stack.last() {
+            children.entry(parent.clone()).or_default().push(key.to_string());
+        }
+        children.entry(path.clone()).or_default();
+        stack.push((indent, path));
+    }
+    for trigger in ["on.workflow_dispatch.inputs", "on.workflow_call.inputs"] {
+        let path = format!("{trigger}.staging_branch");
+        assert!(
+            children.contains_key(&path),
+            "workflow must nest staging_branch under {trigger}"
+        );
+        for child in ["description", "required", "default", "type"] {
+            assert!(
+                children[&path].contains(&child.to_string()),
+                "{path} must declare {child}"
+            );
+        }
+    }
     Ok(())
 }
