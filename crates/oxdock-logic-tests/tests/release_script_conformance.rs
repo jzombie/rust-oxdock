@@ -1561,7 +1561,7 @@ fn release_workflow_declares_staging_branch_on_both_triggers() -> Result<()> {
         );
         for child in ["description", "required", "default", "type"] {
             assert!(
-                children[&path].contains(&child.to_string()),
+                children[&path].iter().any(|i| i == child),
                 "{path} must declare {child}"
             );
         }
@@ -1607,11 +1607,11 @@ fn push_triggers_track_manifest_release_branch() -> Result<()> {
             .map(|part| part.trim().to_string())
             .collect();
         assert!(
-            listed.contains(&branch.to_string()),
+            listed.iter().any(|i| i == branch),
             "{workflow} on.push.branches {listed:?} must list manifest release_branch '{branch}'"
         );
         assert!(
-            listed.contains(&"main".to_string()),
+            listed.iter().any(|i| i == "main"),
             "{workflow} on.push.branches {listed:?} must keep main for merge-back coverage"
         );
     }
