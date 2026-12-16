@@ -64,6 +64,28 @@
 # the shape (plain version, leg schema, real branch) so a malformed
 # declaration fails in resolve, never mid-release.
 #
+# Asset destinations (what ships where):
+# - DO_BUILD outbox ($OXDOCK_ARTIFACT_OUT): every file staged here
+#   uploads as a temporary leg-<name> run artifact, lands in
+#   $OXDOCK_ARTIFACT_DIR for DO_PUBLISH, and attaches to v<version>
+#   whenever dry_run is false. There is no stage only folder: a
+#   wheel left here for PyPI also lands on the GitHub Release.
+# - SHA256SUMS: written by the pipeline over the swept set plus
+#   staged installers, attached automatically when legs exist.
+# - install.sh, install.ps1, install.oxfile: copied from the repo
+#   root only on Rust preset tarball runs. Custom scripts and
+#   raw-only runs ship them only by copying them in DO_BUILD.
+# - CHANGELOG section: body text only (--notes-file), never a
+#   download. Also printed to the step summary and uploaded as the
+#   release-notes run artifact.
+# - Workspace leftovers (target/, dist/, logs): discarded with the
+#   runner VM, never attached.
+# - Registries (crates.io, npm, PyPI, Docker): only what DO_PUBLISH
+#   pushes. The pipeline never pushes there itself.
+# - Dry runs: leg zips and release-notes still upload to the run
+#   page, while tagging, DO_PUBLISH pushes, and release creation
+#   are skipped.
+#
 # Staging branch (issue #214):
 # - Real publishes dispatch from the resolved staging branch.
 # - Bumps and CHANGELOG land on the staging branch.
