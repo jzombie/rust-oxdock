@@ -53,8 +53,8 @@ FOR $leg: MAP<ANY> IN $legs {
     FAIL "resolve leg is missing the name key: every leg needs {name, os, ...} with a unique slug-safe name"
   }
   LET $lname: STRING = $leg.name
-  IF !TEXT_MATCH($lname, "^[A-Za-z0-9._-]+$") {
-    FAIL "resolve leg name '{{ $lname }}' must match ^[A-Za-z0-9._-]+$ (unique, slug-safe for artifact upload)"
+  IF !TEXT_MATCH($lname, "^[A-Za-z0-9][A-Za-z0-9._-]*$") {
+    FAIL "resolve leg name '{{ $lname }}' must match ^[A-Za-z0-9][A-Za-z0-9._-]*$ (unique, slug-safe for artifact upload)"
   }
   IF !HAS_KEY($leg, "os") {
     FAIL "resolve leg '{{ $lname }}' needs a non-empty os runner label"
@@ -62,9 +62,10 @@ FOR $leg: MAP<ANY> IN $legs {
   LET $raw_os: STRING = $leg.os
   # Single-label runner: spaces, newlines, quotes, and slashes
   # would break `runs-on: ${{ matrix.leg.os }}` or smuggle YAML
-  # metacharacters into the fan-out.
-  IF !TEXT_MATCH($raw_os, "^[A-Za-z0-9._-]+$") {
-    FAIL "resolve leg '{{ $lname }}' os '{{ $raw_os }}' must match ^[A-Za-z0-9._-]+$ (one bare runner label)"
+  # metacharacters into the fan-out. Leading alphanumerics keep
+  # the label from parsing as a flag downstream.
+  IF !TEXT_MATCH($raw_os, "^[A-Za-z0-9][A-Za-z0-9._-]*$") {
+    FAIL "resolve leg '{{ $lname }}' os '{{ $raw_os }}' must match ^[A-Za-z0-9][A-Za-z0-9._-]*$ (one bare runner label)"
   }
   FOR $seen: STRING IN $names {
     IF $seen == $lname {
@@ -93,12 +94,6 @@ IF LEN($legs) > 0 {
 LET $input_branch: STRING = TEXT_TRIM("{{ env:INPUTS_STAGING_BRANCH }}")
 LET $plan_branch: STRING = $plan.staging_branch
 LET $plan_checked: STRING = REL_HELPERS::VALIDATE_STAGING_BRANCH($plan_branch)
-IF $input_branch == "" {
-  LET $t: STRING = TEXT_TRIM($plan_branch)
-  IF $t == "" {
-    FAIL "resolve staging_branch is blank with no staging_branch input: DO_RESOLVE must declare a branch"
-  }
-}
 LET $branch: STRING = REL_HELPERS::RESOLVE_STAGING_BRANCH($plan_checked, $input_branch)
 
 LET $gh_out: STRING = "{{ env:GITHUB_OUTPUT }}"

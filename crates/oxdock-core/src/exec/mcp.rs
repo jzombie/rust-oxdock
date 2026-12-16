@@ -235,8 +235,8 @@ mod tests {
     #[test]
     fn resolve_exact_export_qualifies_under_entry() {
         let exports = exports_with(&["DO_RESOLVE"]);
-        let got =
-            super::super::resolve_exported_func(&exports, "DO_RESOLVE").expect("exact export resolves");
+        let got = super::super::resolve_exported_func(&exports, "DO_RESOLVE")
+            .expect("exact export resolves");
         assert_eq!(
             got,
             oxdock_parser::qualify(oxdock_parser::SCRIPT_MODULE_NAME, "DO_RESOLVE")
@@ -324,8 +324,7 @@ mod tests {
         .expect("parse ok");
         let fs = oxdock_fs::MockFs::new();
         let io = ExecIo::new();
-        let mut state =
-            super::super::new_state(Box::new(fs), io).expect("state builds");
+        let mut state = super::super::new_state(Box::new(fs), io).expect("state builds");
         state.functions.set_script_docs(&parsed.func_docs);
         super::super::validate_closure_for_run(&mut state, &parsed.steps)
             .expect("closure compiles");

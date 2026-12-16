@@ -1,3 +1,4 @@
+use oxdock_core::exec::diagnostics::KEY_DSL_CALL_UNKNOWN_EXPORT;
 pub use oxdock_diagnostics::{Diagnostic, DiagnosticResult, flatten_chain};
 use oxdock_fs::{
     GuardedPath, LazyGuardedTempDir, PathResolver, WorkspaceFs, discover_workspace_root,
@@ -6,17 +7,15 @@ use oxdock_fs::{
 #[cfg(windows)]
 use oxdock_process::CommandBuilder;
 use oxdock_process::{DefaultProcessManager, SharedInput, default_process_manager};
-use oxdock_core::exec::diagnostics::KEY_DSL_CALL_UNKNOWN_EXPORT;
 use std::env;
 use std::io::{self, IsTerminal, Read};
 use std::sync::{Arc, Mutex};
 
 pub use oxdock_core::{
-    DryRunInput, Engine, EngineOutput, ExecIo, ExecState, ExitRequest, FuncKind, FuncMeta,
-    FuncParam, HostModule, HostRegistration, NativeFn, OxDockFn, OxDockType, PreRun, PureFn,
-    PushManifestSink, StepCtx, TypeDescriptor, Value, call_once, call_result_json,
-    enrich_lazy_error,
-    CallOnceInput, compile_graph_with_fs_modules_and_entry, dry_run_listing, exit_code_of_diag,
+    CallOnceInput, DryRunInput, Engine, EngineOutput, ExecIo, ExecState, ExitRequest, FuncKind,
+    FuncMeta, FuncParam, HostModule, HostRegistration, NativeFn, OxDockFn, OxDockType, PreRun,
+    PureFn, PushManifestSink, StepCtx, TypeDescriptor, Value, call_once, call_result_json,
+    compile_graph_with_fs_modules_and_entry, dry_run_listing, enrich_lazy_error, exit_code_of_diag,
     parse_script, parse_script_with_modules, parse_script_with_modules_and_exports, run_steps,
     run_steps_with_context, run_steps_with_context_result,
     run_steps_with_lazy_snapshot_and_modules_and_entry, run_steps_with_manager_with_modules,
@@ -238,9 +237,7 @@ fn parse_cli_script(script: &str) -> DiagnosticResult<Vec<Step>> {
     })
 }
 
-fn parse_cli_script_with_exports(
-    script: &str,
-) -> DiagnosticResult<oxdock_parser::ParsedScript> {
+fn parse_cli_script_with_exports(script: &str) -> DiagnosticResult<oxdock_parser::ParsedScript> {
     parse_script_with_modules_and_exports(script, cli_module_table()).map_err(|e| {
         if let Some(unlinked) = unlinked_module_error(script) {
             return unlinked;
@@ -601,11 +598,8 @@ impl Options {
                     dry_run = true;
                 }
                 Long("call") => {
-                    let name = value_string(
-                        parser
-                            .value()
-                            .map_err(|_| errors::call_requires_func())?,
-                    )?;
+                    let name =
+                        value_string(parser.value().map_err(|_| errors::call_requires_func())?)?;
                     if name.is_empty() {
                         return Err(errors::call_requires_func());
                     }
@@ -809,13 +803,7 @@ pub fn execute_with_result(
     if !script.trim().is_empty() {
         if let Some(func) = opts.call.clone() {
             let parsed = parse_cli_script_with_exports(&script)?;
-            let execution = prepare_execution(
-                &opts,
-                &parsed.steps,
-                &opts.script,
-                None,
-                false,
-            )?;
+            let execution = prepare_execution(&opts, &parsed.steps, &opts.script, None, false)?;
             let call_args: Vec<Value> = opts
                 .script_args
                 .iter()
@@ -845,13 +833,7 @@ pub fn execute_with_result(
                 bindings: BTreeMap::new(),
             });
         }
-        let execution = prepare_execution(
-            &opts,
-            &steps,
-            &opts.script,
-            None,
-            false,
-        )?;
+        let execution = prepare_execution(&opts, &steps, &opts.script, None, false)?;
         let PreRun {
             io: io_cfg,
             modules,
@@ -1076,13 +1058,8 @@ where
                 return Err(errors::call_runs_alone(&["--dry-run"]));
             }
             let parsed = parse_cli_script_with_exports(&script)?;
-            let execution = prepare_execution(
-                &opts,
-                &parsed.steps,
-                &opts.script,
-                stdin_handle,
-                true,
-            )?;
+            let execution =
+                prepare_execution(&opts, &parsed.steps, &opts.script, stdin_handle, true)?;
             let call_args: Vec<Value> = opts
                 .script_args
                 .iter()
@@ -1099,34 +1076,28 @@ where
             snapshot = call_snapshot;
         } else {
             let steps = parse_cli_script(&script)?;
-        // Dry-run previews the import closure without binding sockets,
-        // remotes, or execution state.
-        if opts.dry_run {
-            print_dry_run(&steps, &opts.script, &workspace_root)?;
-            return Ok(());
-        }
-        let execution = prepare_execution(
-            &opts,
-            &steps,
-            &opts.script,
-            stdin_handle,
-            true,
-        )?;
-        let PreRun {
-            io: io_cfg,
-            modules,
-            entry_file,
-        } = execution;
-        let output = run_steps_with_lazy_snapshot_and_modules_and_entry(
-            &workspace_root,
-            &steps,
-            io_cfg,
-            modules,
-            entry_file,
-        )?;
-        final_cwd = output.final_cwd;
-        snapshot = output.snapshot;
-        fs = Some(output.fs);
+            // Dry-run previews the import closure without binding sockets,
+            // remotes, or execution state.
+            if opts.dry_run {
+                print_dry_run(&steps, &opts.script, &workspace_root)?;
+                return Ok(());
+            }
+            let execution = prepare_execution(&opts, &steps, &opts.script, stdin_handle, true)?;
+            let PreRun {
+                io: io_cfg,
+                modules,
+                entry_file,
+            } = execution;
+            let output = run_steps_with_lazy_snapshot_and_modules_and_entry(
+                &workspace_root,
+                &steps,
+                io_cfg,
+                modules,
+                entry_file,
+            )?;
+            final_cwd = output.final_cwd;
+            snapshot = output.snapshot;
+            fs = Some(output.fs);
         }
     }
 

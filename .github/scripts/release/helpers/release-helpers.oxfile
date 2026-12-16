@@ -1,12 +1,7 @@
-// Release branch policy: pure string precedence and validation
-// with no manifest reads and no Cargo knowledge. The Rust layer
-// (`RUST::STAGING_BRANCH`) extracts `release_branch` from the
-// manifest and delegates here; the contract gate calls
-// RESOLVE_STAGING_BRANCH directly with the dispatch input and the
-// resolve output. Pure logic only: the import boundary reverts
-// ENV/WORKDIR/WORKSPACE/LET, so each caller keeps its own sandbox
-// header. Declares its own STD dependency: every file resolves its
-// names against its own imports.
+// Release branch policy: pure string precedence and validation.
+// Rust extractor delegates here. Import boundary reverts
+// ENV/WORKDIR/WORKSPACE/LET.
+INHERIT_ENV [RUNNER_TEMP, GITHUB_WORKSPACE]
 IMPORT [STD]
 
 # Default staging branch, the single owner for the `pre-release`
@@ -17,19 +12,30 @@ IMPORT [STD]
 # wiring independently), but runtime resolution flows only from here.
 CONST $DEFAULT_STAGING_BRANCH: STRING = "pre-release"
 
-# Release version shape, the single owner behind every SemVer
-# gate: plain triple with an optional pre-release or build suffix,
-# no leading v, no whitespace. The contract gate and every finalize
-# entry funnel through here.
+# Single owner for SemVer shape.
 FUNC ASSERT_RELEASE_VERSION($version: STRING): VOID {
   IF !TEXT_MATCH($version, "^[0-9]+\\.[0-9]+\\.[0-9]+([+-][A-Za-z0-9.-]+)?$") {
     FAIL "resolve must output a plain version like 1.2.3 or 1.2.3-alpha (got '{{ $version }}'): no leading v, no whitespace"
   }
 }
 
-# Branch validation, the single owner behind every staging-branch
-# character rule: trims, rejects blanks and non-branch characters,
-# and returns the winner. Both resolve paths funnel through here.
+# Single owner for attachable filenames.
+FUNC ASSERT_ASSET_NAME($name: STRING): VOID {
+  IF $name == "" {
+    FAIL "swept asset name is empty: names come one per line from swept-assets.txt"
+  }
+  IF $name == "SHA256SUMS" {
+    FAIL "reserved filename in leg output: 'SHA256SUMS'"
+  }
+  IF CONTAINS($name, "..") {
+    FAIL "non-bare filename in leg output: '{{ $name }}'"
+  }
+  IF !TEXT_MATCH($name, "^[A-Za-z0-9][A-Za-z0-9._+~-]*$") {
+    FAIL "unattachable filename in leg output: '{{ $name }}'"
+  }
+}
+
+# Single owner for branch character rules.
 FUNC VALIDATE_STAGING_BRANCH($branch: STRING): STRING {
   LET $candidate: STRING = TEXT_TRIM($branch)
   IF $candidate == "" {
@@ -65,11 +71,7 @@ FUNC VALIDATE_STAGING_BRANCH($branch: STRING): STRING {
   RETURN $candidate
 }
 
-# Staging-branch precedence: the dispatch override wins when set,
-# else the already-extracted manifest value, else the default. Both
-# inputs are plain strings; a present-but-blank manifest value must
-# fail upstream (the Rust extractor owns that check), so blank here
-# means absent, never a silent override.
+# Single owner for branch precedence.
 FUNC RESOLVE_STAGING_BRANCH($from_manifest: STRING, $override: STRING): STRING {
   LET $trimmed: STRING = TEXT_TRIM($override)
   IF $trimmed != "" {
@@ -81,4 +83,34 @@ FUNC RESOLVE_STAGING_BRANCH($from_manifest: STRING, $override: STRING): STRING {
   }
   RETURN $DEFAULT_STAGING_BRANCH
 }
-EXPORT [FUNC VALIDATE_STAGING_BRANCH, FUNC RESOLVE_STAGING_BRANCH, FUNC ASSERT_RELEASE_VERSION]
+# Single owner for release-notes writes.
+FUNC WRITE_RELEASE_NOTES($notes: STRING): VOID {
+  WORKSPACE SYSTEM
+  IF TEXT_TRIM($notes) == "" {
+    FAIL "refusing to write empty release notes"
+  }
+  LET $run_tmp: STRING = TEXT_TRIM("{{ env:RUNNER_TEMP }}")
+  IF $run_tmp == "" {
+    FAIL "RUNNER_TEMP is not set"
+  }
+  LET $out: STRING = "{{ $run_tmp }}/oxdock-release/release-notes.md"
+  LET $parent: STRING = STD::TEXT_REPLACE_REGEX($out, "[/\\\\][^/\\\\]+$", "")
+  IF $parent != $out {
+    MKDIR $parent
+  }
+  WRITE $out $notes
+}
+
+# Single owner for commit-message notes.
+FUNC GET_GIT_COMMIT_NOTES(): STRING {
+  WORKSPACE SYSTEM
+  WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+  LET $body: STRING = RUN "git log -1 --pretty=%B"
+  LET $trimmed: STRING = TEXT_TRIM($body)
+  IF $trimmed == "" {
+    FAIL "git log -1 --pretty=%B is empty"
+  }
+  RETURN $trimmed
+}
+
+EXPORT [FUNC VALIDATE_STAGING_BRANCH, FUNC RESOLVE_STAGING_BRANCH, FUNC ASSERT_RELEASE_VERSION, FUNC ASSERT_ASSET_NAME, FUNC WRITE_RELEASE_NOTES, FUNC GET_GIT_COMMIT_NOTES]

@@ -191,8 +191,36 @@ fn release_matrix_and_assets_come_from_resolve() -> Result<()> {
         "the sweep must run through oxdock with the quoted script path"
     );
     assert!(
-        text.contains("oxdock \"$NOTES_SCRIPT\""),
-        "notes must run through oxdock with the quoted script path"
+        !text.contains("STAGE_RELEASE_NOTES"),
+        "pipeline must not stage notes via --call (DO_RESOLVE owns the file)"
+    );
+    assert!(
+        !text.contains("oxdock --call GET_CHANGELOG_VERSION_NOTES"),
+        "pipeline must not chain the getter through bash (JSON quoting corrupts newlines)"
+    );
+    assert!(
+        !text.contains("oxdock --call COMPOSE_RELEASE_NOTES"),
+        "pipeline must not chain composition through bash (interpolation owns it)"
+    );
+    assert!(
+        !text.contains("oxdock --call WRITE_RELEASE_NOTES"),
+        "pipeline must not write notes via --call (DO_RESOLVE owns the file)"
+    );
+    assert!(
+        text.contains("[ \"$RELEASE_CONFIRM\" != \"$RELEASE_VERSION\" ]"),
+        "resolve must refuse a mismatched confirmation before publishing notes"
+    );
+    assert!(
+        text.contains("tr -d '[:space:]'"),
+        "resolve must fail closed on empty or whitespace-only notes"
+    );
+    assert!(
+        text.contains("name: release-notes"),
+        "resolve must upload the notes artifact for stage"
+    );
+    assert!(
+        text.contains("name: Download the release notes"),
+        "stage must download the resolve notes verbatim"
     );
     assert!(
         text.contains("if-no-files-found: error"),
@@ -244,6 +272,7 @@ fn release_engine_comes_from_one_bootstrap() -> Result<()> {
         "echo \"$CARGO_HOME/bin\" >> \"$GITHUB_PATH\"",
         "echo \"CARGO_HOME=$CARGO_HOME\" >> \"$GITHUB_ENV\"",
         "echo \"RUSTUP_HOME=$RUSTUP_HOME\" >> \"$GITHUB_ENV\"",
+        "\"refs/tags/$pin_ref\" \"refs/tags/$pin_ref^{}\"",
     ] {
         assert!(
             bootstrap.contains(required),
@@ -309,9 +338,9 @@ fn release_tag_guard_precedes_publish() -> Result<()> {
     let publish = finalize
         .find("Run the publish phase")
         .context("publish phase")?;
-    let pre_check = finalize[..publish].find("Check the tag identity").context(
-        "finalize must check tag identity before the publish phase",
-    )?;
+    let pre_check = finalize[..publish]
+        .find("Check the tag identity")
+        .context("finalize must check tag identity before the publish phase")?;
     let _ = pre_check;
     for call in [
         "oxdock --call CHECK_TAG_IDENTITY",
@@ -353,6 +382,7 @@ fn release_tag_guard_precedes_publish() -> Result<()> {
     miri,
     ignore = "reads the repository workflows and scripts from the checkout layout"
 )]
+#[cfg(feature = "markdown")]
 fn push_triggers_track_manifest_release_branch() -> Result<()> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
@@ -362,11 +392,10 @@ fn push_triggers_track_manifest_release_branch() -> Result<()> {
             .root()
             .join(".github/scripts/release/oxdock-release.oxfile")?,
     )?;
-    let parsed = oxdock_core::parse_script_with_modules_and_exports(
-        &text,
-        oxdock_core::std_module_table(),
-    )
-    .map_err(|err| anyhow::anyhow!("oxdock-release.oxfile failed to parse: {err}"))?;
+    let mut engine = oxdock_core::Engine::new();
+    engine.register_module(oxdock_markdown_plugin::module());
+    let parsed = oxdock_core::parse_script_with_modules_and_exports(&text, engine.module_table())
+        .map_err(|err| anyhow::anyhow!("oxdock-release.oxfile failed to parse: {err}"))?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let fixture = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(fixture.clone(), fixture.clone())?;
@@ -374,8 +403,16 @@ fn push_triggers_track_manifest_release_branch() -> Result<()> {
         &fixture.join("Cargo.toml")?,
         b"[workspace]\n[workspace.package]\nversion = \"1.0.0-t\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"oxdock\", \"oxdock-render\"]\n",
     )?;
+    setup.write_file(
+        &fixture.join("CHANGELOG.md")?,
+        b"# Changelog\n\n## [1.0.0-t] - 2026-12-15\n\n### Added\n\n- Thing.\n",
+    )?;
     setup.create_dir_all(&fixture.join(".github/scripts/release/helpers")?)?;
-    for name in ["release-helpers.oxfile", "rust-helpers.oxfile"] {
+    for name in [
+        "release-helpers.oxfile",
+        "rust-helpers.oxfile",
+        "changelog-helpers.oxfile",
+    ] {
         let source = resolver.read_to_string(
             &resolver
                 .root()
@@ -400,26 +437,30 @@ fn push_triggers_track_manifest_release_branch() -> Result<()> {
     setup.write_file(&entry, text.as_bytes())?;
     let mut io = oxdock_core::ExecIo::new();
     io.insert_inherit_env("STAGING_BRANCH", "");
+    io.insert_inherit_env("GITHUB_WORKSPACE", fixture.as_path().display().to_string());
     io.insert_inherit_env(
-        "GITHUB_WORKSPACE",
-        fixture.as_path().display().to_string(),
+        "RUNNER_TEMP",
+        fixture.join("runner-tmp")?.as_path().display().to_string(),
     );
+    let manager = oxdock_logic_tests::recording::RecordingManager::new();
+    manager.respond("log", "test commit\n");
     let fs: Box<dyn oxdock_fs::WorkspaceFs> =
         Box::new(PathResolver::new_guarded(fixture.clone(), fixture.clone())?);
     let (value, _) = oxdock_core::call_once(oxdock_core::CallOnceInput {
         fs,
-        process: oxdock_logic_tests::recording::RecordingManager::new(),
+        process: manager,
         pre: oxdock_core::PreRun {
             io,
-            modules: Vec::new(),
+            modules: vec![oxdock_markdown_plugin::module_with::<
+                oxdock_logic_tests::recording::RecordingManager,
+            >()],
             entry_file: Some(entry),
         },
         parsed: &parsed,
         func: "DO_RESOLVE",
         args: Vec::new(),
     })?;
-    let plan: serde_json::Value =
-        serde_json::from_str(&oxdock_core::call_result_json(&value)?)?;
+    let plan: serde_json::Value = serde_json::from_str(&oxdock_core::call_result_json(&value)?)?;
     let branch = plan["staging_branch"]
         .as_str()
         .context("resolve must return a staging branch")?;
@@ -486,7 +527,8 @@ fn release_sweep_uses_find_not_glob() -> Result<()> {
         !body.contains("target/artifacts"),
         "the sweep must not touch the workspace: {body:.200}"
     );
-    // Script-owned checks live in the oxfile, not the YAML.
+    // Script-owned checks live in the oxfile and the shared
+    // asset-name gate, never in the YAML.
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
@@ -498,11 +540,25 @@ fn release_sweep_uses_find_not_glob() -> Result<()> {
         "filename collision across legs",
         "unexpected entry under by-leg",
         "leg staged no files",
-        "unattachable filename",
+        "REL::ASSERT_ASSET_NAME",
     ] {
         assert!(
             sweep.contains(needle),
             "sweep script must fail closed on {needle:?}"
+        );
+    }
+    let helper_path = resolver
+        .root()
+        .join(".github/scripts/release/helpers/release-helpers.oxfile")?;
+    let helper = resolver.read_to_string(&helper_path)?;
+    for needle in [
+        "reserved filename",
+        "non-bare filename",
+        "unattachable filename",
+    ] {
+        assert!(
+            helper.contains(needle),
+            "the shared asset-name gate must fail closed on {needle:?}"
         );
     }
     assert!(
@@ -744,13 +800,16 @@ fn release_staging_stays_out_of_workspace() -> Result<()> {
     for staged in [
         "path: ${{ runner.temp }}/oxdock-release/artifacts",
         "OUT_DIR: ${{ runner.temp }}/oxdock-release/artifacts",
-        "RELEASE_NOTES_OUT: ${{ runner.temp }}/oxdock-release/release-notes.md",
     ] {
         assert!(
             text.contains(staged),
             "prepare must stage via the runner-temp dir: {staged}"
         );
     }
+    assert!(
+        !text.contains("RELEASE_NOTES_OUT"),
+        "no custom notes path env: DO_RESOLVE owns the fixed runner-temp file"
+    );
     assert!(
         !text.contains("OXDOCK_ARTIFACT_OUT"),
         "no magic outbox env: the out dir rides as a call arg"
@@ -759,9 +818,15 @@ fn release_staging_stays_out_of_workspace() -> Result<()> {
     // staging into the next: every job that touches the staging
     // dir clears it right after moving the pipeline checkout in.
     assert_eq!(
-        text.matches("rm -rf \"$RUNNER_TEMP/oxdock-release\"").count(),
-        3,
-        "validate, build, and stage must each clear stale staging"
+        text.matches("rm -rf \"$RUNNER_TEMP/oxdock-release\"")
+            .count(),
+        4,
+        "resolve, validate, build, and stage must each clear stale staging"
+    );
+    let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
+    assert!(
+        finalize.contains("rm -rf \"$STAGING_DIR\""),
+        "finalize must clear stale staging before fetching release-bundle"
     );
     Ok(())
 }
@@ -907,10 +972,7 @@ fn release_finalize_is_composite() -> Result<()> {
         "Confirm the tag identity",
         "Create the GitHub release",
     ] {
-        assert!(
-            text.contains(step),
-            "finalize must own the {step} step"
-        );
+        assert!(text.contains(step), "finalize must own the {step} step");
     }
     for input in [
         "version:",
@@ -922,7 +984,10 @@ fn release_finalize_is_composite() -> Result<()> {
         "pipeline_sha:",
         "commit_sha:",
     ] {
-        assert!(text.contains(input), "finalize must declare the {input} input");
+        assert!(
+            text.contains(input),
+            "finalize must declare the {input} input"
+        );
     }
     assert!(
         text.contains("git rev-parse HEAD"),
@@ -986,7 +1051,9 @@ fn release_caller_wires_prepare_to_finalize() -> Result<()> {
         );
     }
     assert!(
-        text.matches("release_oxfile: \".github/scripts/release/oxdock-release.oxfile\"").count() >= 2,
+        text.matches("release_oxfile: \".github/scripts/release/oxdock-release.oxfile\"")
+            .count()
+            >= 2,
         "the caller must name its checked-in release script in both prepare and finalize"
     );
     Ok(())
@@ -1143,16 +1210,25 @@ fn release_bundle_stays_verified_and_lean() -> Result<()> {
     );
     let gates = read_repo(".github/scripts/gha-finalize.oxfile")?;
     for needle in [
-        "release-notes.md missing or empty",
-        "swept-assets.txt missing or empty",
-        "SHA256SUMS missing or empty",
-        "sha256sum -c --strict",
-        "swept asset",
+        "release-notes.md missing from the bundle",
+        "release-notes.md is empty",
+        "swept-assets.txt missing from the bundle",
+        "SHA256SUMS missing from the bundle",
+        "checksum mismatch",
+        "has no checksum",
+        "was never swept",
+        "outside the swept set",
         "swept-assets.txt and SHA256SUMS list different files",
     ] {
         assert!(
             gates.contains(needle),
             "the verify entry must fail closed on {needle:?}"
+        );
+    }
+    for banned in ["sha256sum", "sort -u", "cut -c", "test -s", "test -f"] {
+        assert!(
+            !gates.contains(banned),
+            "the verify entry must not shell out: {banned}"
         );
     }
     let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
@@ -1166,13 +1242,23 @@ fn release_bundle_stays_verified_and_lean() -> Result<()> {
         "the shared script must delete-then-create for resume safety"
     );
     assert!(
-        gates.contains("gh release create"),
-        "the shared script must own release creation"
+        gates.contains("\"gh\", \"release\", \"create\""),
+        "the notes-only path stays argv-form with one element per path"
+    );
+    assert!(
+        gates.contains("swept-assets.txt") && gates.contains("\"$@\""),
+        "the artifact path reads the validated list through ENV positional params"
+    );
+    assert!(
+        !gates.contains("assets=(") && !gates.contains("${assets[@]}"),
+        "no bash arrays in /bin/sh (dash rejects them after publish)"
+    );
+    assert!(
+        !gates.contains("$assets"),
+        "no nested LIST<STRING> may ride inside RUN [...] (no argv spread in the DSL)"
     );
     assert_eq!(
-        finalize
-            .matches("oxdock --call VERIFY_BUNDLE")
-            .count(),
+        finalize.matches("oxdock --call VERIFY_BUNDLE").count(),
         2,
         "finalize must call the verify entry twice (pre-publish and post-publish)"
     );

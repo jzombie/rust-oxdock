@@ -1,0 +1,103 @@
+// Changelog section reader. Optional helper for repos with CHANGELOG.md.
+INHERIT_ENV [GITHUB_WORKSPACE]
+IMPORT [STD, MARKDOWN]
+
+// Single owner for changelog extraction.
+FUNC GET_CHANGELOG_VERSION_NOTES($version: STRING): STRING {
+  WORKSPACE SYSTEM
+  WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+  IF $version == "" {
+    FAIL "version is empty"
+  }
+  LET $log: STRING = READ "CHANGELOG.md"
+  LET $notes: STRING = MARKDOWN::SECTION($log, "[{{ $version }}]")
+  IF $notes == "" {
+    FAIL "CHANGELOG has no [{{ $version }}] section"
+  }
+  LET $note_lines: LIST<STRING> = TEXT_LINES($notes)
+  IF LEN($note_lines) == 0 {
+    FAIL "CHANGELOG [{{ $version }}] section is empty"
+  }
+  LET $note_head: STRING = TEXT_TRIM($note_lines.0)
+  IF !TEXT_MATCH($note_head, "^#+ \\[") {
+    FAIL "CHANGELOG section must open with a markdown heading: {{ $note_head }}"
+  }
+  IF !CONTAINS($note_head, "[{{ $version }}]") {
+    FAIL "CHANGELOG heading must name [{{ $version }}]: {{ $note_head }}"
+  }
+  IF TEXT_TRIM($notes) == $note_head {
+    FAIL "CHANGELOG [{{ $version }}] section has no body"
+  }
+  IF !TEXT_MATCH($note_head, "\\] - [0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$") {
+    FAIL "CHANGELOG [{{ $version }}] heading must end with ' - YYYY-MM-DD' (no TBD): {{ $note_head }}"
+  }
+  LET $date_caps: LIST<STRING> = TEXT_EXTRACT($note_head, " ([0-9]{4})-([0-9]{2})-([0-9]{2})$")
+  IF LEN($date_caps) != 4 {
+    FAIL "CHANGELOG [{{ $version }}] heading carries no parseable date: {{ $note_head }}"
+  }
+  LET $year_raw: STRING = $date_caps.1
+  LET $month: STRING = $date_caps.2
+  LET $day: STRING = $date_caps.3
+  LET $stripped: STRING = STD::TEXT_REPLACE_REGEX($note_head, "^#+ ", "")
+  IF $stripped != "[{{ $version }}] - {{ $year_raw }}-{{ $month }}-{{ $day }}" {
+    FAIL "CHANGELOG heading must be exactly '[{{ $version }}] - YYYY-MM-DD' (got '{{ $note_head }}')"
+  }
+  LET $year: INT = INT($year_raw)
+  IF $year < 2020 {
+    FAIL "CHANGELOG [{{ $version }}] year {{ $year_raw }} is implausible (want 2020-2100): {{ $note_head }}"
+  }
+  IF $year > 2100 {
+    FAIL "CHANGELOG [{{ $version }}] year {{ $year_raw }} is implausible (want 2020-2100): {{ $note_head }}"
+  }
+  IF $month == "02" {
+    IF $day == "30" {
+      FAIL "CHANGELOG [{{ $version }}] date has no February 30: {{ $note_head }}"
+    }
+    IF $day == "31" {
+      FAIL "CHANGELOG [{{ $version }}] date has no February 31: {{ $note_head }}"
+    }
+    IF $day == "29" {
+      LET $q4: INT = $year / 4
+      LET $r4: INT = $year - $q4 * 4
+      LET $q100: INT = $year / 100
+      LET $r100: INT = $year - $q100 * 100
+      LET $q400: INT = $year / 400
+      LET $r400: INT = $year - $q400 * 400
+      LET $leap: BOOL = false
+      IF $r4 == 0 {
+        $leap = true
+      }
+      IF $r100 == 0 {
+        $leap = false
+      }
+      IF $r400 == 0 {
+        $leap = true
+      }
+      IF !$leap {
+        FAIL "CHANGELOG [{{ $version }}] date {{ $year_raw }}-02-29 is not a leap year: {{ $note_head }}"
+      }
+    }
+  } ELSE {
+    LET $short: BOOL = false
+    IF $month == "04" {
+      $short = true
+    }
+    IF $month == "06" {
+      $short = true
+    }
+    IF $month == "09" {
+      $short = true
+    }
+    IF $month == "11" {
+      $short = true
+    }
+    IF $short {
+      IF $day == "31" {
+        FAIL "CHANGELOG [{{ $version }}] month {{ $month }} has only 30 days: {{ $note_head }}"
+      }
+    }
+  }
+  RETURN $notes
+}
+
+EXPORT [FUNC GET_CHANGELOG_VERSION_NOTES]

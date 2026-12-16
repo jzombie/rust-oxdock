@@ -12,13 +12,19 @@
 # `oxdock --call`. Entries take typed arguments and return typed
 # values; the pipeline owns GITHUB_OUTPUT (the contract gate
 # writes it from RESOLVE_JSON).
-INHERIT_ENV [GITHUB_WORKSPACE, STAGING_BRANCH]
-IMPORT [STD, "helpers/rust-helpers.oxfile" AS RUST, "../helpers/cargo-helpers.oxfile" AS CARGO]
+INHERIT_ENV [GITHUB_WORKSPACE, STAGING_BRANCH, RUNNER_TEMP]
+IMPORT [STD, "helpers/rust-helpers.oxfile" AS RUST, "../helpers/cargo-helpers.oxfile" AS CARGO, "helpers/release-helpers.oxfile" AS REL, "helpers/changelog-helpers.oxfile" AS CHANGELOG]
 IMPORT [TYPE LEG, TYPE PLAN FROM "helpers/rust-helpers.oxfile"]
 EXPORT [FUNC DO_RESOLVE, FUNC DO_BUILD, FUNC DO_PUBLISH]
 
 WORKSPACE SYSTEM
 WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+
+FUNC COMPOSE_RELEASE_NOTES(): STRING {
+  LET $version: STRING = CARGO::MANIFEST_VERSION()
+  LET $changelog: STRING = CHANGELOG::GET_CHANGELOG_VERSION_NOTES($version)
+  RETURN $changelog
+}
 
 # Installer leg name, the single owner behind the installer copy
 # gate in DO_BUILD: the first resolved product on the first
@@ -36,15 +42,24 @@ FUNC INSTALLER_LEG_NAME(): STRING {
   RETURN "{{ $bin }}-{{ $triple }}"
 }
 
-# Resolve: declare WHAT ships. Version, staging branch, bins, and
-# targets all come from the manifest (plus the dispatch input);
-# legs are built from the resolved bins and targets above.
+# Resolve: declare WHAT ships.
 FUNC DO_RESOLVE(): PLAN {
   LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
   LET $bins: LIST<STRING> = RUST::RESOLVE_BINS($manifest, "", true)
   LET $specs: LIST<STRING> = RUST::RELEASE_TARGETS($manifest, "")
+  LET $version: STRING = CARGO::MANIFEST_VERSION()
+
+  LET $release_notes: STRING = COMPOSE_RELEASE_NOTES()
+  ECHO_STDERR """
+    Release notes
+    =============
+    {{ $release_notes }}
+    """
+
+  REL::WRITE_RELEASE_NOTES($release_notes)
+
   RETURN {
-    version: CARGO::MANIFEST_VERSION(),
+    version: $version,
     staging_branch: RUST::STAGING_BRANCH($manifest, "{{ env:STAGING_BRANCH }}"),
     legs: RUST::BUILD_LEGS($bins, $specs, true)
   }

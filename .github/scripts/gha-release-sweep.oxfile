@@ -14,7 +14,7 @@
 # right after this script for determinism (the DSL has no string
 # sort; ordering comparisons require Int/Float).
 INHERIT_ENV [RESOLVE_MATRIX_JSON, BY_LEG_DIR, ARTIFACT_DIR, SWEEP_LIST]
-IMPORT [STD]
+IMPORT [STD, "release/helpers/release-helpers.oxfile" AS REL]
 
 WORKSPACE SYSTEM
 
@@ -130,15 +130,7 @@ FOR $leg: MAP<ANY> IN $legs {
       FAIL "unexpected non-regular entry in leg output: '{{ $f }}'"
     }
     LET $base: STRING = PATH_BASE($f)
-    IF $base == "SHA256SUMS" {
-      FAIL "reserved filename in leg output: '{{ $base }}'"
-    }
-    IF CONTAINS($base, "..") {
-      FAIL "non-bare filename in leg output: '{{ $base }}'"
-    }
-    IF !TEXT_MATCH($base, "^[A-Za-z0-9][A-Za-z0-9._+~-]*$") {
-      FAIL "unattachable filename in leg output: '{{ $base }}'"
-    }
+    REL::ASSERT_ASSET_NAME($base)
     FOR $s: STRING IN $seen {
       IF $s == $base {
         FAIL "filename collision across legs: '{{ $base }}'"

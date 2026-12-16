@@ -81,6 +81,7 @@ runs:
         HAS_ARTIFACTS: ${{ inputs.has_artifacts }}
         RELEASE_VERSION: ${{ inputs.version }}
         EXPECTED_SHA: ${{ inputs.commit_sha }}
+        WANT_BRANCH: ${{ inputs.staging_branch }}
         PIN_REF: ${{ inputs.pipeline_ref }}
         PIPELINE_SHA: ${{ inputs.pipeline_sha }}
       run: |
@@ -97,8 +98,20 @@ runs:
           echo "pipeline_ref is empty: refusing to bootstrap an unpinned engine" >&2
           exit 1
         fi
+        if [[ "$PIN_REF" == *$'\n'* || "$PIN_REF" == *$'\r'* || "$PIN_REF" == *..* || "$PIN_REF" == *//* || "$PIN_REF" == -* || "$PIN_REF" == .* || "$PIN_REF" == /* || "$PIN_REF" == */ || "$PIN_REF" == *. || "$PIN_REF" == */.* || "$PIN_REF" == *./* || "$PIN_REF" =~ \.lock(/|$) || ! "$PIN_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+          echo "pipeline_ref must be a plain tag or branch name: got '$PIN_REF'" >&2
+          exit 1
+        fi
         if [[ ! "$PIPELINE_SHA" =~ ^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$ ]]; then
           echo "pipeline_sha must be a 40-char (or 64-char) commit SHA: got '$PIPELINE_SHA'" >&2
+          exit 1
+        fi
+        if [ -z "$WANT_BRANCH" ]; then
+          echo "staging_branch is empty: refusing to guess" >&2
+          exit 1
+        fi
+        if [[ "$WANT_BRANCH" == *$'\n'* || "$WANT_BRANCH" == *$'\r'* || "$WANT_BRANCH" == *..* || "$WANT_BRANCH" == *//* || "$WANT_BRANCH" == -* || "$WANT_BRANCH" == .* || "$WANT_BRANCH" == /* || "$WANT_BRANCH" == */ || "$WANT_BRANCH" == *. || "$WANT_BRANCH" == */.* || "$WANT_BRANCH" == *./* || "$WANT_BRANCH" =~ \.lock(/|$) || ! "$WANT_BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+          echo "staging_branch must be a plain branch name: got '$WANT_BRANCH'" >&2
           exit 1
         fi
         if [[ "$RELEASE_VERSION" == *$'\n'* || "$RELEASE_VERSION" == *$'\r'* || ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]; then
@@ -131,10 +144,13 @@ runs:
         fi
 
     # Engine provenance matches prepare: the published binary at the
-    # pin when the ref has a release, else a source build from the
-    # pipeline checkout. Static `uses:` steps work in composite
-    # actions, so the pipeline checkout arrives via checkout (no
-    # credentials persist) and moves under RUNNER_TEMP right away.
+    # pin when the ref still points at the pinned SHA, else a source
+    # build from the pipeline checkout. Static `uses:` steps work in
+    # composite actions, so the pipeline checkout arrives via
+    # checkout (no credentials persist) and moves under RUNNER_TEMP
+    # right away. The SHA check closes the approval-wait TOCTOU: a
+    # tag that moved while `environment: release` waited never
+    # smuggles an unapproved binary into the secret-bearing job.
     - name: Checkout pipeline source
       uses: actions/checkout@v6
       with:
@@ -148,11 +164,12 @@ runs:
       env:
         GH_TOKEN: ${{ github.token }}
         PIN_REF: ${{ inputs.pipeline_ref }}
+        PIPELINE_SHA: ${{ inputs.pipeline_sha }}
       run: |
         set -euo pipefail
         rm -rf "$RUNNER_TEMP/oxdock-pipeline"
         mv .oxdock-pipeline-tmp "$RUNNER_TEMP/oxdock-pipeline"
-        bash "$RUNNER_TEMP/oxdock-pipeline/.github/scripts/bootstrap-engine.sh" "$RUNNER_TEMP/oxdock-pipeline" "$PIN_REF"
+        bash "$RUNNER_TEMP/oxdock-pipeline/.github/scripts/bootstrap-engine.sh" "$RUNNER_TEMP/oxdock-pipeline" "$PIN_REF" "$PIPELINE_SHA"
         echo "PIPELINE_DIR=$RUNNER_TEMP/oxdock-pipeline" >> "$GITHUB_ENV"
 
     # The verified bundle: the staging dir itself (release notes and

@@ -247,8 +247,9 @@ jobs:
 
       # Pre-DSL kernel: no oxdock leg can run before an engine
       # exists on a fresh runner. Provenance is the pipeline
-      # itself: the published binary at the pin when the ref has a
-      # release, else a source build from the pipeline checkout.
+      # itself: the published binary at the pin when the ref still
+      # points at the pinned SHA, else a source build from the
+      # pipeline checkout.
       # Never the caller's checkout build. Why bash instead of
       # `uses: jzombie/rust-oxdock@<pin>`: the pin is derived at
       # runtime from GITHUB_WORKFLOW_REF and `uses:` takes no
@@ -259,8 +260,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PIN_REF: ${{ steps.pin.outputs.ref }}
+          PIPELINE_SHA: ${{ steps.pin-sha.outputs.sha }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF"
+        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
 
       # Custom downstream script wins when set and present in the
       # caller checkout; else OxDock's own release file from the
@@ -291,6 +293,8 @@ jobs:
           SCRIPT_PATH: ${{ steps.script.outputs.path }}
         run: |
           set -euo pipefail
+          rm -rf "$RUNNER_TEMP/oxdock-release"
+          mkdir -p "$RUNNER_TEMP/oxdock-release"
           resolve_json="$(oxdock --call DO_RESOLVE "$SCRIPT_PATH")"
           {
             echo "resolve_json<<RESOLVE_JSON_EOF"
@@ -311,6 +315,38 @@ jobs:
           GITHUB_WORKSPACE: ${{ github.workspace }}
           SCRIPT_PATH: ${{ env.PIPELINE_DIR }}/.github/scripts/gha-release-contract.oxfile
         run: oxdock "$SCRIPT_PATH"
+
+      - name: Check confirmation and stage notes
+        shell: bash
+        env:
+          RELEASE_CONFIRM: ${{ inputs.confirm_version }}
+          RELEASE_VERSION: ${{ steps.contract.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$RELEASE_CONFIRM" != "$RELEASE_VERSION" ]; then
+            echo "confirm_version '$RELEASE_CONFIRM' does not match resolved version '$RELEASE_VERSION'" >&2
+            exit 1
+          fi
+          if [ ! -f "$RUNNER_TEMP/oxdock-release/release-notes.md" ] || [ -z "$(tr -d '[:space:]' < "$RUNNER_TEMP/oxdock-release/release-notes.md")" ]; then
+            echo "DO_RESOLVE did not write non-empty release notes" >&2
+            exit 1
+          fi
+          (cd "$RUNNER_TEMP/oxdock-release" && sha256sum release-notes.md | cut -d' ' -f1 > release-notes.sha256)
+          cat "$RUNNER_TEMP/oxdock-release/release-notes.md"
+          {
+            echo "## Release notes"
+            echo ""
+            cat "$RUNNER_TEMP/oxdock-release/release-notes.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the release notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: |
+            ${{ runner.temp }}/oxdock-release/release-notes.md
+            ${{ runner.temp }}/oxdock-release/release-notes.sha256
+          if-no-files-found: error
 
       # Plan summary: the whole release on one screen before the
       # matrix burns any time. Same output on dry runs and real
@@ -376,8 +412,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PIN_REF: ${{ needs.resolve.outputs.pipeline_ref }}
+          PIPELINE_SHA: ${{ needs.resolve.outputs.pipeline_sha }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF"
+        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
 
       # Real publishes run from the staging branch, enforced before
       # the matrix so a wrong branch fails fast. Dry runs skip it.
@@ -411,42 +448,6 @@ jobs:
           GITHUB_WORKSPACE: ${{ github.workspace }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
         run: oxdock --call CHECK_TAG_IDENTITY "$PIPELINE_DIR/.github/scripts/gha-finalize.oxfile" -- "$RELEASE_VERSION"
-
-      # Confirmation and CHANGELOG gates: the dispatched version must
-      # equal the resolved version and its CHANGELOG section must
-      # carry a real calendar date, before the matrix burns any time.
-      - name: Check confirmation and release notes
-        shell: bash
-        env:
-          RELEASE_CONFIRM: ${{ inputs.confirm_version }}
-          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
-          GITHUB_WORKSPACE: ${{ github.workspace }}
-          RELEASE_NOTES_OUT: ${{ runner.temp }}/oxdock-release/release-notes.md
-          NOTES_SCRIPT: ${{ env.PIPELINE_DIR }}/.github/scripts/gha-release-notes.oxfile
-        run: oxdock "$NOTES_SCRIPT"
-
-      # Early changelog preview: the notes gate already passed, so
-      # reviewers can read exactly what the GitHub release will say
-      # before the matrix burns any time.
-      - name: Preview the release notes
-        shell: bash
-        env:
-          RELEASE_NOTES_OUT: ${{ runner.temp }}/oxdock-release/release-notes.md
-        run: |
-          set -euo pipefail
-          cat "$RELEASE_NOTES_OUT"
-          {
-            echo "## Release notes"
-            echo ""
-            cat "$RELEASE_NOTES_OUT"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload the release notes preview
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-notes
-          path: ${{ runner.temp }}/oxdock-release/release-notes.md
-          if-no-files-found: error
 
   build:
     name: build ${{ matrix.leg.name }}
@@ -493,8 +494,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PIN_REF: ${{ needs.resolve.outputs.pipeline_ref }}
+          PIPELINE_SHA: ${{ needs.resolve.outputs.pipeline_sha }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF"
+        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
 
       - name: Pick the release script
         id: script
@@ -589,8 +591,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PIN_REF: ${{ needs.resolve.outputs.pipeline_ref }}
+          PIPELINE_SHA: ${{ needs.resolve.outputs.pipeline_sha }}
           PIPELINE_DIR: ${{ env.PIPELINE_DIR }}
-        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF"
+        run: bash "$PIPELINE_DIR/.github/scripts/bootstrap-engine.sh" "$PIPELINE_DIR" "$PIN_REF" "$PIPELINE_SHA"
 
       # Sweep the staged artifacts: every leg named in the matrix must
       # have arrived as a directory with at least one regular file,
@@ -645,19 +648,14 @@ jobs:
           cat "$CHECKSUMS_FILE"
           rm -f "$tmp"
 
-      # Release notes land in the staging dir (outside the
-      # checkout) so the notes file never trips clean-tree publish
-      # guards or npm packing. Notes ride the bundle so finalize
-      # attaches the exact text validate approved.
-      - name: Write the release notes
-        shell: bash
-        env:
-          RELEASE_CONFIRM: ${{ inputs.confirm_version }}
-          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
-          GITHUB_WORKSPACE: ${{ github.workspace }}
-          RELEASE_NOTES_OUT: ${{ runner.temp }}/oxdock-release/release-notes.md
-          NOTES_SCRIPT: ${{ env.PIPELINE_DIR }}/.github/scripts/gha-release-notes.oxfile
-        run: oxdock "$NOTES_SCRIPT"
+      # Notes ride from resolve verbatim: download the exact
+      # release-notes.md and digest DO_RESOLVE wrote, so the bundle
+      # carries approved text without re-reading CHANGELOG.
+      - name: Download the release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/oxdock-release
 
       # Dry-run preview: notes plus the exact asset list, so
       # reviewers see what a real run would ship.
@@ -667,10 +665,9 @@ jobs:
         env:
           HAS_ARTIFACTS: ${{ needs.resolve.outputs.has_artifacts }}
           ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
-          RELEASE_NOTES_OUT: ${{ runner.temp }}/oxdock-release/release-notes.md
         run: |
           set -euo pipefail
-          cat "$RELEASE_NOTES_OUT"
+          cat "$RUNNER_TEMP/oxdock-release/release-notes.md"
           if [ "$HAS_ARTIFACTS" = "true" ]; then
             echo "--- staged assets:"
             ls "$ARTIFACT_DIR"

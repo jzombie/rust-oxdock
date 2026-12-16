@@ -1,56 +1,185 @@
 # Finalize gates, pipeline-owned: bundle verification, tag
 # identity, tagging, and GitHub release creation. Each FUNC runs on
 # the pinned engine via `oxdock --call`, after the bundle arrives.
-# Git, gh, sort, and sha256sum stay the transport: each FUNC shells
-# to them and fails closed, so the orchestration is unit-testable.
-# Single owner: prepare's validate and finalize both call
-# CHECK_TAG_IDENTITY here, and both verify steps call VERIFY_BUNDLE
-# here. The pre-engine gates (pin, polarity, staging branch) stay
-# bash: they must fail fast before the pipeline checkout exists.
+# Git and gh stay the transport for tagging and release creation;
+# every bundle byte is checked natively first, so hostile
+# filenames can never reach a shell. Single owner: prepare's
+# validate and finalize both call CHECK_TAG_IDENTITY here, and both
+# verify steps call VERIFY_BUNDLE here. The pre-engine gates (pin,
+# polarity, staging branch) stay bash: they must fail fast before
+# the pipeline checkout exists.
 INHERIT_ENV [GITHUB_WORKSPACE, GH_TOKEN]
 IMPORT [STD, "release/helpers/release-helpers.oxfile" AS REL]
+
+WORKSPACE SYSTEM
 
 # Bundle verification, before anything irreversible and again
 # after publish before tagging: a corrupt download fails here
 # instead of publishing unverified artifacts, and a publish phase
-# that mutates the artifact dir aborts before a tag can orphan.
-# Runs on dry runs and live runs alike. Requires non-empty notes,
-# asset list, and checksums; every swept name present on disk;
-# `sha256sum -c --strict` green; and exact set parity between
-# swept-assets.txt and SHA256SUMS. Sorting and hashing stay shell
-# (the DSL has no string sort); the checks and compares are oxdock.
+# that mutates the staging dir aborts before a tag can orphan.
+# Runs on dry runs and live runs alike. Fully native: notes, list,
+# and checksums read through workspace primitives, names validate
+# through REL::ASSERT_ASSET_NAME, digests compare through
+# HASH_SHA256, and the on-disk set enumerates through GLOB, so no
+# bundle byte ever interpolates into a shell word. Requires
+# non-empty notes pinned by the recorded digest, a non-empty asset
+# list with no blanks or duplicates, every swept name present as a
+# file whose bytes match SHA256SUMS, exact two-way set parity
+# between the list and the checksums, and no extra files on disk.
+# Staging paths ride as STRING, never PATH: the bundle lives
+# under RUNNER_TEMP outside GITHUB_WORKSPACE.
 FUNC VERIFY_BUNDLE($staging_dir: STRING, $artifact_dir: STRING, $want_artifacts: BOOL): VOID {
   WORKSPACE SYSTEM
   WORKDIR "{{ env:GITHUB_WORKSPACE }}"
-  LET $notes_probe: STRING = RUN 'test -s "{{ $staging_dir }}/release-notes.md" || printf NOTES_ABSENT'
-  IF $notes_probe != "" {
-    FAIL "release-notes.md missing or empty in the bundle: refusing to publish"
+  LET $notes: STRING = PATH_JOIN($staging_dir, "release-notes.md")
+  IF !IS_FILE($notes) {
+    FAIL "release-notes.md missing from the bundle: refusing to publish"
   }
-  IF $want_artifacts {
-    LET $list_probe: STRING = RUN 'test -s "{{ $staging_dir }}/swept-assets.txt" || printf LIST_ABSENT'
-    IF $list_probe != "" {
-      FAIL "swept-assets.txt missing or empty in the bundle: refusing to publish"
+  LET $notes_text: STRING = READ $notes
+  IF TEXT_TRIM($notes_text) == "" {
+    FAIL "release-notes.md is empty in the bundle: refusing to publish"
+  }
+  LET $digest_path: STRING = PATH_JOIN($staging_dir, "release-notes.sha256")
+  IF !IS_FILE($digest_path) {
+    FAIL "release-notes.sha256 missing from the bundle: refusing to publish"
+  }
+  LET $recorded: STRING = READ $digest_path
+  LET $want_digest: STRING = TEXT_TRIM($recorded)
+  IF !TEXT_MATCH($want_digest, "^[0-9a-f]{64}$") {
+    FAIL "release-notes.sha256 is malformed: refusing to publish"
+  }
+  IF HASH_SHA256($notes) != $want_digest {
+    FAIL "release-notes.md changed since the bundle was staged: refusing to publish"
+  }
+  LET $list_path: STRING = PATH_JOIN($staging_dir, "swept-assets.txt")
+  LET $sums_path: STRING = PATH_JOIN($staging_dir, "SHA256SUMS")
+  LET $disk_files: LIST<STRING> = []
+  IF IS_DIR($artifact_dir) {
+    LET $dir_rel: STRING = STD::TEXT_REPLACE_REGEX("{{ $artifact_dir }}", "^/+", "")
+    FOR $e: STRING IN GLOB("{{ $artifact_dir }}/*") {
+      LIST_APPEND $disk_files $e
     }
-    LET $sums_probe: STRING = RUN 'test -s "{{ $staging_dir }}/SHA256SUMS" || printf SUMS_ABSENT'
-    IF $sums_probe != "" {
-      FAIL "SHA256SUMS missing or empty in the bundle: refusing to publish"
-    }
-    LET $raw: STRING = RUN cat "{{ $staging_dir }}/swept-assets.txt"
-    FOR $name: STRING IN TEXT_LINES($raw) {
-      IF $name != "" {
-        LET $hit: STRING = RUN 'test -f "{{ $artifact_dir }}/{{ $name }}" || printf ASSET_ABSENT'
-        IF $hit != "" {
-          FAIL "swept asset '{{ $name }}' missing on disk: refusing to publish"
+    FOR $e: STRING IN GLOB("{{ $artifact_dir }}/.*") {
+      LET $b: STRING = PATH_BASE($e)
+      IF $b != "." {
+        IF $b != ".." {
+          IF $e != $dir_rel {
+            LET $seen: BOOL = false
+            FOR $s: STRING IN $disk_files {
+              IF $s == $e {
+                $seen = true
+              }
+            }
+            IF !$seen {
+              LIST_APPEND $disk_files $e
+            }
+          }
         }
       }
     }
-    RUN 'cd "{{ $artifact_dir }}" && sha256sum -c --strict "{{ $staging_dir }}/SHA256SUMS"'
-    LET $swept_raw: STRING = RUN 'LC_ALL=C sort -u "{{ $staging_dir }}/swept-assets.txt"'
-    LET $names_raw: STRING = RUN 'cut -c67- "{{ $staging_dir }}/SHA256SUMS" | LC_ALL=C sort -u'
-    LET $swept_names: STRING = TEXT_TRIM($swept_raw)
-    LET $sums_names: STRING = TEXT_TRIM($names_raw)
-    IF $swept_names != $sums_names {
+  }
+  IF $want_artifacts {
+    IF !IS_FILE($list_path) {
+      FAIL "swept-assets.txt missing from the bundle: refusing to publish"
+    }
+    LET $raw_read: STRING = READ $list_path
+    LET $raw: STRING = TEXT_TRIM($raw_read)
+    IF $raw == "" {
+      FAIL "swept-assets.txt is empty in the bundle: refusing to publish"
+    }
+    IF !IS_FILE($sums_path) {
+      FAIL "SHA256SUMS missing from the bundle: refusing to publish"
+    }
+    LET $sums_read: STRING = READ $sums_path
+    LET $sums_raw: STRING = TEXT_TRIM($sums_read)
+    IF $sums_raw == "" {
+      FAIL "SHA256SUMS is empty in the bundle: refusing to publish"
+    }
+    LET $swept: LIST<STRING> = []
+    FOR $name: STRING IN TEXT_LINES($raw) {
+      REL::ASSERT_ASSET_NAME($name)
+      FOR $have: STRING IN $swept {
+        IF $have == $name {
+          FAIL "duplicate swept asset '{{ $name }}': refusing to publish"
+        }
+      }
+      IF !IS_FILE(PATH_JOIN($artifact_dir, $name)) {
+        FAIL "swept asset '{{ $name }}' missing on disk: refusing to publish"
+      }
+      LIST_APPEND $swept $name
+    }
+    LET $hashed: LIST<STRING> = []
+    FOR $line: STRING IN TEXT_LINES($sums_raw) {
+      LET $caps: LIST<STRING> = TEXT_EXTRACT($line, "^([0-9a-f]{64})  (.+)$")
+      IF LEN($caps) != 3 {
+        FAIL "malformed SHA256SUMS line: refusing to publish"
+      }
+      LET $digest: STRING = $caps.1
+      LET $fname: STRING = $caps.2
+      REL::ASSERT_ASSET_NAME($fname)
+      FOR $have: STRING IN $hashed {
+        IF $have == $fname {
+          FAIL "duplicate SHA256SUMS entry '{{ $fname }}': refusing to publish"
+        }
+      }
+      LIST_APPEND $hashed $fname
+      LET $disk: STRING = PATH_JOIN($artifact_dir, $fname)
+      IF !IS_FILE($disk) {
+        FAIL "hashed asset '{{ $fname }}' missing on disk: refusing to publish"
+      }
+      IF HASH_SHA256($disk) != $digest {
+        FAIL "checksum mismatch for '{{ $fname }}': refusing to publish"
+      }
+    }
+    IF LEN($swept) != LEN($hashed) {
       FAIL "swept-assets.txt and SHA256SUMS list different files: refusing to publish"
+    }
+    FOR $name: STRING IN $swept {
+      LET $found: BOOL = false
+      FOR $entry: STRING IN $hashed {
+        IF $entry == $name {
+          $found = true
+        }
+      }
+      IF !$found {
+        FAIL "swept asset '{{ $name }}' has no checksum: refusing to publish"
+      }
+    }
+    FOR $entry: STRING IN $hashed {
+      LET $found: BOOL = false
+      FOR $name: STRING IN $swept {
+        IF $name == $entry {
+          $found = true
+        }
+      }
+      IF !$found {
+        FAIL "checksum entry '{{ $entry }}' was never swept: refusing to publish"
+      }
+    }
+    IF LEN($disk_files) != LEN($swept) {
+      FAIL "artifact dir holds files outside the swept set: refusing to publish"
+    }
+    FOR $e: STRING IN $disk_files {
+      LET $b: STRING = PATH_BASE($e)
+      LET $known: BOOL = false
+      FOR $name: STRING IN $swept {
+        IF $name == $b {
+          $known = true
+        }
+      }
+      IF !$known {
+        FAIL "unexpected file '{{ $b }}' in the artifact dir: refusing to publish"
+      }
+    }
+  } ELSE {
+    IF EXISTS($list_path) {
+      FAIL "swept-assets.txt present on a notes-only run: refusing to publish"
+    }
+    IF EXISTS($sums_path) {
+      FAIL "SHA256SUMS present on a notes-only run: refusing to publish"
+    }
+    IF LEN($disk_files) != 0 {
+      FAIL "artifact dir is not empty on a notes-only run: refusing to publish"
     }
   }
 }
@@ -111,37 +240,55 @@ FUNC CONFIRM_TAG_IDENTITY($version: STRING): VOID {
   }
 }
 
-# GitHub release creation: deleting any existing release makes
-# creation unconditional (first runs delete nothing, resumed runs
-# replace the partial release), and every swept file attaches with
-# SHA256SUMS first so verifiers fetch it alongside. The attach list
-# is read from swept-assets.txt (no globbing): notes-only runs
-# attach nothing and artifact runs attach exactly the swept set.
-# `|| cd .` swallows the delete when nothing exists. String form
-# with quoted paths (not RUN $argv, which shell-joins unquoted):
-# staging paths may contain spaces while swept names never do (the
-# sweep rejects anything outside bare filenames). The bundle
-# verification already proved the set non-empty and hashed, so this
-# step trusts it.
+# GitHub release creation: the swept list is validated first, so
+# a bad or missing list aborts before any existing release is
+# deleted. Deleting then makes creation unconditional (first runs
+# delete nothing, resumed runs replace the partial release), and
+# every swept file attaches with SHA256SUMS first so verifiers
+# fetch it alongside. The attach set is re-validated here name by
+# name (no globbing, no duplicates): notes-only runs attach
+# nothing and artifact runs attach exactly the swept set. Staging
+# paths ride as STRING (RUNNER_TEMP lives outside
+# GITHUB_WORKSPACE). Tag, version, and staging dir ride to the
+# shells through ENV only, never through interpolation, so bundle
+# bytes and paths with spaces stay exact; the attach loop reads
+# the validated list file instead of an interpolated argv list
+# (the DSL has no argv spread).
 FUNC CREATE_RELEASE($version: STRING, $want_artifacts: BOOL, $staging_dir: STRING): VOID {
   REL::ASSERT_RELEASE_VERSION($version)
   WORKSPACE SYSTEM
   WORKDIR "{{ env:GITHUB_WORKSPACE }}"
   LET $tag: STRING = "v{{ $version }}"
-  LET $notes: STRING = "{{ $staging_dir }}/release-notes.md"
-  RUN 'gh release delete "{{ $tag }}" --yes || cd .'
+  LET $notes: STRING = PATH_JOIN($staging_dir, "release-notes.md")
   IF $want_artifacts {
-    LET $sums: STRING = "{{ $staging_dir }}/SHA256SUMS"
-    LET $rest: STRING = ""
-    LET $raw: STRING = RUN cat "{{ $staging_dir }}/swept-assets.txt"
-    FOR $name: STRING IN TEXT_LINES($raw) {
-      IF $name != "" {
-        $rest = "{{ $rest }} \"{{ $staging_dir }}/artifacts/{{ $name }}\""
-      }
+    LET $list: STRING = PATH_JOIN($staging_dir, "swept-assets.txt")
+    LET $list_read: STRING = READ $list
+    LET $raw: STRING = TEXT_TRIM($list_read)
+    IF $raw == "" {
+      FAIL "swept-assets.txt is empty: refusing to release"
     }
-    RUN 'gh release create "{{ $tag }}" --title "{{ $version }}" --notes-file "{{ $notes }}" "{{ $sums }}"{{ $rest }}'
+    LET $seen_names: LIST<STRING> = []
+    FOR $name: STRING IN TEXT_LINES($raw) {
+      REL::ASSERT_ASSET_NAME($name)
+      FOR $seen: STRING IN $seen_names {
+        IF $seen == $name {
+          FAIL "duplicate swept asset '{{ $name }}': refusing to release"
+        }
+      }
+      IF !IS_FILE(PATH_JOIN(PATH_JOIN($staging_dir, "artifacts"), $name)) {
+        FAIL "swept asset '{{ $name }}' missing on disk: refusing to release"
+      }
+      LIST_APPEND $seen_names $name
+    }
+  }
+  ENV OX_TAG="{{ $tag }}"
+  ENV OX_VER="{{ $version }}"
+  ENV OX_STAGING="{{ $staging_dir }}"
+  RUN 'gh release delete "$OX_TAG" --yes || cd .'
+  IF $want_artifacts {
+    RUN 'set -eu; set -- "$OX_STAGING/SHA256SUMS"; while IFS= read -r n; do [ -z "$n" ] || set -- "$@" "$OX_STAGING/artifacts/$n"; done < "$OX_STAGING/swept-assets.txt"; exec gh release create "$OX_TAG" --title "$OX_VER" --notes-file "$OX_STAGING/release-notes.md" "$@"'
   } ELSE {
-    RUN 'gh release create "{{ $tag }}" --title "{{ $version }}" --notes-file "{{ $notes }}"'
+    RUN ["gh", "release", "create", "{{ $tag }}", "--title", "{{ $version }}", "--notes-file", "{{ $notes }}"]
   }
 }
 

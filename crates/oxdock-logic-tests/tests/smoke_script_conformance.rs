@@ -241,8 +241,11 @@ fn release_targets_all_have_smoke_legs() -> Result<()> {
             .root()
             .join(".github/scripts/release/helpers/rust-helpers.oxfile")?,
     )?;
-    let pipeline =
-        resolver.read_to_string(&resolver.root().join(".github/workflows/prepare-release.yml")?)?;
+    let pipeline = resolver.read_to_string(
+        &resolver
+            .root()
+            .join(".github/workflows/prepare-release.yml")?,
+    )?;
     assert!(
         pipeline.contains("fromJson(needs.resolve.outputs.matrix_json)"),
         "the build matrix must fan out over the resolve phase, never hardcoded triples"

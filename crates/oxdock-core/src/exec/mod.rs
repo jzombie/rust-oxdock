@@ -696,10 +696,7 @@ pub struct CallOnceInput<'a, P: ProcessManager> {
 /// Anything else — unexported top-level `FUNC`s, child-module `FUNC`s
 /// the entry never re-exported, unknown names — resolves to `None`
 /// and every caller fails closed through [`call_unknown_export`].
-pub fn resolve_exported_func(
-    exports: &oxdock_parser::Exports,
-    base: &str,
-) -> Option<String> {
+pub fn resolve_exported_func(exports: &oxdock_parser::Exports, base: &str) -> Option<String> {
     if exports.funcs.iter().any(|e| e == base) {
         return Some(oxdock_parser::qualify(
             oxdock_parser::SCRIPT_MODULE_NAME,
@@ -753,13 +750,9 @@ fn build_stream_handles<P: ProcessManager>(
             hook,
         ))),
         None => match assert_windows_stderr.lock() {
-            Ok(windows) if !windows.is_empty() || needs_stderr_tee => {
-                Some(StreamHandle::Stream(teed_stderr(
-                    None,
-                    Arc::clone(&assert_windows_stderr),
-                    hook,
-                )))
-            }
+            Ok(windows) if !windows.is_empty() || needs_stderr_tee => Some(StreamHandle::Stream(
+                teed_stderr(None, Arc::clone(&assert_windows_stderr), hook),
+            )),
             _ => None,
         },
     };
@@ -775,9 +768,10 @@ pub fn run_top_level_setup<P: ProcessManager>(
     process: &mut P,
 ) -> DiagnosticResult<()> {
     let retained = Arc::clone(&state.closure);
-    let bound = retained.steps.get(self::import::ENTRY_UNIT).ok_or_else(|| {
-        self::diagnostics::eval_closure_missing(self::import::ENTRY_UNIT)
-    })?;
+    let bound = retained
+        .steps
+        .get(self::import::ENTRY_UNIT)
+        .ok_or_else(|| self::diagnostics::eval_closure_missing(self::import::ENTRY_UNIT))?;
     let (stdin, out, err) = build_stream_handles(state, None);
     let flow = execute_bound_program(BoundProgramArgs {
         state,
@@ -797,12 +791,10 @@ pub fn run_top_level_setup<P: ProcessManager>(
             idx + 1,
             KEYWORD_BREAK,
         )),
-        self::steps::Flow::Continue { idx } => {
-            Err(self::diagnostics::check_flow_outside_loop(
-                idx + 1,
-                KEYWORD_CONTINUE,
-            ))
-        }
+        self::steps::Flow::Continue { idx } => Err(self::diagnostics::check_flow_outside_loop(
+            idx + 1,
+            KEYWORD_CONTINUE,
+        )),
         self::steps::Flow::Return { idx, .. } => {
             Err(self::diagnostics::check_return_outside(idx + 1))
         }
@@ -885,8 +877,7 @@ fn wants_json_arg(tag: &TypeTag) -> bool {
 /// so the pipeline never captures a half-rendered map.
 pub fn call_result_json(value: &Value) -> DiagnosticResult<String> {
     let json = self::args::value_to_json(value)?;
-    serde_json::to_string(&json)
-        .map_err(|err| self::diagnostics::std_to_json_encode_failed(&err))
+    serde_json::to_string(&json).map_err(|err| self::diagnostics::std_to_json_encode_failed(&err))
 }
 
 /// Single owner for exported-function invocation: resolve through
@@ -922,9 +913,7 @@ pub fn call_exported_func<P: ProcessManager>(
         if compound {
             if let Some(text) = value.as_str() {
                 let text = text.to_string();
-                values.push(self::args::parse_json_from_value(Value::string(
-                    text,
-                ))?);
+                values.push(self::args::parse_json_from_value(Value::string(text))?);
                 continue;
             }
         }

@@ -1,24 +1,36 @@
 #!/usr/bin/env bash
 # Pipeline engine bootstrap, the single owner behind every
 # `Setup pipeline engine` step. Puts the pipeline's own OxDock
-# engine on PATH: the published binary at the pin when the ref has
-# a release, else a source build from the pipeline checkout.
-# Never the caller's checkout build: callers may not even have an
-# oxdock member. Arguments: <pipeline-dir> <pin-ref>. GH_TOKEN
-# must ride the environment: an unauthenticated `gh release
-# download` fails on runners and would silently force a source
-# build on every run. The runner's own OS/arch picks the asset
-# (uname case below), never a hardcoded triple: a linux asset on a
-# macOS, Windows, or ARM64 runner would poison it with an
-# unexecutable binary. RUNNER_TEMP (not /tmp) keeps paths valid on
-# Win32 runners outside MSYS, and GNU tar gets --force-local there
-# so a drive-colon path is never mistaken for a remote HOST:FILE.
+# engine on PATH: the published binary at the pin when the ref
+# still points at the pinned SHA, else a source build from the
+# pipeline checkout. Never the caller's checkout build: callers
+# may not even have an oxdock member. Arguments: <pipeline-dir>
+# <pin-ref> <pipeline-sha>. GH_TOKEN must ride the environment: an
+# unauthenticated `gh release download` fails on runners and would
+# silently force a source build on every run. The runner's own
+# OS/arch picks the asset (uname case below), never a hardcoded
+# triple: a linux asset on a macOS, Windows, or ARM64 runner would
+# poison it with an unexecutable binary. RUNNER_TEMP (not /tmp)
+# keeps paths valid on Win32 runners outside MSYS, and GNU tar gets
+# --force-local there so a drive-colon path is never mistaken for a
+# remote HOST:FILE.
 set -euo pipefail
-pipeline_dir="${1:?usage: bootstrap-engine.sh <pipeline-dir> <pin-ref>}"
-pin_ref="${2:?usage: bootstrap-engine.sh <pipeline-dir> <pin-ref>}"
+pipeline_dir="${1:?usage: bootstrap-engine.sh <pipeline-dir> <pin-ref> <pipeline-sha>}"
+pin_ref="${2:?usage: bootstrap-engine.sh <pipeline-dir> <pin-ref> <pipeline-sha>}"
+pipeline_sha="${3:?usage: bootstrap-engine.sh <pipeline-dir> <pin-ref> <pipeline-sha>}"
 if [ -z "${GH_TOKEN:-}" ]; then
   echo "GH_TOKEN is empty: refusing an unauthenticated engine download" >&2
   exit 1
+fi
+# The tag must still point at the pinned checkout: a moving tag
+# (v1, latest, a force-moved pre-release) that advanced while an
+# `environment: release` approval waited must never smuggle an
+# unapproved binary into a secret-bearing job. Mismatch (or an
+# unresolvable ref) falls through to the source build from the
+# pinned checkout below.
+tag_sha=""
+if remote_refs="$(git -C "$pipeline_dir" ls-remote --tags origin "refs/tags/$pin_ref" "refs/tags/$pin_ref^{}" 2>/dev/null)"; then
+  tag_sha="$(printf '%s\n' "$remote_refs" | awk 'substr($2, length($2) - 2) == "^{}" {peeled=$1} substr($2, length($2) - 2) != "^{}" {plain=$1} END {print (peeled != "" ? peeled : plain)}')"
 fi
 case "$(uname -s)/$(uname -m)" in
   Linux/x86_64) asset="oxdock-x86_64-unknown-linux-musl.tar.gz"; exe="" ;;
@@ -35,7 +47,7 @@ case "$(uname -s)/$(uname -m)" in
 esac
 bin_dir="$RUNNER_TEMP/pipeline-bin"
 mkdir -p "$bin_dir" "$RUNNER_TEMP/pipeline-dl"
-if [ -n "$asset" ] && gh release download "$pin_ref" -R jzombie/rust-oxdock -p "$asset" -D "$RUNNER_TEMP/pipeline-dl" --clobber; then
+if [ -n "$asset" ] && [ -n "$tag_sha" ] && [ "$tag_sha" = "$pipeline_sha" ] && gh release download "$pin_ref" -R jzombie/rust-oxdock -p "$asset" -D "$RUNNER_TEMP/pipeline-dl" --clobber; then
   # Unquoted on purpose: empty by default, --force-local under MSYS
   # where GNU tar would read a drive-colon path as HOST:FILE.
   # shellcheck disable=SC2086
