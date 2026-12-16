@@ -20,7 +20,7 @@
 
 INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE, RUSTFLAGS]
 
-IMPORT [STD, "release/helpers/rust-helpers.oxfile" AS RUST_HELPERS]
+IMPORT [STD, "helpers/cargo-helpers.oxfile" AS CARGO_HELPERS]
 
 # Unconfined: this script only writes outside the checkout
 # (GITHUB_OUTPUT) and shells out for the rest. WORKSPACE LOCAL would
@@ -81,15 +81,15 @@ FUNC MIRI_SHARD_ENTRY($pkg: STRING, $flag: STRING, $tests: STRING, $index: INT):
 LET $shard_size: INT = 50
 
 # Cache key inputs, same recipe as the build jobs (no sha256sum).
-LET $lock: STRING = RUST_HELPERS::LOCKFILE_HASH()
+LET $lock: STRING = CARGO_HELPERS::LOCKFILE_HASH()
 LET $report: STRING = RUN ["rustc", "-Vv"]
-LET $rustc: STRING = RUST_HELPERS::RUSTC_HASH($report)
+LET $rustc: STRING = CARGO_HELPERS::RUSTC_HASH($report)
 
 # Workspace members and their test targets, no hardcoding: one pair
 # per lib + per integration test binary (see MIRI_JOBS above). The
 # loop below chunks each pair into shards of at most $shard_size
 # tests.
-LET $packages: LIST<MAP<ANY>> = RUST_HELPERS::WORKSPACE_PACKAGES()
+LET $packages: LIST<MAP<ANY>> = CARGO_HELPERS::WORKSPACE_PACKAGES()
 LET $jobs: LIST<LIST<STRING>> = MIRI_JOBS($packages)
 
 # Chunk each pair's test list into shards: names feed `--exact`

@@ -345,20 +345,29 @@ fn push_triggers_track_manifest_release_branch() -> Result<()> {
         &fixture.join("Cargo.toml")?,
         b"[workspace]\n[workspace.package]\nversion = \"1.0.0-t\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"oxdock\", \"oxdock-render\"]\n",
     )?;
-    setup.create_dir_all(&fixture.join("helpers")?)?;
-    for name in [
-        "oxdock-helpers.oxfile",
-        "release-helpers.oxfile",
-        "rust-helpers.oxfile",
-    ] {
+    setup.create_dir_all(&fixture.join(".github/scripts/release/helpers")?)?;
+    for name in ["release-helpers.oxfile", "rust-helpers.oxfile"] {
         let source = resolver.read_to_string(
             &resolver
                 .root()
                 .join(format!(".github/scripts/release/helpers/{name}").as_str())?,
         )?;
-        setup.write_file(&fixture.join(&format!("helpers/{name}"))?, source.as_bytes())?;
+        setup.write_file(
+            &fixture.join(&format!(".github/scripts/release/helpers/{name}"))?,
+            source.as_bytes(),
+        )?;
     }
-    let entry = fixture.join("oxdock-release.oxfile")?;
+    setup.create_dir_all(&fixture.join(".github/scripts/helpers")?)?;
+    let cargo_source = resolver.read_to_string(
+        &resolver
+            .root()
+            .join(".github/scripts/helpers/cargo-helpers.oxfile")?,
+    )?;
+    setup.write_file(
+        &fixture.join(".github/scripts/helpers/cargo-helpers.oxfile")?,
+        cargo_source.as_bytes(),
+    )?;
+    let entry = fixture.join(".github/scripts/release/oxdock-release.oxfile")?;
     setup.write_file(&entry, text.as_bytes())?;
     let mut io = oxdock_core::ExecIo::new();
     io.insert_inherit_env("STAGING_BRANCH", "");
@@ -863,6 +872,7 @@ fn release_finalize_is_composite() -> Result<()> {
         "Run the publish phase",
         "Tag the release",
         "Confirm the tag identity",
+        "Verify the staged bundle",
         "Create the GitHub release",
     ] {
         assert!(
@@ -942,8 +952,8 @@ fn release_caller_wires_prepare_to_finalize() -> Result<()> {
         );
     }
     assert!(
-        text.matches("release_oxfile: \"\"").count() >= 2,
-        "the caller must pass an empty release_oxfile to both prepare and finalize (OxDock's own default)"
+        text.matches("release_oxfile: \".github/scripts/release/oxdock-release.oxfile\"").count() >= 2,
+        "the caller must name its checked-in release script in both prepare and finalize"
     );
     Ok(())
 }
@@ -1044,9 +1054,13 @@ fn release_run_blocks_take_no_interpolations() -> Result<()> {
             }
             if trimmed.starts_with("run:") {
                 let rest = trimmed["run:".len()..].trim_start();
-                if rest.starts_with('|') || rest.starts_with('>') {
+                if rest.starts_with('|') || rest.starts_with('>') || rest.is_empty() {
+                    // Block scalar (`|`, `>`) or a plain multiline
+                    // scalar: the body rides on the deeper-indented
+                    // lines that follow. An empty rest with no
+                    // continuation flushes an empty body, harmless.
                     indent = Some(leading);
-                } else if !rest.is_empty() {
+                } else {
                     assert!(
                         !rest.contains("${{"),
                         "{path}: interpolated expression inside run:: {rest:.200}"
@@ -1062,5 +1076,92 @@ fn release_run_blocks_take_no_interpolations() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// The staged bundle ships verified and lean: the per-leg download
+/// tree is stripped before upload (it proved arrival for the sweep
+/// and would otherwise duplicate every byte), SHA256SUMS sits beside
+/// the bundle instead of inside the publish dir, and finalize
+/// verifies notes, asset list, and checksums before deleting any
+/// existing release.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the repository workflows and actions from the checkout layout"
+)]
+fn release_bundle_stays_verified_and_lean() -> Result<()> {
+    let prepare = read_repo(".github/workflows/prepare-release.yml")?;
+    assert!(
+        prepare.contains("rm -rf \"$STAGING_DIR/by-leg\""),
+        "stage must strip the per-leg download tree before uploading the bundle"
+    );
+    assert!(
+        !prepare.contains("$ARTIFACT_DIR/SHA256SUMS"),
+        "SHA256SUMS must not ride inside the publish dir"
+    );
+    assert!(
+        prepare.contains("CHECKSUMS_FILE:"),
+        "the checksums step must target a file beside the bundle"
+    );
+    let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
+    assert!(
+        !finalize.contains("artifacts/SHA256SUMS"),
+        "finalize must not read checksums from inside the publish dir"
+    );
+    let verify_at = finalize
+        .find("Verify the staged bundle")
+        .context("finalize must verify the bundle")?;
+    let delete_at = finalize
+        .find("gh release delete")
+        .context("finalize must delete-then-create for resume safety")?;
+    assert!(
+        verify_at < delete_at,
+        "bundle verification must precede the release delete"
+    );
+    let verify = &finalize[verify_at..delete_at];
+    for needle in [
+        "release-notes.md missing",
+        "swept-assets.txt missing",
+        "SHA256SUMS missing",
+        "sha256sum -c",
+    ] {
+        assert!(
+            verify.contains(needle),
+            "verification must fail closed on {needle:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The pipeline is pinned to a commit, not a moving ref name:
+/// resolve records the checked-out HEAD and every downstream
+/// consumer takes that SHA, so an approval wait cannot shift the
+/// pipeline mid-run. OxDock's own caller names its release script
+/// explicitly instead of loading it from the pipeline checkout.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the repository workflows from the checkout layout"
+)]
+fn release_pipeline_pin_is_a_commit_sha() -> Result<()> {
+    let prepare = read_repo(".github/workflows/prepare-release.yml")?;
+    assert!(
+        prepare.contains("git -C .oxdock-pipeline-tmp rev-parse HEAD"),
+        "resolve must record the pipeline checkout SHA"
+    );
+    assert!(
+        prepare.contains("pipeline_ref: ${{ steps.pin-sha.outputs.sha }}"),
+        "resolve must export the recorded SHA as the pipeline pin"
+    );
+    let caller = read_repo(".github/workflows/release.yml")?;
+    assert!(
+        !caller.contains("release_oxfile: \"\""),
+        "the caller must name its release script explicitly, never empty"
+    );
+    assert!(
+        caller.contains("release_oxfile: \".github/scripts/release/oxdock-release.oxfile\""),
+        "the caller must run its own checked-in release script"
+    );
     Ok(())
 }

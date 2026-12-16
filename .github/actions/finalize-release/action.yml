@@ -31,7 +31,6 @@
 #         release_oxfile: ${{ inputs.release_oxfile }}
 #         pipeline_ref: ${{ needs.prepare.outputs.pipeline_ref }}
 #         commit_sha: ${{ needs.prepare.outputs.commit_sha }}
-#         commit_sha: ${{ needs.prepare.outputs.commit_sha }}
 # ```
 name: "Finalize the release"
 description: "Download the staged release bundle, publish, tag, and create the GitHub release"
@@ -88,7 +87,7 @@ runs:
           echo "has_artifacts must be 'true' or 'false': got '$HAS_ARTIFACTS'" >&2
           exit 1
         fi
-        if ! printf '%s' "$RELEASE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?(\+[0-9A-Za-z.]+)?$'; then
+        if [[ "$RELEASE_VERSION" == *$'\n'* || ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]; then
           echo "version must be a plain SemVer triple: got '$RELEASE_VERSION'" >&2
           exit 1
         fi
@@ -143,11 +142,22 @@ runs:
         echo "PIPELINE_DIR=$RUNNER_TEMP/oxdock-pipeline" >> "$GITHUB_ENV"
 
     # The verified bundle: the staging dir itself (release notes and
-    # swept-assets.txt at the top, leg files under artifacts/),
-    # exactly as prepare staged it. download-artifact uses the
+    # swept-assets.txt at the top, SHA256SUMS beside them, leg files
+    # under artifacts/), exactly as prepare staged it.
+    # download-artifact uses the
     # runner's token, so this works under `contents: write` with no
-    # `actions: read` grant.
+    # `actions: read` grant. The staging dir is cleared first so a
+    # persistent self-hosted runner can never leak a prior run's
+    # bundle into this one.
     - name: Download the release bundle
+      shell: bash
+      env:
+        STAGING_DIR: ${{ runner.temp }}/oxdock-release
+      run: |
+        set -euo pipefail
+        rm -rf "$STAGING_DIR"
+        mkdir -p "$STAGING_DIR"
+    - name: Fetch the release bundle artifact
       uses: actions/download-artifact@v4
       with:
         name: release-bundle
@@ -249,14 +259,41 @@ runs:
         fi
 
     # Resume safety: a run that dies mid-release must converge on
-    # re-dispatch. Deleting any existing release first makes
-    # creation unconditional: first runs delete nothing, resumed
-    # runs replace the partial release with a fresh one from
-    # current notes. `|| cd .` swallows the delete when nothing
-    # exists. Every swept file attaches; SHA256SUMS rides first so
+    # re-dispatch. The staged files are verified first (notes,
+    # asset list, and checksums over the swept set), so a partial
+    # bundle can never replace a release under an old tag.
+    # Deleting any existing release then makes creation
+    # unconditional: first runs delete nothing, resumed runs
+    # replace the partial release with a fresh one from current
+    # notes. `|| cd .` swallows the delete when nothing exists.
+    # Every swept file attaches; SHA256SUMS rides first so
     # verifiers fetch it alongside. The attach list is read from
     # the swept-assets manifest (no globbing), so notes-only runs
     # attach nothing and artifact runs attach exactly the swept set.
+    - name: Verify the staged bundle
+      if: ${{ inputs.dry_run != 'true' }}
+      shell: bash
+      env:
+        HAS_ARTIFACTS: ${{ inputs.has_artifacts }}
+        STAGING_DIR: ${{ runner.temp }}/oxdock-release
+        ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
+      run: |
+        set -euo pipefail
+        if [ ! -f "$STAGING_DIR/release-notes.md" ]; then
+          echo "release-notes.md missing from the bundle: refusing to publish" >&2
+          exit 1
+        fi
+        if [ "$HAS_ARTIFACTS" = "true" ]; then
+          if [ ! -f "$STAGING_DIR/swept-assets.txt" ]; then
+            echo "swept-assets.txt missing from the bundle: refusing to publish" >&2
+            exit 1
+          fi
+          if [ ! -f "$STAGING_DIR/SHA256SUMS" ]; then
+            echo "SHA256SUMS missing from the bundle: refusing to publish" >&2
+            exit 1
+          fi
+          (cd "$ARTIFACT_DIR" && sha256sum -c "$STAGING_DIR/SHA256SUMS")
+        fi
     - name: Create the GitHub release
       if: ${{ inputs.dry_run != 'true' }}
       shell: bash
@@ -270,9 +307,7 @@ runs:
         gh release delete "v$RELEASE_VERSION" --yes || cd .
         if [ "$HAS_ARTIFACTS" = "true" ]; then
           assets=()
-          if [ -f "$STAGING_DIR/artifacts/SHA256SUMS" ]; then
-            assets+=("$STAGING_DIR/artifacts/SHA256SUMS")
-          fi
+          assets+=("$STAGING_DIR/SHA256SUMS")
           while IFS= read -r name; do
             [ -n "$name" ] || continue
             assets+=("$STAGING_DIR/artifacts/$name")

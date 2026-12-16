@@ -60,7 +60,8 @@
 #   swept artifact dir for DO_PUBLISH, and attaches to v<version>
 #   whenever dry_run is false. There is no stage only folder: a
 #   wheel left here for PyPI also lands on the GitHub Release.
-# - SHA256SUMS: written by the pipeline over the swept set,
+# - SHA256SUMS: written by the pipeline over the swept set
+#   (beside the bundle, never inside the artifact dir),
 #   attached automatically when legs exist.
 # - install.sh, install.ps1, install.oxfile: ordinary swept files
 #   like any other. OxDock's own release.oxfile stages them on one
@@ -189,7 +190,7 @@ jobs:
       matrix_json: ${{ steps.contract.outputs.matrix_json }}
       staging_branch: ${{ steps.contract.outputs.staging_branch }}
       has_artifacts: ${{ steps.contract.outputs.has_artifacts }}
-      pipeline_ref: ${{ steps.pin.outputs.ref }}
+      pipeline_ref: ${{ steps.pin-sha.outputs.sha }}
       commit_sha: ${{ github.sha }}
     steps:
       - name: Checkout repository
@@ -215,6 +216,18 @@ jobs:
           ref: ${{ steps.pin.outputs.ref }}
           path: .oxdock-pipeline-tmp
           persist-credentials: false
+
+      # Pin the pipeline to the checked-out SHA: the `uses:` ref is a
+      # moving name, so every downstream checkout and engine
+      # bootstrap consumes the recorded commit instead. An approval
+      # wait between jobs can no longer shift the pipeline
+      # underneath the run.
+      - name: Pin the pipeline SHA
+        id: pin-sha
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "sha=$(git -C .oxdock-pipeline-tmp rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       # The caller's tree stays pristine for clean-tree publishers
       # (cargo publish, np, goreleaser): the pipeline checkout moves
@@ -616,21 +629,23 @@ jobs:
           # list leaves in matrix order and the shell sorts it here.
           LC_ALL=C sort -u -o "$SWEEP_LIST" "$SWEEP_LIST"
 
-      # SHA256SUMS rides alongside the artifacts so installers and
-      # direct downloaders can pin supply chain, not just transit.
-      # Written here (staging-dir working file, never checked in)
-      # over exactly the swept set — with bare filenames (no ./
-      # prefix), LC_ALL=C sorted, NUL-delimited end to end so
-      # whitespace in names can never split an entry. `--` keeps a
-      # leading-hyphen asset from parsing as a sha256sum flag. An
-      # empty set fails instead of writing an empty checksums file
-      # with exit 0.
+      # SHA256SUMS rides beside the bundle, not inside it: it
+      # covers the swept set for verifiers and installers, but it is
+      # not itself a swept build artifact, so it stays out of the
+      # artifact dir the publish phase receives. Written here
+      # (staging-dir working file, never checked in) over exactly
+      # the swept set — with bare filenames (no ./ prefix),
+      # LC_ALL=C sorted, NUL-delimited end to end so whitespace in
+      # names can never split an entry. `--` keeps a leading-hyphen
+      # asset from parsing as a sha256sum flag. An empty set fails
+      # instead of writing an empty checksums file with exit 0.
       - name: Write checksums file
         if: ${{ needs.resolve.outputs.has_artifacts == 'true' }}
         shell: bash
         env:
           SWEEP_LIST: ${{ runner.temp }}/oxdock-release/swept-assets.txt
           ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
+          CHECKSUMS_FILE: ${{ runner.temp }}/oxdock-release/SHA256SUMS
         run: |
           set -euo pipefail
           tmp="$(mktemp)"
@@ -639,8 +654,8 @@ jobs:
             echo "refusing to write an empty SHA256SUMS: no assets present" >&2
             exit 1
           fi
-          (cd "$ARTIFACT_DIR" && LC_ALL=C sort -u "$tmp" | tr '\n' '\0' | xargs -0 sha256sum -- > SHA256SUMS)
-          cat "$ARTIFACT_DIR/SHA256SUMS"
+          (cd "$ARTIFACT_DIR" && LC_ALL=C sort -u "$tmp" | tr '\n' '\0' | xargs -0 sha256sum -- > "$CHECKSUMS_FILE")
+          cat "$CHECKSUMS_FILE"
           rm -f "$tmp"
 
       # Release notes land in the staging dir (outside the
@@ -678,11 +693,21 @@ jobs:
 
       # The verified bundle for finalize: the staging dir itself
       # uploads as one artifact, preserving its layout (release
-      # notes and swept-assets.txt at the top, leg files under
-      # artifacts/). A single directory path keeps one ancestor,
-      # so finalize sees artifacts/ as a subdirectory instead of
-      # flattened siblings. The notes-only path uploads just the
-      # notes (the artifacts dir is absent then).
+      # notes, swept-assets.txt, and SHA256SUMS at the top, leg
+      # files under artifacts/). The per-leg download tree
+      # (by-leg/) is stripped first: it proved every leg arrived
+      # for the sweep and would otherwise duplicate every byte.
+      # A single directory path keeps one ancestor, so finalize
+      # sees artifacts/ as a subdirectory instead of flattened
+      # siblings. The notes-only path uploads just the notes (the
+      # artifacts dir is absent then).
+      - name: Strip the per-leg download tree
+        shell: bash
+        env:
+          STAGING_DIR: ${{ runner.temp }}/oxdock-release
+        run: |
+          set -euo pipefail
+          rm -rf "$STAGING_DIR/by-leg"
       - name: Upload the release bundle
         uses: actions/upload-artifact@v4
         with:

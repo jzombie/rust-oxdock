@@ -30,9 +30,10 @@ IF !HAS_KEY($plan, "staging_branch") {
 
 # Versions are plain triples with an optional pre-release or build
 # suffix: no leading v (the pipeline tags v prefix itself), no
-# whitespace, nothing else.
-LET $version_raw: ANY = $plan.version
-LET $version: STRING = "{{ $version_raw }}"
+# whitespace, nothing else. Bound as STRING straight from the plan:
+# a non-string JSON value fails closed here instead of stringifying
+# into a bogus branch or version.
+LET $version: STRING = $plan.version
 IF !TEXT_MATCH($version, "^[0-9]+\\.[0-9]+\\.[0-9]+([+-][A-Za-z0-9.-]+)?$") {
   FAIL "resolve must output a plain version like 1.2.3 or 1.2.3-alpha (got '{{ $version }}'): no leading v, no whitespace"
 }
@@ -83,16 +84,20 @@ IF LEN($legs) > 0 {
 # legs share, and names outside the bare-filename allow-list, so no
 # script ever spells an artifact filename in two places.
 
-# Staging branch: the dispatch input wins, else the resolve output,
-# else pre-release. Validated through the shared helper, so custom
-# scripts get the same character rules as every other release.
-LET $chosen: STRING = TEXT_TRIM("{{ env:INPUTS_STAGING_BRANCH }}")
-IF $chosen == "" {
-  LET $plan_branch: ANY = $plan.staging_branch
-  $chosen = TEXT_TRIM("{{ $plan_branch }}")
+# Staging branch: the dispatch input wins, else the resolve output.
+# Both bind as STRING straight from their sources, so a non-string
+# JSON value fails closed instead of stringifying into GITHUB_OUTPUT.
+# A blank resolve output with no dispatch input fails here instead
+# of silently defaulting: every DO_RESOLVE must declare its branch.
+LET $input_branch: STRING = TEXT_TRIM("{{ env:INPUTS_STAGING_BRANCH }}")
+LET $plan_branch: STRING = $plan.staging_branch
+IF $input_branch == "" {
+  LET $t: STRING = TEXT_TRIM($plan_branch)
+  IF $t == "" {
+    FAIL "resolve staging_branch is blank with no staging_branch input: DO_RESOLVE must declare a branch"
+  }
 }
-LET $empty_manifest: MAP<ANY> = PARSE_JSON("{}")
-LET $branch: STRING = REL_HELPERS::STAGING_BRANCH($empty_manifest, $chosen)
+LET $branch: STRING = REL_HELPERS::RESOLVE_STAGING_BRANCH($plan_branch, $input_branch)
 
 LET $gh_out: STRING = "{{ env:GITHUB_OUTPUT }}"
 APPEND_LINE $gh_out "version={{ $version }}"

@@ -40,7 +40,7 @@ jobs:
     with:
       confirm_version: ${{ inputs.confirm_version }}
       dry_run: ${{ inputs.dry_run }}
-      release_oxfile: ""
+      release_oxfile: ".github/scripts/release/oxdock-release.oxfile"
       staging_branch: ${{ inputs.staging_branch }}
 
   release:
@@ -62,6 +62,6 @@ jobs:
           staging_branch: ${{ needs.prepare.outputs.staging_branch }}
           has_artifacts: ${{ needs.prepare.outputs.has_artifacts }}
           dry_run: ${{ inputs.dry_run }}
-          release_oxfile: ""
+          release_oxfile: ".github/scripts/release/oxdock-release.oxfile"
           pipeline_ref: ${{ needs.prepare.outputs.pipeline_ref }}
           commit_sha: ${{ needs.prepare.outputs.commit_sha }}

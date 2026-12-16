@@ -28,6 +28,19 @@ fn load_script(name: &str) -> Result<String> {
         .context("read script")
 }
 
+fn load_cargo_helper() -> Result<String> {
+    let repo_root = repo_root()?;
+    let root = GuardedPath::new_root_from_str(&repo_root)?;
+    let resolver = PathResolver::new_guarded(root.clone(), root)?;
+    resolver
+        .read_to_string(
+            &resolver
+                .root()
+                .join(".github/scripts/helpers/cargo-helpers.oxfile")?,
+        )
+        .context("read cargo helpers")
+}
+
 fn load_helper_file(name: &str) -> Result<String> {
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
@@ -197,6 +210,48 @@ fn rust_release_lib_parses() -> Result<()> {
     Ok(())
 }
 
+/// The branch policy must always parse: the contract gate and every
+/// Rust entry resolve through it.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads release/helpers/release-helpers.oxfile from the repository checkout layout"
+)]
+fn release_helpers_parses() -> Result<()> {
+    let text = load_helper_file("release-helpers.oxfile")?;
+    oxdock_core::parse_script(&text)
+        .map_err(|err| anyhow::anyhow!("release/helpers/release-helpers.oxfile failed to parse: {err}"))?;
+    Ok(())
+}
+
+/// The cargo readers must always parse: general CI hashes and lists
+/// through them on every PR.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads helpers/cargo-helpers.oxfile from the repository checkout layout"
+)]
+fn cargo_helpers_parses() -> Result<()> {
+    let text = load_cargo_helper()?;
+    oxdock_core::parse_script(&text)
+        .map_err(|err| anyhow::anyhow!("helpers/cargo-helpers.oxfile failed to parse: {err}"))?;
+    Ok(())
+}
+
+/// The Miri matrix script must always parse: nightly enumeration
+/// runs it before any shard boots.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads gha-miri-matrix.oxfile from the repository checkout layout"
+)]
+fn miri_matrix_script_parses() -> Result<()> {
+    let text = load_script("gha-miri-matrix.oxfile")?;
+    oxdock_core::parse_script(&text)
+        .map_err(|err| anyhow::anyhow!("gha-miri-matrix.oxfile failed to parse: {err}"))?;
+    Ok(())
+}
+
 struct OxdockRun {
     _temp: oxdock_fs::GuardedTempDir,
     root: GuardedPath,
@@ -207,17 +262,21 @@ struct OxdockRun {
 }
 
 fn copy_helpers(setup: &PathResolver, root: &GuardedPath) -> Result<()> {
-    setup.create_dir_all(&root.join("helpers")?)?;
-    for name in [
-        "oxdock-helpers.oxfile",
-        "release-helpers.oxfile",
-        "rust-helpers.oxfile",
-    ] {
+    // Mirror the repo layout so relative IMPORTs resolve exactly as
+    // they do in CI: release helpers beside the release script,
+    // cargo helpers outside `release/`.
+    setup.create_dir_all(&root.join(".github/scripts/release/helpers")?)?;
+    for name in ["release-helpers.oxfile", "rust-helpers.oxfile"] {
         setup.write_file(
-            &root.join(&format!("helpers/{name}"))?,
+            &root.join(&format!(".github/scripts/release/helpers/{name}"))?,
             load_helper_file(name)?.as_bytes(),
         )?;
     }
+    setup.create_dir_all(&root.join(".github/scripts/helpers")?)?;
+    setup.write_file(
+        &root.join(".github/scripts/helpers/cargo-helpers.oxfile")?,
+        load_cargo_helper()?.as_bytes(),
+    )?;
     Ok(())
 }
 
@@ -233,7 +292,7 @@ fn oxdock_harness(manifest: &str) -> Result<OxdockRun> {
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
     setup.write_file(&root.join("Cargo.toml")?, manifest.as_bytes())?;
     copy_helpers(&setup, &root)?;
-    let entry = root.join("oxdock-release.oxfile")?;
+    let entry = root.join(".github/scripts/release/oxdock-release.oxfile")?;
     setup.write_file(&entry, text.as_bytes())?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("STAGING_BRANCH", "");
@@ -398,7 +457,7 @@ fn rust_lib_harness() -> Result<LibRun> {
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
     setup.write_file(&root.join("Cargo.toml")?, b"[workspace]\n")?;
     copy_helpers(&setup, &root)?;
-    let entry = root.join("helpers/rust-helpers.oxfile")?;
+    let entry = root.join(".github/scripts/release/helpers/rust-helpers.oxfile")?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
     Ok(LibRun {
@@ -426,7 +485,35 @@ fn rel_lib_harness() -> Result<LibRun> {
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
     setup.write_file(&root.join("Cargo.toml")?, b"[workspace]\n")?;
     copy_helpers(&setup, &root)?;
-    let entry = root.join("helpers/release-helpers.oxfile")?;
+    let entry = root.join(".github/scripts/release/helpers/release-helpers.oxfile")?;
+    let mut io = ExecIo::new();
+    io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
+    Ok(LibRun {
+        _temp: temp,
+        root,
+        entry,
+        parsed,
+        io,
+        manager: RecordingManager::new(),
+    })
+}
+
+/// Cargo-helper harness: direct calls into cargo-helpers.oxfile
+/// for the workspace readers general CI shares.
+fn cargo_lib_harness() -> Result<LibRun> {
+    let text = load_cargo_helper()?;
+    let parsed = oxdock_core::parse_script_with_modules_and_exports(
+        &text,
+        oxdock_core::std_module_table(),
+    )
+    .map_err(|err| anyhow::anyhow!("helpers/cargo-helpers.oxfile failed to parse: {err}"))?;
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    setup.write_file(&root.join("Cargo.toml")?, b"[workspace]\n")?;
+    let entry = root.join(".github/scripts/helpers/cargo-helpers.oxfile")?;
+    setup.create_dir_all(&entry.parent().context("parent")?)?;
+    setup.write_file(&entry, text.as_bytes())?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
     Ok(LibRun {
@@ -1166,7 +1253,7 @@ fn contract_harness(input: ContractInput<'_>) -> Result<ContractRun> {
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
     setup.create_dir_all(&root.join("release/helpers")?)?;
-    for name in ["oxdock-helpers.oxfile", "release-helpers.oxfile"] {
+    for name in ["release-helpers.oxfile"] {
         setup.write_file(
             &root.join(&format!("release/helpers/{name}"))?,
             load_helper_file(name)?.as_bytes(),
@@ -1969,8 +2056,8 @@ fn pick_rejects_symlinks() -> Result<()> {
 
 /// Single-crate manifests resolve through [package.metadata.oxdock]:
 /// the metadata lookup checks the package table when no workspace
-/// table exists. The bins and staging-branch lookups share that
-/// walk, so both shapes behave identically here.
+/// table exists. The bins lookup is exercised here; branch
+/// precedence lives in release-helpers and takes plain strings.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn oxdock_resolve_reads_single_crate_package_metadata() -> Result<()> {
@@ -1982,14 +2069,10 @@ fn oxdock_resolve_reads_single_crate_package_metadata() -> Result<()> {
     )?;
     assert_eq!(bins, serde_json::json!(["solo"]));
     let ci = rel_lib_harness()?;
-    let manifest = manifest_value(
-        false,
-        vec![(
-            "release_branch",
-            oxdock_core::Value::string("hotfix".to_string()),
-        )],
-    );
-    let branch = ci.call("STAGING_BRANCH", vec![manifest, str_value("")])?;
+    let branch = ci.call(
+        "RESOLVE_STAGING_BRANCH",
+        vec![str_value("hotfix"), str_value("")],
+    )?;
     assert_eq!(branch, serde_json::json!("hotfix"));
     Ok(())
 }
@@ -1999,7 +2082,7 @@ fn oxdock_resolve_reads_single_crate_package_metadata() -> Result<()> {
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn oxdock_manifest_version_reads_single_crate_package() -> Result<()> {
-    let run = rust_lib_harness()?;
+    let run = cargo_lib_harness()?;
     let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
     setup.write_file(
         &run.root.join("Cargo.toml")?,
@@ -2327,7 +2410,7 @@ fn custom_template_resolve_passes_contract() -> Result<()> {
         .map_err(|err| anyhow::anyhow!("gha-release-contract.oxfile failed to parse: {err}"))?;
     let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
     setup.create_dir_all(&run.root.join("release/helpers")?)?;
-    for name in ["oxdock-helpers.oxfile", "release-helpers.oxfile"] {
+    for name in ["release-helpers.oxfile"] {
         setup.write_file(
             &run.root.join(&format!("release/helpers/{name}"))?,
             load_helper_file(name)?.as_bytes(),
@@ -2528,6 +2611,55 @@ fn custom_template_resolve_without_github_output_prints() -> Result<()> {
         run.plan["version"],
         serde_json::json!("0.1.0"),
         "resolve returns the plan with no GITHUB_OUTPUT set"
+    );
+    Ok(())
+}
+
+/// Module top-level ENV reaches the module's own FUNCs across an
+/// import: the release helpers set the cargo bin dir and the Windows
+/// installer URLs once at the top of their file, and every FUNC below
+/// spawns from that scope. If the boundary ever reverted it, bare
+/// runners would lose `cargo` right after installing it. Pinned here
+/// with a minimal two-file fixture so the invariant never silently
+/// inverts again.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn module_top_level_env_reaches_imported_funcs() -> Result<()> {
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    setup.write_file(
+        &root.join("lib.oxfile")?,
+        b"IMPORT [STD]\nENV PROBE_TOP_LEVEL=\"top-level-value\"\nFUNC SHOW(): STRING {\n  RETURN \"{{ env:PROBE_TOP_LEVEL }}\"\n}\nEXPORT SHOW\n",
+    )?;
+    let text = "IMPORT [STD, \"lib.oxfile\" AS LIB]\nWORKSPACE SYSTEM\nFUNC MAIN(): STRING {\n  RETURN LIB::SHOW()\n}\nEXPORT MAIN\n";
+    let entry = root.join("main.oxfile")?;
+    setup.write_file(&entry, text.as_bytes())?;
+    let parsed = oxdock_core::parse_script_with_modules_and_exports(
+        text,
+        oxdock_core::std_module_table(),
+    )
+    .map_err(|err| anyhow::anyhow!("fixture entry failed to parse: {err}"))?;
+    let mut io = ExecIo::new();
+    io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
+    let fs: Box<dyn oxdock_fs::WorkspaceFs> =
+        Box::new(PathResolver::new_guarded(root.clone(), root.clone())?);
+    let (value, _) = oxdock_core::call_once(oxdock_core::CallOnceInput {
+        fs,
+        process: RecordingManager::new(),
+        pre: oxdock_core::PreRun {
+            io,
+            modules: Vec::new(),
+            entry_file: Some(entry),
+        },
+        parsed: &parsed,
+        func: "MAIN",
+        args: Vec::new(),
+    })?;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&oxdock_core::call_result_json(&value)?)?,
+        serde_json::json!("top-level-value"),
+        "imported FUNC must see its own module top-level ENV"
     );
     Ok(())
 }

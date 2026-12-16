@@ -59,7 +59,7 @@ jobs:
         shell: oxdock --script {0}
         run: |
           INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE]
-          IMPORT [STD, ".github/scripts/release/helpers/rust-helpers.oxfile" AS RUST_HELPERS]
+          IMPORT [STD, ".github/scripts/helpers/cargo-helpers.oxfile" AS CARGO_HELPERS]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
 
@@ -69,12 +69,12 @@ jobs:
           LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
 
-          LET $lock: STRING = RUST_HELPERS::LOCKFILE_HASH()
+          LET $lock: STRING = CARGO_HELPERS::LOCKFILE_HASH()
           ECHO "lockfile: {{ $lock }}"
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "lockfile_hash={{ $lock }}"
 
           LET $report: STRING = RUN ["rustc", "-Vv"]
-          LET $rustc: STRING = RUST_HELPERS::RUSTC_HASH($report)
+          LET $rustc: STRING = CARGO_HELPERS::RUSTC_HASH($report)
           ECHO "rustc: {{ $rustc }}"
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "rustc_hash={{ $rustc }}"
 
@@ -210,16 +210,16 @@ jobs:
         shell: oxdock --script {0}
         run: |
           INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE]
-          IMPORT [STD, ".github/scripts/release/helpers/rust-helpers.oxfile" AS RUST_HELPERS]
+          IMPORT [STD, ".github/scripts/helpers/cargo-helpers.oxfile" AS CARGO_HELPERS]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
-          LET $lock: STRING = RUST_HELPERS::LOCKFILE_HASH()
+          LET $lock: STRING = CARGO_HELPERS::LOCKFILE_HASH()
           ECHO "lockfile: {{ $lock }}"
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "lockfile_hash={{ $lock }}"
           LET $report: STRING = RUN ["rustc", "-Vv"]
-          LET $rustc: STRING = RUST_HELPERS::RUSTC_HASH($report)
+          LET $rustc: STRING = CARGO_HELPERS::RUSTC_HASH($report)
           ECHO "rustc: {{ $rustc }}"
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "rustc_hash={{ $rustc }}"
 
@@ -310,16 +310,16 @@ jobs:
         shell: oxdock --script {0}
         run: |
           INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE]
-          IMPORT [STD, ".github/scripts/release/helpers/rust-helpers.oxfile" AS RUST_HELPERS]
+          IMPORT [STD, ".github/scripts/helpers/cargo-helpers.oxfile" AS CARGO_HELPERS]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
-          LET $lock: STRING = RUST_HELPERS::LOCKFILE_HASH()
+          LET $lock: STRING = CARGO_HELPERS::LOCKFILE_HASH()
           ECHO "lockfile: {{ $lock }}"
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "lockfile_hash={{ $lock }}"
           LET $report: STRING = RUN ["rustc", "-Vv"]
-          LET $rustc: STRING = RUST_HELPERS::RUSTC_HASH($report)
+          LET $rustc: STRING = CARGO_HELPERS::RUSTC_HASH($report)
           ECHO "rustc: {{ $rustc }}"
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "rustc_hash={{ $rustc }}"
 
@@ -404,16 +404,16 @@ jobs:
         shell: oxdock --script {0}
         run: |
           INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE]
-          IMPORT [STD, ".github/scripts/release/helpers/rust-helpers.oxfile" AS RUST_HELPERS]
+          IMPORT [STD, ".github/scripts/helpers/cargo-helpers.oxfile" AS CARGO_HELPERS]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
           ENV CARGO_TARGET_DIR="{{ $targetdir }}"
-          LET $lock: STRING = RUST_HELPERS::LOCKFILE_HASH()
+          LET $lock: STRING = CARGO_HELPERS::LOCKFILE_HASH()
           ECHO "lockfile: {{ $lock }}"
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "lockfile_hash={{ $lock }}"
           LET $report: STRING = RUN ["rustc", "-Vv"]
-          LET $rustc: STRING = RUST_HELPERS::RUSTC_HASH($report)
+          LET $rustc: STRING = CARGO_HELPERS::RUSTC_HASH($report)
           ECHO "rustc: {{ $rustc }}"
           APPEND_LINE "{{ env:GITHUB_OUTPUT }}" "rustc_hash={{ $rustc }}"
 

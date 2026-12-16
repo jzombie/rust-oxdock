@@ -13,7 +13,7 @@
 # values; the pipeline owns GITHUB_OUTPUT (the contract gate
 # writes it from RESOLVE_JSON).
 INHERIT_ENV [GITHUB_WORKSPACE, STAGING_BRANCH]
-IMPORT [STD, "helpers/release-helpers.oxfile" AS REL, "helpers/rust-helpers.oxfile" AS RUST]
+IMPORT [STD, "helpers/rust-helpers.oxfile" AS RUST, "../helpers/cargo-helpers.oxfile" AS CARGO]
 IMPORT [TYPE LEG, TYPE PLAN FROM "helpers/rust-helpers.oxfile"]
 EXPORT [FUNC DO_RESOLVE, FUNC DO_BUILD, FUNC DO_PUBLISH]
 
@@ -44,8 +44,8 @@ FUNC DO_RESOLVE(): PLAN {
   LET $bins: LIST<STRING> = RUST::RESOLVE_BINS($manifest, "", true)
   LET $specs: LIST<STRING> = RUST::RELEASE_TARGETS($manifest, "")
   RETURN {
-    version: RUST::MANIFEST_VERSION(),
-    staging_branch: REL::STAGING_BRANCH($manifest, "{{ env:STAGING_BRANCH }}"),
+    version: CARGO::MANIFEST_VERSION(),
+    staging_branch: RUST::STAGING_BRANCH($manifest, "{{ env:STAGING_BRANCH }}"),
     legs: RUST::BUILD_LEGS($bins, $specs, true)
   }
 }
@@ -59,7 +59,7 @@ FUNC DO_BUILD($leg: LEG, $out_dir: STRING): VOID {
   RUST::ENSURE_TOOLCHAIN()
   RUST::SETUP_TARGET($leg.target)
   RUST::CARGO_BUILD($leg.bin, $leg.target, ["--all-features"])
-  LET $packages: LIST<MAP<ANY>> = RUST::WORKSPACE_PACKAGES()
+  LET $packages: LIST<MAP<ANY>> = CARGO::WORKSPACE_PACKAGES()
   LET $names: LIST<STRING> = RUST::PACKAGE_BINS($packages, $leg.bin)
   RUST::PACK_ARTIFACTS($leg.bin, $leg.target, $leg.exe, $out_dir, ["tarball"], $names)
   IF $leg.name == INSTALLER_LEG_NAME() {
@@ -78,7 +78,7 @@ FUNC DO_BUILD($leg: LEG, $out_dir: STRING): VOID {
 # toolchain check and the `cargo publish --dry-run` probe, even
 # on dry runs, so a broken registry setup fails fast.
 FUNC DO_PUBLISH($version: STRING, $artifact_dir: STRING, $dry_run: BOOL): VOID {
-  IF $version != RUST::MANIFEST_VERSION() {
+  IF $version != CARGO::MANIFEST_VERSION() {
     FAIL "publish version {{ $version }} does not match the manifest version: refusing to publish"
   }
   IF $dry_run {
