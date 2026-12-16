@@ -9,7 +9,7 @@
 # secrets: the pipeline never names a registry.
 #
 # Any ecosystem; OxDock's own release file
-# (`.github/scripts/oxdock-release.oxfile`, wired from the generic
+# (`.github/scripts/release/oxdock-release.oxfile`, wired from the generic
 # Rust blocks in `helpers/rust-release.oxfile`) is the default
 # `release_oxfile`.
 #
@@ -50,7 +50,7 @@
 # The contract validator pins the shape (plain version, leg schema,
 # real branch) so a malformed declaration fails in resolve, never
 # mid-release. OxDock's own release lives in
-# `.github/scripts/oxdock-release.oxfile` (wired from the generic
+# `.github/scripts/release/oxdock-release.oxfile` (wired from the generic
 # Rust blocks in `helpers/rust-release.oxfile`); any ecosystem
 # implements the same three entries in its own `release_oxfile`.
 #
@@ -104,9 +104,8 @@
 #   Empty selects OxDock's own release file from the pipeline
 #   checkout; set-but-missing (or escaping the checkout) fails
 #   naming the file instead of silently building defaults.
-#   Non-Rust repos copy `.github/scripts/release-custom-template.oxfile`
-#   from `jzombie/rust-oxdock` (plus `helpers/ci-helpers.oxfile`
-#   beside it) and replace the example values with their own.
+#   Non-Rust repos copy `.github/scripts/release/release-custom-template.oxfile`
+#   from `jzombie/rust-oxdock` and replace the example values with their own.
 #
 # One-time setup here (repo settings, not code): read-and-write
 # workflow permissions for direct dispatches. `gh` ships
@@ -162,6 +161,22 @@ on:
         required: false
         default: ""
         type: string
+    outputs:
+      version:
+        description: "Resolved version"
+        value: ${{ jobs.resolve.outputs.version }}
+      staging_branch:
+        description: "Resolved staging branch"
+        value: ${{ jobs.resolve.outputs.staging_branch }}
+      has_artifacts:
+        description: "Whether the bundle carries build artifacts"
+        value: ${{ jobs.resolve.outputs.has_artifacts }}
+      pipeline_ref:
+        description: "Pipeline pin for the engine bootstrap"
+        value: ${{ jobs.resolve.outputs.pipeline_ref }}
+      commit_sha:
+        description: "Commit SHA validated and built by prepare"
+        value: ${{ jobs.resolve.outputs.commit_sha }}
 
 jobs:
   resolve:
@@ -175,6 +190,7 @@ jobs:
       staging_branch: ${{ steps.contract.outputs.staging_branch }}
       has_artifacts: ${{ steps.contract.outputs.has_artifacts }}
       pipeline_ref: ${{ steps.pin.outputs.ref }}
+      commit_sha: ${{ github.sha }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -493,15 +509,19 @@ jobs:
       # target-qualified files into the staging dir (outside the
       # checkout, so the workspace stays pristine), so all legs
       # flatten into one directory without colliding. Leg and out
-      # dir ride as typed call args, never env.
+      # dir ride as typed call args through env only: matrix JSON
+      # never interpolates into the shell (single-quote breakout
+      # would run arbitrary code on build runners).
       - name: Run the build phase
         shell: bash
         env:
           GITHUB_WORKSPACE: ${{ github.workspace }}
           SCRIPT_PATH: ${{ steps.script.outputs.path }}
+          LEG_JSON: ${{ toJson(matrix.leg) }}
+          OUT_DIR: ${{ runner.temp }}/oxdock-release/artifacts
         run: |
           set -euo pipefail
-          oxdock --call DO_BUILD "$SCRIPT_PATH" -- '${{ toJson(matrix.leg) }}' '${{ runner.temp }}/oxdock-release/artifacts'
+          oxdock --call DO_BUILD "$SCRIPT_PATH" -- "$LEG_JSON" "$OUT_DIR"
 
       - name: Upload the leg artifacts
         uses: actions/upload-artifact@v4
@@ -656,16 +676,16 @@ jobs:
             echo "--- staged assets: (none)"
           fi
 
-      # The verified bundle for finalize: swept artifacts plus
-      # SHA256SUMS plus the approved notes, in one artifact. The
-      # notes-only path uploads just the notes (the glob matches
-      # nothing when the artifact dir is absent; the notes file
-      # always matches).
+      # The verified bundle for finalize: the staging dir itself
+      # uploads as one artifact, preserving its layout (release
+      # notes and swept-assets.txt at the top, leg files under
+      # artifacts/). A single directory path keeps one ancestor,
+      # so finalize sees artifacts/ as a subdirectory instead of
+      # flattened siblings. The notes-only path uploads just the
+      # notes (the artifacts dir is absent then).
       - name: Upload the release bundle
         uses: actions/upload-artifact@v4
         with:
           name: release-bundle
-          path: |
-            ${{ runner.temp }}/oxdock-release/artifacts/*
-            ${{ runner.temp }}/oxdock-release/release-notes.md
+          path: ${{ runner.temp }}/oxdock-release
           if-no-files-found: error

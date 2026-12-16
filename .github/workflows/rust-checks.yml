@@ -59,7 +59,7 @@ jobs:
         shell: oxdock --script {0}
         run: |
           INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE]
-          IMPORT [STD, ".github/scripts/helpers/ci-helpers.oxfile" AS CI_HELPERS]
+          IMPORT [STD, ".github/scripts/release/helpers/ci-helpers.oxfile" AS CI_HELPERS]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
 
@@ -210,7 +210,7 @@ jobs:
         shell: oxdock --script {0}
         run: |
           INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE]
-          IMPORT [STD, ".github/scripts/helpers/ci-helpers.oxfile" AS CI_HELPERS]
+          IMPORT [STD, ".github/scripts/release/helpers/ci-helpers.oxfile" AS CI_HELPERS]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
@@ -310,7 +310,7 @@ jobs:
         shell: oxdock --script {0}
         run: |
           INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE]
-          IMPORT [STD, ".github/scripts/helpers/ci-helpers.oxfile" AS CI_HELPERS]
+          IMPORT [STD, ".github/scripts/release/helpers/ci-helpers.oxfile" AS CI_HELPERS]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")
@@ -404,7 +404,7 @@ jobs:
         shell: oxdock --script {0}
         run: |
           INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE]
-          IMPORT [STD, ".github/scripts/helpers/ci-helpers.oxfile" AS CI_HELPERS]
+          IMPORT [STD, ".github/scripts/release/helpers/ci-helpers.oxfile" AS CI_HELPERS]
           WORKSPACE SYSTEM
           WORKDIR {{ env:GITHUB_WORKSPACE }}
           LET $targetdir: STRING = PATH_JOIN("{{ env:GITHUB_WORKSPACE }}", "target")

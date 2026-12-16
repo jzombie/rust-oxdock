@@ -1,7 +1,7 @@
 # Rust release building blocks: composable, documented primitives
 # for any Rust repo's release script. No OxDock assumptions here:
 # no hardcoded products, targets, flags, or registries. The caller
-# (OxDock's own `.github/scripts/oxdock-release.oxfile`, or any
+# (OxDock's own `.github/scripts/release/oxdock-release.oxfile`, or any
 # downstream Rust repo) wires these together in its three exported
 # entries and chooses its own bins, targets, flags, and publish
 # behavior by which primitives it calls.
@@ -281,31 +281,15 @@ FUNC HAS_TARBALL($formats: LIST<STRING>, $want: BOOL): BOOL {
 
 # Target setup: `rustup target add` plus the musl C linker when the
 # target needs one. Installs musl-tools only when missing
-# (self-hosted runners may already ship musl-gcc, or lack apt) and
-# exports the CC wrapper only when host arch matches target (a
-# cross musl-gcc targets its own arch, never the other). Linker
-# flags (CC_*, RUSTFLAGS) are NOT set here: ENV inside a FUNC stays
-# scoped to that call, so CARGO_BUILD sets them where `cargo
-# build` actually runs.
+# (self-hosted runners may already ship musl-gcc, or lack apt).
+# Linker flags (CC_*, RUSTFLAGS) are NOT set here: ENV inside a
+# FUNC stays scoped to that call, so CARGO_BUILD sets them where
+# `cargo build` actually runs.
 FUNC SETUP_TARGET($target: STRING): VOID {
   WORKSPACE SYSTEM
   RUN ["rustup", "target", "add", "{{ $target }}"]
   IF TEXT_MATCH($target, "linux-musl$") {
     [not(os:windows)] RUN 'command -v musl-gcc >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y musl-tools)'
-    # Host arch for the CC gate. `|| echo unknown` keeps this step
-    # total on shells without uname.
-    LET $host_arch_raw: STRING = RUN "uname -m || echo unknown"
-    LET $host_arch: STRING = TEXT_TRIM($host_arch_raw)
-    IF $target == "x86_64-unknown-linux-musl" {
-      IF $host_arch == "x86_64" {
-        ENV CC_x86_64_unknown_linux_musl="musl-gcc"
-      }
-    }
-    IF $target == "aarch64-unknown-linux-musl" {
-      IF $host_arch == "aarch64" {
-        ENV CC_aarch64_unknown_linux_musl="musl-gcc"
-      }
-    }
   }
 }
 
@@ -313,15 +297,31 @@ FUNC SETUP_TARGET($target: STRING): VOID {
 # (e.g. ["--all-features"] or ["--no-default-features"]): the
 # toolchain owns no flag policy. RUSTFLAGS and the musl CC wrapper
 # live here, not in SETUP_TARGET: ENV is call-scoped, so CC_* and
-# RUSTFLAGS must be set where cargo runs. The variable-flag RUN
-# lowers through the shell form (the DSL has no argv spread), so
-# every element must already be a validated single token: triples
-# and package names are pattern-checked upstream, and extra_args
-# come from the release script author (who can already RUN
-# anything). Never build elements from untrusted input.
+# RUSTFLAGS must be set where cargo runs. target/ is created here,
+# never assumed: a fresh checkout reaches the build without it.
+# The variable-flag RUN lowers through the shell form (the DSL has
+# no argv spread), so every element is validated as a single token
+# first: $pkg and $target match their slug patterns and every
+# extra arg rejects whitespace and shell metacharacters. Never
+# build elements from untrusted input.
 FUNC CARGO_BUILD($pkg: STRING, $target: STRING, $extra_args: LIST<STRING>): VOID {
+  IF !TEXT_MATCH($pkg, "^[A-Za-z0-9_-]+$") {
+    FAIL "invalid release product {{ $pkg }} (want letters, digits, '_' or '-')"
+  }
+  IF !TEXT_MATCH($target, "^[A-Za-z0-9._-]+$") {
+    FAIL "invalid release target {{ $target }} (want letters, digits, '.', '_' or '-')"
+  }
+  FOR $a: STRING IN $extra_args {
+    IF TEXT_MATCH($a, "\\s") {
+      FAIL "invalid extra arg for {{ $pkg }} (whitespace splits shell tokens: pass one flag per element)"
+    }
+    IF TEXT_MATCH($a, "[;&|<>()$`'\"\\\\!]") {
+      FAIL "invalid extra arg for {{ $pkg }} (shell metacharacters rejected: pass plain flags)"
+    }
+  }
   WORKSPACE SYSTEM
   WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+  MKDIR target
   IF TEXT_MATCH($target, "linux-musl$") {
     LET $host_arch_raw: STRING = RUN "uname -m || echo unknown"
     LET $host_arch: STRING = TEXT_TRIM($host_arch_raw)
@@ -350,8 +350,8 @@ FUNC CARGO_BUILD($pkg: STRING, $target: STRING, $extra_args: LIST<STRING>): VOID
 # names, so all legs flatten into one directory without colliding.
 # Tarballs pack every binary of the package; raw copies one binary
 # per file (callers prove single-binary via
-# ASSERT_RAW_COMPATIBLE). target/ is created here, never assumed:
-# a fresh checkout reaches the build with the directory present.
+# ASSERT_RAW_COMPATIBLE). target/ already exists (CARGO_BUILD
+# creates it before compiling): staging never assumes it.
 # Staging lives entirely under the pipeline outdir (outside the
 # checkout): packing here keeps the workspace pristine for
 # clean-tree publishers. The scratch dir is removed after
@@ -378,7 +378,6 @@ FUNC PACK_ARTIFACTS($pkg: STRING, $target: STRING, $exe: STRING, $out_dir: STRIN
       FAIL "raw artifacts need exactly one binary in product {{ $pkg }} (found {{ LEN($names) }}): use the tarball format"
     }
   }
-  MKDIR target
   MKDIR $out_dir
   LET $stage: STRING = "{{ $out_dir }}/pkg-stage"
   MKDIR $stage
@@ -404,6 +403,8 @@ FUNC PACK_ARTIFACTS($pkg: STRING, $target: STRING, $exe: STRING, $out_dir: STRIN
 FUNC PUBLISH_WORKSPACE($dry_run: BOOL): VOID {
   WORKSPACE SYSTEM
   WORKDIR "{{ env:GITHUB_WORKSPACE }}"
+  LET $missing_sentinel: STRING = "CARGO_PUBLISH_MISSING"
+  LET $failed_sentinel: STRING = "CARGO_PUBLISH_ROUND_FAILED"
   ENSURE_TOOLCHAIN()
   [env:GITHUB_ACTIONS] {
     ECHO "::group::Publish workspace (dry-run)"
@@ -433,7 +434,7 @@ FUNC PUBLISH_WORKSPACE($dry_run: BOOL): VOID {
       FOR $pkg: MAP<ANY> IN $packages {
         LET $pname: STRING = $pkg.name
         LET $pver: STRING = $pkg.version
-        LET $probe: STRING = RUN 'cd "{{ $probedir }}" && cargo info "{{ $pname }}@{{ $pver }}" >/dev/null 2>&1 || printf OXDOCK_PUBLISH_MISSING'
+        LET $probe: STRING = RUN 'cd "{{ $probedir }}" && cargo info "{{ $pname }}@{{ $pver }}" >/dev/null 2>&1 || printf {{ $missing_sentinel }}'
         IF $probe == "" {
           $excludes = "{{ $excludes }} --exclude {{ $pname }}"
         } ELSE {
@@ -443,8 +444,8 @@ FUNC PUBLISH_WORKSPACE($dry_run: BOOL): VOID {
       IF $missing == 0 {
         $landed = true
       } ELSE {
-        LET $round_out: STRING = RUN 'cargo publish --workspace{{ $excludes }} >"{{ $probedir }}/publish-round.log" 2>&1 || printf OXDOCK_PUBLISH_ROUND_FAILED'
-        IF $round_out == "OXDOCK_PUBLISH_ROUND_FAILED" {
+        LET $round_out: STRING = RUN 'cargo publish --workspace{{ $excludes }} >"{{ $probedir }}/publish-round.log" 2>&1 || printf {{ $failed_sentinel }}'
+        IF $round_out == $failed_sentinel {
           ECHO "publish round failed; last output:"
           LET $diag: STRING = RUN cat "{{ $probedir }}/publish-round.log"
           ECHO "{{ $diag }}"

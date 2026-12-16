@@ -20,8 +20,9 @@ WORKSPACE SYSTEM
 WORKDIR "{{ env:GITHUB_WORKSPACE }}"
 
 # OxDock's release bins, the single owner behind the product
-# list. Changing products edits this list and the installer leg
-# name in DO_BUILD together.
+# list. The installer leg name below derives from this list and
+# the targets automatically, so changing products renames the
+# gate with no second edit.
 CONST $OXDOCK_BINS: LIST<STRING> = ["oxdock", "oxdock-render"]
 
 # OxDock's release targets: the five well-known triples. The
@@ -34,6 +35,17 @@ CONST $OXDOCK_TARGETS: LIST<STRING> = [
   "x86_64-pc-windows-msvc",
   "aarch64-pc-windows-msvc"
 ]
+
+# Installer leg name, the single owner behind the installer copy
+# gate in DO_BUILD: the first product on the first target, which
+# is also the first matrix leg (BUILD_LEGS loops products outer,
+# targets inner, preserving list order). No literal leg name
+# survives beside the lists above.
+FUNC INSTALLER_LEG_NAME(): STRING {
+  LET $bin: STRING = $OXDOCK_BINS.0
+  LET $target: STRING = $OXDOCK_TARGETS.0
+  RETURN "{{ $bin }}-{{ $target }}"
+}
 
 # Resolve: declare WHAT ships. Version and staging branch come
 # from the manifest (plus the dispatch input); legs come from the
@@ -61,7 +73,7 @@ FUNC DO_BUILD($leg: LEG, $out_dir: STRING): VOID {
   LET $packages: LIST<MAP<ANY>> = CI::WORKSPACE_PACKAGES()
   LET $names: LIST<STRING> = RUST::PACKAGE_BINS($packages, $leg.bin)
   RUST::PACK_ARTIFACTS($leg.bin, $leg.target, $leg.exe, $out_dir, ["tarball"], $names)
-  IF $leg.name == "oxdock-x86_64-unknown-linux-musl" {
+  IF $leg.name == INSTALLER_LEG_NAME() {
     COPY "install.sh" "{{ $out_dir }}/"
     COPY "install.ps1" "{{ $out_dir }}/"
     COPY "install.oxfile" "{{ $out_dir }}/"
@@ -70,10 +82,16 @@ FUNC DO_BUILD($leg: LEG, $out_dir: STRING): VOID {
 
 # Publish: WHERE does it go. Runs once, after the sweep, before
 # tagging. The engine enforces BOOL on dry_run, so a mistyped
-# value fails closed instead of guessing. Always runs the
+# value fails closed instead of guessing. The version must equal
+# the manifest version: finalize hands back prepare's output, so
+# a miswired input would otherwise publish one version to the
+# registry and tag HEAD with another. Always runs the
 # toolchain check and the `cargo publish --dry-run` probe, even
 # on dry runs, so a broken registry setup fails fast.
 FUNC DO_PUBLISH($version: STRING, $artifact_dir: STRING, $dry_run: BOOL): VOID {
+  IF $version != CI::MANIFEST_VERSION() {
+    FAIL "publish version {{ $version }} does not match the manifest version: refusing to publish"
+  }
   IF $dry_run {
     ECHO "dry run: skipping publish of {{ $version }} (artifacts in {{ $artifact_dir }})"
   }

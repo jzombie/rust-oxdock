@@ -1,6 +1,9 @@
 // Shared CI helpers: pure FUNCs used by inline `oxdock --script`
-// legs and by the `gha-*.oxfile` file scripts across
-// `.github/workflows`. Stays side-effect free on purpose:
+// legs, by the `gha-*.oxfile` pipeline scripts (which import them
+// as `release/helpers/...`), and by the release blocks beside
+// them. Lives under `release/` because the release entries are
+// its main consumers; pipeline scripts reach in by path. Stays
+// side-effect free on purpose:
 // the import boundary reverts ENV/WORKDIR/WORKSPACE/LET, so each leg
 // keeps its own sandbox header and calls in here only for repeated
 // logic (hash extraction), binding RETURNs itself. Configuration
@@ -298,46 +301,3 @@ FUNC RELEASE_TARGETS($manifest: MAP<ANY>, $override: STRING): LIST<STRING> {
   RETURN $out
 }
 EXPORT RELEASE_TARGETS
-
-# Shared release pipeline shapes. Every release script (the custom
-# template and any downstream ecosystem script) harvests these
-# instead of redeclaring them, so the pipeline-facing shapes stay
-# one implementation. The generic Rust blocks in
-# `helpers/rust-release.oxfile` keep their own superset records
-# (LEG/PLAN add bin/target/exe): records are closed, so a
-# superset cannot extend these, and the pipeline only reads name
-# and os from the serialized JSON legs.
-#
-# Type alias names are UPPER_SNAKE by grammar (single owner in
-# parser.rs `is_upper_ident`); mixed case misses to unknown command.
-
-# One build leg: a unique slug-safe name plus one GitHub-hosted
-# runner label. The contract enforces the patterns (name and os
-# match ^[A-Za-z0-9._-]+$, names unique) and the sweep enforces
-# the rest (every leg uploads, filenames bare and unique):
-# https://github.com/jzombie/rust-oxdock/blob/main/.github/scripts/gha-release-sweep.oxfile
-TYPE RELEASE_LEG = MAP<name: STRING, os: STRING>
-
-# Resolve answer: version, staging branch, and legs. A typo like
-# staging_brach or a leg missing os fails at bind time, before
-# the contract gate runs.
-TYPE RELEASE_PLAN = MAP<version: STRING, staging_branch: STRING, legs: LIST<RELEASE_LEG>>
-
-# Build input: one leg, the directory finished files go to, and
-# the resolved formats. Everything written to out_dir uploads as
-# leg-<name> and attaches to the release. Scripts that need no
-# formats accept and ignore artifacts; pipeline uniformity keeps
-# every script at the same three args.
-TYPE BUILD_INPUT = MAP<leg: RELEASE_LEG, out_dir: STRING, artifacts: LIST<STRING>>
-
-# Publish input: resolved version, swept artifact directory, and
-# dry-run polarity. The engine enforces BOOL, so a mistyped
-# dry_run fails closed instead of guessing.
-TYPE PUBLISH_INPUT = MAP<version: STRING, artifact_dir: STRING, dry_run: BOOL>
-
-EXPORT [
-    TYPE RELEASE_LEG,
-    TYPE RELEASE_PLAN,
-    TYPE BUILD_INPUT,
-    TYPE PUBLISH_INPUT
-]

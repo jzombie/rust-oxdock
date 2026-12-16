@@ -26,7 +26,7 @@ LET $ws: STRING = "{{ env:GITHUB_WORKSPACE }}"
 LET $gh_out: STRING = "{{ env:GITHUB_OUTPUT }}"
 LET $trimmed: STRING = TEXT_TRIM($raw)
 IF $trimmed == "" {
-  LET $default: STRING = PATH_JOIN("{{ env:PIPELINE_DIR }}", ".github/scripts/oxdock-release.oxfile")
+  LET $default: STRING = PATH_JOIN("{{ env:PIPELINE_DIR }}", ".github/scripts/release/oxdock-release.oxfile")
   APPEND_LINE $gh_out "path={{ $default }}"
 } ELSE {
   IF CONTAINS($trimmed, "\\") {

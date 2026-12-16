@@ -9,7 +9,7 @@
 # build/release switch: workflow conditions and bash gates read it
 # through env, never by interpolating matrix_json into shell.
 INHERIT_ENV [GITHUB_OUTPUT, RESOLVE_JSON, INPUTS_STAGING_BRANCH]
-IMPORT [STD, "helpers/ci-helpers.oxfile" AS CI_HELPERS]
+IMPORT [STD, "release/helpers/ci-helpers.oxfile" AS CI_HELPERS]
 
 WORKSPACE SYSTEM
 

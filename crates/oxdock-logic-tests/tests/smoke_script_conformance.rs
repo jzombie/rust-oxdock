@@ -239,7 +239,7 @@ fn release_targets_all_have_smoke_legs() -> Result<()> {
     let release = resolver.read_to_string(
         &resolver
             .root()
-            .join(".github/scripts/helpers/ci-helpers.oxfile")?,
+            .join(".github/scripts/release/helpers/ci-helpers.oxfile")?,
     )?;
     let pipeline =
         resolver.read_to_string(&resolver.root().join(".github/workflows/prepare-release.yml")?)?;

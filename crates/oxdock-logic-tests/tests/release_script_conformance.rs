@@ -310,23 +310,77 @@ fn release_tag_guard_precedes_publish() -> Result<()> {
     Ok(())
 }
 
-/// Push-trigger parity with the staging branch: releases dispatch
-/// from `pre-release` (the pipeline default when no input or
-/// manifest key names another), so rust-checks and install-smoke
-/// must list exactly that branch under on.push.branches (alongside
-/// main, which covers the merge-back). A staging-branch rename
-/// without a trigger update would silently stop post-merge CI on
-/// the staging branch.
+/// Push-trigger parity with the resolved staging branch: releases
+/// dispatch from the branch DO_RESOLVE actually returns (the
+/// pipeline default when no input or manifest key names another),
+/// so rust-checks and install-smoke must list exactly that branch
+/// under on.push.branches (alongside main, which covers the
+/// merge-back). A staging-branch rename without a trigger update
+/// would silently stop post-merge CI on the staging branch. The
+/// branch comes from executing the real resolve entry, not from a
+/// hardcoded literal: changing the default breaks this test.
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads the repository workflows from the checkout layout"
+    ignore = "reads the repository workflows and scripts from the checkout layout"
 )]
 fn push_triggers_track_manifest_release_branch() -> Result<()> {
-    let branch = "pre-release";
     let repo_root = repo_root()?;
     let root = GuardedPath::new_root_from_str(&repo_root)?;
     let resolver = PathResolver::new_guarded(root.clone(), root)?;
+    let text = resolver.read_to_string(
+        &resolver
+            .root()
+            .join(".github/scripts/release/oxdock-release.oxfile")?,
+    )?;
+    let parsed = oxdock_core::parse_script_with_modules_and_exports(
+        &text,
+        oxdock_core::std_module_table(),
+    )
+    .map_err(|err| anyhow::anyhow!("oxdock-release.oxfile failed to parse: {err}"))?;
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let fixture = temp.as_guarded_path().clone();
+    let setup = PathResolver::new_guarded(fixture.clone(), fixture.clone())?;
+    setup.write_file(
+        &fixture.join("Cargo.toml")?,
+        b"[workspace]\n[workspace.package]\nversion = \"1.0.0-t\"\n",
+    )?;
+    setup.create_dir_all(&fixture.join("helpers")?)?;
+    for name in ["ci-helpers.oxfile", "rust-release.oxfile"] {
+        let source = resolver.read_to_string(
+            &resolver
+                .root()
+                .join(format!(".github/scripts/release/helpers/{name}").as_str())?,
+        )?;
+        setup.write_file(&fixture.join(&format!("helpers/{name}"))?, source.as_bytes())?;
+    }
+    let entry = fixture.join("oxdock-release.oxfile")?;
+    setup.write_file(&entry, text.as_bytes())?;
+    let mut io = oxdock_core::ExecIo::new();
+    io.insert_inherit_env("STAGING_BRANCH", "");
+    io.insert_inherit_env(
+        "GITHUB_WORKSPACE",
+        fixture.as_path().display().to_string(),
+    );
+    let fs: Box<dyn oxdock_fs::WorkspaceFs> =
+        Box::new(PathResolver::new_guarded(fixture.clone(), fixture.clone())?);
+    let (value, _) = oxdock_core::call_once(oxdock_core::CallOnceInput {
+        fs,
+        process: oxdock_logic_tests::recording::RecordingManager::new(),
+        pre: oxdock_core::PreRun {
+            io,
+            modules: Vec::new(),
+            entry_file: Some(entry),
+        },
+        parsed: &parsed,
+        func: "DO_RESOLVE",
+        args: Vec::new(),
+    })?;
+    let plan: serde_json::Value =
+        serde_json::from_str(&oxdock_core::call_result_json(&value)?)?;
+    let branch = plan["staging_branch"]
+        .as_str()
+        .context("resolve must return a staging branch")?;
     for workflow in [
         ".github/workflows/rust-checks.yml",
         ".github/workflows/install-smoke.yml",
@@ -344,7 +398,7 @@ fn push_triggers_track_manifest_release_branch() -> Result<()> {
             .collect();
         assert!(
             listed.iter().any(|i| i == branch),
-            "{workflow} on.push.branches {listed:?} must list the staging branch '{branch}'"
+            "{workflow} on.push.branches {listed:?} must list the resolved staging branch '{branch}'"
         );
         assert!(
             listed.iter().any(|i| i == "main"),
@@ -453,7 +507,7 @@ fn release_installers_ride_normal_sweep() -> Result<()> {
             && !finalize.contains("install.oxfile"),
         "finalize must attach the swept set, never named installer files"
     );
-    let own = read_repo(".github/scripts/oxdock-release.oxfile")?;
+    let own = read_repo(".github/scripts/release/oxdock-release.oxfile")?;
     for stub in ["install.sh", "install.ps1", "install.oxfile"] {
         assert!(
             own.contains(stub),
@@ -553,7 +607,7 @@ fn release_pick_script_is_single_owner() -> Result<()> {
         "without newlines",
         "not a symlink",
         "not found in the caller checkout",
-        "oxdock-release.oxfile",
+        ".github/scripts/release/oxdock-release.oxfile",
     ] {
         assert!(
             script.contains(required),
@@ -645,7 +699,7 @@ fn release_staging_stays_out_of_workspace() -> Result<()> {
     );
     for staged in [
         "path: ${{ runner.temp }}/oxdock-release/artifacts",
-        "'${{ runner.temp }}/oxdock-release/artifacts'",
+        "OUT_DIR: ${{ runner.temp }}/oxdock-release/artifacts",
         "RELEASE_NOTES_OUT: ${{ runner.temp }}/oxdock-release/release-notes.md",
     ] {
         assert!(
@@ -705,9 +759,13 @@ fn release_pipeline_names_no_registries() -> Result<()> {
 }
 
 /// The finalize publish step receives the resolved version, the
-/// staged bundle dir, and the dry-run polarity as typed call args:
-/// non-Rust publishers upload prebuilt matrix artifacts without
-/// hardcoding pipeline internals.
+/// staged artifact dir, and the dry-run polarity as typed call args
+/// through env only: composite action inputs are untyped strings,
+/// so interpolating them into `run:` would allow single-quote
+/// breakout into arbitrary shell inside the secret-bearing
+/// release environment. The artifact dir is created before the
+/// call so notes-only runs (no artifacts dir staged) still pass a
+/// real directory to DO_PUBLISH.
 #[test]
 #[cfg_attr(
     miri,
@@ -721,14 +779,36 @@ fn release_publish_receives_artifacts_and_version() -> Result<()> {
     let section = &text[at..];
     let end = section.find("- name:").unwrap_or(section.len());
     let body = &section[..end];
+    assert!(
+        body.contains("oxdock --call DO_PUBLISH"),
+        "the publish phase must invoke DO_PUBLISH via --call"
+    );
     for var in [
-        "oxdock --call DO_PUBLISH",
-        "${{ inputs.version }}",
-        "${{ runner.temp }}/oxdock-release",
-        "${{ inputs.dry_run }}",
+        "SCRIPT_PATH: ${{ steps.script.outputs.path }}",
+        "RELEASE_VERSION: ${{ inputs.version }}",
+        "ARTIFACT_DIR: ${{ runner.temp }}/oxdock-release/artifacts",
+        "DRY_RUN: ${{ inputs.dry_run }}",
     ] {
-        assert!(body.contains(var), "the publish phase must pass {var}");
+        assert!(body.contains(var), "the publish phase must map {var}");
     }
+    assert!(
+        body.contains("mkdir -p \"$ARTIFACT_DIR\""),
+        "the publish phase must create the artifact dir for notes-only runs"
+    );
+    assert!(
+        body.contains(
+            "oxdock --call DO_PUBLISH \"$SCRIPT_PATH\" -- \"$RELEASE_VERSION\" \"$ARTIFACT_DIR\" \"$DRY_RUN\""
+        ),
+        "call args must ride shell variables, never interpolations"
+    );
+    let script = body
+        .find("run:")
+        .map(|at| &body[at..])
+        .context("publish phase must have a run block")?;
+    assert!(
+        !script.contains("${{"),
+        "no expression may interpolate into the publish script: {script:.300}"
+    );
     assert!(
         !body.contains("OXDOCK_"),
         "the publish phase must not read magic env: args carry everything"
@@ -736,10 +816,12 @@ fn release_publish_receives_artifacts_and_version() -> Result<()> {
     Ok(())
 }
 
-/// Finalize is a real composite action: composite steps take only
-/// `run:` (no `uses:`), so the bundle download and engine setup go
-/// through `gh` and bash. Inputs document the prepare outputs they
-/// consume.
+/// Finalize is a real composite action: static `uses:` steps work in
+/// composite actions, so the engine arrives via checkout and the
+/// bundle via download-artifact (which rides the runner token, no
+/// `actions: read` grant needed). Script resolution shares the same
+/// pick step as prepare. Inputs document the prepare outputs they
+/// consume, including the commit SHA the inputs gate verifies.
 #[test]
 #[cfg_attr(
     miri,
@@ -752,13 +834,27 @@ fn release_finalize_is_composite() -> Result<()> {
         "finalize must be a composite action"
     );
     assert!(
-        !text.contains("\n      uses:"),
-        "composite steps cannot use `uses:`: everything runs via `run:`"
+        text.contains("uses: actions/checkout@v6"),
+        "the engine checkout must use checkout, not a manual git clone"
+    );
+    assert!(
+        !text.contains("git clone"),
+        "no manual git clone may survive beside the checkout step"
+    );
+    assert!(
+        text.contains("uses: actions/download-artifact@v4"),
+        "the bundle must arrive via download-artifact (runner token, no actions: read)"
+    );
+    assert!(
+        !text.contains("gh run download"),
+        "no gh run download may survive: it needs actions: read the caller does not grant"
     );
     for step in [
+        "Validate finalize inputs",
         "Enforce staging branch for real publishes",
         "Setup pipeline engine",
         "Download the release bundle",
+        "Pick the release script",
         "Check the tag identity",
         "Run the publish phase",
         "Tag the release",
@@ -777,12 +873,13 @@ fn release_finalize_is_composite() -> Result<()> {
         "dry_run:",
         "release_oxfile:",
         "pipeline_ref:",
+        "commit_sha:",
     ] {
         assert!(text.contains(input), "finalize must declare the {input} input");
     }
     assert!(
-        text.contains("gh run download"),
-        "the bundle must arrive via gh run download (no uses: in composite)"
+        text.contains("git rev-parse HEAD"),
+        "the inputs gate must verify HEAD equals the commit prepare built"
     );
     Ok(())
 }
@@ -817,6 +914,10 @@ fn release_caller_wires_prepare_to_finalize() -> Result<()> {
         "the caller must run the finalize action"
     );
     assert!(
+        text.contains("staging_branch: ${{ inputs.staging_branch }}"),
+        "the caller must forward its staging_branch input into prepare"
+    );
+    assert!(
         text.contains("environment: release"),
         "the release job must sit behind the release environment"
     );
@@ -829,11 +930,133 @@ fn release_caller_wires_prepare_to_finalize() -> Result<()> {
         "needs.prepare.outputs.staging_branch",
         "needs.prepare.outputs.has_artifacts",
         "needs.prepare.outputs.pipeline_ref",
+        "needs.prepare.outputs.commit_sha",
     ] {
         assert!(
             text.contains(output),
             "the caller must forward {output} into finalize"
         );
+    }
+    assert!(
+        text.matches("release_oxfile: \"\"").count() >= 2,
+        "the caller must pass an empty release_oxfile to both prepare and finalize (OxDock's own default)"
+    );
+    Ok(())
+}
+
+/// The reusable boundary re-exports every consumed output:
+/// GitHub drops job outputs across `workflow_call` unless
+/// `on.workflow_call.outputs` re-exports them, so each
+/// `needs.prepare.outputs.*` key the caller forwards must be
+/// declared there. A missing entry evaluates to "" downstream,
+/// aborting real runs at the staging-branch guard and dry runs
+/// at the engine fetch.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the repository workflows from the checkout layout"
+)]
+fn release_prepare_reexports_consumed_outputs() -> Result<()> {
+    let caller = read_repo(".github/workflows/release.yml")?;
+    let mut needed: Vec<String> = Vec::new();
+    for part in caller.split("needs.prepare.outputs.") {
+        let key: String = part
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !key.is_empty() && !needed.contains(&key) {
+            needed.push(key);
+        }
+    }
+    assert!(
+        !needed.is_empty(),
+        "the caller must consume prepare outputs"
+    );
+    let prepare = read_repo(".github/workflows/prepare-release.yml")?;
+    let boundary = prepare
+        .find("workflow_call:")
+        .map(|at| &prepare[at..])
+        .context("prepare must declare workflow_call")?;
+    let boundary = boundary
+        .find("outputs:")
+        .map(|at| &boundary[at..])
+        .context("workflow_call must declare outputs")?;
+    let boundary = boundary
+        .find("jobs:")
+        .map(|at| &boundary[..at])
+        .unwrap_or(boundary);
+    for key in needed {
+        assert!(
+            boundary.contains(&format!("{key}:")),
+            "workflow_call.outputs must re-export '{key}' or the caller reads empty"
+        );
+    }
+    Ok(())
+}
+
+/// Computed values cross the shell boundary through env only:
+/// `${{ }}` inside a `run:` script interpolates untrusted values
+/// (matrix legs, version strings) into shell, where a single quote
+/// breaks out into arbitrary commands on build runners and inside
+/// the secret-bearing release environment. Every `run:` body in
+/// prepare and finalize must be interpolation-free; values arrive
+/// via `env:` and shell variables instead.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the repository workflows and actions from the checkout layout"
+)]
+fn release_run_blocks_take_no_interpolations() -> Result<()> {
+    for path in [
+        ".github/workflows/prepare-release.yml",
+        ".github/actions/finalize-release/action.yml",
+    ] {
+        let text = read_repo(path)?;
+        let mut script: Vec<&str> = Vec::new();
+        let mut indent: Option<usize> = None;
+        let flush = |script: &mut Vec<&str>| {
+            let body = script.join("\n");
+            script.clear();
+            body
+        };
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            let leading = line.len() - trimmed.len();
+            if let Some(run_at) = indent {
+                if trimmed.is_empty() {
+                    script.push(line);
+                    continue;
+                }
+                if leading > run_at {
+                    script.push(line);
+                    continue;
+                }
+                let body = flush(&mut script);
+                indent = None;
+                assert!(
+                    !body.contains("${{"),
+                    "{path}: interpolated expression inside run:: {body:.200}"
+                );
+            }
+            if trimmed.starts_with("run:") {
+                let rest = trimmed["run:".len()..].trim_start();
+                if rest.starts_with('|') || rest.starts_with('>') {
+                    indent = Some(leading);
+                } else if !rest.is_empty() {
+                    assert!(
+                        !rest.contains("${{"),
+                        "{path}: interpolated expression inside run:: {rest:.200}"
+                    );
+                }
+            }
+        }
+        if indent.is_some() {
+            let body = flush(&mut script);
+            assert!(
+                !body.contains("${{"),
+                "{path}: interpolated expression inside run:: {body:.200}"
+            );
+        }
     }
     Ok(())
 }

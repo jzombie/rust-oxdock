@@ -1,10 +1,10 @@
 # Custom release script template: the minimal implementation of
 # the pipeline's three-entry contract, for any ecosystem with no
 # Cargo.toml (or any repo that outgrows the shared Rust blocks). Copy this
-# file plus `helpers/ci-helpers.oxfile` (relative path preserved:
-# the shared pipeline shapes are harvested from it) into the caller
-# repo, point the caller's `release_oxfile:` input at it, and fill
-# in the three customize spots.
+# single file into the caller repo, point the caller's
+# `release_oxfile:` input at it, and fill in the three customize
+# spots. No helper imports: the two closed pipeline shapes it needs
+# are declared below, so a non-Rust repo vendors nothing.
 #
 # The pipeline owns everything else (engine bootstrap, staging
 # branch guard, tag identity, CHANGELOG notes, matrix fan-out,
@@ -20,7 +20,7 @@
 #
 # Option links:
 # - Workflow inputs (confirm_version, dry_run, release_oxfile,
-#   bins, artifacts, targets, binaries, staging_branch):
+#   staging_branch):
 #   https://github.com/jzombie/rust-oxdock/blob/main/.github/workflows/prepare-release.yml
 # - Contract rules (version, leg schema, branch):
 #   https://github.com/jzombie/rust-oxdock/blob/main/.github/scripts/gha-release-contract.oxfile
@@ -30,8 +30,18 @@
 #   https://docs.github.com/en/actions/using-github-hosted-runners/about-github-hosted-runners/about-github-hosted-runners
 
 IMPORT [STD]
-IMPORT [TYPE RELEASE_LEG, TYPE RELEASE_PLAN FROM "helpers/ci-helpers.oxfile"]
 EXPORT [FUNC DO_RESOLVE, FUNC DO_BUILD, FUNC DO_PUBLISH]
+
+# Pipeline shapes, declared locally so this file stands alone:
+# one build leg (a unique slug-safe name plus one runner label)
+# and the resolve answer (version, staging branch, legs). Records
+# are closed: a custom leg needing extra fields redeclares its own
+# superset type here instead of extending these.
+#
+# Type alias names are UPPER_SNAKE by grammar (single owner in
+# parser.rs `is_upper_ident`); mixed case misses to unknown command.
+TYPE RELEASE_LEG = MAP<name: STRING, os: STRING>
+TYPE RELEASE_PLAN = MAP<version: STRING, staging_branch: STRING, legs: LIST<RELEASE_LEG>>
 
 WORKSPACE SYSTEM
 

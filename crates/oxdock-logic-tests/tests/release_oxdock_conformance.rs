@@ -36,7 +36,7 @@ fn load_helpers_module() -> Result<String> {
         .read_to_string(
             &resolver
                 .root()
-                .join(".github/scripts/helpers/ci-helpers.oxfile")?,
+                .join(".github/scripts/release/helpers/ci-helpers.oxfile")?,
         )
         .context("read helpers")
 }
@@ -47,38 +47,34 @@ fn load_helpers_module() -> Result<String> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads oxdock-release.oxfile from the repository checkout layout"
+    ignore = "reads release/oxdock-release.oxfile from the repository checkout layout"
 )]
 fn oxdock_script_parses() -> Result<()> {
-    let text = load_script("oxdock-release.oxfile")?;
+    let text = load_script("release/oxdock-release.oxfile")?;
     oxdock_core::parse_script(&text)
-        .map_err(|err| anyhow::anyhow!("oxdock-release.oxfile failed to parse: {err}"))?;
+        .map_err(|err| anyhow::anyhow!("release/oxdock-release.oxfile failed to parse: {err}"))?;
     Ok(())
 }
 
 /// The template's resolve returns the release plan as JSON with
-/// no Cargo.toml and no helpers: it is the non-Rust on-ramp, so
-/// it harvests only the shared pipeline shapes.
+/// no Cargo.toml and no helper imports: it is the self-contained
+/// non-Rust on-ramp, so it declares its two closed pipeline
+/// shapes locally.
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads release-custom-template.oxfile from the repository checkout layout"
+    ignore = "reads release/release-custom-template.oxfile from the repository checkout layout"
 )]
 fn custom_template_resolves_without_cargo() -> Result<()> {
-    let text = load_script("release-custom-template.oxfile")?;
+    let text = load_script("release/release-custom-template.oxfile")?;
     let parsed = oxdock_core::parse_script_with_modules_and_exports(
         &text,
         oxdock_core::std_module_table(),
     )
-    .map_err(|err| anyhow::anyhow!("release-custom-template.oxfile failed to parse: {err}"))?;
+    .map_err(|err| anyhow::anyhow!("release/release-custom-template.oxfile failed to parse: {err}"))?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
-    setup.create_dir_all(&root.join("helpers")?)?;
-    setup.write_file(
-        &root.join("helpers/ci-helpers.oxfile")?,
-        load_helpers_module()?.as_bytes(),
-    )?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
     let fs: Box<dyn oxdock_fs::WorkspaceFs> =
@@ -117,25 +113,20 @@ fn custom_template_resolves_without_cargo() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads release-custom-template.oxfile from the repository checkout layout"
+    ignore = "reads release/release-custom-template.oxfile from the repository checkout layout"
 )]
 fn custom_template_build_copies_into_outdir() -> Result<()> {
-    let text = load_script("release-custom-template.oxfile")?;
+    let text = load_script("release/release-custom-template.oxfile")?;
     let parsed = oxdock_core::parse_script_with_modules_and_exports(
         &text,
         oxdock_core::std_module_table(),
     )
-    .map_err(|err| anyhow::anyhow!("release-custom-template.oxfile failed to parse: {err}"))?;
+    .map_err(|err| anyhow::anyhow!("release/release-custom-template.oxfile failed to parse: {err}"))?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
     setup.create_dir_all(&root.join("dist")?)?;
     setup.write_file(&root.join("dist/example-ubuntu.tar.gz")?, b"fake-tarball")?;
-    setup.create_dir_all(&root.join("helpers")?)?;
-    setup.write_file(
-        &root.join("helpers/ci-helpers.oxfile")?,
-        load_helpers_module()?.as_bytes(),
-    )?;
     let outdir = root.join("out")?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
@@ -197,12 +188,12 @@ fn notes_script_parses() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads helpers/rust-release.oxfile from the repository checkout layout"
+    ignore = "reads release/helpers/rust-release.oxfile from the repository checkout layout"
 )]
 fn rust_release_lib_parses() -> Result<()> {
-    let text = load_script("helpers/rust-release.oxfile")?;
+    let text = load_script("release/helpers/rust-release.oxfile")?;
     oxdock_core::parse_script(&text)
-        .map_err(|err| anyhow::anyhow!("helpers/rust-release.oxfile failed to parse: {err}"))?;
+        .map_err(|err| anyhow::anyhow!("release/helpers/rust-release.oxfile failed to parse: {err}"))?;
     Ok(())
 }
 
@@ -223,18 +214,18 @@ fn copy_helpers(setup: &PathResolver, root: &GuardedPath) -> Result<()> {
     )?;
     setup.write_file(
         &root.join("helpers/rust-release.oxfile")?,
-        load_script("helpers/rust-release.oxfile")?.as_bytes(),
+        load_script("release/helpers/rust-release.oxfile")?.as_bytes(),
     )?;
     Ok(())
 }
 
 fn oxdock_harness(manifest: &str) -> Result<OxdockRun> {
-    let text = load_script("oxdock-release.oxfile")?;
+    let text = load_script("release/oxdock-release.oxfile")?;
     let parsed = oxdock_core::parse_script_with_modules_and_exports(
         &text,
         oxdock_core::std_module_table(),
     )
-    .map_err(|err| anyhow::anyhow!("oxdock-release.oxfile failed to parse: {err}"))?;
+    .map_err(|err| anyhow::anyhow!("release/oxdock-release.oxfile failed to parse: {err}"))?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
@@ -288,6 +279,39 @@ impl OxdockRun {
         Ok(serde_json::from_str(&oxdock_core::call_result_json(
             &value,
         )?)?)
+    }
+
+    /// Failing call: returns the rendered error chain plus the
+    /// captured stderr, where FAIL diagnostics print their message.
+    fn execute_call_err(
+        &self,
+        func: &str,
+        args: Vec<oxdock_core::Value>,
+    ) -> (String, String) {
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut io = self.io.clone();
+        io.set_stderr(Some(buffer.clone()));
+        let fs: Box<dyn oxdock_fs::WorkspaceFs> = Box::new(
+            PathResolver::new_guarded(self.root.clone(), self.root.clone())
+                .expect("fixture root"),
+        );
+        let err = oxdock_core::call_once(oxdock_core::CallOnceInput {
+            fs,
+            process: self.manager.clone(),
+            pre: oxdock_core::PreRun {
+                io,
+                modules: Vec::new(),
+                entry_file: Some(self.entry.clone()),
+            },
+            parsed: &self.parsed,
+            func,
+            args,
+        })
+        .expect_err("expected failure");
+        (
+            format!("{err:#}"),
+            String::from_utf8_lossy(&buffer.lock().unwrap()).into_owned(),
+        )
     }
 }
 
@@ -361,18 +385,46 @@ struct LibRun {
 }
 
 fn rust_lib_harness() -> Result<LibRun> {
-    let text = load_script("helpers/rust-release.oxfile")?;
+    let text = load_script("release/helpers/rust-release.oxfile")?;
     let parsed = oxdock_core::parse_script_with_modules_and_exports(
         &text,
         oxdock_core::std_module_table(),
     )
-    .map_err(|err| anyhow::anyhow!("helpers/rust-release.oxfile failed to parse: {err}"))?;
+    .map_err(|err| anyhow::anyhow!("release/helpers/rust-release.oxfile failed to parse: {err}"))?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
     setup.write_file(&root.join("Cargo.toml")?, b"[workspace]\n")?;
     copy_helpers(&setup, &root)?;
     let entry = root.join("helpers/rust-release.oxfile")?;
+    let mut io = ExecIo::new();
+    io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
+    Ok(LibRun {
+        _temp: temp,
+        root,
+        entry,
+        parsed,
+        io,
+        manager: RecordingManager::new(),
+    })
+}
+
+/// Shared-helper harness: direct calls into ci-helpers.oxfile for
+/// the manifest lookups and target resolution the Rust blocks
+/// consume through CI::.
+fn ci_lib_harness() -> Result<LibRun> {
+    let text = load_helpers_module()?;
+    let parsed = oxdock_core::parse_script_with_modules_and_exports(
+        &text,
+        oxdock_core::std_module_table(),
+    )
+    .map_err(|err| anyhow::anyhow!("release/helpers/ci-helpers.oxfile failed to parse: {err}"))?;
+    let temp = GuardedPath::tempdir().context("tempdir")?;
+    let root = temp.as_guarded_path().clone();
+    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    setup.write_file(&root.join("Cargo.toml")?, b"[workspace]\n")?;
+    copy_helpers(&setup, &root)?;
+    let entry = root.join("helpers/ci-helpers.oxfile")?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("GITHUB_WORKSPACE", root.as_path().display().to_string());
     Ok(LibRun {
@@ -406,6 +458,39 @@ impl LibRun {
         Ok(serde_json::from_str(&oxdock_core::call_result_json(
             &value,
         )?)?)
+    }
+
+    /// Failing call: returns the rendered error chain plus the
+    /// captured stderr, where FAIL diagnostics print their message.
+    fn call_err(
+        &self,
+        func: &str,
+        args: Vec<oxdock_core::Value>,
+    ) -> (String, String) {
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut io = self.io.clone();
+        io.set_stderr(Some(buffer.clone()));
+        let fs: Box<dyn oxdock_fs::WorkspaceFs> = Box::new(
+            PathResolver::new_guarded(self.root.clone(), self.root.clone())
+                .expect("fixture root"),
+        );
+        let err = oxdock_core::call_once(oxdock_core::CallOnceInput {
+            fs,
+            process: self.manager.clone(),
+            pre: oxdock_core::PreRun {
+                io,
+                modules: Vec::new(),
+                entry_file: Some(self.entry.clone()),
+            },
+            parsed: &self.parsed,
+            func,
+            args,
+        })
+        .expect_err("expected failure");
+        (
+            format!("{err:#}"),
+            String::from_utf8_lossy(&buffer.lock().unwrap()).into_owned(),
+        )
     }
 }
 
@@ -674,32 +759,101 @@ fn oxdock_build_packs_one_leg_into_artifact_out() -> Result<()> {
     Ok(())
 }
 
+/// The installer stubs ride the first matrix leg: DO_BUILD on the
+/// bins-and-targets-derived installer leg copies install.sh,
+/// install.ps1, and install.oxfile beside the tarball, while any
+/// other leg stages only its tarball. The leg name comes from the
+/// same two lists that build the matrix, so reordering products or
+/// targets renames the gate automatically.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn oxdock_build_installer_leg_stages_stubs() -> Result<()> {
+    let run = oxdock_harness(&manifest_with_bins("\"demo\""))?;
+    let root = run.root.clone();
+    let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    setup.write_file(&root.join("install.sh")?, b"sh")?;
+    setup.write_file(&root.join("install.ps1")?, b"ps1")?;
+    setup.write_file(&root.join("install.oxfile")?, b"oxfile")?;
+    let target = "x86_64-unknown-linux-musl";
+    for bin in ["oxdock", "oxdock-render"] {
+        let bin_path = root.join(&format!("target/{target}/release/{bin}"))?;
+        setup.create_dir_all(&bin_path.parent().context("parent")?)?;
+        setup.write_file(&bin_path, b"bin-a")?;
+    }
+    run.manager.respond(
+        "cargo metadata",
+        "{\"packages\": [{\"name\": \"oxdock\", \"version\": \"9.9.9-t\", \"targets\": [{\"name\": \"oxdock\", \"kind\": [\"bin\"]}]}, {\"name\": \"oxdock-render\", \"version\": \"9.9.9-t\", \"targets\": [{\"name\": \"oxdock-render\", \"kind\": [\"bin\"]}]}]}",
+    );
+    for (leg, stubs) in [
+        (
+            "{\"name\":\"oxdock-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\",\"bin\":\"oxdock\",\"target\":\"x86_64-unknown-linux-musl\",\"exe\":\"\"}",
+            true,
+        ),
+        (
+            "{\"name\":\"oxdock-render-x86_64-unknown-linux-musl\",\"os\":\"ubuntu-latest\",\"bin\":\"oxdock-render\",\"target\":\"x86_64-unknown-linux-musl\",\"exe\":\"\"}",
+            false,
+        ),
+    ] {
+        let out = root.join(&format!(
+            "target/artifacts-{}",
+            if stubs { "installer" } else { "plain" }
+        ))?;
+        run.execute_call(
+            "DO_BUILD",
+            vec![
+                oxdock_core::Value::string(leg.to_string()),
+                oxdock_core::Value::string(out.as_path().display().to_string()),
+            ],
+        )?;
+        let reader = PathResolver::new_guarded(root.clone(), root.clone())?;
+        for stub in ["install.sh", "install.ps1", "install.oxfile"] {
+            let path = out.join(stub)?;
+            assert_eq!(
+                reader.exists(&path),
+                stubs,
+                "leg {leg:?} {} {stub}",
+                if stubs { "must stage" } else { "must not stage" }
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The build phase starts on a fresh checkout: target/ is created
-/// by the pack step, never assumed, and no RUN redirects into it (a
-/// real shell evaluates redirections before spawning, so
-/// `>target/build.log` would abort every macOS and Windows leg
-/// before cargo runs). A Darwin leg with no binaries on disk runs
-/// every RUN mocked and fails only at the stage copy, naming the
-/// missing binary.
+/// by the compile step before cargo runs, never assumed by staging,
+/// and no RUN redirects into it (a real shell evaluates redirections
+/// before spawning, so `>target/build.log` would abort every macOS
+/// and Windows leg before cargo runs). A Darwin leg with no binaries
+/// on disk runs every RUN mocked and fails only at the stage copy,
+/// naming the missing binary.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn oxdock_build_runs_on_fresh_checkout() -> Result<()> {
-    let lib = load_script("helpers/rust-release.oxfile")?;
+    let lib = load_script("release/helpers/rust-release.oxfile")?;
+    let build_at: usize = lib.find("FUNC CARGO_BUILD(").context("build phase")?;
     let pack_at: usize = lib
         .find("FUNC PACK_ARTIFACTS(")
         .context("pack phase")?;
-    let after = &lib[pack_at..];
-    let mkdir_at: usize = after.find("MKDIR target").context("MKDIR target")?;
-    let run_at: usize = after.find("RUN ").context("first RUN")?;
+    assert!(
+        build_at < pack_at,
+        "CARGO_BUILD must precede PACK_ARTIFACTS"
+    );
+    let build = &lib[build_at..pack_at];
+    let mkdir_at: usize = build.find("MKDIR target").context("MKDIR target")?;
+    let run_at: usize = build.find("RUN ").context("first RUN")?;
     assert!(
         mkdir_at < run_at,
-        "MKDIR target precedes every RUN in the pack phase"
+        "MKDIR target precedes every RUN in the build phase"
     );
     assert!(
-        !after.contains(">target/"),
+        !lib[pack_at..].contains("MKDIR target"),
+        "staging never creates target/: the build step owns it"
+    );
+    assert!(
+        !build.contains(">target/") && !lib[pack_at..].contains(">target/"),
         "no build RUN redirects into target/: fresh checkouts have no such directory"
     );
-    let text = load_script("oxdock-release.oxfile")?;
+    let text = load_script("release/oxdock-release.oxfile")?;
     assert!(
         text.contains("RUST::PACK_ARTIFACTS"),
         "oxdock DO_BUILD delegates staging to the shared pack step"
@@ -817,6 +971,33 @@ fn oxdock_publish_dry_run_probes_only() -> Result<()> {
     Ok(())
 }
 
+/// The publish phase refuses a version that does not match the
+/// manifest: finalize hands back prepare's output, so a miswired
+/// input would otherwise publish one version to the registry and
+/// tag HEAD with another.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn oxdock_publish_rejects_version_mismatch() -> Result<()> {
+    let run = oxdock_harness("[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n")?;
+    let (chain, stderr) = run.execute_call_err(
+        "DO_PUBLISH",
+        vec![
+            oxdock_core::Value::string("1.0.0".to_string()),
+            oxdock_core::Value::string("/tmp/artifacts".to_string()),
+            oxdock_core::Value::bool(true),
+        ],
+    );
+    assert!(
+        chain.contains("EXIT requested with code 1"),
+        "mismatch exits closed: {chain}"
+    );
+    assert!(
+        stderr.contains("does not match the manifest version"),
+        "mismatch names the rule: {stderr}"
+    );
+    Ok(())
+}
+
 /// A failed publish round converges: the first round answers
 /// failure, the probe rechecks the registry, and the second round
 /// lands the missing crate. The tag gate and release creation stay
@@ -830,8 +1011,8 @@ fn oxdock_publish_retries_failed_round_then_converges() -> Result<()> {
         "{\"packages\": [{\"name\": \"demo-a\", \"version\": \"9.9.9-t\"}, {\"name\": \"demo-b\", \"version\": \"9.9.9-t\"}]}",
     );
     run.manager.respond("cargo info \"demo-a@9.9.9-t\"", "");
-    run.manager.respond("cargo info \"demo-b@9.9.9-t\"", "OXDOCK_PUBLISH_MISSING");
-    run.manager.respond_once("cargo publish --workspace", "OXDOCK_PUBLISH_ROUND_FAILED");
+    run.manager.respond("cargo info \"demo-b@9.9.9-t\"", "CARGO_PUBLISH_MISSING");
+    run.manager.respond_once("cargo publish --workspace", "CARGO_PUBLISH_ROUND_FAILED");
     run.manager.respond("cargo publish --workspace", "");
     run.execute_call(
         "DO_PUBLISH",
@@ -979,7 +1160,11 @@ fn contract_harness(input: ContractInput<'_>) -> Result<ContractRun> {
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
-    copy_helpers(&setup, &root)?;
+    setup.create_dir_all(&root.join("release/helpers")?)?;
+    setup.write_file(
+        &root.join("release/helpers/ci-helpers.oxfile")?,
+        load_helpers_module()?.as_bytes(),
+    )?;
     let out = root.join("github_output")?;
     let mut io = ExecIo::new();
     io.insert_inherit_env("RESOLVE_JSON", input.plan);
@@ -1687,7 +1872,7 @@ fn pick_defaults_to_oxdock_release() -> Result<()> {
         let run = pick_harness(&[])?;
         run.execute(empty)?;
         let expected = format!(
-            "path={}/.github/scripts/oxdock-release.oxfile\n",
+            "path={}/.github/scripts/release/oxdock-release.oxfile\n",
             run.pipe.as_path().display()
         );
         assert_eq!(run.outputs()?, expected, "empty input selects the default");
@@ -1777,17 +1962,44 @@ fn pick_rejects_symlinks() -> Result<()> {
 
 /// Single-crate manifests resolve through [package.metadata.oxdock]:
 /// the metadata lookup checks the package table when no workspace
-/// table exists.
+/// table exists. The bins and staging-branch lookups share that
+/// walk, so both shapes behave identically here.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn oxdock_resolve_reads_single_crate_package_metadata() -> Result<()> {
     let run = rust_lib_harness()?;
-    let manifest = manifest_value(true, vec![("release_bins", list_value(&["solo"]))]);
+    let manifest = manifest_value(false, vec![("release_bins", list_value(&["solo"]))]);
     let bins = run.call(
         "RESOLVE_BINS",
-        vec![manifest, str_value(""), oxdock_core::Value::bool(true)],
+        vec![manifest.clone(), str_value(""), oxdock_core::Value::bool(true)],
     )?;
     assert_eq!(bins, serde_json::json!(["solo"]));
+    let ci = ci_lib_harness()?;
+    let manifest = manifest_value(
+        false,
+        vec![(
+            "release_branch",
+            oxdock_core::Value::string("hotfix".to_string()),
+        )],
+    );
+    let branch = ci.call("STAGING_BRANCH", vec![manifest, str_value("")])?;
+    assert_eq!(branch, serde_json::json!("hotfix"));
+    Ok(())
+}
+
+/// Single-crate manifests report [package] version: MANIFEST_VERSION
+/// falls back to the package table when no workspace table exists.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn oxdock_manifest_version_reads_single_crate_package() -> Result<()> {
+    let run = ci_lib_harness()?;
+    let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
+    setup.write_file(
+        &run.root.join("Cargo.toml")?,
+        b"[package]\nname = \"solo\"\nversion = \"1.2.3-solo\"\n",
+    )?;
+    let version = run.call("MANIFEST_VERSION", Vec::new())?;
+    assert_eq!(version, serde_json::json!("1.2.3-solo"));
     Ok(())
 }
 
@@ -1803,6 +2015,121 @@ fn oxdock_resolve_deduplicates_bins() -> Result<()> {
         vec![manifest, str_value("demo demo"), oxdock_core::Value::bool(true)],
     )?;
     assert_eq!(bins, serde_json::json!(["demo"]), "duplicate bins collapse");
+    Ok(())
+}
+
+/// Target resolution precedence: an explicit override wins over the
+/// manifest list, which wins over the default five. Well-known
+/// triples infer their runner; anything else names it inline as
+/// triple@os. Repeats collapse preserving order.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn rust_lib_release_targets_precedence_and_shapes() -> Result<()> {
+    let run = ci_lib_harness()?;
+    let defaults = run.call(
+        "RELEASE_TARGETS",
+        vec![manifest_value(true, vec![]), str_value("")],
+    )?;
+    assert_eq!(
+        defaults,
+        serde_json::json!([
+            "x86_64-unknown-linux-musl@ubuntu-latest",
+            "aarch64-unknown-linux-musl@ubuntu-26.04-arm",
+            "aarch64-apple-darwin@macos-latest",
+            "x86_64-pc-windows-msvc@windows-latest",
+            "aarch64-pc-windows-msvc@windows-11-arm",
+        ]),
+        "nothing configured resolves the default five"
+    );
+    let manifest = manifest_value(
+        true,
+        vec![("release_targets", list_value(&["aarch64-apple-darwin"]))],
+    );
+    let specs = run.call(
+        "RELEASE_TARGETS",
+        vec![manifest.clone(), str_value("")],
+    )?;
+    assert_eq!(
+        specs,
+        serde_json::json!(["aarch64-apple-darwin@macos-latest"]),
+        "the manifest list wins when no override is set"
+    );
+    let specs = run.call(
+        "RELEASE_TARGETS",
+        vec![manifest, str_value("x86_64-unknown-linux-musl")],
+    )?;
+    assert_eq!(
+        specs,
+        serde_json::json!(["x86_64-unknown-linux-musl@ubuntu-latest"]),
+        "an explicit override wins over the manifest"
+    );
+    let specs = run.call(
+        "RELEASE_TARGETS",
+        vec![
+            manifest_value(true, vec![]),
+            str_value("riscv64gc-unknown-linux-gnu@ubuntu-latest riscv64gc-unknown-linux-gnu@ubuntu-latest"),
+        ],
+    )?;
+    assert_eq!(
+        specs,
+        serde_json::json!(["riscv64gc-unknown-linux-gnu@ubuntu-latest"]),
+        "custom triples name their runner inline and dedupe"
+    );
+    let specs = run.call(
+        "RELEASE_TARGETS",
+        vec![
+            manifest_value(true, vec![("release_targets", list_value(&[]))]),
+            str_value(""),
+        ],
+    )?;
+    assert_eq!(
+        specs,
+        serde_json::json!([]),
+        "an explicitly empty manifest list resolves empty"
+    );
+    Ok(())
+}
+
+/// Unknown triples, malformed specs, and one triple on two runners
+/// fail closed naming the rule instead of guessing a runner.
+#[test]
+#[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
+fn rust_lib_release_targets_rejects_bad_specs() -> Result<()> {
+    let run = ci_lib_harness()?;
+    for bad in [
+        "mips-unknown-linux-gnu",
+        "a@b@c",
+        "@ubuntu-latest",
+        "x86_64-unknown-linux-musl@",
+    ] {
+        let err = run
+            .call(
+                "RELEASE_TARGETS",
+                vec![manifest_value(true, vec![]), str_value(bad)],
+            )
+            .expect_err("bad target must fail");
+        assert!(
+            format!("{err:#}").contains("EXIT requested with code 1"),
+            "input {bad:?} exits closed: {err:#}"
+        );
+    }
+    let (chain, stderr) = run.call_err(
+        "RELEASE_TARGETS",
+        vec![
+            manifest_value(true, vec![]),
+            str_value(
+                "x86_64-unknown-linux-musl@ubuntu-latest x86_64-unknown-linux-musl@self-hosted",
+            ),
+        ],
+    );
+    assert!(
+        chain.contains("EXIT requested with code 1"),
+        "duplicate triple exits closed: {chain}"
+    );
+    assert!(
+        stderr.contains("duplicate release target triple"),
+        "duplicate triple names the rule: {stderr}"
+    );
     Ok(())
 }
 
@@ -1940,20 +2267,15 @@ struct CustomResolve {
 }
 
 fn custom_template_resolve() -> Result<CustomResolve> {
-    let text = load_script("release-custom-template.oxfile")?;
+    let text = load_script("release/release-custom-template.oxfile")?;
     let parsed = oxdock_core::parse_script_with_modules_and_exports(
         &text,
         oxdock_core::std_module_table(),
     )
-    .map_err(|err| anyhow::anyhow!("release-custom-template.oxfile failed to parse: {err}"))?;
+    .map_err(|err| anyhow::anyhow!("release/release-custom-template.oxfile failed to parse: {err}"))?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
-    setup.create_dir_all(&root.join("helpers")?)?;
-    setup.write_file(
-        &root.join("helpers/ci-helpers.oxfile")?,
-        load_helpers_module()?.as_bytes(),
-    )?;
     let entry = root.join("release-custom-template.oxfile")?;
     setup.write_file(&entry, text.as_bytes())?;
     let mut io = ExecIo::new();
@@ -1989,7 +2311,7 @@ fn custom_template_resolve() -> Result<CustomResolve> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads release-custom-template.oxfile from the repository checkout layout"
+    ignore = "reads release/release-custom-template.oxfile from the repository checkout layout"
 )]
 fn custom_template_resolve_passes_contract() -> Result<()> {
     let run = custom_template_resolve()?;
@@ -1997,9 +2319,9 @@ fn custom_template_resolve_passes_contract() -> Result<()> {
     let steps = oxdock_core::parse_script(&text)
         .map_err(|err| anyhow::anyhow!("gha-release-contract.oxfile failed to parse: {err}"))?;
     let setup = PathResolver::new_guarded(run.root.clone(), run.root.clone())?;
-    setup.create_dir_all(&run.root.join("helpers")?)?;
+    setup.create_dir_all(&run.root.join("release/helpers")?)?;
     setup.write_file(
-        &run.root.join("helpers/ci-helpers.oxfile")?,
+        &run.root.join("release/helpers/ci-helpers.oxfile")?,
         load_helpers_module()?.as_bytes(),
     )?;
     let out = run.root.join("contract_output")?;
@@ -2034,7 +2356,7 @@ fn custom_template_resolve_passes_contract() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads release-custom-template.oxfile from the repository checkout layout"
+    ignore = "reads release/release-custom-template.oxfile from the repository checkout layout"
 )]
 fn custom_template_build_matches_declared_assets() -> Result<()> {
     let run = custom_template_resolve()?;
@@ -2109,23 +2431,18 @@ fn custom_template_build_matches_declared_assets() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads release-custom-template.oxfile from the repository checkout layout"
+    ignore = "reads release/release-custom-template.oxfile from the repository checkout layout"
 )]
 fn custom_template_publish_rejects_bad_dry_run() -> Result<()> {
-    let text = load_script("release-custom-template.oxfile")?;
+    let text = load_script("release/release-custom-template.oxfile")?;
     let parsed = oxdock_core::parse_script_with_modules_and_exports(
         &text,
         oxdock_core::std_module_table(),
     )
-        .map_err(|err| anyhow::anyhow!("release-custom-template.oxfile failed to parse: {err}"))?;
+        .map_err(|err| anyhow::anyhow!("release/release-custom-template.oxfile failed to parse: {err}"))?;
     let temp = GuardedPath::tempdir().context("tempdir")?;
     let root = temp.as_guarded_path().clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
-    setup.create_dir_all(&root.join("helpers")?)?;
-    setup.write_file(
-        &root.join("helpers/ci-helpers.oxfile")?,
-        load_helpers_module()?.as_bytes(),
-    )?;
     let entry = root.join("release-custom-template.oxfile")?;
     setup.write_file(&entry, text.as_bytes())?;
     for dry in [true, false] {
@@ -2194,7 +2511,7 @@ fn custom_template_publish_rejects_bad_dry_run() -> Result<()> {
 #[test]
 #[cfg_attr(
     miri,
-    ignore = "reads release-custom-template.oxfile from the repository checkout layout"
+    ignore = "reads release/release-custom-template.oxfile from the repository checkout layout"
 )]
 fn custom_template_resolve_without_github_output_prints() -> Result<()> {
     let run = custom_template_resolve()?;
