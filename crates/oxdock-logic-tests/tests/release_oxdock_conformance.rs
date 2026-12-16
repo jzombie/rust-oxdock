@@ -348,13 +348,13 @@ fn default_matrix(bins: &[&str]) -> String {
 
 /// The resolve phase declares the whole release: version from the
 /// manifest, ten build legs (two products by five targets), and the
-/// staging branch. OxDock's own file hardcodes its products and
-/// targets; configurability lives in the shared library, tested
-/// below through direct calls.
+/// staging branch. OxDock's own file reads its products and targets
+/// from `[workspace.metadata.oxdock]`; configurability lives in the
+/// shared library, tested below through direct calls.
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn oxdock_resolve_declares_version_and_legs() -> Result<()> {
-    let manifest = "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n";
+    let manifest = "[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"oxdock\", \"oxdock-render\"]\n";
     let run = oxdock_harness(manifest)?;
     let plan = run.execute()?;
     let expected_legs: serde_json::Value =
@@ -375,8 +375,8 @@ fn oxdock_resolve_declares_version_and_legs() -> Result<()> {
 }
 
 /// Library harness: direct calls into the shared Rust blocks, so
-/// the generic paths get coverage even though OxDock's own file
-/// hardcodes its bins, targets, and formats.
+/// the generic paths get coverage alongside OxDock's own
+/// manifest-driven file.
 struct LibRun {
     _temp: oxdock_fs::GuardedTempDir,
     root: GuardedPath,
@@ -711,6 +711,9 @@ fn oxdock_build_packs_one_leg_into_artifact_out() -> Result<()> {
     let run = oxdock_harness(&manifest_with_bins("\"demo\""))?;
     let root = run.root.clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
+    setup.write_file(&root.join("install.sh")?, b"sh")?;
+    setup.write_file(&root.join("install.ps1")?, b"ps1")?;
+    setup.write_file(&root.join("install.oxfile")?, b"oxfile")?;
     let target = "x86_64-unknown-linux-musl";
     let bin_path = root.join(&format!("target/{target}/release/demo"))?;
     setup.create_dir_all(&bin_path.parent().context("parent")?)?;
@@ -770,7 +773,7 @@ fn oxdock_build_packs_one_leg_into_artifact_out() -> Result<()> {
 #[test]
 #[cfg_attr(miri, ignore = "needs host tempdir for the fixture root")]
 fn oxdock_build_installer_leg_stages_stubs() -> Result<()> {
-    let run = oxdock_harness(&manifest_with_bins("\"demo\""))?;
+    let run = oxdock_harness(&manifest_with_bins("\"oxdock\", \"oxdock-render\""))?;
     let root = run.root.clone();
     let setup = PathResolver::new_guarded(root.clone(), root.clone())?;
     setup.write_file(&root.join("install.sh")?, b"sh")?;
@@ -860,7 +863,7 @@ fn oxdock_build_runs_on_fresh_checkout() -> Result<()> {
         text.contains("RUST::PACK_ARTIFACTS"),
         "oxdock DO_BUILD delegates staging to the shared pack step"
     );
-    let run = oxdock_harness("[workspace]\n[workspace.package]\nversion = \"9.9.9-t\"\n")?;
+    let run = oxdock_harness(&manifest_with_bins("\"demo\""))?;
     let root = run.root.clone();
     run.manager.respond(
         "cargo metadata",

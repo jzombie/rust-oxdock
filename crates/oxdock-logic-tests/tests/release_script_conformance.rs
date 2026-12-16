@@ -343,7 +343,7 @@ fn push_triggers_track_manifest_release_branch() -> Result<()> {
     let setup = PathResolver::new_guarded(fixture.clone(), fixture.clone())?;
     setup.write_file(
         &fixture.join("Cargo.toml")?,
-        b"[workspace]\n[workspace.package]\nversion = \"1.0.0-t\"\n",
+        b"[workspace]\n[workspace.package]\nversion = \"1.0.0-t\"\n\n[workspace.metadata.oxdock]\nrelease_bins = [\"oxdock\", \"oxdock-render\"]\n",
     )?;
     setup.create_dir_all(&fixture.join("helpers")?)?;
     for name in [

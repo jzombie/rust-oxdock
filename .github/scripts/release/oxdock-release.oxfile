@@ -1,11 +1,12 @@
 # OxDock's own release: this repo's three-phase implementation of
 # the pipeline contract. Wires the generic Rust blocks in
-# `helpers/rust-helpers.oxfile` with OxDock's exact choices:
-# products `oxdock` + `oxdock-render`, the five default targets,
-# `--all-features`, tarball format, installer stubs staged on the
-# first leg, and `cargo publish --workspace` convergence. Any
-# other Rust repo copies this shape with its own bins, targets,
-# and flags (or imports the same blocks directly).
+# `helpers/rust-helpers.oxfile` with OxDock's exact choices from
+# the root `Cargo.toml` (`[workspace.metadata.oxdock]`):
+# `release_bins`, `release_targets`, `--all-features`, tarball
+# format, installer stubs staged on the first leg, and
+# `cargo publish --workspace` convergence. Any other Rust repo
+# copies this shape with its own bins, targets, and flags (or
+# imports the same blocks directly).
 #
 # The pipeline invokes exactly one entry per step via
 # `oxdock --call`. Entries take typed arguments and return typed
@@ -19,41 +20,29 @@ EXPORT [FUNC DO_RESOLVE, FUNC DO_BUILD, FUNC DO_PUBLISH]
 WORKSPACE SYSTEM
 WORKDIR "{{ env:GITHUB_WORKSPACE }}"
 
-# OxDock's release bins, the single owner behind the product
-# list. The installer leg name below derives from this list and
-# the targets automatically, so changing products renames the
-# gate with no second edit.
-CONST $OXDOCK_BINS: LIST<STRING> = ["oxdock", "oxdock-render"]
-
-# OxDock's release targets: the five well-known triples. The
-# shared resolver infers their runners; any other triple names
-# its runner inline as triple@os.
-CONST $OXDOCK_TARGETS: LIST<STRING> = [
-  "x86_64-unknown-linux-musl",
-  "aarch64-unknown-linux-musl",
-  "aarch64-apple-darwin",
-  "x86_64-pc-windows-msvc",
-  "aarch64-pc-windows-msvc"
-]
-
 # Installer leg name, the single owner behind the installer copy
-# gate in DO_BUILD: the first product on the first target, which
-# is also the first matrix leg (BUILD_LEGS loops products outer,
-# targets inner, preserving list order). No literal leg name
-# survives beside the lists above.
+# gate in DO_BUILD: the first resolved product on the first
+# resolved target, which is also the first matrix leg (BUILD_LEGS
+# loops products outer, targets inner, preserving order). Resolves
+# from the manifest exactly like DO_RESOLVE, so changing products
+# or targets renames the gate with no second edit.
 FUNC INSTALLER_LEG_NAME(): STRING {
-  LET $bin: STRING = $OXDOCK_BINS.0
-  LET $target: STRING = $OXDOCK_TARGETS.0
-  RETURN "{{ $bin }}-{{ $target }}"
+  LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
+  LET $bins: LIST<STRING> = RUST::RESOLVE_BINS($manifest, "", true)
+  LET $specs: LIST<STRING> = RUST::RELEASE_TARGETS($manifest, "")
+  LET $bin: STRING = $bins.0
+  LET $spec: STRING = $specs.0
+  LET $triple: STRING = RUST::SPEC_TRIPLE($spec)
+  RETURN "{{ $bin }}-{{ $triple }}"
 }
 
-# Resolve: declare WHAT ships. Version and staging branch come
-# from the manifest (plus the dispatch input); legs come from the
-# bins and targets above.
+# Resolve: declare WHAT ships. Version, staging branch, bins, and
+# targets all come from the manifest (plus the dispatch input);
+# legs are built from the resolved bins and targets above.
 FUNC DO_RESOLVE(): PLAN {
   LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
-  LET $bins: LIST<STRING> = $OXDOCK_BINS
-  LET $specs: LIST<STRING> = RUST::RELEASE_TARGETS($manifest, TEXT_JOIN($OXDOCK_TARGETS, " "))
+  LET $bins: LIST<STRING> = RUST::RESOLVE_BINS($manifest, "", true)
+  LET $specs: LIST<STRING> = RUST::RELEASE_TARGETS($manifest, "")
   RETURN {
     version: RUST::MANIFEST_VERSION(),
     staging_branch: REL::STAGING_BRANCH($manifest, "{{ env:STAGING_BRANCH }}"),
