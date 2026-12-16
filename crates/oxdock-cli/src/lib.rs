@@ -6,6 +6,7 @@ use oxdock_fs::{
 #[cfg(windows)]
 use oxdock_process::CommandBuilder;
 use oxdock_process::{DefaultProcessManager, SharedInput, default_process_manager};
+use oxdock_core::exec::diagnostics::KEY_DSL_CALL_UNKNOWN_EXPORT;
 use std::env;
 use std::io::{self, IsTerminal, Read};
 use std::sync::{Arc, Mutex};
@@ -13,7 +14,8 @@ use std::sync::{Arc, Mutex};
 pub use oxdock_core::{
     DryRunInput, Engine, EngineOutput, ExecIo, ExecState, ExitRequest, FuncKind, FuncMeta,
     FuncParam, HostModule, HostRegistration, NativeFn, OxDockFn, OxDockType, PreRun, PureFn,
-    PushManifestSink, StepCtx, TypeDescriptor, Value, call_once, enrich_lazy_error,
+    PushManifestSink, StepCtx, TypeDescriptor, Value, call_once, call_result_json,
+    enrich_lazy_error,
     CallOnceInput, compile_graph_with_fs_modules_and_entry, dry_run_listing, exit_code_of_diag,
     parse_script, parse_script_with_modules, parse_script_with_modules_and_exports, run_steps,
     run_steps_with_context, run_steps_with_context_result,
@@ -204,8 +206,20 @@ fn run_cli_call(
         func,
         args,
     }) {
-        Ok((value, final_cwd)) => Ok((value, final_cwd, snapshot)),
-        Err(err) if err.key() == "dsl.call.unknown_export" => {
+        Ok((value, final_cwd)) => {
+            // Surface the returned Value for pipeline capture
+            // (`RESOLVE_JSON=$(oxdock --call DO_RESOLVE ...)`): VOID
+            // functions yield `""`, which prints nothing, so existing
+            // file-writing scripts stay byte-identical on stdout.
+            if value != Value::string(String::new()) {
+                match call_result_json(&value) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => return Err(enrich_lazy_error(&snapshot, workspace_root, err)),
+                }
+            }
+            Ok((value, final_cwd, snapshot))
+        }
+        Err(err) if err.key() == KEY_DSL_CALL_UNKNOWN_EXPORT => {
             Err(errors::call_unknown_func(func))
         }
         Err(err) => Err(enrich_lazy_error(&snapshot, workspace_root, err)),
@@ -276,11 +290,11 @@ fn unlinked_module_error(script: &str) -> Option<oxdock_diagnostics::Diagnostic>
 /// lex as `Str`, never `Word`, so they never match. Recurses into
 /// brace/paren groups for block-nested imports.
 fn imports_module(toks: &[oxdock_parser::Tok], module: &str) -> bool {
-    use oxdock_parser::{GroupDelim, TokKind};
+    use oxdock_parser::{GroupDelim, KEYWORD_IMPORT, TokKind};
     let mut i = 0;
     while i < toks.len() {
         match &toks[i].kind {
-            TokKind::Word(w) if w == "IMPORT" => {
+            TokKind::Word(w) if w == KEYWORD_IMPORT => {
                 let mut j = i + 1;
                 while j < toks.len()
                     && matches!(

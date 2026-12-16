@@ -862,11 +862,40 @@ pub fn build_call_state<P: ProcessManager>(
     Ok((state, process))
 }
 
+/// Whether a `STRING` argument targeting this tag should first be
+/// JSON-decoded: compounds never admit raw strings (coercion fails
+/// them closed), so a string here can only mean caller-side JSON
+/// (CLI `--call` args arrive as strings). Scalars and `ANY` pass
+/// through untouched, so plain strings never change meaning.
+fn wants_json_arg(tag: &TypeTag) -> bool {
+    match tag {
+        TypeTag::List
+        | TypeTag::Map
+        | TypeTag::ListOf(_)
+        | TypeTag::MapOf(_)
+        | TypeTag::Record(_) => true,
+        TypeTag::Union(_, members) => members.iter().any(wants_json_arg),
+        _ => false,
+    }
+}
+
+/// Single owner for `--call` result rendering: a returned [`Value`]
+/// as compact single-line JSON, mirroring `TO_JSON` without the
+/// trailing newline. Fails closed on unencodable words (handles),
+/// so the pipeline never captures a half-rendered map.
+pub fn call_result_json(value: &Value) -> DiagnosticResult<String> {
+    let json = self::args::value_to_json(value)?;
+    serde_json::to_string(&json)
+        .map_err(|err| self::diagnostics::std_to_json_encode_failed(&err))
+}
+
 /// Single owner for exported-function invocation: resolve through
-/// [`resolve_exported_func`], build args as bound literals, share the
-/// stream builder, and dispatch through the normal call path with
-/// standard safe borrows. Fails closed with
-/// `dsl.call.unknown_export` when `base` is not exported.
+/// [`resolve_exported_func`], JSON-decode string args targeting
+/// compound params, build args as bound literals, share the stream
+/// builder, and dispatch through the normal call path with standard
+/// safe borrows. Fails closed with `dsl.call.unknown_export` when
+/// `base` is not exported, and with the `PARSE_JSON` diagnostic
+/// when a compound-targeted string is not valid JSON.
 pub fn call_exported_func<P: ProcessManager>(
     state: &mut ExecState<P>,
     process: &mut P,
@@ -878,7 +907,30 @@ pub fn call_exported_func<P: ProcessManager>(
     let Some(qualified) = resolve_exported_func(exports, base) else {
         return Err(self::diagnostics::call_unknown_export(base));
     };
-    let exprs: Vec<self::type_binder::BoundExpr> = args
+    let tags: Vec<Option<TypeTag>> = state
+        .functions
+        .get(&qualified)
+        .and_then(|entry| entry.meta.params.clone())
+        .map(|params| params.into_iter().map(|param| param.param_type).collect())
+        .unwrap_or_default();
+    let mut values = Vec::with_capacity(args.len());
+    for (idx, value) in args.into_iter().enumerate() {
+        let compound = tags
+            .get(idx)
+            .and_then(|tag| tag.as_ref())
+            .is_some_and(wants_json_arg);
+        if compound {
+            if let Some(text) = value.as_str() {
+                let text = text.to_string();
+                values.push(self::args::parse_json_from_value(Value::string(
+                    text,
+                ))?);
+                continue;
+            }
+        }
+        values.push(value);
+    }
+    let exprs: Vec<self::type_binder::BoundExpr> = values
         .into_iter()
         .map(self::type_binder::BoundExpr::Literal)
         .collect();
