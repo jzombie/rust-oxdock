@@ -2211,8 +2211,13 @@ Host library types:
 
 Paths:
 - Workspace-side, against the importing file's
-  directory (entry parent at top level; off-workspace
-  entries resolve like stdin against the root).
+  directory. An entry script named outside the
+  workspace roots its imports at its containing git
+  tree when one exists (else at its own parent), so a
+  checked-out pipeline living elsewhere still loads
+  helpers beside the entry; general file operations
+  stay rooted in the workspace. stdin and inline runs
+  resolve against the workspace root.
 - Relative operation paths resolve against the
   defining file's own jail: each module top-level
   runs isolated in the snapshot jail, and its

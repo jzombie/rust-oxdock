@@ -5,7 +5,7 @@
 //! helpers resolve from home too but never leak through the alias.
 
 use indoc::indoc;
-use oxdock_core::Engine;
+use oxdock_core::{Engine, ExecIo, run_steps_with_lazy_snapshot_and_modules_and_entry};
 use oxdock_fs::{GuardedPath, GuardedTempDir, PathResolver};
 
 fn guard_root(temp: &GuardedTempDir) -> GuardedPath {
@@ -370,4 +370,98 @@ fn home_scope_guarded_sibling_resolves_live_variant() {
             "{rendered}"
         );
     }
+}
+
+/// Cross-repo pipeline shape: the entry script sits in its own git
+/// tree outside the workspace, resolved through `join_script` like
+/// CLI `read_script`. Parent-relative `IMPORT`s (`../`, `../../`)
+/// resolve inside that tree, while general file operations stay
+/// rooted in the workspace.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "outside-entry host import fallback and join_script git discovery require host fs"
+)]
+fn outside_git_tree_entry_resolves_parent_relative_imports() {
+    let workspace_temp = GuardedPath::tempdir().unwrap();
+    let workspace = guard_root(&workspace_temp);
+    let outside_temp = GuardedPath::tempdir().unwrap();
+    let outside = guard_root(&outside_temp);
+
+    let stage = |root: &GuardedPath, rel: &str, contents: &str| {
+        let resolver = PathResolver::new(root.as_path(), root.as_path()).unwrap();
+        let path = root.join(rel).unwrap();
+        if let Some(parent) = path.parent() {
+            resolver.create_dir_all(&parent).unwrap();
+        }
+        resolver.write_file(&path, contents.as_bytes()).unwrap();
+    };
+
+    stage(&outside, ".git/HEAD", "ref: refs/heads/main\n");
+    stage(
+        &outside,
+        "scripts/helpers/top.oxfile",
+        indoc! {r#"
+            EXPORT [FUNC TOP]
+            FUNC TOP(): STRING {
+                RETURN "top"
+            }
+        "#},
+    );
+    stage(
+        &outside,
+        "scripts/release/helpers/sub.oxfile",
+        indoc! {r#"
+            IMPORT ["../../helpers/top.oxfile" AS TOP]
+            EXPORT [FUNC SUB]
+            FUNC SUB(): STRING {
+                RETURN TOP::TOP()
+            }
+        "#},
+    );
+    let entry_text = indoc! {r#"
+        IMPORT ["../helpers/top.oxfile" AS TOP, "helpers/sub.oxfile" AS SUB]
+        LET $a: STRING = TOP::TOP()
+        LET $b: STRING = SUB::SUB()
+        ASSERT_EQ $a "top"
+        ASSERT_EQ $b "top"
+        WORKSPACE LOCAL
+        WRITE out.txt "done"
+    "#};
+    stage(&outside, "scripts/release/entry.oxfile", entry_text);
+
+    let entry_path = outside.join("scripts/release/entry.oxfile").unwrap();
+    let entry_text_path = entry_path.as_path().to_string_lossy().into_owned();
+    let entry = workspace
+        .join_script(&entry_text_path)
+        .expect("outside entry resolves via join_script");
+    assert_eq!(entry.root(), outside.as_path());
+
+    let steps = oxdock_core::parse_script(entry_text).expect("parse entry");
+    run_steps_with_lazy_snapshot_and_modules_and_entry(
+        &workspace,
+        &steps,
+        ExecIo::new(),
+        Vec::new(),
+        Some(entry),
+    )
+    .expect("outside entry parent-relative imports resolve end to end");
+
+    // The entry's general file operation stayed workspace-rooted: the
+    // write landed in the caller workspace and nowhere in the
+    // outside tree (neither its root nor the entry directory).
+    let ws_resolver = PathResolver::new(workspace.as_path(), workspace.as_path()).unwrap();
+    assert_eq!(
+        ws_resolver
+            .read_to_string(&workspace.join("out.txt").unwrap())
+            .unwrap(),
+        "done",
+        "WRITE must land in the caller workspace"
+    );
+    let out_resolver = PathResolver::new(outside.as_path(), outside.as_path()).unwrap();
+    assert!(
+        !out_resolver.exists(&outside.join("out.txt").unwrap())
+            && !out_resolver.exists(&outside.join("scripts/release/out.txt").unwrap()),
+        "WRITE must not leak into the entry git tree"
+    );
 }

@@ -47,8 +47,9 @@ pub(super) fn read_import_bytes(
             #[cfg(not(miri))]
             {
                 // Fallback resolver rooted at the resolved file's own
-                // root (entry dir for outside entries): guard-checked
-                // like CLI `read_script`, so sibling imports load.
+                // root (the entry tree root for outside entries):
+                // guard-checked like CLI `read_script`, so sibling
+                // imports load.
                 // Host-backed filesystems only: synthetic backends
                 // (mocks, embedded content) fail closed with the
                 // original error instead of probing the host disk.
