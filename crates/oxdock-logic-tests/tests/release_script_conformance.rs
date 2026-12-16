@@ -965,8 +965,10 @@ fn yaml_step_section<'a>(text: &'a str, step: &str) -> Option<&'a str> {
 )]
 fn finalize_gates_github_release_toggle() -> Result<()> {
     let finalize = read_repo(".github/actions/finalize-release/action.yml")?;
+    // No trailing newline in the needle: Windows checkouts may
+    // carry CRLF, where the colon is followed by \r, not \n.
     let input_at = finalize
-        .find("\n  github_release:\n")
+        .find("\n  github_release:")
         .context("finalize must declare the github_release input")?;
     // Bound the block at the next two-space YAML key (a key line,
     // not a four-space description indent), never a byte count.
