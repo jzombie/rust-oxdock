@@ -8,27 +8,46 @@
 # (Cargo metadata, cargo build, cargo publish) and nothing else.
 #
 # Contract: the pipeline invokes one exported entry per step via
-# `oxdock --call` (no phase env dispatch, no bottom IF chain).
-# - DO_RESOLVE: writes version, matrix_json, bins_space, bins_json,
-#   artifacts_space, and staging_branch to GITHUB_OUTPUT. matrix_json
-#   is an array of build legs, each {name, os, bin, target, exe};
-#   the build job fans out over them. Attached files are swept from
-#   the legs, never pre-declared. bins/artifacts ride along for
-#   back-compat; targets resolve input, else the manifest
-#   release_targets list, else the default five.
-# - DO_BUILD: reads one OXDOCK_MATRIX_JSON leg, compiles it with all
-#   features, and writes final release files into
-#   OXDOCK_ARTIFACT_OUT/ (tarballs and/or target-qualified raw
-#   binaries per the resolved formats). Toolchain, target, and musl
+# `oxdock --call`. Entries take typed arguments and return typed
+# values; the pipeline owns GITHUB_OUTPUT (the contract gate
+# writes it from RESOLVE_JSON).
+# - DO_RESOLVE: returns the release map (version, staging_branch,
+#   legs, plus preset bins/artifacts/has_tarball). Legs are
+#   {name, os, bin, target, exe}; the build job fans out over
+#   them. Attached files are swept from the legs, never
+#   pre-declared. Bins/artifacts tune the preset (inputs, else
+#   manifest, else defaults) and are ignored by custom scripts.
+# - DO_BUILD: takes one input map {leg, out_dir, artifacts} and
+#   writes final release files into out_dir/ (tarballs and/or
+#   target-qualified raw binaries). Toolchain, target, and musl
 #   setup happen here: the workflow installs no language toolchain.
-# - DO_PUBLISH: runs once in the release job after the pipeline
-#   sweeps every leg and before git tagging; converges
-#   `cargo publish`. Honors RELEASE_DRY_RUN: "true" dry-runs only,
-#   anything else fails closed via the shared strict parser.
+# - DO_PUBLISH: takes one input map {version, artifact_dir,
+#   dry_run} and converges `cargo publish`. The engine enforces
+#   BOOL polarity on dry_run.
 
-INHERIT_ENV [GITHUB_OUTPUT, GITHUB_WORKSPACE, OXDOCK_BINS_INPUT, OXDOCK_BINARIES, OXDOCK_ARTIFACTS_INPUT, OXDOCK_TARGETS_INPUT, OXDOCK_MATRIX_JSON, OXDOCK_ARTIFACT_OUT, OXDOCK_ARTIFACTS, RELEASE_DRY_RUN, STAGING_BRANCH, CARGO_REGISTRY_TOKEN, RUNNER_TEMP, GITHUB_ACTIONS, HOME, USERPROFILE, PATH]
+INHERIT_ENV [GITHUB_WORKSPACE, OXDOCK_BINS_INPUT, OXDOCK_BINARIES, OXDOCK_ARTIFACTS_INPUT, OXDOCK_TARGETS_INPUT, STAGING_BRANCH, CARGO_REGISTRY_TOKEN, RUNNER_TEMP, GITHUB_ACTIONS, HOME, USERPROFILE, PATH]
 IMPORT [STD, "helpers/ci-helpers.oxfile" AS CI_HELPERS]
 EXPORT [FUNC DO_RESOLVE, FUNC DO_BUILD, FUNC DO_PUBLISH]
+
+# Preset leg: pipeline name/os plus Rust bin/target/exe. Extra
+# fields ride through the pipeline JSON untouched; the contract
+# only reads name and os.
+# Type alias names are UPPER_SNAKE by grammar (single owner in
+# parser.rs `is_upper_ident`).
+TYPE RUST_LEG = MAP<name: STRING, os: STRING, bin: STRING, target: STRING, exe: STRING>
+
+# Preset resolve answer: version, branch, legs, plus tuning
+# echoes the contract uses for installer gating. Bins and
+# artifacts are proper lists here (the workflow renders space
+# forms); has_tarball is BOOL.
+TYPE RUST_PLAN = MAP<version: STRING, staging_branch: STRING, legs: LIST<RUST_LEG>, bins: LIST<STRING>, artifacts: LIST<STRING>, has_tarball: BOOL>
+
+# Build input: one leg, the out dir, and the resolved formats.
+TYPE RUST_BUILD_INPUT = MAP<leg: RUST_LEG, out_dir: STRING, artifacts: LIST<STRING>>
+
+# Publish input: resolved version, swept artifact directory, and
+# dry-run polarity.
+TYPE RUST_PUBLISH_INPUT = MAP<version: STRING, artifact_dir: STRING, dry_run: BOOL>
 
 # Triple half of a canonical triple@os spec, the single owner
 # behind spec parsing: resolve, legs, and assets all split specs
@@ -60,11 +79,11 @@ FUNC RUST_LEG_EXE($target: STRING): STRING {
   RETURN ""
 }
 
-# One matrix entry: {name, os, bin, target, exe} as JSON. Single
-# construction site for the resolve loop below.
-FUNC RUST_LEG_ENTRY($bin: STRING, $triple: STRING, $os: STRING): STRING {
+# One matrix entry: {name, os, bin, target, exe} as a typed
+# map. Single construction site for the resolve loop below.
+FUNC RUST_LEG_ENTRY($bin: STRING, $triple: STRING, $os: STRING): RUST_LEG {
   LET $exe: STRING = RUST_LEG_EXE($triple)
-  RETURN "{\"name\":\"{{ $bin }}-{{ $triple }}\",\"os\":\"{{ $os }}\",\"bin\":\"{{ $bin }}\",\"target\":\"{{ $triple }}\",\"exe\":\"{{ $exe }}\"}"
+  RETURN {name: "{{ $bin }}-{{ $triple }}", os: $os, bin: $bin, target: $triple, exe: $exe}
 }
 
 # Windows rustup installer URLs ride ENV, never inline: `//`
@@ -117,7 +136,7 @@ WORKDIR "{{ env:GITHUB_WORKSPACE }}"
 # (else manifest release_artifacts, else tarball); targets via the
 # shared helper (input, else manifest release_targets, else the
 # default five). Unknown names fail naming the allowed set.
-FUNC DO_RESOLVE(): VOID {
+FUNC DO_RESOLVE(): RUST_PLAN {
   LET $manifest: MAP<ANY> = LOAD_TOML("Cargo.toml")
   LET $version: STRING = CI_HELPERS::MANIFEST_VERSION()
   # Blank input counts as unset (falls through to the manifest),
@@ -160,10 +179,8 @@ FUNC DO_RESOLVE(): VOID {
   }
   LET $quoted: LIST<STRING> = []
   FOR $p: STRING IN $parts {
-    LIST_APPEND $quoted "\"{{ $p }}\""
+    LIST_APPEND $quoted $p
   }
-  LET $sep: STRING = ", "
-  LET $json: STRING = "[{{ STD::TEXT_JOIN($quoted, $sep) }}]"
   # Blank input counts as unset (falls through to the manifest);
   # an explicitly empty manifest list fails closed when binaries
   # are on instead of silently defaulting. The default fills both
@@ -227,7 +244,7 @@ FUNC DO_RESOLVE(): VOID {
   # Matrix legs: one entry per product and target spec, carrying
   # the runner OS the build job fans out over. Empty when binaries
   # are off: the notes-only release skips the matrix entirely.
-  LET $legs: LIST<STRING> = []
+  LET $legs: LIST<RUST_LEG> = []
   IF $want {
     FOR $p: STRING IN $parts {
       FOR $s: STRING IN $targets {
@@ -235,8 +252,6 @@ FUNC DO_RESOLVE(): VOID {
       }
     }
   }
-  LET $leg_sep: STRING = ","
-  LET $matrix: STRING = "[{{ STD::TEXT_JOIN($legs, $leg_sep) }}]"
   # Raw still fails fast here when a product is not single-binary:
   # the build legs cannot know what to stage, so a multi-binary
   # product must use the tarball format instead.
@@ -281,32 +296,20 @@ FUNC DO_RESOLVE(): VOID {
       }
     }
   }
-  LET $has_tarball: STRING = "false"
+  LET $has_tarball: BOOL = false
   IF $want {
     IF $want_tarball {
-      $has_tarball = "true"
+      $has_tarball = true
     }
   }
   LET $branch: STRING = CI_HELPERS::STAGING_BRANCH($manifest, "{{ env:STAGING_BRANCH }}")
-  LET $gh_out: STRING = TEXT_TRIM("{{ env:GITHUB_OUTPUT }}")
-  PRESET_EMIT($gh_out, "version={{ $version }}")
-  PRESET_EMIT($gh_out, "matrix_json={{ $matrix }}")
-  PRESET_EMIT($gh_out, "bins_space={{ $canon }}")
-  PRESET_EMIT($gh_out, "bins_json={{ $json }}")
-  PRESET_EMIT($gh_out, "artifacts_space={{ $format_canon }}")
-  PRESET_EMIT($gh_out, "has_tarball={{ $has_tarball }}")
-  PRESET_EMIT($gh_out, "staging_branch={{ $branch }}")
-}
-
-# Output guard mirroring the custom template: print the plan to
-# stdout when GITHUB_OUTPUT is unset so local
-# `oxdock --call DO_RESOLVE` previews instead of appending to an
-# empty path.
-FUNC PRESET_EMIT($gh_out: STRING, $line: STRING): VOID {
-  IF $gh_out == "" {
-    ECHO "{{ $line }}"
-  } ELSE {
-    APPEND_LINE $gh_out "{{ $line }}"
+  RETURN {
+    version: $version,
+    staging_branch: $branch,
+    legs: $legs,
+    bins: $parts,
+    artifacts: $format_parts,
+    has_tarball: $has_tarball
   }
 }
 
@@ -316,15 +319,12 @@ FUNC PRESET_EMIT($gh_out: STRING, $line: STRING): VOID {
 # features so the release binary carries every module. Staged
 # binaries pack into OXDOCK_ARTIFACT_OUT/ with target-qualified
 # names, so all legs flatten into one directory without colliding.
-FUNC DO_BUILD(): VOID {
-  LET $leg: MAP<ANY> = PARSE_JSON(env:OXDOCK_MATRIX_JSON)
+FUNC DO_BUILD($input: RUST_BUILD_INPUT): VOID {
+  LET $leg: RUST_LEG = $input.leg
   LET $bin: STRING = $leg.bin
   LET $target: STRING = $leg.target
   LET $exe: STRING = $leg.exe
-  LET $outdir: STRING = "{{ env:OXDOCK_ARTIFACT_OUT }}"
-  IF $outdir == "" {
-    FAIL "OXDOCK_ARTIFACT_OUT is empty: the pipeline must set the per-leg artifact directory"
-  }
+  LET $outdir: STRING = $input.out_dir
   # target/ exists before any redirection or build output lands:
   # a fresh checkout on any OS reaches the cargo build below with
   # the directory present. Compiler and installer output streams
@@ -385,9 +385,18 @@ FUNC DO_BUILD(): VOID {
   IF $found == 0 {
     FAIL "no binaries for product {{ $bin }}: check bins and the package's [[bin]] targets"
   }
-  LET $formats: STRING = "{{ env:OXDOCK_ARTIFACTS }}"
-  LET $want_tarball: BOOL = TEXT_MATCH($formats, "(^| )tarball( |$)")
-  LET $want_raw: BOOL = TEXT_MATCH($formats, "(^| )raw( |$)")
+  LET $formats: LIST<STRING> = $input.artifacts
+  LET $want_tarball: BOOL = false
+  LET $want_raw: BOOL = false
+  FOR $f: STRING IN $formats {
+    IF $f == "tarball" {
+      $want_tarball = true
+    } ELSE {
+      IF $f == "raw" {
+        $want_raw = true
+      }
+    }
+  }
   IF $want_raw {
     IF $found != 1 {
       FAIL "raw artifacts need exactly one binary in product {{ $bin }} (found {{ $found }}): use the tarball format"
@@ -416,10 +425,10 @@ FUNC DO_BUILD(): VOID {
 }
 
 # Publish: registry convergence once, after the pipeline sweeps
-# the legs and before tagging. Strict dry-run polarity:
-# "true" dry-runs only, "false" publishes, anything else fails
-# instead of guessing.
-FUNC DO_PUBLISH(): VOID {
+# the legs and before tagging. Dry-run polarity is enforced by
+# the engine's BOOL param: JSON true dry-runs only, false
+# publishes.
+FUNC DO_PUBLISH($input: RUST_PUBLISH_INPUT): VOID {
   # Toolchain, same as the build phase: one call into
   # RUST_TOOLCHAIN (PATH already carries the cargo bin dir).
   RUST_TOOLCHAIN()
@@ -430,7 +439,9 @@ FUNC DO_PUBLISH(): VOID {
   [env:GITHUB_ACTIONS] {
     ECHO "::endgroup::"
   }
-  LET $dry: BOOL = CI_HELPERS::PARSE_DRY_RUN("{{ env:RELEASE_DRY_RUN }}")
+  LET $dry: BOOL = $input.dry_run
+  LET $version: STRING = $input.version
+  LET $artifact_dir: STRING = $input.artifact_dir
   IF !$dry {
     [env:GITHUB_ACTIONS] {
       ECHO "::group::Publish workspace"
